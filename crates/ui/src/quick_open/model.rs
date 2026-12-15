@@ -199,38 +199,6 @@ pub fn candidates_with_tags(s: &Snapshot, local_tags: &BTreeSet<String>) -> Vec<
             tags,
         });
     }
-    for row in canban_notifications::overview(s)
-        .into_iter()
-        .filter(|row| row.card.active() && !row.card.resolved())
-    {
-        let Some((profile_id, command_name)) = row
-            .agent()
-            .map(|att| (att.profile.id.clone(), att.profile.command_name()))
-        else {
-            continue;
-        };
-        let title = format!("@{} · #{} {}", profile_id, row.card.number, row.card.title);
-        let owner = project(&row.card.project_id);
-        let host_name = s.host_display_name(s.card_host(&row.card.id)).to_owned();
-        let detail = format!(
-            "Agent · {owner} · {} · {}",
-            row.card.stage,
-            format_args!(
-                "{} · {}",
-                row.group,
-                crate::terminals::navigation::label(&row)
-            )
-        );
-        rows.push(Candidate {
-            id: format!("agent:{}", row.id),
-            title: title.clone(),
-            detail,
-            kind: "Agent",
-            target: Target::Agent(row.id),
-            fields: vec![title, owner, host_name, command_name, row.group],
-            tags: Vec::new(),
-        });
-    }
     for e in crate::terminals::entries(s).into_iter().filter(|e| {
         e.saved.conversation_id.is_none()
             && !e.ended()

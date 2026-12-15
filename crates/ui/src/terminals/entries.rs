@@ -1,7 +1,35 @@
 //! Stable navigation identity plus task association and observed location.
 use super::*;
+use canban_notifications::OverviewRow;
 use canban_types::*;
 use serde_json::{Value, json};
+
+fn row_closed(row: &OverviewRow) -> bool {
+    row.agent().is_none_or(|a| a.finished())
+}
+
+fn row_binding(row: &OverviewRow) -> Option<Value> {
+    let a = row.agent()?;
+    if a.finished() || row.card.archived_at.is_some() {
+        return None;
+    }
+    let input_status = if matches!(a.close_state.as_str(), "pending" | "closing" | "closed") {
+        "Closing"
+    } else if a.connection_state == "connecting" {
+        "Connecting"
+    } else if a.connection_state != "connected" {
+        "Disconnected"
+    } else {
+        ""
+    };
+    Some(json!({
+        "id": format!("{}:{}", a.core_id.as_deref().unwrap_or_default(), a.terminal.as_deref().unwrap_or_default()),
+        "terminal": a.terminal.as_ref()?,
+        "core_id": a.core_id.as_ref()?,
+        "read_only": !input_status.is_empty(),
+        "input_status": input_status
+    }))
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveBindingTarget {
     pub host_id: String,
@@ -316,7 +344,7 @@ impl Entry {
         ))
     }
     pub fn ended(&self) -> bool {
-        self.agent.as_ref().map(model::closed).unwrap_or_else(|| {
+        self.agent.as_ref().map(row_closed).unwrap_or_else(|| {
             self.saved
                 .runtime
                 .as_ref()
@@ -364,7 +392,7 @@ impl Entry {
     }
     pub fn binding(&self) -> Option<Value> {
         if let Some(row) = &self.agent {
-            return model::binding(row);
+            return row_binding(row);
         }
         let r = self.saved.runtime.as_ref()?;
         (r.state != "finished").then_some(())?;
@@ -506,7 +534,10 @@ pub fn format_runtime_wait(w: &RuntimeWait) -> Option<String> {
     }
 }
 pub fn entries(s: &Snapshot) -> Vec<Entry> {
-    let mut agents = model::conversations(s);
+    let mut agents: Vec<OverviewRow> = canban_notifications::overview(s)
+        .into_iter()
+        .filter(|r| r.agent().is_some())
+        .collect();
     agents.sort_by(|a, b| a.id.cmp(&b.id));
     let mut saved = s.terminals.clone();
     for row in &agents {

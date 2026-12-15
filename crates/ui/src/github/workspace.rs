@@ -55,7 +55,7 @@ pub fn launch_gh_login(ui: Ui) {
     dispatch_then(ui, "github.cli.login", json!({}), move |v| {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(id) = v["id"].as_str() {
-            ui.open_terminal(id.into());
+            crate::terminals::open_shell_in_workbench(ui, id.into());
         }
         #[cfg(target_arch = "wasm32")]
         let _ = v;

@@ -168,9 +168,7 @@ fn route_chrome(ui: Ui) -> impl IntoElement {
                     .into_element()
             }
             ChromeMode::Subpage(p) => match p.as_str() {
-                "chats" | "inbox" | "terminals" | "terminal" => {
-                    crate::chats::chrome_bar(ui).into_element()
-                }
+                "chats" | "inbox" => crate::chats::chrome_bar(ui).into_element(),
                 "insights" => crate::insights::chrome_bar(ui).into_element(),
                 "schedules" => crate::schedules::chrome_bar(ui).into_element(),
                 "github-account" => subpage_chrome(
@@ -333,8 +331,6 @@ fn is_workspace_page(page: &str) -> bool {
                 | "workflows"
                 | "project-location"
                 | "new-project"
-                | "terminals"
-                | "terminal"
                 | "overview"
                 | "agents"
                 | "review"
@@ -371,13 +367,7 @@ fn pane_screen(ui: Ui, root_window_size: Signal<(f32, f32)>) -> View {
             None
         } else if matches!(
             page.as_str(),
-            "chats"
-                | "agent-setup"
-                | "new-project"
-                | "github-account"
-                | "inbox"
-                | "terminals"
-                | "terminal"
+            "chats" | "agent-setup" | "new-project" | "github-account" | "inbox"
         ) {
             Some((page, String::new(), String::new()))
         } else {
@@ -405,10 +395,9 @@ fn pane_screen(ui: Ui, root_window_size: Signal<(f32, f32)>) -> View {
         let card = ui.card.get();
         let standalone = ui.card_standalone.get();
         let narrow = ui.narrow.get();
-        let terminal_open = ui.card_terminal_open.get();
         let term_focus = ui.terminal_focus.get_untracked();
         let prev_term_focus = last_terminal_focus.replace(term_focus);
-        if page == "card" && !card.is_empty() && !standalone && !narrow && !terminal_open {
+        if page == "card" && !card.is_empty() && !standalone && !narrow {
             let keep_shell = term_focus != prev_term_focus
                 && ui.files.sidebar_open.get_untracked()
                 && ui.files.workbench_tab.get_untracked()
@@ -721,8 +710,8 @@ pub fn screen(ui: Ui) -> impl IntoElement {
         .child(dynamic(move || {
             let target = ui.focused_pane();
             view()
-                .child(terminals::tabs::rename_dialog(target))
-                .child(terminals::tabs::close_confirm_dialog(target))
+                .child(terminals::rename_dialog(target))
+                .child(terminals::close_confirm_dialog(target))
                 .child(crate::review::git_ops::render_discard_modal(target))
         }))
         .child(crate::terminals::worktrees::modals(ui))

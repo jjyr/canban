@@ -86,8 +86,8 @@ fn GitWorkspace(props: GitWorkspaceProps) -> impl IntoElement {
     let remote_terminal = props.remote_terminal.get_untracked();
     let local_terminal = props.local_terminal.get_untracked();
     ui.snapshot.set(before);
-    ui.page.set("terminals".into());
-    ui.terminal_selection.set(remote_terminal.clone());
+    ui.page.set("chats".into());
+    terminals::select_workbench_shell(ui, remote_terminal.clone());
     let probe = props.probe.get_untracked();
     let dispatcher = probe.clone();
     ui.set_rpc_dispatcher(
@@ -107,7 +107,7 @@ fn GitWorkspace(props: GitWorkspaceProps) -> impl IntoElement {
     effect(move || {
         let mut out = probe.0.lock().unwrap();
         out.page = ui.page.get();
-        out.terminal = ui.terminal_selection.get();
+        out.terminal = terminals::active_workbench_shell(ui);
         out.repository = ui.review_state.repository.get();
         out.files = ui.review_state.compare_data.with(|compare| {
             compare["files"]
@@ -119,7 +119,7 @@ fn GitWorkspace(props: GitWorkspaceProps) -> impl IntoElement {
         });
     });
     let choose_terminal = move |id: &str| {
-        ui.select_terminal_in_scope(id.to_owned());
+        terminals::select_workbench_shell(ui, id.to_owned());
     };
     view()
         .flex_1()
@@ -152,8 +152,27 @@ fn GitWorkspace(props: GitWorkspaceProps) -> impl IntoElement {
                 ),
         )
         .child(when(
-            move || ui.page.get() == "terminals",
-            move || terminals::terminal_toolbar(ui),
+            move || ui.page.get() == "chats",
+            move || {
+                view()
+                    .flex_row()
+                    .child(
+                        action("View terminal changes in Git", Variant::Quiet, move |_| {
+                            terminals::worktrees::open_current_diff(ui);
+                        })
+                        .accessibility_label("View terminal changes in Git"),
+                    )
+                    .child(
+                        action(
+                            "Sync Git branch main (pull & push)",
+                            Variant::Quiet,
+                            move |_| {
+                                terminals::worktrees::sync_current_git(ui);
+                            },
+                        )
+                        .accessibility_label("Sync Git branch main (pull & push)"),
+                    )
+            },
         ))
         .child(when(
             move || ui.page.get() == "review",
@@ -366,7 +385,7 @@ pub(super) fn verify(world: &mut SimWorld) -> Result<()> {
         let _ = mounted.press(&mut core, &clock, diff_button);
     }
     ensure!(
-        probe.0.lock().unwrap().page == "terminals",
+        probe.0.lock().unwrap().page == "chats",
         "Non-Git directory opened a comparison"
     );
     mounted.press(&mut core, &clock, "Observe cd")?;
@@ -380,8 +399,7 @@ pub(super) fn verify(world: &mut SimWorld) -> Result<()> {
     );
     mounted.press(&mut core, &clock, "Back from Git")?;
     ensure!(
-        probe.0.lock().unwrap().terminal == remote_id
-            && probe.0.lock().unwrap().page == "terminals",
+        probe.0.lock().unwrap().terminal == remote_id && probe.0.lock().unwrap().page == "chats",
         "Back did not restore the original Terminal"
     );
     mounted.press(&mut core, &clock, "Select local")?;

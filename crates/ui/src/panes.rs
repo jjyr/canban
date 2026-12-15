@@ -88,67 +88,9 @@ impl Ui {
             self.panes.width.set(width / 2.);
             other.project.set(self.project.get_untracked());
             self.panes.open.set(true);
-            let terminal = visible_terminal(self);
-            if !terminal.is_empty() {
-                self.claim_terminal(&terminal);
-            }
         }
         other.focus_pane();
         Some(other)
-    }
-
-    pub(crate) fn terminal_in_other_pane(self, id: &str) -> bool {
-        if !self.panes.open.get() {
-            return false;
-        }
-        self.panes.terminals.with(|map| {
-            if let Some(side) = map.get(id) {
-                return *side != self.pane_side;
-            }
-            self.pane_side == Side::Right
-                && self
-                    .panes
-                    .pane(Side::Left)
-                    .is_some_and(|left| visible_terminal(left) == id)
-        })
-    }
-
-    pub(crate) fn claim_terminal(self, id: &str) {
-        if self.panes.open.get_untracked() {
-            self.panes.terminals.update(|map| {
-                map.insert(id.to_owned(), self.pane_side);
-            });
-        }
-    }
-
-    pub(crate) fn terminal_visible_in_any_pane(self, id: &str) -> bool {
-        if visible_terminal(self) == id {
-            return true;
-        }
-        self.panes.open.get()
-            && self
-                .panes
-                .pane(self.pane_side.other())
-                .is_some_and(|other| visible_terminal(other) == id)
-    }
-
-    pub(crate) fn activate_terminal_owner(self, id: &str) -> bool {
-        if !self.terminal_in_other_pane(id) {
-            return false;
-        }
-        if let Some(owner) = self.panes.pane(self.pane_side.other()) {
-            owner.focus_pane();
-            owner.open_terminal(id.to_owned());
-        }
-        true
-    }
-}
-
-fn visible_terminal(ui: Ui) -> String {
-    match ui.page.get().as_str() {
-        "terminals" | "terminal" => ui.terminal_selection.get(),
-        "card" if ui.card_terminal_open.get() => ui.card_tab.get(),
-        _ => String::new(),
     }
 }
 
@@ -161,7 +103,6 @@ pub(crate) fn close(ui: Ui) {
     if let Some(right) = panes.pane(Side::Right) {
         right.terminal_selection.set(String::new());
         right.terminal_tabs.set(Vec::new());
-        right.card_terminal_open.set(false);
         right.navigate("chats");
     }
     panes.open.set(false);

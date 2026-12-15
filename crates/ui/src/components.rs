@@ -32,11 +32,6 @@ pub fn run_panel(ui: Ui, entry: TerminalEntry) -> impl IntoElement {
         .child(label(format!("@{} · {}", run.profile.id, run.state)))
         .child(muted(format!("{} · {}", run.stage, run.trigger)));
     panel = panel.child(read_text(run.instruction.clone()));
-    let current = crate::terminals::model::conversations(&ui.snapshot.get_untracked())
-        .into_iter()
-        .find(|r| {
-            r.card.id == run.card_id && r.agent().is_some_and(|a| a.profile.id == run.profile.id)
-        });
     let (card_active, is_deliver_agent, already_queued_for_merge) =
         ui.snapshot.with_untracked(|s| {
             let active = s.cards.iter().any(|c| c.id == run.card_id && c.active());
@@ -54,34 +49,7 @@ pub fn run_panel(ui: Ui, entry: TerminalEntry) -> impl IntoElement {
             )
         });
     let core_replaced = run.connection_state == "replaced";
-    let can_retry = (core_replaced || current.as_ref().is_none_or(crate::terminals::model::closed))
-        && card_active
-        && !already_queued_for_merge;
-    if let Some(row) = current {
-        if crate::terminals::model::binding(&row).is_some() {
-            let row_id = row.id.clone();
-            let card_id = run.card_id.clone();
-            panel = panel.child(action(
-                if row.id == id {
-                    "Open Terminal"
-                } else {
-                    "Open current conversation"
-                },
-                Variant::Secondary,
-                move |_| {
-                    ui.open_card_with_terminal(card_id.clone(), Some(row_id.clone()));
-                },
-            ));
-        } else if crate::terminals::model::can_resume(&row, &ui.runtimes.get_untracked()) {
-            let row_id = row.id.clone();
-            panel = panel.child(
-                action("Resume Agent", Variant::Secondary, move |_| {
-                    crate::terminals::navigation::resume(ui, &row_id)
-                })
-                .disabled(move || ui.is_method_pending("agent.open")),
-            );
-        }
-    }
+    let can_retry = card_active && !already_queued_for_merge;
     let output_id = id.clone();
     let host_id = ui.snapshot.with(|s| s.card_host(&run.card_id).to_owned());
     panel = panel

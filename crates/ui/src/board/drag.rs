@@ -218,9 +218,7 @@ impl BoardDrag {
     fn board_visible_reactive(self) -> bool {
         let page = self.ui.page.get();
         let on_board = matches!(page.as_str(), "board" | "card" | "new-card");
-        let full = self.ui.narrow.get()
-            || self.ui.card_standalone.get()
-            || (page == "card" && self.ui.card_terminal_open.get());
+        let full = self.ui.narrow.get() || self.ui.card_standalone.get();
         on_board && !full
     }
     fn board_visible(self) -> bool {

@@ -44,18 +44,12 @@ fn preferred_terminal_size_slot() -> &'static Mutex<Option<(u16, u16)>> {
     SIZE.get_or_init(Default::default)
 }
 
-/// Resolves which Card and/or Terminal the active window is currently viewing.
-/// Returns `None` when the window is inactive/blurred or on non-Card/non-Terminal pages.
-#[allow(clippy::too_many_arguments)]
+/// Resolves which Card the active window is currently viewing.
+/// Returns `None` when the window is inactive/blurred or on non-Card pages.
 pub fn resolve_presence(
     snapshot: &Snapshot,
     page: &str,
     card: &str,
-    card_terminal_open: bool,
-    card_tab: &str,
-    terminal_selection: &str,
-    narrow: bool,
-    terminal_sidebar: bool,
     active_window: bool,
 ) -> Option<PresenceTarget> {
     if !active_window {
@@ -67,25 +61,10 @@ pub fn resolve_presence(
             if cid.is_empty() {
                 return None;
             }
-            let tid = card_tab.trim();
             Some(PresenceTarget {
                 host_id: snapshot.card_host(cid).to_owned(),
                 card_id: Some(cid.to_owned()),
-                terminal_id: (card_terminal_open && !tid.is_empty()).then(|| tid.to_owned()),
-            })
-        }
-        "terminals" | "terminal" => {
-            if narrow && terminal_sidebar {
-                return None;
-            }
-            let tid = terminal_selection.trim();
-            if tid.is_empty() {
-                return None;
-            }
-            Some(PresenceTarget {
-                host_id: snapshot.terminal_host(tid).to_owned(),
-                card_id: None,
-                terminal_id: Some(tid.to_owned()),
+                terminal_id: None,
             })
         }
         _ => None,
@@ -165,14 +144,7 @@ struct FocusTarget {
 fn is_project_focused_page(page: &str) -> bool {
     matches!(
         page,
-        "board"
-            | "card"
-            | "new-card"
-            | "review"
-            | "github-repository"
-            | "overview"
-            | "terminals"
-            | "terminal"
+        "board" | "card" | "new-card" | "review" | "github-repository" | "overview"
     )
 }
 
@@ -272,16 +244,8 @@ pub fn init(ui: Ui) {
             }
             let page = pane.page.get();
             let card = pane.card.get();
-            let card_open = pane.card_terminal_open.get();
-            let card_tab = pane.card_tab.get();
-            let terminal = pane.terminal_selection.get();
-            let narrow = pane.narrow.get();
-            let sidebar = pane.terminal_sidebar.get();
-            pane.snapshot.with_untracked(|s| {
-                resolve_presence(
-                    s, &page, &card, card_open, &card_tab, &terminal, narrow, sidebar, true,
-                )
-            })
+            pane.snapshot
+                .with_untracked(|s| resolve_presence(s, &page, &card, true))
         };
         [target(ui), ui.other_visible_pane().and_then(target)]
     });
@@ -341,9 +305,9 @@ mod tests {
         s.entity_hosts.insert("card-1".into(), "remote-a".into());
         s.entity_hosts.insert("term-2".into(), "remote-b".into());
 
-        // Card open with split pane collapsed still protects the Card's managed terminals.
+        // Card open protects the Card's presence.
         assert_eq!(
-            resolve_presence(&s, "card", "card-1", false, "t1", "", false, false, true),
+            resolve_presence(&s, "card", "card-1", true),
             Some(PresenceTarget {
                 host_id: "remote-a".into(),
                 card_id: Some("card-1".into()),
@@ -351,42 +315,8 @@ mod tests {
             })
         );
 
-        // Card open with split pane expanded protects both Card and active split terminal.
-        assert_eq!(
-            resolve_presence(&s, "card", "card-1", true, "t1", "", false, false, true),
-            Some(PresenceTarget {
-                host_id: "remote-a".into(),
-                card_id: Some("card-1".into()),
-                terminal_id: Some("t1".into()),
-            })
-        );
-
-        // Terminals page protects the selected terminal on its owning host.
-        assert_eq!(
-            resolve_presence(&s, "terminals", "", false, "", "term-2", false, true, true),
-            Some(PresenceTarget {
-                host_id: "remote-b".into(),
-                card_id: None,
-                terminal_id: Some("term-2".into()),
-            })
-        );
-
-        // Narrow sidebar covering the terminal canvas drops terminal presence protection.
-        assert_eq!(
-            resolve_presence(&s, "terminals", "", false, "", "term-2", true, true, true),
-            None
-        );
-
         // Board page or blurred/inactive window releases presence protection.
-        assert_eq!(
-            resolve_presence(
-                &s, "board", "card-1", true, "t1", "term-2", false, false, true
-            ),
-            None
-        );
-        assert_eq!(
-            resolve_presence(&s, "card", "card-1", true, "t1", "", false, false, false),
-            None
-        );
+        assert_eq!(resolve_presence(&s, "board", "card-1", true), None);
+        assert_eq!(resolve_presence(&s, "card", "card-1", false), None);
     }
 }

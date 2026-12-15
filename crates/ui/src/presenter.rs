@@ -105,8 +105,6 @@ pub struct Location {
     pub standalone: bool,
     pub terminal_card: String,
     #[serde(default)]
-    pub card_terminal_open: bool,
-    #[serde(default)]
     pub card_tab: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository: Option<crate::review::RepositoryLocation>,
@@ -239,8 +237,6 @@ pub struct Ui {
     pub overview_closed: Signal<bool>,
     pub overview_idle: Signal<bool>,
     pub terminal_recent: Stored<BTreeMap<String, String>>,
-    #[cfg(not(target_arch = "wasm32"))]
-    pub terminal_pending_open: Signal<Option<crate::terminals::navigation::PendingOpen>>,
     pub card_event: Signal<Option<u64>>,
     pub editing_comment: Signal<Option<String>>,
     pub deleting_comment: Signal<Option<String>>,
@@ -285,8 +281,6 @@ pub struct Ui {
     pub output: Signal<String>,
     pub output_observed_at: Signal<Option<u64>>,
     pub output_request: Signal<u64>,
-    pub(crate) saved_outputs: Signal<BTreeMap<(String, String), (u64, SavedOutput)>>,
-    pub(crate) saved_output_generation: Stored<u64>,
     pub review: Signal<Option<ReviewPreview>>,
     pub review_request: Signal<u64>,
     /// Card header quick merge awaiting confirmation of a preview warning.
@@ -301,7 +295,6 @@ pub struct Ui {
     pub focused_card: Signal<bool>,
     pub board_width: Signal<f32>,
     pub focus_width: Signal<f32>,
-    pub card_terminal_open: Signal<bool>,
     pub card_terminal_width: Signal<f32>,
     pub card_terminal_focused: Signal<bool>,
     pub worktree_modal: Signal<Option<String>>,
@@ -661,9 +654,6 @@ impl Ui {
     pub(crate) fn navigation_project(self) -> Option<String> {
         let project = match self.page.get_untracked().as_str() {
             "card" => untracked(|| self.current_card()).map(|c| c.project_id),
-            #[cfg(not(target_arch = "wasm32"))]
-            "terminals" => untracked(|| crate::terminals::current(self))
-                .and_then(|e| e.card.map(|c| c.project_id).or(e.project_id)),
             _ => None,
         };
         project.filter(|id| {
@@ -691,17 +681,6 @@ impl Ui {
             self.card_standalone.set(false);
             if dest != "review" {
                 self.review_state.repository_picker.set(false);
-            }
-            if dest == "terminals" {
-                self.terminal_focus.update(|v| *v += 1);
-                self.terminal_card_context.set(String::new());
-                #[cfg(not(target_arch = "wasm32"))]
-                crate::terminals::restore_selection(self);
-                if self.narrow.get_untracked()
-                    && !self.terminal_selection.get_untracked().is_empty()
-                {
-                    self.terminal_sidebar.set(false);
-                }
             }
             self.clear_output();
             self.review_request
@@ -799,7 +778,6 @@ impl Ui {
             self.editing_comment.set(None);
             self.deleting_comment.set(None);
             self.card_tab.set(String::new());
-            self.card_terminal_open.set(false);
             self.card_terminal_focused.set(false);
             self.card.set(String::new());
             self.card_standalone.set(false);
@@ -1032,8 +1010,6 @@ impl Ui {
             #[cfg(not(target_arch = "wasm32"))]
             dwell: stored(Default::default()),
             activity_flush_seq: signal(0),
-            #[cfg(not(target_arch = "wasm32"))]
-            terminal_pending_open: signal(None),
             card_event: signal(None),
             editing_comment: signal(None),
             deleting_comment: signal(None),
@@ -1089,8 +1065,6 @@ impl Ui {
             output: signal(String::new()),
             output_observed_at: signal(None),
             output_request: signal(0),
-            saved_outputs: signal(BTreeMap::new()),
-            saved_output_generation: stored(0),
             review: signal(None),
             review_request: signal(0),
             quick_merge: signal(None),
@@ -1103,7 +1077,6 @@ impl Ui {
             focused_card: signal(false),
             board_width: signal(700.0),
             focus_width: signal(420.0),
-            card_terminal_open: signal(false),
             card_terminal_width: signal(520.0),
             card_terminal_focused: signal(false),
             worktree_modal: signal(None),
@@ -1181,7 +1154,6 @@ impl Ui {
             terminal_sidebar: signal(false),
             terminal_folds: signal(BTreeSet::new()),
             terminal_width: signal(230.),
-            terminal_pending_open: signal(None),
             terminal_card_context: signal(String::new()),
             card_standalone: signal(false),
             card_tab: signal(String::new()),
@@ -1199,8 +1171,6 @@ impl Ui {
             output: signal(String::new()),
             output_observed_at: signal(None),
             output_request: signal(0),
-            saved_outputs: signal(BTreeMap::new()),
-            saved_output_generation: stored(0),
             review: signal(None),
             review_request: signal(0),
             quick_merge: signal(None),
@@ -1212,7 +1182,6 @@ impl Ui {
             focused_card: signal(false),
             board_width: signal(700.),
             focus_width: signal(420.),
-            card_terminal_open: signal(false),
             card_terminal_width: signal(520.),
             card_terminal_focused: signal(false),
             runtimes: signal(self.runtimes.get_untracked()),
@@ -1236,13 +1205,7 @@ impl Ui {
             project: self.project.get_untracked(),
             card: self.card.get_untracked(),
             request: self.request.get_untracked(),
-            terminal: if self.page.get_untracked() == "terminals" {
-                self.terminal_selection.get_untracked()
-            } else {
-                String::new()
-            },
-            card_terminal_open: self.page.get_untracked() == "card"
-                && self.card_terminal_open.get_untracked(),
+            terminal: String::new(),
             card_tab: if self.page.get_untracked() == "card" {
                 self.card_tab.get_untracked()
             } else {
@@ -1254,11 +1217,7 @@ impl Ui {
                 None
             },
             standalone: self.card_standalone.get_untracked(),
-            terminal_card: if self.page.get_untracked() == "terminals" {
-                self.terminal_card_context.get_untracked()
-            } else {
-                String::new()
-            },
+            terminal_card: String::new(),
         }
     }
     pub fn apply_hosts(self, summaries: Vec<HostSummary>) {
@@ -1276,82 +1235,6 @@ impl Ui {
             }
         }
         self.hosts.set(summaries);
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn open_terminal(self, conversation: String) {
-        self.open_terminal_internal(conversation, true);
-    }
-    /// Activates a Terminal in the current WorktreeScope without unfolding a collapsed Scope header.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn select_terminal_in_scope(self, conversation: String) {
-        self.open_terminal_internal(conversation, false);
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    fn open_terminal_internal(self, conversation: String, reveal_scope: bool) {
-        if self
-            .closing_terminals
-            .with_untracked(|c| c.contains(&conversation))
-        {
-            return;
-        }
-        let Some(entry) = self
-            .terminal_entries
-            .with_untracked(|rows| rows.iter().find(|e| e.saved.id == conversation).cloned())
-        else {
-            self.operation_error
-                .set("This Terminal is no longer available".into());
-            return;
-        };
-        if !entry.listed() || entry.agent.is_some() && entry.binding().is_none() {
-            #[cfg(not(target_arch = "wasm32"))]
-            if let Some(row) = entry.agent {
-                crate::terminals::navigation::history(self, &row);
-            } else {
-                self.operation_error.set("This Terminal has ended".into());
-            }
-            return;
-        }
-        if self.activate_terminal_owner(&conversation) {
-            return;
-        }
-        self.claim_terminal(&conversation);
-        if let Some(card) = &entry.card {
-            self.terminal_recent.with(|recent| {
-                recent.insert(card.id.clone(), conversation.clone());
-            });
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let scope_key = self.snapshot.with_untracked(|s| {
-                crate::terminals::worktrees::entry_scope(s, &entry).recent_key()
-            });
-            self.terminal_recent.with(|recent| {
-                recent.insert(scope_key, conversation.clone());
-            });
-        }
-        batch(|| {
-            self.card_standalone.set(false);
-            self.clear_output();
-            self.review_request
-                .set(self.review_request.get_untracked() + 1);
-            self.terminal_details.set(false);
-            self.terminal_focus.update(|v| *v += 1);
-            self.terminal_tabs.update(|tabs| {
-                if !tabs.contains(&conversation) {
-                    tabs.push(conversation.clone());
-                }
-            });
-            self.terminal_selection.set(conversation.clone());
-            #[cfg(not(target_arch = "wasm32"))]
-            if reveal_scope {
-                crate::terminals::reveal(self, &conversation);
-            } else {
-                crate::terminals::reveal_project(self, &conversation);
-            }
-            #[cfg(target_arch = "wasm32")]
-            let _ = reveal_scope;
-            self.page.set("terminals".into());
-        });
     }
     pub(crate) fn restore_active_surface_focus(self) {
         #[cfg(not(target_arch = "wasm32"))]
@@ -1372,23 +1255,12 @@ impl Ui {
             "card" | "new" => {
                 focused.editor_focus.update(|n| *n = n.wrapping_add(1));
             }
-            "terminals" => {
-                focused.terminal_focus.update(|n| *n = n.wrapping_add(1));
-            }
             _ => {}
         }
     }
     pub fn terminal_card(self, card: String, terminal: Option<String>) {
-        #[cfg(not(target_arch = "wasm32"))]
-        let target_terminal = terminal.or_else(|| {
-            untracked(|| crate::terminals::current(self))
-                .filter(|e| e.card.as_ref().is_some_and(|c| c.id == card))
-                .map(|e| e.saved.id)
-        });
-        #[cfg(target_arch = "wasm32")]
-        let target_terminal = terminal;
         batch(move || {
-            self.open_card_with_terminal(card, target_terminal);
+            self.open_card_with_terminal(card, terminal);
             self.card_standalone.set(true);
         });
     }
@@ -1594,7 +1466,7 @@ impl Ui {
             self.card_standalone.set(
                 matches!(
                     self.page.get_untracked().as_str(),
-                    "terminals" | "overview" | "inbox" | "insights"
+                    "overview" | "inbox" | "insights"
                 ) || self.card_standalone.get_untracked()
                     && matches!(self.page.get_untracked().as_str(), "card" | "review"),
             );
@@ -1605,7 +1477,6 @@ impl Ui {
                 self.project.set(project);
             }
             self.card_tab.set(default_tab);
-            self.card_terminal_open.set(false);
             self.card.set(id);
             self.expanded.set(false);
             self.focused_card.set(false);
@@ -1965,10 +1836,10 @@ impl Ui {
                     self.card_tab.set(conv.clone());
                 }
             }
-            if !self.card_tab.get_untracked().is_empty() {
-                self.card_terminal_open.set(true);
-                self.card_terminal_focused.set(true);
-                self.terminal_focus.update(|v| *v += 1);
+            let tab = self.card_tab.get_untracked();
+            if !tab.is_empty() {
+                #[cfg(not(target_arch = "wasm32"))]
+                crate::terminals::open_shell_in_workbench(self, tab);
                 true
             } else {
                 false
@@ -2482,7 +2353,7 @@ pub fn dispatch_complete(
                         && let Ok(terminal) = serde_json::from_value(value.clone())
                         && let Some(hint) = ui.snapshot.with_untracked(|s| {
                             ui.terminal_entries.with_untracked(|rows| {
-                                crate::terminals::creation::location_hint(
+                                crate::terminals::location_hint(
                                     s,
                                     rows,
                                     params,
@@ -2912,52 +2783,6 @@ pub fn assign_card(ui: Ui, card_id: &str, assignee: Option<&str>) {
         },
     );
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum SavedOutput {
-    Loading,
-    Ready(String),
-    Error(String),
-}
-
-pub(crate) fn load_saved_output(ui: Ui, key: (String, String)) {
-    const MAX_SAVED_OUTPUTS: usize = 16;
-    if !ui.has_rpc_dispatcher() {
-        return;
-    }
-    // A read can outlive eviction or close, so generations must survive key removal.
-    let generation = ui.saved_output_generation.get().wrapping_add(1);
-    ui.saved_output_generation.replace(generation);
-    ui.saved_outputs.update(|outputs| {
-        outputs.insert(key.clone(), (generation, SavedOutput::Loading));
-        if outputs.len() > MAX_SAVED_OUTPUTS
-            && let Some((oldest, _)) = outputs.values().min_by_key(|(generation, _)| *generation)
-        {
-            let oldest = *oldest;
-            outputs.retain(|_, (generation, _)| *generation != oldest);
-        }
-    });
-    let params = json!({"host_id": key.0, "terminal_id": key.1});
-    ui.spawn(async move {
-        let result = ui.call_pane_rpc("execution.output", params).await;
-        let output = match result {
-            Ok(value) => SavedOutput::Ready(
-                value["body"]
-                    .as_str()
-                    .or_else(|| value["text"].as_str())
-                    .map_or_else(|| value.to_string(), str::to_owned),
-            ),
-            Err(error) => SavedOutput::Error(format!("Unable to load: {error:#}")),
-        };
-        ui.saved_outputs.update(|outputs| {
-            if let Some((current, state)) = outputs.get_mut(&key)
-                && *current == generation
-            {
-                *state = output;
-            }
-        });
-    });
-}
-
 pub fn load_text(ui: Ui, method: &'static str, params: Value) {
     let generation = ui.output_request.get_untracked() + 1;
     ui.output_request.set(generation);

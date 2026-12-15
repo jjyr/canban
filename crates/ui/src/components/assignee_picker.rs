@@ -774,7 +774,7 @@ pub fn card_header_assignee_picker(ui: Ui) -> impl IntoElement {
                                 )
                                 .on_press(move |_: &()| {
                                     close();
-                                    crate::terminals::open_card_agent(ui, &cid, Some(&aid));
+                                    crate::terminals::open_card_quick(ui, &cid);
                                 }),
                         )
                         .into_element(),

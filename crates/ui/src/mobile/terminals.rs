@@ -10,13 +10,7 @@ use super::{
     },
     mobile_hosts,
 };
-use crate::{
-    presenter::*,
-    terminals::{
-        Entry,
-        labels::{StatusMarkKind, render_status_mark, sidebar_status_spec, status_mark_kind},
-    },
-};
+use crate::{presenter::*, terminals::Entry};
 use canban_terminal::{FocusRequest, LiveBinding, TerminalView};
 use canban_types::ManagedTerminalKind;
 use canban_ui_kit::{pull_refresh_scroll, tokens::*, *};
@@ -27,6 +21,148 @@ use nsh_core::{
     prelude::*,
 };
 use serde_json::json;
+use std::borrow::Cow;
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusMarkKind {
+    LiveWorking,
+    CommandRunning,
+    MutedDot,
+    BlockedShield,
+    BlockedHelp,
+    AttentionInfo,
+    DoneCheck,
+    ErrorTriangle,
+}
+
+#[allow(dead_code)]
+fn status_mark_kind(e: &Entry) -> Option<StatusMarkKind> {
+    use canban_types::HerdrStatus;
+    match e.herdr_status() {
+        HerdrStatus::Ended => None,
+        HerdrStatus::PlainShell => match e.saved.shell_command() {
+            Some(cmd) => match cmd.exit_code {
+                None => Some(StatusMarkKind::CommandRunning),
+                Some(0) => Some(StatusMarkKind::DoneCheck),
+                Some(_) => Some(StatusMarkKind::ErrorTriangle),
+            },
+            None => None,
+        },
+        HerdrStatus::Working => Some(StatusMarkKind::LiveWorking),
+        HerdrStatus::Starting | HerdrStatus::Queued | HerdrStatus::Closing => {
+            Some(StatusMarkKind::MutedDot)
+        }
+        HerdrStatus::Blocked => match e.runtime_wait().map(|w| w.kind.as_str()) {
+            Some("permission" | "approval" | "command" | "tool" | "bash" | "file") => {
+                Some(StatusMarkKind::BlockedShield)
+            }
+            _ => Some(StatusMarkKind::BlockedHelp),
+        },
+        HerdrStatus::Done => {
+            if e.needs_attention() {
+                Some(StatusMarkKind::AttentionInfo)
+            } else {
+                Some(StatusMarkKind::DoneCheck)
+            }
+        }
+        HerdrStatus::Idle => {
+            if e.needs_attention() {
+                Some(StatusMarkKind::AttentionInfo)
+            } else {
+                Some(StatusMarkKind::MutedDot)
+            }
+        }
+        HerdrStatus::Error | HerdrStatus::Disconnected => Some(StatusMarkKind::ErrorTriangle),
+    }
+}
+
+#[allow(dead_code)]
+fn render_status_mark(kind: StatusMarkKind) -> AnyElement {
+    match kind {
+        StatusMarkKind::LiveWorking => live_dot(ACCENT).into_element(),
+        StatusMarkKind::CommandRunning => status_dot(ACCENT).into_element(),
+        StatusMarkKind::MutedDot => view()
+            .w(px(6.))
+            .h(px(6.))
+            .rounded_full()
+            .bg(MUTED)
+            .flex_shrink_0()
+            .pointer_events(PointerEvents::None)
+            .into_element(),
+        StatusMarkKind::BlockedShield => icon_tinted(Icon::ShieldAlert, ATTENTION)
+            .w(px(13.))
+            .h(px(13.))
+            .flex_shrink_0()
+            .into_element(),
+        StatusMarkKind::BlockedHelp => icon_tinted(Icon::CircleHelp, ATTENTION)
+            .w(px(13.))
+            .h(px(13.))
+            .flex_shrink_0()
+            .into_element(),
+        StatusMarkKind::AttentionInfo => icon_tinted(Icon::Info, ATTENTION)
+            .w(px(13.))
+            .h(px(13.))
+            .flex_shrink_0()
+            .into_element(),
+        StatusMarkKind::DoneCheck => icon_tinted(Icon::Check, SUCCESS)
+            .w(px(13.))
+            .h(px(13.))
+            .flex_shrink_0()
+            .into_element(),
+        StatusMarkKind::ErrorTriangle => icon_tinted(Icon::TriangleAlert, DANGER)
+            .w(px(13.))
+            .h(px(13.))
+            .flex_shrink_0()
+            .into_element(),
+    }
+}
+
+#[allow(dead_code)]
+fn sidebar_status_spec(e: &Entry) -> Option<(Cow<'static, str>, ThemeColor)> {
+    use canban_types::HerdrStatus;
+    let st = e.herdr_status();
+    let (word, color): (Cow<'static, str>, ThemeColor) = match st {
+        HerdrStatus::Ended => return None,
+        HerdrStatus::PlainShell => {
+            let cmd = e.saved.shell_command()?;
+            match cmd.exit_code {
+                None => {
+                    let text = if cmd.label.is_empty() {
+                        Cow::Borrowed("Running")
+                    } else {
+                        Cow::Owned(cmd.label.clone())
+                    };
+                    (text, MUTED)
+                }
+                Some(0) => (Cow::Borrowed(""), SUCCESS),
+                Some(code) => (Cow::Owned(format!("exit {code}")), DANGER),
+            }
+        }
+        HerdrStatus::Working => (Cow::Borrowed("Working"), ACCENT),
+        HerdrStatus::Starting => (Cow::Borrowed("Starting"), MUTED),
+        HerdrStatus::Queued => (Cow::Borrowed("Queued"), MUTED),
+        HerdrStatus::Closing => (Cow::Borrowed("Closing"), MUTED),
+        HerdrStatus::Blocked => (Cow::Borrowed("Blocked"), ATTENTION),
+        HerdrStatus::Done => {
+            if e.needs_attention() {
+                (Cow::Borrowed("Needs you"), ATTENTION)
+            } else {
+                (Cow::Borrowed("Done"), SUCCESS)
+            }
+        }
+        HerdrStatus::Idle => {
+            if e.needs_attention() {
+                (Cow::Borrowed("Needs you"), ATTENTION)
+            } else {
+                (Cow::Borrowed("Idle"), MUTED)
+            }
+        }
+        HerdrStatus::Error => (Cow::Borrowed("Error"), DANGER),
+        HerdrStatus::Disconnected => (Cow::Borrowed("Offline"), DANGER),
+    };
+    Some((word, color))
+}
 
 #[allow(dead_code)]
 #[derive(Clone, PartialEq)]

@@ -33,12 +33,6 @@ pub fn host(ui: Ui) -> String {
     if !pinned.is_empty() {
         return pinned;
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    if ui.page.get() == "terminals"
-        && let Some(e) = crate::terminals::current(ui)
-    {
-        return e.host_id;
-    }
     ui.active_project_host()
 }
 pub fn init(ui: Ui) {

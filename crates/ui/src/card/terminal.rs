@@ -29,10 +29,7 @@ pub fn toggle(ui: Ui) {
     if ui.files.sidebar_open.get_untracked()
         && ui.files.workbench_tab.get_untracked() == crate::files::sidebar::WorkbenchTab::Shell
     {
-        batch(|| {
-            ui.card_terminal_open.set(false);
-            ui.card_terminal_focused.set(false);
-        });
+        ui.card_terminal_focused.set(false);
         crate::files::sidebar::close(ui);
         return;
     }
@@ -53,7 +50,6 @@ pub fn toggle(ui: Ui) {
     if let Some(id) = existing_shell {
         batch(|| {
             ui.files.shell_terminal_id.set(id);
-            ui.card_terminal_open.set(false);
             ui.card_terminal_focused.set(false);
         });
         crate::files::sidebar::open_tab(ui, crate::files::sidebar::WorkbenchTab::Shell);
@@ -64,10 +60,7 @@ pub fn toggle(ui: Ui) {
             .set("Restore this Card before opening a shell.".into());
         return;
     }
-    batch(|| {
-        ui.card_terminal_open.set(false);
-        ui.card_terminal_focused.set(false);
-    });
+    ui.card_terminal_focused.set(false);
     crate::files::sidebar::open_tab(ui, crate::files::sidebar::WorkbenchTab::Shell);
     crate::files::sidebar::create_auxiliary_shell(ui);
 }
@@ -93,9 +86,6 @@ pub fn pop_out(ui: Ui) {
     if let Some(id) = existing_shell {
         ui.files.shell_terminal_id.set(id);
     }
-    batch(|| {
-        ui.card_terminal_open.set(false);
-        ui.card_terminal_focused.set(false);
-    });
+    ui.card_terminal_focused.set(false);
     crate::files::sidebar::open_tab(ui, crate::files::sidebar::WorkbenchTab::Shell);
 }

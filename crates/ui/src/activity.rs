@@ -249,45 +249,10 @@ fn current_dwell_key(
     ui: Ui,
     page: &str,
     card: &str,
-    terminal_sel: &str,
+    _terminal_sel: &str,
     project: &str,
 ) -> Option<DwellKey> {
-    let terminal_card = ui.terminal_card_context.get_untracked();
     ui.snapshot.with_untracked(|s| match page {
-        "terminals" | "terminal" => {
-            let terminal_id = non_empty(terminal_sel);
-            if terminal_id
-                .as_deref()
-                .is_some_and(|tid| is_automated_terminal(s, tid))
-            {
-                return None;
-            }
-            let entry = terminal_id
-                .as_deref()
-                .and_then(|tid| s.terminals.iter().find(|t| t.id == tid));
-            let project_id = entry
-                .and_then(|t| s.terminal_project_id(t).map(str::to_owned))
-                .or_else(|| non_empty(project));
-            let card_id = entry
-                .and_then(|t| t.agent.as_ref().map(|a| a.card_id.clone()))
-                .or_else(|| non_empty(&terminal_card))
-                .or_else(|| {
-                    terminal_id.as_deref().and_then(|tid| {
-                        s.terminal_contexts
-                            .iter()
-                            .find(|c| c.terminal_id == tid)
-                            .and_then(|c| c.card_id.clone())
-                    })
-                })
-                .or_else(|| entry.and_then(|t| t.origin_card_id.clone()));
-            Some(DwellKey {
-                lane: DwellLane::Terminal,
-                page: "terminals".into(),
-                project_id,
-                card_id,
-                terminal_id,
-            })
-        }
         "card" | "review" => {
             let card_id = non_empty(card);
             let project_id = card_id

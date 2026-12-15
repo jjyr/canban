@@ -626,7 +626,6 @@ pub fn after_archive(ui: Ui, archived_project_id: &str) {
         ui.review.set(None);
         ui.card.set(String::new());
         ui.card_standalone.set(false);
-        ui.card_terminal_open.set(false);
         ui.card_terminal_focused.set(false);
         ui.new_draft.set(String::new());
         ui.clear_output();
@@ -730,11 +729,15 @@ pub fn archive_confirm_modal(ui: Ui) -> impl IntoElement {
                                         ))
                                         .child(
                                             view().flex_row().justify_end().child(compact_action(
-                                                "Open Terminals",
+                                                "Open Shell",
                                                 Variant::Secondary,
                                                 move |_| {
                                                     ui.project_archive_confirm.set(None);
-                                                    ui.navigate("terminals");
+                                                    #[cfg(not(target_arch = "wasm32"))]
+                                                    crate::files::sidebar::open_tab(
+                                                        ui,
+                                                        crate::files::sidebar::WorkbenchTab::Shell,
+                                                    );
                                                 },
                                             )),
                                         )

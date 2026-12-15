@@ -516,7 +516,7 @@ pub fn edit_agent(ui: Ui) {
                 if let Some(id) = value["terminal_id"].as_str() {
                     state.agent.set(false);
                     state.history_open.set(false);
-                    ui.open_terminal(id.into());
+                    crate::terminals::open_shell_in_workbench(ui, id.into());
                 }
             }
             Err(error) => {
@@ -552,7 +552,7 @@ fn launch(ui: Ui, fresh: bool) {
                 if let Some(id) = value["terminal_id"].as_str() {
                     state.agent.set(false);
                     state.history_open.set(false);
-                    ui.open_terminal(id.into());
+                    crate::terminals::open_shell_in_workbench(ui, id.into());
                 }
             }
             Err(error) => {

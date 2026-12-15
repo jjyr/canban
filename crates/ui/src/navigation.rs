@@ -37,7 +37,6 @@ impl History {
     pub fn checkpoint(&mut self, route: Location) {
         let same_route = self.entries.get(self.index).is_some_and(|current| {
             let mut current = current.clone();
-            current.card_terminal_open = route.card_terminal_open;
             current.card_tab = route.card_tab.clone();
             current == route
         });
@@ -125,32 +124,6 @@ pub fn go(ui: Ui, forward: bool) {
     let Some(mut target) = history.step(forward) else {
         return;
     };
-    if target.page == "terminals" && !target.terminal.is_empty() {
-        let entry = crate::terminals::entries(&ui.snapshot.get_untracked())
-            .into_iter()
-            .find(|e| e.saved.id == target.terminal);
-        if let Some(entry) = entry {
-            if entry.listed() {
-                if entry.saved.agent.is_none() {
-                    ui.files.shell_terminal_id.set(entry.saved.id);
-                    crate::files::sidebar::open_tab(ui, crate::files::sidebar::WorkbenchTab::Shell);
-                }
-            } else {
-                target.terminal.clear();
-                if let Some(card) = entry.card {
-                    target.page = "card".into();
-                    target.project = card.project_id;
-                    target.card = card.id;
-                    target.standalone = true;
-                }
-            }
-        } else {
-            target.terminal.clear();
-        }
-    }
-    if target.page == "terminals" && ui.terminal_in_other_pane(&target.terminal) {
-        target.terminal.clear();
-    }
     if target.page == "card"
         && !ui
             .snapshot
@@ -173,7 +146,6 @@ pub fn go(ui: Ui, forward: bool) {
         target.page = "board".into();
         target.new_draft.clear();
     }
-    let returning_from_compare = ui.page.get_untracked() == "review" && target.page == "card";
     let repository_changed = ui.review_state.repository.get_untracked() != target.repository;
     let restore_git = target.page == "review" && target.card.is_empty() && repository_changed;
     history.entries[history.index] = target.clone();
@@ -221,24 +193,12 @@ pub fn go(ui: Ui, forward: bool) {
         } else {
             default_card_tab
         };
-        ui.card_terminal_open
-            .set(returning_from_compare && target.card_terminal_open && !restored_tab.is_empty());
         ui.card_tab.set(restored_tab);
         ui.card_terminal_focused.set(false);
         ui.card.set(target.card);
         ui.request.set(target.request);
         ui.card_standalone.set(target.standalone);
         ui.terminal_card_context.set(target.terminal_card);
-        if target.page == "terminals" && !target.terminal.is_empty() {
-            let id = target.terminal.clone();
-            ui.terminal_tabs.update(|tabs| {
-                if !tabs.contains(&id) {
-                    tabs.push(id.clone());
-                }
-            });
-            ui.terminal_sidebar.set(!ui.narrow.get_untracked());
-            crate::terminals::reveal(ui, &id);
-        }
         ui.terminal_selection.set(target.terminal);
         ui.page.set(target.page);
         ui.terminal_focus.update(|n| *n += 1);
@@ -275,7 +235,6 @@ mod tests {
             card: String::new(),
             request: String::new(),
             terminal: String::new(),
-            card_terminal_open: false,
             card_tab: String::new(),
             repository: None,
             standalone: false,
@@ -300,7 +259,6 @@ mod tests {
         h.visit(route("board"));
         let mut card = route("card");
         card.card = "c1".into();
-        card.card_terminal_open = true;
         h.checkpoint(card.clone());
         h.checkpoint(route("review"));
         assert_eq!(h.step(false), Some(card));
@@ -312,7 +270,6 @@ mod tests {
         let mut card = route("card");
         card.card = "c1".into();
         h.visit(card.clone());
-        card.card_terminal_open = true;
         card.card_tab = "c1:developer".into();
         h.checkpoint(card.clone());
         h.checkpoint(route("review"));

@@ -2892,11 +2892,6 @@ fn workbench_shell(ui: Ui) -> impl IntoElement {
         if id.is_empty() {
             return None;
         }
-        // Single active PTY ownership: yield the Workbench binding if any visible main pane
-        // is already displaying this terminal.
-        if ui.terminal_visible_in_any_pane(&id) {
-            return None;
-        }
         ui.terminal_entries
             .with(|rows| rows.iter().find(|e| e.saved.id == id).cloned())
     });

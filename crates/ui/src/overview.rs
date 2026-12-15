@@ -795,7 +795,7 @@ fn render_pulse_urgent_standalone(ui: Ui, row: PreparedStandaloneRow) -> impl In
                     if let Some(cid) = &card_dest {
                         ui.open_card_with_terminal(cid.clone(), Some(tid_press.clone()));
                     } else {
-                        ui.open_terminal(tid_press.clone());
+                        crate::terminals::open_shell_in_workbench(ui, tid_press.clone());
                     }
                 })
                 .child(tone_icon_badge(
@@ -874,39 +874,24 @@ pub fn show_card_attention(ui: Ui, card: &str) {
     }
 }
 
-fn runtime_blocked_with_terminal(row: &OverviewRow) -> bool {
-    row.reasons.iter().any(|r| r.source == "runtime")
-        && row.agent().map(|a| a.runtime_status()) == Some("blocked")
-        && crate::terminals::model::binding(row).is_some()
-}
-
 fn activate(ui: Ui, row: &OverviewRow) {
     ui.overview_selection.set(row.id.clone());
     close(ui);
-    if runtime_blocked_with_terminal(row) {
-        ui.open_card_with_terminal(row.card.id.clone(), Some(row.id.clone()));
-    } else if row.reasons.iter().any(|r| r.source == "review") {
+    if row.reasons.iter().any(|r| r.source == "review") {
         destination(ui, row, true);
     } else if row.reasons.iter().any(|r| r.source != "runtime") {
         destination(ui, row, false);
-    } else if crate::terminals::model::binding(row).is_some() {
-        ui.open_card_with_terminal(row.card.id.clone(), Some(row.id.clone()));
     } else {
-        crate::terminals::navigation::history(ui, row);
+        ui.open_card(row.card.id.clone());
+        if let Some(t) = &row.terminal {
+            ui.request.set(t.id.clone());
+        }
     }
 }
 
 fn primary(row: &OverviewRow) -> &'static str {
-    if runtime_blocked_with_terminal(row) {
-        "Card & Terminal →"
-    } else if row.reasons.iter().any(|r| r.source == "review") {
+    if row.reasons.iter().any(|r| r.source == "review") {
         "Review →"
-    } else if row.reasons.iter().any(|r| r.source != "runtime") {
-        "Card →"
-    } else if crate::terminals::model::binding(row).is_some() {
-        "Card & Terminal →"
-    } else if crate::terminals::model::closed(row) {
-        "History →"
     } else {
         "Card →"
     }
@@ -1950,7 +1935,7 @@ fn prepare_overview_row(
     s: &canban_types::Snapshot,
     idx: &crate::index::SnapshotIndex,
     counts: &std::collections::BTreeMap<String, canban_notifications::ReminderCount>,
-    profiles: &[canban_types::RuntimeConfig],
+    _profiles: &[canban_types::RuntimeConfig],
     row: OverviewRow,
     show_project: bool,
 ) -> PreparedOverviewRow {
@@ -1964,9 +1949,9 @@ fn prepare_overview_row(
         .and_then(|a| a.lifecycle.waiting.as_ref().map(|w| w.since));
     let unread = counts.get(&row.card.id).map(|c| c.unread).unwrap_or(0);
     let primary_label = primary(&row);
-    let is_runtime_blocked = runtime_blocked_with_terminal(&row);
+    let is_runtime_blocked = false;
     let has_non_runtime_reason = row.reasons.iter().any(|r| r.source != "runtime");
-    let has_binding = crate::terminals::model::binding(&row).is_some();
+    let has_binding = false;
     let pr_view = crate::components::pr_status::from_card(s, idx, &row.card);
     let checks_url = pr_view.as_ref().and_then(|pv| {
         (pv.normalized_ci_state() == Some("failure"))
@@ -1987,7 +1972,7 @@ fn prepare_overview_row(
     } else {
         None
     };
-    let can_resume = crate::terminals::model::can_resume(&row, profiles);
+    let can_resume = false;
     PreparedOverviewRow {
         row: normalize_overview_row(row),
         event,
@@ -2288,11 +2273,14 @@ fn activity_panel(
                         let mut sec = section_group(group).count(count).tone(tone);
                         if group == "Running" {
                             sec = sec.trailing(compact_action(
-                                "Terminals ↗",
+                                "Shell ↗",
                                 Variant::Quiet,
                                 move |_| {
                                     close(ui);
-                                    ui.navigate("terminals");
+                                    crate::files::sidebar::open_tab(
+                                        ui,
+                                        crate::files::sidebar::WorkbenchTab::Shell,
+                                    );
                                 },
                             ));
                         }
@@ -2510,7 +2498,7 @@ fn render_standalone_row(ui: Ui, row: PreparedStandaloneRow) -> impl IntoElement
                             if let Some(cid) = &card_dest {
                                 ui.open_card_with_terminal(cid.clone(), Some(id.clone()));
                             } else {
-                                ui.open_terminal(id.clone());
+                                crate::terminals::open_shell_in_workbench(ui, id.clone());
                             }
                         })
                         .child(tone_icon_badge(event.icon, event.tone, event.live))
@@ -2545,7 +2533,7 @@ fn render_standalone_row(ui: Ui, row: PreparedStandaloneRow) -> impl IntoElement
                 if let Some(cid) = &card_dest_btn {
                     ui.open_card_with_terminal(cid.clone(), Some(id_btn.clone()));
                 } else {
-                    ui.open_terminal(id_btn.clone());
+                    crate::terminals::open_shell_in_workbench(ui, id_btn.clone());
                 }
             },
         ))
@@ -2663,19 +2651,7 @@ fn render_prepared_overview_row(
             .disabled(move || crate::card::quick_merge_busy(ui)),
         );
     }
-    if can_resume {
-        let id = row.id.clone();
-        actions = actions.child(
-            compact_action("Resume Agent", Variant::Quiet, move |_| {
-                ui.overview_selection.set(id.clone());
-                close(ui);
-                crate::terminals::navigation::resume(ui, &id)
-            })
-            .disabled(move || {
-                ui.is_method_pending("agent.open") || ui.is_method_pending("terminal.create")
-            }),
-        );
-    }
+    let _ = can_resume;
     if !is_runtime_blocked && has_non_runtime_reason && has_binding {
         let id = row.id.clone();
         let cid = row.card.id.clone();

@@ -126,47 +126,18 @@ fn terminal_button(ui: Ui) -> View {
             crate::terminals::card_live_entries_for_ui(ui, &cid)
         };
         let tint = crate::components::card_terminal_icon_tint(&live, selected.get());
-        let card = ui.current_card();
-        let assignee = card.as_ref().and_then(|c| c.assignee.clone());
-        if !live.is_empty() {
-            let active_prof = crate::card::terminal::select_entry_for_card(ui, &cid)
-                .and_then(|e| e.profile().map(str::to_owned))
-                .or_else(|| live.iter().find_map(|e| e.profile().map(str::to_owned)));
-            let tip = match active_prof {
-                Some(p) => format!(
-                    "Toggle Terminal · @{p} · {}",
-                    crate::commands::shortcuts::CARD_TERMINAL_DISPLAY
-                ),
-                None => format!(
-                    "Toggle Terminal · {}",
-                    crate::commands::shortcuts::CARD_TERMINAL_DISPLAY
-                ),
-            };
-            (Icon::Terminal, tint, tip)
-        } else if let Some(aid) = assignee {
-            let ic = ui
-                .runtimes
-                .with(|ps| {
-                    ps.iter()
-                        .find(|p| p.id == aid)
-                        .map(|p| crate::runtimes::provider(p).0)
-                })
-                .unwrap_or(Icon::Agent);
-            let tip = format!(
-                "Open @{aid} · {}",
+        let tip = if selected.get() || !live.is_empty() {
+            format!(
+                "Toggle Shell · {}",
                 crate::commands::shortcuts::CARD_TERMINAL_DISPLAY
-            );
-            (ic, ACCENT, tip)
-        } else {
-            (
-                Icon::Terminal,
-                tint,
-                format!(
-                    "Open Terminal · {}",
-                    crate::commands::shortcuts::CARD_TERMINAL_DISPLAY
-                ),
             )
-        }
+        } else {
+            format!(
+                "Open Shell · {}",
+                crate::commands::shortcuts::CARD_TERMINAL_DISPLAY
+            )
+        };
+        (Icon::Terminal, tint, tip)
     });
     view()
         .flex_shrink_0()
@@ -186,7 +157,6 @@ fn terminal_button(ui: Ui) -> View {
                 .selected(move || selected.get())
                 .disabled(move || {
                     ui.is_method_pending("terminal.create")
-                        || ui.is_method_pending("agent.open")
                         || ui.current_card().is_none_or(|c| {
                             c.archived_at.is_some() && !selected.get() && !has_live.get()
                         })

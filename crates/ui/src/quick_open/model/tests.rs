@@ -92,16 +92,7 @@ fn candidates_distinguish_duplicate_numbers_and_keep_one_agent_conversation() {
     assert_eq!(cards.len(), 2);
     assert_ne!(cards[0].id, cards[1].id);
     assert_ne!(cards[0].detail, cards[1].detail);
-    let agents = rows
-        .iter()
-        .filter(|r| r.kind == "Agent")
-        .collect::<Vec<_>>();
-    assert_eq!(agents.len(), 1);
-    assert_eq!(
-        agents[0].target,
-        Target::Agent(Conversation::key("c1", &Config::default().runtimes[0].id))
-    );
-    assert!(agents[0].detail.contains("Canban"));
+    assert!(rows.iter().all(|r| r.kind != "Agent"));
 }
 #[test]
 fn project_picker_filters_types_and_recency_does_not_overrule_a_better_match() {

@@ -896,7 +896,6 @@ pub(super) fn verify(now: u64, seed: u64, snapshot: &Snapshot, file: Value) -> R
 const WB_CMD: &str = "Workbench execute command";
 const WB_OPEN_TAB: &str = "Workbench open tab";
 const WB_CLOSE: &str = "Workbench close";
-const WB_OPEN_TERMINAL: &str = "Workbench open terminal";
 const WB_OPEN_BOARD: &str = "Workbench open board";
 const WB_SET_CARD_TERM: &str = "Workbench set card terminal";
 const WB_OPEN_CARD_QUICK: &str = "Workbench open card quick";
@@ -908,7 +907,6 @@ struct WbObservation {
     page: String,
     card: String,
     card_tab: String,
-    card_terminal_open: bool,
     card_terminal_focused: bool,
     terminal_selection: String,
 }
@@ -917,11 +915,9 @@ struct WbObservation {
 struct WbInput {
     command: String,
     tab: WorkbenchTab,
-    terminal_id: String,
     card_id: String,
     project_id: String,
     card_tab: String,
-    card_terminal_open: bool,
     agent: bool,
     obs: Option<WbObservation>,
     interrupted_terminals: Vec<String>,
@@ -1078,7 +1074,6 @@ fn WorkbenchProbe(props: WorkbenchProbeProps) -> impl IntoElement {
 
     let cmd_driver = driver.clone();
     let tab_driver = driver.clone();
-    let term_driver = driver.clone();
     let card_term_driver = driver.clone();
     let quick_driver = driver.clone();
     let create_driver = driver.clone();
@@ -1097,22 +1092,16 @@ fn WorkbenchProbe(props: WorkbenchProbeProps) -> impl IntoElement {
         .child(view().label(WB_CLOSE).on_press(move |_: &()| {
             files::sidebar::close(ui);
         }))
-        .child(view().label(WB_OPEN_TERMINAL).on_press(move |_: &()| {
-            let tid = std::mem::take(&mut term_driver.0.lock().unwrap().terminal_id);
-            ui.open_terminal(tid);
-        }))
         .child(view().label(WB_OPEN_BOARD).on_press(move |_: &()| {
             ui.open_board();
         }))
         .child(view().label(WB_SET_CARD_TERM).on_press(move |_: &()| {
-            let (cid, ctab, open) = {
+            let (cid, ctab) = {
                 let d = card_term_driver.0.lock().unwrap();
-                (d.card_id.clone(), d.card_tab.clone(), d.card_terminal_open)
+                (d.card_id.clone(), d.card_tab.clone())
             };
             ui.open_card(cid);
             ui.card_tab.set(ctab);
-            ui.card_terminal_open.set(open);
-            ui.card_terminal_focused.set(open);
         }))
         .child(view().label(WB_OPEN_CARD_QUICK).on_press(move |_: &()| {
             let cid = quick_driver.0.lock().unwrap().card_id.clone();
@@ -1130,7 +1119,6 @@ fn WorkbenchProbe(props: WorkbenchProbeProps) -> impl IntoElement {
                 page: ui.page.get_untracked(),
                 card: ui.card.get_untracked(),
                 card_tab: ui.card_tab.get_untracked(),
-                card_terminal_open: ui.card_terminal_open.get_untracked(),
                 card_terminal_focused: ui.card_terminal_focused.get_untracked(),
                 terminal_selection: ui.terminal_selection.get_untracked(),
             });
@@ -1337,21 +1325,15 @@ impl WorkbenchSession {
         self.press(WB_CLOSE)
     }
 
-    fn open_terminal_in_main(&mut self, id: &str) -> Result<()> {
-        self.driver.0.lock().unwrap().terminal_id = id.to_owned();
-        self.press(WB_OPEN_TERMINAL)
-    }
-
     fn open_board(&mut self) -> Result<()> {
         self.press(WB_OPEN_BOARD)
     }
 
-    fn set_card_terminal(&mut self, card_id: &str, card_tab: &str, open: bool) -> Result<()> {
+    fn set_card_terminal(&mut self, card_id: &str, card_tab: &str) -> Result<()> {
         {
             let mut d = self.driver.0.lock().unwrap();
             d.card_id = card_id.to_owned();
             d.card_tab = card_tab.to_owned();
-            d.card_terminal_open = open;
         }
         self.press(WB_SET_CARD_TERM)
     }
@@ -1454,81 +1436,54 @@ fn verify_workbench(now: u64, seed: u64) -> Result<()> {
         "Cmd+J from Files tab must switch to Shell and preserve shell_terminal_id"
     );
 
-    // Single active PTY ownership: `Ui::terminal_visible_in_any_pane` must yield Workbench binding
-    // when a main pane displays the same terminal (`shell-b`), and reclaim it when main pane
-    // switches to another terminal (`shell-a`) or leaves the terminal view.
-    wb.open_terminal_in_main("shell-b")?;
-    ensure!(
-        wb.mounted.has_text("New Shell"),
-        "Workbench Shell must yield PTY ownership when main pane displays shell-b"
-    );
-    wb.open_terminal_in_main("shell-a")?;
-    ensure!(
-        !wb.mounted.has_text("New Shell"),
-        "Workbench Shell must reclaim shell-b when main pane switches to shell-a"
-    );
-    wb.set_card_terminal("card-with-shell", "shell-b", true)?;
-    ensure!(
-        wb.mounted.has_text("New Shell"),
-        "Workbench Shell must yield PTY ownership when card split displays shell-b"
-    );
-    wb.set_card_terminal("card-with-shell", "shell-b", false)?;
-    ensure!(
-        !wb.mounted.has_text("New Shell"),
-        "Workbench Shell must reclaim shell-b once card_terminal_open is false"
-    );
     wb.open_board()?;
 
     // 2. `terminals::open_card_quick`, `terminals::create_in_card`, and `commands::execute(ui, "new-terminal")`
-    //    delegate cleanly to Right Workbench Shell without leaving `card_terminal_open == true`.
+    //    delegate cleanly to Right Workbench Shell.
 
     // 2a. `open_card_quick` on a card with an existing live shell (`shell-card-1`).
-    wb.set_card_terminal("card-with-shell", "shell-card-1", true)?;
+    wb.set_card_terminal("card-with-shell", "shell-card-1")?;
     wb.close_workbench()?;
     wb.open_card_quick("card-with-shell")?;
     let obs = wb.observe()?;
     ensure!(
-        !obs.card_terminal_open
-            && !obs.card_terminal_focused
+        !obs.card_terminal_focused
             && obs.card_tab == "shell-card-1"
             && !wb.mounted.has_text("New Shell")
             && wb.active_shell_terminal_id()? == "shell-card-1",
-        "open_card_quick(card-with-shell) must delegate to Workbench Shell and clear card_terminal_open: {obs:?}"
+        "open_card_quick(card-with-shell) must delegate to Workbench Shell: {obs:?}"
     );
 
     // 2b. `open_card_quick` on a card with no live shell delegates to `create_in_card` -> Workbench Shell.
-    wb.set_card_terminal("card-empty", "", true)?;
+    wb.set_card_terminal("card-empty", "")?;
     wb.close_workbench()?;
     wb.open_card_quick("card-empty")?;
     let obs_empty = wb.observe()?;
     ensure!(
         obs_empty.page == "card"
             && obs_empty.card == "card-empty"
-            && !obs_empty.card_terminal_open
             && !obs_empty.card_terminal_focused
             && !obs_empty.card_tab.is_empty()
             && !wb.mounted.has_text("New Shell")
             && wb.active_shell_terminal_id()? == obs_empty.card_tab,
-        "open_card_quick(card-empty) must create a shell in Workbench and clear card_terminal_open: {obs_empty:?}"
+        "open_card_quick(card-empty) must create a shell in Workbench: {obs_empty:?}"
     );
 
-    // 2c. `create_in_card` directly from a non-Shell Workbench tab delegates to Shell and clears `card_terminal_open`.
-    wb.set_card_terminal("card-empty", &obs_empty.card_tab, true)?;
+    // 2c. `create_in_card` directly from a non-Shell Workbench tab delegates to Shell.
+    wb.set_card_terminal("card-empty", &obs_empty.card_tab)?;
     wb.open_tab(WorkbenchTab::Files)?;
     wb.create_in_card("proj-wb", "card-empty", false)?;
     let obs_created = wb.observe()?;
     ensure!(
-        !obs_created.card_terminal_open
-            && !obs_created.card_terminal_focused
+        !obs_created.card_terminal_focused
             && !obs_created.card_tab.is_empty()
             && obs_created.card_tab != obs_empty.card_tab
             && !wb.mounted.has_text("New Shell")
             && wb.active_shell_terminal_id()? == obs_created.card_tab,
-        "create_in_card must delegate to Workbench Shell without leaving card_terminal_open == true: {obs_created:?}"
+        "create_in_card must delegate to Workbench Shell: {obs_created:?}"
     );
 
-    // 2d. `commands::execute(ui, "new-terminal")` delegates to Right Workbench auxiliary shell
-    //     without leaving `card_terminal_open == true`.
+    // 2d. `commands::execute(ui, "new-terminal")` delegates to Right Workbench auxiliary shell.
     wb.close_workbench()?;
     wb.command("new-terminal")?;
     let obs_new = wb.observe()?;
@@ -1542,11 +1497,10 @@ fn verify_workbench(now: u64, seed: u64) -> Result<()> {
         .cloned()
         .context("new-terminal did not dispatch terminal.create")?;
     ensure!(
-        !obs_new.card_terminal_open
-            && !obs_new.card_terminal_focused
+        !obs_new.card_terminal_focused
             && !wb.mounted.has_text("New Shell")
             && wb.active_shell_terminal_id()? == aux_id,
-        "commands::execute(new-terminal) must delegate to Workbench Shell without setting card_terminal_open: {obs_new:?}"
+        "commands::execute(new-terminal) must delegate to Workbench Shell: {obs_new:?}"
     );
 
     Ok(())

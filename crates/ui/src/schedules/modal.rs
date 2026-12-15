@@ -464,7 +464,7 @@ fn launch_agent_config(ui: Ui, fresh: bool) {
         Ok(v) => {
             ui.schedules.agent_open.set(false);
             if let Some(tid) = v["terminal_id"].as_str() {
-                ui.open_terminal(tid.to_owned());
+                crate::terminals::open_shell_in_workbench(ui, tid.to_owned());
             } else {
                 ui.notify("Opened configuration Agent in Terminal");
             }

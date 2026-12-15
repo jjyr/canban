@@ -2535,7 +2535,9 @@ fn detail_pane(ui: Ui, item: ScheduleItem, context: ScheduleDetailContext) -> An
                                     Icon::Terminal,
                                     "Open Terminal →",
                                     Variant::Primary,
-                                    move |_| ui.open_terminal(tid.clone()),
+                                    move |_| {
+                                        crate::terminals::open_shell_in_workbench(ui, tid.clone())
+                                    },
                                 ));
                         }
                         view()
@@ -2756,7 +2758,7 @@ fn detail_header_card(
                         .gap_1p5()
                         .child(if let Some(tid) = active_terminal_id {
                             compact_action("Terminal →", Variant::Secondary, move |_| {
-                                ui.open_terminal(tid.clone());
+                                crate::terminals::open_shell_in_workbench(ui, tid.clone());
                             })
                             .into_element()
                         } else {
@@ -3639,7 +3641,12 @@ fn history_panel_section(
                                                 compact_action(
                                                     "Terminal →",
                                                     Variant::Quiet,
-                                                    move |_| ui.open_terminal(tid.clone()),
+                                                    move |_| {
+                                                        crate::terminals::open_shell_in_workbench(
+                                                            ui,
+                                                            tid.clone(),
+                                                        )
+                                                    },
                                                 )
                                                 .into_element()
                                             } else {

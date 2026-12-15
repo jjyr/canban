@@ -747,7 +747,7 @@ fn submit_primary_button(ui: Ui, pr_info: Option<Value>) -> impl IntoElement {
             match res["mode"].as_str().unwrap_or("") {
                 "terminal" => {
                     if let Some(tid) = res["terminal_id"].as_str() {
-                        ui.open_terminal(tid.to_owned());
+                        crate::terminals::open_shell_in_workbench(ui, tid.to_owned());
                     }
                 }
                 "new_card" => {

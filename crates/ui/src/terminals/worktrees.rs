@@ -2,7 +2,6 @@
 //! Git status summaries, Card promotion, and guarded deletion.
 use super::*;
 use canban_types::{ManagedWorktree, Project, Snapshot, TerminalGitSync};
-use canban_ui_kit::compact_home;
 use nsh_core::element::desktop::{MenuItem, popup_menu, popup_menu_at};
 use serde_json::Value;
 
@@ -191,14 +190,6 @@ pub(crate) fn build_base_branch_options(
     options
 }
 
-pub fn display_directory_path(path: &str, host: &str) -> String {
-    if host.is_empty() || host == "local" {
-        let home = std::env::var("HOME").unwrap_or_default();
-        return compact_home(path, &home);
-    }
-    path.to_owned()
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum WorktreeScope {
     ProjectRoot(String),
@@ -210,50 +201,6 @@ pub enum WorktreeScope {
         path: String,
         project: Option<String>,
     },
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ScopeGitSummary {
-    pub branch: Option<String>,
-    pub dirty: bool,
-    pub additions: u32,
-    pub deletions: u32,
-    pub ahead: u32,
-    pub behind: u32,
-}
-
-impl ScopeGitSummary {
-    pub fn indicators(&self) -> Vec<String> {
-        format_git_indicators(self.dirty, self.ahead, self.behind)
-    }
-
-    pub fn tooltip_indicators(&self) -> Vec<String> {
-        let mut parts = Vec::new();
-        if self.dirty {
-            parts.push(format!("+{} −{}", self.additions, self.deletions));
-        }
-        if self.ahead > 0 {
-            parts.push(format!("↑{}", self.ahead));
-        }
-        if self.behind > 0 {
-            parts.push(format!("↓{}", self.behind));
-        }
-        parts
-    }
-}
-
-pub fn format_git_indicators(dirty: bool, ahead: u32, behind: u32) -> Vec<String> {
-    let mut parts = Vec::new();
-    if dirty {
-        parts.push("changed".into());
-    }
-    if ahead > 0 {
-        parts.push(format!("↑{ahead}"));
-    }
-    if behind > 0 {
-        parts.push(format!("↓{behind}"));
-    }
-    parts
 }
 
 impl WorktreeScope {
@@ -282,58 +229,6 @@ impl WorktreeScope {
                 .map(|w| w.project_id.clone()),
             Self::Unassigned(_) => None,
             Self::Directory { project, .. } => project.clone(),
-        }
-    }
-
-    pub fn display_name(&self, s: &Snapshot, children: &[Entry], ui: Option<Ui>) -> String {
-        let git = scope_git_summary(s, self, children);
-        match self {
-            Self::ProjectRoot(pid) => git
-                .branch
-                .or_else(|| {
-                    s.projects
-                        .iter()
-                        .find(|p| &p.id == pid)
-                        .and_then(|p| p.target_branch.clone())
-                        .filter(|b| !b.is_empty())
-                })
-                .unwrap_or_else(|| "main".into()),
-            Self::CardWorktree(cid) => {
-                let card = s.cards.iter().find(|c| &c.id == cid);
-                git.branch
-                    .or_else(|| {
-                        card.and_then(|c| c.branch.clone())
-                            .filter(|b| !b.is_empty())
-                    })
-                    .unwrap_or_else(|| {
-                        card.map(|c| format!("#{} {}", c.number, c.title))
-                            .unwrap_or_else(|| "Card worktree".into())
-                    })
-            }
-            Self::ManagedWorktree(wid) => git
-                .branch
-                .or_else(|| {
-                    s.worktrees
-                        .iter()
-                        .find(|w| &w.id == wid)
-                        .map(|w| w.branch.clone())
-                })
-                .unwrap_or_else(|| "worktree".into()),
-            Self::Directory { host, path, .. } => {
-                let short = display_directory_path(path, host);
-                git.branch
-                    .map(|b| format!("{short} · {b}"))
-                    .unwrap_or(short)
-            }
-            Self::Unassigned(host_id) => {
-                if host_id.is_empty() || host_id == "local" {
-                    "Local".into()
-                } else if let Some(ui) = ui {
-                    crate::hosts::host_name(ui, host_id)
-                } else {
-                    s.host_display_name(host_id).to_owned()
-                }
-            }
         }
     }
 }
@@ -396,34 +291,6 @@ pub fn entry_scope(s: &Snapshot, e: &Entry) -> WorktreeScope {
     }
 }
 
-/// Resolution/delivery history of the Card at the observed location, independent of Git
-/// dirtiness and of the Terminal's task owner. No Git or network discovery is needed.
-pub fn scope_resolution_label(s: &Snapshot, scope: &WorktreeScope) -> Option<String> {
-    let WorktreeScope::CardWorktree(id) = scope else {
-        return None;
-    };
-    let card = s
-        .cards
-        .iter()
-        .find(|c| &c.id == id && c.archived_at.is_none() && c.resolved())?;
-    let target = card
-        .delivery
-        .as_ref()
-        .map(|d| d.target_branch.as_str())
-        .filter(|b| !b.is_empty())
-        .or_else(|| {
-            card.pull_request
-                .as_ref()
-                .filter(|p| p.merged && !p.base_branch.is_empty())
-                .map(|p| p.base_branch.as_str())
-        });
-    Some(match target {
-        Some(target) => format!("Resolved (merged into {target})"),
-        None => "Resolved".into(),
-    })
-}
-
-/// Stable UI identity independent of names, branches and inferred business associations.
 pub fn location_key(e: &Entry) -> String {
     match &e.location {
         Some(l) if l.directory_root.is_some() || l.cwd.is_some() => format!(
@@ -441,65 +308,6 @@ pub fn location_key(e: &Entry) -> String {
     }
 }
 
-pub fn scope_git_summary(
-    s: &Snapshot,
-    scope: &WorktreeScope,
-    children: &[Entry],
-) -> ScopeGitSummary {
-    for child in children {
-        if matches!(scope, WorktreeScope::ProjectRoot(_))
-            && s.merge_batches.iter().any(|b| b.id == child.saved.id)
-        {
-            continue;
-        }
-        if let Some(loc) = &child.location
-            && (loc.branch.is_some() || loc.dirty || loc.ahead > 0 || loc.behind > 0)
-        {
-            return ScopeGitSummary {
-                branch: loc.branch.clone(),
-                dirty: loc.dirty,
-                additions: loc.additions,
-                deletions: loc.deletions,
-                ahead: loc.ahead,
-                behind: loc.behind,
-            };
-        }
-    }
-    match scope {
-        WorktreeScope::ProjectRoot(pid) => ScopeGitSummary {
-            branch: s
-                .projects
-                .iter()
-                .find(|p| &p.id == pid)
-                .and_then(|p| p.target_branch.clone())
-                .filter(|b| !b.is_empty()),
-            ..Default::default()
-        },
-        WorktreeScope::CardWorktree(cid) => ScopeGitSummary {
-            branch: s
-                .cards
-                .iter()
-                .find(|c| &c.id == cid)
-                .and_then(|c| c.branch.clone())
-                .filter(|b| !b.is_empty()),
-            ..Default::default()
-        },
-        WorktreeScope::ManagedWorktree(wid) => ScopeGitSummary {
-            branch: s
-                .worktrees
-                .iter()
-                .find(|w| &w.id == wid)
-                .map(|w| w.branch.clone()),
-            ..Default::default()
-        },
-        WorktreeScope::Unassigned(_) | WorktreeScope::Directory { .. } => {
-            ScopeGitSummary::default()
-        }
-    }
-}
-
-/// Active worktree scopes with >= 1 live terminal for a given Project (`Some(pid)`) or `Other` (`None`),
-/// ordered deterministically: `ProjectRoot`, then `CardWorktree` (by card number), then `ManagedWorktree`.
 pub fn project_scopes_in_tree_order(
     s: &Snapshot,
     live_rows: &[Entry],
@@ -517,104 +325,6 @@ pub fn project_scopes_in_tree_order(
         }
     }
     groups.into_values().collect()
-}
-
-pub fn create_in_scope(ui: Ui, scope: &WorktreeScope) {
-    match scope {
-        WorktreeScope::ProjectRoot(pid) => super::create(ui, pid.clone(), None),
-        WorktreeScope::CardWorktree(cid) => {
-            if let Some(card) = ui
-                .snapshot
-                .with_untracked(|s| s.cards.iter().find(|c| &c.id == cid).cloned())
-            {
-                super::create(ui, card.project_id, Some(card.id));
-            }
-        }
-        WorktreeScope::ManagedWorktree(wid) => {
-            if let Some(wt) = ui
-                .snapshot
-                .with_untracked(|s| s.worktrees.iter().find(|w| &w.id == wid).cloned())
-            {
-                open_shell(ui, &wt);
-            }
-        }
-        WorktreeScope::Directory {
-            host,
-            path,
-            project,
-        } => {
-            super::launch_custom(
-                ui,
-                json!({ "host_id": host, "cwd": path, "project_id": project }),
-            );
-        }
-        WorktreeScope::Unassigned(host_id) => {
-            super::launch_custom(ui, json!({ "host_id": host_id }));
-        }
-    }
-}
-
-/// Switch to the remembered live terminal in `scope`, or spawn a shell in `scope` when empty.
-pub fn activate_scope(ui: Ui, scope: &WorktreeScope) {
-    let target = ui.closing_terminals.with_untracked(|closing| {
-        ui.snapshot.with_untracked(|s| {
-            ui.terminal_entries.with_untracked(|rows| {
-                let live: Vec<&Entry> = rows
-                    .iter()
-                    .filter(|e| {
-                        e.listed() && !closing.contains(&e.saved.id) && &entry_scope(s, e) == scope
-                    })
-                    .collect();
-                let key = scope.recent_key();
-                let recent = ui.terminal_recent.with(|m| m.get(&key).cloned());
-                recent
-                    .filter(|rid| live.iter().any(|e| e.saved.id.as_str() == *rid))
-                    .or_else(|| live.first().map(|e| e.saved.id.clone()))
-            })
-        })
-    });
-    if let Some(pid) = ui.snapshot.with_untracked(|s| scope.project_id(s)) {
-        ui.project.set(pid);
-    }
-    if let Some(id) = target {
-        ui.open_terminal(id);
-    } else {
-        ui.navigate("terminals");
-        create_in_scope(ui, scope);
-    }
-}
-
-pub async fn card_scope_menu(ui: Ui, card: canban_types::Card, at: Option<Point<Points>>) {
-    let cid_open = card.id.clone();
-    let cid_diff = card.id.clone();
-    let pid_shell = card.project_id.clone();
-    let cid_shell = card.id.clone();
-    let pid_agent = card.project_id.clone();
-    let cid_agent = card.id.clone();
-    let wt_copy = card.worktree.clone();
-
-    let mut items = vec![
-        MenuItem::new("New Terminal in Card Worktree")
-            .on_select(move || super::create(ui, pid_shell.clone(), Some(cid_shell.clone()))),
-        MenuItem::new("Open Agent in Card Worktree").on_select(move || {
-            super::create_in_card(ui, pid_agent.clone(), cid_agent.clone(), true)
-        }),
-        MenuItem::separator(),
-        MenuItem::new("Open Task").on_select(move || ui.terminal_card(cid_open.clone(), None)),
-        MenuItem::new("Open in Git").on_select(move || crate::review::open_card(ui, &cid_diff)),
-    ];
-    if let Some(path) = wt_copy {
-        items.push(
-            MenuItem::new("Copy Worktree Path").on_select(move || copy_text(ui, path.clone())),
-        );
-    }
-
-    if let Some(pos) = at {
-        popup_menu_at(items, pos).await;
-    } else {
-        popup_menu(items).await;
-    }
-    ui.terminal_focus.update(|v| *v += 1);
 }
 
 pub fn open_shell(ui: Ui, wt: &ManagedWorktree) {
@@ -660,7 +370,7 @@ pub fn open_shell(ui: Ui, wt: &ManagedWorktree) {
             s.terminals.push(saved);
             s.terminal_contexts.push(ctx);
         });
-        ui.open_terminal(id);
+        open_shell_in_workbench(ui, id);
         return;
     }
     launch_custom(
@@ -669,22 +379,6 @@ pub fn open_shell(ui: Ui, wt: &ManagedWorktree) {
             "project_id": wt.project_id,
             "cwd": wt.path,
             "name": wt.branch,
-        }),
-    );
-}
-
-pub fn open_agent(ui: Ui, wt: &ManagedWorktree, profile_id: &str) {
-    if !crate::backend::is_connected() {
-        open_shell(ui, wt);
-        return;
-    }
-    launch_custom(
-        ui,
-        json!({
-            "project_id": wt.project_id,
-            "cwd": wt.path,
-            "profile_id": profile_id,
-            "name": format!("{} · @{profile_id}", wt.branch),
         }),
     );
 }
@@ -930,9 +624,6 @@ pub fn sync_git_target(ui: Ui, target: GitSyncTarget) {
         ui.notify(reason);
         return;
     }
-    if ui.page.get_untracked() == "terminals" {
-        ui.terminal_focus.update(|v| *v += 1);
-    }
     let offline = ui
         .snapshot
         .with_untracked(|s| s.is_host_offline(&target.host_id));
@@ -1116,52 +807,6 @@ pub fn request_remove(ui: Ui, wt_id: String, force: bool) {
     );
 }
 
-pub async fn menu(ui: Ui, wt: ManagedWorktree, at: Option<Point<Points>>) {
-    let wt_shell = wt.clone();
-    let wt_diff = wt.clone();
-    let wt_promote = wt.id.clone();
-    let wt_copy = wt.path.clone();
-    let wt_del = wt.id.clone();
-
-    let mut items = vec![
-        MenuItem::new(format!("⎇ {} (base: {})", wt.branch, wt.base_branch)).disabled(true),
-        MenuItem::new(wt.path.clone()).disabled(true),
-        MenuItem::separator(),
-        MenuItem::new("Open Shell in Worktree").on_select(move || open_shell(ui, &wt_shell)),
-    ];
-
-    for p in ui.runtimes.get_untracked() {
-        let wt_agent = wt.clone();
-        let pid = p.id.clone();
-        items.push(
-            MenuItem::new(format!("Launch @{} CLI in Worktree", p.id))
-                .on_select(move || open_agent(ui, &wt_agent, &pid)),
-        );
-    }
-
-    items.push(MenuItem::separator());
-    items.push(MenuItem::new("Open in Git").on_select(move || open_diff(ui, &wt_diff)));
-    items.push(
-        MenuItem::new("Promote to Board Card…")
-            .on_select(move || ui.worktree_promote.set(Some(wt_promote.clone()))),
-    );
-    items.push(
-        MenuItem::new("Copy Worktree Path").on_select(move || copy_text(ui, wt_copy.clone())),
-    );
-    items.push(MenuItem::separator());
-    items.push(
-        MenuItem::new("Delete Worktree…")
-            .on_select(move || request_remove(ui, wt_del.clone(), false)),
-    );
-
-    if let Some(pos) = at {
-        popup_menu_at(items, pos).await;
-    } else {
-        popup_menu(items).await;
-    }
-    ui.terminal_focus.update(|v| *v += 1);
-}
-
 pub fn modals(ui: Ui) -> impl IntoElement {
     view()
         .child(create_modal(ui))
@@ -1291,7 +936,6 @@ fn create_modal(ui: Ui) -> impl IntoElement {
                     batch(|| {
                         ui.snapshot.update(|s| s.worktrees.push(wt));
                         ui.worktree_modal.set(None);
-                        ui.navigate("terminals");
                     });
                     if launch != "none" {
                         open_shell(ui, &wt_open);
@@ -1315,9 +959,7 @@ fn create_modal(ui: Ui) -> impl IntoElement {
                             batch(|| {
                                 ui.worktree_modal.set(None);
                                 if let Some(tid) = val["terminal"]["id"].as_str() {
-                                    ui.open_terminal(tid.to_owned());
-                                } else {
-                                    ui.navigate("terminals");
+                                    open_shell_in_workbench(ui, tid.to_owned());
                                 }
                             });
                         }
