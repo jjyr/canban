@@ -25,6 +25,9 @@
     margin: 0;
     width: 100%;
     height: 100%;
+    min-height: 100vh;
+    min-height: 100dvh;
+    min-height: -webkit-fill-available;
     background: #101318;
     overflow: hidden;
     overscroll-behavior: none;
@@ -38,21 +41,9 @@
     left: var(--sal);
     overflow: hidden;
   }
-  #app [aria-label="Mobile tab bar"],
-  #app .canban-mobile-tab-bar {
-    height: calc(58px + var(--sab)) !important;
-    padding-bottom: var(--sab) !important;
-    transform: translateY(calc(-1 * var(--sab)));
-  }
   #app [aria-label="Chat composer"],
   #app .canban-mobile-bottom-safe {
     padding-bottom: calc(10px + var(--sab)) !important;
-  }
-  body.kb-open #app [aria-label="Mobile tab bar"],
-  body.kb-open #app .canban-mobile-tab-bar {
-    height: 58px !important;
-    padding-bottom: 0px !important;
-    transform: none;
   }
   body.kb-open #app [aria-label="Chat composer"],
   body.kb-open #app .canban-mobile-bottom-safe {

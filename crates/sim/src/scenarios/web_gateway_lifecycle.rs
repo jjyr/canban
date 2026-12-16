@@ -1223,7 +1223,8 @@ fn verify_web_hashed_assets_and_chat_rpc(
         );
 
         ensure!(
-            index_html.contains("canban-mobile-tab-bar")
+            index_html.contains("min-height: 100dvh")
+                && index_html.contains("canban-mobile-bottom-safe")
                 && index_html.contains("isWebPushSupported")
                 && index_html.contains("getReadyServiceWorker")
                 && index_html.contains("secure_context: Boolean(window.isSecureContext)")

@@ -778,18 +778,13 @@ pub(crate) fn mobile_tab_bar(
             (super::MobileTab::Board, "Board", Icon::Board),
             (super::MobileTab::Settings, "Settings", Icon::Settings),
         ];
-        view()
-            .app_class("canban-mobile-tab-bar")
-            .label("Mobile tab bar")
+        let row = view()
             .w_full()
             .h(px(58.))
             .flex_row()
             .flex_shrink_0()
             .items_center()
             .justify_around()
-            .border_t_1()
-            .border_color(BORDER)
-            .bg(SURFACE)
             .children(tabs.into_iter().map({
                 let value = on_select.clone();
                 move |(t, title, ic)| {
@@ -858,7 +853,30 @@ pub(crate) fn mobile_tab_bar(
                         )
                         .on_press(move |_: &()| on_sel(t))
                 }
-            }))
+            }));
+
+        #[allow(unused_mut)]
+        let mut bar = view()
+            .app_class("canban-mobile-tab-bar")
+            .label("Mobile tab bar")
+            .w_full()
+            .flex_col()
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(BORDER)
+            .bg(SURFACE)
+            .child(row);
+        #[cfg(target_arch = "wasm32")]
+        {
+            bar = bar.child(view().w_full().flex_shrink_0().h(move || {
+                px(if keyboard_height().0 > 0.0 {
+                    0.0
+                } else {
+                    safe_area().bottom.0
+                })
+            }));
+        }
+        bar
     };
 
     #[cfg(target_arch = "wasm32")]

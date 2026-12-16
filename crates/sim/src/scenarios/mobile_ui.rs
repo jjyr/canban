@@ -1793,6 +1793,22 @@ fn verify_mobile_chats_hierarchy_layout(now_ms: u64, template_project: &Project)
         "Project '+' button ({proj_add_rect:?}) overlapped title ({proj_title_rect:?}) or escaped 390px viewport"
     );
 
+    // 7. Mobile tab bar spans full width and sits flush at the bottom of the 844px viewport (0px gap).
+    let tab_bar_id = mounted
+        .node("Mobile tab bar")
+        .context("missing Mobile tab bar node")?;
+    let tab_bar_rect = mounted
+        .abs_rect(tab_bar_id)
+        .context("missing Mobile tab bar rect")?;
+    ensure!(
+        tab_bar_rect.2 >= viewport_w - 1.0 && tab_bar_rect.3 >= 57.5,
+        "Mobile tab bar ({tab_bar_rect:?}) must span full width ({viewport_w}) and >= 58px height"
+    );
+    ensure!(
+        ((tab_bar_rect.1 + tab_bar_rect.3) - 844.0).abs() <= 1.0,
+        "Mobile tab bar ({tab_bar_rect:?}) must sit flush at viewport bottom (844.0), leaving 0px gap"
+    );
+
     Ok(())
 }
 

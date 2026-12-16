@@ -783,19 +783,17 @@ fn ensure_ws_banner_signal() -> Signal<bool> {
 }
 
 fn set_ws_state(next: WsConnectionState) {
-    STATE.with(|s| {
-        if let Some(sig) = s.borrow().ws_state {
-            let _ = sig.try_set(next);
-        }
-    });
+    let sig = STATE.with(|s| s.borrow().ws_state);
+    if let Some(sig) = sig {
+        let _ = sig.try_set(next);
+    }
 }
 
 fn set_ws_banner_visible(visible: bool) {
-    STATE.with(|s| {
-        if let Some(sig) = s.borrow().ws_banner_visible {
-            let _ = sig.try_set(visible);
-        }
-    });
+    let sig = STATE.with(|s| s.borrow().ws_banner_visible);
+    if let Some(sig) = sig {
+        let _ = sig.try_set(visible);
+    }
 }
 
 pub fn ws_connection_state() -> WsConnectionState {
@@ -1683,37 +1681,33 @@ pub fn prune_chat_cache_threads(valid_ids: &BTreeSet<String>) {
 }
 
 fn set_push_status_val(status: WebPushStatus) {
-    STATE.with(|s| {
-        if let Some(sig) = s.borrow().push_status {
-            let _ = sig.try_set(status);
-        }
-    });
+    let sig = STATE.with(|s| s.borrow().push_status);
+    if let Some(sig) = sig {
+        let _ = sig.try_set(status);
+    }
 }
 
 fn set_push_busy_val(busy: bool) {
-    STATE.with(|s| {
-        if let Some(sig) = s.borrow().push_busy {
-            let _ = sig.try_set(busy);
-        }
-    });
+    let sig = STATE.with(|s| s.borrow().push_busy);
+    if let Some(sig) = sig {
+        let _ = sig.try_set(busy);
+    }
 }
 
 fn set_push_error_val(err: impl Into<String>) {
     let msg = err.into();
-    STATE.with(|s| {
-        if let Some(sig) = s.borrow().push_error {
-            let _ = sig.try_set(msg);
-        }
-    });
+    let sig = STATE.with(|s| s.borrow().push_error);
+    if let Some(sig) = sig {
+        let _ = sig.try_set(msg);
+    }
 }
 
 fn set_push_test_status_val(msg: impl Into<String>) {
     let text = msg.into();
-    STATE.with(|s| {
-        if let Some(sig) = s.borrow().push_test_status {
-            let _ = sig.try_set(text);
-        }
-    });
+    let sig = STATE.with(|s| s.borrow().push_test_status);
+    if let Some(sig) = sig {
+        let _ = sig.try_set(text);
+    }
 }
 
 pub fn install_push_bridge() {
