@@ -147,6 +147,7 @@ struct WebState {
     push_error: Option<Signal<String>>,
     push_test_status: Option<Signal<String>>,
     push_test_seq: u64,
+    push_owner: Option<Owner>,
     vapid_public_key: Option<String>,
     vapid_prefetching: bool,
     navigate_listener: Option<Rc<dyn Fn(String)>>,
@@ -201,6 +202,7 @@ impl Default for WebState {
             push_error: None,
             push_test_status: None,
             push_test_seq: 0,
+            push_owner: None,
             vapid_public_key: None,
             vapid_prefetching: false,
             navigate_listener: None,
@@ -1720,9 +1722,21 @@ fn set_push_test_status_val(msg: impl Into<String>) {
     }
 }
 
+fn run_in_push_owner(f: impl FnOnce()) {
+    let owner = STATE.with(|s| s.borrow().push_owner);
+    if let Some(owner) = owner {
+        owner.run(f);
+    } else {
+        f();
+    }
+}
+
 pub fn install_push_bridge() {
     let already = STATE.with(|s| {
         let mut st = s.borrow_mut();
+        if st.push_owner.is_none() {
+            st.push_owner = Some(Owner::current());
+        }
         if st.push_status.is_none() {
             st.push_status = Some(signal(WebPushStatus::default()));
         }
@@ -1790,27 +1804,29 @@ pub fn install_push_bridge() {
             request_push_status();
             return;
         };
-        spawn(async move {
-            let res = call_local(
-                "web.push.subscribe",
-                json!({
-                    "endpoint": endpoint,
-                    "p256dh": p256dh,
-                    "auth": auth,
-                }),
-            )
-            .await;
-            set_push_busy_val(false);
-            match res {
-                Ok(_) => {
-                    set_push_error_val("");
-                    set_push_test_status_val("");
+        run_in_push_owner(|| {
+            spawn(async move {
+                let res = call_local(
+                    "web.push.subscribe",
+                    json!({
+                        "endpoint": endpoint,
+                        "p256dh": p256dh,
+                        "auth": auth,
+                    }),
+                )
+                .await;
+                set_push_busy_val(false);
+                match res {
+                    Ok(_) => {
+                        set_push_error_val("");
+                        set_push_test_status_val("");
+                    }
+                    Err(err) => {
+                        set_push_error_val(err.to_string());
+                    }
                 }
-                Err(err) => {
-                    set_push_error_val(err.to_string());
-                }
-            }
-            request_push_status();
+                request_push_status();
+            });
         });
     });
 
@@ -1823,21 +1839,23 @@ pub fn install_push_bridge() {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         if let Some(endpoint) = endpoint {
-            spawn(async move {
-                let res = call_local(
-                    "web.push.unsubscribe",
-                    json!({
-                        "endpoint": endpoint,
-                    }),
-                )
-                .await;
-                set_push_busy_val(false);
-                set_push_test_status_val("");
-                match res {
-                    Ok(_) => set_push_error_val(""),
-                    Err(err) => set_push_error_val(err.to_string()),
-                }
-                request_push_status();
+            run_in_push_owner(|| {
+                spawn(async move {
+                    let res = call_local(
+                        "web.push.unsubscribe",
+                        json!({
+                            "endpoint": endpoint,
+                        }),
+                    )
+                    .await;
+                    set_push_busy_val(false);
+                    set_push_test_status_val("");
+                    match res {
+                        Ok(_) => set_push_error_val(""),
+                        Err(err) => set_push_error_val(err.to_string()),
+                    }
+                    request_push_status();
+                });
             });
         } else {
             set_push_busy_val(false);
@@ -1941,23 +1959,25 @@ pub fn request_push_status() {
         }
     });
     if should_prefetch {
-        spawn(async move {
-            let fetched = call_local("web.push.vapid_public_key", json!({}))
-                .await
-                .ok()
-                .and_then(|val| {
-                    val.get("public_key")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
+        run_in_push_owner(|| {
+            spawn(async move {
+                let fetched = call_local("web.push.vapid_public_key", json!({}))
+                    .await
+                    .ok()
+                    .and_then(|val| {
+                        val.get("public_key")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    });
+                STATE.with(|s| {
+                    let mut st = s.borrow_mut();
+                    st.vapid_prefetching = false;
+                    if let Some(key) = fetched {
+                        st.vapid_public_key = Some(key);
+                    }
                 });
-            STATE.with(|s| {
-                let mut st = s.borrow_mut();
-                st.vapid_prefetching = false;
-                if let Some(key) = fetched {
-                    st.vapid_public_key = Some(key);
-                }
             });
         });
     }
@@ -2011,49 +2031,53 @@ pub fn send_test_web_push() {
     set_push_busy_val(true);
     set_push_error_val("");
     set_push_test_status_val("");
-    set_timeout(Duration::from_secs(15), move || {
-        let still_active = STATE.with(|s| {
-            let st = s.borrow();
-            st.push_test_seq == seq && st.push_busy.is_some_and(|sig| sig.get_untracked())
+    run_in_push_owner(|| {
+        set_timeout(Duration::from_secs(15), move || {
+            let still_active = STATE.with(|s| {
+                let st = s.borrow();
+                st.push_test_seq == seq && st.push_busy.is_some_and(|sig| sig.get_untracked())
+            });
+            if still_active {
+                set_push_busy_val(false);
+                set_push_error_val("Test notification timed out");
+            }
         });
-        if still_active {
-            set_push_busy_val(false);
-            set_push_error_val("Test notification timed out");
-        }
-    });
-    spawn(async move {
-        let res = call_local("web.push.test", json!({})).await;
-        let still_current = STATE.with(|s| s.borrow().push_test_seq == seq);
-        if !still_current {
-            return;
-        }
-        match res {
-            Ok(val) => {
-                let result: WebPushTestResult = serde_json::from_value(val).unwrap_or_default();
-                set_push_busy_val(false);
-                if result.delivered > 0 {
-                    set_push_test_status_val("Sent");
-                } else if result.failed > 0 {
-                    let detail = result
-                        .last_error
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    match detail {
-                        Some(msg) => set_push_error_val(format!("Delivery failed: {msg}")),
-                        None => set_push_error_val(format!("Delivery failed ({})", result.failed)),
+        spawn(async move {
+            let res = call_local("web.push.test", json!({})).await;
+            let still_current = STATE.with(|s| s.borrow().push_test_seq == seq);
+            if !still_current {
+                return;
+            }
+            match res {
+                Ok(val) => {
+                    let result: WebPushTestResult = serde_json::from_value(val).unwrap_or_default();
+                    set_push_busy_val(false);
+                    if result.delivered > 0 {
+                        set_push_test_status_val("Sent");
+                    } else if result.failed > 0 {
+                        let detail = result
+                            .last_error
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        match detail {
+                            Some(msg) => set_push_error_val(format!("Delivery failed: {msg}")),
+                            None => {
+                                set_push_error_val(format!("Delivery failed ({})", result.failed))
+                            }
+                        }
+                    } else {
+                        set_push_error_val("No active subscription");
                     }
-                } else {
-                    set_push_error_val("No active subscription");
+                    if result.pruned > 0 {
+                        request_push_status();
+                    }
                 }
-                if result.pruned > 0 {
-                    request_push_status();
+                Err(err) => {
+                    set_push_busy_val(false);
+                    set_push_error_val(err.to_string());
                 }
             }
-            Err(err) => {
-                set_push_busy_val(false);
-                set_push_error_val(err.to_string());
-            }
-        }
+        });
     });
 }
