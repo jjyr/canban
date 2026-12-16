@@ -768,6 +768,7 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                     ))
                     .child(mini_create_conv_btn(
                         "New General conversation",
+                        "Creating General conversation…",
                         m.creating_general,
                         move || {
                             state::create_conversation(
@@ -904,6 +905,7 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                     }
                     actions = actions.child(mini_create_conv_btn(
                         format!("New {} conversation", project.name),
+                        format!("Creating {} conversation…", project.name),
                         project.creating,
                         move || {
                             state::create_conversation(ui.focused_pane(), pid_conv.clone());
@@ -1071,11 +1073,12 @@ fn mini_icon_btn(
 
 fn mini_create_conv_btn(
     tooltip_text: impl Into<SharedString>,
+    creating_tooltip_text: impl Into<SharedString>,
     creating: bool,
     on_click: impl Fn() + 'static,
 ) -> impl IntoElement {
     let tip: SharedString = if creating {
-        "Creating conversation…".into()
+        creating_tooltip_text.into()
     } else {
         tooltip_text.into()
     };

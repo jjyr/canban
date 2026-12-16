@@ -2134,7 +2134,16 @@ pub fn offline_remote_host_error(ui: Ui, host_id: &str) -> Option<String> {
         } else {
             summary.name
         };
-        return Some(format!("Host '{display}' is currently offline"));
+        let msg = match summary.connection {
+            HostConnectionState::Offline { .. } => {
+                format!("Host '{display}' is currently offline")
+            }
+            _ => format!(
+                "Host '{display}' is currently unavailable ({})",
+                summary.connection.short_status()
+            ),
+        };
+        return Some(msg);
     }
     None
 }
@@ -2201,8 +2210,17 @@ pub fn create_conversation(ui: Ui, project_id: String) {
         let hosts = ui.hosts.get_untracked();
         ui.snapshot.with_untracked(|s| operating_host_id(&hosts, s))
     } else {
-        ui.snapshot
-            .with_untracked(|s| s.project_host(&normalized_project).to_owned())
+        let resolved = ui
+            .snapshot
+            .with_untracked(|s| s.project_host(&normalized_project).to_owned());
+        if resolved == "local"
+            && let Some((host, _)) = canban_types::split_qualified_host_id(&normalized_project)
+            && !host.is_empty()
+        {
+            host.to_owned()
+        } else {
+            resolved
+        }
     };
     if let Some(err) = offline_remote_host_error(ui, &target_host) {
         let _ = ui.operation_error.try_set(err);
