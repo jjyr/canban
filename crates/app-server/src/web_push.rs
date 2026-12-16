@@ -64,13 +64,10 @@ impl ureq::unversioned::resolver::Resolver for SafePublicResolver {
         config: &ureq::config::Config,
         timeout: ureq::unversioned::transport::NextTimeout,
     ) -> std::result::Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let host = uri.host();
         let resolved = self.inner.resolve(uri, config, timeout)?;
         for addr in &resolved {
-            let disallowed = match addr.ip() {
-                IpAddr::V4(v4) => is_disallowed_ipv4(v4),
-                IpAddr::V6(v6) => is_disallowed_ipv6(v6),
-            };
-            if disallowed {
+            if !is_resolved_push_ip_permitted(host, addr.ip()) {
                 return Err(ureq::Error::Other(Box::new(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "Resolved push endpoint IP address is not permitted",
@@ -110,7 +107,7 @@ impl WebPushTransport for UreqWebPushTransport {
             builder = builder.header(name, value);
         }
         match builder.send(&req.body[..]) {
-            Ok(resp) => {
+            Ok(mut resp) => {
                 let status = resp.status().as_u16();
                 match status {
                     200..=299 => WebPushSendOutcome::Delivered,
@@ -124,7 +121,19 @@ impl WebPushTransport for UreqWebPushTransport {
                             .map(|secs| secs.saturating_mul(1000));
                         WebPushSendOutcome::RateLimited { retry_after_ms }
                     }
-                    code => WebPushSendOutcome::TransientError(format!("HTTP {code}")),
+                    code => {
+                        let detail = resp
+                            .body_mut()
+                            .read_to_string()
+                            .ok()
+                            .map(|s| s.trim().chars().take(160).collect::<String>())
+                            .filter(|s| !s.is_empty());
+                        let msg = match detail {
+                            Some(d) => format!("HTTP {code}: {d}"),
+                            None => format!("HTTP {code}"),
+                        };
+                        WebPushSendOutcome::TransientError(msg)
+                    }
                 }
             }
             Err(err) => WebPushSendOutcome::TransientError(err.to_string()),
@@ -139,6 +148,8 @@ pub struct WebPushDeliveryStats {
     pub suppressed: usize,
     pub pruned: usize,
     pub failed: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -236,11 +247,51 @@ fn decode_b64url(input: &str) -> Result<Vec<u8>> {
         .context("Invalid base64url encoding")
 }
 
+fn is_benchmark_fake_ip_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 198 && (o[1] & 0xfe) == 18
+}
+
+fn is_trusted_web_push_host(host: &str) -> bool {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    lower == "web.push.apple.com"
+        || lower.ends_with(".push.apple.com")
+        || lower == "fcm.googleapis.com"
+        || lower == "android.googleapis.com"
+        || lower == "updates.push.services.mozilla.com"
+        || lower.ends_with(".push.services.mozilla.com")
+        || lower.ends_with(".notify.windows.com")
+        || lower.ends_with(".push.samsungosp.com")
+}
+
+/// Checks whether a DNS-resolved IP address is permitted for a Web Push delivery target.
+/// Rejects all loopback, private, link-local, CGNAT, and reserved addresses, while allowing
+/// RFC 2544 `198.18.0.0/15` transparent TUN Fake-IPs strictly for known Web Push service hosts.
+pub fn is_resolved_push_ip_permitted(host: Option<&str>, ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            if is_benchmark_fake_ip_v4(v4) && host.is_some_and(is_trusted_web_push_host) {
+                return true;
+            }
+            !is_disallowed_ipv4(v4)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped()
+                && is_benchmark_fake_ip_v4(v4)
+                && host.is_some_and(is_trusted_web_push_host)
+            {
+                return true;
+            }
+            !is_disallowed_ipv6(v6)
+        }
+    }
+}
+
 fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     let is_this_network = o[0] == 0;
     let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
-    let is_benchmark = o[0] == 198 && (o[1] & 0xfe) == 18;
+    let is_benchmark = is_benchmark_fake_ip_v4(ip);
     let is_reserved = o[0] >= 240;
     ip.is_loopback()
         || ip.is_private()
@@ -644,8 +695,10 @@ impl AppServer {
             let now_ms = self.now_ms();
             let req = match build_web_push_request(&vapid, &sub, message, now_ms) {
                 Ok(req) => req,
-                Err(_) => {
+                Err(err) => {
                     stats.failed += 1;
+                    stats.last_error = Some(err.to_string());
+                    eprintln!("Canban web push ({}): build failed: {err}", sub.id);
                     if self
                         .store
                         .lock()
@@ -680,11 +733,19 @@ impl AppServer {
                         .unwrap()
                         .write(|db| canban_storage::web_push::delete_by_id(db.conn, &sub.id));
                 }
-                WebPushSendOutcome::RateLimited { .. } => {
+                WebPushSendOutcome::RateLimited { retry_after_ms } => {
                     stats.failed += 1;
+                    let msg = match retry_after_ms {
+                        Some(ms) => format!("Rate limited (retry in {}s)", ms / 1000),
+                        None => "Rate limited by push service".to_owned(),
+                    };
+                    eprintln!("Canban web push ({}): {msg}", sub.id);
+                    stats.last_error = Some(msg);
                 }
-                WebPushSendOutcome::TransientError(_) => {
+                WebPushSendOutcome::TransientError(err) => {
                     stats.failed += 1;
+                    eprintln!("Canban web push ({}): delivery failed: {err}", sub.id);
+                    stats.last_error = Some(err);
                     if self
                         .store
                         .lock()

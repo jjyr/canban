@@ -1801,8 +1801,8 @@ fn verify_mobile_chats_hierarchy_layout(now_ms: u64, template_project: &Project)
         .abs_rect(tab_bar_id)
         .context("missing Mobile tab bar rect")?;
     ensure!(
-        tab_bar_rect.2 >= viewport_w - 1.0 && tab_bar_rect.3 >= 57.5,
-        "Mobile tab bar ({tab_bar_rect:?}) must span full width ({viewport_w}) and >= 58px height"
+        tab_bar_rect.2 >= viewport_w - 1.0 && tab_bar_rect.3 >= 49.5,
+        "Mobile tab bar ({tab_bar_rect:?}) must span full width ({viewport_w}) and >= 50px height"
     );
     ensure!(
         ((tab_bar_rect.1 + tab_bar_rect.3) - 844.0).abs() <= 1.0,

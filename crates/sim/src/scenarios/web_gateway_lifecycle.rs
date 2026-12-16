@@ -447,8 +447,44 @@ pub fn run(seed: u64) -> Result<u64> {
         let stats_1 =
             world.server_call(HOST, "web.push.test", json!({ "session_id": session_c_id }))?;
         ensure!(
-            stats_1["pruned"].as_u64() == Some(1) && stats_1["failed"].as_u64() == Some(1),
-            "expected 1 gone-pruned + 1 transient failure on attempt 1, got: {stats_1}"
+            stats_1["pruned"].as_u64() == Some(1)
+                && stats_1["failed"].as_u64() == Some(1)
+                && stats_1["last_error"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty()),
+            "expected 1 gone-pruned + 1 transient failure with last_error on attempt 1, got: {stats_1}"
+        );
+        // DNS-resolved Fake-IP (198.18.0.0/15, used by Surge/Clash/Mihomo TUN) must be allowed
+        // strictly for known Web Push service hosts, while untrusted hosts, private/loopback/CGNAT
+        // IPs, and literal Fake-IP URLs remain blocked.
+        let fake_ip: std::net::IpAddr = "198.18.0.48".parse()?;
+        let fake_ip_hi: std::net::IpAddr = "198.19.255.1".parse()?;
+        ensure!(
+            canban_app_server::web_push::is_resolved_push_ip_permitted(
+                Some("web.push.apple.com"),
+                fake_ip,
+            ) && canban_app_server::web_push::is_resolved_push_ip_permitted(
+                Some("fcm.googleapis.com"),
+                fake_ip_hi,
+            ),
+            "expected 198.18.0.0/15 TUN Fake-IP to be permitted for trusted Web Push service hosts"
+        );
+        ensure!(
+            !canban_app_server::web_push::is_resolved_push_ip_permitted(
+                Some("evil.example.com"),
+                fake_ip,
+            ) && !canban_app_server::web_push::is_resolved_push_ip_permitted(
+                Some("web.push.apple.com"),
+                "127.0.0.1".parse()?,
+            ) && !canban_app_server::web_push::is_resolved_push_ip_permitted(
+                Some("web.push.apple.com"),
+                "10.0.0.1".parse()?,
+            ) && !canban_app_server::web_push::is_resolved_push_ip_permitted(
+                Some("web.push.apple.com"),
+                "100.64.0.1".parse()?,
+            ) && canban_app_server::web_push::validate_push_endpoint("https://198.18.0.48/push")
+                .is_err(),
+            "SSRF protection must still reject untrusted Fake-IP hosts, private/loopback/CGNAT IPs, and literal Fake-IP URLs"
         );
         let status_c_1 = world.server_call(
             HOST,

@@ -780,7 +780,9 @@ pub(crate) fn mobile_tab_bar(
         ];
         let row = view()
             .w_full()
-            .h(px(58.))
+            .h(px(50.))
+            .pt_1()
+            .pb(px(2.))
             .flex_row()
             .flex_shrink_0()
             .items_center()
@@ -872,7 +874,7 @@ pub(crate) fn mobile_tab_bar(
                 px(if keyboard_height().0 > 0.0 {
                     0.0
                 } else {
-                    safe_area().bottom.0
+                    (safe_area().bottom.0 - 14.0).max(0.0)
                 })
             }));
         }

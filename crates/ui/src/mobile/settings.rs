@@ -971,12 +971,16 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                     .flex_shrink_0(),
                             )
                             .child(
-                                text("Send Test Notification")
-                                    .text_size(px(MOBILE_BODY))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(ACCENT)
-                                    .truncate()
-                                    .min_w(px(0.)),
+                                text(if push_busy {
+                                    "Sending…"
+                                } else {
+                                    "Send Test Notification"
+                                })
+                                .text_size(px(MOBILE_BODY))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ACCENT)
+                                .truncate()
+                                .min_w(px(0.)),
                             ),
                     )
                     .on_press(move |_: &()| {

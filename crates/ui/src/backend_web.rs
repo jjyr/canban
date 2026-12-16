@@ -97,6 +97,8 @@ struct WebPushTestResult {
     pruned: u64,
     #[serde(default)]
     failed: u64,
+    #[serde(default)]
+    last_error: Option<String>,
 }
 
 struct WebState {
@@ -144,6 +146,7 @@ struct WebState {
     push_busy: Option<Signal<bool>>,
     push_error: Option<Signal<String>>,
     push_test_status: Option<Signal<String>>,
+    push_test_seq: u64,
     vapid_public_key: Option<String>,
     vapid_prefetching: bool,
     navigate_listener: Option<Rc<dyn Fn(String)>>,
@@ -197,6 +200,7 @@ impl Default for WebState {
             push_busy: None,
             push_error: None,
             push_test_status: None,
+            push_test_seq: 0,
             vapid_public_key: None,
             vapid_prefetching: false,
             navigate_listener: None,
@@ -1999,18 +2003,46 @@ pub fn send_test_web_push() {
     if already_busy {
         return;
     }
+    let seq = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.push_test_seq = st.push_test_seq.wrapping_add(1);
+        st.push_test_seq
+    });
     set_push_busy_val(true);
     set_push_error_val("");
     set_push_test_status_val("");
+    set_timeout(Duration::from_secs(15), move || {
+        let still_active = STATE.with(|s| {
+            let st = s.borrow();
+            st.push_test_seq == seq && st.push_busy.is_some_and(|sig| sig.get_untracked())
+        });
+        if still_active {
+            set_push_busy_val(false);
+            set_push_error_val("Test notification timed out");
+        }
+    });
     spawn(async move {
-        match call_local("web.push.test", json!({})).await {
+        let res = call_local("web.push.test", json!({})).await;
+        let still_current = STATE.with(|s| s.borrow().push_test_seq == seq);
+        if !still_current {
+            return;
+        }
+        match res {
             Ok(val) => {
                 let result: WebPushTestResult = serde_json::from_value(val).unwrap_or_default();
                 set_push_busy_val(false);
                 if result.delivered > 0 {
                     set_push_test_status_val("Sent");
                 } else if result.failed > 0 {
-                    set_push_error_val(format!("Delivery failed ({})", result.failed));
+                    let detail = result
+                        .last_error
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    match detail {
+                        Some(msg) => set_push_error_val(format!("Delivery failed: {msg}")),
+                        None => set_push_error_val(format!("Delivery failed ({})", result.failed)),
+                    }
                 } else {
                     set_push_error_val("No active subscription");
                 }
