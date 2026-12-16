@@ -7,9 +7,12 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<link rel="icon" href="/icon.svg" type="image/svg+xml">
-<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
-<link rel="manifest" href="/manifest.webmanifest">
+<meta name="apple-mobile-web-app-title" content="Canban">
+<link rel="icon" href="{{ASSET_BASE}}/icon.svg" type="image/svg+xml">
+<link rel="icon" type="image/png" sizes="192x192" href="{{ASSET_BASE}}/icon-192.png">
+<link rel="apple-touch-icon" sizes="180x180" href="{{ASSET_BASE}}/apple-touch-icon.png">
+<link rel="apple-touch-icon" href="{{ASSET_BASE}}/apple-touch-icon.png">
+<link rel="manifest" href="{{ASSET_BASE}}/manifest.webmanifest">
 <title>Canban</title>
 <style>
   :root {
@@ -40,6 +43,12 @@
   }
   #app .nsh-scroll {
     contain: layout style;
+  }
+  .canban-mobile-sheet-header {
+    touch-action: none;
+  }
+  .canban-mobile-sheet .nsh-scroll {
+    overscroll-behavior-y: contain;
   }
   #app .canban-composer-ta textarea {
     padding-top: 10px;
@@ -504,7 +513,7 @@
   }
 
   async function fetchWasmWithProgress() {
-    const url = "/canban_web.wasm";
+    const url = "{{ASSET_BASE}}/canban_web.wasm";
     const t0 = performance.now();
     logBoot(`fetch ${url} (${location.host})`);
     setProgress("Downloading app…", "Connecting…", 5);
@@ -575,8 +584,8 @@
 
   async function boot() {
     logBoot(`boot ${location.origin}${location.pathname}`);
-    setProgress("Loading runtime…", "/nsh.js", 2);
-    const { createPlayer } = await import("/nsh.js");
+    setProgress("Loading runtime…", "{{ASSET_BASE}}/nsh.js", 2);
+    const { createPlayer } = await import("{{ASSET_BASE}}/nsh.js");
     logBoot("nsh.js loaded");
     options.wasm = await fetchWasmWithProgress();
     const player = await createPlayer(appEl, options);
