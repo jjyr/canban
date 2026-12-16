@@ -553,21 +553,31 @@ pub fn resolve_target_host(
     params: &Value,
     active_project_id: Option<&str>,
 ) -> String {
+    let explicit_host = || {
+        params
+            .get("host_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("local")
+            .to_owned()
+    };
     #[cfg(feature = "native-client")]
     {
         BACKEND
             .get()
             .map(|b| b.resolve_target_host(method, params, active_project_id))
-            .unwrap_or_else(|| "local".into())
+            .unwrap_or_else(explicit_host)
     }
     #[cfg(all(not(feature = "native-client"), target_arch = "wasm32"))]
     {
+        let _ = explicit_host;
         crate::backend_web::resolve_target_host(method, params, active_project_id)
     }
     #[cfg(all(not(feature = "native-client"), not(target_arch = "wasm32")))]
     {
-        let _ = (method, params, active_project_id);
-        "local".into()
+        let _ = (method, active_project_id);
+        explicit_host()
     }
 }
 

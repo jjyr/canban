@@ -14,10 +14,11 @@ use canban_types::{
     Bot, BotSchedule, BotScope, Card, CardEventSummary, CardResolution, ChannelAccountStatus,
     ChannelAccountSummary, ChannelBinding, ChannelBindingKind, ChannelPlatform,
     ChannelPolicyConfig, ChatContentPart, ChatDeltaPatch, ChatMessage, ChatMessageStatus,
-    ChatSenderKind, ChatThreadSummary, HostSummary, ManagedWorktree, OrchestratorConfig,
-    PairingRequest, PairingStatus, PendingAction, PendingActionStatus, PermissionPolicy, Project,
-    ScheduleOverlap, ScheduleState, Snapshot, SourceTrust, Stage, TerminalContext, TerminalEntry,
-    TerminalGitSync, TerminalGitWorktree, ThreadOwner, Workflow,
+    ChatSenderKind, ChatThread, ChatThreadSummary, HostConnectionState, HostSummary,
+    ManagedWorktree, OrchestratorConfig, PairingRequest, PairingStatus, PendingAction,
+    PendingActionStatus, PermissionPolicy, Project, ScheduleOverlap, ScheduleState, Snapshot,
+    SourceTrust, Stage, TerminalContext, TerminalEntry, TerminalGitSync, TerminalGitWorktree,
+    ThreadOwner, Workflow,
 };
 use canban_ui::{
     card_actions,
@@ -4375,6 +4376,540 @@ fn mutation_policy_exhaustiveness_gate(world: &mut SimWorld) -> Result<()> {
     Ok(())
 }
 
+fn conversation_create_multihost_feedback_and_concurrency(
+    world: &mut SimWorld,
+    now_ms: u64,
+    seed: u64,
+) -> Result<()> {
+    let mut snap = build_fixture(1, now_ms);
+    let local_proj_id = snap
+        .projects
+        .first()
+        .context("fixture missing local project")?
+        .id
+        .clone();
+    let remote_proj_id = "proj-remote-devpc".to_owned();
+    let mut remote_proj = snap.projects[0].clone();
+    remote_proj.id = remote_proj_id.clone();
+    remote_proj.name = "RemoteApp".into();
+    snap.projects.push(remote_proj);
+    snap.entity_hosts
+        .insert(local_proj_id.clone(), "local".into());
+    snap.entity_hosts
+        .insert(remote_proj_id.clone(), "devpc".into());
+
+    let local_host = snap
+        .host_summaries
+        .get("local")
+        .cloned()
+        .context("fixture missing local host")?;
+    let devpc_host_online = HostSummary {
+        id: "devpc".into(),
+        name: "devpc".into(),
+        is_local: false,
+        transport_label: "tailscale".into(),
+        endpoint_label: "devpc.ts.net:9443".into(),
+        ssh_target: None,
+        server_id: Some("srv-devpc".into()),
+        server_pubkey_fingerprint: Some("fp-devpc".into()),
+        connection: HostConnectionState::Connected {
+            rtt_ms: 850,
+            api_version: 1,
+            version: "0.1.0".into(),
+            platform: "linux".into(),
+        },
+        active_agents: 0,
+        max_agents: 4,
+        project_count: 1,
+        reconnect_count: 0,
+        last_synced_at: Some(now_ms),
+        pending_mutations: 0,
+        sync_conflicts: 0,
+        next_retry_at: None,
+    };
+    snap.host_summaries
+        .insert("devpc".into(), devpc_host_online.clone());
+
+    let make_thread = |thread_id: &str, conv_id: &str, project_id: &str, title: &str| ChatThread {
+        id: thread_id.to_owned(),
+        owner: ThreadOwner::conversation(conv_id.to_owned(), project_id.to_owned()),
+        scope_id: Some(project_id.to_owned()),
+        bot_id: Some("main".to_owned()),
+        title: title.to_owned(),
+        acp_agent: None,
+        acp_model: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        pinned: false,
+        last_message_at: now_ms,
+        last_sequence: 0,
+        archived: false,
+        external_channel: None,
+        created_at: now_ms,
+    };
+
+    let mut s = PerfSession::new(now_ms, seed ^ 0xC047_C4E8, snap, "chats", true)?;
+    {
+        let hosts = vec![local_host.clone(), devpc_host_online.clone()];
+        s.act(move |ui| {
+            ui.hosts.set(hosts);
+            ui.chats.sidebar_collapsed.set(false);
+        })?;
+    }
+    let _ = s.requests();
+
+    // -------------------------------------------------------------------------
+    // 1. Immediate creating state + silent duplicate no-op on slow remote host
+    // -------------------------------------------------------------------------
+    {
+        let pid = remote_proj_id.clone();
+        s.act(move |ui| {
+            chats_state::create_conversation(ui, pid);
+        })?;
+    }
+    let (creating_remote, pending_after_first, op_err_first) = {
+        let pid = remote_proj_id.clone();
+        s.read(move |ui| {
+            (
+                ui.is_creating_conversation(&pid),
+                ui.pending.get_untracked(),
+                ui.operation_error.get_untracked(),
+            )
+        })?
+    };
+    ensure!(
+        creating_remote,
+        "remote project must enter creating state immediately before RPC resolves"
+    );
+    ensure!(
+        pending_after_first,
+        "ui.pending must be true while remote chat.thread.create is in flight"
+    );
+    ensure!(
+        op_err_first.is_empty(),
+        "operation_error must stay empty on initial create_conversation, got {op_err_first:?}"
+    );
+    ensure!(
+        s.mounted.text("Creating…"),
+        "sidebar rail must immediately render 'Creating…' placeholder while in flight"
+    );
+    if let Some(creating_btn) = s.mounted.node("Creating conversation…") {
+        ensure!(
+            s.mounted.is_disabled(creating_btn),
+            "sidebar create button must be disabled while creating"
+        );
+    }
+
+    let mut devpc_reqs: Vec<RpcRequest> = s
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "chat.thread.create")
+        .collect();
+    ensure!(
+        devpc_reqs.len() == 1,
+        "expected exactly 1 chat.thread.create RPC for devpc, got {}",
+        devpc_reqs.len()
+    );
+    let devpc_req = devpc_reqs.remove(0);
+    ensure!(
+        devpc_req.params["project_id"].as_str() == Some(remote_proj_id.as_str()),
+        "devpc RPC project_id mismatch: {:?}",
+        devpc_req.params
+    );
+    ensure!(
+        devpc_req.params["host_id"].as_str() == Some("devpc"),
+        "devpc RPC must route to host_id='devpc': {:?}",
+        devpc_req.params
+    );
+
+    // Duplicate click on the SAME scope while still in flight must be a silent no-op.
+    {
+        let pid = remote_proj_id.clone();
+        s.act(move |ui| {
+            chats_state::create_conversation(ui, pid);
+        })?;
+    }
+    let (creating_after_dup, op_err_dup) = {
+        let pid = remote_proj_id.clone();
+        s.read(move |ui| {
+            (
+                ui.is_creating_conversation(&pid),
+                ui.operation_error.get_untracked(),
+            )
+        })?
+    };
+    ensure!(
+        creating_after_dup,
+        "duplicate click must keep creating state active for {remote_proj_id}"
+    );
+    ensure!(
+        op_err_dup.is_empty(),
+        "duplicate click must be a silent no-op without operation_error, got {op_err_dup:?}"
+    );
+    let dup_rpcs: Vec<_> = s
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "chat.thread.create")
+        .collect();
+    ensure!(
+        dup_rpcs.is_empty(),
+        "duplicate click while in flight must NOT dispatch a second chat.thread.create RPC (got {})",
+        dup_rpcs.len()
+    );
+    world.hit("ui_perf_async.conv_create_immediate_feedback_and_dedup");
+
+    // -------------------------------------------------------------------------
+    // 2. Cross-host / cross-scope non-blocking concurrency
+    // -------------------------------------------------------------------------
+    {
+        let pid = local_proj_id.clone();
+        s.act(move |ui| {
+            chats_state::create_conversation(ui, pid);
+        })?;
+    }
+    let (creating_remote_both, creating_local_both, pending_both, op_err_both) = {
+        let rpid = remote_proj_id.clone();
+        let lpid = local_proj_id.clone();
+        s.read(move |ui| {
+            (
+                ui.is_creating_conversation(&rpid),
+                ui.is_creating_conversation(&lpid),
+                ui.pending.get_untracked(),
+                ui.operation_error.get_untracked(),
+            )
+        })?
+    };
+    ensure!(
+        creating_remote_both && creating_local_both,
+        "both remote and local scopes must concurrently report creating=true"
+    );
+    ensure!(
+        pending_both,
+        "ui.pending must be true with 2 in-flight creates"
+    );
+    ensure!(
+        op_err_both.is_empty(),
+        "concurrent cross-host create must not produce operation_error, got {op_err_both:?}"
+    );
+
+    let mut local_reqs: Vec<RpcRequest> = s
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "chat.thread.create")
+        .collect();
+    ensure!(
+        local_reqs.len() == 1,
+        "expected exactly 1 concurrent chat.thread.create RPC for local project, got {}",
+        local_reqs.len()
+    );
+    let local_req = local_reqs.remove(0);
+    ensure!(
+        local_req.params["project_id"].as_str() == Some(local_proj_id.as_str()),
+        "local RPC project_id mismatch: {:?}",
+        local_req.params
+    );
+    ensure!(
+        local_req.params.get("host_id").is_none(),
+        "local RPC should not include remote host_id: {:?}",
+        local_req.params
+    );
+
+    // Resolve local RPC while devpc RPC is STILL held in flight.
+    let local_thread = make_thread(
+        "thread-local-concurrent",
+        "conv-local-concurrent",
+        &local_proj_id,
+        "Local Concurrent Chat",
+    );
+    let _ = local_req
+        .response
+        .send(Ok(json!({ "thread": local_thread })));
+    s.pump()?;
+
+    let (
+        creating_local_done,
+        creating_remote_still,
+        pending_still,
+        selected_after_local,
+        has_local_thread,
+        op_err_after_local,
+    ) = {
+        let rpid = remote_proj_id.clone();
+        let lpid = local_proj_id.clone();
+        s.read(move |ui| {
+            let snap = ui.snapshot.get_untracked();
+            (
+                ui.is_creating_conversation(&lpid),
+                ui.is_creating_conversation(&rpid),
+                ui.pending.get_untracked(),
+                ui.chats.selected_thread.get_untracked(),
+                snap.chat_threads
+                    .iter()
+                    .any(|t| t.id == "thread-local-concurrent"),
+                ui.operation_error.get_untracked(),
+            )
+        })?
+    };
+    ensure!(
+        !creating_local_done,
+        "local scope creating state must clear once local RPC finishes"
+    );
+    ensure!(
+        creating_remote_still,
+        "local create finishing must NOT clear devpc's in-flight creating state"
+    );
+    ensure!(
+        pending_still,
+        "ui.pending must stay true while devpc's create is still in flight"
+    );
+    ensure!(
+        has_local_thread && selected_after_local == "thread-local-concurrent",
+        "local create must succeed and open without waiting for devpc (has={has_local_thread}, selected={selected_after_local:?})"
+    );
+    ensure!(
+        op_err_after_local.is_empty(),
+        "unexpected operation_error after local create: {op_err_after_local:?}"
+    );
+    world.hit("ui_perf_async.conv_create_cross_host_concurrency");
+
+    // -------------------------------------------------------------------------
+    // 3. Completion & cleanup of delayed devpc RPC
+    // -------------------------------------------------------------------------
+    let devpc_thread = make_thread(
+        "thread-devpc-1",
+        "conv-devpc-1",
+        &remote_proj_id,
+        "Devpc Remote Chat",
+    );
+    let _ = devpc_req
+        .response
+        .send(Ok(json!({ "thread": devpc_thread })));
+    s.pump()?;
+
+    let (
+        creating_remote_done,
+        creating_scopes_empty,
+        pending_all_done,
+        selected_after_devpc,
+        has_devpc_thread,
+        devpc_entity_host,
+        op_err_after_devpc,
+    ) = {
+        let rpid = remote_proj_id.clone();
+        s.read(move |ui| {
+            let snap = ui.snapshot.get_untracked();
+            (
+                ui.is_creating_conversation(&rpid),
+                ui.creating_conversation_scopes().is_empty(),
+                ui.pending.get_untracked(),
+                ui.chats.selected_thread.get_untracked(),
+                snap.chat_threads.iter().any(|t| t.id == "thread-devpc-1"),
+                snap.entity_hosts.get("thread-devpc-1").cloned(),
+                ui.operation_error.get_untracked(),
+            )
+        })?
+    };
+    ensure!(
+        !creating_remote_done && creating_scopes_empty,
+        "devpc creating state must clear once RPC resolves"
+    );
+    ensure!(
+        !pending_all_done,
+        "ui.pending must return to false once all concurrent creates finish"
+    );
+    ensure!(
+        has_devpc_thread && selected_after_devpc == "thread-devpc-1",
+        "devpc thread must be inserted into snapshot and opened (has={has_devpc_thread}, selected={selected_after_devpc:?})"
+    );
+    ensure!(
+        devpc_entity_host.as_deref() == Some("devpc"),
+        "devpc thread must be mapped to entity_hosts['thread-devpc-1'] = 'devpc', got {devpc_entity_host:?}"
+    );
+    ensure!(
+        op_err_after_devpc.is_empty(),
+        "operation_error must stay empty after successful devpc create, got {op_err_after_devpc:?}"
+    );
+    ensure!(
+        !s.mounted.text("Creating…"),
+        "'Creating…' placeholder must be removed after all creates finish"
+    );
+    world.hit("ui_perf_async.conv_create_completion_and_cleanup");
+
+    // -------------------------------------------------------------------------
+    // 4. Mid-flight failure/disconnect rollback + subsequent retry recovery
+    // -------------------------------------------------------------------------
+    let _ = s.requests();
+    {
+        let pid = remote_proj_id.clone();
+        s.act(move |ui| {
+            chats_state::create_conversation(ui, pid);
+        })?;
+    }
+    let mut fail_reqs: Vec<RpcRequest> = s
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "chat.thread.create")
+        .collect();
+    ensure!(
+        fail_reqs.len() == 1,
+        "expected 1 chat.thread.create RPC before injecting failure, got {}",
+        fail_reqs.len()
+    );
+    let fail_req = fail_reqs.remove(0);
+    let _ = fail_req
+        .response
+        .send(Err(anyhow!("devpc disconnected mid-flight")));
+    s.pump()?;
+
+    let (creating_after_fail, pending_after_fail, op_err_after_fail) = {
+        let rpid = remote_proj_id.clone();
+        s.read(move |ui| {
+            (
+                ui.is_creating_conversation(&rpid),
+                ui.pending.get_untracked(),
+                ui.operation_error.get_untracked(),
+            )
+        })?
+    };
+    ensure!(
+        !creating_after_fail,
+        "mid-flight RPC failure must immediately clear creating state (no stuck spinner)"
+    );
+    ensure!(
+        !pending_after_fail,
+        "ui.pending must return to false after mid-flight failure"
+    );
+    ensure!(
+        op_err_after_fail.contains("devpc disconnected mid-flight"),
+        "operation_error must report mid-flight failure, got {op_err_after_fail:?}"
+    );
+    ensure!(
+        !s.mounted.text("Creating…"),
+        "'Creating…' placeholder must clear after mid-flight failure"
+    );
+
+    // Retry after recovery must succeed cleanly.
+    {
+        let pid = remote_proj_id.clone();
+        s.act(move |ui| {
+            chats_state::create_conversation(ui, pid);
+        })?;
+    }
+    let mut retry_reqs: Vec<RpcRequest> = s
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "chat.thread.create")
+        .collect();
+    ensure!(
+        retry_reqs.len() == 1,
+        "expected 1 retry chat.thread.create RPC after failure rollback, got {}",
+        retry_reqs.len()
+    );
+    let retry_req = retry_reqs.remove(0);
+    let retry_thread = make_thread(
+        "thread-devpc-retry",
+        "conv-devpc-retry",
+        &remote_proj_id,
+        "Devpc Retry Chat",
+    );
+    let _ = retry_req
+        .response
+        .send(Ok(json!({ "thread": retry_thread })));
+    s.pump()?;
+
+    let (creating_after_retry, pending_after_retry, selected_after_retry, op_err_after_retry) = {
+        let rpid = remote_proj_id.clone();
+        s.read(move |ui| {
+            (
+                ui.is_creating_conversation(&rpid),
+                ui.pending.get_untracked(),
+                ui.chats.selected_thread.get_untracked(),
+                ui.operation_error.get_untracked(),
+            )
+        })?
+    };
+    ensure!(
+        !creating_after_retry && !pending_after_retry,
+        "retry completion must leave creating=false and pending=false"
+    );
+    ensure!(
+        selected_after_retry == "thread-devpc-retry",
+        "retry create must open 'thread-devpc-retry', got {selected_after_retry:?}"
+    );
+    ensure!(
+        op_err_after_retry.is_empty(),
+        "retry create must clear previous operation_error, got {op_err_after_retry:?}"
+    );
+    world.hit("ui_perf_async.conv_create_failure_rollback_and_retry");
+
+    // -------------------------------------------------------------------------
+    // 5. Known-offline host pre-flight fast-fail
+    // -------------------------------------------------------------------------
+    let mut devpc_host_offline = devpc_host_online;
+    devpc_host_offline.connection = HostConnectionState::Offline {
+        error: "connection refused".into(),
+        cached_at: Some(now_ms),
+    };
+    {
+        let hosts = vec![local_host, devpc_host_offline.clone()];
+        s.act(move |ui| {
+            ui.hosts.set(hosts);
+            ui.snapshot.update(|snap| {
+                snap.host_summaries
+                    .insert("devpc".into(), devpc_host_offline);
+            });
+            ui.operation_error.set(String::new());
+        })?;
+    }
+    let _ = s.requests();
+
+    {
+        let pid = remote_proj_id.clone();
+        s.act(move |ui| {
+            chats_state::create_conversation(ui, pid);
+        })?;
+    }
+    let offline_rpcs: Vec<_> = s
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "chat.thread.create")
+        .collect();
+    ensure!(
+        offline_rpcs.is_empty(),
+        "offline pre-flight check must fail fast without dispatching any chat.thread.create RPC (got {})",
+        offline_rpcs.len()
+    );
+    let (creating_offline, pending_offline, op_err_offline) = {
+        let rpid = remote_proj_id.clone();
+        s.read(move |ui| {
+            (
+                ui.is_creating_conversation(&rpid),
+                ui.pending.get_untracked(),
+                ui.operation_error.get_untracked(),
+            )
+        })?
+    };
+    ensure!(
+        !creating_offline,
+        "offline fast-fail must NOT leave is_creating_conversation == true"
+    );
+    ensure!(
+        !pending_offline,
+        "offline fast-fail must NOT leave ui.pending == true"
+    );
+    ensure!(
+        op_err_offline.to_ascii_lowercase().contains("offline") && op_err_offline.contains("devpc"),
+        "offline fast-fail must populate an offline error mentioning 'devpc', got {op_err_offline:?}"
+    );
+    ensure!(
+        !s.mounted.text("Creating…"),
+        "offline fast-fail must not render 'Creating…' placeholder"
+    );
+    world.hit("ui_perf_async.conv_create_offline_preflight_fast_fail");
+
+    Ok(())
+}
+
 pub fn run(seed: u64) -> Result<u64> {
     let config = SimWorldConfig::desktop_default(seed, "ui_perf_async");
     run_with_world(config, |world| {
@@ -4394,6 +4929,7 @@ pub fn run(seed: u64) -> Result<u64> {
         mutation_policy_exhaustiveness_gate(world)?;
         desktop_chat_cache_gap_and_reload_regressions(world, now_ms, seed)?;
         desktop_workbench_tasks_ux_regressions(world, now_ms, seed)?;
+        conversation_create_multihost_feedback_and_concurrency(world, now_ms, seed)?;
         InvariantOracle::default().check_quiescent_invariants(world)?;
         Ok(super::finalize_digest(world))
     })

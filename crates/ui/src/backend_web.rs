@@ -389,10 +389,16 @@ pub fn config_for_host(_host_id: &str) -> Config {
 
 pub fn resolve_target_host(
     _method: &str,
-    _params: &Value,
+    params: &Value,
     _active_project_id: Option<&str>,
 ) -> String {
-    "local".into()
+    params
+        .get("host_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local")
+        .to_owned()
 }
 
 pub fn server_notice() -> Option<String> {

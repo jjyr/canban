@@ -1122,6 +1122,11 @@ const UI_PERF_ASYNC_REQUIRED_COVERAGE: &[&str] = &[
     "desktop_ui.chat_cache_lru_bounded",
     "desktop_ui.chat_delta_gap_recovered",
     "desktop_ui.concurrent_reload_queued",
+    "ui_perf_async.conv_create_immediate_feedback_and_dedup",
+    "ui_perf_async.conv_create_cross_host_concurrency",
+    "ui_perf_async.conv_create_completion_and_cleanup",
+    "ui_perf_async.conv_create_failure_rollback_and_retry",
+    "ui_perf_async.conv_create_offline_preflight_fast_fail",
 ];
 
 const MULTIHOST_CHAT_FASTPATH_REQUIRED_COVERAGE: &[&str] = &[
