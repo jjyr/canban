@@ -342,6 +342,9 @@ impl AppServer {
                 thread.orchestrator = None;
             }
             db.save_chat_thread(&thread)?;
+            if archived_requested == Some(true) {
+                let _ = db.close_open_pending_actions_for_thread(&thread.id, now_ms)?;
+            }
             Ok(thread)
         })?;
         if archived_requested == Some(true)

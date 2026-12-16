@@ -414,7 +414,25 @@ impl Db<'_> {
             ensure!(!bot.builtin, "Cannot delete built-in bot");
         }
         self.conn.execute(
-            "DELETE FROM chat_threads WHERE owner_kind = 'bot' AND owner_id = ?1",
+            "DELETE FROM pending_actions \
+             WHERE bot_id = ?1 \
+                OR thread_id IN (\
+                    SELECT id FROM chat_threads \
+                    WHERE (owner_kind = 'bot' AND owner_id = ?1) \
+                       OR (owner_kind = 'channel' AND (\
+                           bot_id = ?1 \
+                           OR json_extract(external_channel_json, '$.bound_bot_id') = ?1\
+                       ))\
+                )",
+            [id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM chat_threads \
+             WHERE (owner_kind = 'bot' AND owner_id = ?1) \
+                OR (owner_kind = 'channel' AND (\
+                    bot_id = ?1 \
+                    OR json_extract(external_channel_json, '$.bound_bot_id') = ?1\
+                ))",
             [id],
         )?;
         let changed = self.conn.execute("DELETE FROM bots WHERE id = ?1", [id])?;
@@ -992,13 +1010,22 @@ impl Db<'_> {
         if let Some(status) = status_filter {
             let mut q = self.conn.prepare(&format!(
                 "SELECT {PENDING_ACTION_COLS} FROM pending_actions \
-                 WHERE status = ?1 ORDER BY created_at DESC, id ASC LIMIT ?2"
+                 WHERE status = ?1 \
+                   AND (status != 'open' OR NOT EXISTS (\
+                       SELECT 1 FROM chat_threads t \
+                       WHERE t.id = pending_actions.thread_id AND t.archived = 1\
+                   )) \
+                 ORDER BY created_at DESC, id ASC LIMIT ?2"
             ))?;
             let rows = q.query_map(params![status.as_str(), capped], pending_action_from_row)?;
             return Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?);
         }
         let mut q = self.conn.prepare(&format!(
             "SELECT {PENDING_ACTION_COLS} FROM pending_actions \
+             WHERE status != 'open' OR NOT EXISTS (\
+                 SELECT 1 FROM chat_threads t \
+                 WHERE t.id = pending_actions.thread_id AND t.archived = 1\
+             ) \
              ORDER BY created_at DESC, id ASC LIMIT ?1"
         ))?;
         let rows = q.query_map([capped], pending_action_from_row)?;
@@ -1150,6 +1177,19 @@ impl Db<'_> {
             params![id, now_ms as i64],
         )?;
         Ok(changed > 0)
+    }
+
+    pub fn close_open_pending_actions_for_thread(
+        &self,
+        thread_id: &str,
+        now_ms: u64,
+    ) -> Result<usize> {
+        let changed = self.conn.execute(
+            "UPDATE pending_actions SET status = 'cancelled', resolved_at = ?2 \
+             WHERE thread_id = ?1 AND status = 'open'",
+            params![thread_id, now_ms as i64],
+        )?;
+        Ok(changed)
     }
 
     pub fn supersede_orphaned_permission_actions(&self, now_ms: u64) -> Result<usize> {
