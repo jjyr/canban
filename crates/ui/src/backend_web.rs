@@ -144,6 +144,8 @@ struct WebState {
     push_busy: Option<Signal<bool>>,
     push_error: Option<Signal<String>>,
     push_test_status: Option<Signal<String>>,
+    vapid_public_key: Option<String>,
+    vapid_prefetching: bool,
     navigate_listener: Option<Rc<dyn Fn(String)>>,
     pending_navigate_url: Option<String>,
 }
@@ -195,6 +197,8 @@ impl Default for WebState {
             push_busy: None,
             push_error: None,
             push_test_status: None,
+            vapid_public_key: None,
+            vapid_prefetching: false,
             navigate_listener: None,
             pending_navigate_url: None,
         }
@@ -220,6 +224,8 @@ fn clear_cached_state(st: &mut WebState) {
     st.last_ws_seq = None;
     st.last_delta_seq = None;
     st.seq_at_disconnect = None;
+    st.vapid_public_key = None;
+    st.vapid_prefetching = false;
 }
 
 fn clear_outbox_state(st: &mut WebState) {
@@ -1921,6 +1927,36 @@ pub fn push_test_status() -> String {
 pub fn request_push_status() {
     install_push_bridge();
     host_post("canban:push:status", json!({}));
+    let should_prefetch = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if st.authenticated && st.vapid_public_key.is_none() && !st.vapid_prefetching {
+            st.vapid_prefetching = true;
+            true
+        } else {
+            false
+        }
+    });
+    if should_prefetch {
+        spawn(async move {
+            let fetched = call_local("web.push.vapid_public_key", json!({}))
+                .await
+                .ok()
+                .and_then(|val| {
+                    val.get("public_key")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                });
+            STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                st.vapid_prefetching = false;
+                if let Some(key) = fetched {
+                    st.vapid_public_key = Some(key);
+                }
+            });
+        });
+    }
 }
 
 pub fn enable_web_push() {
@@ -1934,31 +1970,11 @@ pub fn enable_web_push() {
     set_push_busy_val(true);
     set_push_error_val("");
     set_push_test_status_val("");
-    spawn(async move {
-        match call_local("web.push.vapid_public_key", json!({})).await {
-            Ok(val) => {
-                let public_key = val
-                    .get("public_key")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                if let Some(vapid_public_key) = public_key {
-                    host_post(
-                        "canban:push:subscribe",
-                        json!({ "vapid_public_key": vapid_public_key }),
-                    );
-                } else {
-                    set_push_busy_val(false);
-                    set_push_error_val("Missing VAPID public key");
-                }
-            }
-            Err(err) => {
-                set_push_busy_val(false);
-                set_push_error_val(err.to_string());
-            }
-        }
-    });
+    let cached_vapid = STATE.with(|s| s.borrow().vapid_public_key.clone());
+    host_post(
+        "canban:push:subscribe",
+        json!({ "vapid_public_key": cached_vapid }),
+    );
 }
 
 pub fn disable_web_push() {

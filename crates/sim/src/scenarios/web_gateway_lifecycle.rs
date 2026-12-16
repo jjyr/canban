@@ -1251,6 +1251,36 @@ fn verify_web_hashed_assets_and_chat_rpc(
             query_push_pos > run_rust_pos,
             "index.html boot() must call queryPushStatus() after player.runRust()"
         );
+        let subscribe_push_fn = index_html
+            .split_once("async function subscribePush(")
+            .and_then(|(_, rest)| rest.split_once("async function unsubscribePush("))
+            .map(|(body, _)| body)
+            .context("index.html missing async function subscribePush()")?;
+        let req_perm_pos = subscribe_push_fn
+            .find("Notification.requestPermission()")
+            .context("index.html subscribePush() missing Notification.requestPermission()")?;
+        let first_await_pos = subscribe_push_fn
+            .find("await ")
+            .context("index.html subscribePush() missing await")?;
+        ensure!(
+            req_perm_pos < first_await_pos,
+            "index.html subscribePush() must invoke Notification.requestPermission() synchronously before any await to preserve iOS Safari user gesture"
+        );
+        let ready_sw_pos = subscribe_push_fn
+            .find("getReadyServiceWorker(")
+            .context("index.html subscribePush() missing getReadyServiceWorker()")?;
+        let vapid_fallback_pos = subscribe_push_fn
+            .find("web.push.vapid_public_key")
+            .context("index.html subscribePush() missing web.push.vapid_public_key fallback fetch")?;
+        ensure!(
+            req_perm_pos < ready_sw_pos && req_perm_pos < vapid_fallback_pos,
+            "index.html subscribePush() must call Notification.requestPermission() before getReadyServiceWorker() and web.push.vapid_public_key fallback fetch"
+        );
+        ensure!(
+            subscribe_push_fn.contains("withTimeout(")
+                && subscribe_push_fn.contains("reg.pushManager.subscribe("),
+            "index.html subscribePush() must guard pushManager.subscribe() with a timeout"
+        );
         for (label, project_id) in [
             ("global", GLOBAL_PROJECT_ID),
             ("project", real_project_id.as_str()),

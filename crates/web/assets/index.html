@@ -406,6 +406,22 @@
     }
   });
 
+  function withTimeout(promise, ms, message) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(message)), ms);
+      Promise.resolve(promise).then(
+        (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      );
+    });
+  }
+
   async function subscribePush(args) {
     const emit = (payload) => {
       if (activePlayer) {
@@ -424,16 +440,47 @@
       });
       return;
     }
-    const vapidKey = args && typeof args.vapid_public_key === "string" ? args.vapid_public_key.trim() : "";
-    if (!vapidKey) {
-      emit({ ok: false, endpoint: null, p256dh: null, auth: null, error: "vapid_public_key is required" });
-      return;
-    }
     try {
-      const perm = await Notification.requestPermission();
+      const permPromise = Notification.requestPermission();
+      const perm = await withTimeout(
+        permPromise,
+        60000,
+        "Notification permission request timed out",
+      );
       if (perm !== "granted") {
         emit({ ok: false, endpoint: null, p256dh: null, auth: null, error: "Notification permission " + perm });
         return;
+      }
+      let vapidKey = args && typeof args.vapid_public_key === "string" ? args.vapid_public_key.trim() : "";
+      if (!vapidKey) {
+        const resp = await withTimeout(
+          fetch("/api/rpc", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ method: "web.push.vapid_public_key", params: {} }),
+          }),
+          15000,
+          "Timed out fetching VAPID public key",
+        );
+        if (!resp.ok) {
+          emit({
+            ok: false,
+            endpoint: null,
+            p256dh: null,
+            auth: null,
+            error: "Failed to fetch VAPID public key (HTTP " + resp.status + ")",
+          });
+          return;
+        }
+        const data = await resp.json();
+        vapidKey = data && data.result && typeof data.result.public_key === "string"
+          ? data.result.public_key.trim()
+          : "";
+        if (!vapidKey) {
+          emit({ ok: false, endpoint: null, p256dh: null, auth: null, error: "Missing VAPID public key" });
+          return;
+        }
       }
       const reg = await getReadyServiceWorker(5000);
       if (!reg || !reg.pushManager) {
@@ -457,10 +504,14 @@
         }
       }
       if (!sub) {
-        sub = await reg.pushManager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey: expectedKey,
-        });
+        sub = await withTimeout(
+          reg.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: expectedKey,
+          }),
+          15000,
+          "Push subscription timed out",
+        );
       }
       const p256dh = arrayBufferToBase64Url(sub.getKey("p256dh"));
       const auth = arrayBufferToBase64Url(sub.getKey("auth"));
