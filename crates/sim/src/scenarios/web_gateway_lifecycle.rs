@@ -17,7 +17,11 @@ use std::{
     fs::OpenOptions,
     io::Read as _,
     net::SocketAddr,
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -27,9 +31,13 @@ use axum::{
     extract::ConnectInfo,
     http::{Method, Request, StatusCode, header},
 };
-use canban_app_server::WebPushSendOutcome;
-use canban_types::{GLOBAL_PROJECT_ID, WebPushMessage};
-use canban_web::{GatewayBackend, SESSION_COOKIE_NAME};
+use canban_app_server::{WebGatewayController as _, WebPushSendOutcome};
+use canban_exec::{CommandRunner, CommandSpec, ExecOutput, ShellEnvSnapshot};
+use canban_types::{GLOBAL_PROJECT_ID, WebPushMessage, WebServerStartConfig};
+use canban_web::{
+    GatewayBackend, LiveWebGatewayController, SESSION_COOKIE_NAME,
+    controller::load_persisted_config,
+};
 use flate2::read::GzDecoder;
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
@@ -546,6 +554,9 @@ pub fn run(seed: u64) -> Result<u64> {
         // 8. Unified content-hashed static assets, opaque RGB PWA icons, fallback routes,
         //    and authenticated `POST /api/rpc` `chat.thread.create` + `chat.send`.
         verify_web_hashed_assets_and_chat_rpc(world, seed, &session_a_token)?;
+
+        // 9. LiveWebGatewayController persistence & Tailscale Serve auto-start/restart lifecycle.
+        verify_web_controller_autostart_and_tailscale_persistence(world)?;
 
         world.heal_and_quiesce(15_000)?;
         InvariantOracle::check_sqlite_integrity(world)?;
@@ -1237,6 +1248,209 @@ fn verify_web_hashed_assets_and_chat_rpc(
     })?;
 
     world.hit("web.hashed_assets_and_chat_rpc_verified");
+    Ok(())
+}
+
+fn verify_web_controller_autostart_and_tailscale_persistence(
+    world: &mut crate::world::SimWorld,
+) -> Result<()> {
+    struct FakeTailscaleRunner {
+        fail_serve: AtomicBool,
+        invocations: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl FakeTailscaleRunner {
+        fn new(fail_serve: bool) -> Self {
+            Self {
+                fail_serve: AtomicBool::new(fail_serve),
+                invocations: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn disable_serve_count(&self) -> usize {
+            self.invocations
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|args| args.as_slice() == ["serve", "--https=443", "off"])
+                .count()
+        }
+    }
+
+    impl CommandRunner for FakeTailscaleRunner {
+        fn run(&self, spec: &CommandSpec) -> Result<ExecOutput> {
+            self.invocations.lock().unwrap().push(spec.args.clone());
+            match spec.args.as_slice() {
+                [s, bg, _target] if s == "serve" && bg == "--bg" => {
+                    if self.fail_serve.load(Ordering::SeqCst) {
+                        Ok(ExecOutput {
+                            status_code: 1,
+                            stdout: Vec::new(),
+                            stderr: b"tailscale backend temporarily unavailable".to_vec(),
+                        })
+                    } else {
+                        Ok(ExecOutput {
+                            status_code: 0,
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                        })
+                    }
+                }
+                [st, json_flag] if st == "status" && json_flag == "--json" => Ok(ExecOutput {
+                    status_code: 0,
+                    stdout: br#"{"BackendState":"Running","Self":{"DNSName":"canban-sim.tailnet.ts.net."}}"#
+                        .to_vec(),
+                    stderr: Vec::new(),
+                }),
+                [s, https, off] if s == "serve" && https == "--https=443" && off == "off" => {
+                    Ok(ExecOutput {
+                        status_code: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    })
+                }
+                _ => anyhow::bail!("unexpected command in FakeTailscaleRunner: {} {:?}", spec.program, spec.args),
+            }
+        }
+
+        fn find_executable(&self, _name: &str) -> Option<PathBuf> {
+            None
+        }
+
+        fn shell_env(&self) -> ShellEnvSnapshot {
+            ShellEnvSnapshot::default()
+        }
+
+        fn hostname(&self) -> String {
+            "canban-sim".to_owned()
+        }
+    }
+
+    let srv = world
+        .server(HOST)
+        .context("server missing for LiveWebGatewayController lifecycle verification")?;
+    let data_dir =
+        tempfile::tempdir().context("create temp data_dir for LiveWebGatewayController")?;
+    let probe = std::net::TcpListener::bind("127.0.0.1:0")
+        .context("allocate ephemeral port for LiveWebGatewayController")?;
+    let port = probe.local_addr()?.port();
+    drop(probe);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .context("build tokio runtime for LiveWebGatewayController DST check")?;
+    let rt_handle = rt.handle().clone();
+
+    let runner = Arc::new(FakeTailscaleRunner::new(true));
+
+    // 1. Transient `tailscale serve` failure during `start(tailscale_serve: true)`:
+    //    Gateway starts, reports error & tailscale_serve=false live, but persists tailscale_serve=true.
+    let controller = LiveWebGatewayController::with_runtime(
+        srv.clone(),
+        runner.clone(),
+        data_dir.path().to_path_buf(),
+        rt_handle.clone(),
+    );
+    let status = controller.start(WebServerStartConfig {
+        port: Some(port),
+        tailscale_serve: true,
+    })?;
+    ensure!(
+        status.running && status.port == port,
+        "expected gateway running on port {port} despite transient tailscale failure: {status:?}"
+    );
+    ensure!(
+        !status.tailscale_serve && status.error.is_some(),
+        "expected live tailscale_serve=false with error on transient failure: {status:?}"
+    );
+    let persisted = load_persisted_config(data_dir.path());
+    ensure!(
+        persisted.enabled && persisted.port == port && persisted.tailscale_serve,
+        "web_server.json must retain enabled=true & tailscale_serve=true after transient failure: {persisted:?}"
+    );
+
+    // 2. Simulated daemon restart: drop without stop(), then auto_start_if_enabled() once Tailscale recovers.
+    drop(controller);
+    ensure!(
+        runner.disable_serve_count() == 0,
+        "dropping controller on daemon restart must not invoke `tailscale serve --https=443 off`"
+    );
+
+    runner.fail_serve.store(false, Ordering::SeqCst);
+    let controller_restarted = LiveWebGatewayController::with_runtime(
+        srv.clone(),
+        runner.clone(),
+        data_dir.path().to_path_buf(),
+        rt_handle.clone(),
+    );
+    let restored = controller_restarted
+        .auto_start_if_enabled()?
+        .context("expected auto_start_if_enabled() to restore gateway after restart")?;
+    ensure!(
+        restored.running
+            && restored.port == port
+            && restored.tailscale_serve
+            && restored.tailscale_url.as_deref() == Some("https://canban-sim.tailnet.ts.net")
+            && restored.error.is_none(),
+        "expected auto_start_if_enabled() to restore gateway + Tailscale Serve: {restored:?}"
+    );
+
+    // Dropping an active Tailscale-enabled controller (second simulated restart) must also leave
+    // `tailscale serve` intact so the next daemon boot keeps serving seamlessly.
+    drop(controller_restarted);
+    ensure!(
+        runner.disable_serve_count() == 0,
+        "dropping active Tailscale controller on daemon restart must not invoke `tailscale serve --https=443 off`"
+    );
+
+    // 3. Explicit stop() MUST disable `tailscale serve` and persist `enabled=false`.
+    let controller_for_stop = LiveWebGatewayController::with_runtime(
+        srv.clone(),
+        runner.clone(),
+        data_dir.path().to_path_buf(),
+        rt_handle.clone(),
+    );
+    let restored_again = controller_for_stop
+        .auto_start_if_enabled()?
+        .context("expected auto_start_if_enabled() to restore gateway before explicit stop")?;
+    ensure!(
+        restored_again.running && restored_again.tailscale_serve,
+        "expected gateway + Tailscale Serve active before explicit stop: {restored_again:?}"
+    );
+
+    let stopped = controller_for_stop.stop()?;
+    ensure!(
+        !stopped.running,
+        "expected gateway stopped after explicit stop(): {stopped:?}"
+    );
+    ensure!(
+        runner.disable_serve_count() == 1,
+        "explicit stop() must invoke `tailscale serve --https=443 off` exactly once, got {}",
+        runner.disable_serve_count()
+    );
+    let persisted_after_stop = load_persisted_config(data_dir.path());
+    ensure!(
+        !persisted_after_stop.enabled,
+        "explicit stop() must persist enabled=false in web_server.json: {persisted_after_stop:?}"
+    );
+    drop(controller_for_stop);
+
+    let controller_after_stop = LiveWebGatewayController::with_runtime(
+        srv,
+        runner,
+        data_dir.path().to_path_buf(),
+        rt_handle,
+    );
+    ensure!(
+        controller_after_stop.auto_start_if_enabled()?.is_none(),
+        "auto_start_if_enabled() must return Ok(None) after explicit stop()"
+    );
+    drop(controller_after_stop);
+    rt.shutdown_timeout(Duration::from_secs(1));
+
+    world.hit("web_gateway.controller_autostart_and_tailscale_persistence");
     Ok(())
 }
 

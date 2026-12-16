@@ -19,6 +19,25 @@ use std::{
 
 const WEB_SERVER_CONFIG_FILE: &str = "web_server.json";
 const SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
+const BIND_RETRY_ATTEMPTS: usize = 10;
+const BIND_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+fn bind_tcp_listener_with_retry(bind_target: &str) -> std::io::Result<std::net::TcpListener> {
+    let mut attempt = 0usize;
+    loop {
+        match std::net::TcpListener::bind(bind_target) {
+            Ok(listener) => return Ok(listener),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::AddrInUse
+                    && attempt + 1 < BIND_RETRY_ATTEMPTS =>
+            {
+                attempt += 1;
+                std::thread::sleep(BIND_RETRY_DELAY);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
 
 fn default_port() -> u16 {
     DEFAULT_PORT
@@ -149,10 +168,10 @@ impl LiveWebGatewayController {
         &self,
         inner: &mut LiveWebGatewayInner,
     ) -> Result<tokio::runtime::Handle> {
-        if let Some(handle) = self.server.runtime_handle() {
+        if let Some(handle) = self.runtime.clone() {
             return Ok(handle);
         }
-        if let Some(handle) = self.runtime.clone() {
+        if let Some(handle) = self.server.runtime_handle() {
             return Ok(handle);
         }
         if let Some(rt) = inner.dedicated_rt.as_ref() {
@@ -208,11 +227,7 @@ impl Drop for LiveWebGatewayController {
             dedicated_rt = inner.dedicated_rt.take();
         }
         if let Some(mut running) = old_running {
-            let disable_ts = running.tailscale_active.swap(false, Ordering::SeqCst);
             running.stop_and_wait();
-            if disable_ts {
-                let _ = tailscale::disable_tailscale_serve(self.exec_runner.as_ref());
-            }
         }
         if let Some(rt) = dedicated_rt {
             if tokio::runtime::Handle::try_current().is_ok() {
@@ -293,7 +308,7 @@ impl WebGatewayController for LiveWebGatewayController {
             inner.config = PersistedWebServerConfig {
                 enabled: true,
                 port,
-                tailscale_serve: ts_active,
+                tailscale_serve: requested_ts,
             };
             save_persisted_config(&self.data_dir, &inner.config)?;
             return Ok(Self::status_from_inner(&mut inner));
@@ -317,7 +332,7 @@ impl WebGatewayController for LiveWebGatewayController {
                 .max(1)
         };
         let bind_target = format!("{DEFAULT_BIND}:{target_port}");
-        let std_listener = std::net::TcpListener::bind(&bind_target).map_err(|err| {
+        let std_listener = bind_tcp_listener_with_retry(&bind_target).map_err(|err| {
             let msg = format!("Failed to bind Canban WebUI gateway on {bind_target}: {err}");
             if let Ok(mut inner) = self.inner.lock() {
                 inner.last_error = Some(msg.clone());
@@ -344,12 +359,8 @@ impl WebGatewayController for LiveWebGatewayController {
         let exited = Arc::new(AtomicBool::new(false));
         let exited_task = exited.clone();
         let tailscale_active = Arc::new(AtomicBool::new(false));
-        let ts_active_task = tailscale_active.clone();
-        let exec_runner_task = self.exec_runner.clone();
 
         handle.spawn(async move {
-            let stopped_by_daemon = Arc::new(AtomicBool::new(false));
-            let stopped_by_daemon_sig = stopped_by_daemon.clone();
             {
                 if let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) {
                     let _ = axum::serve(
@@ -359,22 +370,12 @@ impl WebGatewayController for LiveWebGatewayController {
                     .with_graceful_shutdown(async move {
                         tokio::select! {
                             _ = shutdown_rx => {}
-                            _ = server_stop_rx.changed() => {
-                                stopped_by_daemon_sig.store(true, Ordering::SeqCst);
-                            }
+                            _ = server_stop_rx.changed() => {}
                         }
                     })
                     .await;
                 }
                 // `listener` is dropped here before signaling `done_tx`.
-            }
-            if stopped_by_daemon.load(Ordering::SeqCst)
-                && ts_active_task.swap(false, Ordering::SeqCst)
-            {
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = tailscale::disable_tailscale_serve(exec_runner_task.as_ref());
-                })
-                .await;
             }
             exited_task.store(true, Ordering::SeqCst);
             let _ = done_tx.try_send(());
@@ -406,7 +407,7 @@ impl WebGatewayController for LiveWebGatewayController {
         inner.config = PersistedWebServerConfig {
             enabled: true,
             port: actual_port,
-            tailscale_serve: ts_active,
+            tailscale_serve: requested_ts,
         };
         save_persisted_config(&self.data_dir, &inner.config)?;
         Ok(Self::status_from_inner(&mut inner))
