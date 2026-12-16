@@ -14,8 +14,8 @@ use canban_types::{
     Bot, BotSchedule, BotScope, Card, CardEventSummary, CardResolution, ChannelAccountStatus,
     ChannelAccountSummary, ChannelBinding, ChannelBindingKind, ChannelPlatform,
     ChannelPolicyConfig, ChatContentPart, ChatDeltaPatch, ChatMessage, ChatMessageStatus,
-    ChatSenderKind, ChatThread, ChatThreadSummary, HostConnectionState, HostSummary,
-    ManagedWorktree, OrchestratorConfig, PairingRequest, PairingStatus, PendingAction,
+    ChatSenderKind, ChatThread, ChatThreadSummary, GLOBAL_PROJECT_ID, HostConnectionState,
+    HostSummary, ManagedWorktree, OrchestratorConfig, PairingRequest, PairingStatus, PendingAction,
     PendingActionStatus, PermissionPolicy, Project, ScheduleOverlap, ScheduleState, Snapshot,
     SourceTrust, Stage, TerminalContext, TerminalEntry, TerminalGitSync, TerminalGitWorktree,
     ThreadOwner, Workflow,
@@ -24,7 +24,9 @@ use canban_ui::{
     card_actions,
     chats::{DrawerTab, state as chats_state},
     files::sidebar::{self as files_sidebar, WorkbenchTab},
-    frame, navigation,
+    frame,
+    mobile::{self, MobileState, MobileTab},
+    navigation,
     presenter::{
         Ui,
         submission::{
@@ -4382,14 +4384,15 @@ fn conversation_create_multihost_feedback_and_concurrency(
     seed: u64,
 ) -> Result<()> {
     let mut snap = build_fixture(1, now_ms);
-    let local_proj_id = snap
+    let local_proj = snap
         .projects
         .first()
         .context("fixture missing local project")?
-        .id
         .clone();
+    let local_proj_id = local_proj.id.clone();
+    let local_proj_name = local_proj.name.clone();
     let remote_proj_id = "proj-remote-devpc".to_owned();
-    let mut remote_proj = snap.projects[0].clone();
+    let mut remote_proj = local_proj;
     remote_proj.id = remote_proj_id.clone();
     remote_proj.name = "RemoteApp".into();
     snap.projects.push(remote_proj);
@@ -4448,6 +4451,7 @@ fn conversation_create_multihost_feedback_and_concurrency(
         created_at: now_ms,
     };
 
+    let stale_snap = snap.clone();
     let mut s = PerfSession::new(now_ms, seed ^ 0xC047_C4E8, snap, "chats", true)?;
     {
         let hosts = vec![local_host.clone(), devpc_host_online.clone()];
@@ -4460,13 +4464,9 @@ fn conversation_create_multihost_feedback_and_concurrency(
 
     // -------------------------------------------------------------------------
     // 1. Immediate creating state + silent duplicate no-op on slow remote host
+    //    Triggered via real mounted sidebar button press (`rail.rs` wiring).
     // -------------------------------------------------------------------------
-    {
-        let pid = remote_proj_id.clone();
-        s.act(move |ui| {
-            chats_state::create_conversation(ui, pid);
-        })?;
-    }
+    s.press("New RemoteApp conversation")?;
     let (creating_remote, pending_after_first, op_err_first) = {
         let pid = remote_proj_id.clone();
         s.read(move |ui| {
@@ -4493,12 +4493,23 @@ fn conversation_create_multihost_feedback_and_concurrency(
         s.mounted.text("Creating…"),
         "sidebar rail must immediately render 'Creating…' placeholder while in flight"
     );
-    if let Some(creating_btn) = s.mounted.node("Creating conversation…") {
-        ensure!(
-            s.mounted.is_disabled(creating_btn),
-            "sidebar create button must be disabled while creating"
-        );
-    }
+    let creating_btn = s
+        .mounted
+        .node("Creating RemoteApp conversation…")
+        .context("sidebar must mount 'Creating RemoteApp conversation…' button while in flight")?;
+    ensure!(
+        s.mounted.is_disabled(creating_btn),
+        "sidebar create button for RemoteApp must be disabled while creating"
+    );
+    let local_btn_label = format!("New {local_proj_name} conversation");
+    let local_btn = s
+        .mounted
+        .node(&local_btn_label)
+        .with_context(|| format!("sibling local button {local_btn_label:?} must stay mounted"))?;
+    ensure!(
+        !s.mounted.is_disabled(local_btn),
+        "sibling local button {local_btn_label:?} must remain enabled while devpc is creating"
+    );
 
     let mut devpc_reqs: Vec<RpcRequest> = s
         .requests()
@@ -4559,14 +4570,9 @@ fn conversation_create_multihost_feedback_and_concurrency(
     world.hit("ui_perf_async.conv_create_immediate_feedback_and_dedup");
 
     // -------------------------------------------------------------------------
-    // 2. Cross-host / cross-scope non-blocking concurrency
+    // 2. Cross-host / cross-scope non-blocking concurrency (via real sibling press)
     // -------------------------------------------------------------------------
-    {
-        let pid = local_proj_id.clone();
-        s.act(move |ui| {
-            chats_state::create_conversation(ui, pid);
-        })?;
-    }
+    s.press(&local_btn_label)?;
     let (creating_remote_both, creating_local_both, pending_both, op_err_both) = {
         let rpid = remote_proj_id.clone();
         let lpid = local_proj_id.clone();
@@ -4733,7 +4739,107 @@ fn conversation_create_multihost_feedback_and_concurrency(
         !s.mounted.text("Creating…"),
         "'Creating…' placeholder must be removed after all creates finish"
     );
+
+    // Apply a stale snapshot (omitting thread-devpc-1) to verify committed_writes
+    // overlay retains BOTH the thread AND its 'devpc' host attribution (catches
+    // resolve_target_host falling back to 'local').
+    s.apply_snapshot(stale_snap)?;
+    let (survived_stale, stale_entity_host) = s.read(|ui| {
+        let snap = ui.snapshot.get_untracked();
+        (
+            snap.chat_threads.iter().any(|t| t.id == "thread-devpc-1"),
+            snap.entity_hosts.get("thread-devpc-1").cloned(),
+        )
+    })?;
+    ensure!(
+        survived_stale,
+        "thread-devpc-1 must survive stale snapshot via committed_writes overlay"
+    );
+    ensure!(
+        stale_entity_host.as_deref() == Some("devpc"),
+        "committed_writes stale-snapshot overlay must preserve entity_hosts['thread-devpc-1'] = 'devpc', got {stale_entity_host:?}"
+    );
     world.hit("ui_perf_async.conv_create_completion_and_cleanup");
+
+    // -------------------------------------------------------------------------
+    // 3b. General (GLOBAL_PROJECT_ID / "") scope normalization & dedup
+    // -------------------------------------------------------------------------
+    let _ = s.requests();
+    s.press("New General conversation")?;
+    let (creating_global, creating_empty, op_err_general) = s.read(|ui| {
+        (
+            ui.is_creating_conversation(GLOBAL_PROJECT_ID),
+            ui.is_creating_conversation(""),
+            ui.operation_error.get_untracked(),
+        )
+    })?;
+    ensure!(
+        creating_global && creating_empty,
+        "General create must mark both GLOBAL_PROJECT_ID and '' as creating"
+    );
+    ensure!(
+        op_err_general.is_empty(),
+        "General create must not set operation_error, got {op_err_general:?}"
+    );
+    let general_creating_btn = s
+        .mounted
+        .node("Creating General conversation…")
+        .context("sidebar must mount 'Creating General conversation…' button while in flight")?;
+    ensure!(
+        s.mounted.is_disabled(general_creating_btn),
+        "General create button must be disabled while creating"
+    );
+    ensure!(
+        s.mounted.text("Creating…"),
+        "General section must render 'Creating…' placeholder while in flight"
+    );
+    let mut general_reqs: Vec<RpcRequest> = s
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "chat.thread.create")
+        .collect();
+    ensure!(
+        general_reqs.len() == 1,
+        "expected 1 chat.thread.create RPC for General, got {}",
+        general_reqs.len()
+    );
+    let general_req = general_reqs.remove(0);
+
+    // Calling create_conversation with "" while GLOBAL_PROJECT_ID is in flight must dedup silently.
+    s.act(|ui| {
+        chats_state::create_conversation(ui, String::new());
+    })?;
+    let dup_general_rpcs: Vec<_> = s
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "chat.thread.create")
+        .collect();
+    ensure!(
+        dup_general_rpcs.is_empty(),
+        "empty-string scope must dedup against in-flight GLOBAL_PROJECT_ID (got {} extra RPCs)",
+        dup_general_rpcs.len()
+    );
+    let general_thread = make_thread(
+        "thread-general-1",
+        "conv-general-1",
+        GLOBAL_PROJECT_ID,
+        "General Chat",
+    );
+    let _ = general_req
+        .response
+        .send(Ok(json!({ "thread": general_thread })));
+    s.pump()?;
+    let (creating_global_done, selected_general) = s.read(|ui| {
+        (
+            ui.is_creating_conversation(GLOBAL_PROJECT_ID),
+            ui.chats.selected_thread.get_untracked(),
+        )
+    })?;
+    ensure!(
+        !creating_global_done && selected_general == "thread-general-1",
+        "General create must clear creating state and open thread-general-1 (creating={creating_global_done}, selected={selected_general:?})"
+    );
+    world.hit("ui_perf_async.conv_create_general_scope_and_dedup");
 
     // -------------------------------------------------------------------------
     // 4. Mid-flight failure/disconnect rollback + subsequent retry recovery
@@ -4843,15 +4949,15 @@ fn conversation_create_multihost_feedback_and_concurrency(
     world.hit("ui_perf_async.conv_create_failure_rollback_and_retry");
 
     // -------------------------------------------------------------------------
-    // 5. Known-offline host pre-flight fast-fail
+    // 5. Known-offline & unavailable (AuthFailed) host pre-flight fast-fail
     // -------------------------------------------------------------------------
-    let mut devpc_host_offline = devpc_host_online;
+    let mut devpc_host_offline = devpc_host_online.clone();
     devpc_host_offline.connection = HostConnectionState::Offline {
         error: "connection refused".into(),
         cached_at: Some(now_ms),
     };
     {
-        let hosts = vec![local_host, devpc_host_offline.clone()];
+        let hosts = vec![local_host.clone(), devpc_host_offline.clone()];
         s.act(move |ui| {
             ui.hosts.set(hosts);
             ui.snapshot.update(|snap| {
@@ -4863,12 +4969,7 @@ fn conversation_create_multihost_feedback_and_concurrency(
     }
     let _ = s.requests();
 
-    {
-        let pid = remote_proj_id.clone();
-        s.act(move |ui| {
-            chats_state::create_conversation(ui, pid);
-        })?;
-    }
+    s.press("New RemoteApp conversation")?;
     let offline_rpcs: Vec<_> = s
         .requests()
         .into_iter()
@@ -4905,8 +5006,549 @@ fn conversation_create_multihost_feedback_and_concurrency(
         !s.mounted.text("Creating…"),
         "offline fast-fail must not render 'Creating…' placeholder"
     );
+
+    // Non-Offline disconnected state (AuthFailed) must also fail fast with "is currently unavailable".
+    let mut devpc_host_auth_failed = devpc_host_online;
+    devpc_host_auth_failed.connection = HostConnectionState::AuthFailed {
+        error: "token expired".into(),
+    };
+    {
+        let hosts = vec![local_host, devpc_host_auth_failed.clone()];
+        s.act(move |ui| {
+            ui.hosts.set(hosts);
+            ui.snapshot.update(|snap| {
+                snap.host_summaries
+                    .insert("devpc".into(), devpc_host_auth_failed);
+            });
+            ui.operation_error.set(String::new());
+        })?;
+    }
+    let _ = s.requests();
+    s.press("New RemoteApp conversation")?;
+    let auth_failed_rpcs: Vec<_> = s
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "chat.thread.create")
+        .collect();
+    ensure!(
+        auth_failed_rpcs.is_empty(),
+        "AuthFailed pre-flight check must dispatch 0 RPCs (got {})",
+        auth_failed_rpcs.len()
+    );
+    let (creating_auth_failed, pending_auth_failed, op_err_auth_failed) = {
+        let rpid = remote_proj_id.clone();
+        s.read(move |ui| {
+            (
+                ui.is_creating_conversation(&rpid),
+                ui.pending.get_untracked(),
+                ui.operation_error.get_untracked(),
+            )
+        })?
+    };
+    ensure!(
+        !creating_auth_failed && !pending_auth_failed,
+        "AuthFailed fast-fail must leave creating=false and pending=false"
+    );
+    ensure!(
+        op_err_auth_failed.contains("is currently unavailable")
+            && op_err_auth_failed.contains("devpc"),
+        "AuthFailed fast-fail must report 'is currently unavailable' for devpc, got {op_err_auth_failed:?}"
+    );
     world.hit("ui_perf_async.conv_create_offline_preflight_fast_fail");
 
+    Ok(())
+}
+
+type MobileUiAction = Box<dyn FnOnce(Ui, MobileState) + Send>;
+
+#[derive(Clone, Default)]
+struct MobileDriver {
+    next: Arc<Mutex<Option<MobileUiAction>>>,
+    requests: Arc<Mutex<VecDeque<RpcRequest>>>,
+    clock: Clock,
+}
+
+impl PartialEq for MobileDriver {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.next, &other.next)
+    }
+}
+
+impl Local for MobileDriver {}
+
+impl JsValue for MobileDriver {
+    fn ts_type(_: &mut TsTypes) -> String {
+        "never".into()
+    }
+    fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
+        Err(PropError("Rust-only mobile perf probe".into()))
+    }
+    fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
+        Err(PropError("Rust-only mobile perf probe".into()))
+    }
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct MobilePerfAppProps {
+    #[prop(default)]
+    initial_snapshot: Prop<Value>,
+    #[prop(default)]
+    now_ms: Prop<u64>,
+    #[prop(default)]
+    seed: Prop<u64>,
+    #[prop(default)]
+    driver: Prop<MobileDriver>,
+}
+
+#[component]
+fn MobilePerfApp(props: MobilePerfAppProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let now_ms = props.now_ms.get_untracked();
+    let driver = props.driver.get_untracked();
+    let clock_ms = driver.clock.clone();
+    let ui = Ui::with_clock(move || clock_ms.unix_ms() as u64);
+    let state = MobileState::new();
+    let requests = driver.requests.clone();
+    ui.set_rpc_dispatcher(
+        canban_types::deterministic_id_gen(props.seed.get_untracked()),
+        move |method, params, project| {
+            let (response, receive) = oneshot::channel();
+            requests.lock().unwrap().push_back(RpcRequest {
+                method,
+                params,
+                project,
+                response,
+            });
+            async move { receive.await? }
+        },
+    );
+    let initial: Snapshot =
+        serde_json::from_value(props.initial_snapshot.get_untracked()).expect("initial snapshot");
+    let hosts: Vec<HostSummary> = initial.host_summaries.values().cloned().collect();
+    batch(move || {
+        ui.onboarded.set(true);
+        ui.window_size.set((412.0, 915.0));
+        ui.narrow.set(true);
+        ui.runtime_clock.set(now_ms);
+        ui.apply_hosts(hosts);
+        ui.snapshot.set(initial);
+        ui.snapshot_ready.set(true);
+    });
+    state.select_tab(MobileTab::Chats);
+    chats_state::init(ui);
+
+    view()
+        .size_full()
+        .child(
+            view()
+                .absolute()
+                .w(px(0.))
+                .h(px(0.))
+                .label(ACT_CONTROL)
+                .on_press(move |_: &()| {
+                    let action = driver
+                        .next
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .expect("queued mobile UI action");
+                    action(ui, state);
+                }),
+        )
+        .child(mobile::screen(ui, state))
+}
+
+struct MobilePerfSession {
+    core: Core<ApproxTextEngine>,
+    mounted: PerfMounted,
+    clock: Clock,
+    runtime: tokio::runtime::Runtime,
+    driver: MobileDriver,
+}
+
+impl MobilePerfSession {
+    fn new(now_ms: u64, seed: u64, initial: Snapshot) -> Result<Self> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        let mut core = Core::new(ApproxTextEngine, size(px(412.0), px(1800.0)));
+        core.set_components(nsh_base::registry());
+        core.set_tree_order_tracking(true);
+        let driver = MobileDriver {
+            clock: clock.clone(),
+            ..Default::default()
+        };
+        let capture = driver.clone();
+        let initial_val = serde_json::to_value(initial)?;
+        core.mount_root(&Root::new::<MobilePerfApp>(move || MobilePerfAppProps {
+            initial_snapshot: initial_val.clone().into(),
+            now_ms: now_ms.into(),
+            seed: seed.into(),
+            driver: capture.clone().into(),
+        }));
+        let mut mounted = PerfMounted::default();
+        mounted.pump(&mut core, &clock)?;
+        drop(_rt);
+        Ok(Self {
+            core,
+            mounted,
+            clock,
+            runtime,
+            driver,
+        })
+    }
+
+    fn press(&mut self, label: &str) -> Result<OpCounts> {
+        let node = self
+            .mounted
+            .node(label)
+            .with_context(|| format!("missing mobile control {label:?}"))?;
+        let _time = self.clock.enter();
+        let _rt = self.runtime.enter();
+        ensure!(
+            self.core
+                .component_event(node, EventKind::Press, &EventPayload::None),
+            "Press handler missing on {node:?} ({label:?})"
+        );
+        self.mounted.pump(&mut self.core, &self.clock)
+    }
+
+    fn pump(&mut self) -> Result<OpCounts> {
+        let _time = self.clock.enter();
+        let _rt = self.runtime.enter();
+        self.mounted.pump(&mut self.core, &self.clock)
+    }
+
+    fn act(&mut self, action: impl FnOnce(Ui, MobileState) + Send + 'static) -> Result<OpCounts> {
+        self.driver.next.lock().unwrap().replace(Box::new(action));
+        self.press(ACT_CONTROL)
+    }
+
+    fn read<T: Send + 'static>(
+        &mut self,
+        read: impl FnOnce(Ui, MobileState) -> T + Send + 'static,
+    ) -> Result<T> {
+        let result = Arc::new(Mutex::new(None));
+        let out = result.clone();
+        self.act(move |ui, st| {
+            out.lock().unwrap().replace(read(ui, st));
+        })?;
+        result
+            .lock()
+            .unwrap()
+            .take()
+            .context("mobile UI observation missing")
+    }
+
+    fn requests(&self) -> Vec<RpcRequest> {
+        self.driver.requests.lock().unwrap().drain(..).collect()
+    }
+}
+
+fn mobile_conversation_create_feedback_and_concurrency(
+    world: &mut SimWorld,
+    now_ms: u64,
+    seed: u64,
+) -> Result<()> {
+    let mut snap = build_fixture(1, now_ms);
+    let local_proj = snap
+        .projects
+        .first()
+        .context("fixture missing local project")?
+        .clone();
+    let local_proj_id = local_proj.id.clone();
+    let local_proj_name = local_proj.name.clone();
+    let remote_proj_id = "proj-mobile-devpc".to_owned();
+    let mut remote_proj = local_proj;
+    remote_proj.id = remote_proj_id.clone();
+    remote_proj.name = "MobileRemote".into();
+    snap.projects.push(remote_proj);
+    snap.entity_hosts
+        .insert(local_proj_id.clone(), "local".into());
+    snap.entity_hosts
+        .insert(remote_proj_id.clone(), "devpc".into());
+
+    let local_host = snap
+        .host_summaries
+        .get("local")
+        .cloned()
+        .context("fixture missing local host")?;
+    let devpc_host_online = HostSummary {
+        id: "devpc".into(),
+        name: "devpc".into(),
+        is_local: false,
+        transport_label: "tailscale".into(),
+        endpoint_label: "devpc.ts.net:9443".into(),
+        ssh_target: None,
+        server_id: Some("srv-devpc".into()),
+        server_pubkey_fingerprint: Some("fp-devpc".into()),
+        connection: HostConnectionState::Connected {
+            rtt_ms: 900,
+            api_version: 1,
+            version: "0.1.0".into(),
+            platform: "linux".into(),
+        },
+        active_agents: 0,
+        max_agents: 4,
+        project_count: 1,
+        reconnect_count: 0,
+        last_synced_at: Some(now_ms),
+        pending_mutations: 0,
+        sync_conflicts: 0,
+        next_retry_at: None,
+    };
+    snap.host_summaries
+        .insert("devpc".into(), devpc_host_online.clone());
+
+    let make_thread = |thread_id: &str, conv_id: &str, project_id: &str, title: &str| ChatThread {
+        id: thread_id.to_owned(),
+        owner: ThreadOwner::conversation(conv_id.to_owned(), project_id.to_owned()),
+        scope_id: Some(project_id.to_owned()),
+        bot_id: Some("main".to_owned()),
+        title: title.to_owned(),
+        acp_agent: None,
+        acp_model: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        pinned: false,
+        last_message_at: now_ms,
+        last_sequence: 0,
+        archived: false,
+        external_channel: None,
+        created_at: now_ms,
+    };
+
+    let mut ms = MobilePerfSession::new(now_ms, seed ^ 0xA0B1_1E01, snap)?;
+    let _ = ms.requests();
+
+    // 1. Mobile remote create via real mounted button press -> immediate Creating… row & disabled button
+    ms.press("New MobileRemote conversation")?;
+    let (creating_remote, pending_remote, op_err_remote) = {
+        let rpid = remote_proj_id.clone();
+        ms.read(move |ui, _| {
+            (
+                ui.is_creating_conversation(&rpid),
+                ui.pending.get_untracked(),
+                ui.operation_error.get_untracked(),
+            )
+        })?
+    };
+    ensure!(
+        creating_remote && pending_remote && op_err_remote.is_empty(),
+        "mobile create must enter creating=true, pending=true, empty error (got creating={creating_remote}, pending={pending_remote}, err={op_err_remote:?})"
+    );
+    ensure!(
+        ms.mounted.text("Creating…"),
+        "mobile chats list must render 'Creating…' row while creating"
+    );
+    let mobile_creating_btn = ms
+        .mounted
+        .node("Creating MobileRemote conversation")
+        .context("mobile must mount 'Creating MobileRemote conversation' button while in flight")?;
+    ensure!(
+        ms.mounted.is_disabled(mobile_creating_btn),
+        "mobile creating button must be disabled while in flight"
+    );
+    let mut mobile_devpc_reqs: Vec<RpcRequest> = ms
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "chat.thread.create")
+        .collect();
+    ensure!(
+        mobile_devpc_reqs.len() == 1,
+        "expected 1 mobile chat.thread.create RPC for devpc, got {}",
+        mobile_devpc_reqs.len()
+    );
+    let mobile_devpc_req = mobile_devpc_reqs.remove(0);
+
+    // Duplicate tap on the same mobile scope while in flight must be a silent no-op.
+    ms.press("Creating MobileRemote conversation")?;
+    let mobile_dup_rpcs: Vec<_> = ms
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "chat.thread.create")
+        .collect();
+    ensure!(
+        mobile_dup_rpcs.is_empty(),
+        "mobile duplicate tap must not dispatch a second chat.thread.create RPC (got {})",
+        mobile_dup_rpcs.len()
+    );
+    let mobile_dup_err = ms.read(|ui, _| ui.operation_error.get_untracked())?;
+    ensure!(
+        mobile_dup_err.is_empty(),
+        "mobile duplicate tap must keep operation_error empty, got {mobile_dup_err:?}"
+    );
+
+    // 2. Concurrent local create on Mobile while devpc is still in flight
+    let local_mobile_label = format!("New {local_proj_name} conversation");
+    let local_mobile_btn = ms.mounted.node(&local_mobile_label).with_context(|| {
+        format!("mobile sibling button {local_mobile_label:?} must stay mounted")
+    })?;
+    ensure!(
+        !ms.mounted.is_disabled(local_mobile_btn),
+        "mobile sibling local button must remain enabled while devpc is creating"
+    );
+    ms.press(&local_mobile_label)?;
+    let mut mobile_local_reqs: Vec<RpcRequest> = ms
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "chat.thread.create")
+        .collect();
+    ensure!(
+        mobile_local_reqs.len() == 1,
+        "expected 1 concurrent mobile chat.thread.create RPC for local, got {}",
+        mobile_local_reqs.len()
+    );
+    let mobile_local_req = mobile_local_reqs.remove(0);
+    let local_thread = make_thread(
+        "thread-mobile-local",
+        "conv-mobile-local",
+        &local_proj_id,
+        "Mobile Local Chat",
+    );
+    let _ = mobile_local_req
+        .response
+        .send(Ok(json!({ "thread": local_thread })));
+    ms.pump()?;
+    let (creating_local_done, creating_remote_still, pending_still) = {
+        let rpid = remote_proj_id.clone();
+        let lpid = local_proj_id.clone();
+        ms.read(move |ui, _| {
+            (
+                ui.is_creating_conversation(&lpid),
+                ui.is_creating_conversation(&rpid),
+                ui.pending.get_untracked(),
+            )
+        })?
+    };
+    ensure!(
+        !creating_local_done && creating_remote_still && pending_still,
+        "mobile local completion must not clear devpc creating state or ui.pending"
+    );
+
+    // 3. Resolve devpc RPC on Mobile
+    let devpc_thread = make_thread(
+        "thread-mobile-devpc",
+        "conv-mobile-devpc",
+        &remote_proj_id,
+        "Mobile Devpc Chat",
+    );
+    let _ = mobile_devpc_req
+        .response
+        .send(Ok(json!({ "thread": devpc_thread })));
+    ms.pump()?;
+    let (creating_done, pending_done, has_devpc, devpc_host) = {
+        let rpid = remote_proj_id.clone();
+        ms.read(move |ui, _| {
+            let snap = ui.snapshot.get_untracked();
+            (
+                ui.is_creating_conversation(&rpid),
+                ui.pending.get_untracked(),
+                snap.chat_threads
+                    .iter()
+                    .any(|t| t.id == "thread-mobile-devpc"),
+                snap.entity_hosts.get("thread-mobile-devpc").cloned(),
+            )
+        })?
+    };
+    ensure!(
+        !creating_done && !pending_done && has_devpc && devpc_host.as_deref() == Some("devpc"),
+        "mobile devpc create must complete cleanly with devpc entity_host (creating={creating_done}, pending={pending_done}, has={has_devpc}, host={devpc_host:?})"
+    );
+
+    // Return to Mobile Chats list for failure rollback & offline fast-fail checks.
+    ms.act(|_, st| {
+        st.pop();
+        st.pop();
+        st.select_tab(MobileTab::Chats);
+    })?;
+    let _ = ms.requests();
+
+    // 4. Mobile mid-flight failure rollback
+    ms.press("New MobileRemote conversation")?;
+    let mut mobile_fail_reqs: Vec<RpcRequest> = ms
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "chat.thread.create")
+        .collect();
+    ensure!(
+        mobile_fail_reqs.len() == 1,
+        "expected 1 mobile chat.thread.create RPC before failure, got {}",
+        mobile_fail_reqs.len()
+    );
+    let _ = mobile_fail_reqs
+        .remove(0)
+        .response
+        .send(Err(anyhow!("mobile devpc stream reset")));
+    ms.pump()?;
+    let (creating_after_fail, pending_after_fail, err_after_fail) = {
+        let rpid = remote_proj_id.clone();
+        ms.read(move |ui, _| {
+            (
+                ui.is_creating_conversation(&rpid),
+                ui.pending.get_untracked(),
+                ui.operation_error.get_untracked(),
+            )
+        })?
+    };
+    ensure!(
+        !creating_after_fail
+            && !pending_after_fail
+            && err_after_fail.contains("mobile devpc stream reset"),
+        "mobile mid-flight failure must clear creating & pending and set operation_error (got creating={creating_after_fail}, pending={pending_after_fail}, err={err_after_fail:?})"
+    );
+    ensure!(
+        !ms.mounted.text("Creating…"),
+        "mobile 'Creating…' row must clear after failure"
+    );
+
+    // 5. Mobile offline pre-flight fast-fail
+    let mut devpc_offline = devpc_host_online;
+    devpc_offline.connection = HostConnectionState::Offline {
+        error: "unreachable".into(),
+        cached_at: Some(now_ms),
+    };
+    {
+        let hosts = vec![local_host, devpc_offline.clone()];
+        ms.act(move |ui, _| {
+            ui.hosts.set(hosts);
+            ui.snapshot.update(|snap| {
+                snap.host_summaries.insert("devpc".into(), devpc_offline);
+            });
+            ui.operation_error.set(String::new());
+        })?;
+    }
+    let _ = ms.requests();
+    ms.press("New MobileRemote conversation")?;
+    let mobile_offline_rpcs: Vec<_> = ms
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "chat.thread.create")
+        .collect();
+    ensure!(
+        mobile_offline_rpcs.is_empty(),
+        "mobile offline pre-flight must dispatch 0 RPCs (got {})",
+        mobile_offline_rpcs.len()
+    );
+    let (creating_offline, pending_offline, err_offline) = {
+        let rpid = remote_proj_id.clone();
+        ms.read(move |ui, _| {
+            (
+                ui.is_creating_conversation(&rpid),
+                ui.pending.get_untracked(),
+                ui.operation_error.get_untracked(),
+            )
+        })?
+    };
+    ensure!(
+        !creating_offline
+            && !pending_offline
+            && err_offline.to_ascii_lowercase().contains("offline")
+            && err_offline.contains("devpc"),
+        "mobile offline fast-fail must clear creating & pending and report offline devpc (got creating={creating_offline}, pending={pending_offline}, err={err_offline:?})"
+    );
+    world.hit("ui_perf_async.mobile_conv_create_feedback_and_concurrency");
     Ok(())
 }
 
@@ -4930,6 +5572,7 @@ pub fn run(seed: u64) -> Result<u64> {
         desktop_chat_cache_gap_and_reload_regressions(world, now_ms, seed)?;
         desktop_workbench_tasks_ux_regressions(world, now_ms, seed)?;
         conversation_create_multihost_feedback_and_concurrency(world, now_ms, seed)?;
+        mobile_conversation_create_feedback_and_concurrency(world, now_ms, seed)?;
         InvariantOracle::default().check_quiescent_invariants(world)?;
         Ok(super::finalize_digest(world))
     })
