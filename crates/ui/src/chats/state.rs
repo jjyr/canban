@@ -1,5 +1,5 @@
 use crate::InFlightMutationKind;
-use crate::presenter::{Ui, dispatch_complete};
+use crate::presenter::{Ui, dispatch_complete, dispatch_complete_concurrent};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use canban_types::{
     AcpSessionState, AppEvent, Bot, BotCommandInfo, BotMemory, BotScope, ChatContentPart,
@@ -337,6 +337,7 @@ pub struct State {
     pub images_by_thread: Signal<BTreeMap<String, Vec<ChatImageAttachment>>>,
     pub queued_messages: Signal<BTreeMap<String, Vec<QueuedChatMessage>>>,
     pub cancelled_threads: Signal<BTreeSet<String>>,
+    pub creating_conversations: Signal<BTreeSet<String>>,
     pub pending_send_key: Signal<Option<String>>,
     pub resolution_keys: Stored<BTreeMap<(String, String), String>>,
     pub resolving_actions: Signal<BTreeSet<String>>,
@@ -382,6 +383,7 @@ impl State {
             images_by_thread: signal(BTreeMap::new()),
             queued_messages: signal(BTreeMap::new()),
             cancelled_threads: signal(BTreeSet::new()),
+            creating_conversations: signal(BTreeSet::new()),
             pending_send_key: signal(None),
             resolution_keys: stored(BTreeMap::new()),
             resolving_actions: signal(BTreeSet::new()),
@@ -2059,14 +2061,91 @@ fn open_thread_inner(ui: Ui, thread_id: String, fetch_messages: bool) {
     }
 }
 
+/// Normalize a conversation creation scope (`GLOBAL_PROJECT_ID` for General, or trimmed `project_id`).
+pub fn normalize_conversation_scope(project_id: &str) -> String {
+    let trimmed = project_id.trim();
+    if trimmed.is_empty() || is_global_project(trimmed) {
+        GLOBAL_PROJECT_ID.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Reactively returns whether a `chat.thread.create` request is currently in flight for `project_id`.
+pub fn is_creating_conversation(ui: Ui, project_id: &str) -> bool {
+    let scope = normalize_conversation_scope(project_id);
+    ui.chats
+        .creating_conversations
+        .with(|set| set.contains(&scope))
+}
+
+/// Non-reactively returns whether a `chat.thread.create` request is currently in flight for `project_id`.
+pub fn is_creating_conversation_untracked(ui: Ui, project_id: &str) -> bool {
+    let scope = normalize_conversation_scope(project_id);
+    ui.chats
+        .creating_conversations
+        .with_untracked(|set| set.contains(&scope))
+}
+
+/// Reactively returns the set of normalized project scopes currently creating a conversation.
+pub fn creating_conversation_scopes(ui: Ui) -> BTreeSet<String> {
+    ui.chats.creating_conversations.get()
+}
+
+pub(crate) fn start_creating_conversation(ui: Ui, scope: &str) -> bool {
+    if ui
+        .chats
+        .creating_conversations
+        .with_untracked(|set| set.contains(scope))
+    {
+        return false;
+    }
+    let scope = scope.to_owned();
+    ui.chats.creating_conversations.update(|set| {
+        set.insert(scope);
+    });
+    true
+}
+
+pub(crate) fn finish_creating_conversation(ui: Ui, scope: &str) {
+    if let Some(mut set) = ui.chats.creating_conversations.try_get()
+        && set.remove(scope)
+    {
+        let _ = ui.chats.creating_conversations.try_set(set);
+    }
+}
+
+/// Returns an error message if `host_id` refers to a remote host currently known offline.
+pub fn offline_remote_host_error(ui: Ui, host_id: &str) -> Option<String> {
+    let host_id = host_id.trim();
+    if host_id.is_empty() || host_id == "local" {
+        return None;
+    }
+    let summary = ui
+        .hosts
+        .with_untracked(|hs| hs.iter().find(|h| h.id == host_id).cloned())
+        .or_else(|| {
+            ui.snapshot
+                .with_untracked(|s| s.host_summaries.get(host_id).cloned())
+        })?;
+    if !summary.is_local && summary.is_offline() {
+        let display = if summary.name.trim().is_empty() {
+            host_id.to_owned()
+        } else {
+            summary.name
+        };
+        return Some(format!("Host '{display}' is currently offline"));
+    }
+    None
+}
+
 /// Immediately create a new blank conversation under General (`GLOBAL_PROJECT_ID`) or a Project,
 /// open it, and focus the composer without any modal form.
 pub fn create_conversation(ui: Ui, project_id: String) {
-    let normalized_project = if project_id.trim().is_empty() || is_global_project(&project_id) {
-        GLOBAL_PROJECT_ID.to_owned()
-    } else {
-        project_id.trim().to_owned()
-    };
+    let normalized_project = normalize_conversation_scope(&project_id);
+    if is_creating_conversation_untracked(ui, &normalized_project) {
+        return;
+    }
     let now_ms = ui.now_ms();
 
     if !ui.has_rpc_dispatcher() {
@@ -2125,80 +2204,92 @@ pub fn create_conversation(ui: Ui, project_id: String) {
         ui.snapshot
             .with_untracked(|s| s.project_host(&normalized_project).to_owned())
     };
+    if let Some(err) = offline_remote_host_error(ui, &target_host) {
+        let _ = ui.operation_error.try_set(err);
+        return;
+    }
     let rpc_project_id = if is_global_project(&normalized_project) {
         GLOBAL_PROJECT_ID.to_owned()
     } else {
         normalized_project.clone()
     };
 
+    if !start_creating_conversation(ui, &normalized_project) {
+        return;
+    }
+
     let mut params = json!({ "project_id": rpc_project_id });
     if !target_host.is_empty() && target_host != "local" {
         params["host_id"] = json!(&target_host);
     }
 
-    dispatch_complete(ui, "chat.thread.create", params, move |res| match res {
-        Ok(val) => {
-            let created = serde_json::from_value::<ChatThread>(val["thread"].clone()).ok();
-            let target_tid = created
-                .as_ref()
-                .map(|t| t.id.clone())
-                .or_else(|| val["thread"]["id"].as_str().map(str::to_owned));
-            if let Some(th) = created
-                && let Some(mut snap) = ui.snapshot.try_get()
-            {
-                snap.entity_hosts
-                    .entry(th.id.clone())
-                    .or_insert_with(|| target_host.clone());
-                if !snap.chat_threads.iter().any(|t| t.id == th.id) {
-                    snap.chat_threads.push(ChatThreadSummary {
-                        id: th.id,
-                        owner: th.owner,
-                        scope_id: th.scope_id,
-                        bot_id: th.bot_id,
-                        title: th.title,
-                        pinned: th.pinned,
-                        last_message_at: th.last_message_at,
-                        last_sequence: th.last_sequence,
-                        last_read_sequence: 0,
-                        unread_count: 0,
-                        last_preview: None,
-                        active_acp_state: None,
-                        acp_agent: th.acp_agent,
-                        acp_model: th.acp_model,
-                        reasoning_effort: th.reasoning_effort,
-                        orchestrator: th.orchestrator,
-                        archived: th.archived,
-                        external_channel: th.external_channel,
-                        created_at: th.created_at,
-                    });
+    let scope_key = normalized_project;
+    dispatch_complete_concurrent(ui, "chat.thread.create", params, move |res| {
+        finish_creating_conversation(ui, &scope_key);
+        match res {
+            Ok(val) => {
+                let created = serde_json::from_value::<ChatThread>(val["thread"].clone()).ok();
+                let target_tid = created
+                    .as_ref()
+                    .map(|t| t.id.clone())
+                    .or_else(|| val["thread"]["id"].as_str().map(str::to_owned));
+                if let Some(th) = created
+                    && let Some(mut snap) = ui.snapshot.try_get()
+                {
+                    snap.entity_hosts
+                        .entry(th.id.clone())
+                        .or_insert_with(|| target_host.clone());
+                    if !snap.chat_threads.iter().any(|t| t.id == th.id) {
+                        snap.chat_threads.push(ChatThreadSummary {
+                            id: th.id,
+                            owner: th.owner,
+                            scope_id: th.scope_id,
+                            bot_id: th.bot_id,
+                            title: th.title,
+                            pinned: th.pinned,
+                            last_message_at: th.last_message_at,
+                            last_sequence: th.last_sequence,
+                            last_read_sequence: 0,
+                            unread_count: 0,
+                            last_preview: None,
+                            active_acp_state: None,
+                            acp_agent: th.acp_agent,
+                            acp_model: th.acp_model,
+                            reasoning_effort: th.reasoning_effort,
+                            orchestrator: th.orchestrator,
+                            archived: th.archived,
+                            external_channel: th.external_channel,
+                            created_at: th.created_at,
+                        });
+                    }
+                    let _ = ui.snapshot.try_set(snap);
                 }
-                let _ = ui.snapshot.try_set(snap);
+                if let Some(tid) = target_tid {
+                    if ui.chats.epoch.try_get().is_some() {
+                        ui.chats.threads.update(|map| {
+                            map.entry(tid.clone())
+                                .or_insert_with(|| ThreadMessagesState {
+                                    messages: Vec::new(),
+                                    loading: false,
+                                    initialized: true,
+                                    highwater_sequence: 0,
+                                    error: String::new(),
+                                });
+                        });
+                        touch_thread_lru(ui, &tid);
+                        evict_chat_thread_cache_lru(ui);
+                    }
+                    open_thread_inner(ui, tid, false);
+                    if let Some(n) = ui.chats.composer_focus.try_get() {
+                        let _ = ui.chats.composer_focus.try_set(n.wrapping_add(1));
+                    }
+                } else if let Some(e) = ui.chats.epoch.try_get() {
+                    let _ = ui.chats.epoch.try_set(e.wrapping_add(1));
+                }
             }
-            if let Some(tid) = target_tid {
-                if ui.chats.epoch.try_get().is_some() {
-                    ui.chats.threads.update(|map| {
-                        map.entry(tid.clone())
-                            .or_insert_with(|| ThreadMessagesState {
-                                messages: Vec::new(),
-                                loading: false,
-                                initialized: true,
-                                highwater_sequence: 0,
-                                error: String::new(),
-                            });
-                    });
-                    touch_thread_lru(ui, &tid);
-                    evict_chat_thread_cache_lru(ui);
-                }
-                open_thread_inner(ui, tid, false);
-                if let Some(n) = ui.chats.composer_focus.try_get() {
-                    let _ = ui.chats.composer_focus.try_set(n.wrapping_add(1));
-                }
-            } else if let Some(e) = ui.chats.epoch.try_get() {
-                let _ = ui.chats.epoch.try_set(e.wrapping_add(1));
+            Err(err) => {
+                let _ = ui.operation_error.try_set(err);
             }
-        }
-        Err(err) => {
-            let _ = ui.operation_error.try_set(err);
         }
     });
 }

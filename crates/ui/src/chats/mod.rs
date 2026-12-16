@@ -11,10 +11,12 @@ mod view;
 
 pub use state::{
     ChatImageAttachment, ChiefFilter, DrawerTab, MachineProjectGroup, QueuedChatMessage, State,
-    create_conversation, delete_conversation, group_projects_by_machine, init,
-    is_visible_chat_thread, is_visible_pending_action, needs_you_count, open_chief,
-    open_create_bot_drawer, open_edit_bot_drawer, open_main, open_thread, resolve_action,
-    send_message, set_action_card_status, update_conversation, visible_chats_unread_count,
+    create_conversation, creating_conversation_scopes, delete_conversation,
+    group_projects_by_machine, init, is_creating_conversation, is_creating_conversation_untracked,
+    is_visible_chat_thread, is_visible_pending_action, needs_you_count,
+    normalize_conversation_scope, offline_remote_host_error, open_chief, open_create_bot_drawer,
+    open_edit_bot_drawer, open_main, open_thread, resolve_action, send_message,
+    set_action_card_status, update_conversation, visible_chats_unread_count,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use view::{chrome_bar, screen};

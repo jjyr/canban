@@ -2160,13 +2160,22 @@ fn empty_thread_state(ui: Ui, f: &FeedModel) -> impl IntoElement {
                     })
                     .disabled(!f.bot_enabled),
                 )
-                .child(compact_action(
-                    "+ New conversation",
-                    Variant::Secondary,
-                    move |_| {
-                        state::create_conversation(ui, GLOBAL_PROJECT_ID.to_owned());
-                    },
-                ));
+                .child(
+                    compact_action(
+                        move || {
+                            if state::is_creating_conversation(ui, GLOBAL_PROJECT_ID) {
+                                "Creating…"
+                            } else {
+                                "+ New conversation"
+                            }
+                        },
+                        Variant::Secondary,
+                        move |_| {
+                            state::create_conversation(ui, GLOBAL_PROJECT_ID.to_owned());
+                        },
+                    )
+                    .disabled(move || state::is_creating_conversation(ui, GLOBAL_PROJECT_ID)),
+                );
         }
         return root.child(view().pt_1().child(chips));
     }

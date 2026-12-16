@@ -256,6 +256,7 @@ pub struct Ui {
     pub toast_epoch: Signal<u64>,
     pub pending: Signal<bool>,
     pub pending_methods: Signal<BTreeSet<&'static str>>,
+    pub(crate) pending_concurrent: Stored<usize>,
     /// Cards with a UI-initiated merge operation currently in flight.
     pub merging_cards: Signal<BTreeSet<String>>,
     /// Periodic wall-clock timestamp (ms) updated on a slow timer for non-realtime elapsed badges.
@@ -1046,6 +1047,7 @@ impl Ui {
             toast_epoch: signal(0),
             pending: signal(false),
             pending_methods: signal(BTreeSet::new()),
+            pending_concurrent: stored(0),
             merging_cards: signal(BTreeSet::new()),
             runtime_clock: signal(initial_now),
             clock,
@@ -1864,6 +1866,12 @@ impl Ui {
     pub fn is_method_pending(self, method: &'static str) -> bool {
         self.pending_methods.with(|s| s.contains(method))
     }
+    pub fn is_creating_conversation(self, project_id: &str) -> bool {
+        crate::chats::state::is_creating_conversation(self, project_id)
+    }
+    pub fn creating_conversation_scopes(self) -> BTreeSet<String> {
+        crate::chats::state::creating_conversation_scopes(self)
+    }
     pub fn is_card_merging(self, snapshot: &Snapshot, card: &Card) -> bool {
         crate::components::activity::is_merging(snapshot, card)
             || card.active()
@@ -2232,22 +2240,45 @@ pub fn dispatch_then(
 pub fn dispatch_complete(
     ui: Ui,
     method: &'static str,
-    mut params: Value,
+    params: Value,
     after: impl FnOnce(Result<Value, String>) + 'static,
 ) {
-    if ui.pending_methods.with_untracked(|s| s.contains(method)) {
-        after(Err(
-            "This operation is already in progress; your draft is retained".into(),
-        ));
+    dispatch_complete_inner(ui, method, params, true, after);
+}
+
+/// Dispatch an RPC without acquiring the global per-method lock in `ui.pending_methods`.
+/// Callers must enforce their own per-scope deduplication.
+pub fn dispatch_complete_concurrent(
+    ui: Ui,
+    method: &'static str,
+    params: Value,
+    after: impl FnOnce(Result<Value, String>) + 'static,
+) {
+    dispatch_complete_inner(ui, method, params, false, after);
+}
+
+fn dispatch_complete_inner(
+    ui: Ui,
+    method: &'static str,
+    mut params: Value,
+    lock_method: bool,
+    after: impl FnOnce(Result<Value, String>) + 'static,
+) {
+    if lock_method && ui.pending_methods.with_untracked(|s| s.contains(method)) {
+        after(Err("This operation is already in progress".into()));
         return;
     }
     if !ui.has_rpc_dispatcher() {
         after(Err("Gallery preview: no AppServer connected".into()));
         return;
     }
-    ui.pending_methods.update(|s| {
-        s.insert(method);
-    });
+    if lock_method {
+        ui.pending_methods.update(|s| {
+            s.insert(method);
+        });
+    } else {
+        ui.pending_concurrent.with(|n| *n += 1);
+    }
     let merging_card = matches!(
         method,
         "review.merge" | "github.pr.merge" | "workflow.deliver"
@@ -2326,16 +2357,26 @@ pub fn dispatch_complete(
                 }
                 .await)
             };
-        ui.pending_methods.update(|s| {
-            s.remove(method);
-        });
+        if lock_method {
+            ui.pending_methods.update(|s| {
+                s.remove(method);
+            });
+        } else {
+            let _ = ui
+                .pending_concurrent
+                .try_with(|n| *n = n.saturating_sub(1));
+        }
         if let Some(ref cid) = merging_card {
             ui.merging_cards.update(|ids| {
                 ids.remove(cid);
             });
         }
-        ui.pending
-            .set(!ui.pending_methods.with_untracked(BTreeSet::is_empty));
+        let still_pending = !ui.pending_methods.with_untracked(BTreeSet::is_empty)
+            || ui
+                .pending_concurrent
+                .try_with(|n| *n > 0)
+                .unwrap_or(false);
+        ui.pending.set(still_pending);
         match result {
             Ok(Ok((value, refreshed))) => {
                 let stale = ui.snapshot_epoch.get_untracked() != epoch;

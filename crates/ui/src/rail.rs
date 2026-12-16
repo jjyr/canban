@@ -81,12 +81,14 @@ struct ProjectRow {
     name: String,
     repo_backed: bool,
     pending_review_count: usize,
+    creating: bool,
     conversations: Vec<ConversationRow>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 struct WorkspaceSidebarModel {
     bots: Vec<BotRow>,
+    creating_general: bool,
     general_conversations: Vec<ConversationRow>,
     machines: Vec<MachineProjectGroup<ProjectRow>>,
     active_page: String,
@@ -110,6 +112,7 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
     let selected_thread = pane.chats.selected_thread.get();
     let hosts = ui.hosts.get();
     let runtimes = ui.chats.acp_runtimes.get();
+    let creating_scopes = state::creating_conversation_scopes(ui);
     let st_review = pane.review_state;
     let _draft_rev = st_review.draft_store_revision.get();
     let active_draft_scope = st_review.active_draft_scope.get();
@@ -497,12 +500,14 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                 name: project.name.clone(),
                 repo_backed,
                 pending_review_count,
+                creating: creating_scopes.contains(&project.id),
                 conversations: convs,
             })
         });
 
         WorkspaceSidebarModel {
             bots,
+            creating_general: creating_scopes.contains(GLOBAL_PROJECT_ID),
             general_conversations,
             machines,
             active_page,
@@ -761,10 +766,9 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                             pane.open_board();
                         },
                     ))
-                    .child(mini_icon_btn(
-                        Icon::Plus,
+                    .child(mini_create_conv_btn(
                         "New General conversation",
-                        false,
+                        m.creating_general,
                         move || {
                             state::create_conversation(
                                 ui.focused_pane(),
@@ -773,6 +777,10 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                         },
                     )),
             ));
+
+            if m.creating_general {
+                col = col.child(creating_conversation_item());
+            }
 
             for conv in m.general_conversations {
                 let selected = on_chats && m.selected_thread == conv.thread_id;
@@ -894,10 +902,9 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                                 ),
                         );
                     }
-                    actions = actions.child(mini_icon_btn(
-                        Icon::Plus,
+                    actions = actions.child(mini_create_conv_btn(
                         format!("New {} conversation", project.name),
-                        false,
+                        project.creating,
                         move || {
                             state::create_conversation(ui.focused_pane(), pid_conv.clone());
                         },
@@ -908,6 +915,17 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                         proj_board_active || proj_diff_active,
                         actions,
                     ));
+
+                    if project.creating {
+                        col = col.child(
+                            view()
+                                .w_full()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .pl_3()
+                                .child(creating_conversation_item()),
+                        );
+                    }
 
                     for conv in project.conversations {
                         let selected = on_chats && m.selected_thread == conv.thread_id;
@@ -1049,6 +1067,65 @@ fn mini_icon_btn(
                     .h(px(12.)),
             ),
     )
+}
+
+fn mini_create_conv_btn(
+    tooltip_text: impl Into<SharedString>,
+    creating: bool,
+    on_click: impl Fn() + 'static,
+) -> impl IntoElement {
+    let tip: SharedString = if creating {
+        "Creating conversation…".into()
+    } else {
+        tooltip_text.into()
+    };
+    let child: AnyElement = if creating {
+        loading_spinner(12., ACCENT).into_element()
+    } else {
+        icon_tinted(Icon::Plus, MUTED)
+            .w(px(12.))
+            .h(px(12.))
+            .into_element()
+    };
+    view().tooltip(hint_tooltip(tip.clone())).child(
+        press_target()
+            .w(px(20.))
+            .h(px(20.))
+            .rounded(px(4.))
+            .items_center()
+            .justify_center()
+            .bg(CLEAR)
+            .hover(|s| s.bg(INSET))
+            .focus(|s| s.border_1().border_color(ACCENT))
+            .accessibility_label(tip)
+            .disabled(creating)
+            .on_press(on_click)
+            .child(child),
+    )
+}
+
+fn creating_conversation_item() -> impl IntoElement {
+    view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .min_h(px(26.))
+        .px_2()
+        .py_0p5()
+        .rounded(px(6.))
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .opacity(0.75)
+        .child(loading_spinner(12., ACCENT))
+        .child(
+            muted("Creating…")
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .flex_1()
+                .min_w(px(0.))
+                .truncate(),
+        )
 }
 
 fn section_heading_row(
