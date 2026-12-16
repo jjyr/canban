@@ -448,6 +448,7 @@ pub(super) fn verify(world: &mut SimWorld, card_id: &str, project_id: &str) -> R
         .first()
         .context("simulated snapshot must contain at least one project")?;
     verify_chats_badge_and_machine_hierarchy(now_ms, template_project)?;
+    verify_mobile_chats_hierarchy_layout(now_ms, template_project)?;
     verify_mobile_new_conversation_flow(now_ms, &frames[0])?;
     verify_mobile_settings_layout_and_push_status(now_ms, &frames[0])?;
     world.hit("client_pages.mobile_chat_embed_and_refresh_checked");
@@ -1517,6 +1518,279 @@ fn verify_chats_badge_and_machine_hierarchy(now_ms: u64, template_project: &Proj
         filtered.len() == 2 && filtered.iter().all(|m| m.host_id != "z-box"),
         "machines with zero matching projects must be hidden, got {:?}",
         filtered
+    );
+
+    Ok(())
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct MobileChatsListProbeProps {
+    #[prop(default)]
+    snapshot: Prop<Value>,
+    #[prop(default)]
+    now_ms: Prop<u64>,
+}
+
+#[component]
+fn MobileChatsListProbe(props: MobileChatsListProbeProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let now_ms = props.now_ms.get_untracked();
+    let ui = Ui::with_clock(move || now_ms);
+    let state = MobileState::new();
+    let snapshot: Snapshot =
+        serde_json::from_value(props.snapshot.get_untracked()).expect("simulated snapshot");
+    let hosts = snapshot.host_summaries.values().cloned().collect();
+    let mut runtimes = AcpRuntimesState::fallback_preview();
+    runtimes.loaded = true;
+    batch(move || {
+        ui.runtime_clock.set(now_ms);
+        ui.apply_hosts(hosts);
+        ui.snapshot.set(snapshot);
+        ui.chats.acp_runtimes.set(runtimes);
+        state.select_tab(MobileTab::Chats);
+    });
+
+    view().size_full().child(mobile::screen(ui, state))
+}
+
+fn verify_mobile_chats_hierarchy_layout(now_ms: u64, template_project: &Project) -> Result<()> {
+    let mut snap = Snapshot::default();
+    let connected = HostConnectionState::Connected {
+        rtt_ms: 12,
+        api_version: 1,
+        version: String::new(),
+        platform: String::new(),
+    };
+    snap.host_summaries.insert(
+        "devpc".to_owned(),
+        HostSummary {
+            id: "devpc".to_owned(),
+            name: "devpc".to_owned(),
+            is_local: false,
+            transport_label: "relay".to_owned(),
+            endpoint_label: String::new(),
+            ssh_target: None,
+            server_id: None,
+            server_pubkey_fingerprint: None,
+            connection: connected,
+            active_agents: 0,
+            max_agents: 2,
+            project_count: 2,
+            reconnect_count: 0,
+            last_synced_at: Some(now_ms),
+            pending_mutations: 0,
+            sync_conflicts: 0,
+            next_retry_at: None,
+        },
+    );
+
+    let make_project = |id: &str, name: &str| -> Project {
+        let mut proj = template_project.clone();
+        proj.id = id.to_owned();
+        proj.name = name.to_owned();
+        proj.directory = format!("/tmp/{name}");
+        proj.created_at = now_ms;
+        proj
+    };
+    let devpc_proj_a = qualify_host_id("devpc", "proj-a");
+    let devpc_proj_b = qualify_host_id("devpc", "proj-b");
+    snap.projects = vec![
+        make_project(&devpc_proj_a, "canban-remote"),
+        make_project(&devpc_proj_b, "infra"),
+    ];
+
+    let make_conv =
+        |id: &str, scope: &str, title: &str, preview: &str, ts: u64| ChatThreadSummary {
+            id: format!("thread:{id}"),
+            owner: ThreadOwner::conversation(id, scope),
+            scope_id: Some(scope.to_owned()),
+            bot_id: Some(MAIN_BOT_ID.to_owned()),
+            title: title.to_owned(),
+            acp_agent: None,
+            acp_model: None,
+            reasoning_effort: None,
+            orchestrator: None,
+            pinned: false,
+            last_message_at: ts,
+            last_sequence: 1,
+            last_read_sequence: 1,
+            unread_count: 0,
+            last_preview: Some(preview.to_owned()),
+            active_acp_state: None,
+            archived: false,
+            external_channel: None,
+            created_at: ts,
+        };
+
+    snap.chat_threads = vec![
+        make_conv(
+            "conv-general-1",
+            GLOBAL_PROJECT_ID,
+            "General Sync Check",
+            "Checking general thread inset",
+            now_ms,
+        ),
+        make_conv(
+            "conv-proj-1",
+            &devpc_proj_a,
+            "Refactor Mobile Chats Hierarchy",
+            "Indenting project child rows cleanly",
+            now_ms,
+        ),
+        make_conv(
+            "conv-proj-2",
+            &devpc_proj_a,
+            "Verify Divider Inset",
+            "Second child under same project",
+            now_ms.saturating_sub(60_000),
+        ),
+    ];
+
+    let viewport_w = 390.0_f32;
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(viewport_w), px(844.)));
+    core.set_components(nsh_base::registry());
+    let snap_val = json!(snap);
+    core.mount_root(&Root::new::<MobileChatsListProbe>(move || {
+        MobileChatsListProbeProps {
+            snapshot: snap_val.clone().into(),
+            now_ms: now_ms.into(),
+        }
+    }));
+    let mut mounted = Mounted::default();
+    mounted.pump(&mut core, &clock);
+
+    // 1. Zero horizontal overflow across all rendered text nodes on 390px viewport.
+    for (&id, text_val) in &mounted.texts {
+        if let Some((x, _y, w, h)) = mounted.abs_rect(id)
+            && w > 0.0
+            && h > 0.0
+        {
+            ensure!(
+                x >= -0.5 && x + w <= viewport_w + 0.5,
+                "Mobile Chats text '{text_val}' overflowed 390px viewport: rect=({x}, {_y}, {w}, {h})"
+            );
+        }
+    }
+
+    // 2. Machine header (`DEVPC`) and Project header (`canban-remote`) leading rows align at x ≈ 16px.
+    let devpc_text_id = mounted
+        .text_node("DEVPC")
+        .context("missing DEVPC machine header text")?;
+    let devpc_leading_id = mounted
+        .parent
+        .get(&devpc_text_id)
+        .copied()
+        .context("missing DEVPC machine header leading container")?;
+    let devpc_leading_rect = mounted
+        .abs_rect(devpc_leading_id)
+        .context("missing DEVPC machine header rect")?;
+
+    let proj_text_id = mounted
+        .text_node("canban-remote")
+        .context("missing canban-remote project header text")?;
+    let proj_leading_id = mounted
+        .parent
+        .get(&proj_text_id)
+        .copied()
+        .context("missing canban-remote project header leading container")?;
+    let proj_leading_rect = mounted
+        .abs_rect(proj_leading_id)
+        .context("missing canban-remote project header rect")?;
+
+    ensure!(
+        (devpc_leading_rect.0 - 16.0).abs() <= 0.5,
+        "Machine header 'DEVPC' must start at x ≈ 16px, got {devpc_leading_rect:?}"
+    );
+    ensure!(
+        (proj_leading_rect.0 - 16.0).abs() <= 0.5,
+        "Project header 'canban-remote' must start at x ≈ 16px, got {proj_leading_rect:?}"
+    );
+    ensure!(
+        (proj_leading_rect.0 - devpc_leading_rect.0).abs() <= 0.5,
+        "Project header ({proj_leading_rect:?}) must left-align with machine header ({devpc_leading_rect:?})"
+    );
+
+    // 3. Child Conversation rows under a Project are indented strictly further right (x ≈ 32px vs 16px).
+    let proj_conv1_id = mounted
+        .text_node("Refactor Mobile Chats Hierarchy")
+        .context("missing project child conversation 1 text")?;
+    let proj_conv1_rect = mounted
+        .abs_rect(proj_conv1_id)
+        .context("missing project child conversation 1 rect")?;
+    let proj_conv2_id = mounted
+        .text_node("Verify Divider Inset")
+        .context("missing project child conversation 2 text")?;
+    let proj_conv2_rect = mounted
+        .abs_rect(proj_conv2_id)
+        .context("missing project child conversation 2 rect")?;
+
+    ensure!(
+        (proj_conv1_rect.0 - 32.0).abs() <= 0.5 && proj_conv1_rect.0 > proj_leading_rect.0 + 10.0,
+        "Project child conversation 1 must be indented to x ≈ 32px (strictly right of project header x={}), got {proj_conv1_rect:?}",
+        proj_leading_rect.0
+    );
+    ensure!(
+        (proj_conv2_rect.0 - 32.0).abs() <= 0.5,
+        "Project child conversation 2 must be indented to x ≈ 32px, got {proj_conv2_rect:?}"
+    );
+
+    // 4. GENERAL conversations stay at 16px left inset.
+    let gen_conv_id = mounted
+        .text_node("General Sync Check")
+        .context("missing GENERAL conversation text")?;
+    let gen_conv_rect = mounted
+        .abs_rect(gen_conv_id)
+        .context("missing GENERAL conversation rect")?;
+    ensure!(
+        (gen_conv_rect.0 - 16.0).abs() <= 0.5,
+        "GENERAL conversation must stay at x ≈ 16px left inset, got {gen_conv_rect:?}"
+    );
+
+    // 5. Strict vertical ordering with zero vertical overlap across headers and child rows.
+    let ordered_labels = [
+        "GENERAL",
+        "General Sync Check",
+        "DEVPC",
+        "canban-remote",
+        "Refactor Mobile Chats Hierarchy",
+        "Verify Divider Inset",
+        "infra",
+    ];
+    let mut rects = Vec::with_capacity(ordered_labels.len());
+    for label in ordered_labels {
+        let id = mounted
+            .text_node(label)
+            .with_context(|| format!("missing Mobile Chats label '{label}'"))?;
+        let rect = mounted
+            .abs_rect(id)
+            .with_context(|| format!("missing Mobile Chats rect '{label}'"))?;
+        rects.push((label, rect));
+    }
+    for pair in rects.windows(2) {
+        let (a_lbl, a) = pair[0];
+        let (b_lbl, b) = pair[1];
+        ensure!(
+            a.1 + a.3 <= b.1 + 0.5,
+            "Mobile Chats '{a_lbl}' ({a:?}) vertically overlapped '{b_lbl}' ({b:?})"
+        );
+    }
+
+    // 6. Project `+` action button stays within 390px viewport and does not overlap project title.
+    let proj_add_id = mounted
+        .node("New canban-remote conversation")
+        .context("missing New canban-remote conversation button")?;
+    let proj_add_rect = mounted
+        .abs_rect(proj_add_id)
+        .context("missing New canban-remote conversation rect")?;
+    let proj_title_rect = mounted
+        .abs_rect(proj_text_id)
+        .context("missing canban-remote title rect")?;
+    ensure!(
+        proj_add_rect.0 >= proj_title_rect.0 + proj_title_rect.2 - 0.5
+            && proj_add_rect.0 + proj_add_rect.2 <= viewport_w + 0.5,
+        "Project '+' button ({proj_add_rect:?}) overlapped title ({proj_title_rect:?}) or escaped 390px viewport"
     );
 
     Ok(())

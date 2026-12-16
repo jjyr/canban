@@ -1058,13 +1058,10 @@ fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) 
     });
 }
 
-fn creating_conversation_row() -> AnyElement {
-    view()
-        .w_full()
-        .min_h(px(56.))
-        .px_4()
-        .py_2p5()
-        .flex_row()
+fn creating_conversation_row(indented: bool) -> AnyElement {
+    let row = view().w_full().min_h(px(48.)).py_2().pr_4();
+    let row = if indented { row.pl_8() } else { row.pl_4() };
+    row.flex_row()
         .items_center()
         .gap_2p5()
         .opacity(0.75)
@@ -1081,7 +1078,12 @@ fn creating_conversation_row() -> AnyElement {
         .into_element()
 }
 
-fn conversation_row(row: ConversationRow, now_ms: u64, state: MobileState) -> AnyElement {
+fn conversation_row(
+    row: ConversationRow,
+    now_ms: u64,
+    state: MobileState,
+    indented: bool,
+) -> AnyElement {
     let tid = row.thread_id.clone();
     let is_active = row.active_state.is_some_and(|st| st.is_active());
     let preview_text = row
@@ -1112,7 +1114,7 @@ fn conversation_row(row: ConversationRow, now_ms: u64, state: MobileState) -> An
             )
             .child(
                 text(preview)
-                    .text_size(px(11.5))
+                    .text_size(px(12.))
                     .text_color(MUTED)
                     .opacity(0.78)
                     .truncate()
@@ -1122,11 +1124,14 @@ fn conversation_row(row: ConversationRow, now_ms: u64, state: MobileState) -> An
             .into_element()
     });
 
-    press_target()
-        .w_full()
-        .min_h(px(56.))
-        .px_4()
-        .py_2p5()
+    let target = press_target().w_full().min_h(px(48.)).py_2().pr_4();
+    let target = if indented {
+        target.pl_8()
+    } else {
+        target.pl_4()
+    };
+
+    target
         .flex_row()
         .items_center()
         .justify_between()
@@ -1146,7 +1151,15 @@ fn conversation_row(row: ConversationRow, now_ms: u64, state: MobileState) -> An
                         .items_center()
                         .gap_1p5()
                         .children(is_active.then(|| super::chrome::mobile_live_dot(ACCENT)))
-                        .child(mobile_title(row.title).truncate().flex_1().min_w(px(0.)))
+                        .child(
+                            text(row.title)
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(TEXT)
+                                .truncate()
+                                .flex_1()
+                                .min_w(px(0.)),
+                        )
                         .children(
                             age_text.map(|age| mobile_footnote(age).tabular_nums().flex_shrink_0()),
                         ),
@@ -1743,13 +1756,13 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                 general.conversations.len() + usize::from(general_creating),
                             );
                             if general_creating {
-                                rows.push(creating_conversation_row());
+                                rows.push(creating_conversation_row(false));
                             }
                             rows.extend(
                                 general
                                     .conversations
                                     .into_iter()
-                                    .map(|row| conversation_row(row, now_ms, state)),
+                                    .map(|row| conversation_row(row, now_ms, state, false)),
                             );
                             col =
                                 col.child(
@@ -1890,6 +1903,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                             }));
                         mach_col = mach_col.child(machine_header);
 
+                        let mut projects_col = view().w_full().min_w(px(0.)).gap_3();
                         for project in machine.projects {
                             let pid = project.project_id.clone();
                             let proj_creating = project.creating;
@@ -1925,20 +1939,34 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                 .w_full()
                                 .min_w(px(0.))
                                 .min_h(px(44.))
-                                .pl_5()
+                                .pl_4()
                                 .pr_2()
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
                                 .child(
-                                    text(project.heading)
-                                        .text_size(px(14.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(TEXT)
-                                        .truncate()
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .flex_1()
                                         .min_w(px(0.))
-                                        .flex_1(),
+                                        .child(
+                                            icon_tinted(Icon::Folder, MUTED)
+                                                .w(px(15.))
+                                                .h(px(15.))
+                                                .flex_shrink_0(),
+                                        )
+                                        .child(
+                                            text(project.heading)
+                                                .text_size(px(15.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(TEXT)
+                                                .truncate()
+                                                .min_w(px(0.))
+                                                .flex_1(),
+                                        ),
                                 )
                                 .child(new_conv_btn);
 
@@ -1947,34 +1975,28 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                     project.conversations.len() + usize::from(proj_creating),
                                 );
                                 if proj_creating {
-                                    rows.push(creating_conversation_row());
+                                    rows.push(creating_conversation_row(true));
                                 }
                                 rows.extend(
                                     project
                                         .conversations
                                         .into_iter()
-                                        .map(|row| conversation_row(row, now_ms, state)),
+                                        .map(|row| conversation_row(row, now_ms, state, true)),
                                 );
-                                mach_col = mach_col.child(
+                                projects_col = projects_col.child(
                                     view()
                                         .w_full()
                                         .min_w(px(0.))
                                         .child(proj_header)
-                                        .child(hairline_divider())
-                                        .child(hairline_list_inset(rows, 20.0))
-                                        .child(hairline_divider()),
+                                        .child(hairline_list_inset(rows, 32.0)),
                                 );
                             } else {
-                                mach_col = mach_col.child(
-                                    view()
-                                        .w_full()
-                                        .min_w(px(0.))
-                                        .child(proj_header)
-                                        .child(hairline_divider()),
-                                );
+                                projects_col = projects_col
+                                    .child(view().w_full().min_w(px(0.)).child(proj_header));
                             }
                         }
 
+                        mach_col = mach_col.child(projects_col).child(hairline_divider());
                         col = col.child(mach_col);
                     }
 
