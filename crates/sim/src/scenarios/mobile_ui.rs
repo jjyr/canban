@@ -3,14 +3,15 @@ use crate::world::{PRIMARY_CLIENT, SimWorld};
 use anyhow::{Context, Result, ensure};
 use canban_terminal::{AccessoryKey, MobileTerminalSink, mobile_bar::encode_accessory_key};
 use canban_types::{
-    AcpSessionState, ActionCard, ActionCardOption, AppEvent, ChatContentPart, ChatMessage,
-    ChatMessageStatus, ChatSenderKind, ChatThreadSummary, GLOBAL_PROJECT_ID, HostConnectionState,
-    HostSummary, MAIN_BOT_ID, MAIN_THREAD_ID, PendingAction, PendingActionStatus, Project,
-    ResourceRef, RichEmbed, Snapshot, SourceTrust, ThreadOwner, qualify_host_id,
+    AcpSessionState, ActionCard, ActionCardOption, AppEvent, Bot, ChatContentPart, ChatMessage,
+    ChatMessageStatus, ChatSenderKind, ChatThread, ChatThreadSummary, ExternalChannelMeta,
+    GLOBAL_PROJECT_ID, HostConnectionState, HostSummary, MAIN_BOT_ID, MAIN_THREAD_ID,
+    PendingAction, PendingActionStatus, Project, ResourceRef, RichEmbed, Snapshot, SourceTrust,
+    ThreadOwner, qualify_host_id,
 };
 use canban_ui::{
     chats::state::{AcpRuntimesState, ThreadMessagesState},
-    mobile::{self, MobileState},
+    mobile::{self, MobileRoute, MobileState, MobileTab},
     presenter::Ui,
 };
 use nsh_base::TerminalModes;
@@ -24,9 +25,11 @@ use nsh_core::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
     time::{Duration, UNIX_EPOCH},
 };
+use tokio::sync::oneshot;
 
 pub const MOBILE_COMPOSER_QUEUE_BAR_COVERAGE: &str =
     "mobile_ui.composer_queue_bar_non_overlap_verified";
@@ -445,6 +448,7 @@ pub(super) fn verify(world: &mut SimWorld, card_id: &str, project_id: &str) -> R
         .first()
         .context("simulated snapshot must contain at least one project")?;
     verify_chats_badge_and_machine_hierarchy(now_ms, template_project)?;
+    verify_mobile_new_conversation_flow(now_ms, &frames[0])?;
     world.hit("client_pages.mobile_chat_embed_and_refresh_checked");
     verify_mobile_keyboard_sink()?;
     let mut output = super::terminal_reading::TerminalReading::new();
@@ -911,6 +915,45 @@ fn verify_mobile_chat_refresh_and_embeds(
         "mobile chat live RichEmbed(kind='card') did not update to 'Done' stage on snapshot transition"
     );
 
+    // 3. Issue 4 regression: top-right `...` ("Chat actions") and sub-bar `Bot Settings` gear
+    //    must be non-overlapping 44x44 touch targets inside the 412px viewport, and tapping `...`
+    //    must open the mobile Actions sheet (not a Web no-op MenuButton).
+    let actions_btn = mounted
+        .node("Chat actions")
+        .context("missing top-right 'Chat actions' (...) button on mobile chat page")?;
+    let settings_btn = mounted
+        .node("Bot Settings")
+        .context("missing sub-bar 'Bot Settings' gear button on mobile chat page")?;
+    let actions_rect = mounted
+        .abs_rect(actions_btn)
+        .context("missing rect for 'Chat actions'")?;
+    let settings_rect = mounted
+        .abs_rect(settings_btn)
+        .context("missing rect for 'Bot Settings'")?;
+    ensure!(
+        (actions_rect.2 - 44.0).abs() < 0.5
+            && (actions_rect.3 - 44.0).abs() < 0.5
+            && actions_rect.0 >= -0.5
+            && actions_rect.0 + actions_rect.2 <= 412.0 + 0.5,
+        "'Chat actions' (...) must be 44x44 inside 412px viewport, got {actions_rect:?}"
+    );
+    ensure!(
+        (settings_rect.2 - 44.0).abs() < 0.5
+            && (settings_rect.3 - 44.0).abs() < 0.5
+            && settings_rect.0 >= -0.5
+            && settings_rect.0 + settings_rect.2 <= 412.0 + 0.5,
+        "'Bot Settings' must be 44x44 inside 412px viewport, got {settings_rect:?}"
+    );
+    ensure!(
+        settings_rect.1 >= actions_rect.1 + actions_rect.3 - 0.5,
+        "'Chat actions' (...) and 'Bot Settings' must not overlap vertically: actions={actions_rect:?} settings={settings_rect:?}"
+    );
+    mounted.press(&mut core, &clock, "Chat actions")?;
+    ensure!(
+        mounted.contains_text("Switch Engine / Model") && mounted.contains_text("Board"),
+        "tapping 'Chat actions' (...) must open the mobile Actions sheet"
+    );
+
     Ok(())
 }
 
@@ -1193,8 +1236,15 @@ fn verify_chats_badge_and_machine_hierarchy(now_ms: u64, template_project: &Proj
 
     // 1. Phantom badge regression: archived conversation and card thread must contribute 0
     //    to both `visible_chats_unread_count` and `needs_you_count`, while active custom Bots
-    //    are first-class visible threads and DO contribute their unread/action counts.
+    //    present in `snap.bots` are first-class visible threads and DO contribute their counts.
+    let mut custom_bot = Bot::default_main(now_ms, "agy");
+    custom_bot.id = "legacy-custom".to_owned();
+    custom_bot.slug = "legacy-custom".to_owned();
+    custom_bot.name = "Legacy Custom".to_owned();
+    custom_bot.builtin = false;
+
     let mut snap = Snapshot {
+        bots: vec![Bot::default_main(now_ms, "agy"), custom_bot],
         chat_threads: vec![
             make_thread(
                 "thread:bot:legacy-custom",
@@ -1286,6 +1336,82 @@ fn verify_chats_badge_and_machine_hierarchy(now_ms: u64, template_project: &Proj
     ensure!(
         canban_ui::chats::needs_you_count(&snap) == 3,
         "needs_you_count must count only visible open actions (expected 3, got {})",
+        canban_ui::chats::needs_you_count(&snap)
+    );
+
+    // Ghost badge exclusions: all 4 unrendered/orphan sources must contribute 0.
+    // (a) Orphan ThreadOwner::Bot thread whose bot is absent from snap.bots.
+    snap.chat_threads.push(make_thread(
+        "thread:bot:deleted-bot",
+        ThreadOwner::Bot {
+            bot_id: "deleted-bot".to_owned(),
+        },
+        None,
+        Some("deleted-bot"),
+        false,
+        7,
+    ));
+    snap.pending_actions
+        .push(make_action("act-orphan-bot", "thread:bot:deleted-bot"));
+
+    // (b) Secondary remote `<peer>::thread:bot:main` when local main bot is rendered.
+    let remote_main_tid = qualify_host_id("remote-a", MAIN_THREAD_ID);
+    snap.entity_hosts
+        .insert(remote_main_tid.clone(), "remote-a".to_owned());
+    snap.chat_threads.push(make_thread(
+        &remote_main_tid,
+        ThreadOwner::Bot {
+            bot_id: qualify_host_id("remote-a", MAIN_BOT_ID),
+        },
+        None,
+        Some(&qualify_host_id("remote-a", MAIN_BOT_ID)),
+        false,
+        9,
+    ));
+
+    // (c) Orphan external_channel thread whose bound_bot_id is absent from snap.bots.
+    let mut orphan_ext = make_thread(
+        "thread:channel:tg-orphan",
+        ThreadOwner::Resource(ResourceRef::new(
+            "channel",
+            "thread:channel:tg-orphan".to_owned(),
+            None,
+        )),
+        None,
+        Some("deleted-bot"),
+        false,
+        6,
+    );
+    orphan_ext.external_channel = Some(ExternalChannelMeta {
+        platform: "telegram".to_owned(),
+        account_handle: Some("@orphan".to_owned()),
+        chat_title: Some("Orphan Group".to_owned()),
+        trigger_mode: "mention".to_owned(),
+        bound_bot_id: "deleted-bot".to_owned(),
+    });
+    snap.chat_threads.push(orphan_ext);
+    snap.pending_actions
+        .push(make_action("act-orphan-ext", "thread:channel:tg-orphan"));
+
+    // (d) Open PendingActions whose thread_id is an archived/absent conversation or merge_batch
+    //     omitted from snap.chat_threads.
+    snap.pending_actions.push(make_action(
+        "act-absent-conv",
+        "thread:conv-archived-absent",
+    ));
+    snap.pending_actions.push(make_action(
+        "act-absent-merge-batch",
+        "thread:merge_batch:batch-42",
+    ));
+
+    ensure!(
+        canban_ui::chats::visible_chats_unread_count(&snap) == 8,
+        "orphan bot, secondary remote main, and orphan external_channel threads must contribute 0 unread (expected 8, got {})",
+        canban_ui::chats::visible_chats_unread_count(&snap)
+    );
+    ensure!(
+        canban_ui::chats::needs_you_count(&snap) == 3,
+        "orphan bot, orphan external_channel, and absent conv/merge_batch actions must contribute 0 needs_you (expected 3, got {})",
         canban_ui::chats::needs_you_count(&snap)
     );
 
@@ -1391,6 +1517,283 @@ fn verify_chats_badge_and_machine_hierarchy(now_ms: u64, template_project: &Proj
         "machines with zero matching projects must be hidden, got {:?}",
         filtered
     );
+
+    Ok(())
+}
+
+struct PendingRpcCall {
+    method: String,
+    params: Value,
+    response: oneshot::Sender<Result<Value>>,
+}
+
+#[derive(Default)]
+struct NewConvDriverInner {
+    requests: VecDeque<PendingRpcCall>,
+    tab: MobileTab,
+    stack: Vec<MobileRoute>,
+    tab_stacks: [Vec<MobileRoute>; 3],
+    operation_error: String,
+}
+
+#[derive(Clone, Default)]
+struct NewConvDriver {
+    inner: Arc<Mutex<NewConvDriverInner>>,
+}
+
+impl PartialEq for NewConvDriver {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+impl nsh_core::element::Local for NewConvDriver {}
+
+impl nsh_core::element::JsValue for NewConvDriver {
+    fn ts_type(_: &mut nsh_core::element::TsTypes) -> String {
+        "never".into()
+    }
+    fn from_js(
+        _: nsh_core::element::JsIn<'_>,
+    ) -> std::result::Result<Self, nsh_core::element::PropError> {
+        Err(nsh_core::element::PropError(
+            "Rust-only mobile_ui probe".into(),
+        ))
+    }
+    fn to_js<'a>(
+        &self,
+        _: &'a dyn nsh_core::element::JsHost,
+    ) -> std::result::Result<nsh_core::element::JsOwned<'a>, nsh_core::element::PropError> {
+        Err(nsh_core::element::PropError(
+            "Rust-only mobile_ui probe".into(),
+        ))
+    }
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct MobileNewConvProbeProps {
+    #[prop(default)]
+    snapshot: Prop<Value>,
+    #[prop(default)]
+    now_ms: Prop<u64>,
+    #[prop(default)]
+    driver: Prop<NewConvDriver>,
+}
+
+const NEW_CONV_SWITCH_BOARD: &str = "New conv probe switch board";
+const NEW_CONV_POP: &str = "New conv probe pop";
+
+#[component]
+fn MobileNewConvProbe(props: MobileNewConvProbeProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let now_ms = props.now_ms.get_untracked();
+    let driver = props.driver.get_untracked();
+    let ui = Ui::with_clock(move || now_ms);
+    let rpc_driver = driver.inner.clone();
+    ui.set_rpc_dispatcher(
+        canban_types::deterministic_id_gen(42),
+        move |method, params, _project| {
+            let (tx, rx) = oneshot::channel();
+            rpc_driver
+                .lock()
+                .unwrap()
+                .requests
+                .push_back(PendingRpcCall {
+                    method: method.to_owned(),
+                    params,
+                    response: tx,
+                });
+            async move { rx.await? }
+        },
+    );
+    let state = MobileState::new();
+    let snapshot: Snapshot =
+        serde_json::from_value(props.snapshot.get_untracked()).expect("simulated snapshot");
+    let hosts = snapshot.host_summaries.values().cloned().collect();
+    batch(move || {
+        ui.runtime_clock.set(now_ms);
+        ui.apply_hosts(hosts);
+        ui.snapshot.set(snapshot);
+    });
+
+    let observe_driver = driver.inner.clone();
+    effect(move || {
+        let tab = state.tab.get();
+        let stack = state.stack.get();
+        let tab_stacks = state.tab_stacks.get();
+        let operation_error = ui.operation_error.get();
+        let mut guard = observe_driver.lock().unwrap();
+        guard.tab = tab;
+        guard.stack = stack;
+        guard.tab_stacks = tab_stacks;
+        guard.operation_error = operation_error;
+    });
+
+    view()
+        .size_full()
+        .child(
+            view()
+                .absolute()
+                .label(NEW_CONV_SWITCH_BOARD)
+                .on_press(move |_: &()| state.select_tab(MobileTab::Board)),
+        )
+        .child(
+            view()
+                .absolute()
+                .label(NEW_CONV_POP)
+                .on_press(move |_: &()| state.pop()),
+        )
+        .child(mobile::screen(ui, state))
+}
+
+fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) -> Result<()> {
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(412.), px(915.)));
+    core.set_components(nsh_base::registry());
+    let driver = NewConvDriver::default();
+    let snap_val = json!(base_snapshot);
+    let probe_driver = driver.clone();
+    core.mount_root(&Root::new::<MobileNewConvProbe>(move || {
+        MobileNewConvProbeProps {
+            snapshot: snap_val.clone().into(),
+            now_ms: now_ms.into(),
+            driver: probe_driver.clone().into(),
+        }
+    }));
+    let mut mounted = Mounted::default();
+    mounted.pump(&mut core, &clock);
+
+    // 1. Top-bar `+` ("New conversation") button must be rendered on MobileTab::Chats.
+    ensure!(
+        mounted.node("New conversation").is_some(),
+        "MobileTab::Chats top bar must render 'New conversation' (+) button"
+    );
+
+    // 2. Tap `+`, switch to Board mid-RPC, then resolve `chat.thread.create`:
+    //    must navigate to MobileRoute::Chat { thread_id } on MobileTab::Chats (not Board).
+    mounted.press(&mut core, &clock, "New conversation")?;
+    let call = driver
+        .inner
+        .lock()
+        .unwrap()
+        .requests
+        .pop_front()
+        .context("tapping New conversation must dispatch chat.thread.create RPC")?;
+    ensure!(
+        call.method == "chat.thread.create",
+        "expected chat.thread.create RPC, got {}",
+        call.method
+    );
+    ensure!(
+        call.params["project_id"] == json!(GLOBAL_PROJECT_ID),
+        "expected project_id={GLOBAL_PROJECT_ID}, got {}",
+        call.params
+    );
+
+    mounted.press(&mut core, &clock, NEW_CONV_SWITCH_BOARD)?;
+    let created_tid = "thread:conv-mobile-new-1".to_owned();
+    let created_thread = ChatThread {
+        id: created_tid.clone(),
+        owner: ThreadOwner::conversation("conv-mobile-new-1", GLOBAL_PROJECT_ID),
+        scope_id: Some(GLOBAL_PROJECT_ID.to_owned()),
+        bot_id: Some(MAIN_BOT_ID.to_owned()),
+        title: "New conversation".to_owned(),
+        acp_agent: None,
+        acp_model: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        pinned: false,
+        last_message_at: now_ms,
+        last_sequence: 0,
+        archived: false,
+        external_channel: None,
+        created_at: now_ms,
+    };
+    let _ = call.response.send(Ok(json!({ "thread": created_thread })));
+    mounted.pump(&mut core, &clock);
+
+    {
+        let st = driver.inner.lock().unwrap();
+        ensure!(
+            st.tab == MobileTab::Chats,
+            "chat.thread.create completion must route to MobileTab::Chats even after mid-RPC tab switch, got {:?}",
+            st.tab
+        );
+        ensure!(
+            st.stack
+                == vec![MobileRoute::Chat {
+                    thread_id: created_tid.clone()
+                }],
+            "expected MobileRoute::Chat on Chats stack, got {:?}",
+            st.stack
+        );
+        ensure!(
+            st.tab_stacks[MobileTab::Board.index() as usize].is_empty(),
+            "Board stack must remain empty when chat.thread.create resolves, got {:?}",
+            st.tab_stacks[MobileTab::Board.index() as usize]
+        );
+        ensure!(
+            st.operation_error.is_empty(),
+            "unexpected operation_error on successful create: {}",
+            st.operation_error
+        );
+    }
+
+    // Pop back to Chats root before testing error paths.
+    mounted.press(&mut core, &clock, NEW_CONV_POP)?;
+
+    // 3. Missing `thread.id` in response must surface an error instead of failing silently.
+    mounted.press(&mut core, &clock, "New conversation")?;
+    let call_missing = driver
+        .inner
+        .lock()
+        .unwrap()
+        .requests
+        .pop_front()
+        .context("second New conversation tap must dispatch chat.thread.create")?;
+    let _ = call_missing.response.send(Ok(json!({ "thread": {} })));
+    mounted.pump(&mut core, &clock);
+    {
+        let st = driver.inner.lock().unwrap();
+        ensure!(
+            st.stack.is_empty(),
+            "missing thread.id response must not navigate, got {:?}",
+            st.stack
+        );
+        ensure!(
+            st.operation_error.contains("missing thread ID"),
+            "missing thread.id response must surface operation_error, got {:?}",
+            st.operation_error
+        );
+    }
+
+    // 4. RPC error must surface in operation_error without navigating.
+    mounted.press(&mut core, &clock, "New conversation")?;
+    let call_err = driver
+        .inner
+        .lock()
+        .unwrap()
+        .requests
+        .pop_front()
+        .context("third New conversation tap must dispatch chat.thread.create")?;
+    let _ = call_err
+        .response
+        .send(Err(anyhow::anyhow!("simulated WAN timeout")));
+    mounted.pump(&mut core, &clock);
+    {
+        let st = driver.inner.lock().unwrap();
+        ensure!(
+            st.stack.is_empty(),
+            "failed chat.thread.create must not navigate, got {:?}",
+            st.stack
+        );
+        ensure!(
+            st.operation_error.contains("simulated WAN timeout"),
+            "failed chat.thread.create must surface error, got {:?}",
+            st.operation_error
+        );
+    }
 
     Ok(())
 }

@@ -1,21 +1,21 @@
-const SHELL_CACHE = "canban-shell-v3";
+const SHELL_CACHE = "canban-shell-{{ASSET_HASH}}";
 // Precache only tiny shell assets during install so first load never downloads
-// the large /canban_web.wasm twice concurrently over slow links.
+// the large canban_web.wasm twice concurrently over slow links.
 const PRECACHE_ASSETS = [
-  "/nsh.js",
-  "/manifest.webmanifest",
-  "/icon.svg",
-  "/apple-touch-icon.png",
-  "/icon-192.png",
+  "{{ASSET_BASE}}/nsh.js",
+  "{{ASSET_BASE}}/manifest.webmanifest",
+  "{{ASSET_BASE}}/icon.svg",
+  "{{ASSET_BASE}}/apple-touch-icon.png",
+  "{{ASSET_BASE}}/icon-192.png",
 ];
 const SHELL_ASSETS = [
-  "/nsh.js",
-  "/canban_web.wasm",
-  "/manifest.webmanifest",
-  "/icon.svg",
-  "/apple-touch-icon.png",
-  "/icon-192.png",
-  "/icon-512.png",
+  "{{ASSET_BASE}}/nsh.js",
+  "{{ASSET_BASE}}/canban_web.wasm",
+  "{{ASSET_BASE}}/manifest.webmanifest",
+  "{{ASSET_BASE}}/icon.svg",
+  "{{ASSET_BASE}}/apple-touch-icon.png",
+  "{{ASSET_BASE}}/icon-192.png",
+  "{{ASSET_BASE}}/icon-512.png",
 ];
 
 self.addEventListener("install", (event) => {
@@ -128,7 +128,7 @@ self.addEventListener("push", (event) => {
       body: payload.body,
       tag: payload.tag,
       data: { url: sanitizeUrl(payload.url) },
-      icon: "/icon-192.png",
+      icon: "{{ASSET_BASE}}/icon-192.png",
     })
   );
 });

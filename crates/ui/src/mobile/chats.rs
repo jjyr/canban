@@ -8,7 +8,7 @@
 //!   animated streaming indicator, in-flight `Queue` + `Stop` (with queue bar `Steer`),
 //!   and Conversation / Bot Settings (`Switch Engine/Model`, `Rename`, `Archive`, `Delete`).
 use super::{
-    CardSegment, MobileSheet, MobileState, MobileTab,
+    CardSegment, MobileRoute, MobileSheet, MobileState, MobileTab,
     chrome::{
         MOBILE_BODY, MOBILE_SECTION, disclosure_chevron, empty_state, hairline_divider,
         hairline_list_inset, is_ios, is_mobile_os, mobile_button, mobile_field, mobile_footnote,
@@ -35,7 +35,7 @@ use canban_types::{
 #[cfg(target_arch = "wasm32")]
 use canban_types::{ChatCacheMergeOutcome, ChatSyncPlan, MAX_MESSAGES_PER_THREAD};
 use canban_ui_kit::{tokens::*, *};
-use nsh_base::{MenuButtonItem, menu_button, nav_page};
+use nsh_base::nav_page;
 use nsh_core::{
     Haptic,
     element::{desktop::MenuItem, header::HeaderItem},
@@ -635,9 +635,11 @@ fn images_json(images: &[MobileImageAttachment]) -> Vec<Value> {
 
 /// Total actionable badge count for the mobile `Chats` tab, aligned with desktop (`needs_you.max(unread)`).
 pub(crate) fn badge_count(ui: Ui) -> usize {
+    let hosts = ui.hosts.get();
     ui.snapshot.with(|s| {
-        let needs_you = crate::chats::needs_you_count(s);
-        let unread = crate::chats::visible_chats_unread_count(s);
+        let operating_host = chat_state::operating_host_id(&hosts, s);
+        let needs_you = chat_state::needs_you_count_for_host(s, &operating_host);
+        let unread = chat_state::visible_chats_unread_count_for_host(s, &operating_host);
         needs_you.max(unread)
     })
 }
@@ -917,7 +919,7 @@ fn seed_empty_thread_cache(ui: Ui, thread_id: &str) {
     }
 }
 
-fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) {
+pub(crate) fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) {
     let normalized_project = chat_state::normalize_conversation_scope(&project_id);
     if chat_state::is_creating_conversation_untracked(ui, &normalized_project) {
         return;
@@ -952,7 +954,7 @@ fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) 
             s.chat_threads.push(summary);
         });
         seed_empty_thread_cache(ui, &thread_id);
-        state.push_chat(thread_id);
+        state.open_tab_route(MobileTab::Chats, MobileRoute::Chat { thread_id });
         return;
     }
 
@@ -1006,10 +1008,12 @@ fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) 
                     if let Some(th) = created_thread
                         && let Some(mut snap) = ui.snapshot.try_get()
                     {
-                        if let Some(ref host) = resolved_host {
-                            snap.entity_hosts
-                                .entry(tid.clone())
-                                .or_insert_with(|| host.clone());
+                        let mut changed = false;
+                        if let Some(ref host) = resolved_host
+                            && !snap.entity_hosts.contains_key(&tid)
+                        {
+                            snap.entity_hosts.insert(tid.clone(), host.clone());
+                            changed = true;
                         }
                         if !snap.chat_threads.iter().any(|t| t.id == tid) {
                             snap.chat_threads.push(ChatThreadSummary {
@@ -1033,11 +1037,18 @@ fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) 
                                 external_channel: th.external_channel,
                                 created_at: th.created_at,
                             });
+                            changed = true;
                         }
-                        let _ = ui.snapshot.try_set(snap);
+                        if changed {
+                            let _ = ui.snapshot.try_set(snap);
+                        }
                     }
                     seed_empty_thread_cache(ui, &tid);
-                    state.push_chat(tid);
+                    state.open_tab_route(MobileTab::Chats, MobileRoute::Chat { thread_id: tid });
+                } else {
+                    let _ = ui
+                        .operation_error
+                        .try_set("Failed to create conversation: missing thread ID".to_owned());
                 }
             }
             Err(err) => {
@@ -3722,6 +3733,7 @@ fn thread_view_inner(
         .child(
             view()
                 .w_full()
+                .flex_shrink_0()
                 .px_4()
                 .py_1p5()
                 .border_b_1()
@@ -3781,7 +3793,11 @@ fn thread_view_inner(
                                 .into_element()
                         })),
                 )
-                .child(
+                .child(dynamic(move || {
+                    let m = model.get();
+                    if m.external_channel.is_some() {
+                        return view().into_element();
+                    }
                     view()
                         .flex_row()
                         .items_center()
@@ -3802,8 +3818,9 @@ fn thread_view_inner(
                                     let m = model.get_untracked();
                                     open_thread_settings(ui, state, &m, bot_settings_open);
                                 }),
-                        ),
-                ),
+                        )
+                        .into_element()
+                })),
         )
         .child(dynamic(move || {
             let m = model.get();
@@ -4632,6 +4649,75 @@ fn thread_view_inner(
         }))
 }
 
+fn chat_actions_sheet_body(
+    ui: Ui,
+    state: MobileState,
+    m: ChatThreadViewModel,
+    bot_settings_open: Signal<bool>,
+    actions_sheet_open: Signal<bool>,
+) -> View {
+    let mut actions: Vec<(&'static str, &'static str, Icon, bool)> = Vec::new();
+    if !m.is_conversation {
+        actions.push(("bot_settings", "Bot Settings", Icon::Settings, false));
+    }
+    actions.push(("switch_engine", "Switch Engine / Model", Icon::Agent, false));
+    if m.is_conversation {
+        actions.push(("rename", "Rename", Icon::Edit, false));
+        actions.push(("archive", "Archive", Icon::Archive, false));
+        actions.push(("delete", "Delete", Icon::Close, true));
+    }
+    actions.push(("board", "Board", Icon::Board, false));
+    actions.push(("diff", "Diff", Icon::Compare, false));
+    actions.push(("files", "Files", Icon::Folder, false));
+    #[cfg(not(target_arch = "wasm32"))]
+    actions.push(("shell", "Shell", Icon::Terminal, false));
+
+    let rows: Vec<AnyElement> = actions
+        .into_iter()
+        .map(|(action_id, label_text, ic, destructive)| {
+            let m_row = m.clone();
+            let fg = if destructive { DANGER } else { TEXT };
+            let ic_color = if destructive { DANGER } else { MUTED };
+            press_target()
+                .w_full()
+                .min_h(px(48.))
+                .px_4()
+                .py_3()
+                .bg(SURFACE)
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .active(|s| s.bg(INSET).opacity(0.8))
+                .accessibility_label(Some(SharedString::from(label_text)))
+                .child(
+                    icon_tinted(ic, ic_color)
+                        .w(px(18.))
+                        .h(px(18.))
+                        .flex_shrink_0(),
+                )
+                .child(
+                    text(label_text)
+                        .text_size(px(MOBILE_BODY))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(fg)
+                        .flex_1()
+                        .min_w(px(0.)),
+                )
+                .on_press(move |_: &()| {
+                    let _ = actions_sheet_open.try_set(false);
+                    handle_workbench_action(ui, state, &m_row, action_id, bot_settings_open);
+                })
+                .into_element()
+        })
+        .collect();
+
+    view()
+        .w_full()
+        .child(hairline_divider())
+        .child(hairline_list_inset(rows, 16.0))
+        .child(hairline_divider())
+}
+
 fn pushed_page_shell(
     ui: Ui,
     state: MobileState,
@@ -4640,6 +4726,30 @@ fn pushed_page_shell(
     bot_settings_open: Signal<bool>,
     body: View,
 ) -> impl IntoElement {
+    let actions_sheet_open = signal(false);
+    let page_body = view()
+        .size_full()
+        .relative()
+        .flex_col()
+        .min_h(px(0.))
+        .child(body)
+        .child(dynamic(move || {
+            if !actions_sheet_open.get() {
+                return view().hidden().into_element();
+            }
+            let m = model.get();
+            let close_cb: Rc<dyn Fn()> = Rc::new(move || {
+                let _ = actions_sheet_open.try_set(false);
+            });
+            mobile_sheet(
+                "Actions".to_owned(),
+                true,
+                close_cb,
+                chat_actions_sheet_body(ui, state, m, bot_settings_open, actions_sheet_open),
+            )
+            .into_element()
+        }));
+
     let mut page = nav_page()
         .key(format!("chat:{thread_id}"))
         .header_visible(true)
@@ -4656,7 +4766,7 @@ fn pushed_page_shell(
             }
         })
         .on_dismiss(move |_: &()| state.pop())
-        .child(body);
+        .child(page_body);
 
     if is_ios() {
         page = page.header_right_items(move || {
@@ -4764,7 +4874,7 @@ fn pushed_page_shell(
         page = page.header(
             view()
                 .w_full()
-                .min_h(px(52.))
+                .h(px(52.))
                 .px_3()
                 .border_b_1()
                 .border_color(BORDER)
@@ -4793,51 +4903,62 @@ fn pushed_page_shell(
                         )
                         .on_press(move |_: &()| state.pop()),
                 )
-                .child(dynamic(move || {
-                    let m = model.get();
-                    let (line1, line2, ext_icon) = if let Some(ref ext) = m.external_channel {
-                        let (l1, l2) = external_channel_header_lines(ext, &m.title);
-                        (
-                            l1,
-                            Some(l2),
-                            Some(super::bots::channel_platform_icon_str(&ext.platform)),
-                        )
-                    } else {
-                        (m.title, m.subtitle, None)
-                    };
+                .child(
                     view()
                         .flex_1()
                         .min_w(px(0.))
                         .overflow_hidden()
                         .items_center()
-                        .child(
-                            text(line1)
-                                .text_size(px(15.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(TEXT)
-                                .truncate()
-                                .min_w(px(0.)),
-                        )
-                        .children(line2.map(|sub| {
+                        .child(dynamic(move || {
+                            let m = model.get();
+                            let (line1, line2, ext_icon) = if let Some(ref ext) = m.external_channel
+                            {
+                                let (l1, l2) = external_channel_header_lines(ext, &m.title);
+                                (
+                                    l1,
+                                    Some(l2),
+                                    Some(super::bots::channel_platform_icon_str(&ext.platform)),
+                                )
+                            } else {
+                                (m.title, m.subtitle, None)
+                            };
                             view()
-                                .flex_row()
-                                .items_center()
-                                .justify_center()
-                                .gap_1()
+                                .w_full()
                                 .min_w(px(0.))
                                 .overflow_hidden()
-                                .children(ext_icon.map(|ic| {
-                                    icon_tinted(ic, MUTED).w(px(12.)).h(px(12.)).flex_shrink_0()
-                                }))
+                                .items_center()
                                 .child(
-                                    text(sub)
-                                        .text_size(px(11.5))
-                                        .text_color(MUTED)
+                                    text(line1)
+                                        .text_size(px(15.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(TEXT)
                                         .truncate()
                                         .min_w(px(0.)),
                                 )
-                        }))
-                }))
+                                .children(line2.map(|sub| {
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap_1()
+                                        .min_w(px(0.))
+                                        .overflow_hidden()
+                                        .children(ext_icon.map(|ic| {
+                                            icon_tinted(ic, MUTED)
+                                                .w(px(12.))
+                                                .h(px(12.))
+                                                .flex_shrink_0()
+                                        }))
+                                        .child(
+                                            text(sub)
+                                                .text_size(px(11.5))
+                                                .text_color(MUTED)
+                                                .truncate()
+                                                .min_w(px(0.)),
+                                        )
+                                }))
+                        })),
+                )
                 .child(view().flex_shrink_0().child(dynamic(move || {
                     let m = model.get();
                     if let Some(ext) = m.external_channel {
@@ -4859,37 +4980,21 @@ fn pushed_page_shell(
                             })
                             .into_element();
                     }
-                    let is_conv = m.is_conversation;
-                    let mut items = vec![MenuButtonItem::new(
-                        "switch_engine",
-                        "Switch Engine / Model",
-                    )];
-                    if is_conv {
-                        items.push(MenuButtonItem::new("rename", "Rename"));
-                        items.push(MenuButtonItem::new("archive", "Archive"));
-                        items.push(MenuButtonItem::new("delete", "Delete"));
-                    }
-                    items.push(MenuButtonItem::new("board", "Board"));
-                    items.push(MenuButtonItem::new("diff", "Diff"));
-                    items.push(MenuButtonItem::new("files", "Files"));
-                    #[cfg(not(target_arch = "wasm32"))]
-                    items.push(MenuButtonItem::new("shell", "Shell"));
-                    menu_button()
-                        .title("Actions")
+                    press_target()
+                        .w(px(44.))
+                        .h(px(44.))
+                        .min_w(px(44.))
+                        .min_h(px(44.))
+                        .rounded_full()
+                        .items_center()
+                        .justify_center()
+                        .active(|s| s.bg(INSET).opacity(0.72))
                         .accessibility_label(Some(SharedString::from("Chat actions")))
-                        .items(items)
-                        .on_select(move |id: &SharedString| {
-                            let m = model.get_untracked();
-                            handle_workbench_action(ui, state, &m, id.as_ref(), bot_settings_open);
+                        .child(icon_tinted(Icon::More, ACCENT).w(px(20.)).h(px(20.)))
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            actions_sheet_open.set(true);
                         })
-                        .child(
-                            view()
-                                .w(px(44.))
-                                .h(px(44.))
-                                .items_center()
-                                .justify_center()
-                                .child(icon_tinted(Icon::More, ACCENT).w(px(20.)).h(px(20.))),
-                        )
                         .into_element()
                 }))),
         );

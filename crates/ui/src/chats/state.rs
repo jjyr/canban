@@ -467,18 +467,103 @@ pub fn is_visible_chat_thread(thread: &ChatThreadSummary) -> bool {
             || thread.external_channel.is_some())
 }
 
-/// Total unread message count across threads actually visible in `Chats`.
-pub fn visible_chats_unread_count(snapshot: &Snapshot) -> usize {
-    snapshot
+/// Exact set of `ChatThreadSummary::id` values rendered in the `Chats` surface for `operating_host`:
+/// - Single deduplicated main bot primary thread (preferring `operating_host`),
+/// - Primary threads for existing rendered custom bots (`!b.builtin && !is_main_bot(b)`),
+/// - Non-archived external channel threads whose `bound_bot_id` matches a rendered bot,
+/// - Non-archived conversation threads.
+pub fn rendered_chat_thread_ids(snapshot: &Snapshot, operating_host: &str) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+
+    // 1. Single deduplicated main bot primary thread (preferring `operating_host`).
+    let main_primary = snapshot
         .chat_threads
         .iter()
-        .filter(|t| is_visible_chat_thread(t))
-        .map(|t| t.unread_count as usize)
-        .sum()
+        .find(|t| {
+            !t.archived
+                && t.external_channel.is_none()
+                && snapshot.host_of(&t.id) == operating_host
+                && (is_main_thread_id(&t.id)
+                    || (matches!(t.owner, ThreadOwner::Bot { .. })
+                        && t.bot_id.as_deref().is_some_and(is_main_bot_id)))
+        })
+        .or_else(|| {
+            snapshot
+                .chat_threads
+                .iter()
+                .find(|t| !t.archived && t.external_channel.is_none() && is_main_thread_id(&t.id))
+        });
+    if let Some(t) = main_primary {
+        ids.insert(t.id.clone());
+    }
+
+    // 2. Primary threads for existing rendered custom bots (`!b.builtin && !is_main_bot(b)`).
+    let mut rendered_custom_bot_bare_ids: BTreeSet<&str> = BTreeSet::new();
+    for bot in snapshot
+        .bots
+        .iter()
+        .filter(|b| !b.builtin && !is_main_bot(b))
+    {
+        let bare_bot_id = strip_host_prefix(&bot.id);
+        rendered_custom_bot_bare_ids.insert(bare_bot_id);
+        let expected_tid = bot_thread_id(&bot.id);
+        let expected_bare_tid = strip_host_prefix(&expected_tid);
+        let bot_host = snapshot.host_of(&bot.id);
+        let primary = snapshot
+            .chat_threads
+            .iter()
+            .find(|t| {
+                !t.archived
+                    && t.external_channel.is_none()
+                    && (t.id == expected_tid
+                        || (snapshot.host_of(&t.id) == bot_host
+                            && (strip_host_prefix(&t.id) == expected_bare_tid
+                                || matches!(
+                                    &t.owner,
+                                    ThreadOwner::Bot { bot_id: bid }
+                                        if strip_host_prefix(bid) == bare_bot_id
+                                ))))
+            })
+            .or_else(|| {
+                snapshot.chat_threads.iter().find(|t| {
+                    !t.archived
+                        && t.external_channel.is_none()
+                        && (strip_host_prefix(&t.id) == expected_bare_tid
+                            || matches!(
+                                &t.owner,
+                                ThreadOwner::Bot { bot_id: bid }
+                                    if strip_host_prefix(bid) == bare_bot_id
+                            ))
+                })
+            });
+        if let Some(t) = primary {
+            ids.insert(t.id.clone());
+        }
+    }
+
+    // 3. Non-archived external channel threads bound to a rendered bot, and
+    // 4. Non-archived conversation threads.
+    for thread in &snapshot.chat_threads {
+        if thread.archived {
+            continue;
+        }
+        if thread.owner.is_conversation() {
+            ids.insert(thread.id.clone());
+        } else if let Some(ext) = thread.external_channel.as_ref()
+            && (is_main_bot_id(&ext.bound_bot_id)
+                || rendered_custom_bot_bare_ids.contains(strip_host_prefix(&ext.bound_bot_id)))
+        {
+            ids.insert(thread.id.clone());
+        }
+    }
+
+    ids
 }
 
-/// Whether a `PendingAction` is open and belongs to a visible `Chats` thread (or main/global).
-pub fn is_visible_pending_action(snapshot: &Snapshot, action: &PendingAction) -> bool {
+fn is_visible_pending_action_in_rendered(
+    rendered: &BTreeSet<String>,
+    action: &PendingAction,
+) -> bool {
     if action.status != PendingActionStatus::Open {
         return false;
     }
@@ -489,20 +574,56 @@ pub fn is_visible_pending_action(snapshot: &Snapshot, action: &PendingAction) ->
     if tid.is_empty() || is_main_thread_id(tid) {
         return true;
     }
-    if let Some(thread) = snapshot.chat_threads.iter().find(|t| t.id == tid) {
-        return is_visible_chat_thread(thread);
-    }
-    let bare = strip_host_prefix(tid);
-    !bare.starts_with("thread:bot:") && !bare.starts_with("thread:card:")
+    rendered.contains(tid)
+}
+
+/// Total unread message count across threads actually rendered in `Chats` for `operating_host`.
+pub fn visible_chats_unread_count_for_host(snapshot: &Snapshot, operating_host: &str) -> usize {
+    let rendered = rendered_chat_thread_ids(snapshot, operating_host);
+    snapshot
+        .chat_threads
+        .iter()
+        .filter(|t| rendered.contains(&t.id))
+        .map(|t| t.unread_count as usize)
+        .sum()
+}
+
+/// Total unread message count across threads actually visible in `Chats`.
+pub fn visible_chats_unread_count(snapshot: &Snapshot) -> usize {
+    let op_host = operating_host_id_from_snapshot(snapshot);
+    visible_chats_unread_count_for_host(snapshot, &op_host)
+}
+
+/// Whether a `PendingAction` is open and belongs to a rendered `Chats` thread for `operating_host` (or main/global).
+pub fn is_visible_pending_action_for_host(
+    snapshot: &Snapshot,
+    operating_host: &str,
+    action: &PendingAction,
+) -> bool {
+    let rendered = rendered_chat_thread_ids(snapshot, operating_host);
+    is_visible_pending_action_in_rendered(&rendered, action)
+}
+
+/// Whether a `PendingAction` is open and belongs to a visible `Chats` thread (or main/global).
+pub fn is_visible_pending_action(snapshot: &Snapshot, action: &PendingAction) -> bool {
+    let op_host = operating_host_id_from_snapshot(snapshot);
+    is_visible_pending_action_for_host(snapshot, &op_host, action)
+}
+
+/// Count of open `PendingAction` records requiring human attention in rendered `Chats` threads for `operating_host`.
+pub fn needs_you_count_for_host(snapshot: &Snapshot, operating_host: &str) -> usize {
+    let rendered = rendered_chat_thread_ids(snapshot, operating_host);
+    snapshot
+        .pending_actions
+        .iter()
+        .filter(|a| is_visible_pending_action_in_rendered(&rendered, a))
+        .count()
 }
 
 /// Count of open `PendingAction` records requiring human attention in visible `Chats` threads.
 pub fn needs_you_count(snapshot: &Snapshot) -> usize {
-    snapshot
-        .pending_actions
-        .iter()
-        .filter(|a| is_visible_pending_action(snapshot, a))
-        .count()
+    let op_host = operating_host_id_from_snapshot(snapshot);
+    needs_you_count_for_host(snapshot, &op_host)
 }
 
 /// 2-level `Machine -> Projects` section shared by Desktop, Mobile, and DST.

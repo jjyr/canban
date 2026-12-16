@@ -8691,6 +8691,7 @@ class Player {
 
   present(el) {
     this.endNavShader(this.root);
+    this.bindModalSwipeDismiss(el);
     const motion = this.modalMotion(el);
     el._leaving = false;
     el.style.pointerEvents = "";
@@ -9064,6 +9065,284 @@ class Player {
       this.event(el._id, "onDismiss");
       this.dismiss(el, true);
     }
+  }
+
+  /** Attaches native-feeling touch and pointer drag-down-to-dismiss to a
+   * modal hosting `.canban-mobile-sheet` without interfering with inner scroll. */
+  bindModalSwipeDismiss(modal) {
+    if (modal._swipeDismissBound) return;
+    modal._swipeDismissBound = true;
+    this.attachSheetSwipeGesture(
+      modal,
+      () => {
+        if (modal._leaving || modal._entering) return null;
+        const sheet = modal.querySelector(".canban-mobile-sheet");
+        if (!sheet) return null;
+        const backdrop = modal.querySelector(".canban-mobile-sheet-backdrop");
+        return { sheet, backdrop, headerSelector: ".canban-mobile-sheet-header" };
+      },
+      () => {
+        if (modal._leaving) return;
+        modal.style.transition = "none";
+        this.requestClose(modal);
+      },
+    );
+  }
+
+  /** Shared swipe-down-to-dismiss gesture for mobile sheets and action sheets. */
+  attachSheetSwipeGesture(container, resolveTargets, onDismiss) {
+    const allScrollAncestorsAtTop = (target, stopEl) => {
+      let node = target instanceof Element ? target : target?.parentElement ?? null;
+      while (node && node !== stopEl && stopEl.contains(node)) {
+        if (
+          (node.classList.contains("nsh-scroll") || node.scrollHeight > node.clientHeight + 1) &&
+          node.scrollTop > 1
+        ) {
+          return false;
+        }
+        node = node.parentElement;
+      }
+      return true;
+    };
+
+    const isInDragHeader = (target, sheet, headerSelector, clientY) => {
+      if (headerSelector && target instanceof Element && target.closest(headerSelector)) {
+        return true;
+      }
+      const rect = sheet.getBoundingClientRect();
+      return clientY - rect.top <= 56;
+    };
+
+    const isExcludedControl = (target) =>
+      target instanceof Element && !!target.closest('input[type="range"], [data-no-sheet-drag]');
+
+    let active = null;
+    let dismissing = false;
+
+    const resetStyles = (sheet, backdrop, immediate) => {
+      if (immediate || this.reducedMotion?.matches) {
+        sheet.style.transition = "";
+        restoreTransform(sheet);
+        if (backdrop) {
+          backdrop.style.transition = "";
+          backdrop.style.opacity = "";
+        }
+        return;
+      }
+      sheet.style.transition = "transform 260ms cubic-bezier(.2, .8, .2, 1)";
+      restoreTransform(sheet);
+      if (backdrop) {
+        backdrop.style.transition = "opacity 240ms ease";
+        backdrop.style.opacity = "";
+      }
+      setTimeout(() => {
+        sheet.style.transition = "";
+        if (backdrop) backdrop.style.transition = "";
+      }, 280);
+    };
+
+    const finishDrag = (cancelled) => {
+      const st = active;
+      active = null;
+      if (!st || !st.dragging) return;
+      const { sheet, backdrop, lastOffset, lastVy } = st;
+      const h = Math.max(200, sheet.getBoundingClientRect().height);
+      const shouldDismiss =
+        !cancelled &&
+        (lastOffset > Math.min(140, h * 0.25) || (lastOffset > 32 && lastVy > 0.55));
+      if (shouldDismiss) {
+        dismissing = true;
+        const reduced = !!this.reducedMotion?.matches;
+        if (reduced) {
+          onDismiss();
+          dismissing = false;
+          return;
+        }
+        sheet.style.transition = "transform 220ms cubic-bezier(.2, .8, .2, 1)";
+        setTransientTransform(sheet, `translateY(${Math.ceil(h + 24)}px)`);
+        if (backdrop) {
+          backdrop.style.transition = "opacity 200ms ease";
+          backdrop.style.opacity = "0";
+        }
+        setTimeout(() => {
+          onDismiss();
+          dismissing = false;
+        }, 200);
+      } else {
+        resetStyles(sheet, backdrop, cancelled);
+      }
+    };
+
+    const applyOffset = (st, clientY, now) => {
+      const offset = Math.max(0, clientY - st.dragStartY);
+      const dt = now - st.prevT;
+      if (dt > 0) {
+        st.lastVy = (clientY - st.prevY) / dt;
+        st.prevY = clientY;
+        st.prevT = now;
+      }
+      st.lastOffset = offset;
+      setTransientTransform(st.sheet, `translateY(${offset}px)`);
+      if (st.backdrop) {
+        const h = Math.max(200, st.sheet.getBoundingClientRect().height);
+        st.backdrop.style.opacity = String(Math.max(0.2, 1 - (offset / h) * 0.75));
+      }
+    };
+
+    container.addEventListener(
+      "touchstart",
+      (e) => {
+        if (dismissing || e.touches.length !== 1) return;
+        const targets = resolveTargets();
+        if (!targets) return;
+        const { sheet, backdrop, headerSelector } = targets;
+        const target = e.target;
+        if (!(target instanceof Node) || !sheet.contains(target) || isExcludedControl(target)) {
+          return;
+        }
+        const touch = e.touches[0];
+        const inHeader = isInDragHeader(target, sheet, headerSelector, touch.clientY);
+        if (!inHeader && !allScrollAncestorsAtTop(target, sheet)) return;
+        const now = performance.now();
+        active = {
+          kind: "touch",
+          id: touch.identifier,
+          sheet,
+          backdrop,
+          target,
+          inHeader,
+          startX: touch.clientX,
+          startY: touch.clientY,
+          dragStartY: touch.clientY,
+          prevY: touch.clientY,
+          prevT: now,
+          lastOffset: 0,
+          lastVy: 0,
+          dragging: false,
+          aborted: false,
+        };
+      },
+      { passive: true },
+    );
+
+    container.addEventListener(
+      "touchmove",
+      (e) => {
+        if (!active || active.kind !== "touch" || active.aborted) return;
+        let touch = null;
+        for (const t of e.touches) {
+          if (t.identifier === active.id) {
+            touch = t;
+            break;
+          }
+        }
+        if (!touch) return;
+        const dx = touch.clientX - active.startX;
+        const dy = touch.clientY - active.startY;
+        if (!active.dragging) {
+          if (dy < -6 || (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy))) {
+            active.aborted = true;
+            return;
+          }
+          if (!active.inHeader && !allScrollAncestorsAtTop(active.target, active.sheet)) {
+            active.aborted = true;
+            return;
+          }
+          if (dy > 8 && dy > Math.abs(dx) * 1.2) {
+            active.dragging = true;
+            active.dragStartY = touch.clientY;
+            active.prevY = touch.clientY;
+            active.prevT = performance.now();
+            active.sheet.style.transition = "none";
+            if (active.backdrop) active.backdrop.style.transition = "none";
+          } else {
+            return;
+          }
+        }
+        if (e.cancelable) e.preventDefault();
+        applyOffset(active, touch.clientY, performance.now());
+      },
+      { passive: false },
+    );
+
+    container.addEventListener("touchend", () => finishDrag(false), { passive: true });
+    container.addEventListener("touchcancel", () => finishDrag(true), { passive: true });
+
+    // Non-touch pointer drag on the sheet grabber/header (desktop mouse/trackpad testing).
+    const onPointerMove = (e) => {
+      if (!active || active.kind !== "pointer" || e.pointerId !== active.id || active.aborted) {
+        return;
+      }
+      const dx = e.clientX - active.startX;
+      const dy = e.clientY - active.startY;
+      if (!active.dragging) {
+        if (dy < -6 || (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy))) {
+          active.aborted = true;
+          cleanupPointer();
+          return;
+        }
+        if (dy > 8 && dy > Math.abs(dx) * 1.2) {
+          active.dragging = true;
+          active.dragStartY = e.clientY;
+          active.prevY = e.clientY;
+          active.prevT = performance.now();
+          active.sheet.style.transition = "none";
+          if (active.backdrop) active.backdrop.style.transition = "none";
+        } else {
+          return;
+        }
+      }
+      e.preventDefault();
+      applyOffset(active, e.clientY, performance.now());
+    };
+    const cleanupPointer = () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerCancel);
+    };
+    const onPointerUp = (e) => {
+      if (!active || active.kind !== "pointer" || e.pointerId !== active.id) return;
+      cleanupPointer();
+      finishDrag(false);
+    };
+    const onPointerCancel = (e) => {
+      if (!active || active.kind !== "pointer" || e.pointerId !== active.id) return;
+      cleanupPointer();
+      finishDrag(true);
+    };
+
+    container.addEventListener("pointerdown", (e) => {
+      if (dismissing || e.pointerType === "touch" || e.button !== 0) return;
+      const targets = resolveTargets();
+      if (!targets) return;
+      const { sheet, backdrop, headerSelector } = targets;
+      const target = e.target;
+      if (!(target instanceof Node) || !sheet.contains(target) || isExcludedControl(target)) {
+        return;
+      }
+      if (!isInDragHeader(target, sheet, headerSelector, e.clientY)) return;
+      const now = performance.now();
+      active = {
+        kind: "pointer",
+        id: e.pointerId,
+        sheet,
+        backdrop,
+        target,
+        inHeader: true,
+        startX: e.clientX,
+        startY: e.clientY,
+        dragStartY: e.clientY,
+        prevY: e.clientY,
+        prevT: now,
+        lastOffset: 0,
+        lastVy: 0,
+        dragging: false,
+        aborted: false,
+      };
+      window.addEventListener("pointermove", onPointerMove);
+      window.addEventListener("pointerup", onPointerUp);
+      window.addEventListener("pointercancel", onPointerCancel);
+    });
   }
 
   /** Only the newest modal or dialog takes the focus, input and the
@@ -10874,6 +11153,13 @@ class Player {
       }
     }
     backdrop.addEventListener("click", (e) => e.target === backdrop && down === backdrop && cancelable && close(-1));
+    if (sheet && (cancel >= 0 || cancelable)) {
+      this.attachSheetSwipeGesture(
+        backdrop,
+        () => (answered ? null : { sheet: box, backdrop, headerSelector: ".nsh-sheet-head" }),
+        () => backdrop._cancel(),
+      );
+    }
     backdrop.append(box);
     this.root.append(backdrop);
     if (this.viewportDialogs) this.raise(backdrop);
