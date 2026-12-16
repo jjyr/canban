@@ -140,9 +140,22 @@ pub(crate) fn config_for_host(host_id: &str) -> canban_types::Config {
 #[native_module("canban/native")]
 fn native(_: &mut Registry) {}
 
+/// Host capabilities granted to the Mobile WebUI root (`canban:*` host calls on top of `all()`).
+pub fn web_capabilities() -> nsh_core::access::Capabilities {
+    let mut caps = nsh_core::access::Capabilities::all();
+    caps.host = vec!["canban:*".into()];
+    caps
+}
+
+/// Applies the Mobile WebUI `app_id` and explicit host capabilities to a [`nsh_core::element::Root`].
+pub fn configure_web_root(root: nsh_core::element::Root) -> nsh_core::element::Root {
+    root.app_id("dev.canban.web")
+        .capabilities(web_capabilities())
+}
+
 #[cfg(target_arch = "wasm32")]
 pub fn web_root() -> nsh_core::element::Root {
-    nsh_core::element::Root::of::<mobile::web_pair::CanbanWeb>().app_id("dev.canban.web")
+    configure_web_root(nsh_core::element::Root::of::<mobile::web_pair::CanbanWeb>())
 }
 
 #[cfg(not(target_arch = "wasm32"))]

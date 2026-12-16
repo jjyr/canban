@@ -1182,7 +1182,46 @@ fn verify_web_hashed_assets_and_chat_rpc(
 
         // 6. Authenticated POST /api/rpc `chat.thread.create` + `chat.send` for both
         //    GLOBAL_PROJECT_ID ("__global") and a real project ID, plus verify
-        //    standalone PWA safe-area CSS & non-blocking Web Push detection in index.html.
+        //    standalone PWA safe-area CSS, non-blocking Web Push detection in index.html,
+        //    initial `queryPushStatus()` after `player.runRust()`, and explicit `canban:*`
+        //    host capabilities on the Mobile WebUI root.
+        let web_root = canban_ui::configure_web_root(nsh_core::element::Root::of::<
+            canban_ui::Canban,
+        >());
+        let web_caps = web_root
+            .capabilities_ref()
+            .context("Mobile WebUI root must explicitly declare capabilities")?;
+        let web_access = nsh_core::access::Access {
+            declared: web_caps.clone(),
+            granted: None,
+        };
+        for host_fn in [
+            "canban:push:status",
+            "canban:push:subscribe",
+            "canban:push:unsubscribe",
+            "canban:ws:connect",
+            "canban:ws:send",
+            "canban:ws:close",
+            "canban:storage:get",
+            "canban:storage:set",
+            "canban:location:clear_pair",
+        ] {
+            ensure!(
+                nsh_core::access::valid_host_name(host_fn),
+                "host capability name '{host_fn}' must be valid in nsh-core"
+            );
+            ensure!(
+                web_access.allows_host(host_fn),
+                "Mobile WebUI root must grant host capability '{host_fn}' (host={:?})",
+                web_caps.host
+            );
+        }
+        ensure!(
+            !web_access.allows_host("other:ungranted"),
+            "Mobile WebUI root must scope host capabilities to canban:* (host={:?})",
+            web_caps.host
+        );
+
         ensure!(
             index_html.contains("canban-mobile-tab-bar")
                 && index_html.contains("isWebPushSupported")
@@ -1196,6 +1235,20 @@ fn verify_web_hashed_assets_and_chat_rpc(
                 && index_html.contains("\"Notifications unavailable\"")
                 && index_html.contains("visibilitychange"),
             "index.html missing iOS standalone safe-area, Web Push diagnostics (secure_context/reason), or visibilitychange refresh"
+        );
+        let boot_fn = index_html
+            .split_once("async function boot()")
+            .map(|(_, rest)| rest)
+            .context("index.html missing async function boot()")?;
+        let run_rust_pos = boot_fn
+            .find("player.runRust();")
+            .context("index.html boot() missing player.runRust();")?;
+        let query_push_pos = boot_fn
+            .find("queryPushStatus();")
+            .context("index.html boot() missing queryPushStatus();")?;
+        ensure!(
+            query_push_pos > run_rust_pos,
+            "index.html boot() must call queryPushStatus() after player.runRust()"
         );
         for (label, project_id) in [
             ("global", GLOBAL_PROJECT_ID),

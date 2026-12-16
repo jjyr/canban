@@ -688,6 +688,7 @@
     window.player = player;
     status.style.display = "none";
     player.runRust();
+    queryPushStatus();
     if (pendingNavigateUrl) {
       const url = pendingNavigateUrl;
       pendingNavigateUrl = null;
