@@ -16,6 +16,7 @@
 use std::{
     fs::OpenOptions,
     io::Read as _,
+    net::SocketAddr,
     path::Path,
     time::{Duration, UNIX_EPOCH},
 };
@@ -23,13 +24,14 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use axum::{
     body::{Body, to_bytes},
-    http::{Request, StatusCode, header},
+    extract::ConnectInfo,
+    http::{Method, Request, StatusCode, header},
 };
 use canban_app_server::WebPushSendOutcome;
-use canban_types::WebPushMessage;
-use canban_web::GatewayBackend;
+use canban_types::{GLOBAL_PROJECT_ID, WebPushMessage};
+use canban_web::{GatewayBackend, SESSION_COOKIE_NAME};
 use flate2::read::GzDecoder;
-use serde_json::json;
+use serde_json::{Value, json};
 use tower::ServiceExt as _;
 
 use crate::{
@@ -541,6 +543,10 @@ pub fn run(seed: u64) -> Result<u64> {
         //    `.br` fallback, strong/weak `If-None-Match` -> `304`, and cache invalidation on update.
         verify_web_wasm_brotli_and_etag(world)?;
 
+        // 8. Unified content-hashed static assets, opaque RGB PWA icons, fallback routes,
+        //    and authenticated `POST /api/rpc` `chat.thread.create` + `chat.send`.
+        verify_web_hashed_assets_and_chat_rpc(world, seed, &session_a_token)?;
+
         world.heal_and_quiesce(15_000)?;
         InvariantOracle::check_sqlite_integrity(world)?;
         oracle.check_quiescent_invariants(world)?;
@@ -798,6 +804,401 @@ fn verify_web_wasm_brotli_and_etag(world: &mut crate::world::SimWorld) -> Result
     })?;
 
     world.hit("web.wasm_brotli_and_etag_verified");
+    Ok(())
+}
+
+fn assert_opaque_rgb_png(
+    bytes: &[u8],
+    expected_w: u32,
+    expected_h: u32,
+    label: &str,
+) -> Result<()> {
+    ensure!(
+        bytes.len() >= 29 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" && &bytes[12..16] == b"IHDR",
+        "{label}: invalid PNG signature or missing IHDR"
+    );
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    let bit_depth = bytes[24];
+    let color_type = bytes[25];
+    ensure!(
+        width == expected_w && height == expected_h,
+        "{label}: expected {expected_w}x{expected_h}, got {width}x{height}"
+    );
+    ensure!(
+        bit_depth == 8 && color_type == 2,
+        "{label}: expected opaque 8-bit RGB PNG (color_type == 2), got bit_depth={bit_depth} color_type={color_type}"
+    );
+    Ok(())
+}
+
+fn extract_asset_hash_from_index(html: &str) -> Result<String> {
+    let marker = "/assets/";
+    let start = html
+        .find(marker)
+        .context("index.html missing /assets/<hash>/ reference")?
+        + marker.len();
+    let rest = &html[start..];
+    let end = rest
+        .find('/')
+        .context("index.html /assets/<hash> missing trailing slash")?;
+    let hash = &rest[..end];
+    ensure!(
+        hash.len() == 12 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+        "expected 12-char hex asset hash, got '{hash}'"
+    );
+    Ok(hash.to_owned())
+}
+
+async fn post_authenticated_rpc(
+    app: &axum::Router,
+    session_token: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
+    let body_bytes = serde_json::to_vec(&json!({
+        "method": method,
+        "params": params,
+    }))?;
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/rpc")
+        .header(header::HOST, "127.0.0.1:7421")
+        .header(header::ORIGIN, "http://127.0.0.1:7421")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(
+            header::COOKIE,
+            format!("{SESSION_COOKIE_NAME}={session_token}"),
+        )
+        .body(Body::from(body_bytes))?;
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 45_678))));
+    let resp = app.clone().oneshot(req).await?;
+    ensure!(
+        resp.status() == StatusCode::OK,
+        "POST /api/rpc {method} expected 200 OK, got {}",
+        resp.status()
+    );
+    let raw = to_bytes(resp.into_body(), 4 * 1024 * 1024).await?;
+    let parsed: Value =
+        serde_json::from_slice(&raw).with_context(|| format!("invalid JSON from {method}"))?;
+    ensure!(
+        parsed.get("error").is_none(),
+        "POST /api/rpc {method} returned error: {parsed}"
+    );
+    Ok(parsed["result"].clone())
+}
+
+fn verify_web_hashed_assets_and_chat_rpc(
+    world: &mut crate::world::SimWorld,
+    seed: u64,
+    session_token: &str,
+) -> Result<()> {
+    let project_dir = world.project_dir(&format!("web-gateway-chat-{seed}"))?;
+    let created_project = world.server_call(
+        HOST,
+        "project.create",
+        json!({
+            "name": format!("Web Gateway Project {seed}"),
+            "directory": project_dir,
+            "target_branch": "main",
+        }),
+    )?;
+    let real_project_id = created_project["id"]
+        .as_str()
+        .context("project.create missing id")?
+        .to_owned();
+
+    let srv = world
+        .server(HOST)
+        .context("server missing for hashed web asset & chat RPC verification")?;
+    let app = canban_web::router(GatewayBackend::InProcess(srv), None);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("build tokio runtime for web hashed asset verification")?;
+
+    rt.block_on(async {
+        // 1. Unauthenticated GET / contains /assets/<hash>/ references and no raw template tokens.
+        let resp_index = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty())?)
+            .await?;
+        ensure!(
+            resp_index.status() == StatusCode::OK,
+            "GET / expected 200 OK, got {}",
+            resp_index.status()
+        );
+        ensure!(
+            resp_index
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok())
+                == Some("no-cache"),
+            "GET / must send Cache-Control: no-cache, got {:?}",
+            resp_index.headers().get(header::CACHE_CONTROL)
+        );
+        let index_html = String::from_utf8(
+            to_bytes(resp_index.into_body(), 1024 * 1024)
+                .await?
+                .to_vec(),
+        )?;
+        ensure!(
+            !index_html.contains("{{ASSET_BASE}}") && !index_html.contains("{{ASSET_HASH}}"),
+            "GET / must not contain unsubstituted template tokens"
+        );
+        let hash = extract_asset_hash_from_index(&index_html)?;
+        let asset_base = format!("/assets/{hash}");
+        for expected in [
+            format!("{asset_base}/nsh.js"),
+            format!("{asset_base}/canban_web.wasm"),
+            format!("{asset_base}/manifest.webmanifest"),
+            format!("{asset_base}/icon.svg"),
+            format!("{asset_base}/apple-touch-icon.png"),
+            format!("{asset_base}/icon-192.png"),
+            "apple-mobile-web-app-title".to_owned(),
+        ] {
+            ensure!(
+                index_html.contains(&expected),
+                "GET / missing expected reference '{expected}'"
+            );
+        }
+
+        // 2. Unauthenticated GET /sw.js contains the same hash and no raw template tokens.
+        let resp_sw = app
+            .clone()
+            .oneshot(Request::builder().uri("/sw.js").body(Body::empty())?)
+            .await?;
+        ensure!(
+            resp_sw.status() == StatusCode::OK,
+            "GET /sw.js expected 200 OK, got {}",
+            resp_sw.status()
+        );
+        ensure!(
+            resp_sw
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok())
+                == Some("no-cache"),
+            "GET /sw.js must send Cache-Control: no-cache"
+        );
+        let sw_js = String::from_utf8(to_bytes(resp_sw.into_body(), 1024 * 1024).await?.to_vec())?;
+        ensure!(
+            !sw_js.contains("{{ASSET_BASE}}") && !sw_js.contains("{{ASSET_HASH}}"),
+            "GET /sw.js must not contain unsubstituted template tokens"
+        );
+        ensure!(
+            sw_js.contains(&format!("canban-shell-{hash}")) && sw_js.contains(&asset_base),
+            "GET /sw.js must reference canban-shell-{hash} and {asset_base}"
+        );
+
+        // 3. Manifest at both /assets/<hash>/manifest.webmanifest (immutable) and /manifest.json.
+        for (uri, expect_immutable) in [
+            (format!("{asset_base}/manifest.webmanifest"), true),
+            ("/manifest.json".to_owned(), false),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(&uri).body(Body::empty())?)
+                .await?;
+            ensure!(
+                resp.status() == StatusCode::OK,
+                "GET {uri} expected 200 OK, got {}",
+                resp.status()
+            );
+            let cc = resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            if expect_immutable {
+                ensure!(
+                    cc.contains("immutable"),
+                    "GET {uri} must have immutable Cache-Control, got '{cc}'"
+                );
+            }
+            let manifest_bytes = to_bytes(resp.into_body(), 1024 * 1024).await?;
+            let manifest: Value = serde_json::from_slice(&manifest_bytes)
+                .with_context(|| format!("invalid JSON from GET {uri}"))?;
+            ensure!(
+                manifest["id"].as_str() == Some("/") && manifest["scope"].as_str() == Some("/"),
+                "manifest at {uri} must set id='/' and scope='/': {manifest}"
+            );
+            let icons = manifest["icons"]
+                .as_array()
+                .context("manifest missing icons array")?;
+            for (icon_name, purpose) in [
+                ("icon-192.png", "any"),
+                ("icon-192.png", "maskable"),
+                ("icon-512.png", "any"),
+                ("icon-512.png", "maskable"),
+            ] {
+                let expected_src = format!("{asset_base}/{icon_name}");
+                ensure!(
+                    icons.iter().any(|ic| {
+                        ic["src"].as_str() == Some(expected_src.as_str())
+                            && ic["purpose"].as_str() == Some(purpose)
+                    }),
+                    "manifest at {uri} missing icon src='{expected_src}' purpose='{purpose}'"
+                );
+            }
+        }
+
+        // 4. Versioned nsh.js and PWA icons: 200 OK + immutable Cache-Control.
+        let nsh_uri = format!("{asset_base}/nsh.js");
+        let resp_nsh = app
+            .clone()
+            .oneshot(Request::builder().uri(&nsh_uri).body(Body::empty())?)
+            .await?;
+        ensure!(
+            resp_nsh.status() == StatusCode::OK,
+            "GET {nsh_uri} expected 200 OK, got {}",
+            resp_nsh.status()
+        );
+        let nsh_cc = resp_nsh
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        ensure!(
+            nsh_cc.contains("immutable"),
+            "GET {nsh_uri} expected immutable Cache-Control, got '{nsh_cc}'"
+        );
+        let nsh_body = String::from_utf8(
+            to_bytes(resp_nsh.into_body(), 2 * 1024 * 1024)
+                .await?
+                .to_vec(),
+        )?;
+        ensure!(
+            nsh_body.contains("bindModalSwipeDismiss")
+                && nsh_body.contains("attachSheetSwipeGesture")
+                && nsh_body.contains(".canban-mobile-sheet"),
+            "GET {nsh_uri} missing mobile sheet swipe-down-to-dismiss handlers"
+        );
+
+        // Versioned PWA icons: 200 OK + image/png + opaque RGB PNG (color_type == 2) + immutable.
+        for (name, w, h) in [
+            ("apple-touch-icon.png", 180u32, 180u32),
+            ("icon-192.png", 192u32, 192u32),
+            ("icon-512.png", 512u32, 512u32),
+        ] {
+            let uri = format!("{asset_base}/{name}");
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(&uri).body(Body::empty())?)
+                .await?;
+            ensure!(
+                resp.status() == StatusCode::OK,
+                "GET {uri} expected 200 OK, got {}",
+                resp.status()
+            );
+            ensure!(
+                resp.headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    == Some("image/png"),
+                "GET {uri} expected Content-Type: image/png, got {:?}",
+                resp.headers().get(header::CONTENT_TYPE)
+            );
+            let cc = resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            ensure!(
+                cc.contains("immutable"),
+                "GET {uri} expected immutable Cache-Control, got '{cc}'"
+            );
+            let png_bytes = to_bytes(resp.into_body(), 1024 * 1024).await?;
+            assert_opaque_rgb_png(&png_bytes, w, h, &uri)?;
+        }
+
+        // 5. Root fallback routes return 200 OK; wrong hash or unknown asset returns 404.
+        for fallback_uri in [
+            "/apple-touch-icon.png",
+            "/apple-touch-icon-precomposed.png",
+            "/apple-touch-icon-180x180.png",
+            "/apple-touch-icon-180x180-precomposed.png",
+            "/favicon.ico",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(fallback_uri).body(Body::empty())?)
+                .await?;
+            ensure!(
+                resp.status() == StatusCode::OK,
+                "GET {fallback_uri} expected 200 OK, got {}",
+                resp.status()
+            );
+        }
+        for bad_uri in [
+            "/assets/wronghash/apple-touch-icon.png".to_owned(),
+            format!("{asset_base}/nonexistent.png"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(&bad_uri).body(Body::empty())?)
+                .await?;
+            ensure!(
+                resp.status() == StatusCode::NOT_FOUND,
+                "GET {bad_uri} expected 404 Not Found, got {}",
+                resp.status()
+            );
+        }
+
+        // 6. Authenticated POST /api/rpc `chat.thread.create` + `chat.send` for both
+        //    GLOBAL_PROJECT_ID ("__global") and a real project ID.
+        for (label, scope_id) in [
+            ("global", GLOBAL_PROJECT_ID),
+            ("project", real_project_id.as_str()),
+        ] {
+            let created = post_authenticated_rpc(
+                &app,
+                session_token,
+                "chat.thread.create",
+                json!({
+                    "title": format!("Web Gateway {label} chat {seed}"),
+                    "scope_id": scope_id,
+                }),
+            )
+            .await?;
+            let thread_id = created["thread"]["id"]
+                .as_str()
+                .with_context(|| {
+                    format!("chat.thread.create ({label}) missing thread.id: {created}")
+                })?
+                .to_owned();
+            ensure!(
+                !thread_id.is_empty(),
+                "chat.thread.create ({label}) returned empty thread.id"
+            );
+
+            let sent = post_authenticated_rpc(
+                &app,
+                session_token,
+                "chat.send",
+                json!({
+                    "thread_id": thread_id,
+                    "client_request_key": format!("web-gw-{label}-{seed}"),
+                    "text": format!("Hello from Web Gateway ({label})"),
+                }),
+            )
+            .await?;
+            ensure!(
+                sent["user_message_id"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+                    || sent["assistant_message_id"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty()),
+                "chat.send ({label}) missing message IDs: {sent}"
+            );
+        }
+
+        Ok::<(), anyhow::Error>(())
+    })?;
+
+    world.hit("web.hashed_assets_and_chat_rpc_verified");
     Ok(())
 }
 

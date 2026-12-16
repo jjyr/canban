@@ -11,7 +11,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{
-        ConnectInfo, State,
+        ConnectInfo, Path, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, HeaderValue, StatusCode, header},
@@ -326,6 +326,31 @@ pub fn is_rpc_allowed(method: &str) -> bool {
     ALLOWED_EXACT.contains(&method) || ALLOWED_PREFIXES.iter().any(|p| method.starts_with(p))
 }
 
+const CACHE_CONTROL_NO_CACHE: &str = "no-cache";
+const CACHE_CONTROL_IMMUTABLE: &str = "public, max-age=31536000, immutable";
+
+const HASHED_ASSET_ENTRIES: [(&str, &[u8]); 8] = [
+    ("index.html", EMBEDDED_INDEX_HTML),
+    ("sw.js", EMBEDDED_SW_JS),
+    ("manifest.webmanifest", EMBEDDED_MANIFEST),
+    ("nsh.js", EMBEDDED_NSH_JS),
+    ("icon.svg", EMBEDDED_ICON_SVG),
+    ("apple-touch-icon.png", EMBEDDED_APPLE_TOUCH_ICON_PNG),
+    ("icon-192.png", EMBEDDED_ICON_192_PNG),
+    ("icon-512.png", EMBEDDED_ICON_512_PNG),
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AssetBundleFingerprint {
+    wasm: Option<(PathBuf, usize, Option<SystemTime>)>,
+    disk_files: [Option<(usize, Option<SystemTime>)>; 8],
+}
+
+struct CachedAssetHash {
+    fingerprint: AssetBundleFingerprint,
+    hash: String,
+}
+
 struct CachedStaticAsset {
     source_path: Option<PathBuf>,
     raw_len: usize,
@@ -340,6 +365,7 @@ struct CachedStaticAsset {
 struct GatewayState {
     backend: GatewayBackend,
     assets_dir: Option<PathBuf>,
+    asset_hash_cache: Mutex<Option<CachedAssetHash>>,
     nsh_js_cache: Mutex<Option<CachedStaticAsset>>,
     wasm_cache: Mutex<Option<CachedStaticAsset>>,
 }
@@ -349,6 +375,7 @@ pub fn router(backend: GatewayBackend, assets_dir: Option<PathBuf>) -> Router {
     let state = Arc::new(GatewayState {
         backend,
         assets_dir,
+        asset_hash_cache: Mutex::new(None),
         nsh_js_cache: Mutex::new(None),
         wasm_cache: Mutex::new(None),
     });
@@ -358,14 +385,26 @@ pub fn router(backend: GatewayBackend, assets_dir: Option<PathBuf>) -> Router {
         .route("/api/auth/logout", post(auth_logout))
         .route("/api/rpc", post(rpc_handler))
         .route("/api/events", get(events_ws_handler))
+        .route("/assets/{hash}/{name}", get(serve_versioned_asset))
         .route("/", get(serve_index))
         .route("/index.html", get(serve_index))
         .route("/nsh.js", get(serve_nsh_js))
         .route("/canban_web.wasm", get(serve_wasm))
         .route("/manifest.webmanifest", get(serve_manifest))
+        .route("/manifest.json", get(serve_manifest))
         .route("/sw.js", get(serve_sw_js))
         .route("/icon.svg", get(serve_icon_svg))
         .route("/apple-touch-icon.png", get(serve_apple_touch_icon))
+        .route(
+            "/apple-touch-icon-precomposed.png",
+            get(serve_apple_touch_icon),
+        )
+        .route("/apple-touch-icon-180x180.png", get(serve_apple_touch_icon))
+        .route(
+            "/apple-touch-icon-180x180-precomposed.png",
+            get(serve_apple_touch_icon),
+        )
+        .route("/favicon.ico", get(serve_favicon))
         .route("/icon-192.png", get(serve_icon_192))
         .route("/icon-512.png", get(serve_icon_512))
         .with_state(state)
@@ -1096,20 +1135,128 @@ fn build_precompressed_response(
     resp
 }
 
+fn fnv1a_128_update(mut hash: u128, bytes: &[u8]) -> u128 {
+    const FNV1A_128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    for &b in bytes {
+        hash ^= u128::from(b);
+        hash = hash.wrapping_mul(FNV1A_128_PRIME);
+    }
+    hash
+}
+
+fn asset_bundle_fingerprint(assets_dir: Option<&PathBuf>) -> AssetBundleFingerprint {
+    let wasm = find_wasm_path(assets_dir);
+    let mut disk_files = [None; 8];
+    if let Some(dir) = assets_dir {
+        for (slot, (name, _)) in disk_files.iter_mut().zip(HASHED_ASSET_ENTRIES.iter()) {
+            let path = dir.join(name);
+            if let Ok(meta) = std::fs::metadata(&path)
+                && meta.is_file()
+            {
+                *slot = Some((meta.len() as usize, meta.modified().ok()));
+            }
+        }
+    }
+    AssetBundleFingerprint { wasm, disk_files }
+}
+
+fn compute_asset_bundle_hash(
+    assets_dir: Option<&PathBuf>,
+    wasm_path: Option<&std::path::Path>,
+) -> String {
+    const FNV1A_128_OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    let mut hash = FNV1A_128_OFFSET;
+    for (name, embedded) in HASHED_ASSET_ENTRIES {
+        let disk_bytes = assets_dir.and_then(|dir| std::fs::read(dir.join(name)).ok());
+        let bytes = disk_bytes.as_deref().unwrap_or(embedded);
+        hash = fnv1a_128_update(hash, name.as_bytes());
+        hash = fnv1a_128_update(hash, &[0]);
+        hash = fnv1a_128_update(hash, &(bytes.len() as u64).to_le_bytes());
+        hash = fnv1a_128_update(hash, bytes);
+    }
+    let wasm_bytes = wasm_path
+        .and_then(|path| std::fs::read(path).ok())
+        .unwrap_or_default();
+    hash = fnv1a_128_update(hash, b"canban_web.wasm\0");
+    hash = fnv1a_128_update(hash, &(wasm_bytes.len() as u64).to_le_bytes());
+    hash = fnv1a_128_update(hash, &wasm_bytes);
+
+    let folded = (hash ^ (hash >> 64)) & 0x0000_ffff_ffff_ffff;
+    format!("{folded:012x}")
+}
+
+fn active_asset_hash(state: &GatewayState) -> String {
+    let fingerprint = asset_bundle_fingerprint(state.assets_dir.as_ref());
+    if let Ok(guard) = state.asset_hash_cache.lock()
+        && let Some(cached) = guard.as_ref()
+        && cached.fingerprint == fingerprint
+    {
+        return cached.hash.clone();
+    }
+    let wasm_path = fingerprint.wasm.as_ref().map(|(p, _, _)| p.as_path());
+    let hash = compute_asset_bundle_hash(state.assets_dir.as_ref(), wasm_path);
+    if let Ok(mut guard) = state.asset_hash_cache.lock() {
+        *guard = Some(CachedAssetHash {
+            fingerprint,
+            hash: hash.clone(),
+        });
+    }
+    hash
+}
+
+fn render_asset_template(raw: &[u8], asset_hash: &str) -> Vec<u8> {
+    let asset_base = format!("/assets/{asset_hash}");
+    String::from_utf8_lossy(raw)
+        .replace("{{ASSET_BASE}}", &asset_base)
+        .replace("{{ASSET_HASH}}", asset_hash)
+        .into_bytes()
+}
+
+fn load_asset_bytes(
+    assets_dir: Option<&PathBuf>,
+    filename: &str,
+    embedded: &'static [u8],
+) -> Vec<u8> {
+    assets_dir
+        .and_then(|dir| std::fs::read(dir.join(filename)).ok())
+        .unwrap_or_else(|| embedded.to_vec())
+}
+
 fn load_asset(
     assets_dir: Option<&PathBuf>,
     filename: &str,
     embedded: &'static [u8],
     content_type: &'static str,
+    cache_control: &'static str,
 ) -> Response {
-    let bytes = assets_dir
-        .and_then(|dir| std::fs::read(dir.join(filename)).ok())
-        .unwrap_or_else(|| embedded.to_vec());
+    let bytes = load_asset_bytes(assets_dir, filename, embedded);
     let mut resp = (StatusCode::OK, bytes).into_response();
     resp.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(cache_control),
+    );
+    resp
+}
+
+fn serve_rendered_asset(
+    assets_dir: Option<&PathBuf>,
+    filename: &str,
+    embedded: &'static [u8],
+    content_type: &'static str,
+    asset_hash: &str,
+    cache_control: &'static str,
+) -> Response {
+    let raw = load_asset_bytes(assets_dir, filename, embedded);
+    let bytes = render_asset_template(&raw, asset_hash);
+    let mut resp = (StatusCode::OK, bytes).into_response();
     resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(cache_control),
+    );
     resp
 }
 
@@ -1247,16 +1394,75 @@ fn load_cached_static_asset(
     Some((raw_bytes, gzip_bytes, br_bytes, etag))
 }
 
+async fn serve_versioned_asset(
+    State(state): State<Arc<GatewayState>>,
+    Path((hash, name)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let active_hash = active_asset_hash(&state);
+    if hash != active_hash {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match name.as_str() {
+        "nsh.js" => serve_nsh_js_with_cache(&state, &headers, CACHE_CONTROL_IMMUTABLE),
+        "canban_web.wasm" => serve_wasm_with_cache(state, &headers, CACHE_CONTROL_IMMUTABLE).await,
+        "manifest.webmanifest" => serve_rendered_asset(
+            state.assets_dir.as_ref(),
+            "manifest.webmanifest",
+            EMBEDDED_MANIFEST,
+            "application/manifest+json; charset=utf-8",
+            &active_hash,
+            CACHE_CONTROL_IMMUTABLE,
+        ),
+        "icon.svg" => load_asset(
+            state.assets_dir.as_ref(),
+            "icon.svg",
+            EMBEDDED_ICON_SVG,
+            "image/svg+xml",
+            CACHE_CONTROL_IMMUTABLE,
+        ),
+        "apple-touch-icon.png" => load_asset(
+            state.assets_dir.as_ref(),
+            "apple-touch-icon.png",
+            EMBEDDED_APPLE_TOUCH_ICON_PNG,
+            "image/png",
+            CACHE_CONTROL_IMMUTABLE,
+        ),
+        "icon-192.png" => load_asset(
+            state.assets_dir.as_ref(),
+            "icon-192.png",
+            EMBEDDED_ICON_192_PNG,
+            "image/png",
+            CACHE_CONTROL_IMMUTABLE,
+        ),
+        "icon-512.png" => load_asset(
+            state.assets_dir.as_ref(),
+            "icon-512.png",
+            EMBEDDED_ICON_512_PNG,
+            "image/png",
+            CACHE_CONTROL_IMMUTABLE,
+        ),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 async fn serve_index(State(state): State<Arc<GatewayState>>) -> Response {
-    load_asset(
+    let active_hash = active_asset_hash(&state);
+    serve_rendered_asset(
         state.assets_dir.as_ref(),
         "index.html",
         EMBEDDED_INDEX_HTML,
         "text/html; charset=utf-8",
+        &active_hash,
+        CACHE_CONTROL_NO_CACHE,
     )
 }
 
-async fn serve_nsh_js(State(state): State<Arc<GatewayState>>, headers: HeaderMap) -> Response {
+fn serve_nsh_js_with_cache(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    cache_control: &'static str,
+) -> Response {
     let disk_source = state.assets_dir.as_ref().and_then(|dir| {
         let path = dir.join("nsh.js");
         let meta = std::fs::metadata(&path).ok()?;
@@ -1280,10 +1486,10 @@ async fn serve_nsh_js(State(state): State<Arc<GatewayState>>, headers: HeaderMap
         (raw, None, None, tag)
     });
     build_precompressed_response(
-        &headers,
+        headers,
         StatusCode::OK,
         "application/javascript; charset=utf-8",
-        Some("no-cache"),
+        Some(cache_control),
         Some(&etag),
         raw_bytes,
         gzip_bytes,
@@ -1291,7 +1497,15 @@ async fn serve_nsh_js(State(state): State<Arc<GatewayState>>, headers: HeaderMap
     )
 }
 
-async fn serve_wasm(State(state): State<Arc<GatewayState>>, headers: HeaderMap) -> Response {
+async fn serve_nsh_js(State(state): State<Arc<GatewayState>>, headers: HeaderMap) -> Response {
+    serve_nsh_js_with_cache(&state, &headers, CACHE_CONTROL_NO_CACHE)
+}
+
+async fn serve_wasm_with_cache(
+    state: Arc<GatewayState>,
+    headers: &HeaderMap,
+    cache_control: &'static str,
+) -> Response {
     let Some((path, expected_len, modified)) = find_wasm_path(state.assets_dir.as_ref()) else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1339,10 +1553,10 @@ async fn serve_wasm(State(state): State<Arc<GatewayState>>, headers: HeaderMap) 
     };
     match asset {
         Some((raw_bytes, gzip_bytes, br_bytes, etag)) => build_precompressed_response(
-            &headers,
+            headers,
             StatusCode::OK,
             "application/wasm",
-            Some("no-cache"),
+            Some(cache_control),
             Some(&etag),
             raw_bytes,
             gzip_bytes,
@@ -1356,21 +1570,31 @@ async fn serve_wasm(State(state): State<Arc<GatewayState>>, headers: HeaderMap) 
     }
 }
 
+async fn serve_wasm(State(state): State<Arc<GatewayState>>, headers: HeaderMap) -> Response {
+    serve_wasm_with_cache(state, &headers, CACHE_CONTROL_NO_CACHE).await
+}
+
 async fn serve_manifest(State(state): State<Arc<GatewayState>>) -> Response {
-    load_asset(
+    let active_hash = active_asset_hash(&state);
+    serve_rendered_asset(
         state.assets_dir.as_ref(),
         "manifest.webmanifest",
         EMBEDDED_MANIFEST,
         "application/manifest+json; charset=utf-8",
+        &active_hash,
+        CACHE_CONTROL_NO_CACHE,
     )
 }
 
 async fn serve_sw_js(State(state): State<Arc<GatewayState>>) -> Response {
-    load_asset(
+    let active_hash = active_asset_hash(&state);
+    serve_rendered_asset(
         state.assets_dir.as_ref(),
         "sw.js",
         EMBEDDED_SW_JS,
         "application/javascript; charset=utf-8",
+        &active_hash,
+        CACHE_CONTROL_NO_CACHE,
     )
 }
 
@@ -1380,6 +1604,7 @@ async fn serve_icon_svg(State(state): State<Arc<GatewayState>>) -> Response {
         "icon.svg",
         EMBEDDED_ICON_SVG,
         "image/svg+xml",
+        CACHE_CONTROL_NO_CACHE,
     )
 }
 
@@ -1389,6 +1614,17 @@ async fn serve_apple_touch_icon(State(state): State<Arc<GatewayState>>) -> Respo
         "apple-touch-icon.png",
         EMBEDDED_APPLE_TOUCH_ICON_PNG,
         "image/png",
+        CACHE_CONTROL_NO_CACHE,
+    )
+}
+
+async fn serve_favicon(State(state): State<Arc<GatewayState>>) -> Response {
+    load_asset(
+        state.assets_dir.as_ref(),
+        "icon-192.png",
+        EMBEDDED_ICON_192_PNG,
+        "image/png",
+        CACHE_CONTROL_NO_CACHE,
     )
 }
 
@@ -1398,6 +1634,7 @@ async fn serve_icon_192(State(state): State<Arc<GatewayState>>) -> Response {
         "icon-192.png",
         EMBEDDED_ICON_192_PNG,
         "image/png",
+        CACHE_CONTROL_NO_CACHE,
     )
 }
 
@@ -1407,5 +1644,6 @@ async fn serve_icon_512(State(state): State<Arc<GatewayState>>) -> Response {
         "icon-512.png",
         EMBEDDED_ICON_512_PNG,
         "image/png",
+        CACHE_CONTROL_NO_CACHE,
     )
 }
