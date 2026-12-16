@@ -12,7 +12,7 @@
 <link rel="icon" type="image/png" sizes="192x192" href="{{ASSET_BASE}}/icon-192.png">
 <link rel="apple-touch-icon" sizes="180x180" href="{{ASSET_BASE}}/apple-touch-icon.png">
 <link rel="apple-touch-icon" href="{{ASSET_BASE}}/apple-touch-icon.png">
-<link rel="manifest" href="{{ASSET_BASE}}/manifest.webmanifest">
+<link rel="manifest" href="/manifest.webmanifest">
 <title>Canban</title>
 <style>
   :root {
@@ -328,11 +328,35 @@
     return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
   }
 
-  function isWebPushSupported() {
-    const hasPushManager =
+  function isIosDevice() {
+    const ua = navigator.userAgent || "";
+    if (/(iPhone|iPad|iPod)/i.test(ua)) return true;
+    return navigator.platform === "MacIntel" && (navigator.maxTouchPoints || 0) > 1;
+  }
+
+  function hasPushManagerApi() {
+    return (
       "PushManager" in window ||
-      ("ServiceWorkerRegistration" in window && "pushManager" in ServiceWorkerRegistration.prototype);
-    return "serviceWorker" in navigator && hasPushManager && "Notification" in window;
+      ("ServiceWorkerRegistration" in window && "pushManager" in ServiceWorkerRegistration.prototype)
+    );
+  }
+
+  function isWebPushSupported() {
+    return (
+      Boolean(window.isSecureContext) &&
+      "serviceWorker" in navigator &&
+      hasPushManagerApi() &&
+      "Notification" in window
+    );
+  }
+
+  function getWebPushUnsupportedReason(standalone) {
+    if (!window.isSecureContext) return "HTTPS required";
+    if (isIosDevice() && !standalone) return "Home Screen required";
+    if (!("serviceWorker" in navigator)) return "Service Worker unavailable";
+    if (!hasPushManagerApi()) return "Push API unavailable";
+    if (!("Notification" in window)) return "Notifications unavailable";
+    return "";
   }
 
   async function getReadyServiceWorker(timeoutMs) {
@@ -359,6 +383,7 @@
     const supported = isWebPushSupported();
     const permission = "Notification" in window ? Notification.permission : "unsupported";
     const standalone = isStandalone();
+    const reason = supported ? "" : getWebPushUnsupportedReason(standalone);
     let subscribed = false;
     let endpoint = null;
     if (supported) {
@@ -378,9 +403,17 @@
         subscribed,
         endpoint,
         standalone,
+        secure_context: Boolean(window.isSecureContext),
+        reason,
       });
     }
   }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && activePlayer) {
+      queryPushStatus();
+    }
+  });
 
   async function subscribePush(args) {
     const emit = (payload) => {
@@ -390,7 +423,14 @@
     };
     const supported = isWebPushSupported();
     if (!supported) {
-      emit({ ok: false, endpoint: null, p256dh: null, auth: null, error: "Web Push is not supported in this browser" });
+      const reason = getWebPushUnsupportedReason(isStandalone());
+      emit({
+        ok: false,
+        endpoint: null,
+        p256dh: null,
+        auth: null,
+        error: reason || "Web Push is not supported in this browser",
+      });
       return;
     }
     const vapidKey = args && typeof args.vapid_public_key === "string" ? args.vapid_public_key.trim() : "";
@@ -445,7 +485,7 @@
         activePlayer.hostEvent("canban:push:unsubscribed", payload);
       }
     };
-    if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
+    if (!("serviceWorker" in navigator) || !hasPushManagerApi()) {
       emit({ ok: false, endpoint: null });
       return;
     }

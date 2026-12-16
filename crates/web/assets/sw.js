@@ -3,7 +3,7 @@ const SHELL_CACHE = "canban-shell-{{ASSET_HASH}}";
 // the large canban_web.wasm twice concurrently over slow links.
 const PRECACHE_ASSETS = [
   "{{ASSET_BASE}}/nsh.js",
-  "{{ASSET_BASE}}/manifest.webmanifest",
+  "/manifest.webmanifest",
   "{{ASSET_BASE}}/icon.svg",
   "{{ASSET_BASE}}/apple-touch-icon.png",
   "{{ASSET_BASE}}/icon-192.png",
@@ -11,7 +11,7 @@ const PRECACHE_ASSETS = [
 const SHELL_ASSETS = [
   "{{ASSET_BASE}}/nsh.js",
   "{{ASSET_BASE}}/canban_web.wasm",
-  "{{ASSET_BASE}}/manifest.webmanifest",
+  "/manifest.webmanifest",
   "{{ASSET_BASE}}/icon.svg",
   "{{ASSET_BASE}}/apple-touch-icon.png",
   "{{ASSET_BASE}}/icon-192.png",

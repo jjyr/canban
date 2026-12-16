@@ -952,7 +952,7 @@ fn verify_web_hashed_assets_and_chat_rpc(
         for expected in [
             format!("{asset_base}/nsh.js"),
             format!("{asset_base}/canban_web.wasm"),
-            format!("{asset_base}/manifest.webmanifest"),
+            "<link rel=\"manifest\" href=\"/manifest.webmanifest\">".to_owned(),
             format!("{asset_base}/icon.svg"),
             format!("{asset_base}/apple-touch-icon.png"),
             format!("{asset_base}/icon-192.png"),
@@ -963,6 +963,10 @@ fn verify_web_hashed_assets_and_chat_rpc(
                 "GET / missing expected reference '{expected}'"
             );
         }
+        ensure!(
+            !index_html.contains(&format!("{asset_base}/manifest.webmanifest")),
+            "GET / must link root /manifest.webmanifest for iOS Safari PWA promotion"
+        );
 
         // 2. Unauthenticated GET /sw.js contains the same hash and no raw template tokens.
         let resp_sw = app
@@ -988,14 +992,19 @@ fn verify_web_hashed_assets_and_chat_rpc(
             "GET /sw.js must not contain unsubstituted template tokens"
         );
         ensure!(
-            sw_js.contains(&format!("canban-shell-{hash}")) && sw_js.contains(&asset_base),
-            "GET /sw.js must reference canban-shell-{hash} and {asset_base}"
+            sw_js.contains(&format!("canban-shell-{hash}"))
+                && sw_js.contains(&asset_base)
+                && sw_js.contains("\"/manifest.webmanifest\"")
+                && !sw_js.contains(&format!("{asset_base}/manifest.webmanifest")),
+            "GET /sw.js must reference canban-shell-{hash}, {asset_base}, and root /manifest.webmanifest"
         );
 
-        // 3. Manifest at both /assets/<hash>/manifest.webmanifest (immutable) and /manifest.json.
+        // 3. Manifest at root /manifest.webmanifest (no-cache), /manifest.json (no-cache),
+        //    and /assets/<hash>/manifest.webmanifest (immutable).
         for (uri, expect_immutable) in [
-            (format!("{asset_base}/manifest.webmanifest"), true),
+            ("/manifest.webmanifest".to_owned(), false),
             ("/manifest.json".to_owned(), false),
+            (format!("{asset_base}/manifest.webmanifest"), true),
         ] {
             let resp = app
                 .clone()
@@ -1006,6 +1015,15 @@ fn verify_web_hashed_assets_and_chat_rpc(
                 "GET {uri} expected 200 OK, got {}",
                 resp.status()
             );
+            let ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            ensure!(
+                ct.contains("application/manifest+json"),
+                "GET {uri} expected application/manifest+json Content-Type, got '{ct}'"
+            );
             let cc = resp
                 .headers()
                 .get(header::CACHE_CONTROL)
@@ -1015,6 +1033,11 @@ fn verify_web_hashed_assets_and_chat_rpc(
                 ensure!(
                     cc.contains("immutable"),
                     "GET {uri} must have immutable Cache-Control, got '{cc}'"
+                );
+            } else {
+                ensure!(
+                    cc == "no-cache",
+                    "GET {uri} must send Cache-Control: no-cache, got '{cc}'"
                 );
             }
             let manifest_bytes = to_bytes(resp.into_body(), 1024 * 1024).await?;
@@ -1152,8 +1175,16 @@ fn verify_web_hashed_assets_and_chat_rpc(
         ensure!(
             index_html.contains("canban-mobile-tab-bar")
                 && index_html.contains("isWebPushSupported")
-                && index_html.contains("getReadyServiceWorker"),
-            "index.html missing iOS standalone safe-area or bounded Web Push hooks"
+                && index_html.contains("getReadyServiceWorker")
+                && index_html.contains("secure_context: Boolean(window.isSecureContext)")
+                && index_html.contains("getWebPushUnsupportedReason")
+                && index_html.contains("\"HTTPS required\"")
+                && index_html.contains("\"Home Screen required\"")
+                && index_html.contains("\"Service Worker unavailable\"")
+                && index_html.contains("\"Push API unavailable\"")
+                && index_html.contains("\"Notifications unavailable\"")
+                && index_html.contains("visibilitychange"),
+            "index.html missing iOS standalone safe-area, Web Push diagnostics (secure_context/reason), or visibilitychange refresh"
         );
         for (label, project_id) in [
             ("global", GLOBAL_PROJECT_ID),
