@@ -1003,6 +1003,7 @@ pub(crate) fn mobile_sheet(
         .w_full()
         .flex_shrink_0()
         .relative()
+        .app_class("canban-mobile-sheet-header")
         .min_h(px(56.))
         .px_4()
         .pt_3()
@@ -1092,12 +1093,14 @@ pub(crate) fn mobile_sheet(
         .size_full()
         .flex_col()
         .justify_end()
+        .app_class("canban-mobile-sheet-backdrop")
         .bg(modal_scrim())
         .on_press(move |_: &PressEvent| on_backdrop())
         .child(
             view()
                 .w_full()
                 .flex_col()
+                .app_class("canban-mobile-sheet")
                 .h(px(if medium_default { 460. } else { 680. }))
                 .max_h(Percentage(0.94))
                 .min_h(px(0.))
@@ -1110,14 +1113,19 @@ pub(crate) fn mobile_sheet(
                 .on_press(|_: &PressEvent| {})
                 .child(
                     view()
-                        .w(px(36.))
-                        .h(px(5.))
-                        .rounded_full()
-                        .bg(MUTED)
-                        .opacity(0.45)
-                        .my_2()
-                        .self_center()
-                        .flex_shrink_0(),
+                        .w_full()
+                        .py_2()
+                        .items_center()
+                        .flex_shrink_0()
+                        .app_class("canban-mobile-sheet-header")
+                        .child(
+                            view()
+                                .w(px(36.))
+                                .h(px(5.))
+                                .rounded_full()
+                                .bg(MUTED)
+                                .opacity(0.45),
+                        ),
                 )
                 .child(panel_body),
         );
