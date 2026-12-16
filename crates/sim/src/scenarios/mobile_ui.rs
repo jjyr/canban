@@ -2331,10 +2331,34 @@ fn verify_mobile_settings_layout_and_push_status(
     now_ms: u64,
     base_snapshot: &Snapshot,
 ) -> Result<()> {
-    use canban_ui::mobile::settings::resolve_push_status_display;
+    use canban_ui::mobile::settings::{format_acp_runtime_subtitle, resolve_push_status_display};
     use canban_ui_kit::Tone;
 
-    // 1. Verify Web Push diagnostic status mapping across all capability/permission states.
+    // 1. Verify ACP runtime subtitle formatting (singular/plural + unavailable).
+    ensure!(
+        format_acp_runtime_subtitle(true, 2, 2, true) == "Ready · 2 models · 2 modes · images",
+        "unexpected multi-model/mode subtitle"
+    );
+    ensure!(
+        format_acp_runtime_subtitle(true, 1, 0, true) == "Ready · 1 model · images",
+        "unexpected singular model subtitle"
+    );
+    ensure!(
+        format_acp_runtime_subtitle(true, 0, 1, false) == "Ready · 1 mode",
+        "unexpected singular mode subtitle"
+    );
+    ensure!(
+        format_acp_runtime_subtitle(true, 0, 0, false) == "Ready",
+        "unexpected minimal Ready subtitle"
+    );
+    ensure!(
+        format_acp_runtime_subtitle(false, 2, 2, true) == "Unavailable",
+        "unexpected Unavailable subtitle"
+    );
+
+    // 2. Verify Web Push diagnostic status mapping across all capability/permission states:
+    //    `can_toggle == true` renders a switch (no redundant Off/Enabled pill);
+    //    `can_toggle == false` renders a status label.
     let enabled = resolve_push_status_display(true, "granted", true, "");
     ensure!(
         enabled.label == "Enabled"
@@ -2430,6 +2454,12 @@ fn verify_mobile_settings_layout_and_push_status(
     for required in [
         "HOSTS",
         "ACP RUNTIMES",
+        "Antigravity (agy)",
+        "Ready · 2 models · 2 modes · images",
+        "Codex (codex)",
+        "Ready · 1 model · images",
+        "Pi (pi)",
+        "Unavailable",
         "PREFERENCES",
         "Theme",
         "Schedules",
@@ -2440,6 +2470,15 @@ fn verify_mobile_settings_layout_and_push_status(
         ensure!(
             mounted.has_text(required),
             "Mobile Settings missing expected label '{required}'"
+        );
+    }
+
+    // Unified Settings rows must not render boxed inline `Set Default` buttons or redundant
+    // `Installed` / `Missing` / `Default` pills.
+    for forbidden in ["Set Default", "Installed", "Missing", "Default"] {
+        ensure!(
+            !mounted.has_text(forbidden),
+            "Mobile Settings rendered legacy boxed control or redundant pill '{forbidden}'"
         );
     }
 
@@ -2477,6 +2516,34 @@ fn verify_mobile_settings_layout_and_push_status(
         ensure!(
             a.1 + a.3 <= b.1 + 0.5,
             "Mobile Settings section '{a_lbl}' ({a:?}) overlapped '{b_lbl}' ({b:?})"
+        );
+    }
+
+    // ACP RUNTIMES rows must be strictly stacked without overlap and maintain consistent leading alignment.
+    let runtime_rects: Vec<LabeledRect> = ["Antigravity (agy)", "Codex (codex)", "Pi (pi)"]
+        .into_iter()
+        .map(|label| {
+            let id = mounted
+                .text_node(label)
+                .with_context(|| format!("missing ACP runtime row '{label}'"))?;
+            let rect = mounted
+                .abs_rect(id)
+                .with_context(|| format!("missing ACP runtime row rect '{label}'"))?;
+            Ok((label, rect))
+        })
+        .collect::<Result<_>>()?;
+    for pair in runtime_rects.windows(2) {
+        let (a_lbl, a) = pair[0];
+        let (b_lbl, b) = pair[1];
+        ensure!(
+            a.1 + a.3 <= b.1 + 0.5,
+            "Mobile Settings runtime row '{a_lbl}' ({a:?}) overlapped '{b_lbl}' ({b:?})"
+        );
+        ensure!(
+            (a.0 - b.0).abs() <= 0.5,
+            "Mobile Settings runtime row '{a_lbl}' (x={}) misaligned with '{b_lbl}' (x={})",
+            a.0,
+            b.0
         );
     }
 

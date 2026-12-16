@@ -69,6 +69,37 @@ pub fn resolve_push_status_display(
     }
 }
 
+/// Formats the secondary metadata subtitle for an ACP runtime row in Mobile Settings.
+pub fn format_acp_runtime_subtitle(
+    installed: bool,
+    model_count: usize,
+    mode_count: usize,
+    supports_image: bool,
+) -> String {
+    if !installed {
+        return "Unavailable".to_owned();
+    }
+    let mut parts = vec!["Ready".to_owned()];
+    if model_count > 0 {
+        parts.push(if model_count == 1 {
+            "1 model".to_owned()
+        } else {
+            format!("{model_count} models")
+        });
+    }
+    if mode_count > 0 {
+        parts.push(if mode_count == 1 {
+            "1 mode".to_owned()
+        } else {
+            format!("{mode_count} modes")
+        });
+    }
+    if supports_image {
+        parts.push("images".to_owned());
+    }
+    parts.join(" · ")
+}
+
 fn section_action_button(label: &'static str, on_press: impl Fn(&()) + 'static) -> AnyElement {
     press_target()
         .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
@@ -572,51 +603,19 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     } else {
                         rt.name.clone()
                     };
-                    let base_subtitle = rt
-                        .path
-                        .as_deref()
-                        .filter(|p| !p.is_empty())
-                        .unwrap_or(&rt.binary)
-                        .to_owned();
-                    let mut meta_parts = Vec::new();
-                    if let Some(caps) = &rt.capabilities {
-                        if !caps.models.is_empty() {
-                            meta_parts.push(format!("{} models", caps.models.len()));
-                        }
-                        if !caps.modes.is_empty() {
-                            meta_parts.push(format!("{} modes", caps.modes.len()));
-                        }
-                        if caps.supports_image {
-                            meta_parts.push("images".to_owned());
-                        }
-                    }
-                    let subtitle = if meta_parts.is_empty() {
-                        base_subtitle
-                    } else {
-                        format!("{base_subtitle} · {}", meta_parts.join(" · "))
-                    };
-                    let mut trailing = view().flex_row().items_center().gap_1p5().flex_shrink_0();
-                    trailing = trailing.child(status(
-                        if rt.installed { "Installed" } else { "Missing" },
-                        if rt.installed {
-                            Tone::Success
-                        } else {
-                            Tone::Neutral
-                        },
-                    ));
-                    if rt.is_default {
-                        trailing = trailing.child(status("Default", Tone::Info));
-                    } else {
-                        trailing = trailing.child(mobile_inline_button(
-                            "Set Default",
-                            Variant::Secondary,
-                            move |_| {
-                                trigger_haptic(Haptic::Selection);
-                                crate::chats::state::set_default_acp_runtime(ui, rid.clone());
-                            },
-                        ));
-                    }
-                    view()
+                    let (model_count, mode_count, supports_image) = rt
+                        .capabilities
+                        .as_ref()
+                        .map(|caps| (caps.models.len(), caps.modes.len(), caps.supports_image))
+                        .unwrap_or((0, 0, false));
+                    let subtitle = format_acp_runtime_subtitle(
+                        rt.installed,
+                        model_count,
+                        mode_count,
+                        supports_image,
+                    );
+                    let can_select = rt.installed && !rt.is_default;
+                    let mut row = press_target()
                         .w_full()
                         .min_h(px(56.))
                         .px_4()
@@ -624,44 +623,53 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .gap_3()
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_3()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .child(
-                                    icon_tinted(icon_kind, if rt.installed { TEXT } else { MUTED })
-                                        .w(px(ROW_ICON_SIZE))
-                                        .h(px(ROW_ICON_SIZE))
-                                        .flex_shrink_0(),
-                                )
-                                .child(
-                                    view()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .overflow_hidden()
-                                        .gap_0p5()
-                                        .child(
-                                            text(title)
-                                                .text_size(px(MOBILE_BODY))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(TEXT)
-                                                .truncate()
-                                                .min_w(px(0.)),
-                                        )
-                                        .child(
-                                            mobile_footnote(subtitle)
-                                                .font_family(MONO_FONT)
-                                                .truncate()
-                                                .min_w(px(0.)),
-                                        ),
-                                ),
-                        )
-                        .child(trailing)
-                        .into_element()
+                        .gap_3();
+                    if can_select {
+                        row = row.cursor_pointer().active(|s| s.opacity(0.72));
+                    }
+                    row.child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(
+                                icon_tinted(icon_kind, if rt.installed { TEXT } else { MUTED })
+                                    .w(px(ROW_ICON_SIZE))
+                                    .h(px(ROW_ICON_SIZE))
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .gap_0p5()
+                                    .child(
+                                        text(title)
+                                            .text_size(px(15.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(TEXT)
+                                            .truncate()
+                                            .min_w(px(0.)),
+                                    )
+                                    .child(mobile_footnote(subtitle).truncate().min_w(px(0.))),
+                            ),
+                    )
+                    .children(rt.is_default.then(|| {
+                        icon_tinted(Icon::Check, ACCENT)
+                            .w(px(ROW_ICON_SIZE))
+                            .h(px(ROW_ICON_SIZE))
+                            .flex_shrink_0()
+                    }))
+                    .on_press(move |_: &()| {
+                        if can_select {
+                            trigger_haptic(Haptic::Selection);
+                            crate::chats::state::set_default_acp_runtime(ui, rid.clone());
+                        }
+                    })
+                    .into_element()
                 })
                 .collect();
             view()
@@ -871,36 +879,38 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                 crate::backend_web::request_push_status();
             });
 
-            let mut status_trailing = view().flex_row().items_center().gap_2().flex_shrink_0();
-            status_trailing = status_trailing.child(status(display.label, display.tone));
-            if display.can_toggle {
-                status_trailing = status_trailing.child(
-                    mobile_inline_button(
-                        if is_enabled { "Disable" } else { "Enable" },
-                        if is_enabled {
-                            Variant::Secondary
-                        } else {
-                            Variant::Primary
-                        },
-                        move |_| {
-                            trigger_haptic(Haptic::Selection);
-                            if is_enabled {
-                                crate::backend_web::disable_web_push();
-                            } else {
+            let push_trailing: AnyElement = if display.can_toggle {
+                view()
+                    .flex_shrink_0()
+                    .opacity(if push_busy { 0.45 } else { 1.0 })
+                    .child(mobile_switch(
+                        move || is_enabled,
+                        "Push Notifications",
+                        move |next| {
+                            if push_busy {
+                                return;
+                            }
+                            if next {
                                 crate::backend_web::enable_web_push();
+                            } else {
+                                crate::backend_web::disable_web_push();
                             }
                         },
-                    )
-                    .disabled(move || push_busy),
-                );
-            }
+                    ))
+                    .into_element()
+            } else {
+                view()
+                    .flex_shrink_0()
+                    .child(status(display.label, display.tone))
+                    .into_element()
+            };
 
             let mut notif_rows: Vec<AnyElement> = vec![
                 view()
                     .w_full()
                     .min_h(px(50.))
                     .px_4()
-                    .py_2p5()
+                    .py_2()
                     .flex_row()
                     .items_center()
                     .justify_between()
@@ -927,57 +937,63 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                     .min_w(px(0.)),
                             ),
                     )
-                    .child(status_trailing)
+                    .child(push_trailing)
                     .into_element(),
             ];
 
             if is_enabled {
-                let mut test_trailing = view().flex_row().items_center().gap_2().flex_shrink_0();
-                if !push_test.is_empty() {
-                    test_trailing = test_trailing.child(status(push_test, Tone::Success));
-                }
-                test_trailing = test_trailing.child(
-                    mobile_inline_button("Send Test", Variant::Secondary, move |_| {
+                let mut test_row = press_target()
+                    .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                    .w_full()
+                    .min_h(px(50.))
+                    .px_4()
+                    .py_2p5()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .cursor_pointer()
+                    .active(|s| s.opacity(0.72).scale(0.99))
+                    .disabled(move || push_busy)
+                    .disabled_style(|s| s.opacity(0.42))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .child(
+                                icon_tinted(Icon::Zap, ACCENT)
+                                    .w(px(ROW_ICON_SIZE))
+                                    .h(px(ROW_ICON_SIZE))
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                text("Send Test Notification")
+                                    .text_size(px(MOBILE_BODY))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ACCENT)
+                                    .truncate()
+                                    .min_w(px(0.)),
+                            ),
+                    )
+                    .on_press(move |_: &()| {
+                        if push_busy {
+                            return;
+                        }
                         trigger_haptic(Haptic::Selection);
                         crate::backend_web::send_test_web_push();
-                    })
-                    .disabled(move || push_busy),
-                );
-                notif_rows.push(
-                    view()
-                        .w_full()
-                        .min_h(px(50.))
-                        .px_4()
-                        .py_2p5()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_3()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .overflow_hidden()
-                                .child(
-                                    icon_tinted(Icon::Zap, ACCENT)
-                                        .w(px(ROW_ICON_SIZE))
-                                        .h(px(ROW_ICON_SIZE))
-                                        .flex_shrink_0(),
-                                )
-                                .child(
-                                    text("Test Notification")
-                                        .text_size(px(MOBILE_BODY))
-                                        .text_color(TEXT)
-                                        .truncate()
-                                        .min_w(px(0.)),
-                                ),
-                        )
-                        .child(test_trailing)
-                        .into_element(),
-                );
+                    });
+                if !push_test.is_empty() {
+                    test_row = test_row.child(
+                        view()
+                            .flex_shrink_0()
+                            .child(status(push_test, Tone::Success)),
+                    );
+                }
+                notif_rows.push(test_row.into_element());
             }
 
             let mut section = view()
