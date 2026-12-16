@@ -1147,8 +1147,15 @@ fn verify_web_hashed_assets_and_chat_rpc(
         }
 
         // 6. Authenticated POST /api/rpc `chat.thread.create` + `chat.send` for both
-        //    GLOBAL_PROJECT_ID ("__global") and a real project ID.
-        for (label, scope_id) in [
+        //    GLOBAL_PROJECT_ID ("__global") and a real project ID, plus verify
+        //    standalone PWA safe-area CSS & non-blocking Web Push detection in index.html.
+        ensure!(
+            index_html.contains("canban-mobile-tab-bar")
+                && index_html.contains("isWebPushSupported")
+                && index_html.contains("getReadyServiceWorker"),
+            "index.html missing iOS standalone safe-area or bounded Web Push hooks"
+        );
+        for (label, project_id) in [
             ("global", GLOBAL_PROJECT_ID),
             ("project", real_project_id.as_str()),
         ] {
@@ -1158,7 +1165,7 @@ fn verify_web_hashed_assets_and_chat_rpc(
                 "chat.thread.create",
                 json!({
                     "title": format!("Web Gateway {label} chat {seed}"),
-                    "scope_id": scope_id,
+                    "project_id": project_id,
                 }),
             )
             .await?;

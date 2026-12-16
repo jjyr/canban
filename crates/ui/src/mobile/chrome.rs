@@ -779,6 +779,8 @@ pub(crate) fn mobile_tab_bar(
             (super::MobileTab::Settings, "Settings", Icon::Settings),
         ];
         view()
+            .app_class("canban-mobile-tab-bar")
+            .label("Mobile tab bar")
             .w_full()
             .h(px(58.))
             .flex_row()
@@ -1004,6 +1006,7 @@ pub(crate) fn mobile_sheet(
         .flex_shrink_0()
         .relative()
         .app_class("canban-mobile-sheet-header")
+        .label("Mobile sheet header")
         .min_h(px(56.))
         .px_4()
         .pt_3()
@@ -1094,6 +1097,7 @@ pub(crate) fn mobile_sheet(
         .flex_col()
         .justify_end()
         .app_class("canban-mobile-sheet-backdrop")
+        .label("Mobile sheet backdrop")
         .bg(modal_scrim())
         .on_press(move |_: &PressEvent| on_backdrop())
         .child(
@@ -1101,6 +1105,7 @@ pub(crate) fn mobile_sheet(
                 .w_full()
                 .flex_col()
                 .app_class("canban-mobile-sheet")
+                .label("Mobile sheet")
                 .h(px(if medium_default { 460. } else { 680. }))
                 .max_h(Percentage(0.94))
                 .min_h(px(0.))
@@ -1118,6 +1123,7 @@ pub(crate) fn mobile_sheet(
                         .items_center()
                         .flex_shrink_0()
                         .app_class("canban-mobile-sheet-header")
+                        .label("Mobile sheet header")
                         .child(
                             view()
                                 .w(px(36.))

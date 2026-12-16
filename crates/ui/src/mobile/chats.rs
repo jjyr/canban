@@ -919,7 +919,7 @@ fn seed_empty_thread_cache(ui: Ui, thread_id: &str) {
     }
 }
 
-pub(crate) fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) {
+fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) {
     let normalized_project = chat_state::normalize_conversation_scope(&project_id);
     if chat_state::is_creating_conversation_untracked(ui, &normalized_project) {
         return;
@@ -2287,11 +2287,13 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
             .map(|a| a.state)
             .or_else(|| thread.and_then(|t| t.active_acp_state));
 
+        let hosts = ui.hosts.get();
+        let operating_host = chat_state::operating_host_id(&hosts, s);
         let open_actions: Vec<PendingAction> = s
             .pending_actions
             .iter()
             .filter(|a| {
-                chat_state::is_visible_pending_action(s, a)
+                chat_state::is_visible_pending_action_for_host(s, &operating_host, a)
                     && (is_main
                         || a.thread_id == thread_id
                         || card_id.as_deref().is_some_and(|cid| {
@@ -4520,6 +4522,8 @@ fn thread_view_inner(
                 #[cfg(target_arch = "wasm32")]
                 let attach_btn: Option<View> = None;
                 view()
+                    .app_class("canban-mobile-bottom-safe")
+                    .label("Chat composer")
                     .w_full()
                     .flex_shrink_0()
                     .px_3()

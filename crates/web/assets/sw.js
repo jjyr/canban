@@ -60,6 +60,9 @@ self.addEventListener("fetch", (event) => {
       caches.open(SHELL_CACHE).then((cache) =>
         cache.match(req).then((cached) => {
           if (cached) {
+            if (url.pathname.startsWith("/assets/")) {
+              return cached;
+            }
             const etag = cached.headers.get("ETag");
             const revalidate = fetch(req.url, {
               headers: etag ? { "If-None-Match": etag } : undefined,

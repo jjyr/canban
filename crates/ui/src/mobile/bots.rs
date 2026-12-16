@@ -174,6 +174,7 @@ fn badges_for_bot(s: &Snapshot, bot_id: &str) -> Vec<BotChannelBadge> {
 
 fn nested_threads_for_bot(
     s: &Snapshot,
+    operating_host: &str,
     bot_id: &str,
     primary_thread_id: &str,
 ) -> Vec<NestedExternalThreadRow> {
@@ -210,7 +211,10 @@ fn nested_threads_for_bot(
             let needs_you = s
                 .pending_actions
                 .iter()
-                .filter(|a| chat_state::is_visible_pending_action(s, a) && a.thread_id == t.id)
+                .filter(|a| {
+                    chat_state::is_visible_pending_action_for_host(s, operating_host, a)
+                        && a.thread_id == t.id
+                })
                 .count();
             NestedExternalThreadRow {
                 thread_id: t.id.clone(),
@@ -243,7 +247,7 @@ pub(crate) fn build_bots_list(
     } else {
         runtimes.default_acp_agent.clone()
     };
-    let total_open_actions = crate::chats::needs_you_count(s);
+    let total_open_actions = chat_state::needs_you_count_for_host(s, operating_host);
 
     // Collect bots: deduplicate main bot (preferring operating_host) and sort builtin first, then by name.
     let main_bot = s
@@ -345,7 +349,7 @@ pub(crate) fn build_bots_list(
             s.pending_actions
                 .iter()
                 .filter(|a| {
-                    chat_state::is_visible_pending_action(s, a)
+                    chat_state::is_visible_pending_action_for_host(s, operating_host, a)
                         && (a.thread_id == thread_id
                             || a.bot_id
                                 .as_deref()
@@ -355,7 +359,7 @@ pub(crate) fn build_bots_list(
         };
 
         let badges = badges_for_bot(s, &bot_id);
-        let mut nested_threads = nested_threads_for_bot(s, &bot_id, &thread_id);
+        let mut nested_threads = nested_threads_for_bot(s, operating_host, &bot_id, &thread_id);
         let preview = primary_thread.and_then(|t| t.last_preview.clone());
 
         if search_active {

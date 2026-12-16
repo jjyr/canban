@@ -34,9 +34,29 @@
     position: fixed;
     top: var(--sat);
     right: var(--sar);
-    bottom: var(--sab);
+    bottom: 0;
     left: var(--sal);
     overflow: hidden;
+  }
+  #app [aria-label="Mobile tab bar"],
+  #app .canban-mobile-tab-bar {
+    height: calc(58px + var(--sab)) !important;
+    padding-bottom: var(--sab) !important;
+    transform: translateY(calc(-1 * var(--sab)));
+  }
+  #app [aria-label="Chat composer"],
+  #app .canban-mobile-bottom-safe {
+    padding-bottom: calc(10px + var(--sab)) !important;
+  }
+  body.kb-open #app [aria-label="Mobile tab bar"],
+  body.kb-open #app .canban-mobile-tab-bar {
+    height: 58px !important;
+    padding-bottom: 0px !important;
+    transform: none;
+  }
+  body.kb-open #app [aria-label="Chat composer"],
+  body.kb-open #app .canban-mobile-bottom-safe {
+    padding-bottom: 10px !important;
   }
   #app.kb-transition {
     transition: bottom 180ms cubic-bezier(.2, .8, .2, 1);
@@ -44,9 +64,11 @@
   #app .nsh-scroll {
     contain: layout style;
   }
+  [aria-label="Mobile sheet header"],
   .canban-mobile-sheet-header {
     touch-action: none;
   }
+  [aria-label="Mobile sheet"] .nsh-scroll,
   .canban-mobile-sheet .nsh-scroll {
     overscroll-behavior-y: contain;
   }
@@ -209,9 +231,14 @@
   });
 
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("/sw.js").catch((err) => {
-      logBoot(`sw register skipped: ${err?.message ?? err}`);
-    });
+    navigator.serviceWorker
+      .register("/sw.js")
+      .then(() => {
+        if (activePlayer) queryPushStatus();
+      })
+      .catch((err) => {
+        logBoot(`sw register skipped: ${err?.message ?? err}`);
+      });
     navigator.serviceWorker.addEventListener("message", (event) => {
       const msg = event.data;
       if (msg && msg.type === "canban:navigate") {
@@ -235,6 +262,7 @@
     const kbOpen = kbHeight > 60 && notZoomed;
     if (kbOpen !== lastKbOpen) {
       lastKbOpen = kbOpen;
+      document.body.classList.toggle("kb-open", kbOpen);
       appEl.classList.add("kb-transition");
       if (kbTransitionTimer) clearTimeout(kbTransitionTimer);
       kbTransitionTimer = setTimeout(() => {
@@ -246,7 +274,7 @@
       ? Math.max(0, Math.round(window.innerWidth - (vv.offsetLeft + vv.width)))
       : 0;
     appEl.style.top = notZoomed && vv.offsetTop > 0 ? `${Math.round(vv.offsetTop)}px` : "var(--sat)";
-    appEl.style.bottom = kbOpen ? `${kbHeight}px` : "var(--sab)";
+    appEl.style.bottom = kbOpen ? `${kbHeight}px` : "0px";
     appEl.style.left = notZoomed && vv.offsetLeft > 0 ? `${Math.round(vv.offsetLeft)}px` : "var(--sal)";
     appEl.style.right = rightOffset > 0 ? `${rightOffset}px` : "var(--sar)";
     if (window.scrollY !== 0 || window.scrollX !== 0) {
@@ -300,19 +328,43 @@
     return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
   }
 
+  function isWebPushSupported() {
+    const hasPushManager =
+      "PushManager" in window ||
+      ("ServiceWorkerRegistration" in window && "pushManager" in ServiceWorkerRegistration.prototype);
+    return "serviceWorker" in navigator && hasPushManager && "Notification" in window;
+  }
+
+  async function getReadyServiceWorker(timeoutMs) {
+    if (!("serviceWorker" in navigator)) return null;
+    try {
+      const existing = await navigator.serviceWorker.getRegistration();
+      if (existing && existing.active) return existing;
+      if (!existing) {
+        await navigator.serviceWorker.register("/sw.js").catch(() => {});
+      }
+      if (!timeoutMs || timeoutMs <= 0) {
+        return await navigator.serviceWorker.ready;
+      }
+      return await Promise.race([
+        navigator.serviceWorker.ready,
+        new Promise((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+      ]);
+    } catch {
+      return null;
+    }
+  }
+
   async function queryPushStatus() {
-    const supported =
-      "serviceWorker" in navigator &&
-      "PushManager" in window &&
-      "Notification" in window;
+    const supported = isWebPushSupported();
     const permission = "Notification" in window ? Notification.permission : "unsupported";
     const standalone = isStandalone();
     let subscribed = false;
     let endpoint = null;
     if (supported) {
       try {
-        const reg = await navigator.serviceWorker.ready;
-        const sub = await reg.pushManager.getSubscription();
+        const reg = await getReadyServiceWorker(1200);
+        const sub = reg && reg.pushManager ? await reg.pushManager.getSubscription() : null;
         if (sub) {
           subscribed = true;
           endpoint = sub.endpoint;
@@ -336,10 +388,7 @@
         activePlayer.hostEvent("canban:push:subscribed", payload);
       }
     };
-    const supported =
-      "serviceWorker" in navigator &&
-      "PushManager" in window &&
-      "Notification" in window;
+    const supported = isWebPushSupported();
     if (!supported) {
       emit({ ok: false, endpoint: null, p256dh: null, auth: null, error: "Web Push is not supported in this browser" });
       return;
@@ -355,7 +404,11 @@
         emit({ ok: false, endpoint: null, p256dh: null, auth: null, error: "Notification permission " + perm });
         return;
       }
-      const reg = await navigator.serviceWorker.ready;
+      const reg = await getReadyServiceWorker(5000);
+      if (!reg || !reg.pushManager) {
+        emit({ ok: false, endpoint: null, p256dh: null, auth: null, error: "Service worker is not ready" });
+        return;
+      }
       const expectedKey = urlBase64ToUint8Array(vapidKey);
       let sub = await reg.pushManager.getSubscription();
       if (sub) {

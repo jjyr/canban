@@ -644,58 +644,11 @@ fn render_sheet_modal(ui: Ui, state: MobileState, active: MobileSheet) -> AnyEle
     chrome::mobile_sheet(title, medium_default, close_cb, body).into_element()
 }
 
-fn gallery_root_header(
-    ui: Ui,
-    state: MobileState,
-    nav_model: Memo<RootNavModel>,
-) -> impl IntoElement {
+fn gallery_root_header(state: MobileState, nav_model: Memo<RootNavModel>) -> impl IntoElement {
     dynamic(move || {
         let m = nav_model.get();
         let right: AnyElement = match m.tab {
-            MobileTab::Chats => {
-                let creating_general =
-                    computed(move || ui.is_creating_conversation(canban_types::GLOBAL_PROJECT_ID));
-                press_target()
-                    .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
-                    .w(px(44.))
-                    .h(px(44.))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .items_center()
-                    .justify_center()
-                    .active(|s| s.opacity(0.72).scale(0.94))
-                    .disabled(move || creating_general.get())
-                    .disabled_style(|s| s.opacity(0.55))
-                    .accessibility_label(Some(SharedString::from("New conversation")))
-                    .child(
-                        view()
-                            .w(px(34.))
-                            .h(px(34.))
-                            .rounded_full()
-                            .bg(ACCENT_FILL)
-                            .items_center()
-                            .justify_center()
-                            .pointer_events(PointerEvents::None)
-                            .child(dynamic(move || {
-                                if creating_general.get() {
-                                    loading_spinner(15., ON_ACCENT).into_element()
-                                } else {
-                                    icon_tinted(Icon::Plus, ON_ACCENT)
-                                        .w(px(17.))
-                                        .h(px(17.))
-                                        .into_element()
-                                }
-                            })),
-                    )
-                    .on_press(move |_: &()| {
-                        chats::create_and_open_conversation(
-                            ui,
-                            state,
-                            canban_types::GLOBAL_PROJECT_ID.to_owned(),
-                        );
-                    })
-                    .into_element()
-            }
+            MobileTab::Chats => view().into_element(),
             MobileTab::Board => {
                 let pid = m.active_project_id.clone();
                 let has_proj = !pid.is_empty();
@@ -846,19 +799,7 @@ fn ios_tab_right_items(
     tab: MobileTab,
 ) -> Vec<HeaderItem> {
     match tab {
-        MobileTab::Chats => vec![
-            HeaderItem::symbol("plus")
-                .key("chats-new-conversation")
-                .label("New conversation")
-                .disabled(ui.is_creating_conversation(canban_types::GLOBAL_PROJECT_ID))
-                .on_press(move || {
-                    chats::create_and_open_conversation(
-                        ui,
-                        state,
-                        canban_types::GLOBAL_PROJECT_ID.to_owned(),
-                    );
-                }),
-        ],
+        MobileTab::Chats => Vec::new(),
         MobileTab::Board => {
             let m = root_nav_model.get();
             let active_pid = m.active_project_id;
@@ -1128,7 +1069,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             .header_style_with(|s| s.text_color(TEXT).tint_color(ACCENT))
             .title(move || root_title(&root_nav_model.get()))
             .header_back_title(move || root_back_title(root_nav_model.get().tab))
-            .header(gallery_root_header(ui, state, root_nav_model))
+            .header(gallery_root_header(state, root_nav_model))
             .child(root_body);
 
         let stack = nav_stack().child(root_page).child(each(

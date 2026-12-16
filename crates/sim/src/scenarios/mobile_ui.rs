@@ -1664,15 +1664,20 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
     let mut mounted = Mounted::default();
     mounted.pump(&mut core, &clock);
 
-    // 1. Top-bar `+` ("New conversation") button must be rendered on MobileTab::Chats.
+    // 1. Inline `GENERAL` `+` ("New General conversation") button must be rendered on MobileTab::Chats
+    //    (and no redundant top-bar "New conversation" button).
     ensure!(
-        mounted.node("New conversation").is_some(),
-        "MobileTab::Chats top bar must render 'New conversation' (+) button"
+        mounted.node("New conversation").is_none(),
+        "MobileTab::Chats top bar must not render a redundant 'New conversation' button"
+    );
+    ensure!(
+        mounted.node("New General conversation").is_some(),
+        "MobileTab::Chats must render inline 'New General conversation' (+) button"
     );
 
     // 2. Tap `+`, switch to Board mid-RPC, then resolve `chat.thread.create`:
     //    must navigate to MobileRoute::Chat { thread_id } on MobileTab::Chats (not Board).
-    mounted.press(&mut core, &clock, "New conversation")?;
+    mounted.press(&mut core, &clock, "New General conversation")?;
     let call = driver
         .inner
         .lock()
@@ -1744,7 +1749,7 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
     mounted.press(&mut core, &clock, NEW_CONV_POP)?;
 
     // 3. Missing `thread.id` in response must surface an error instead of failing silently.
-    mounted.press(&mut core, &clock, "New conversation")?;
+    mounted.press(&mut core, &clock, "New General conversation")?;
     let call_missing = driver
         .inner
         .lock()
@@ -1769,7 +1774,7 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
     }
 
     // 4. RPC error must surface in operation_error without navigating.
-    mounted.press(&mut core, &clock, "New conversation")?;
+    mounted.press(&mut core, &clock, "New General conversation")?;
     let call_err = driver
         .inner
         .lock()

@@ -9076,10 +9076,18 @@ class Player {
       modal,
       () => {
         if (modal._leaving || modal._entering) return null;
-        const sheet = modal.querySelector(".canban-mobile-sheet");
+        const sheet =
+          modal.querySelector('[aria-label="Mobile sheet"], .canban-mobile-sheet') ||
+          modal.firstElementChild?.firstElementChild;
         if (!sheet) return null;
-        const backdrop = modal.querySelector(".canban-mobile-sheet-backdrop");
-        return { sheet, backdrop, headerSelector: ".canban-mobile-sheet-header" };
+        const backdrop =
+          modal.querySelector('[aria-label="Mobile sheet backdrop"], .canban-mobile-sheet-backdrop') ||
+          sheet.parentElement;
+        return {
+          sheet,
+          backdrop,
+          headerSelector: '[aria-label="Mobile sheet header"], .canban-mobile-sheet-header',
+        };
       },
       () => {
         if (modal._leaving) return;
@@ -9106,15 +9114,18 @@ class Player {
     };
 
     const isInDragHeader = (target, sheet, headerSelector, clientY) => {
-      if (headerSelector && target instanceof Element && target.closest(headerSelector)) {
+      const el = target instanceof Element ? target : target?.parentElement ?? null;
+      if (headerSelector && el && el.closest(headerSelector)) {
         return true;
       }
       const rect = sheet.getBoundingClientRect();
       return clientY - rect.top <= 56;
     };
 
-    const isExcludedControl = (target) =>
-      target instanceof Element && !!target.closest('input[type="range"], [data-no-sheet-drag]');
+    const isExcludedControl = (target) => {
+      const el = target instanceof Element ? target : target?.parentElement ?? null;
+      return !!el && !!el.closest('input[type="range"], [data-no-sheet-drag]');
+    };
 
     let active = null;
     let dismissing = false;
