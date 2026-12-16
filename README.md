@@ -123,6 +123,8 @@ canban web pair
 git clone https://github.com/jjyr/canban.git && cd canban
 
 # Build and install Canban
+
+[![Spark](https://spark.entire.vc/badges/jjyr-canban/spark.svg?style=flat&theme=orange&metric=none)](https://spark.entire.vc/tools/jjyr-canban?utm_source=github&utm_medium=readme&utm_campaign=badge&utm_content=flat-orange-none)
 mise run install-app
 
 # Run an isolated local development instance (and stop it cleanly)
