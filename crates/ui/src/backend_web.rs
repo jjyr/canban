@@ -83,6 +83,10 @@ pub struct WebPushStatus {
     pub endpoint: Option<String>,
     #[serde(default)]
     pub standalone: bool,
+    #[serde(default)]
+    pub secure_context: bool,
+    #[serde(default)]
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1208,6 +1212,9 @@ pub fn on_foreground() {
         host_post("canban:ws:connect", json!({ "path": "/api/events" }));
     } else {
         flush_chat_outbox();
+    }
+    if STATE.with(|s| s.borrow().push_installed) {
+        request_push_status();
     }
 }
 

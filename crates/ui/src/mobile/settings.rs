@@ -3,8 +3,6 @@
 //! pushed `HostDetail` page, Offline Sync Queue sheet, and Host Diagnostics sheet.
 #[cfg(not(target_arch = "wasm32"))]
 use super::chrome::confirm_destructive;
-#[cfg(target_arch = "wasm32")]
-use super::chrome::hairline_divider;
 use super::{
     MobileSheet, MobileState,
     chrome::{
@@ -21,6 +19,79 @@ use canban_ui_kit::{tokens::*, *};
 use nsh_base::nav_page;
 use nsh_core::{Haptic, element::rgb, prelude::*};
 use serde_json::json;
+
+const ROW_ICON_SIZE: f32 = 17.0;
+/// `px_4()` (16px) + `ROW_ICON_SIZE` (17px) + `gap_3()` (12px) = 45px text start.
+const ICON_ROW_DIVIDER_INSET: f32 = 45.0;
+const TEXT_ROW_DIVIDER_INSET: f32 = 16.0;
+
+/// Resolved presentation for the Web Push Notifications status row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushStatusDisplay {
+    pub label: String,
+    pub tone: Tone,
+    pub is_enabled: bool,
+    pub can_toggle: bool,
+}
+
+/// Maps Web Push capability/permission/subscription fields into a concise badge label,
+/// semantic tone, and toggle eligibility for Mobile Settings.
+pub fn resolve_push_status_display(
+    supported: bool,
+    permission: &str,
+    subscribed: bool,
+    reason: &str,
+) -> PushStatusDisplay {
+    let is_denied = permission.eq_ignore_ascii_case("denied");
+    let is_enabled = supported && subscribed && permission.eq_ignore_ascii_case("granted");
+    let can_toggle = supported && !is_denied;
+    let trimmed_reason = reason.trim();
+
+    let (label, tone) = if !supported {
+        if !trimmed_reason.is_empty() {
+            (trimmed_reason.to_owned(), Tone::Neutral)
+        } else {
+            ("Unavailable".to_owned(), Tone::Neutral)
+        }
+    } else if is_denied {
+        ("Denied".to_owned(), Tone::Danger)
+    } else if is_enabled {
+        ("Enabled".to_owned(), Tone::Success)
+    } else {
+        ("Off".to_owned(), Tone::Neutral)
+    };
+
+    PushStatusDisplay {
+        label,
+        tone,
+        is_enabled,
+        can_toggle,
+    }
+}
+
+fn section_action_button(label: &'static str, on_press: impl Fn(&()) + 'static) -> AnyElement {
+    press_target()
+        .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+        .min_h(px(44.))
+        .min_w(px(44.))
+        .px_2p5()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .active(|s| s.opacity(0.65).scale(0.96))
+        .child(
+            text(label)
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ACCENT),
+        )
+        .on_press(move |ev: &()| {
+            trigger_haptic(Haptic::Selection);
+            on_press(ev);
+        })
+        .into_element()
+}
 
 fn sync_items_for_ui(ui: Ui) -> Vec<SyncItemView> {
     if !crate::backend::is_connected() {
@@ -131,11 +202,15 @@ fn host_error_detail(host: &HostSummary) -> Option<(String, bool)> {
     }
 }
 
-fn key_value_row(title: &'static str, value: impl Into<SharedString>) -> AnyElement {
+fn key_value_row_padded(
+    title: &'static str,
+    value: impl Into<SharedString>,
+    horizontal_pad: f32,
+) -> AnyElement {
     view()
         .w_full()
-        .min_h(px(48.))
-        .px_4()
+        .min_h(px(50.))
+        .px(px(horizontal_pad))
         .py_2p5()
         .flex_row()
         .items_center()
@@ -143,18 +218,28 @@ fn key_value_row(title: &'static str, value: impl Into<SharedString>) -> AnyElem
         .gap_3()
         .child(
             text(title)
-                .text_size(px(15.5))
+                .text_size(px(MOBILE_BODY))
                 .text_color(TEXT)
                 .flex_shrink_0(),
         )
         .child(
             text(value.into())
-                .text_size(px(14.5))
+                .text_size(px(MOBILE_SUBHEAD))
                 .text_color(MUTED)
+                .text_right()
                 .truncate()
+                .flex_1()
                 .min_w(px(0.)),
         )
         .into_element()
+}
+
+fn key_value_row(title: &'static str, value: impl Into<SharedString>) -> AnyElement {
+    key_value_row_padded(title, value, 16.0)
+}
+
+fn sheet_key_value_row(title: &'static str, value: impl Into<SharedString>) -> AnyElement {
+    key_value_row_padded(title, value, 4.0)
 }
 
 fn current_theme_name(ui: Ui) -> String {
@@ -192,7 +277,6 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         }),
         set_timeout(std::time::Duration::from_millis(48), move || {
             let _ = hydrate_stage.try_set(2);
-            crate::backend_web::request_push_status();
             let loaded = ui
                 .chats
                 .acp_runtimes
@@ -202,6 +286,12 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             }
         }),
     ]);
+    #[cfg(target_arch = "wasm32")]
+    effect(move || {
+        if state.tab.get() == super::MobileTab::Settings && hydrate_stage.get() >= 2 {
+            crate::backend_web::request_push_status();
+        }
+    });
 
     let hosts_memo = computed(move || mobile_hosts(ui));
     let theme_name_memo = computed(move || current_theme_name(ui));
@@ -309,7 +399,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
 
                 press_target()
                     .w_full()
-                    .min_h(px(58.))
+                    .min_h(px(56.))
                     .px_4()
                     .py_2p5()
                     .flex_row()
@@ -327,8 +417,8 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                             .min_w(px(0.))
                             .child(
                                 icon_tinted(Icon::Server, badge_fg)
-                                    .w(px(18.))
-                                    .h(px(18.))
+                                    .w(px(ROW_ICON_SIZE))
+                                    .h(px(ROW_ICON_SIZE))
                                     .flex_shrink_0(),
                             )
                             .child(
@@ -339,7 +429,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                     .gap_0p5()
                                     .child(
                                         text(host.name)
-                                            .text_size(px(16.))
+                                            .text_size(px(MOBILE_BODY))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(TEXT)
                                             .truncate()
@@ -371,12 +461,20 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     .gap_3()
                     .cursor_pointer()
                     .active(|s| s.opacity(0.72))
-                    .child(icon_tinted(Icon::Plus, ACCENT).w(px(18.)).h(px(18.)))
+                    .child(
+                        icon_tinted(Icon::Plus, ACCENT)
+                            .w(px(ROW_ICON_SIZE))
+                            .h(px(ROW_ICON_SIZE))
+                            .flex_shrink_0(),
+                    )
                     .child(
                         text("Pair Machine")
-                            .text_size(px(15.5))
+                            .text_size(px(MOBILE_BODY))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(ACCENT),
+                            .text_color(ACCENT)
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate(),
                     )
                     .on_press(move |_: &()| {
                         trigger_haptic(Haptic::Selection);
@@ -410,12 +508,18 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                 .gap_3()
                                 .flex_1()
                                 .min_w(px(0.))
-                                .child(icon_tinted(Icon::Refresh, ACCENT).w(px(17.)).h(px(17.)))
+                                .child(
+                                    icon_tinted(Icon::Refresh, ACCENT)
+                                        .w(px(ROW_ICON_SIZE))
+                                        .h(px(ROW_ICON_SIZE))
+                                        .flex_shrink_0(),
+                                )
                                 .child(
                                     text("Discover on Tailnet")
-                                        .text_size(px(15.5))
+                                        .text_size(px(MOBILE_BODY))
                                         .text_color(TEXT)
-                                        .truncate(),
+                                        .truncate()
+                                        .min_w(px(0.)),
                                 ),
                         )
                         .child(
@@ -443,7 +547,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         view()
             .w_full()
             .child(view().px_4().child(section_header("HOSTS", None)))
-            .child(hairline_list_inset(host_rows, 44.0))
+            .child(hairline_list_inset(host_rows, ICON_ROW_DIVIDER_INSET))
             .into_element()
     });
 
@@ -455,26 +559,9 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             } else {
                 rt_state.runtimes
             };
-            let refresh_btn = press_target()
-                .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
-                .min_h(px(44.))
-                .min_w(px(44.))
-                .px_2p5()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .active(|s| s.opacity(0.65).scale(0.96))
-                .child(
-                    text("Refresh")
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ACCENT),
-                )
-                .on_press(move |_: &()| {
-                    trigger_haptic(Haptic::Selection);
-                    crate::chats::state::refresh_acp_runtimes(ui);
-                })
-                .into_element();
+            let refresh_btn = section_action_button("Refresh", move |_| {
+                crate::chats::state::refresh_acp_runtimes(ui);
+            });
             let rt_rows: Vec<AnyElement> = entries
                 .into_iter()
                 .map(|rt| {
@@ -531,36 +618,45 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     }
                     view()
                         .w_full()
-                        .min_h(px(54.))
+                        .min_h(px(56.))
                         .px_4()
                         .py_2p5()
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap_3()
                         .child(
                             view()
                                 .flex_row()
                                 .items_center()
-                                .gap_2p5()
+                                .gap_3()
                                 .flex_1()
                                 .min_w(px(0.))
                                 .child(
                                     icon_tinted(icon_kind, if rt.installed { TEXT } else { MUTED })
-                                        .w(px(17.))
-                                        .h(px(17.))
+                                        .w(px(ROW_ICON_SIZE))
+                                        .h(px(ROW_ICON_SIZE))
                                         .flex_shrink_0(),
                                 )
                                 .child(
                                     view()
                                         .flex_1()
                                         .min_w(px(0.))
+                                        .overflow_hidden()
                                         .gap_0p5()
-                                        .child(mobile_title(title).truncate())
+                                        .child(
+                                            text(title)
+                                                .text_size(px(MOBILE_BODY))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(TEXT)
+                                                .truncate()
+                                                .min_w(px(0.)),
+                                        )
                                         .child(
                                             mobile_footnote(subtitle)
                                                 .font_family(MONO_FONT)
-                                                .truncate(),
+                                                .truncate()
+                                                .min_w(px(0.)),
                                         ),
                                 ),
                         )
@@ -575,7 +671,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         .px_4()
                         .child(section_header("ACP RUNTIMES", Some(refresh_btn))),
                 )
-                .child(hairline_list_inset(rt_rows, 44.0))
+                .child(hairline_list_inset(rt_rows, ICON_ROW_DIVIDER_INSET))
         })
     };
 
@@ -590,20 +686,35 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             .items_center()
             .justify_between()
             .gap_3()
+            .cursor_pointer()
             .active(|s| s.opacity(0.72))
             .child(
                 view()
                     .flex_row()
                     .items_center()
                     .gap_3()
-                    .child(icon_tinted(Icon::Theme, ACCENT).w(px(17.)).h(px(17.)))
-                    .child(text("Theme").text_size(px(15.5)).text_color(TEXT)),
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(
+                        icon_tinted(Icon::Theme, ACCENT)
+                            .w(px(ROW_ICON_SIZE))
+                            .h(px(ROW_ICON_SIZE))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        text("Theme")
+                            .text_size(px(MOBILE_BODY))
+                            .text_color(TEXT)
+                            .truncate()
+                            .min_w(px(0.)),
+                    ),
             )
             .child(
                 view()
                     .flex_row()
                     .items_center()
                     .gap_2()
+                    .flex_shrink_0()
                     .child(mobile_footnote(theme_name))
                     .child(disclosure_chevron()),
             )
@@ -632,12 +743,18 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     .gap_3()
                     .flex_1()
                     .min_w(px(0.))
-                    .child(icon_tinted(Icon::Clock, ACCENT).w(px(17.)).h(px(17.)))
+                    .child(
+                        icon_tinted(Icon::Clock, ACCENT)
+                            .w(px(ROW_ICON_SIZE))
+                            .h(px(ROW_ICON_SIZE))
+                            .flex_shrink_0(),
+                    )
                     .child(
                         text("Schedules")
-                            .text_size(px(15.5))
+                            .text_size(px(MOBILE_BODY))
                             .text_color(TEXT)
-                            .truncate(),
+                            .truncate()
+                            .min_w(px(0.)),
                     ),
             )
             .child(
@@ -647,7 +764,8 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     .gap_2()
                     .flex_shrink_0()
                     .children(
-                        (schedule_count > 0).then(|| mobile_footnote(schedule_count.to_string())),
+                        (schedule_count > 0)
+                            .then(|| mobile_footnote(schedule_count.to_string()).tabular_nums()),
                     )
                     .child(disclosure_chevron()),
             )
@@ -681,12 +799,18 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     .gap_3()
                     .flex_1()
                     .min_w(px(0.))
-                    .child(icon_tinted(Icon::Inbox, ACCENT).w(px(17.)).h(px(17.)))
+                    .child(
+                        icon_tinted(Icon::Inbox, ACCENT)
+                            .w(px(ROW_ICON_SIZE))
+                            .h(px(ROW_ICON_SIZE))
+                            .flex_shrink_0(),
+                    )
                     .child(
                         text("Channels")
-                            .text_size(px(15.5))
+                            .text_size(px(MOBILE_BODY))
                             .text_color(TEXT)
-                            .truncate(),
+                            .truncate()
+                            .min_w(px(0.)),
                     ),
             )
             .child(
@@ -723,7 +847,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         view()
             .w_full()
             .child(view().px_4().child(section_header("PREFERENCES", None)))
-            .child(hairline_list_inset(pref_rows, 44.0))
+            .child(hairline_list_inset(pref_rows, ICON_ROW_DIVIDER_INSET))
     });
 
     #[cfg(target_arch = "wasm32")]
@@ -734,26 +858,22 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             let push_err = crate::backend_web::push_error();
             let push_test = crate::backend_web::push_test_status();
 
-            let is_denied = push.permission.eq_ignore_ascii_case("denied");
-            let is_enabled = push.supported
-                && push.subscribed
-                && push.permission.eq_ignore_ascii_case("granted");
-            let can_toggle = push.supported && !is_denied;
+            let display = resolve_push_status_display(
+                push.supported,
+                &push.permission,
+                push.subscribed,
+                &push.reason,
+            );
+            let is_enabled = display.is_enabled;
+            let (_, status_fg) = tone_colors(display.tone);
 
-            let (status_label, status_tone) = if !push.supported {
-                ("Unavailable", Tone::Neutral)
-            } else if is_denied {
-                ("Denied", Tone::Danger)
-            } else if is_enabled {
-                ("Enabled", Tone::Success)
-            } else {
-                ("Off", Tone::Neutral)
-            };
-            let (_, status_fg) = tone_colors(status_tone);
+            let push_refresh_btn = section_action_button("Refresh", move |_| {
+                crate::backend_web::request_push_status();
+            });
 
             let mut status_trailing = view().flex_row().items_center().gap_2().flex_shrink_0();
-            status_trailing = status_trailing.child(status(status_label, status_tone));
-            if can_toggle {
+            status_trailing = status_trailing.child(status(display.label, display.tone));
+            if display.can_toggle {
                 status_trailing = status_trailing.child(
                     mobile_inline_button(
                         if is_enabled { "Disable" } else { "Enable" },
@@ -792,17 +912,19 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                             .gap_3()
                             .flex_1()
                             .min_w(px(0.))
+                            .overflow_hidden()
                             .child(
                                 icon_tinted(Icon::Inbox, status_fg)
-                                    .w(px(17.))
-                                    .h(px(17.))
+                                    .w(px(ROW_ICON_SIZE))
+                                    .h(px(ROW_ICON_SIZE))
                                     .flex_shrink_0(),
                             )
                             .child(
                                 text("Push Notifications")
-                                    .text_size(px(15.5))
+                                    .text_size(px(MOBILE_BODY))
                                     .text_color(TEXT)
-                                    .truncate(),
+                                    .truncate()
+                                    .min_w(px(0.)),
                             ),
                     )
                     .child(status_trailing)
@@ -832,40 +954,44 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         .justify_between()
                         .gap_3()
                         .child(
-                            text("Test Notification")
-                                .text_size(px(15.5))
-                                .text_color(TEXT)
-                                .truncate(),
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_3()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .child(
+                                    icon_tinted(Icon::Zap, ACCENT)
+                                        .w(px(ROW_ICON_SIZE))
+                                        .h(px(ROW_ICON_SIZE))
+                                        .flex_shrink_0(),
+                                )
+                                .child(
+                                    text("Test Notification")
+                                        .text_size(px(MOBILE_BODY))
+                                        .text_color(TEXT)
+                                        .truncate()
+                                        .min_w(px(0.)),
+                                ),
                         )
                         .child(test_trailing)
                         .into_element(),
                 );
             }
 
-            if !push_err.is_empty() {
-                notif_rows.push(
-                    view()
-                        .w_full()
-                        .min_h(px(40.))
-                        .px_4()
-                        .py_2()
-                        .flex_row()
-                        .items_center()
-                        .child(
-                            text(push_err)
-                                .text_size(px(13.))
-                                .text_color(DANGER)
-                                .w_full()
-                                .min_w(px(0.)),
-                        )
-                        .into_element(),
-                );
-            }
-
-            view()
+            let mut section = view()
                 .w_full()
-                .child(view().px_4().child(section_header("NOTIFICATIONS", None)))
-                .child(hairline_list_inset(notif_rows, 44.0))
+                .child(
+                    view()
+                        .px_4()
+                        .child(section_header("NOTIFICATIONS", Some(push_refresh_btn))),
+                )
+                .child(hairline_list_inset(notif_rows, ICON_ROW_DIVIDER_INSET));
+            if !push_err.is_empty() {
+                section = section.child(view().px_4().pt_2().child(notice(push_err, Tone::Danger)));
+            }
+            section
         });
 
         let sign_out_row = press_target()
@@ -876,28 +1002,36 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             .py_2p5()
             .flex_row()
             .items_center()
-            .justify_between()
+            .gap_3()
             .cursor_pointer()
             .active(|s| s.opacity(0.72).scale(0.99))
             .child(
+                icon_tinted(Icon::Close, DANGER)
+                    .w(px(ROW_ICON_SIZE))
+                    .h(px(ROW_ICON_SIZE))
+                    .flex_shrink_0(),
+            )
+            .child(
                 text("Sign Out")
-                    .text_size(px(15.5))
+                    .text_size(px(MOBILE_BODY))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(DANGER),
+                    .text_color(DANGER)
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate(),
             )
             .on_press(move |_: &()| {
                 trigger_haptic(Haptic::Selection);
                 ui.spawn(async move {
                     let _ = crate::backend_web::auth_logout().await;
                 });
-            });
+            })
+            .into_element();
 
         let account_section = view()
             .w_full()
             .child(view().px_4().child(section_header("ACCOUNT", None)))
-            .child(hairline_divider())
-            .child(sign_out_row)
-            .child(hairline_divider());
+            .child(hairline_list(vec![sign_out_row]));
 
         view()
             .w_full()
@@ -943,12 +1077,18 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     .gap_3()
                     .flex_1()
                     .min_w(px(0.))
-                    .child(icon_tinted(Icon::Refresh, sync_fg).w(px(17.)).h(px(17.)))
+                    .child(
+                        icon_tinted(Icon::Refresh, sync_fg)
+                            .w(px(ROW_ICON_SIZE))
+                            .h(px(ROW_ICON_SIZE))
+                            .flex_shrink_0(),
+                    )
                     .child(
                         text("Offline Sync Queue")
-                            .text_size(px(15.5))
+                            .text_size(px(MOBILE_BODY))
                             .text_color(TEXT)
-                            .truncate(),
+                            .truncate()
+                            .min_w(px(0.)),
                     ),
             )
             .child(
@@ -993,11 +1133,17 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         .child(prefs_section)
         .child(sync_section);
 
+    let bottom_pad = if cfg!(target_arch = "wasm32") {
+        tab_scroll_bottom_pad().max(80.0)
+    } else {
+        tab_scroll_bottom_pad()
+    };
+
     scroll().size_full().bg(BACKGROUND).child(
         view()
             .w_full()
             .pt_2()
-            .pb(px(tab_scroll_bottom_pad()))
+            .pb(px(bottom_pad))
             .gap_6()
             .child(body),
     )
@@ -1026,22 +1172,26 @@ pub(crate) fn theme_picker_sheet_body(ui: Ui, state: MobileState) -> impl IntoEl
                 press_target()
                     .w_full()
                     .min_h(px(50.))
-                    .px_4()
+                    .px_1()
                     .py_2p5()
                     .flex_row()
                     .items_center()
                     .justify_between()
                     .gap_3()
+                    .cursor_pointer()
                     .active(|s| s.opacity(0.72))
                     .child(
                         view()
                             .flex_row()
                             .items_center()
                             .gap_3()
+                            .flex_1()
+                            .min_w(px(0.))
                             .child(
                                 view()
                                     .w(px(22.))
                                     .h(px(22.))
+                                    .flex_shrink_0()
                                     .rounded_full()
                                     .bg(bg_swatch)
                                     .border_1()
@@ -1060,12 +1210,17 @@ pub(crate) fn theme_picker_sheet_body(ui: Ui, state: MobileState) -> impl IntoEl
                                     } else {
                                         FontWeight::NORMAL
                                     })
-                                    .text_color(if is_sel { ACCENT } else { TEXT }),
+                                    .text_color(if is_sel { ACCENT } else { TEXT })
+                                    .truncate()
+                                    .min_w(px(0.)),
                             ),
                     )
-                    .children(
-                        is_sel.then(|| icon_tinted(Icon::Check, ACCENT).w(px(18.)).h(px(18.))),
-                    )
+                    .children(is_sel.then(|| {
+                        icon_tinted(Icon::Check, ACCENT)
+                            .w(px(18.))
+                            .h(px(18.))
+                            .flex_shrink_0()
+                    }))
                     .on_press(move |_: &()| {
                         trigger_haptic(Haptic::Selection);
                         if !crate::backend::is_connected() {
@@ -1081,7 +1236,8 @@ pub(crate) fn theme_picker_sheet_body(ui: Ui, state: MobileState) -> impl IntoEl
                     .into_element()
             })
             .collect();
-        hairline_list_inset(rows, 50.0)
+        // `px_1()` (4px) + swatch (22px) + `gap_3()` (12px) = 38px text start.
+        hairline_list_inset(rows, 38.0)
     })
 }
 
@@ -1186,33 +1342,45 @@ pub(crate) fn host_detail_page(ui: Ui, state: MobileState, host_id: String) -> i
 
                     let status_row = view()
                         .w_full()
-                        .min_h(px(48.))
-                        .px_4()
-                        .py_2p5()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(text("Status").text_size(px(MOBILE_BODY)).text_color(TEXT))
-                        .child(status_badge)
-                        .into_element();
-
-                    let address_row = view()
-                        .w_full()
-                        .min_h(px(48.))
+                        .min_h(px(50.))
                         .px_4()
                         .py_2p5()
                         .flex_row()
                         .items_center()
                         .justify_between()
                         .gap_3()
-                        .child(text("Address").text_size(px(MOBILE_BODY)).text_color(TEXT))
+                        .child(
+                            text("Status")
+                                .text_size(px(MOBILE_BODY))
+                                .text_color(TEXT)
+                                .flex_shrink_0(),
+                        )
+                        .child(view().flex_shrink_0().child(status_badge))
+                        .into_element();
+
+                    let address_row = view()
+                        .w_full()
+                        .min_h(px(50.))
+                        .px_4()
+                        .py_2p5()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            text("Address")
+                                .text_size(px(MOBILE_BODY))
+                                .text_color(TEXT)
+                                .flex_shrink_0(),
+                        )
                         .child(
                             text(host.endpoint_label.clone())
                                 .text_size(px(MOBILE_SUBHEAD))
                                 .font_family(MONO_FONT)
                                 .text_color(MUTED)
+                                .text_right()
                                 .truncate()
+                                .flex_1()
                                 .min_w(px(0.)),
                         )
                         .into_element();
@@ -1239,7 +1407,7 @@ pub(crate) fn host_detail_page(ui: Ui, state: MobileState, host_id: String) -> i
                         conn_rows.push(
                             view()
                                 .w_full()
-                                .min_h(px(48.))
+                                .min_h(px(50.))
                                 .px_4()
                                 .py_2p5()
                                 .flex_row()
@@ -1248,7 +1416,7 @@ pub(crate) fn host_detail_page(ui: Ui, state: MobileState, host_id: String) -> i
                                 .gap_3()
                                 .child(
                                     text("Host Key")
-                                        .text_size(px(15.5))
+                                        .text_size(px(MOBILE_BODY))
                                         .text_color(TEXT)
                                         .flex_shrink_0(),
                                 )
@@ -1257,7 +1425,9 @@ pub(crate) fn host_detail_page(ui: Ui, state: MobileState, host_id: String) -> i
                                         .text_size(px(13.5))
                                         .font_family(MONO_FONT)
                                         .text_color(MUTED)
+                                        .text_right()
                                         .truncate()
+                                        .flex_1()
                                         .min_w(px(0.)),
                                 )
                                 .into_element(),
@@ -1269,7 +1439,7 @@ pub(crate) fn host_detail_page(ui: Ui, state: MobileState, host_id: String) -> i
                         view()
                             .w_full()
                             .child(view().px_4().child(section_header("CONNECTION", None)))
-                            .child(hairline_list_inset(conn_rows, 16.0)),
+                            .child(hairline_list_inset(conn_rows, TEXT_ROW_DIVIDER_INSET)),
                     );
 
                     if let Some((err_text, is_danger)) = err_detail {
@@ -1293,19 +1463,26 @@ pub(crate) fn host_detail_page(ui: Ui, state: MobileState, host_id: String) -> i
 
                         let enabled_row = view()
                             .w_full()
-                            .min_h(px(52.))
+                            .min_h(px(50.))
                             .px_4()
                             .py_2()
                             .flex_row()
                             .items_center()
                             .justify_between()
                             .gap_3()
-                            .child(text("Enabled").text_size(px(MOBILE_BODY)).text_color(TEXT))
-                            .child(mobile_switch(
+                            .child(
+                                text("Enabled")
+                                    .text_size(px(MOBILE_BODY))
+                                    .text_color(TEXT)
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate(),
+                            )
+                            .child(view().flex_shrink_0().child(mobile_switch(
                                 move || is_enabled,
                                 "Enable host",
                                 move |next| toggle_host_enabled(ui, hid_toggle.clone(), next),
-                            ))
+                            )))
                             .into_element();
 
                         let reconnect_row = press_target()
@@ -1318,12 +1495,20 @@ pub(crate) fn host_detail_page(ui: Ui, state: MobileState, host_id: String) -> i
                             .gap_3()
                             .cursor_pointer()
                             .active(|s| s.opacity(0.72))
-                            .child(icon_tinted(Icon::Refresh, ACCENT).w(px(17.)).h(px(17.)))
+                            .child(
+                                icon_tinted(Icon::Refresh, ACCENT)
+                                    .w(px(ROW_ICON_SIZE))
+                                    .h(px(ROW_ICON_SIZE))
+                                    .flex_shrink_0(),
+                            )
                             .child(
                                 text("Reconnect Now")
                                     .text_size(px(MOBILE_BODY))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(ACCENT),
+                                    .text_color(ACCENT)
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate(),
                             )
                             .on_press(move |_: &()| {
                                 trigger_haptic(Haptic::Selection);
@@ -1347,13 +1532,20 @@ pub(crate) fn host_detail_page(ui: Ui, state: MobileState, host_id: String) -> i
                                     .flex_row()
                                     .items_center()
                                     .gap_3()
+                                    .flex_1()
+                                    .min_w(px(0.))
                                     .child(
-                                        icon_tinted(Icon::Diagnostics, MUTED).w(px(17.)).h(px(17.)),
+                                        icon_tinted(Icon::Diagnostics, MUTED)
+                                            .w(px(ROW_ICON_SIZE))
+                                            .h(px(ROW_ICON_SIZE))
+                                            .flex_shrink_0(),
                                     )
                                     .child(
                                         text("Diagnostics & Logs")
                                             .text_size(px(MOBILE_BODY))
-                                            .text_color(TEXT),
+                                            .text_color(TEXT)
+                                            .truncate()
+                                            .min_w(px(0.)),
                                     ),
                             )
                             .child(disclosure_chevron())
@@ -1375,12 +1567,20 @@ pub(crate) fn host_detail_page(ui: Ui, state: MobileState, host_id: String) -> i
                             .gap_3()
                             .cursor_pointer()
                             .active(|s| s.opacity(0.72))
-                            .child(icon_tinted(Icon::Close, DANGER).w(px(17.)).h(px(17.)))
+                            .child(
+                                icon_tinted(Icon::Close, DANGER)
+                                    .w(px(ROW_ICON_SIZE))
+                                    .h(px(ROW_ICON_SIZE))
+                                    .flex_shrink_0(),
+                            )
                             .child(
                                 text("Remove Host")
                                     .text_size(px(MOBILE_BODY))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(DANGER),
+                                    .text_color(DANGER)
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate(),
                             )
                             .on_press(move |_: &()| {
                                 trigger_haptic(Haptic::Selection);
@@ -1404,7 +1604,7 @@ pub(crate) fn host_detail_page(ui: Ui, state: MobileState, host_id: String) -> i
                                 .child(view().px_4().child(section_header("ACTIONS", None)))
                                 .child(hairline_list_inset(
                                     vec![enabled_row, reconnect_row, diag_row, remove_row],
-                                    16.0,
+                                    TEXT_ROW_DIVIDER_INSET,
                                 )),
                         );
                     }
@@ -1428,13 +1628,20 @@ pub(crate) fn host_detail_page(ui: Ui, state: MobileState, host_id: String) -> i
                                     .flex_row()
                                     .items_center()
                                     .gap_3()
+                                    .flex_1()
+                                    .min_w(px(0.))
                                     .child(
-                                        icon_tinted(Icon::Diagnostics, MUTED).w(px(17.)).h(px(17.)),
+                                        icon_tinted(Icon::Diagnostics, MUTED)
+                                            .w(px(ROW_ICON_SIZE))
+                                            .h(px(ROW_ICON_SIZE))
+                                            .flex_shrink_0(),
                                     )
                                     .child(
                                         text("Diagnostics & Logs")
                                             .text_size(px(MOBILE_BODY))
-                                            .text_color(TEXT),
+                                            .text_color(TEXT)
+                                            .truncate()
+                                            .min_w(px(0.)),
                                     ),
                             )
                             .child(disclosure_chevron())
@@ -1450,7 +1657,7 @@ pub(crate) fn host_detail_page(ui: Ui, state: MobileState, host_id: String) -> i
                             view()
                                 .w_full()
                                 .child(view().px_4().child(section_header("ACTIONS", None)))
-                                .child(hairline_list_inset(vec![diag_row], 16.0)),
+                                .child(hairline_list_inset(vec![diag_row], TEXT_ROW_DIVIDER_INSET)),
                         );
                     }
 
@@ -1493,7 +1700,7 @@ pub(crate) fn sync_conflicts_sheet_body(ui: Ui) -> impl IntoElement {
                                 .flex_1()
                                 .min_w(px(0.)),
                         )
-                        .child(status(state_lbl, tone)),
+                        .child(view().flex_shrink_0().child(status(state_lbl, tone))),
                 )
                 .child(mobile_subhead(format!("{} — {}", item.kind, item.message)));
 
@@ -1593,27 +1800,10 @@ pub(crate) fn diagnostics_sheet_body(ui: Ui, host_id: String) -> impl IntoElemen
         let storage = &diag["storage"];
         let log_text = logs["text"].as_str().unwrap_or("No logs");
 
-        let refresh_btn = press_target()
-            .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
-            .min_h(px(44.))
-            .min_w(px(44.))
-            .px_2p5()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .active(|s| s.opacity(0.65).scale(0.96))
-            .child(
-                text("Refresh")
-                    .text_size(px(13.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(ACCENT),
-            )
-            .on_press(move |_: &()| {
-                trigger_haptic(Haptic::Selection);
-                ui.settings_host.set(hid_refresh.clone());
-                crate::diagnostics::refresh_diagnostics(ui);
-            })
-            .into_element();
+        let refresh_btn = section_action_button("Refresh", move |_| {
+            ui.settings_host.set(hid_refresh.clone());
+            crate::diagnostics::refresh_diagnostics(ui);
+        });
 
         let hostname = server["hostname"]
             .as_str()
@@ -1647,10 +1837,10 @@ pub(crate) fn diagnostics_sheet_body(ui: Ui, host_id: String) -> impl IntoElemen
                     .w_full()
                     .child(section_header("DAEMON", Some(refresh_btn)))
                     .child(hairline_list(vec![
-                        key_value_row("Host", hostname),
-                        key_value_row("Build", ver),
-                        key_value_row("Platform", plat),
-                        key_value_row("Storage", storage_str),
+                        sheet_key_value_row("Host", hostname),
+                        sheet_key_value_row("Build", ver),
+                        sheet_key_value_row("Platform", plat),
+                        sheet_key_value_row("Storage", storage_str),
                     ])),
             )
             .child(

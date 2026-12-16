@@ -449,6 +449,7 @@ pub(super) fn verify(world: &mut SimWorld, card_id: &str, project_id: &str) -> R
         .context("simulated snapshot must contain at least one project")?;
     verify_chats_badge_and_machine_hierarchy(now_ms, template_project)?;
     verify_mobile_new_conversation_flow(now_ms, &frames[0])?;
+    verify_mobile_settings_layout_and_push_status(now_ms, &frames[0])?;
     world.hit("client_pages.mobile_chat_embed_and_refresh_checked");
     verify_mobile_keyboard_sink()?;
     let mut output = super::terminal_reading::TerminalReading::new();
@@ -2001,6 +2002,221 @@ fn verify_rapid_navigation_dom_bound(
         } else {
             baseline_peak = Some(cycle_peak);
         }
+    }
+
+    Ok(())
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct MobileSettingsProbeProps {
+    #[prop(default)]
+    snapshot: Prop<Value>,
+    #[prop(default)]
+    now_ms: Prop<u64>,
+}
+
+#[component]
+fn MobileSettingsProbe(props: MobileSettingsProbeProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let now_ms = props.now_ms.get_untracked();
+    let ui = Ui::with_clock(move || now_ms);
+    let state = MobileState::new();
+    let snapshot: Snapshot =
+        serde_json::from_value(props.snapshot.get_untracked()).expect("simulated snapshot");
+    let hosts = snapshot.host_summaries.values().cloned().collect();
+    let mut runtimes = AcpRuntimesState::fallback_preview();
+    runtimes.loaded = true;
+    batch(move || {
+        ui.runtime_clock.set(now_ms);
+        ui.apply_hosts(hosts);
+        ui.snapshot.set(snapshot);
+        ui.chats.acp_runtimes.set(runtimes);
+        state.select_tab(MobileTab::Settings);
+    });
+
+    view().size_full().child(mobile::screen(ui, state))
+}
+
+fn verify_mobile_settings_layout_and_push_status(
+    now_ms: u64,
+    base_snapshot: &Snapshot,
+) -> Result<()> {
+    use canban_ui::mobile::settings::resolve_push_status_display;
+    use canban_ui_kit::Tone;
+
+    // 1. Verify Web Push diagnostic status mapping across all capability/permission states.
+    let enabled = resolve_push_status_display(true, "granted", true, "");
+    ensure!(
+        enabled.label == "Enabled"
+            && enabled.tone == Tone::Success
+            && enabled.is_enabled
+            && enabled.can_toggle,
+        "unexpected Enabled push status mapping: {enabled:?}"
+    );
+
+    let off = resolve_push_status_display(true, "default", false, "");
+    ensure!(
+        off.label == "Off" && off.tone == Tone::Neutral && !off.is_enabled && off.can_toggle,
+        "unexpected Off push status mapping: {off:?}"
+    );
+
+    let granted_unsub = resolve_push_status_display(true, "granted", false, "");
+    ensure!(
+        granted_unsub.label == "Off"
+            && granted_unsub.tone == Tone::Neutral
+            && !granted_unsub.is_enabled
+            && granted_unsub.can_toggle,
+        "unexpected granted-but-unsubscribed push status mapping: {granted_unsub:?}"
+    );
+
+    let denied = resolve_push_status_display(true, "denied", false, "");
+    ensure!(
+        denied.label == "Denied"
+            && denied.tone == Tone::Danger
+            && !denied.is_enabled
+            && !denied.can_toggle,
+        "unexpected Denied push status mapping: {denied:?}"
+    );
+
+    let home_screen = resolve_push_status_display(false, "default", false, "Home Screen required");
+    ensure!(
+        home_screen.label == "Home Screen required"
+            && home_screen.tone == Tone::Neutral
+            && !home_screen.is_enabled
+            && !home_screen.can_toggle,
+        "unexpected Home Screen required push status mapping: {home_screen:?}"
+    );
+
+    let https_req = resolve_push_status_display(false, "default", false, "HTTPS required");
+    ensure!(
+        https_req.label == "HTTPS required"
+            && https_req.tone == Tone::Neutral
+            && !https_req.is_enabled
+            && !https_req.can_toggle,
+        "unexpected HTTPS required push status mapping: {https_req:?}"
+    );
+
+    let push_api = resolve_push_status_display(false, "unsupported", false, "Push API unavailable");
+    ensure!(
+        push_api.label == "Push API unavailable"
+            && push_api.tone == Tone::Neutral
+            && !push_api.is_enabled
+            && !push_api.can_toggle,
+        "unexpected Push API unavailable push status mapping: {push_api:?}"
+    );
+
+    let unavailable = resolve_push_status_display(false, "unsupported", false, "   ");
+    ensure!(
+        unavailable.label == "Unavailable"
+            && unavailable.tone == Tone::Neutral
+            && !unavailable.is_enabled
+            && !unavailable.can_toggle,
+        "unexpected Unavailable fallback push status mapping: {unavailable:?}"
+    );
+
+    // 2. Mount Mobile Settings in a 390px iPhone viewport with a long host name and verify
+    //    all primary sections render with zero horizontal overflow and zero overlapping rows.
+    let mut snapshot = base_snapshot.clone();
+    if let Some(first_host) = snapshot.host_summaries.values_mut().next() {
+        first_host.name =
+            "production-build-workstation-with-a-very-long-hostname-for-390px-truncation".into();
+    }
+
+    let viewport_w = 390.0_f32;
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(viewport_w), px(844.)));
+    core.set_components(nsh_base::registry());
+    let snap_val = json!(snapshot);
+    core.mount_root(&Root::new::<MobileSettingsProbe>(move || {
+        MobileSettingsProbeProps {
+            snapshot: snap_val.clone().into(),
+            now_ms: now_ms.into(),
+        }
+    }));
+    let mut mounted = Mounted::default();
+    mounted.pump(&mut core, &clock);
+
+    for required in [
+        "HOSTS",
+        "ACP RUNTIMES",
+        "PREFERENCES",
+        "Theme",
+        "Schedules",
+        "Channels",
+        "SYNC",
+        "Offline Sync Queue",
+    ] {
+        ensure!(
+            mounted.has_text(required),
+            "Mobile Settings missing expected label '{required}'"
+        );
+    }
+
+    // Every rendered text node must stay within the 390px viewport width.
+    for (&id, text_val) in &mounted.texts {
+        if let Some((x, _y, w, h)) = mounted.abs_rect(id)
+            && w > 0.0
+            && h > 0.0
+        {
+            ensure!(
+                x >= -0.5 && x + w <= viewport_w + 0.5,
+                "Mobile Settings text '{text_val}' overflowed 390px viewport: rect=({x}, {_y}, {w}, {h})"
+            );
+        }
+    }
+
+    type LabeledRect = (&'static str, (f32, f32, f32, f32));
+
+    // Primary section headers must be strictly ordered vertically without overlap.
+    let section_rects: Vec<LabeledRect> = ["HOSTS", "ACP RUNTIMES", "PREFERENCES", "SYNC"]
+        .into_iter()
+        .map(|label| {
+            let id = mounted
+                .text_node(label)
+                .with_context(|| format!("missing section header node '{label}'"))?;
+            let rect = mounted
+                .abs_rect(id)
+                .with_context(|| format!("missing section header rect '{label}'"))?;
+            Ok((label, rect))
+        })
+        .collect::<Result<_>>()?;
+    for pair in section_rects.windows(2) {
+        let (a_lbl, a) = pair[0];
+        let (b_lbl, b) = pair[1];
+        ensure!(
+            a.1 + a.3 <= b.1 + 0.5,
+            "Mobile Settings section '{a_lbl}' ({a:?}) overlapped '{b_lbl}' ({b:?})"
+        );
+    }
+
+    // Preference rows (`Theme`, `Schedules`, `Channels`) must be strictly stacked without overlap
+    // and maintain consistent leading alignment.
+    let pref_rects: Vec<LabeledRect> = ["Theme", "Schedules", "Channels"]
+        .into_iter()
+        .map(|label| {
+            let id = mounted
+                .text_node(label)
+                .with_context(|| format!("missing preference row '{label}'"))?;
+            let rect = mounted
+                .abs_rect(id)
+                .with_context(|| format!("missing preference row rect '{label}'"))?;
+            Ok((label, rect))
+        })
+        .collect::<Result<_>>()?;
+    for pair in pref_rects.windows(2) {
+        let (a_lbl, a) = pair[0];
+        let (b_lbl, b) = pair[1];
+        ensure!(
+            a.1 + a.3 <= b.1 + 0.5,
+            "Mobile Settings row '{a_lbl}' ({a:?}) overlapped '{b_lbl}' ({b:?})"
+        );
+        ensure!(
+            (a.0 - b.0).abs() <= 0.5,
+            "Mobile Settings row '{a_lbl}' (x={}) misaligned with '{b_lbl}' (x={})",
+            a.0,
+            b.0
+        );
     }
 
     Ok(())
