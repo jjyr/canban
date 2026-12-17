@@ -3296,6 +3296,8 @@ steps:
                     created_at: 1,
                     last_preview: None,
                     unread_count: 0,
+                    has_unread_error: false,
+                    last_error: None,
                     active_acp_state: None,
                     external_channel: None,
                 });
@@ -3436,6 +3438,8 @@ steps:
                     created_at: 2,
                     last_preview: None,
                     unread_count: 0,
+                    has_unread_error: false,
+                    last_error: None,
                     active_acp_state: Some(canban_types::AcpSessionState::Running),
                     external_channel: None,
                 });

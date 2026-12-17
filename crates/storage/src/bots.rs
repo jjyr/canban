@@ -609,7 +609,23 @@ impl Db<'_> {
                     (SELECT s.state FROM acp_sessions s \
                      WHERE s.thread_id = t.id \
                        AND s.state IN ('starting', 'running', 'waiting_permission') \
-                     ORDER BY s.updated_at DESC LIMIT 1) AS active_acp_state \
+                     ORDER BY s.updated_at DESC LIMIT 1) AS active_acp_state, \
+                    (SELECT COUNT(*) FROM chat_messages m \
+                     WHERE m.thread_id = t.id \
+                       AND m.sequence > COALESCE(r.last_read_sequence, 0) \
+                       AND m.status = 'completed' \
+                       AND m.sender_kind != 'user') AS unread_reply_count, \
+                    (SELECT m.parts_json FROM chat_messages m \
+                     WHERE m.thread_id = t.id \
+                       AND m.sequence > COALESCE(r.last_read_sequence, 0) \
+                       AND m.status = 'failed' \
+                     ORDER BY m.sequence DESC LIMIT 1) AS unread_error_parts, \
+                    (SELECT s.last_error FROM acp_sessions s \
+                     WHERE s.thread_id = t.id \
+                       AND s.state = 'failed' \
+                       AND s.last_error IS NOT NULL \
+                       AND TRIM(s.last_error) != '' \
+                     ORDER BY s.updated_at DESC LIMIT 1) AS failed_session_error \
              FROM chat_threads t \
              LEFT JOIN chat_reads r ON r.thread_id = t.id \
              WHERE t.archived = 0 \
@@ -622,8 +638,11 @@ impl Db<'_> {
             let last_read_sequence = last_read_seq.max(0) as u64;
             let last_parts_raw: Option<String> = row.get(17)?;
             let active_state_raw: Option<String> = row.get(18)?;
+            let unread_reply_count_raw: i64 = row.get(19)?;
+            let unread_error_parts_raw: Option<String> = row.get(20)?;
+            let failed_session_error_raw: Option<String> = row.get(21)?;
 
-            let last_preview = last_parts_raw.and_then(|raw| {
+            let parse_preview = |raw: String| -> Option<String> {
                 let parts: Vec<ChatContentPart> = serde_json::from_str(&raw).ok()?;
                 let synthetic = ChatMessage {
                     id: String::new(),
@@ -640,10 +659,21 @@ impl Db<'_> {
                     updated_at: thread.last_message_at,
                 };
                 synthetic.preview_text(140)
-            });
+            };
+
+            let last_preview = last_parts_raw.and_then(&parse_preview);
             let active_acp_state = active_state_raw
                 .as_deref()
                 .map(AcpSessionState::from_str_lossy);
+            let has_unread_error = unread_error_parts_raw.is_some();
+            let last_error = if has_unread_error {
+                failed_session_error_raw
+                    .as_deref()
+                    .and_then(|err| canban_types::truncate_single_line(err, 140))
+                    .or_else(|| unread_error_parts_raw.and_then(&parse_preview))
+            } else {
+                None
+            };
 
             Ok(ChatThreadSummary {
                 id: thread.id,
@@ -659,7 +689,9 @@ impl Db<'_> {
                 last_message_at: thread.last_message_at,
                 last_sequence: thread.last_sequence,
                 last_read_sequence,
-                unread_count: thread.last_sequence.saturating_sub(last_read_sequence),
+                unread_count: unread_reply_count_raw.max(0) as u64,
+                has_unread_error,
+                last_error,
                 last_preview,
                 active_acp_state,
                 archived: thread.archived,
@@ -984,6 +1016,18 @@ impl Db<'_> {
                 read_cursor_from_row,
             )
             .optional()?)
+    }
+
+    /// Highest message sequence in `thread_id` that is no longer `streaming`.
+    /// Prevents `chat.mark_read` from prematurely marking an in-flight thinking placeholder as read.
+    pub fn max_settled_chat_sequence(&self, thread_id: &str) -> Result<u64> {
+        let seq: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(sequence), 0) FROM chat_messages \
+             WHERE thread_id = ?1 AND status != 'streaming'",
+            [thread_id],
+            |r| r.get(0),
+        )?;
+        Ok(seq.max(0) as u64)
     }
 
     pub fn mark_chat_read(

@@ -266,14 +266,45 @@ pub(crate) fn check_bots_invariants_cached(
                 read_seq,
                 thread.last_sequence
             );
-            let expected_unread = thread.last_sequence.saturating_sub(read_seq);
-            ensure!(
-                thread.unread_count == expected_unread,
-                "[{host_name}] CHAT UNREAD MISMATCH: thread '{}' unread_count={} != expected {}",
-                thread.id,
-                thread.unread_count,
-                expected_unread
-            );
+            let covers_unread_tail =
+                messages.is_empty() || messages[0].sequence <= read_seq.saturating_add(1);
+            if covers_unread_tail {
+                let expected_unread = messages
+                    .iter()
+                    .filter(|m| {
+                        m.sequence > read_seq
+                            && m.status == canban_types::ChatMessageStatus::Completed
+                            && m.sender_kind != ChatSenderKind::User
+                    })
+                    .count() as u64;
+                ensure!(
+                    thread.unread_count == expected_unread,
+                    "[{host_name}] CHAT UNREAD MISMATCH: thread '{}' unread_count={} != expected {} (read_seq={}, last_seq={})",
+                    thread.id,
+                    thread.unread_count,
+                    expected_unread,
+                    read_seq,
+                    thread.last_sequence
+                );
+                let expected_unread_error = messages.iter().any(|m| {
+                    m.sequence > read_seq && m.status == canban_types::ChatMessageStatus::Failed
+                });
+                ensure!(
+                    thread.has_unread_error == expected_unread_error,
+                    "[{host_name}] CHAT UNREAD ERROR MISMATCH: thread '{}' has_unread_error={} != expected {}",
+                    thread.id,
+                    thread.has_unread_error,
+                    expected_unread_error
+                );
+                if !thread.has_unread_error {
+                    ensure!(
+                        thread.last_error.is_none(),
+                        "[{host_name}] STALE THREAD LAST_ERROR: thread '{}' has_unread_error=false but last_error={:?}",
+                        thread.id,
+                        thread.last_error
+                    );
+                }
+            }
         }
 
         // 4. `Needs You` badge count == open actionable count + unique IDs + resolution integrity.

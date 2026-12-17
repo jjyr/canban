@@ -2550,6 +2550,8 @@ pub fn create_conversation(ui: Ui, project_id: String) {
             last_sequence: 0,
             last_read_sequence: 0,
             unread_count: 0,
+            has_unread_error: false,
+            last_error: None,
             last_preview: None,
             active_acp_state: None,
             acp_agent: None,
@@ -2625,6 +2627,8 @@ pub fn create_conversation(ui: Ui, project_id: String) {
                             last_sequence: th.last_sequence,
                             last_read_sequence: 0,
                             unread_count: 0,
+                            has_unread_error: false,
+                            last_error: None,
                             last_preview: None,
                             active_acp_state: None,
                             acp_agent: th.acp_agent,
@@ -2848,6 +2852,8 @@ pub fn update_conversation(
                         last_sequence: 0,
                         last_read_sequence: 0,
                         unread_count: 0,
+                        has_unread_error: false,
+                        last_error: None,
                         last_preview: None,
                         archived: archived.unwrap_or(false),
                         active_acp_state: None,
@@ -3416,6 +3422,7 @@ pub fn apply_chat_delta_event(
     ui.chats.threads.update(|map| {
         if let Some(entry) = map.get_mut(&qualified_tid) {
             let prev_highwater = entry.highwater_sequence;
+            let prev_settled = settled_highwater_sequence(&entry.messages);
             let mut has_sequence_gap = false;
             if let ChatDeltaPatch::FullMessage { ref message } = delta_patch {
                 if let Some(key) = message.client_request_key.as_deref() {
@@ -3454,8 +3461,9 @@ pub fn apply_chat_delta_event(
                         .map(|m| m.sequence)
                         .max()
                         .unwrap_or(entry.highwater_sequence);
-                    if on_chats && is_selected && entry.highwater_sequence > prev_highwater {
-                        mark_read_seq = Some(entry.highwater_sequence);
+                    let new_settled = settled_highwater_sequence(&entry.messages);
+                    if on_chats && is_selected && new_settled > prev_settled {
+                        mark_read_seq = Some(new_settled);
                     }
                 }
                 trim_thread_messages(entry);
@@ -3583,7 +3591,7 @@ pub fn load_thread_messages(ui: Ui, thread_id: String, incremental: bool) {
                             .max()
                             .unwrap_or(entry.highwater_sequence);
                         trim_thread_messages(entry);
-                        latest_seq = entry.highwater_sequence;
+                        latest_seq = settled_highwater_sequence(&entry.messages);
                     });
                     touch_thread_lru(ui, &tid_cb);
                     evict_chat_thread_cache_lru(ui);
@@ -3591,7 +3599,9 @@ pub fn load_thread_messages(ui: Ui, thread_id: String, incremental: bool) {
                 } else {
                     false
                 };
-                if latest_seq > 0 {
+                let still_viewing = ui.page.try_get().as_deref() == Some("chats")
+                    && ui.chats.selected_thread.try_get().as_deref() == Some(tid_cb.as_str());
+                if latest_seq > 0 && still_viewing {
                     mark_thread_read(ui, tid_cb.clone(), latest_seq);
                 }
                 alive
@@ -3621,15 +3631,29 @@ pub fn load_thread_messages(ui: Ui, thread_id: String, incremental: bool) {
     });
 }
 
+/// Highest message sequence that has settled (not optimistic and not still `Streaming`).
+/// Ensures thinking placeholders never advance `last_read_sequence` prematurely.
+fn settled_highwater_sequence(messages: &[ChatMessage]) -> u64 {
+    messages
+        .iter()
+        .filter(|m| !m.id.starts_with("optimistic:") && m.status != ChatMessageStatus::Streaming)
+        .map(|m| m.sequence)
+        .max()
+        .unwrap_or(0)
+}
+
 fn mark_thread_read(ui: Ui, thread_id: String, sequence: u64) {
-    let unread = ui.snapshot.with_untracked(|s| {
+    let needs_mark = ui.snapshot.with_untracked(|s| {
         s.chat_threads
             .iter()
             .find(|t| t.id == thread_id)
-            .map(|t| t.unread_count)
-            .unwrap_or(0)
+            .is_some_and(|t| {
+                t.unread_count > 0
+                    || t.has_unread_error
+                    || (sequence > 0 && t.last_read_sequence < sequence)
+            })
     });
-    if unread == 0 || ui.is_entity_pending_untracked(&thread_id) {
+    if !needs_mark || ui.is_entity_pending_untracked(&thread_id) {
         return;
     }
     let op_id = ui.begin_in_flight(thread_id.clone(), InFlightMutationKind::ThreadMarkRead);
@@ -4837,6 +4861,8 @@ pub fn create_new_bot(ui: Ui) {
                             last_sequence: th.last_sequence,
                             last_read_sequence: 0,
                             unread_count: 0,
+                            has_unread_error: false,
+                            last_error: None,
                             last_preview: None,
                             active_acp_state: None,
                             acp_agent: th.acp_agent,

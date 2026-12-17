@@ -958,7 +958,15 @@ impl CommittedWrites {
                 && existing.last_read_sequence < seq
             {
                 existing.last_read_sequence = seq;
-                existing.unread_count = existing.last_sequence.saturating_sub(seq);
+                if seq >= existing.last_sequence {
+                    existing.unread_count = 0;
+                    existing.has_unread_error = false;
+                    existing.last_error = None;
+                } else {
+                    existing.unread_count = existing
+                        .unread_count
+                        .min(existing.last_sequence.saturating_sub(seq));
+                }
             }
         }
         if !self.deleted_bots.is_empty() {
@@ -1591,6 +1599,8 @@ impl InFlightMutations {
                         thread.last_read_sequence =
                             thread.last_read_sequence.max(thread.last_sequence);
                         thread.unread_count = 0;
+                        thread.has_unread_error = false;
+                        thread.last_error = None;
                     }
                 }
                 InFlightMutationKind::ThreadOrchestrator { orchestrator } => {

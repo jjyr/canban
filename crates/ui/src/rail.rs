@@ -24,6 +24,177 @@ const SIDEBAR_TOGGLE_KEY: &str = "mod+\\";
 #[cfg(not(target_os = "macos"))]
 const SIDEBAR_TOGGLE_KEY: &str = "ctrl+\\";
 
+/// Unified single-slot sidebar status indicator for Bots, Conversations, External Groups,
+/// Tasks, and Merge Batches.
+///
+/// Mutually exclusive priority (highest wins):
+/// `Failed > Permission > Thinking > Replied > Idle`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ThreadIndicator {
+    /// No active turn, no unread reply, and no error or approval block.
+    Idle,
+    /// Agent finished at least one unread reply: steady `SUCCESS` dot.
+    Replied,
+    /// Agent is actively starting/running/thinking: `ACCENT` breathing dot.
+    Thinking,
+    /// Waiting on human permission or open approval action: `ATTENTION` shield icon.
+    Permission { tooltip: String },
+    /// Failed turn, workflow error, or merge conflict: `DANGER` alert icon.
+    Failed { tooltip: String },
+}
+
+/// Pure priority resolver for a sidebar thread's single-slot status indicator.
+pub fn resolve_thread_indicator(
+    snap: &canban_types::Snapshot,
+    thread: Option<&canban_types::ChatThreadSummary>,
+    thread_id: &str,
+    include_global_actions: bool,
+    extra_thinking: bool,
+    extra_attention: Option<String>,
+) -> ThreadIndicator {
+    // 1. Failed (DANGER): unread turn failure or failure-class task/merge-batch attention.
+    if let Some(t) = thread
+        && t.has_unread_error
+    {
+        let tooltip = t
+            .last_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| "Turn failed".to_owned());
+        return ThreadIndicator::Failed { tooltip };
+    }
+    if let Some(ref reason) = extra_attention
+        && crate::components::activity::task_attention_color(reason) == DANGER
+    {
+        return ThreadIndicator::Failed {
+            tooltip: reason.clone(),
+        };
+    }
+
+    // 2. Permission / Needs Action (ATTENTION): waiting_permission, open PendingAction,
+    //    or non-danger task/merge-batch attention (blocked / human review / paused).
+    let waiting_permission = thread.and_then(|t| t.active_acp_state)
+        == Some(AcpSessionState::WaitingPermission)
+        || snap
+            .acp_sessions
+            .iter()
+            .any(|s| s.thread_id == thread_id && s.state == AcpSessionState::WaitingPermission);
+    let open_action = snap.pending_actions.iter().find(|a| {
+        a.status.is_open()
+            && (a.thread_id == thread_id
+                || (include_global_actions
+                    && (a.kind == "channel_pairing"
+                        || a.thread_id.trim().is_empty()
+                        || state::is_main_thread_id(&a.thread_id))))
+    });
+    if waiting_permission || open_action.is_some() {
+        let tooltip = open_action
+            .map(|a| a.title.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| "Approval required".to_owned());
+        return ThreadIndicator::Permission { tooltip };
+    }
+    if let Some(reason) = extra_attention {
+        return ThreadIndicator::Permission { tooltip: reason };
+    }
+
+    // 3. Thinking / Running (ACCENT breathing dot).
+    let thinking = extra_thinking
+        || matches!(
+            thread.and_then(|t| t.active_acp_state),
+            Some(AcpSessionState::Starting | AcpSessionState::Running)
+        )
+        || snap.acp_sessions.iter().any(|s| {
+            s.thread_id == thread_id
+                && matches!(
+                    s.state,
+                    AcpSessionState::Starting | AcpSessionState::Running
+                )
+        });
+    if thinking {
+        return ThreadIndicator::Thinking;
+    }
+
+    // 4. Replied / Unread (SUCCESS solid dot).
+    if thread.is_some_and(|t| t.unread_count > 0) {
+        return ThreadIndicator::Replied;
+    }
+
+    // 5. Idle / Read.
+    ThreadIndicator::Idle
+}
+
+fn render_thread_indicator(indicator: ThreadIndicator) -> Option<View> {
+    match indicator {
+        ThreadIndicator::Idle => None,
+        ThreadIndicator::Replied => Some(
+            view()
+                .key("thread-indicator-replied")
+                .w(px(14.))
+                .h(px(14.))
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .label("New reply")
+                .tooltip(hint_tooltip("New reply").placement(Placement::Right))
+                .child(status_dot(SUCCESS)),
+        ),
+        ThreadIndicator::Thinking => Some(
+            view()
+                .key("thread-indicator-thinking")
+                .w(px(14.))
+                .h(px(14.))
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .label("Thinking")
+                .tooltip(hint_tooltip("Thinking").placement(Placement::Right))
+                .child(live_dot(ACCENT)),
+        ),
+        ThreadIndicator::Permission { tooltip } => {
+            let a11y = tooltip.clone();
+            Some(
+                view()
+                    .key("thread-indicator-permission")
+                    .w(px(14.))
+                    .h(px(14.))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .label(a11y)
+                    .tooltip(hint_tooltip(tooltip).placement(Placement::Right))
+                    .child(
+                        icon_tinted(Icon::ShieldAlert, ATTENTION)
+                            .w(px(12.5))
+                            .h(px(12.5)),
+                    ),
+            )
+        }
+        ThreadIndicator::Failed { tooltip } => {
+            let a11y = tooltip.clone();
+            Some(
+                view()
+                    .key("thread-indicator-failed")
+                    .w(px(14.))
+                    .h(px(14.))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .label(a11y)
+                    .tooltip(hint_tooltip(tooltip).placement(Placement::Right))
+                    .child(
+                        icon_tinted(Icon::TriangleAlert, DANGER)
+                            .w(px(12.5))
+                            .h(px(12.5)),
+                    ),
+            )
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct PlatformBadge {
     platform: ChannelPlatform,
@@ -34,8 +205,7 @@ struct PlatformBadge {
 struct ExternalGroupRow {
     thread_id: String,
     title: String,
-    unread_count: usize,
-    streaming: bool,
+    indicator: ThreadIndicator,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -46,8 +216,7 @@ struct BotRow {
     acp_agent: String,
     is_main: bool,
     enabled: bool,
-    streaming: bool,
-    badge_count: usize,
+    indicator: ThreadIndicator,
     platforms: Vec<PlatformBadge>,
     groups: Vec<ExternalGroupRow>,
 }
@@ -59,9 +228,7 @@ struct ConversationRow {
     card_id: Option<String>,
     card_number: Option<u64>,
     is_merge_batch: bool,
-    attention_tooltip: Option<String>,
-    unread_count: usize,
-    streaming: bool,
+    indicator: ThreadIndicator,
     created_at: u64,
 }
 
@@ -125,7 +292,6 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
 
     ui.snapshot.with(|snap| {
         let operating_host = state::operating_host_id(&hosts, snap);
-        let needs_you = state::needs_you_count(snap);
 
         // Group external channel threads (`external_channel.is_some()`) by bound bot_id.
         let mut ext_groups_by_bot: BTreeMap<String, Vec<ExternalGroupRow>> = BTreeMap::new();
@@ -150,14 +316,14 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                     }
                 });
             let key = state::strip_host_prefix(&ext.bound_bot_id).to_owned();
+            let indicator = resolve_thread_indicator(snap, Some(t), &t.id, false, false, None);
             ext_groups_by_bot
                 .entry(key)
                 .or_default()
                 .push(ExternalGroupRow {
                     thread_id: t.id.clone(),
                     title,
-                    unread_count: t.unread_count as usize,
-                    streaming: t.active_acp_state.is_some_and(AcpSessionState::is_active),
+                    indicator,
                 });
         }
 
@@ -205,21 +371,10 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                     .unwrap_or_else(|| bot_thread_id(&b.id))
             };
             let thread = snap.chat_threads.iter().find(|t| t.id == thread_id);
-            let streaming = thread
-                .and_then(|t| t.active_acp_state)
-                .is_some_and(AcpSessionState::is_active);
-            let unread = thread.map(|t| t.unread_count as usize).unwrap_or(0);
-            let badge_count = if is_main {
-                needs_you.max(unread)
+            let indicator = if b.enabled {
+                resolve_thread_indicator(snap, thread, &thread_id, is_main, false, None)
             } else {
-                let bot_actions = snap
-                    .pending_actions
-                    .iter()
-                    .filter(|a| {
-                        state::is_visible_pending_action(snap, a) && a.thread_id == thread_id
-                    })
-                    .count();
-                bot_actions.max(unread)
+                ThreadIndicator::Idle
             };
 
             // Platform status badges from bound channel accounts or default_bot_id.
@@ -265,14 +420,14 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                 acp_agent: state::bot_effective_acp_agent(b, &runtimes),
                 is_main,
                 enabled: b.enabled,
-                streaming,
-                badge_count,
+                indicator,
                 platforms,
                 groups,
             });
         }
 
         if bots.is_empty() {
+            let main_thread = snap.chat_threads.iter().find(|t| t.id == MAIN_THREAD_ID);
             bots.push(BotRow {
                 bot_id: "main".to_owned(),
                 thread_id: MAIN_THREAD_ID.to_owned(),
@@ -284,8 +439,14 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                 },
                 is_main: true,
                 enabled: true,
-                streaming: false,
-                badge_count: needs_you,
+                indicator: resolve_thread_indicator(
+                    snap,
+                    main_thread,
+                    MAIN_THREAD_ID,
+                    true,
+                    false,
+                    None,
+                ),
                 platforms: Vec::new(),
                 groups: Vec::new(),
             });
@@ -321,9 +482,7 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                     card_id: None,
                     card_number: None,
                     is_merge_batch: false,
-                    attention_tooltip: None,
-                    unread_count: t.unread_count as usize,
-                    streaming: t.active_acp_state.is_some_and(AcpSessionState::is_active),
+                    indicator: resolve_thread_indicator(snap, Some(t), &t.id, false, false, None),
                     created_at: t.created_at,
                 };
                 if state::is_global_project(&pid) {
@@ -361,12 +520,8 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                     })
                     .or_else(|| t.scope_id.clone())
                     .filter(|s| !s.trim().is_empty() && !state::is_global_project(s));
-                let streaming = t.active_acp_state.is_some_and(AcpSessionState::is_active)
-                    || snap
-                        .acp_sessions
-                        .iter()
-                        .any(|s| s.thread_id == t.id && s.state.is_active())
-                    || batch_opt.is_some_and(|b| matches!(b.state.as_str(), "queued" | "running"));
+                let batch_running =
+                    batch_opt.is_some_and(|b| matches!(b.state.as_str(), "queued" | "running"));
                 let attention_tooltip = batch_opt.and_then(|b| {
                     if matches!(b.state.as_str(), "failed" | "blocked") {
                         b.error
@@ -407,9 +562,14 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                     card_id: None,
                     card_number: None,
                     is_merge_batch: true,
-                    attention_tooltip,
-                    unread_count: t.unread_count as usize,
-                    streaming,
+                    indicator: resolve_thread_indicator(
+                        snap,
+                        Some(t),
+                        &t.id,
+                        false,
+                        batch_running,
+                        attention_tooltip,
+                    ),
                     created_at: t.created_at,
                 };
                 if let Some(pid) = pid_opt {
@@ -436,12 +596,16 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
             if !is_card_thread {
                 continue;
             }
-            let streaming = t.active_acp_state.is_some_and(AcpSessionState::is_active)
+            let active_session = t.active_acp_state.is_some_and(AcpSessionState::is_active)
                 || snap
                     .acp_sessions
                     .iter()
                     .any(|s| s.thread_id == t.id && s.state.is_active());
-            if !(streaming || t.unread_count > 0 || t.last_message_at > 0) {
+            if !(active_session
+                || t.unread_count > 0
+                || t.has_unread_error
+                || t.last_message_at > 0)
+            {
                 continue;
             }
             let Some(card) = state::card_for_thread(snap, &t.id) else {
@@ -457,15 +621,21 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
             } else {
                 format!("Task #{}", card.number)
             };
+            let task_attention = crate::components::activity::task_needs_attention(snap, card);
             let row = ConversationRow {
                 thread_id: t.id.clone(),
                 title,
                 card_id: Some(card.id.clone()),
                 card_number: Some(card.number),
                 is_merge_batch: false,
-                attention_tooltip: crate::components::activity::task_needs_attention(snap, card),
-                unread_count: t.unread_count as usize,
-                streaming,
+                indicator: resolve_thread_indicator(
+                    snap,
+                    Some(t),
+                    &t.id,
+                    false,
+                    false,
+                    task_attention,
+                ),
                 created_at: t.created_at,
             };
             if card.project_id.trim().is_empty() || state::is_global_project(&card.project_id) {
@@ -785,8 +955,7 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                             .child(external_group_item(
                                 grp.title,
                                 grp_selected,
-                                grp.unread_count,
-                                grp.streaming,
+                                grp.indicator,
                                 move || state::open_thread(ui.focused_pane(), gtid.clone()),
                             )),
                     );
@@ -938,10 +1107,8 @@ fn render_sidebar_conversation_row(ui: Ui, conv: ConversationRow, selected: bool
             card_id.to_owned(),
             card_number,
             conv.title,
-            conv.attention_tooltip,
             selected,
-            conv.unread_count,
-            conv.streaming,
+            conv.indicator,
             move || state::open_thread(ui.focused_pane(), tid.clone()),
             move || archive_task_conversation(ui, &cid_archive),
         )
@@ -1319,20 +1486,11 @@ fn bot_row_item(
             .flex_shrink_0(),
         );
     }
+    let unread_emphasis = bot.enabled && bot.indicator == ThreadIndicator::Replied;
     if !bot.enabled {
         right = right.child(status("Off", Tone::Neutral));
-    } else if bot.streaming {
-        right = right.child(live_dot(ACCENT));
-    }
-    if bot.enabled && bot.badge_count > 0 {
-        right = right.child(status(
-            bot.badge_count.to_string(),
-            if bot.is_main {
-                Tone::Attention
-            } else {
-                Tone::Info
-            },
-        ));
+    } else if let Some(ind) = render_thread_indicator(bot.indicator) {
+        right = right.child(ind);
     }
 
     view()
@@ -1396,7 +1554,7 @@ fn bot_row_item(
                             label(display_name)
                                 .text_size(px(12.5))
                                 .text_color(if bot.enabled { TEXT } else { MUTED })
-                                .font_weight(if selected || bot.is_main {
+                                .font_weight(if selected || bot.is_main || unread_emphasis {
                                     FontWeight::SEMIBOLD
                                 } else {
                                     FontWeight::MEDIUM
@@ -1440,10 +1598,10 @@ fn bot_row_item(
 fn external_group_item(
     title: String,
     selected: bool,
-    unread_count: usize,
-    streaming: bool,
+    indicator: ThreadIndicator,
     on_click: impl Fn() + 'static,
 ) -> impl IntoElement {
+    let unread_emphasis = indicator == ThreadIndicator::Replied;
     let mut row = press_target()
         .w_full()
         .min_w(px(0.))
@@ -1479,7 +1637,7 @@ fn external_group_item(
                 .child(
                     label(title)
                         .text_size(px(12.))
-                        .font_weight(if selected {
+                        .font_weight(if selected || unread_emphasis {
                             FontWeight::SEMIBOLD
                         } else {
                             FontWeight::MEDIUM
@@ -1489,15 +1647,8 @@ fn external_group_item(
                         .truncate(),
                 ),
         );
-    if streaming {
-        row = row.child(view().flex_shrink_0().child(live_dot(ACCENT)));
-    }
-    if unread_count > 0 {
-        row = row.child(
-            view()
-                .flex_shrink_0()
-                .child(status(unread_count.to_string(), Tone::Info)),
-        );
+    if let Some(ind) = render_thread_indicator(indicator) {
+        row = row.child(ind);
     }
     row
 }
@@ -1508,16 +1659,15 @@ fn task_conversation_item(
     card_id: String,
     card_number: u64,
     title: String,
-    attention_tooltip: Option<String>,
     selected: bool,
-    unread_count: usize,
-    streaming: bool,
+    indicator: ThreadIndicator,
     on_click: impl Fn() + 'static,
     on_archive: impl Fn() + 'static,
 ) -> impl IntoElement {
     let tooltip_text = format!("#{card_number} {title}");
     let hovered = signal(false);
     let pending = computed(move || ui.is_entity_pending(&card_id));
+    let unread_emphasis = indicator == ThreadIndicator::Replied;
     let mut main_row = press_target()
         .w_full()
         .min_w(px(0.))
@@ -1552,7 +1702,7 @@ fn task_conversation_item(
                 .child(
                     label(title)
                         .text_size(px(12.))
-                        .font_weight(if selected {
+                        .font_weight(if selected || unread_emphasis {
                             FontWeight::SEMIBOLD
                         } else {
                             FontWeight::MEDIUM
@@ -1562,30 +1712,21 @@ fn task_conversation_item(
                         .truncate(),
                 ),
         );
-    if let Some(tip) = attention_tooltip {
-        main_row = main_row.child(
-            crate::components::activity::task_attention_icon_with_placement(
-                tip,
-                12.5,
-                Placement::Right,
-            )
-            .key("task-attention"),
-        );
-    }
-    if streaming {
-        main_row = main_row.child(view().flex_shrink_0().child(live_dot(ACCENT)));
+    if let Some(ind) = render_thread_indicator(indicator) {
+        main_row = main_row.child(ind);
     } else {
         main_row = main_row.child(when(
             move || pending.get(),
-            || view().flex_shrink_0().child(live_dot(MUTED)),
+            || {
+                view()
+                    .w(px(14.))
+                    .h(px(14.))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .child(live_dot(MUTED))
+            },
         ));
-    }
-    if unread_count > 0 {
-        main_row = main_row.child(
-            view()
-                .flex_shrink_0()
-                .child(status(unread_count.to_string(), Tone::Info)),
-        );
     }
 
     view()
@@ -1654,12 +1795,12 @@ fn conversation_item(
     let ConversationRow {
         thread_id,
         title,
-        unread_count,
-        streaming,
+        indicator,
         ..
     } = conv;
     let hovered = signal(false);
     let pending = computed(move || ui.is_entity_pending(&thread_id));
+    let unread_emphasis = indicator == ThreadIndicator::Replied;
     let mut main_row = press_target()
         .w_full()
         .min_w(px(0.))
@@ -1693,7 +1834,7 @@ fn conversation_item(
                 .child(
                     label(title)
                         .text_size(px(12.))
-                        .font_weight(if selected {
+                        .font_weight(if selected || unread_emphasis {
                             FontWeight::SEMIBOLD
                         } else {
                             FontWeight::MEDIUM
@@ -1703,20 +1844,21 @@ fn conversation_item(
                         .truncate(),
                 ),
         );
-    if streaming {
-        main_row = main_row.child(view().flex_shrink_0().child(live_dot(ACCENT)));
+    if let Some(ind) = render_thread_indicator(indicator) {
+        main_row = main_row.child(ind);
     } else {
         main_row = main_row.child(when(
             move || pending.get(),
-            || view().flex_shrink_0().child(live_dot(MUTED)),
+            || {
+                view()
+                    .w(px(14.))
+                    .h(px(14.))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .child(live_dot(MUTED))
+            },
         ));
-    }
-    if unread_count > 0 {
-        main_row = main_row.child(
-            view()
-                .flex_shrink_0()
-                .child(status(unread_count.to_string(), Tone::Info)),
-        );
     }
 
     view()
@@ -1791,13 +1933,12 @@ fn merge_batch_conversation_item(
     let ConversationRow {
         thread_id,
         title,
-        attention_tooltip,
-        unread_count,
-        streaming,
+        indicator,
         ..
     } = conv;
     let hovered = signal(false);
     let pending = computed(move || ui.is_entity_pending(&thread_id));
+    let unread_emphasis = indicator == ThreadIndicator::Replied;
     let mut main_row = press_target()
         .w_full()
         .min_w(px(0.))
@@ -1832,7 +1973,7 @@ fn merge_batch_conversation_item(
                 .child(
                     label(title)
                         .text_size(px(12.))
-                        .font_weight(if selected {
+                        .font_weight(if selected || unread_emphasis {
                             FontWeight::SEMIBOLD
                         } else {
                             FontWeight::MEDIUM
@@ -1842,30 +1983,21 @@ fn merge_batch_conversation_item(
                         .truncate(),
                 ),
         );
-    if let Some(tip) = attention_tooltip {
-        main_row = main_row.child(
-            crate::components::activity::task_attention_icon_with_placement(
-                tip,
-                12.5,
-                Placement::Right,
-            )
-            .key("merge-batch-attention"),
-        );
-    }
-    if streaming {
-        main_row = main_row.child(view().flex_shrink_0().child(live_dot(ACCENT)));
+    if let Some(ind) = render_thread_indicator(indicator) {
+        main_row = main_row.child(ind);
     } else {
         main_row = main_row.child(when(
             move || pending.get(),
-            || view().flex_shrink_0().child(live_dot(MUTED)),
+            || {
+                view()
+                    .w(px(14.))
+                    .h(px(14.))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .child(live_dot(MUTED))
+            },
         ));
-    }
-    if unread_count > 0 {
-        main_row = main_row.child(
-            view()
-                .flex_shrink_0()
-                .child(status(unread_count.to_string(), Tone::Info)),
-        );
     }
 
     view()

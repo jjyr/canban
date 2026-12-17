@@ -2290,6 +2290,8 @@ fn verify_chat_links(now: u64, seed: u64) -> Result<()> {
             last_sequence: 1,
             last_read_sequence: 1,
             unread_count: 0,
+            has_unread_error: false,
+            last_error: None,
             last_preview: None,
             active_acp_state: None,
             archived: false,

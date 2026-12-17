@@ -542,6 +542,8 @@ fn snapshot(now_ms: u64) -> Snapshot {
                 last_sequence: 2,
                 last_read_sequence: 1,
                 unread_count: 1,
+                has_unread_error: false,
+                last_error: None,
                 last_preview: Some("Inspecting active worker".into()),
                 active_acp_state: Some(canban_types::AcpSessionState::Running),
                 archived: false,
@@ -565,6 +567,8 @@ fn snapshot(now_ms: u64) -> Snapshot {
                 last_sequence: 2,
                 last_read_sequence: 1,
                 unread_count: 1,
+                has_unread_error: false,
+                last_error: None,
                 last_preview: Some("Background bot streaming".into()),
                 active_acp_state: Some(canban_types::AcpSessionState::Running),
                 archived: false,
@@ -916,6 +920,9 @@ pub(super) fn run(seed: u64) -> Result<u64> {
     if let Err(error) = verify_merge_batch_conv_and_activity_202(now_ms, &mut trace) {
         setup_errors.push(format!("Merge batch conv & Activity #202: {error:#}"));
     }
+    if let Err(error) = verify_rail_single_slot_status_indicators(now_ms, &mut trace) {
+        setup_errors.push(format!("Rail single-slot status indicators: {error:#}"));
+    }
     ensure!(
         violations.is_empty() && setup_errors.is_empty(),
         "UI hover stability: {} violations, {} setup errors\n{}",
@@ -1006,6 +1013,8 @@ fn RailLongTitleProbe(props: RailLongTitleProps) -> impl IntoElement {
         last_sequence: 2,
         last_read_sequence: 1,
         unread_count: 2,
+        has_unread_error: false,
+        last_error: None,
         last_preview: Some("Long bot status".into()),
         active_acp_state: Some(canban_types::AcpSessionState::Running),
         archived: false,
@@ -1027,6 +1036,8 @@ fn RailLongTitleProbe(props: RailLongTitleProps) -> impl IntoElement {
         last_sequence: 4,
         last_read_sequence: 1,
         unread_count: 3,
+        has_unread_error: false,
+        last_error: None,
         last_preview: Some("Long conversation preview".into()),
         active_acp_state: Some(canban_types::AcpSessionState::Running),
         archived: false,
@@ -1545,6 +1556,8 @@ fn ChromeBarLongTitleProbe(props: ChromeBarLongTitleProps) -> impl IntoElement {
         last_sequence: 1,
         last_read_sequence: 1,
         unread_count: 0,
+        has_unread_error: false,
+        last_error: None,
         last_preview: Some("Working on chrome bar layout".into()),
         active_acp_state: None,
         archived: false,
@@ -1779,6 +1792,8 @@ fn TaskBriefOutcomeProbe(props: TaskBriefOutcomeProps) -> impl IntoElement {
         last_sequence: 2,
         last_read_sequence: 2,
         unread_count: 0,
+        has_unread_error: false,
+        last_error: None,
         last_preview: Some("Fixed keepalive timeout cleanly.".into()),
         active_acp_state: None,
         archived: false,
@@ -2369,6 +2384,8 @@ fn ComposerQueueProbe(props: ComposerQueueProbeProps) -> impl IntoElement {
             last_sequence: 1,
             last_read_sequence: 1,
             unread_count: 0,
+            has_unread_error: false,
+            last_error: None,
             last_preview: Some("Streaming task reply".into()),
             active_acp_state: is_streaming.then_some(canban_types::AcpSessionState::Running),
             archived: false,
@@ -2812,6 +2829,8 @@ fn ChromeBarGitSyncProbe(props: ChromeBarGitSyncProps) -> impl IntoElement {
         last_sequence: 1,
         last_read_sequence: 1,
         unread_count: 0,
+        has_unread_error: false,
+        last_error: None,
         last_preview: Some("Sync check".into()),
         active_acp_state: None,
         archived: false,
@@ -2833,6 +2852,8 @@ fn ChromeBarGitSyncProbe(props: ChromeBarGitSyncProps) -> impl IntoElement {
         last_sequence: 1,
         last_read_sequence: 1,
         unread_count: 0,
+        has_unread_error: false,
+        last_error: None,
         last_preview: Some("General chat".into()),
         active_acp_state: None,
         archived: false,
@@ -3312,6 +3333,8 @@ fn RailOrderArchiveProbe(props: RailOrderArchiveProps) -> impl IntoElement {
             last_sequence: 1,
             last_read_sequence: 1,
             unread_count: 0,
+            has_unread_error: false,
+            last_error: None,
             last_preview: None,
             active_acp_state: None,
             archived: false,
@@ -3333,6 +3356,8 @@ fn RailOrderArchiveProbe(props: RailOrderArchiveProps) -> impl IntoElement {
             last_sequence: 1,
             last_read_sequence: 1,
             unread_count: 0,
+            has_unread_error: false,
+            last_error: None,
             last_preview: None,
             active_acp_state: None,
             archived: false,
@@ -3354,6 +3379,8 @@ fn RailOrderArchiveProbe(props: RailOrderArchiveProps) -> impl IntoElement {
             last_sequence: 1,
             last_read_sequence: 1,
             unread_count: 0,
+            has_unread_error: false,
+            last_error: None,
             last_preview: None,
             active_acp_state: None,
             archived: false,
@@ -3379,6 +3406,8 @@ fn RailOrderArchiveProbe(props: RailOrderArchiveProps) -> impl IntoElement {
             last_sequence: 2,
             last_read_sequence: 1,
             unread_count: 1,
+            has_unread_error: false,
+            last_error: None,
             last_preview: Some("Working on task".into()),
             active_acp_state: Some(canban_types::AcpSessionState::Running),
             archived: false,
@@ -3400,6 +3429,8 @@ fn RailOrderArchiveProbe(props: RailOrderArchiveProps) -> impl IntoElement {
             last_sequence: 1,
             last_read_sequence: 1,
             unread_count: 0,
+            has_unread_error: false,
+            last_error: None,
             last_preview: None,
             active_acp_state: None,
             archived: false,
@@ -4281,6 +4312,8 @@ fn TaskAttentionIconProbe(props: TaskAttentionIconProps) -> impl IntoElement {
             last_sequence: 1,
             last_read_sequence: 1,
             unread_count: 0,
+            has_unread_error: false,
+            last_error: None,
             last_preview: Some("Auto-merge failed".into()),
             active_acp_state: None,
             archived: false,
@@ -5274,6 +5307,8 @@ fn MergeBatch202Probe(props: MergeBatch202ProbeProps) -> impl IntoElement {
         created_at: now_ms - 5_000,
         last_preview: Some("Resolve merge conflict".into()),
         unread_count: 0,
+        has_unread_error: false,
+        last_error: None,
         active_acp_state: Some(canban_types::AcpSessionState::Running),
         external_channel: None,
     });
@@ -5412,5 +5447,825 @@ fn verify_merge_batch_conv_and_activity_202(now_ms: u64, trace: &mut EventTrace)
         .to_string(),
     );
     record_coverage_hit(MERGE_BATCH_CONV_AND_ACTIVITY_202_COVERAGE);
+    Ok(())
+}
+
+const RAIL_SINGLE_SLOT_STATUS_COVERAGE: &str =
+    "desktop_ui.rail_single_slot_status_indicators_verified";
+const RAIL_STATUS_SEND_STREAMING_DELTA: &str = "__sim_rail_status_send_streaming_delta";
+const RAIL_STATUS_SETTLE_COMPLETED_DELTA: &str = "__sim_rail_status_settle_completed_delta";
+
+#[derive(Clone, PartialEq, Props)]
+struct RailStatusProbeProps {
+    #[prop(default)]
+    now_ms: Prop<u64>,
+    #[prop(default)]
+    rpc: Prop<RailArchiveRpcQueue>,
+}
+
+#[component]
+fn RailStatusIndicatorProbe(props: RailStatusProbeProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let now_ms = props.now_ms.get_untracked();
+    let rpc = props.rpc.get_untracked();
+    let ui = Ui::with_clock(move || now_ms);
+    ui.set_rpc_dispatcher(
+        canban_types::deterministic_id_gen(now_ms),
+        move |method, params, _| {
+            let queue = rpc.0.clone();
+            async move {
+                if method == "chat.messages.list" {
+                    let tid = params["thread_id"].as_str().unwrap_or_default().to_owned();
+                    let status = if tid == "thread:conv:failed" {
+                        ChatMessageStatus::Failed
+                    } else {
+                        ChatMessageStatus::Completed
+                    };
+                    let msg = ChatMessage {
+                        id: format!("msg-{tid}-2"),
+                        thread_id: tid,
+                        sequence: 2,
+                        client_request_key: None,
+                        sender_kind: ChatSenderKind::Bot,
+                        sender_id: MAIN_BOT_ID.into(),
+                        profile_id: None,
+                        external_sender: None,
+                        parts: vec![ChatContentPart::Text {
+                            text: "Settled message".into(),
+                        }],
+                        status,
+                        created_at: now_ms - 5_000,
+                        updated_at: now_ms - 5_000,
+                    };
+                    return Ok(json!({ "messages": [msg], "has_more": false }));
+                }
+                if method == "chat.mark_read" {
+                    let (response, receive) = oneshot::channel();
+                    queue.lock().unwrap().push_back(RailArchiveRpcRequest {
+                        method,
+                        params,
+                        response,
+                    });
+                    return receive
+                        .await
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("sim rpc cancelled")));
+                }
+                Ok(json!({}))
+            }
+        },
+    );
+    ui.page.set("chats".into());
+    ui.project.set(PROJECT.into());
+    ui.hosts.set(vec![host("local", "Local", now_ms)]);
+
+    let mut snap = Snapshot {
+        projects: vec![project(PROJECT, "Canban")],
+        bots: vec![
+            Bot {
+                id: MAIN_BOT_ID.into(),
+                slug: "bot".into(),
+                name: "Chief".into(),
+                scope: BotScope::Global,
+                scope_id: None,
+                profile_id: "agy".into(),
+                acp_agent: "agy".into(),
+                model: None,
+                mode: None,
+                reasoning_effort: None,
+                orchestrator: None,
+                role_instruction: String::new(),
+                enabled_toolsets: vec!["core".into()],
+                permission_policy: PermissionPolicy::default(),
+                external_bindings: Default::default(),
+                enabled: true,
+                builtin: true,
+                created_at: now_ms - 86_400_000,
+                updated_at: now_ms - 10_000,
+            },
+            Bot {
+                id: HELPER_BOT_ID.into(),
+                slug: "helper".into(),
+                name: "Reviewer Bot".into(),
+                scope: BotScope::Global,
+                scope_id: None,
+                profile_id: "codex".into(),
+                acp_agent: "codex".into(),
+                model: None,
+                mode: None,
+                reasoning_effort: None,
+                orchestrator: None,
+                role_instruction: String::new(),
+                enabled_toolsets: vec!["core".into()],
+                permission_policy: PermissionPolicy::default(),
+                external_bindings: Default::default(),
+                enabled: true,
+                builtin: false,
+                created_at: now_ms - 86_400_000,
+                updated_at: now_ms - 10_000,
+            },
+        ],
+        chat_threads: vec![
+            // Main Bot: Thinking + unread_count=4 -> Priority keeps ONLY Thinking (no "4").
+            ChatThreadSummary {
+                id: MAIN_THREAD_ID.into(),
+                owner: ThreadOwner::Bot {
+                    bot_id: MAIN_BOT_ID.into(),
+                },
+                scope_id: None,
+                bot_id: Some(MAIN_BOT_ID.into()),
+                title: "Chief".into(),
+                acp_agent: None,
+                acp_model: None,
+                reasoning_effort: None,
+                orchestrator: None,
+                pinned: false,
+                last_message_at: now_ms - 1_000,
+                last_sequence: 5,
+                last_read_sequence: 1,
+                unread_count: 4,
+                has_unread_error: false,
+                last_error: None,
+                last_preview: Some("Thinking...".into()),
+                active_acp_state: Some(canban_types::AcpSessionState::Running),
+                archived: false,
+                external_channel: None,
+                created_at: now_ms - 100_000,
+            },
+            // Custom Bot: Replied (unread_count=3) -> ONLY "New reply" dot (no "3").
+            ChatThreadSummary {
+                id: HELPER_THREAD_ID.into(),
+                owner: ThreadOwner::Bot {
+                    bot_id: HELPER_BOT_ID.into(),
+                },
+                scope_id: None,
+                bot_id: Some(HELPER_BOT_ID.into()),
+                title: "Reviewer Bot".into(),
+                acp_agent: None,
+                acp_model: None,
+                reasoning_effort: None,
+                orchestrator: None,
+                pinned: false,
+                last_message_at: now_ms - 2_000,
+                last_sequence: 4,
+                last_read_sequence: 1,
+                unread_count: 3,
+                has_unread_error: false,
+                last_error: None,
+                last_preview: Some("Review complete".into()),
+                active_acp_state: None,
+                archived: false,
+                external_channel: None,
+                created_at: now_ms - 95_000,
+            },
+            // Idle conversation (currently selected)
+            ChatThreadSummary {
+                id: "thread:conv:idle".into(),
+                owner: ThreadOwner::conversation("conv-idle", PROJECT),
+                scope_id: Some(PROJECT.into()),
+                bot_id: None,
+                title: "Conv Idle".into(),
+                acp_agent: None,
+                acp_model: None,
+                reasoning_effort: None,
+                orchestrator: None,
+                pinned: false,
+                last_message_at: now_ms - 20_000,
+                last_sequence: 1,
+                last_read_sequence: 1,
+                unread_count: 0,
+                has_unread_error: false,
+                last_error: None,
+                last_preview: None,
+                active_acp_state: None,
+                archived: false,
+                external_channel: None,
+                created_at: now_ms - 90_000,
+            },
+            // Thinking conversation (even with unread_count=1 -> ONLY Thinking, no "1")
+            ChatThreadSummary {
+                id: "thread:conv:thinking".into(),
+                owner: ThreadOwner::conversation("conv-thinking", PROJECT),
+                scope_id: Some(PROJECT.into()),
+                bot_id: None,
+                title: "Conv Thinking".into(),
+                acp_agent: None,
+                acp_model: None,
+                reasoning_effort: None,
+                orchestrator: None,
+                pinned: false,
+                last_message_at: now_ms - 15_000,
+                last_sequence: 2,
+                last_read_sequence: 1,
+                unread_count: 1,
+                has_unread_error: false,
+                last_error: None,
+                last_preview: None,
+                active_acp_state: Some(canban_types::AcpSessionState::Running),
+                archived: false,
+                external_channel: None,
+                created_at: now_ms - 85_000,
+            },
+            // Replied conversation (unread_count=2 -> ONLY "New reply" dot, no "2")
+            ChatThreadSummary {
+                id: "thread:conv:replied".into(),
+                owner: ThreadOwner::conversation("conv-replied", PROJECT),
+                scope_id: Some(PROJECT.into()),
+                bot_id: None,
+                title: "Conv Replied".into(),
+                acp_agent: None,
+                acp_model: None,
+                reasoning_effort: None,
+                orchestrator: None,
+                pinned: false,
+                last_message_at: now_ms - 10_000,
+                last_sequence: 2,
+                last_read_sequence: 0,
+                unread_count: 2,
+                has_unread_error: false,
+                last_error: None,
+                last_preview: Some("Here is the patch".into()),
+                active_acp_state: None,
+                archived: false,
+                external_channel: None,
+                created_at: now_ms - 80_000,
+            },
+            // Permission conversation (WaitingPermission + open action + unread_count=2 -> ONLY Permission)
+            ChatThreadSummary {
+                id: "thread:conv:permission".into(),
+                owner: ThreadOwner::conversation("conv-permission", PROJECT),
+                scope_id: Some(PROJECT.into()),
+                bot_id: None,
+                title: "Conv Permission".into(),
+                acp_agent: None,
+                acp_model: None,
+                reasoning_effort: None,
+                orchestrator: None,
+                pinned: false,
+                last_message_at: now_ms - 8_000,
+                last_sequence: 2,
+                last_read_sequence: 0,
+                unread_count: 2,
+                has_unread_error: false,
+                last_error: None,
+                last_preview: None,
+                active_acp_state: Some(canban_types::AcpSessionState::WaitingPermission),
+                archived: false,
+                external_channel: None,
+                created_at: now_ms - 75_000,
+            },
+            // Failed conversation (has_unread_error=true + Running + unread_count=5 -> ONLY Failed)
+            ChatThreadSummary {
+                id: "thread:conv:failed".into(),
+                owner: ThreadOwner::conversation("conv-failed", PROJECT),
+                scope_id: Some(PROJECT.into()),
+                bot_id: None,
+                title: "Conv Failed".into(),
+                acp_agent: None,
+                acp_model: None,
+                reasoning_effort: None,
+                orchestrator: None,
+                pinned: false,
+                last_message_at: now_ms - 6_000,
+                last_sequence: 2,
+                last_read_sequence: 1,
+                unread_count: 5,
+                has_unread_error: true,
+                last_error: Some("Provider rate limited".into()),
+                last_preview: Some("Provider rate limited".into()),
+                active_acp_state: Some(canban_types::AcpSessionState::Running),
+                archived: false,
+                external_channel: None,
+                created_at: now_ms - 70_000,
+            },
+        ],
+        pending_actions: vec![fixture!({
+            "id": "act-perm-conv",
+            "host_id": "local",
+            "kind": "acp_permission",
+            "status": "open",
+            "thread_id": "thread:conv:permission",
+            "title": "Allow bash command?",
+            "payload": {},
+            "created_at": now_ms - 8_000,
+        })],
+        ..Snapshot::default()
+    };
+    // Pre-seed Conv Idle thread cache so live chat.delta transitions can be verified directly.
+    ui.chats.threads.update(|map| {
+        let entry = map.entry("thread:conv:idle".to_owned()).or_default();
+        entry.initialized = true;
+        entry.highwater_sequence = 1;
+        entry.messages.push(ChatMessage {
+            id: "msg-idle-1".into(),
+            thread_id: "thread:conv:idle".into(),
+            sequence: 1,
+            client_request_key: None,
+            sender_kind: ChatSenderKind::User,
+            sender_id: "user".into(),
+            profile_id: None,
+            external_sender: None,
+            parts: vec![ChatContentPart::Text { text: "hi".into() }],
+            status: ChatMessageStatus::Completed,
+            created_at: now_ms - 20_000,
+            updated_at: now_ms - 20_000,
+        });
+    });
+    // Ensure snapshot reflects read_seq=1 on Conv Idle.
+    snap.chat_threads[2].last_read_sequence = 1;
+    ui.snapshot.set(snap);
+    ui.chats.selected_thread.set("thread:conv:idle".into());
+
+    view()
+        .size_full()
+        .child(
+            view()
+                .absolute()
+                .label(RAIL_STATUS_SEND_STREAMING_DELTA)
+                .on_press(move |_: &()| {
+                    chats::state::apply_chat_delta_event(
+                        ui,
+                        "local",
+                        "thread:conv:idle",
+                        serde_json::to_value(ChatDeltaPatch::FullMessage {
+                            message: ChatMessage {
+                                id: "msg-idle-2".into(),
+                                thread_id: "thread:conv:idle".into(),
+                                sequence: 2,
+                                client_request_key: None,
+                                sender_kind: ChatSenderKind::Bot,
+                                sender_id: MAIN_BOT_ID.into(),
+                                profile_id: None,
+                                external_sender: None,
+                                parts: vec![ChatContentPart::Thinking {
+                                    text: "Thinking through the request...".into(),
+                                }],
+                                status: ChatMessageStatus::Streaming,
+                                created_at: now_ms - 1_000,
+                                updated_at: now_ms - 1_000,
+                            },
+                        })
+                        .ok(),
+                        None,
+                    );
+                }),
+        )
+        .child(
+            view()
+                .absolute()
+                .label(RAIL_STATUS_SETTLE_COMPLETED_DELTA)
+                .on_press(move |_: &()| {
+                    chats::state::apply_chat_delta_event(
+                        ui,
+                        "local",
+                        "thread:conv:idle",
+                        serde_json::to_value(ChatDeltaPatch::FullMessage {
+                            message: ChatMessage {
+                                id: "msg-idle-2".into(),
+                                thread_id: "thread:conv:idle".into(),
+                                sequence: 2,
+                                client_request_key: None,
+                                sender_kind: ChatSenderKind::Bot,
+                                sender_id: MAIN_BOT_ID.into(),
+                                profile_id: None,
+                                external_sender: None,
+                                parts: vec![ChatContentPart::Text {
+                                    text: "Final reply ready.".into(),
+                                }],
+                                status: ChatMessageStatus::Completed,
+                                created_at: now_ms - 1_000,
+                                updated_at: now_ms,
+                            },
+                        })
+                        .ok(),
+                        None,
+                    );
+                }),
+        )
+        .child(canban_ui::sidebar(ui))
+}
+
+fn verify_rail_single_slot_status_indicators(now_ms: u64, trace: &mut EventTrace) -> Result<()> {
+    // 1. Storage-layer truth: streaming thinking messages NEVER count as unread;
+    //    completed non-user replies DO; failed turns set has_unread_error and clear on mark_read;
+    //    interrupted turns produce neither unread reply nor error.
+    {
+        let temp_home = tempfile::tempdir()
+            .context("create isolated tempdir for sidebar status store verification")?;
+        let mut store = canban_storage::Store::open(temp_home.path())
+            .context("open isolated store for sidebar status verification")?;
+        let tid = "thread:conv:storage-status-test";
+        let thread = canban_types::ChatThread {
+            id: tid.into(),
+            owner: ThreadOwner::conversation("storage-status-test", PROJECT),
+            scope_id: Some(PROJECT.into()),
+            bot_id: Some(MAIN_BOT_ID.into()),
+            title: "Status Test".into(),
+            acp_agent: None,
+            acp_model: None,
+            reasoning_effort: None,
+            orchestrator: None,
+            pinned: false,
+            last_message_at: now_ms,
+            last_sequence: 0,
+            archived: false,
+            external_channel: None,
+            created_at: now_ms,
+        };
+        store.write_topic("chat", |db| {
+            db.save_chat_thread(&thread)?;
+            let (u1, _) = db.append_chat_message(&ChatMessage {
+                id: "m1".into(),
+                thread_id: tid.into(),
+                sequence: 0,
+                client_request_key: None,
+                sender_kind: ChatSenderKind::User,
+                sender_id: "user".into(),
+                profile_id: None,
+                external_sender: None,
+                parts: vec![ChatContentPart::Text {
+                    text: "Hello".into(),
+                }],
+                status: ChatMessageStatus::Completed,
+                created_at: now_ms + 1,
+                updated_at: now_ms + 1,
+            })?;
+            db.mark_chat_read(tid, u1.sequence, now_ms + 1)?;
+
+            // Append thinking/streaming placeholder: unread_count MUST stay 0 and max_settled MUST stay 1.
+            let (mut a1, _) = db.append_chat_message(&ChatMessage {
+                id: "m2".into(),
+                thread_id: tid.into(),
+                sequence: 0,
+                client_request_key: None,
+                sender_kind: ChatSenderKind::Bot,
+                sender_id: MAIN_BOT_ID.into(),
+                profile_id: None,
+                external_sender: None,
+                parts: vec![ChatContentPart::Thinking {
+                    text: "Reasoning...".into(),
+                }],
+                status: ChatMessageStatus::Streaming,
+                created_at: now_ms + 2,
+                updated_at: now_ms + 2,
+            })?;
+            ensure!(
+                db.max_settled_chat_sequence(tid)? == 1,
+                "max_settled_chat_sequence must exclude in-flight Streaming message"
+            );
+            let summary_thinking = db
+                .list_chat_thread_summaries(20)?
+                .into_iter()
+                .find(|t| t.id == tid)
+                .context("missing thread summary while thinking")?;
+            ensure!(
+                summary_thinking.unread_count == 0 && !summary_thinking.has_unread_error,
+                "streaming thinking placeholder must not register as unread or error: {summary_thinking:?}"
+            );
+
+            // Finalize as Completed: unread_count MUST become 1, has_unread_error=false.
+            a1.parts.push(ChatContentPart::Text {
+                text: "Done!".into(),
+            });
+            a1.status = ChatMessageStatus::Completed;
+            a1.updated_at = now_ms + 3;
+            db.update_chat_message(&a1)?;
+            let summary_replied = db
+                .list_chat_thread_summaries(20)?
+                .into_iter()
+                .find(|t| t.id == tid)
+                .context("missing thread summary after reply")?;
+            ensure!(
+                summary_replied.unread_count == 1 && !summary_replied.has_unread_error,
+                "completed bot reply must set unread_count=1: {summary_replied:?}"
+            );
+            db.mark_chat_read(tid, a1.sequence, now_ms + 4)?;
+            let summary_read = db
+                .list_chat_thread_summaries(20)?
+                .into_iter()
+                .find(|t| t.id == tid)
+                .context("missing thread summary after mark_read")?;
+            ensure!(
+                summary_read.unread_count == 0 && !summary_read.has_unread_error,
+                "mark_chat_read must clear unread_count: {summary_read:?}"
+            );
+
+            // Append Failed turn: unread_count MUST stay 0, has_unread_error=true, last_error populated.
+            let (f1, _) = db.append_chat_message(&ChatMessage {
+                id: "m3".into(),
+                thread_id: tid.into(),
+                sequence: 0,
+                client_request_key: None,
+                sender_kind: ChatSenderKind::Bot,
+                sender_id: MAIN_BOT_ID.into(),
+                profile_id: None,
+                external_sender: None,
+                parts: vec![ChatContentPart::Text {
+                    text: "ACP turn failed: upstream 503".into(),
+                }],
+                status: ChatMessageStatus::Failed,
+                created_at: now_ms + 5,
+                updated_at: now_ms + 5,
+            })?;
+            let summary_failed = db
+                .list_chat_thread_summaries(20)?
+                .into_iter()
+                .find(|t| t.id == tid)
+                .context("missing thread summary after failure")?;
+            ensure!(
+                summary_failed.unread_count == 0
+                    && summary_failed.has_unread_error
+                    && summary_failed
+                        .last_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("503")),
+                "failed turn must set has_unread_error + last_error without bumping unread_count: {summary_failed:?}"
+            );
+            db.mark_chat_read(tid, f1.sequence, now_ms + 6)?;
+            let summary_failed_read = db
+                .list_chat_thread_summaries(20)?
+                .into_iter()
+                .find(|t| t.id == tid)
+                .context("missing thread summary after reading failure")?;
+            ensure!(
+                !summary_failed_read.has_unread_error && summary_failed_read.last_error.is_none(),
+                "mark_chat_read must clear has_unread_error and last_error: {summary_failed_read:?}"
+            );
+
+            // Append Interrupted turn: neither unread_count nor has_unread_error.
+            let (_i1, _) = db.append_chat_message(&ChatMessage {
+                id: "m4".into(),
+                thread_id: tid.into(),
+                sequence: 0,
+                client_request_key: None,
+                sender_kind: ChatSenderKind::Bot,
+                sender_id: MAIN_BOT_ID.into(),
+                profile_id: None,
+                external_sender: None,
+                parts: vec![ChatContentPart::Thinking {
+                    text: "Cancelled".into(),
+                }],
+                status: ChatMessageStatus::Interrupted,
+                created_at: now_ms + 7,
+                updated_at: now_ms + 7,
+            })?;
+            let summary_interrupted = db
+                .list_chat_thread_summaries(20)?
+                .into_iter()
+                .find(|t| t.id == tid)
+                .context("missing thread summary after interrupt")?;
+            ensure!(
+                summary_interrupted.unread_count == 0 && !summary_interrupted.has_unread_error,
+                "interrupted turn must not trigger unread reply or error: {summary_interrupted:?}"
+            );
+            Ok(())
+        })?;
+    }
+
+    // 2. Mounted Desktop Sidebar UI verification.
+    let rpc = RailArchiveRpcQueue::default();
+    let rpc_prop = rpc.clone();
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(1440.), px(900.)));
+    core.set_components(nsh_base::registry());
+    core.set_tree_order_tracking(true);
+    core.mount_root(&Root::new::<RailStatusIndicatorProbe>(move || {
+        RailStatusProbeProps {
+            now_ms: now_ms.into(),
+            rpc: rpc_prop.clone().into(),
+        }
+    }));
+    let mut mounted = Mounted::default();
+    mounted
+        .pump(&mut core, &clock)
+        .context("initial mount of RailStatusIndicatorProbe")?;
+
+    let sidebar_w = canban_ui::rail::WORKSPACE_SIDEBAR_WIDTH;
+    let footer_y = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            (node.label.as_deref() == Some("Schedules"))
+                .then(|| mounted.abs_rect(id).map(|r| r.1))
+                .flatten()
+        })
+        .context("missing Schedules footer button")?;
+
+    // Zero numeric unread badges ("1".."5") may appear in the conversation/bot/task body above the footer.
+    let body_numeric_badges: Vec<String> = mounted
+        .nodes
+        .iter()
+        .filter_map(|(&id, node)| {
+            let is_num = matches!(node.text.as_str(), "1" | "2" | "3" | "4" | "5");
+            if !is_num {
+                return None;
+            }
+            let rect = mounted.abs_rect(id)?;
+            (rect.0 < sidebar_w + 0.5 && rect.1 + rect.3 < footer_y - 1.0)
+                .then(|| node.text.clone())
+        })
+        .collect();
+    ensure!(
+        body_numeric_badges.is_empty(),
+        "sidebar conversation/bot/task rows must render zero numeric badges, found: {body_numeric_badges:?}"
+    );
+
+    let count_labels = |mounted: &Mounted, lbl: &str| -> usize {
+        mounted
+            .nodes
+            .iter()
+            .filter(|&(&id, node)| {
+                node.label.as_deref() == Some(lbl)
+                    && mounted
+                        .abs_rect(id)
+                        .is_some_and(|r| r.0 >= -0.5 && r.0 + r.2 <= sidebar_w + 0.5)
+            })
+            .count()
+    };
+
+    // Initial counts across the 7 rows:
+    // - Thinking (2): Main Bot + Conv Thinking
+    // - New reply (2): Reviewer Bot + Conv Replied
+    // - Permission (1): Conv Permission ("Allow bash command?")
+    // - Failed (1): Conv Failed ("Provider rate limited")
+    // - Idle (1): Conv Idle (none)
+    ensure!(
+        count_labels(&mounted, "Thinking") == 2,
+        "expected 2 Thinking indicators, got {}",
+        count_labels(&mounted, "Thinking")
+    );
+    ensure!(
+        count_labels(&mounted, "New reply") == 2,
+        "expected 2 New reply indicators, got {}",
+        count_labels(&mounted, "New reply")
+    );
+    ensure!(
+        count_labels(&mounted, "Allow bash command?") == 1,
+        "expected 1 Permission indicator ('Allow bash command?'), got {}",
+        count_labels(&mounted, "Allow bash command?")
+    );
+    ensure!(
+        count_labels(&mounted, "Provider rate limited") == 1,
+        "expected 1 Failed indicator ('Provider rate limited'), got {}",
+        count_labels(&mounted, "Provider rate limited")
+    );
+
+    // 3. Streaming delta on currently selected thread MUST NOT dispatch chat.mark_read;
+    //    settling that message to Completed MUST dispatch chat.mark_read(sequence=2).
+    let send_stream_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            (node.label.as_deref() == Some(RAIL_STATUS_SEND_STREAMING_DELTA)).then_some(id)
+        })
+        .context("missing RAIL_STATUS_SEND_STREAMING_DELTA trigger")?;
+    ensure!(
+        core.component_event(send_stream_id, EventKind::Press, &EventPayload::None),
+        "failed to trigger streaming delta"
+    );
+    mounted.pump(&mut core, &clock)?;
+    ensure!(
+        rpc.0.lock().unwrap().is_empty(),
+        "incoming Streaming delta must NOT call chat.mark_read"
+    );
+
+    let settle_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            (node.label.as_deref() == Some(RAIL_STATUS_SETTLE_COMPLETED_DELTA)).then_some(id)
+        })
+        .context("missing RAIL_STATUS_SETTLE_COMPLETED_DELTA trigger")?;
+    ensure!(
+        core.component_event(settle_id, EventKind::Press, &EventPayload::None),
+        "failed to trigger settled completed delta"
+    );
+    mounted.pump(&mut core, &clock)?;
+    let mark_req = rpc
+        .0
+        .lock()
+        .unwrap()
+        .pop_front()
+        .context("settling streaming message on active thread must call chat.mark_read")?;
+    ensure!(
+        mark_req.method == "chat.mark_read"
+            && mark_req.params["thread_id"].as_str() == Some("thread:conv:idle")
+            && mark_req.params["sequence"].as_u64() == Some(2),
+        "unexpected mark_read params on active thread completion: {:?}",
+        mark_req.params
+    );
+    let _ = mark_req.response.send(Ok(json!({
+        "read_cursor": {
+            "thread_id": "thread:conv:idle",
+            "last_read_sequence": 2,
+            "updated_at": now_ms,
+        }
+    })));
+    mounted.pump(&mut core, &clock)?;
+
+    // 4. Clicking Conv Replied and Conv Failed marks them read and clears their indicators,
+    //    while clicking Conv Permission keeps the amber permission indicator until resolved.
+    let click_row_by_title =
+        |core: &mut Core<ApproxTextEngine>, mounted: &Mounted, title: &str| -> Result<()> {
+            let text_id = mounted
+                .nodes
+                .iter()
+                .find_map(|(&id, node)| (node.text == title).then_some(id))
+                .with_context(|| format!("missing sidebar row text {title:?}"))?;
+            let mut cur = mounted.nodes[&text_id].parent;
+            let mut press_id = None;
+            while let Some(pid) = cur {
+                if let Some(pnode) = mounted.nodes.get(&pid) {
+                    if pnode.events.contains(EventKind::Press) {
+                        press_id = Some(pid);
+                        break;
+                    }
+                    cur = pnode.parent;
+                } else {
+                    break;
+                }
+            }
+            let press_id =
+                press_id.with_context(|| format!("missing press ancestor for {title:?}"))?;
+            ensure!(
+                core.component_event(press_id, EventKind::Press, &EventPayload::None),
+                "Press was not handled on {title:?}"
+            );
+            Ok(())
+        };
+
+    // Click Conv Replied -> optimistic ThreadMarkRead clears its "New reply" dot (2 -> 1).
+    click_row_by_title(&mut core, &mounted, "Conv Replied")?;
+    mounted.pump(&mut core, &clock)?;
+    while let Some(req) = rpc.0.lock().unwrap().pop_front() {
+        let tid = req.params["thread_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let seq = req.params["sequence"].as_u64().unwrap_or(2);
+        let _ = req.response.send(Ok(json!({
+            "read_cursor": { "thread_id": tid, "last_read_sequence": seq, "updated_at": now_ms }
+        })));
+    }
+    mounted.pump(&mut core, &clock)?;
+    ensure!(
+        count_labels(&mounted, "New reply") == 1,
+        "clicking Conv Replied must clear its New reply dot (expected 1 remaining, got {})",
+        count_labels(&mounted, "New reply")
+    );
+
+    // Click Conv Failed -> optimistic ThreadMarkRead clears its Failed indicator (1 -> 0).
+    click_row_by_title(&mut core, &mounted, "Conv Failed")?;
+    mounted.pump(&mut core, &clock)?;
+    while let Some(req) = rpc.0.lock().unwrap().pop_front() {
+        let tid = req.params["thread_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let seq = req.params["sequence"].as_u64().unwrap_or(2);
+        let _ = req.response.send(Ok(json!({
+            "read_cursor": { "thread_id": tid, "last_read_sequence": seq, "updated_at": now_ms }
+        })));
+    }
+    mounted.pump(&mut core, &clock)?;
+    ensure!(
+        count_labels(&mounted, "Provider rate limited") == 0,
+        "clicking Conv Failed must clear its Failed indicator (got {})",
+        count_labels(&mounted, "Provider rate limited")
+    );
+
+    // Click Conv Permission -> Permission indicator MUST persist until the action is resolved.
+    click_row_by_title(&mut core, &mounted, "Conv Permission")?;
+    mounted.pump(&mut core, &clock)?;
+    while let Some(req) = rpc.0.lock().unwrap().pop_front() {
+        let tid = req.params["thread_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let seq = req.params["sequence"].as_u64().unwrap_or(2);
+        let _ = req.response.send(Ok(json!({
+            "read_cursor": { "thread_id": tid, "last_read_sequence": seq, "updated_at": now_ms }
+        })));
+    }
+    mounted.pump(&mut core, &clock)?;
+    ensure!(
+        count_labels(&mounted, "Allow bash command?") == 1,
+        "clicking Conv Permission without resolving must preserve Permission indicator"
+    );
+
+    trace.record_actor(
+        106,
+        now_ms,
+        "DesktopUI",
+        "rail_single_slot_status_indicators_verified",
+        json!({
+            "thinking_count": 2,
+            "replied_cleared": true,
+            "failed_cleared": true,
+            "permission_persisted": true,
+        })
+        .to_string(),
+    );
+    record_coverage_hit(RAIL_SINGLE_SLOT_STATUS_COVERAGE);
     Ok(())
 }

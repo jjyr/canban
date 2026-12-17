@@ -794,10 +794,10 @@ impl AppServer {
             let thread = db
                 .get_chat_thread(thread_id)?
                 .with_context(|| format!("Chat thread not found: {thread_id}"))?;
-            let seq = p
-                .get("sequence")
-                .and_then(Value::as_u64)
-                .unwrap_or(thread.last_sequence);
+            let seq = match p.get("sequence").and_then(Value::as_u64) {
+                Some(explicit) => explicit,
+                None => db.max_settled_chat_sequence(&thread.id)?,
+            };
             db.mark_chat_read(&thread.id, seq, now_ms)
         })?;
         self.emit("chat", None);

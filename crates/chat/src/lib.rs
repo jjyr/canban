@@ -22,6 +22,30 @@ fn default_one_u64() -> u64 {
     1
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Normalize whitespace and truncate a single-line summary to at most `max_chars` Unicode scalars.
+pub fn truncate_single_line(raw: &str, max_chars: usize) -> Option<String> {
+    if max_chars == 0 {
+        return None;
+    }
+    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return None;
+    }
+    if normalized.chars().count() <= max_chars {
+        Some(normalized)
+    } else {
+        let truncated: String = normalized
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
+        Some(format!("{}…", truncated.trim_end()))
+    }
+}
+
 /// Deterministic thread ID helper for a bot-owned conversation.
 pub fn bot_thread_id(bot_id: &str) -> String {
     format!("thread:bot:{bot_id}")
@@ -325,6 +349,14 @@ pub struct ChatThreadSummary {
     pub last_read_sequence: u64,
     #[serde(default)]
     pub unread_count: u64,
+    /// `true` when at least one unread message (`sequence > last_read_sequence`) ended with
+    /// [`ChatMessageStatus::Failed`]. Clears automatically once `last_read_sequence` advances
+    /// past the failed message (or when the user sends a new message).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_unread_error: bool,
+    /// Concise single-line error summary for an unread failure (bounded to 140 chars), `None` once read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_preview: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
