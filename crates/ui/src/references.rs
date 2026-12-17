@@ -186,7 +186,9 @@ pub fn attach_with_commands(
                         .enumerate()
                         .map(|(order, cmd)| {
                             let mut detail_parts: Vec<&str> = Vec::new();
-                            if cmd.kind.as_deref() == Some("skill") {
+                            if crate::chats::commands::is_project_skill(cmd) {
+                                detail_parts.push("Project skill");
+                            } else if cmd.kind.as_deref() == Some("skill") {
                                 detail_parts.push("Skill");
                             }
                             if let Some(h) = cmd

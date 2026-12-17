@@ -528,6 +528,9 @@ pub struct BotCommandInfo {
     /// Optional category (`"command"` or `"skill"`) when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// Optional origin scope (`"project"` when discovered from the active project/worktree).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 /// Portable `* Chief` state bundle for live Primary Host machine migration (`chief.export` / `chief.import`).

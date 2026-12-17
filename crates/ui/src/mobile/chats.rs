@@ -2982,7 +2982,7 @@ fn thread_view_inner(
     let fetch_epoch = stored(0u64);
     let bot_commands: Signal<Vec<BotCommandInfo>> = signal(Vec::new());
     let commands_epoch = stored(0u64);
-    let commands_key = stored(Option::<(String, String)>::None);
+    let commands_key = stored(Option::<(String, String, String)>::None);
     let commands_event_tick = signal(0u64);
     let last_commands_event_tick = stored(0u64);
     let send_seq = stored(0u64);
@@ -3402,19 +3402,23 @@ fn thread_view_inner(
         });
     }
 
-    // Fetch `acp.commands.list` whenever the active host or effective ACP runtime
-    // changes (regardless of whether the thread has a bound Bot), or on push event.
+    // Fetch `acp.commands.list` whenever the active host, effective ACP runtime,
+    // or workspace scope (project / card worktree) changes, or on push event.
     effect(move || {
         #[cfg(target_arch = "wasm32")]
         if !hydrated.get() {
             return;
         }
         let m = model.get();
-        let host = ui
-            .snapshot
-            .with_untracked(|s| s.host_of(&m.thread_id).to_owned());
-        let next_key =
-            (!m.bot_acp_agent.trim().is_empty()).then(|| (host, m.bot_acp_agent.clone()));
+        let (host, scope_key, project_id) = ui.snapshot.with(|s| {
+            (
+                s.host_of(&m.thread_id).to_owned(),
+                chat_state::commands_scope_key_for_thread(s, &m.thread_id),
+                chat_state::thread_scope_project_id(s, &m.thread_id),
+            )
+        });
+        let next_key = (!m.bot_acp_agent.trim().is_empty())
+            .then(|| (host, m.bot_acp_agent.clone(), scope_key));
         let ev_tick = commands_event_tick.get();
         let prev_key = commands_key.with(|k| k.clone());
         let prev_tick = last_commands_event_tick.get();
@@ -3434,7 +3438,7 @@ fn thread_view_inner(
         let ticket = commands_epoch.get().wrapping_add(1);
         commands_epoch.replace(ticket);
 
-        let Some((_host_id, agent)) = next_key else {
+        let Some((_host_id, agent, _scope)) = next_key else {
             bot_commands.set(Vec::new());
             return;
         };
@@ -3451,6 +3455,13 @@ fn thread_view_inner(
                 "acp_agent": agent,
                 "thread_id": tid_req,
             });
+            if let Some(pid) = project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !canban_types::is_global_project_id(s))
+            {
+                params["project_id"] = json!(pid);
+            }
             if let Some(h) = remote_host {
                 params["host_id"] = json!(h);
             }
@@ -4319,6 +4330,7 @@ fn thread_view_inner(
             let mut list = view().w_full().gap_0();
             for (idx, cmd) in matches.into_iter().enumerate() {
                 let cmd_name = cmd.name.clone();
+                let is_project_skill = chat_commands::is_project_skill(&cmd);
                 let is_skill = cmd.kind.as_deref() == Some("skill");
                 let hint = cmd
                     .input_hint
@@ -4378,10 +4390,14 @@ fn thread_view_inner(
                             .bg(INSET)
                             .flex_shrink_0()
                             .child(
-                                text("skill")
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(MUTED),
+                                text(if is_project_skill {
+                                    "project skill"
+                                } else {
+                                    "skill"
+                                })
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(MUTED),
                             ),
                     );
                 }

@@ -1033,6 +1033,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "bot_redesign.worktree_mcp_and_rich_embed",
     "bot_redesign.git_observe_milestone_dedup_and_global_skip",
     "bot_redesign.acp_available_commands_and_cache",
+    "bot_redesign.project_skills_discovery_and_isolation",
     "web_gateway.pairing_rate_limit_and_single_use",
     "web_gateway.session_lifecycle_and_revocation",
     "web_gateway.push_ssrf_and_vapid_persisted",
@@ -1244,6 +1245,7 @@ const BOT_REDESIGN_LIFECYCLE_REQUIRED_COVERAGE: &[&str] = &[
     "bot_redesign.worktree_mcp_and_rich_embed",
     "bot_redesign.git_observe_milestone_dedup_and_global_skip",
     "bot_redesign.acp_available_commands_and_cache",
+    "bot_redesign.project_skills_discovery_and_isolation",
 ];
 
 const WEB_GATEWAY_LIFECYCLE_REQUIRED_COVERAGE: &[&str] = &[

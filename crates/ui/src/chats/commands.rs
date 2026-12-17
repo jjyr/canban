@@ -67,13 +67,20 @@ pub fn detect_slash_trigger(text: &str, caret_utf16: Option<u32>) -> Option<Slas
     })
 }
 
+/// Returns `true` when `cmd` is a project-scoped skill discovered from the active
+/// project or worktree directory.
+pub fn is_project_skill(cmd: &BotCommandInfo) -> bool {
+    cmd.kind.as_deref() == Some("skill") && cmd.scope.as_deref() == Some("project")
+}
+
 /// Filter and rank commands case-insensitively by `query`:
 /// 1. Exact `name` match
 /// 2. Prefix match on `name`
 /// 3. Substring match on `name`
 /// 4. Substring match on `description`
 ///
-/// Capped at `limit` items so large command/skill catalogs stay responsive.
+/// Within the same match rank, project-scoped skills sort ahead of global
+/// commands and skills. Capped at `limit` items so large catalogs stay responsive.
 pub fn filter_commands<'a>(
     commands: &'a [BotCommandInfo],
     query: &str,
@@ -87,7 +94,7 @@ pub fn filter_commands<'a>(
         return commands.iter().take(limit).collect();
     }
 
-    let mut ranked: Vec<(u8, String, usize, &'a BotCommandInfo)> = commands
+    let mut ranked: Vec<(u8, bool, String, usize, &'a BotCommandInfo)> = commands
         .iter()
         .enumerate()
         .filter_map(|(idx, cmd)| {
@@ -103,7 +110,8 @@ pub fn filter_commands<'a>(
             } else {
                 return None;
             };
-            Some((rank, name_lower, idx, cmd))
+            let not_project = cmd.scope.as_deref() != Some("project");
+            Some((rank, not_project, name_lower, idx, cmd))
         })
         .collect();
 
@@ -111,11 +119,12 @@ pub fn filter_commands<'a>(
         a.0.cmp(&b.0)
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
     });
     ranked
         .into_iter()
         .take(limit)
-        .map(|(_, _, _, cmd)| cmd)
+        .map(|(_, _, _, _, cmd)| cmd)
         .collect()
 }
 

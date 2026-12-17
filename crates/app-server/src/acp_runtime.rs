@@ -415,6 +415,7 @@ pub struct AcpRuntime {
     capabilities: Mutex<BTreeMap<String, AcpAgentCapabilities>>,
     bot_commands: Mutex<BTreeMap<String, Vec<BotCommandInfo>>>,
     runtime_commands: Mutex<BTreeMap<String, Vec<BotCommandInfo>>>,
+    workspace_commands: Mutex<BTreeMap<(String, String), Vec<BotCommandInfo>>>,
     runtime_last_probed_ms: Mutex<BTreeMap<String, u64>>,
     custom_transport: std::sync::atomic::AtomicBool,
     runtime_cache_loaded: std::sync::atomic::AtomicBool,
@@ -434,6 +435,7 @@ impl AcpRuntime {
             capabilities: Mutex::new(BTreeMap::new()),
             bot_commands: Mutex::new(BTreeMap::new()),
             runtime_commands: Mutex::new(BTreeMap::new()),
+            workspace_commands: Mutex::new(BTreeMap::new()),
             runtime_last_probed_ms: Mutex::new(BTreeMap::new()),
             custom_transport: std::sync::atomic::AtomicBool::new(false),
             runtime_cache_loaded: std::sync::atomic::AtomicBool::new(false),
@@ -685,6 +687,7 @@ impl AcpRuntime {
         self.pending_permissions.lock().unwrap().clear();
         self.bot_commands.lock().unwrap().clear();
         self.runtime_commands.lock().unwrap().clear();
+        self.workspace_commands.lock().unwrap().clear();
         self.delegation_writebacks.lock().unwrap().clear();
         self.workflow_hooks.lock().unwrap().clear();
         self.active_turns.lock().unwrap().clear();
@@ -943,17 +946,105 @@ fn upsert_subagent_part(
     }
 }
 
+fn acp_command_to_bot_command(c: canban_acp::AcpAvailableCommand) -> BotCommandInfo {
+    BotCommandInfo {
+        name: c.name,
+        description: c.description,
+        input_hint: c.input_hint,
+        kind: c.kind,
+        scope: c.scope,
+    }
+}
+
 fn parse_available_commands_update(update: &Value) -> Option<Vec<BotCommandInfo>> {
-    canban_acp::parse_available_commands_update(update).map(|cmds| {
-        cmds.into_iter()
-            .map(|c| BotCommandInfo {
-                name: c.name,
-                description: c.description,
-                input_hint: c.input_hint,
-                kind: c.kind,
-            })
-            .collect()
-    })
+    canban_acp::parse_available_commands_update(update)
+        .map(|cmds| cmds.into_iter().map(acp_command_to_bot_command).collect())
+}
+
+fn normalize_workspace_cwd_key(cwd: &str) -> String {
+    let trimmed = cwd.trim();
+    if trimmed.len() <= 1 {
+        return trimmed.to_owned();
+    }
+    let stripped = trimmed.trim_end_matches(['/', '\\']);
+    if stripped.is_empty() {
+        trimmed
+            .chars()
+            .next()
+            .map(|c| c.to_string())
+            .unwrap_or_default()
+    } else {
+        stripped.to_owned()
+    }
+}
+
+fn normalize_backend_kind(raw_agent: &str) -> Option<AcpBackendKind> {
+    canban_runtimes::AcpBackendKind::parse(raw_agent.trim()).map(map_profile_backend)
+}
+
+fn merge_project_skills(
+    base: Vec<BotCommandInfo>,
+    discovered: Vec<BotCommandInfo>,
+) -> Vec<BotCommandInfo> {
+    let mut base_meta: BTreeMap<String, (Option<String>, String)> = BTreeMap::new();
+    for cmd in &base {
+        let key = cmd.name.to_ascii_lowercase();
+        base_meta
+            .entry(key)
+            .or_insert_with(|| (cmd.input_hint.clone(), cmd.description.clone()));
+    }
+
+    let mut seen = std::collections::BTreeSet::new();
+    let mut merged = Vec::with_capacity(discovered.len() + base.len());
+
+    // 1. Project skills discovered from the active backend's recommended skill dirs.
+    for mut skill in discovered {
+        let key = skill.name.to_ascii_lowercase();
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        if let Some((hint, desc)) = base_meta.get(&key) {
+            if skill.input_hint.is_none() {
+                skill.input_hint = hint.clone();
+            }
+            if skill.description.trim().is_empty() && !desc.trim().is_empty() {
+                skill.description = desc.clone();
+            }
+        }
+        if skill.kind.is_none() {
+            skill.kind = Some("skill".to_owned());
+        }
+        skill.scope = Some("project".to_owned());
+        merged.push(skill);
+    }
+
+    // 2. Session-advertised project-scoped items (e.g. Codex `skills/list` repo skills).
+    for cmd in &base {
+        if cmd.scope.as_deref() != Some("project") {
+            continue;
+        }
+        let key = cmd.name.to_ascii_lowercase();
+        if seen.insert(key) {
+            merged.push(cmd.clone());
+        }
+    }
+
+    // 3. Remaining global commands and skills preserving original order.
+    for cmd in base {
+        let key = cmd.name.to_ascii_lowercase();
+        if seen.insert(key) {
+            merged.push(cmd);
+        }
+    }
+
+    merged
+}
+
+struct CommandsQuery {
+    bot_id: Option<String>,
+    acp_agent: String,
+    runtime_only: bool,
+    workspace_cwd: Option<String>,
 }
 
 /// Apply an incoming ACP `session/update` JSON payload onto `parts`, returning the incremental
@@ -1527,40 +1618,218 @@ impl AppServer {
         self.runtime_available_commands(&acp_agent)
     }
 
+    fn is_project_workspace_cwd(&self, cwd: &str) -> bool {
+        let trimmed = cwd.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let path = Path::new(trimmed);
+        path != self.home && !path.starts_with(self.home.join("bots"))
+    }
+
+    fn resolve_card_workspace_cwd(&self, db: Db<'_>, card_id: &str) -> Option<String> {
+        let card = db.get::<Card>(card_id).ok()?;
+        if let Some(path) = card
+            .workspace
+            .as_ref()
+            .map(|w| w.path.trim())
+            .filter(|s| !s.is_empty() && self.is_project_workspace_cwd(s))
+        {
+            return Some(path.to_owned());
+        }
+        if let Some(wt) = card
+            .worktree
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && self.is_project_workspace_cwd(s))
+        {
+            return Some(wt.to_owned());
+        }
+        let project = db.get::<Project>(&card.project_id).ok()?;
+        (!project.directory.trim().is_empty() && self.is_project_workspace_cwd(&project.directory))
+            .then_some(project.directory)
+    }
+
+    fn resolve_merge_batch_workspace_cwd(&self, db: Db<'_>, batch_id: &str) -> Option<String> {
+        let batch = db.get::<canban_types::MergeBatch>(batch_id).ok()?;
+        if !batch.worktree.trim().is_empty() && self.is_project_workspace_cwd(&batch.worktree) {
+            return Some(batch.worktree);
+        }
+        let project = db.get::<Project>(&batch.project_id).ok()?;
+        (!project.directory.trim().is_empty() && self.is_project_workspace_cwd(&project.directory))
+            .then_some(project.directory)
+    }
+
+    fn resolve_thread_workspace_cwd(&self, db: Db<'_>, thread: &ChatThread) -> Option<String> {
+        let merge_batch_id = match &thread.owner {
+            canban_bots::ThreadOwner::Resource(r) if r.kind == "merge_batch" => Some(r.id.as_str()),
+            _ => thread
+                .id
+                .strip_prefix("thread:merge_batch:")
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        };
+        if let Some(batch_id) = merge_batch_id
+            && let Some(dir) = self.resolve_merge_batch_workspace_cwd(db, batch_id)
+        {
+            return Some(dir);
+        }
+        let card_id = thread
+            .id
+            .strip_prefix("thread:card:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(match &thread.owner {
+                canban_bots::ThreadOwner::Resource(r) if r.kind == "card" => Some(r.id.as_str()),
+                _ => None,
+            });
+        if let Some(card_id) = card_id
+            && let Some(dir) = self.resolve_card_workspace_cwd(db, card_id)
+        {
+            return Some(dir);
+        }
+        let is_bot_thread = matches!(thread.owner, canban_bots::ThreadOwner::Bot { .. })
+            || thread.id.starts_with("thread:bot:");
+        if is_bot_thread {
+            return None;
+        }
+        let scope_id = match &thread.owner {
+            canban_bots::ThreadOwner::Resource(r) => r.scope_id.as_deref(),
+            canban_bots::ThreadOwner::Bot { .. } => None,
+        }
+        .or(thread.scope_id.as_deref());
+        if let Some(scope_id) = scope_id
+            && !is_global_project_id(scope_id)
+            && let Ok(project) = db.get::<Project>(scope_id)
+            && !project.directory.trim().is_empty()
+            && self.is_project_workspace_cwd(&project.directory)
+        {
+            return Some(project.directory);
+        }
+        None
+    }
+
+    fn workspace_available_commands(
+        &self,
+        raw_agent: &str,
+        workspace_cwd: &str,
+    ) -> (Vec<BotCommandInfo>, &'static str) {
+        let trimmed = raw_agent.trim().to_ascii_lowercase();
+        if trimmed.is_empty() {
+            return (Vec::new(), "empty");
+        }
+        let norm_agent = normalize_backend_kind(&trimmed)
+            .map(|k| k.as_str().to_owned())
+            .unwrap_or(trimmed);
+        let ws_key = normalize_workspace_cwd_key(workspace_cwd);
+        if let Some(cmds) = self
+            .acp_runtime
+            .workspace_commands
+            .lock()
+            .unwrap()
+            .get(&(norm_agent, ws_key))
+            .cloned()
+        {
+            return (cmds, "session");
+        }
+        self.runtime_available_commands(raw_agent)
+    }
+
     fn resolve_commands_query(
         &self,
         p: &Value,
         default_to_main_bot: bool,
-    ) -> Result<(Option<String>, String, bool)> {
+    ) -> Result<CommandsQuery> {
         let cfg = self.config();
         let explicit_agent = p
             .get("acp_agent")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        if let Some(raw_agent) = explicit_agent {
-            let agent = crate::bots::normalize_acp_agent_from_input(raw_agent, &cfg)
-                .unwrap_or_else(|| raw_agent.to_ascii_lowercase());
-            return Ok((None, agent, true));
-        }
-
         let raw_thread = p
             .get("thread_id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        if let Some(raw_tid) = raw_thread {
-            let canonical_tid = bots::canonical_thread_id(raw_tid);
+        let raw_project = p
+            .get("project_id")
+            .or_else(|| p.get("scope_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let explicit_cwd = p
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut workspace_cwd = explicit_cwd
+            .filter(|c| self.is_project_workspace_cwd(c))
+            .map(str::to_owned);
+        let mut resolved_thread: Option<ChatThread> = None;
+
+        if workspace_cwd.is_none() || explicit_agent.is_none() {
             let store = self.store.lock().unwrap();
             let db = store.db();
-            if let Some(thread) = db.get_chat_thread(canonical_tid)? {
+            if let Some(raw_tid) = raw_thread {
+                let canonical_tid = bots::canonical_thread_id(raw_tid);
+                resolved_thread = db.get_chat_thread(canonical_tid)?;
+                if workspace_cwd.is_none() {
+                    workspace_cwd = if let Some(ref thread) = resolved_thread {
+                        self.resolve_thread_workspace_cwd(db, thread)
+                    } else if let Some(card_id) = canonical_tid
+                        .strip_prefix("thread:card:")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.resolve_card_workspace_cwd(db, card_id)
+                    } else if let Some(batch_id) = canonical_tid
+                        .strip_prefix("thread:merge_batch:")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.resolve_merge_batch_workspace_cwd(db, batch_id)
+                    } else {
+                        None
+                    };
+                }
+            }
+            if workspace_cwd.is_none()
+                && let Some(pid) = raw_project
+                && !is_global_project_id(pid)
+                && let Ok(project) = db.get::<Project>(pid)
+                && !project.directory.trim().is_empty()
+                && self.is_project_workspace_cwd(&project.directory)
+            {
+                workspace_cwd = Some(project.directory);
+            }
+        }
+
+        if let Some(raw_agent) = explicit_agent {
+            let agent = crate::bots::normalize_acp_agent_from_input(raw_agent, &cfg)
+                .unwrap_or_else(|| raw_agent.to_ascii_lowercase());
+            return Ok(CommandsQuery {
+                bot_id: None,
+                acp_agent: agent,
+                runtime_only: true,
+                workspace_cwd,
+            });
+        }
+
+        if raw_thread.is_some() {
+            if let Some(thread) = resolved_thread {
                 if let Some(agent) = thread
                     .acp_agent
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    return Ok((None, agent.to_owned(), true));
+                    return Ok(CommandsQuery {
+                        bot_id: None,
+                        acp_agent: agent.to_owned(),
+                        runtime_only: true,
+                        workspace_cwd,
+                    });
                 }
                 let thread_bot_id = thread.bot_id.as_deref().or(match &thread.owner {
                     canban_bots::ThreadOwner::Bot { bot_id } => Some(bot_id.as_str()),
@@ -1568,13 +1837,20 @@ impl AppServer {
                 });
                 if let Some(bid) = thread_bot_id {
                     let cbid = bots::canonical_bot_id(bid);
+                    let store = self.store.lock().unwrap();
+                    let db = store.db();
                     if let Some(bot) = db.get_bot(cbid)?.or(db.get_bot_by_slug(cbid)?) {
                         let agent = if !bot.acp_agent.trim().is_empty() {
                             bot.acp_agent
                         } else {
                             bot.profile_id
                         };
-                        return Ok((Some(bot.id), agent, false));
+                        return Ok(CommandsQuery {
+                            bot_id: Some(bot.id),
+                            acp_agent: agent,
+                            runtime_only: false,
+                            workspace_cwd,
+                        });
                     }
                 }
             }
@@ -1583,7 +1859,12 @@ impl AppServer {
             } else {
                 "agy".to_owned()
             };
-            return Ok((None, fallback, true));
+            return Ok(CommandsQuery {
+                bot_id: None,
+                acp_agent: fallback,
+                runtime_only: true,
+                workspace_cwd,
+            });
         }
 
         let raw_bot = p
@@ -1606,7 +1887,12 @@ impl AppServer {
             } else {
                 bot.profile_id
             };
-            return Ok((Some(bot.id), agent, false));
+            return Ok(CommandsQuery {
+                bot_id: Some(bot.id),
+                acp_agent: agent,
+                runtime_only: false,
+                workspace_cwd,
+            });
         }
 
         let fallback = if !cfg.default_agent.trim().is_empty() {
@@ -1614,12 +1900,16 @@ impl AppServer {
         } else {
             "agy".to_owned()
         };
-        Ok((None, fallback, true))
+        Ok(CommandsQuery {
+            bot_id: None,
+            acp_agent: fallback,
+            runtime_only: true,
+            workspace_cwd,
+        })
     }
 
     fn commands_list_inner(&self, p: Value, default_to_main_bot: bool) -> Result<Value> {
-        let (bot_id, acp_agent, runtime_only) =
-            self.resolve_commands_query(&p, default_to_main_bot)?;
+        let query = self.resolve_commands_query(&p, default_to_main_bot)?;
         let use_live_cache = !self
             .acp_runtime
             .custom_transport
@@ -1627,24 +1917,43 @@ impl AppServer {
         if use_live_cache {
             self.load_runtime_commands_cache_once();
         }
-        let (commands, source) = if runtime_only {
-            self.runtime_available_commands(&acp_agent)
-        } else if let Some(ref bid) = bot_id {
+        let (commands, source) = if let Some(ref ws_cwd) = query.workspace_cwd {
+            let (base_cmds, base_source) =
+                self.workspace_available_commands(&query.acp_agent, ws_cwd);
+            let discovered = normalize_backend_kind(&query.acp_agent)
+                .map(|backend| {
+                    canban_acp::discover_project_skills(&backend, Path::new(ws_cwd))
+                        .into_iter()
+                        .map(acp_command_to_bot_command)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let has_discovered = !discovered.is_empty();
+            let merged = merge_project_skills(base_cmds, discovered);
+            let src = if base_source == "empty" && has_discovered {
+                "workspace"
+            } else {
+                base_source
+            };
+            (merged, src)
+        } else if query.runtime_only {
+            self.runtime_available_commands(&query.acp_agent)
+        } else if let Some(ref bid) = query.bot_id {
             self.bot_available_commands(bid)
         } else {
-            self.runtime_available_commands(&acp_agent)
+            self.runtime_available_commands(&query.acp_agent)
         };
         if use_live_cache {
             // Stale-while-revalidate: return cached commands immediately in 0ms, and refresh
             // in the background if this runtime hasn't been probed recently.
-            self.maybe_spawn_background_commands_probe(&acp_agent);
+            self.maybe_spawn_background_commands_probe(&query.acp_agent);
         }
         let mut resp = json!({
-            "acp_agent": acp_agent,
+            "acp_agent": query.acp_agent,
             "source": source,
             "commands": commands,
         });
-        if let Some(bid) = bot_id {
+        if let Some(bid) = query.bot_id {
             resp["bot_id"] = json!(bid);
         }
         Ok(resp)
@@ -1792,7 +2101,12 @@ impl AppServer {
                     .await
                 {
                     Ok(Some(AcpEvent::SessionUpdate(upd))) => {
-                        if server.maybe_record_available_commands(None, backend_kind, &upd.update) {
+                        if server.maybe_record_available_commands(
+                            None,
+                            backend_kind,
+                            None,
+                            &upd.update,
+                        ) {
                             break;
                         }
                     }
@@ -1807,11 +2121,32 @@ impl AppServer {
         &self,
         bot_id: Option<&str>,
         backend_kind: AcpBackendKind,
+        workspace_cwd: Option<&str>,
         update: &Value,
     ) -> bool {
         let Some(commands) = parse_available_commands_update(update) else {
             return false;
         };
+        if let Some(ws_cwd) = workspace_cwd.filter(|c| self.is_project_workspace_cwd(c)) {
+            let key = (
+                backend_kind.as_str().to_owned(),
+                normalize_workspace_cwd_key(ws_cwd),
+            );
+            let changed = {
+                let mut ws_cache = self.acp_runtime.workspace_commands.lock().unwrap();
+                if commands.is_empty() {
+                    ws_cache.remove(&key).is_some()
+                } else {
+                    let prev_same = ws_cache.get(&key) == Some(&commands);
+                    ws_cache.insert(key, commands);
+                    !prev_same
+                }
+            };
+            if changed {
+                self.emit("bot_commands", None);
+            }
+            return true;
+        }
         let canonical_bot = bot_id.map(|b| bots::canonical_bot_id(b).to_owned());
         let mut updated_bot = false;
         if let Some(ref cid) = canonical_bot {
@@ -2093,7 +2428,12 @@ impl AppServer {
             let _ = std::fs::create_dir_all(&bot_dir);
             return bot_dir.to_string_lossy().into_owned();
         }
-        if let Some(scope_id) = thread.scope_id.as_deref()
+        let scope_id = match &thread.owner {
+            canban_bots::ThreadOwner::Resource(r) => r.scope_id.as_deref(),
+            canban_bots::ThreadOwner::Bot { .. } => None,
+        }
+        .or(thread.scope_id.as_deref());
+        if let Some(scope_id) = scope_id
             && !is_global_project_id(scope_id)
             && let Ok(project) = db.get::<Project>(scope_id)
             && !project.directory.trim().is_empty()
@@ -3009,6 +3349,7 @@ impl AppServer {
                                     self.maybe_record_available_commands(
                                         turn_bot_id.as_deref(),
                                         backend_kind,
+                                        Some(cwd.as_str()),
                                         &update.update,
                                     );
                                 }
@@ -3033,6 +3374,7 @@ impl AppServer {
                                         self.maybe_record_available_commands(
                                             turn_bot_id.as_deref(),
                                             backend_kind,
+                                            Some(cwd.as_str()),
                                             &update.update,
                                         );
                                     }
@@ -3203,6 +3545,7 @@ impl AppServer {
                     self.maybe_record_available_commands(
                         turn_bot_id.as_deref(),
                         backend_kind,
+                        Some(cwd.as_str()),
                         &update.update,
                     );
                 }
@@ -3228,6 +3571,7 @@ impl AppServer {
                             if !self.maybe_record_available_commands(
                                 turn_bot_id.as_deref(),
                                 backend_kind,
+                                Some(cwd.as_str()),
                                 &update.update,
                             ) {
                                 self.handle_acp_session_update(
@@ -3271,6 +3615,7 @@ impl AppServer {
                     if !self.maybe_record_available_commands(
                         turn_bot_id.as_deref(),
                         backend_kind,
+                        Some(cwd.as_str()),
                         &update.update,
                     ) {
                         self.handle_acp_session_update(

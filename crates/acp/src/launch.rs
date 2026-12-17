@@ -79,6 +79,12 @@ impl AcpBackendKind {
         matches!(self, Self::Agy)
     }
 
+    /// Ordered workspace-relative directories where this ACP backend discovers
+    /// project-scoped skills (`<dir>/<skill>/SKILL.md`), highest priority first.
+    pub fn project_skill_dirs(self) -> &'static [&'static str] {
+        <Self as crate::skills::AcpSkillDiscovery>::project_skill_dirs(&self)
+    }
+
     /// Builds the optional `_meta` payload for ACP `session/new` and `session/load`.
     pub fn build_session_meta(self, system_prompt_append: Option<&str>) -> Option<Value> {
         let prompt = system_prompt_append?.trim();

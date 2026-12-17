@@ -54,6 +54,7 @@ struct CodexSkillEntry {
     name: String,
     description: String,
     path: String,
+    is_project: bool,
 }
 
 #[derive(Default)]
@@ -276,7 +277,7 @@ where
         )
         .await
         {
-            Ok(Ok(val)) => parse_codex_skills_list(&val),
+            Ok(Ok(val)) => parse_codex_skills_list(&val, trimmed_cwd),
             Ok(Err(_)) | Err(_) => Vec::new(),
         };
 
@@ -295,11 +296,15 @@ where
             if skill.name.eq_ignore_ascii_case("compact") {
                 continue;
             }
-            available_commands.push(json!({
+            let mut entry = json!({
                 "name": skill.name,
                 "description": skill.description,
                 "kind": "skill",
-            }));
+            });
+            if skill.is_project {
+                entry["scope"] = Value::String("project".to_owned());
+            }
+            available_commands.push(entry);
         }
 
         let update = AcpSessionUpdateParams {
@@ -682,10 +687,11 @@ fn build_codex_turn_inputs(blocks: &[AcpContentBlock]) -> Vec<Value> {
         .collect()
 }
 
-fn parse_codex_skills_list(val: &Value) -> Vec<CodexSkillEntry> {
+fn parse_codex_skills_list(val: &Value, cwd: &str) -> Vec<CodexSkillEntry> {
     let Some(data) = val.get("data").and_then(Value::as_array) else {
         return Vec::new();
     };
+    let cwd_path = (!cwd.is_empty()).then(|| std::path::Path::new(cwd));
     let mut seen = BTreeSet::new();
     let mut skills = Vec::new();
     for entry in data {
@@ -723,10 +729,20 @@ fn parse_codex_skills_list(val: &Value) -> Vec<CodexSkillEntry> {
                 .map(str::trim)
                 .unwrap_or_default()
                 .to_owned();
+            let raw_scope = item
+                .get("scope")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            let is_project = raw_scope.eq_ignore_ascii_case("repo")
+                || raw_scope.eq_ignore_ascii_case("project")
+                || (!path.is_empty()
+                    && cwd_path.is_some_and(|root| std::path::Path::new(&path).starts_with(root)));
             skills.push(CodexSkillEntry {
                 name,
                 description,
                 path,
+                is_project,
             });
         }
     }

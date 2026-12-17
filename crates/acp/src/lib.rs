@@ -7,6 +7,7 @@
 pub mod codex_app_server;
 pub mod launch;
 pub mod protocol;
+pub mod skills;
 pub mod stdio;
 pub mod transport;
 
@@ -29,5 +30,6 @@ pub use protocol::{
     parse_available_commands_update, resolve_backend_mode_id, resolve_backend_model_id,
     split_model_effort_suffix, supported_efforts_for_model,
 };
+pub use skills::{AcpSkillDiscovery, MAX_PROJECT_SKILLS, discover_project_skills};
 pub use stdio::AcpStdioClient;
 pub use transport::{AgentTransport, BoxFuture, StructuredSession};

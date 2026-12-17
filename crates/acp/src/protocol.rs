@@ -1076,6 +1076,9 @@ pub struct AcpAvailableCommand {
     /// Optional category (`"command"` or `"skill"`) when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// Optional origin scope (`"project"` or `"global"`) when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 const MAX_AVAILABLE_COMMANDS: usize = 500;
@@ -1148,11 +1151,20 @@ pub fn parse_available_commands_update(update: &Value) -> Option<Vec<AcpAvailabl
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
+        let scope = item
+            .get("scope")
+            .or_else(|| item.get("_meta").and_then(|m| m.get("scope")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
         commands.push(AcpAvailableCommand {
             name,
             description,
             input_hint,
             kind,
+            scope,
         });
     }
 

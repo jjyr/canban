@@ -5443,9 +5443,9 @@ fn composer(ui: Ui) -> impl IntoElement {
         Some(ui.chats.bot_commands),
     );
 
-    // Fetch `acp.commands.list` whenever the active host or effective ACP runtime
-    // changes (for Bots, Conversations, and Task Conversations alike), or when a
-    // `bot_commands` push event arrives.
+    // Fetch `acp.commands.list` whenever the active host, effective ACP runtime,
+    // or workspace scope (project / card worktree) changes, or when a `bot_commands`
+    // push event arrives.
     let active_commands_key = computed(move || {
         let tid = ui.chats.selected_thread.get();
         if tid.is_empty() {
@@ -5455,16 +5455,18 @@ fn composer(ui: Ui) -> impl IntoElement {
         ui.snapshot.with(|snap| {
             let host = snap.host_of(&tid).to_owned();
             let agent = state::effective_acp_agent_for_thread(snap, &tid, &runtimes);
-            Some((host, agent, tid.clone()))
+            let scope_key = state::commands_scope_key_for_thread(snap, &tid);
+            let project_id = state::thread_scope_project_id(snap, &tid);
+            Some((host, agent, scope_key, tid.clone(), project_id))
         })
     });
-    let last_commands_key = stored(Option::<(String, String)>::None);
+    let last_commands_key = stored(Option::<(String, String, String)>::None);
     let last_cmd_event_seq = stored(0u64);
     effect(move || {
         let full_key = active_commands_key.get();
         let cache_key = full_key
             .as_ref()
-            .map(|(host, agent, _)| (host.clone(), agent.clone()));
+            .map(|(host, agent, scope, _, _)| (host.clone(), agent.clone(), scope.clone()));
         let (ev_seq, _ev_bot_id) = ui.chats.bot_commands_event.get();
         let ready = ui.snapshot_ready.get();
         let prev_key = last_commands_key.with(|k| k.clone());
@@ -5485,10 +5487,19 @@ fn composer(ui: Ui) -> impl IntoElement {
         }
         if key_changed || event_bumped {
             match full_key {
-                Some((host_id, acp_agent, thread_id)) => {
-                    state::load_acp_commands(ui, host_id, acp_agent, thread_id)
+                Some((host_id, acp_agent, scope_key, thread_id, project_id)) => {
+                    state::load_acp_commands(
+                        ui, host_id, acp_agent, scope_key, thread_id, project_id,
+                    )
                 }
-                None => state::load_acp_commands(ui, String::new(), String::new(), String::new()),
+                None => state::load_acp_commands(
+                    ui,
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    None,
+                ),
             }
         }
     });

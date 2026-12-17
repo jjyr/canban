@@ -2069,6 +2069,288 @@ pub fn run(seed: u64) -> Result<u64> {
 
         world.hit("bot_redesign.acp_available_commands_and_cache");
 
+        // -------------------------------------------------------------------------
+        // Part 10b: ACP-backend-driven project skills discovery, workspace-scoped
+        // slash commands, project-first ordering, and cross-project cache isolation
+        // -------------------------------------------------------------------------
+        let write_skill =
+            |root: &std::path::Path, rel_dir: &str, folder: &str, body: &str| -> Result<()> {
+                let skill_dir = root.join(rel_dir).join(folder);
+                std::fs::create_dir_all(&skill_dir)?;
+                std::fs::write(skill_dir.join("SKILL.md"), body)?;
+                Ok(())
+            };
+
+        let proj_a_path = std::path::PathBuf::from(&dir);
+        let proj_b_path = std::path::PathBuf::from(&other_dir);
+        write_skill(
+            &proj_a_path,
+            ".agents/skills",
+            "repo-deploy",
+            "---\nname: repo-deploy\ndescription: >-\n  Deploy project A safely\n  with preflight checks.\n---\n# Deploy\n",
+        )?;
+        write_skill(
+            &proj_a_path,
+            ".agents/skills",
+            "dst",
+            "---\nname: dst\ndescription: \"Project A DST override\"\n---\n# DST\n",
+        )?;
+        write_skill(
+            &proj_a_path,
+            ".gemini/skills",
+            "agy-only-skill",
+            "---\nname: agy-only-skill\ndescription: Agy specific workspace skill\n---\n",
+        )?;
+        write_skill(
+            &proj_a_path,
+            ".codex/skills",
+            "codex-only-skill",
+            "---\nname: codex-only-skill\ndescription: Codex specific workspace skill\n---\n",
+        )?;
+        write_skill(
+            &proj_a_path,
+            ".pi/skills",
+            "pi-only-skill",
+            "---\nname: pi-only-skill\ndescription: Pi specific workspace skill\n---\n",
+        )?;
+        // Unrecommended directory for agy/codex/pi must NOT be scanned.
+        write_skill(
+            &proj_a_path,
+            ".claude/skills",
+            "unrecommended-skill",
+            "---\nname: unrecommended-skill\ndescription: Must not be discovered by agy/codex/pi\n---\n",
+        )?;
+        write_skill(
+            &proj_b_path,
+            ".agents/skills",
+            "project-b-skill",
+            "---\nname: project-b-skill\ndescription: Only exists in Project B\n---\n",
+        )?;
+
+        let proj_a_conv = world.server_call(
+            "local-server",
+            "chat.thread.create",
+            json!({
+                "title": "Project A Skills Conv",
+                "scope_id": pid,
+                "acp_agent": "agy",
+            }),
+        )?;
+        let proj_a_tid = proj_a_conv["thread"]["id"]
+            .as_str()
+            .context("proj_a_tid")?
+            .to_owned();
+        let proj_b_conv = world.server_call(
+            "local-server",
+            "chat.thread.create",
+            json!({
+                "title": "Project B Skills Conv",
+                "scope_id": other_pid,
+                "acp_agent": "agy",
+            }),
+        )?;
+        let proj_b_tid = proj_b_conv["thread"]["id"]
+            .as_str()
+            .context("proj_b_tid")?
+            .to_owned();
+
+        // 1. Passing BOTH `acp_agent` and `thread_id` (as UI does) must resolve Project A's
+        //    cwd and discover only `agy`'s recommended skill dirs, sorted ahead of global commands.
+        let agy_proj_a_res = world.server_call(
+            "local-server",
+            "acp.commands.list",
+            json!({ "acp_agent": "agy", "thread_id": proj_a_tid }),
+        )?;
+        let agy_proj_a_cmds: Vec<canban_bots::BotCommandInfo> =
+            serde_json::from_value(agy_proj_a_res["commands"].clone())?;
+        ensure!(
+            agy_proj_a_cmds.len() >= 4
+                && agy_proj_a_cmds[0].name == "dst"
+                && agy_proj_a_cmds[0].scope.as_deref() == Some("project")
+                && agy_proj_a_cmds[0].description == "Project A DST override"
+                && agy_proj_a_cmds[1].name == "repo-deploy"
+                && agy_proj_a_cmds[1].scope.as_deref() == Some("project")
+                && agy_proj_a_cmds[1].description
+                    == "Deploy project A safely with preflight checks."
+                && agy_proj_a_cmds[2].name == "agy-only-skill"
+                && agy_proj_a_cmds[2].scope.as_deref() == Some("project")
+                && agy_proj_a_cmds
+                    .iter()
+                    .any(|c| c.name == "plan" && c.scope.is_none())
+                && !agy_proj_a_cmds.iter().any(|c| c.name == "codex-only-skill")
+                && !agy_proj_a_cmds.iter().any(|c| c.name == "pi-only-skill")
+                && !agy_proj_a_cmds
+                    .iter()
+                    .any(|c| c.name == "unrecommended-skill")
+                && !agy_proj_a_cmds.iter().any(|c| c.name == "project-b-skill"),
+            "agy project-A skills discovery/order mismatch: {agy_proj_a_cmds:?}"
+        );
+
+        // 2. Same project thread queried for `codex` and `pi` uses each backend's recommended dirs.
+        let codex_proj_a_res = world.server_call(
+            "local-server",
+            "acp.commands.list",
+            json!({ "acp_agent": "codex", "thread_id": proj_a_tid }),
+        )?;
+        let codex_proj_a_cmds: Vec<canban_bots::BotCommandInfo> =
+            serde_json::from_value(codex_proj_a_res["commands"].clone())?;
+        ensure!(
+            codex_proj_a_cmds
+                .iter()
+                .any(|c| c.name == "codex-only-skill" && c.scope.as_deref() == Some("project"))
+                && codex_proj_a_cmds
+                    .iter()
+                    .any(|c| c.name == "repo-deploy" && c.scope.as_deref() == Some("project"))
+                && !codex_proj_a_cmds.iter().any(|c| c.name == "agy-only-skill")
+                && !codex_proj_a_cmds.iter().any(|c| c.name == "pi-only-skill")
+                && !codex_proj_a_cmds
+                    .iter()
+                    .any(|c| c.name == "unrecommended-skill"),
+            "codex project-A skills discovery mismatch: {codex_proj_a_cmds:?}"
+        );
+
+        let pi_proj_a_res = world.server_call(
+            "local-server",
+            "acp.commands.list",
+            json!({ "acp_agent": "pi", "thread_id": proj_a_tid }),
+        )?;
+        let pi_proj_a_cmds: Vec<canban_bots::BotCommandInfo> =
+            serde_json::from_value(pi_proj_a_res["commands"].clone())?;
+        ensure!(
+            pi_proj_a_cmds.first().map(|c| c.name.as_str()) == Some("pi-only-skill")
+                && pi_proj_a_cmds[0].scope.as_deref() == Some("project")
+                && pi_proj_a_cmds
+                    .iter()
+                    .any(|c| c.name == "repo-deploy" && c.scope.as_deref() == Some("project"))
+                && !pi_proj_a_cmds.iter().any(|c| c.name == "agy-only-skill")
+                && !pi_proj_a_cmds.iter().any(|c| c.name == "codex-only-skill")
+                && !pi_proj_a_cmds
+                    .iter()
+                    .any(|c| c.name == "unrecommended-skill"),
+            "pi project-A skills discovery/precedence mismatch: {pi_proj_a_cmds:?}"
+        );
+
+        // 3. Running a live turn in Project A updates ONLY Project A's workspace cache and
+        //    must NEVER poison Project B or the global runtime cache.
+        world
+            .acp("local-server")
+            .unwrap()
+            .enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![
+                    json!({
+                        "sessionUpdate": "available_commands_update",
+                        "availableCommands": [
+                            { "name": "proj-a-live-cmd", "description": "Project A live command", "kind": "command" },
+                            { "name": "repo-deploy", "description": "Live hint", "input": { "hint": "env" }, "kind": "skill" }
+                        ]
+                    }),
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "Project A session commands updated." }
+                    }),
+                ],
+                ..SimAcpScriptedTurn::default()
+            });
+        let proj_a_send = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": proj_a_tid,
+                "client_request_key": format!("proj-a-skills-t1-{seed}"),
+                "text": "Probe project A commands",
+                "trigger_turn": true,
+            }),
+        )?;
+        let proj_a_asst = proj_a_send["assistant_message_id"]
+            .as_str()
+            .context("proj_a_asst")?
+            .to_owned();
+        let proj_a_msg = wait_for_msg_terminal(world, &proj_a_tid, &proj_a_asst)?;
+        ensure!(proj_a_msg.status == ChatMessageStatus::Completed);
+
+        let agy_proj_a_after = world.server_call(
+            "local-server",
+            "acp.commands.list",
+            json!({ "acp_agent": "agy", "thread_id": proj_a_tid }),
+        )?;
+        let agy_proj_a_after_list: Vec<canban_bots::BotCommandInfo> =
+            serde_json::from_value(agy_proj_a_after["commands"].clone())?;
+        ensure!(
+            agy_proj_a_after["source"].as_str() == Some("session")
+                && agy_proj_a_after_list
+                    .iter()
+                    .any(|c| c.name == "proj-a-live-cmd")
+                && agy_proj_a_after_list
+                    .iter()
+                    .find(|c| c.name == "repo-deploy")
+                    .and_then(|c| c.input_hint.as_deref())
+                    == Some("env"),
+            "project A workspace session cache must preserve live commands & merge input_hint: {agy_proj_a_after}"
+        );
+
+        let agy_proj_b_res = world.server_call(
+            "local-server",
+            "acp.commands.list",
+            json!({ "acp_agent": "agy", "thread_id": proj_b_tid }),
+        )?;
+        let agy_proj_b_list: Vec<canban_bots::BotCommandInfo> =
+            serde_json::from_value(agy_proj_b_res["commands"].clone())?;
+        ensure!(
+            agy_proj_b_list.first().map(|c| c.name.as_str()) == Some("project-b-skill")
+                && agy_proj_b_list[0].scope.as_deref() == Some("project")
+                && !agy_proj_b_list.iter().any(|c| c.name == "proj-a-live-cmd")
+                && !agy_proj_b_list.iter().any(|c| c.name == "repo-deploy")
+                && agy_proj_b_list.iter().any(|c| c.name == "plan"),
+            "project B must be strictly isolated from project A commands: {agy_proj_b_res}"
+        );
+
+        let agy_global_after = world.server_call(
+            "local-server",
+            "acp.commands.list",
+            json!({ "acp_agent": "agy" }),
+        )?;
+        let agy_global_after_list: Vec<canban_bots::BotCommandInfo> =
+            serde_json::from_value(agy_global_after["commands"].clone())?;
+        ensure!(
+            !agy_global_after_list
+                .iter()
+                .any(|c| c.name == "proj-a-live-cmd"
+                    || c.name == "repo-deploy"
+                    || c.name == "project-b-skill")
+                && agy_global_after_list.iter().any(|c| c.name == "plan"),
+            "global agy runtime cache must not be poisoned by project-scoped turns: {agy_global_after}"
+        );
+
+        // 4. Unstarted Card thread (no chat_thread row yet) still resolves project A skills.
+        let unstarted_card = world.server_call(
+            "local-server",
+            "card.create",
+            json!({
+                "project_id": pid,
+                "title": "Unstarted Card Project Skills",
+                "body": "Verify card thread discovers project skills before first chat message",
+            }),
+        )?;
+        let unstarted_card_tid = canban_types::resource_thread_id(
+            "card",
+            unstarted_card["id"].as_str().context("unstarted_card_id")?,
+        );
+        let unstarted_card_cmds = world.server_call(
+            "local-server",
+            "acp.commands.list",
+            json!({ "acp_agent": "agy", "thread_id": unstarted_card_tid }),
+        )?;
+        let unstarted_card_list: Vec<canban_bots::BotCommandInfo> =
+            serde_json::from_value(unstarted_card_cmds["commands"].clone())?;
+        ensure!(
+            unstarted_card_list
+                .iter()
+                .any(|c| c.name == "repo-deploy" && c.scope.as_deref() == Some("project")),
+            "unstarted card thread must discover project skills from project directory: {unstarted_card_cmds}"
+        );
+
+        world.hit("bot_redesign.project_skills_discovery_and_isolation");
+
         // Final quiescence & universal invariants.
         world.heal_and_quiesce(10_000)?;
         oracle.check_step_invariants(world)?;

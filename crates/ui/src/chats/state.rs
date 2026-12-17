@@ -321,6 +321,7 @@ pub struct NewBotDraft {
 pub struct BotCommandsState {
     pub host_id: String,
     pub acp_agent: String,
+    pub scope_key: String,
     pub commands: Vec<BotCommandInfo>,
     pub loading: bool,
     pub generation: u64,
@@ -3202,15 +3203,23 @@ pub fn init(ui: Ui) {
     }
 }
 
-/// Fetch slash commands & skills for the active ACP runtime via `acp.commands.list`,
-/// fenced by `(generation, host_id, acp_agent)` so stale async responses never overwrite
-/// a newly selected thread, host, or switched ACP runtime.
-pub fn load_acp_commands(ui: Ui, host_id: String, acp_agent: String, thread_id: String) {
+/// Fetch slash commands & skills for the active ACP runtime + workspace scope via
+/// `acp.commands.list`, fenced by `(generation, host_id, acp_agent, scope_key)` so
+/// stale async responses never overwrite a newly selected project, thread, host, or runtime.
+pub fn load_acp_commands(
+    ui: Ui,
+    host_id: String,
+    acp_agent: String,
+    scope_key: String,
+    thread_id: String,
+    project_id: Option<String>,
+) {
     if acp_agent.trim().is_empty() {
         ui.chats.bot_commands.update(|s| {
             s.generation = s.generation.wrapping_add(1);
             s.host_id.clear();
             s.acp_agent.clear();
+            s.scope_key.clear();
             s.commands.clear();
             s.loading = false;
         });
@@ -3223,13 +3232,13 @@ pub fn load_acp_commands(ui: Ui, host_id: String, acp_agent: String, thread_id: 
         .chats
         .bot_commands
         .with_untracked(|s| s.generation.wrapping_add(1));
-    let switching = ui
-        .chats
-        .bot_commands
-        .with_untracked(|s| s.host_id != host_id || s.acp_agent != acp_agent);
+    let switching = ui.chats.bot_commands.with_untracked(|s| {
+        s.host_id != host_id || s.acp_agent != acp_agent || s.scope_key != scope_key
+    });
     ui.chats.bot_commands.update(|s| {
         s.host_id = host_id.clone();
         s.acp_agent = acp_agent.clone();
+        s.scope_key = scope_key.clone();
         s.loading = true;
         s.generation = next_gen;
         if switching {
@@ -3238,9 +3247,17 @@ pub fn load_acp_commands(ui: Ui, host_id: String, acp_agent: String, thread_id: 
     });
     let expected_host = host_id.clone();
     let expected_agent = acp_agent.clone();
+    let expected_scope = scope_key.clone();
     let mut params = json!({ "acp_agent": acp_agent });
     if !thread_id.is_empty() {
         params["thread_id"] = json!(thread_id);
+    }
+    if let Some(pid) = project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_global_project(s))
+    {
+        params["project_id"] = json!(pid);
     }
     if let Some(remote_host) = remote_host_for_thread(ui, &thread_id) {
         params["host_id"] = json!(remote_host);
@@ -3253,6 +3270,7 @@ pub fn load_acp_commands(ui: Ui, host_id: String, acp_agent: String, thread_id: 
         if current.generation != next_gen
             || current.host_id != expected_host
             || current.acp_agent != expected_agent
+            || current.scope_key != expected_scope
         {
             return;
         }
@@ -5521,6 +5539,37 @@ pub fn thread_scope_project_id(snapshot: &Snapshot, thread_id: &str) -> Option<S
                 .and_then(|b| b.scope_id)
                 .filter(|id| !id.trim().is_empty() && !is_global_project(id))
         })
+}
+
+/// Stable workspace scope key for slash command & project skill caching.
+///
+/// Distinguishes card worktrees, project-scoped conversations, and global/bot threads
+/// so switching projects or worktrees refreshes project skills without flashing when
+/// moving between conversations inside the same project.
+pub fn commands_scope_key_for_thread(snapshot: &Snapshot, thread_id: &str) -> String {
+    if let Some(card) = card_for_thread(snapshot, thread_id) {
+        if let Some(path) = card
+            .workspace
+            .as_ref()
+            .map(|w| w.path.trim())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                card.worktree
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+        {
+            return format!("worktree:{path}");
+        }
+        if !card.project_id.trim().is_empty() && !is_global_project(&card.project_id) {
+            return format!("project:{}", card.project_id);
+        }
+    }
+    if let Some(pid) = thread_scope_project_id(snapshot, thread_id) {
+        return format!("project:{pid}");
+    }
+    String::new()
 }
 
 pub fn format_json_compact(value: &Value) -> String {
