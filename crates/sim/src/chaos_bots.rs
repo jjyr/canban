@@ -264,8 +264,43 @@ fn pick_live_host(world: &SimWorld) -> Option<String> {
         .find_map(|(name, h)| h.server().is_some().then(|| name.clone()))
 }
 
+/// Picks a target host for chat chaos operations.
+/// Returns `(host_id, use_client_call)`. Remote hosts ALWAYS route through
+/// `world.client_call(...)` (`MultiHostClient`), even while partitioned or reconnecting,
+/// so chaos fuzzes 1-RTT fast-path, offline Outbox queuing, coalescing, and ReadCache.
+fn pick_chat_chaos_target(world: &SimWorld, selector: usize) -> Option<(String, bool)> {
+    let remote_hosts: Vec<String> = world
+        .servers
+        .keys()
+        .filter(|name| name.as_str() != "local-server")
+        .cloned()
+        .collect();
+    let has_local = world.server("local-server").is_some();
+    let has_client = world.client_named(crate::world::PRIMARY_CLIENT).is_some();
+
+    if !remote_hosts.is_empty() && has_client && (!has_local || selector % 2 == 1) {
+        let host = remote_hosts[(selector / 2) % remote_hosts.len()].clone();
+        return Some((host, true));
+    }
+    if has_local {
+        return Some(("local-server".to_owned(), false));
+    }
+    if !remote_hosts.is_empty() && has_client {
+        let host = remote_hosts[selector % remote_hosts.len()].clone();
+        return Some((host, true));
+    }
+    pick_live_host(world).map(|h| (h, false))
+}
+
+fn is_client_exec_timeout(msg: &str) -> bool {
+    msg.contains("120000ms") || msg.contains("client_exec") || msg.contains("virtual time")
+}
+
 fn is_transient_chaos_err(err: &anyhow::Error) -> bool {
     let msg = format!("{err:#}").to_ascii_lowercase();
+    if is_client_exec_timeout(&msg) {
+        return false;
+    }
     [
         "busy",
         "locked",
@@ -277,30 +312,85 @@ fn is_transient_chaos_err(err: &anyhow::Error) -> bool {
         "not found",
         "409 conflict",
         "concurrency budget",
+        "timed out",
+        "timeout",
+        "disconnected",
+        "not connected",
+        "unavailable",
+        "auth",
+        "revoked",
+        "key mismatch",
+        "reset",
+        "broken pipe",
+        "unexpected eof",
+        "stream closed",
+        "command channel closed",
+        "already in progress",
     ]
     .iter()
     .any(|needle| msg.contains(needle))
 }
 
+/// Narrower transient error filter for remote `world.client_call(...)` chat RPCs.
+/// For queueable chat methods (`chat.send`, `chat.steer`, `chat.cancel`, `chat.mark_read`,
+/// `chat.thread.create/update/delete`), NEVER swallows `"unavailable"`, `"offline"`,
+/// `"not found"`, or `client_exec` `120000ms` hang timeouts so offline-queue and routing
+/// regressions fail chaos immediately.
+fn is_transient_remote_chat_err(err: &anyhow::Error, queueable: bool) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    if is_client_exec_timeout(&msg) {
+        return false;
+    }
+    if queueable
+        && (msg.contains("unavailable") || msg.contains("offline") || msg.contains("not found"))
+    {
+        return false;
+    }
+    let common = [
+        "busy",
+        "locked",
+        "io error",
+        "disk i/o",
+        "crashed",
+        "stopped",
+        "409 conflict",
+        "concurrency budget",
+        "timed out",
+        "timeout",
+        "disconnected",
+        "not connected",
+        "auth",
+        "revoked",
+        "key mismatch",
+        "reset",
+        "broken pipe",
+        "unexpected eof",
+        "stream closed",
+        "command channel closed",
+        "already in progress",
+    ];
+    if common.iter().any(|needle| msg.contains(needle)) {
+        return true;
+    }
+    if !queueable {
+        return ["offline", "unavailable", "not found"]
+            .iter()
+            .any(|needle| msg.contains(needle));
+    }
+    false
+}
+
 /// Deterministic virtual latency budget (ms) for non-blocking interactive server RPCs in chaos.
 const INTERACTIVE_SERVER_RPC_BUDGET_MS: u64 = 500;
 
-/// Executes a single materialized [`BotChaosOp`] against a live host in `world`.
+/// Executes a single materialized [`BotChaosOp`] in `world`.
+/// Remote chat operations route through `world.client_call(...)` (`MultiHostClient`), including
+/// while remote hosts are partitioned or reconnecting.
 pub fn execute_bot_chaos_op(
     world: &mut SimWorld,
     oracle: &mut crate::oracle::InvariantOracle,
     op: &BotChaosOp,
 ) -> Result<()> {
-    let Some(host) = pick_live_host(world) else {
-        return Ok(());
-    };
-    let Some(srv) = world.server(&host) else {
-        return Ok(());
-    };
-    let Ok(snap) = srv.snapshot() else {
-        return Ok(());
-    };
-
     match op {
         BotChaosOp::ConversationLifecycleOp {
             op_pick,
@@ -308,6 +398,98 @@ pub fn execute_bot_chaos_op(
             project_scoped,
             tag,
         } => {
+            let Some((host, use_client)) =
+                pick_chat_chaos_target(world, (*tag as usize).wrapping_add(*thread_pick))
+            else {
+                return Ok(());
+            };
+            if use_client {
+                let Ok(snap) = world.client_merged_snapshot() else {
+                    return Ok(());
+                };
+                let host_threads: Vec<_> = snap
+                    .chat_threads
+                    .iter()
+                    .filter(|t| snap.host_of(&t.id) == host)
+                    .collect();
+                let convs: Vec<_> = host_threads
+                    .iter()
+                    .copied()
+                    .filter(|t| t.owner.is_conversation())
+                    .collect();
+                let (method, params) = match op_pick % 3 {
+                    0 if host_threads.len() < 16 => {
+                        let params = if *project_scoped
+                            && let Some(proj) = snap.projects.iter().find(|p| {
+                                snap.host_of(&p.id) == host
+                                    && p.id != GLOBAL_PROJECT_ID
+                                    && !p.id.is_empty()
+                            }) {
+                            json!({
+                                "host_id": host,
+                                "project_id": proj.id,
+                                "title": format!("Chaos Remote Project Conv {tag}"),
+                            })
+                        } else {
+                            json!({
+                                "host_id": host,
+                                "scope_id": GLOBAL_PROJECT_ID,
+                                "title": format!("Chaos Remote General Conv {tag}"),
+                            })
+                        };
+                        ("chat.thread.create", params)
+                    }
+                    1 if !convs.is_empty() => {
+                        let conv = convs[*thread_pick % convs.len()];
+                        (
+                            "chat.thread.update",
+                            json!({
+                                "host_id": host,
+                                "thread_id": conv.id,
+                                "title": format!("Chaos Remote Renamed Conv {tag}"),
+                                "archived": tag % 4 == 0,
+                            }),
+                        )
+                    }
+                    _ if convs.len() > 1 => {
+                        let conv = convs[*thread_pick % convs.len()];
+                        (
+                            "chat.thread.delete",
+                            json!({
+                                "host_id": host,
+                                "thread_id": conv.id,
+                            }),
+                        )
+                    }
+                    _ if host_threads.len() < 16 => (
+                        "chat.thread.create",
+                        json!({
+                            "host_id": host,
+                            "scope_id": GLOBAL_PROJECT_ID,
+                            "title": format!("Chaos Remote General Conv {tag}"),
+                        }),
+                    ),
+                    _ => return Ok(()),
+                };
+                match world.client_call(method, params, None) {
+                    Ok(res) => {
+                        world.hit("chaos.bots.conversation_lifecycle");
+                        world.hit("chaos.bots.remote_client_chat_op");
+                        if res["offline_queued"] == true {
+                            world.hit("chaos.bots.remote_client_chat_offline_queued");
+                        }
+                    }
+                    Err(err) if is_transient_remote_chat_err(&err, true) => {}
+                    Err(err) => return Err(err),
+                }
+                return Ok(());
+            }
+            let Some(srv) = world.server(&host) else {
+                return Ok(());
+            };
+            let Ok(snap) = srv.snapshot() else {
+                return Ok(());
+            };
             let convs: Vec<_> = snap
                 .chat_threads
                 .iter()
@@ -427,7 +609,435 @@ pub fn execute_bot_chaos_op(
                     }
                 }
             }
+            return Ok(());
         }
+        BotChaosOp::ChatSendIdempotent {
+            thread_pick,
+            trigger_turn,
+            with_permission,
+            tag,
+        } => {
+            let Some((host, use_client)) =
+                pick_chat_chaos_target(world, (*tag as usize).wrapping_add(*thread_pick))
+            else {
+                return Ok(());
+            };
+            if use_client {
+                let Ok(snap) = world.client_merged_snapshot() else {
+                    return Ok(());
+                };
+                let host_threads: Vec<_> = snap
+                    .chat_threads
+                    .iter()
+                    .filter(|t| snap.host_of(&t.id) == host && !t.archived)
+                    .collect();
+                let thread_id = if host_threads.is_empty() {
+                    MAIN_THREAD_ID.to_owned()
+                } else {
+                    host_threads[*thread_pick % host_threads.len()].id.clone()
+                };
+                let req_key = format!("chaos-remote-chat-{tag}");
+                if *trigger_turn && let Some(acp) = world.acp(&host) {
+                    acp.enqueue_turn(SimAcpScriptedTurn {
+                        updates: vec![json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": format!("Chaos remote ACP reply {tag}") }
+                        })],
+                        permission_request: (*with_permission).then(SimAcpPermissionSpec::default),
+                        ..SimAcpScriptedTurn::default()
+                    });
+                }
+                let params = json!({
+                    "host_id": host,
+                    "thread_id": thread_id,
+                    "client_request_key": req_key,
+                    "text": format!("Chaos remote prompt {tag}"),
+                    "trigger_turn": *trigger_turn,
+                });
+                match world.client_call("chat.send", params.clone(), None) {
+                    Ok(first) => {
+                        let offline_queued = first["offline_queued"] == true;
+                        if offline_queued {
+                            ensure!(
+                                first["message"]["id"].is_string(),
+                                "offline-queued remote chat.send must return synthetic message.id: {first}"
+                            );
+                            // Replay identical `client_request_key` while offline to verify outbox dedup.
+                            if let Ok(second) = world.client_call("chat.send", params, None) {
+                                if second["offline_queued"] == true {
+                                    ensure!(
+                                        second["mutation_id"] == first["mutation_id"]
+                                            && second["message"]["id"] == first["message"]["id"],
+                                        "offline-queued remote chat.send replay with same client_request_key must dedup in outbox: first={first}, second={second}"
+                                    );
+                                } else {
+                                    ensure!(
+                                        second["idempotent"].as_bool() == Some(true)
+                                            && second["created"].as_bool() == Some(false),
+                                        "remote chat.send replay after reconnect with same client_request_key must be idempotent: first={first}, second={second}"
+                                    );
+                                }
+                            }
+                            world.hit("chaos.bots.remote_client_chat_offline_queued");
+                        } else if let Ok(second) = world.client_call("chat.send", params, None)
+                            && second["offline_queued"] != true
+                        {
+                            ensure!(
+                                second["idempotent"].as_bool() == Some(true)
+                                    && second["created"].as_bool() == Some(false),
+                                "remote chat.send replay with same client_request_key must be idempotent: first={first}, second={second}"
+                            );
+                        }
+                        world.hit("chaos.bots.chat_send_idempotent");
+                        world.hit("chaos.bots.remote_client_chat_op");
+                    }
+                    Err(err) if is_transient_remote_chat_err(&err, true) => {}
+                    Err(err) => return Err(err),
+                }
+                return Ok(());
+            }
+            let Some(srv) = world.server(&host) else {
+                return Ok(());
+            };
+            let Ok(snap) = srv.snapshot() else {
+                return Ok(());
+            };
+            let thread_id = if snap.chat_threads.is_empty() {
+                CHIEF_THREAD_ID.to_owned()
+            } else {
+                snap.chat_threads[*thread_pick % snap.chat_threads.len()]
+                    .id
+                    .clone()
+            };
+            let req_key = format!("chaos-chat-{tag}");
+            if *trigger_turn && let Some(acp) = world.acp(&host) {
+                let turn = SimAcpScriptedTurn {
+                    updates: vec![json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": format!("Chaos ACP reply {tag}") }
+                    })],
+                    permission_request: (*with_permission).then(SimAcpPermissionSpec::default),
+                    ..SimAcpScriptedTurn::default()
+                };
+                acp.enqueue_turn(turn);
+            }
+            let params = json!({
+                "thread_id": thread_id,
+                "client_request_key": req_key,
+                "text": format!("Chaos prompt {tag}"),
+                "trigger_turn": *trigger_turn,
+            });
+            let t0 = world.now_ms();
+            match world.server_call(&host, "chat.send", params.clone()) {
+                Ok(first) => {
+                    let elapsed = world.now_ms().saturating_sub(t0);
+                    oracle.record_interactive_latency(
+                        world,
+                        "chat.send",
+                        &host,
+                        elapsed,
+                        INTERACTIVE_SERVER_RPC_BUDGET_MS,
+                    )?;
+                    // Immediate idempotent replay with identical `client_request_key`.
+                    if let Ok(second) = world.server_call(&host, "chat.send", params) {
+                        ensure!(
+                            second["idempotent"].as_bool() == Some(true)
+                                && second["created"].as_bool() == Some(false),
+                            "chat.send replay with same client_request_key must be idempotent: first={first}, second={second}"
+                        );
+                    }
+                    world.hit("chaos.bots.chat_send_idempotent");
+                }
+                Err(err) if is_transient_chaos_err(&err) => {}
+                Err(err) => return Err(err),
+            }
+            return Ok(());
+        }
+        BotChaosOp::ChatSteer {
+            thread_pick,
+            with_image,
+            tag,
+        } => {
+            let Some((host, use_client)) =
+                pick_chat_chaos_target(world, (*tag as usize).wrapping_add(*thread_pick))
+            else {
+                return Ok(());
+            };
+            if use_client {
+                let Ok(snap) = world.client_merged_snapshot() else {
+                    return Ok(());
+                };
+                let host_threads: Vec<_> = snap
+                    .chat_threads
+                    .iter()
+                    .filter(|t| snap.host_of(&t.id) == host && !t.archived)
+                    .collect();
+                let thread_id = if host_threads.is_empty() {
+                    MAIN_THREAD_ID.to_owned()
+                } else {
+                    host_threads[*thread_pick % host_threads.len()].id.clone()
+                };
+                let req_key = format!("chaos-remote-steer-{tag}");
+                if let Some(acp) = world.acp(&host) {
+                    acp.enqueue_turn(SimAcpScriptedTurn {
+                        updates: vec![json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": format!("Chaos remote steered reply {tag}") }
+                        })],
+                        ..SimAcpScriptedTurn::default()
+                    });
+                }
+                let mut params = json!({
+                    "host_id": host,
+                    "thread_id": thread_id,
+                    "client_request_key": req_key,
+                    "text": format!("Chaos remote steer {tag}"),
+                });
+                if *with_image {
+                    params["images"] = json!([{
+                        "name": format!("chaos-{tag}.png"),
+                        "mime_type": "image/png",
+                        "data_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                        "width": 1,
+                        "height": 1,
+                    }]);
+                }
+                match world.client_call("chat.steer", params.clone(), None) {
+                    Ok(first) => {
+                        let offline_queued = first["offline_queued"] == true;
+                        if offline_queued {
+                            ensure!(
+                                first["message"]["id"].is_string(),
+                                "offline-queued remote chat.steer must return synthetic message.id: {first}"
+                            );
+                            // Replay identical `client_request_key` while offline to verify outbox dedup.
+                            if let Ok(second) = world.client_call("chat.steer", params, None) {
+                                if second["offline_queued"] == true {
+                                    ensure!(
+                                        second["mutation_id"] == first["mutation_id"]
+                                            && second["message"]["id"] == first["message"]["id"],
+                                        "offline-queued remote chat.steer replay with same client_request_key must dedup in outbox: first={first}, second={second}"
+                                    );
+                                } else {
+                                    ensure!(
+                                        second["idempotent"].as_bool() == Some(true)
+                                            && second["created"].as_bool() == Some(false)
+                                            && second["cancelled_previous"].as_bool()
+                                                == Some(false),
+                                        "remote chat.steer replay after reconnect with same client_request_key must be idempotent without cancelling: first={first}, second={second}"
+                                    );
+                                }
+                            }
+                            world.hit("chaos.bots.remote_client_chat_offline_queued");
+                        } else if let Ok(second) = world.client_call("chat.steer", params, None)
+                            && second["offline_queued"] != true
+                        {
+                            ensure!(
+                                second["idempotent"].as_bool() == Some(true)
+                                    && second["created"].as_bool() == Some(false)
+                                    && second["cancelled_previous"].as_bool() == Some(false),
+                                "remote chat.steer replay with same client_request_key must be idempotent without cancelling: first={first}, second={second}"
+                            );
+                        }
+                        world.hit("chaos.bots.chat_steer");
+                        world.hit("chaos.bots.remote_client_chat_op");
+                    }
+                    Err(err) if is_transient_remote_chat_err(&err, true) => {}
+                    Err(err) => return Err(err),
+                }
+                return Ok(());
+            }
+            let Some(srv) = world.server(&host) else {
+                return Ok(());
+            };
+            let Ok(snap) = srv.snapshot() else {
+                return Ok(());
+            };
+            let thread_id = if snap.chat_threads.is_empty() {
+                CHIEF_THREAD_ID.to_owned()
+            } else {
+                snap.chat_threads[*thread_pick % snap.chat_threads.len()]
+                    .id
+                    .clone()
+            };
+            let req_key = format!("chaos-steer-{tag}");
+            if let Some(acp) = world.acp(&host) {
+                acp.enqueue_turn(SimAcpScriptedTurn {
+                    updates: vec![json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": format!("Chaos steered reply {tag}") }
+                    })],
+                    ..SimAcpScriptedTurn::default()
+                });
+            }
+            let mut params = json!({
+                "thread_id": thread_id,
+                "client_request_key": req_key,
+                "text": format!("Chaos steer {tag}"),
+            });
+            if *with_image {
+                params["images"] = json!([{
+                    "name": format!("chaos-{tag}.png"),
+                    "mime_type": "image/png",
+                    "data_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                    "width": 1,
+                    "height": 1,
+                }]);
+            }
+            match world.server_call(&host, "chat.steer", params.clone()) {
+                Ok(first) => {
+                    if let Ok(second) = world.server_call(&host, "chat.steer", params) {
+                        ensure!(
+                            second["idempotent"].as_bool() == Some(true)
+                                && second["created"].as_bool() == Some(false)
+                                && second["cancelled_previous"].as_bool() == Some(false),
+                            "chat.steer replay with same client_request_key must be idempotent without cancelling: first={first}, second={second}"
+                        );
+                    }
+                    world.hit("chaos.bots.chat_steer");
+                }
+                Err(err) if is_transient_chaos_err(&err) => {}
+                Err(err) => return Err(err),
+            }
+            return Ok(());
+        }
+        BotChaosOp::ChatCancelOrNewContext {
+            thread_pick,
+            new_context,
+        } => {
+            let Some((host, use_client)) = pick_chat_chaos_target(world, *thread_pick) else {
+                return Ok(());
+            };
+            let method = if *new_context {
+                "chat.new_context"
+            } else {
+                "chat.cancel"
+            };
+            if use_client {
+                let Ok(snap) = world.client_merged_snapshot() else {
+                    return Ok(());
+                };
+                let host_threads: Vec<_> = snap
+                    .chat_threads
+                    .iter()
+                    .filter(|t| snap.host_of(&t.id) == host && !t.archived)
+                    .collect();
+                let thread_id = if host_threads.is_empty() {
+                    MAIN_THREAD_ID.to_owned()
+                } else {
+                    host_threads[*thread_pick % host_threads.len()].id.clone()
+                };
+                match world.client_call(
+                    method,
+                    json!({ "host_id": host, "thread_id": thread_id }),
+                    None,
+                ) {
+                    Ok(res) => {
+                        world.hit("chaos.bots.chat_cancel_or_new_context");
+                        world.hit("chaos.bots.remote_client_chat_op");
+                        if res["offline_queued"] == true {
+                            world.hit("chaos.bots.remote_client_chat_offline_queued");
+                        }
+                    }
+                    Err(err) if is_transient_remote_chat_err(&err, !*new_context) => {}
+                    Err(err) => return Err(err),
+                }
+                return Ok(());
+            }
+            let Some(srv) = world.server(&host) else {
+                return Ok(());
+            };
+            let Ok(snap) = srv.snapshot() else {
+                return Ok(());
+            };
+            let thread_id = if snap.chat_threads.is_empty() {
+                CHIEF_THREAD_ID.to_owned()
+            } else {
+                snap.chat_threads[*thread_pick % snap.chat_threads.len()]
+                    .id
+                    .clone()
+            };
+            match world.server_call(&host, method, json!({ "thread_id": thread_id })) {
+                Ok(_) => world.hit("chaos.bots.chat_cancel_or_new_context"),
+                Err(err) if is_transient_chaos_err(&err) => {}
+                Err(err) => return Err(err),
+            }
+            return Ok(());
+        }
+        BotChaosOp::MarkChatRead { thread_pick } => {
+            let Some((host, use_client)) = pick_chat_chaos_target(world, *thread_pick) else {
+                return Ok(());
+            };
+            if use_client {
+                let Ok(snap) = world.client_merged_snapshot() else {
+                    return Ok(());
+                };
+                let host_threads: Vec<_> = snap
+                    .chat_threads
+                    .iter()
+                    .filter(|t| snap.host_of(&t.id) == host)
+                    .collect();
+                if host_threads.is_empty() {
+                    return Ok(());
+                }
+                let thread = host_threads[*thread_pick % host_threads.len()];
+                match world.client_call(
+                    "chat.mark_read",
+                    json!({
+                        "host_id": host,
+                        "thread_id": thread.id,
+                        "sequence": thread.last_sequence,
+                    }),
+                    None,
+                ) {
+                    Ok(res) => {
+                        world.hit("chaos.bots.chat_mark_read");
+                        world.hit("chaos.bots.remote_client_chat_op");
+                        if res["offline_queued"] == true {
+                            world.hit("chaos.bots.remote_client_chat_offline_queued");
+                        }
+                    }
+                    Err(err) if is_transient_remote_chat_err(&err, true) => {}
+                    Err(err) => return Err(err),
+                }
+                return Ok(());
+            }
+            let Some(srv) = world.server(&host) else {
+                return Ok(());
+            };
+            let Ok(snap) = srv.snapshot() else {
+                return Ok(());
+            };
+            if snap.chat_threads.is_empty() {
+                return Ok(());
+            }
+            let thread = &snap.chat_threads[*thread_pick % snap.chat_threads.len()];
+            match world.server_call(&host, "chat.mark_read", json!({ "thread_id": thread.id })) {
+                Ok(_) => world.hit("chaos.bots.chat_mark_read"),
+                Err(err) if is_transient_chaos_err(&err) => {}
+                Err(err) => return Err(err),
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let Some(host) = pick_live_host(world) else {
+        return Ok(());
+    };
+    let Some(srv) = world.server(&host) else {
+        return Ok(());
+    };
+    let Ok(snap) = srv.snapshot() else {
+        return Ok(());
+    };
+
+    match op {
+        BotChaosOp::ConversationLifecycleOp { .. }
+        | BotChaosOp::ChatSendIdempotent { .. }
+        | BotChaosOp::ChatSteer { .. }
+        | BotChaosOp::ChatCancelOrNewContext { .. }
+        | BotChaosOp::MarkChatRead { .. } => unreachable!(),
         BotChaosOp::DispatchCardMcp {
             project_scoped,
             tag,
@@ -522,136 +1132,6 @@ pub fn execute_bot_chaos_op(
                 }
             }
             let _ = srv.mcp_registry().revoke_session(&session_id);
-        }
-        BotChaosOp::ChatSendIdempotent {
-            thread_pick,
-            trigger_turn,
-            with_permission,
-            tag,
-        } => {
-            let thread_id = if snap.chat_threads.is_empty() {
-                CHIEF_THREAD_ID.to_owned()
-            } else {
-                snap.chat_threads[*thread_pick % snap.chat_threads.len()]
-                    .id
-                    .clone()
-            };
-            let req_key = format!("chaos-chat-{tag}");
-            if *trigger_turn && let Some(acp) = world.acp(&host) {
-                let turn = SimAcpScriptedTurn {
-                    updates: vec![json!({
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": { "type": "text", "text": format!("Chaos ACP reply {tag}") }
-                    })],
-                    permission_request: (*with_permission).then(SimAcpPermissionSpec::default),
-                    ..SimAcpScriptedTurn::default()
-                };
-                acp.enqueue_turn(turn);
-            }
-            let params = json!({
-                "thread_id": thread_id,
-                "client_request_key": req_key,
-                "text": format!("Chaos prompt {tag}"),
-                "trigger_turn": *trigger_turn,
-            });
-            let t0 = world.now_ms();
-            match world.server_call(&host, "chat.send", params.clone()) {
-                Ok(first) => {
-                    let elapsed = world.now_ms().saturating_sub(t0);
-                    oracle.record_interactive_latency(
-                        world,
-                        "chat.send",
-                        &host,
-                        elapsed,
-                        INTERACTIVE_SERVER_RPC_BUDGET_MS,
-                    )?;
-                    // Immediate idempotent replay with identical `client_request_key`.
-                    if let Ok(second) = world.server_call(&host, "chat.send", params) {
-                        ensure!(
-                            second["idempotent"].as_bool() == Some(true)
-                                && second["created"].as_bool() == Some(false),
-                            "chat.send replay with same client_request_key must be idempotent: first={first}, second={second}"
-                        );
-                    }
-                    world.hit("chaos.bots.chat_send_idempotent");
-                }
-                Err(err) if is_transient_chaos_err(&err) => {}
-                Err(err) => return Err(err),
-            }
-        }
-        BotChaosOp::ChatSteer {
-            thread_pick,
-            with_image,
-            tag,
-        } => {
-            let thread_id = if snap.chat_threads.is_empty() {
-                CHIEF_THREAD_ID.to_owned()
-            } else {
-                snap.chat_threads[*thread_pick % snap.chat_threads.len()]
-                    .id
-                    .clone()
-            };
-            let req_key = format!("chaos-steer-{tag}");
-            if let Some(acp) = world.acp(&host) {
-                acp.enqueue_turn(SimAcpScriptedTurn {
-                    updates: vec![json!({
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": { "type": "text", "text": format!("Chaos steered reply {tag}") }
-                    })],
-                    ..SimAcpScriptedTurn::default()
-                });
-            }
-            let mut params = json!({
-                "thread_id": thread_id,
-                "client_request_key": req_key,
-                "text": format!("Chaos steer {tag}"),
-            });
-            if *with_image {
-                params["images"] = json!([{
-                    "name": format!("chaos-{tag}.png"),
-                    "mime_type": "image/png",
-                    "data_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
-                    "width": 1,
-                    "height": 1,
-                }]);
-            }
-            match world.server_call(&host, "chat.steer", params.clone()) {
-                Ok(first) => {
-                    if let Ok(second) = world.server_call(&host, "chat.steer", params) {
-                        ensure!(
-                            second["idempotent"].as_bool() == Some(true)
-                                && second["created"].as_bool() == Some(false)
-                                && second["cancelled_previous"].as_bool() == Some(false),
-                            "chat.steer replay with same client_request_key must be idempotent without cancelling: first={first}, second={second}"
-                        );
-                    }
-                    world.hit("chaos.bots.chat_steer");
-                }
-                Err(err) if is_transient_chaos_err(&err) => {}
-                Err(err) => return Err(err),
-            }
-        }
-        BotChaosOp::ChatCancelOrNewContext {
-            thread_pick,
-            new_context,
-        } => {
-            let thread_id = if snap.chat_threads.is_empty() {
-                CHIEF_THREAD_ID.to_owned()
-            } else {
-                snap.chat_threads[*thread_pick % snap.chat_threads.len()]
-                    .id
-                    .clone()
-            };
-            let method = if *new_context {
-                "chat.new_context"
-            } else {
-                "chat.cancel"
-            };
-            match world.server_call(&host, method, json!({ "thread_id": thread_id })) {
-                Ok(_) => world.hit("chaos.bots.chat_cancel_or_new_context"),
-                Err(err) if is_transient_chaos_err(&err) => {}
-                Err(err) => return Err(err),
-            }
         }
         BotChaosOp::McpToolCall {
             untrusted,
@@ -797,17 +1277,6 @@ pub fn execute_bot_chaos_op(
                     }
                     world.hit("chaos.bots.action_resolve_cas");
                 }
-                Err(err) if is_transient_chaos_err(&err) => {}
-                Err(err) => return Err(err),
-            }
-        }
-        BotChaosOp::MarkChatRead { thread_pick } => {
-            if snap.chat_threads.is_empty() {
-                return Ok(());
-            }
-            let thread = &snap.chat_threads[*thread_pick % snap.chat_threads.len()];
-            match world.server_call(&host, "chat.mark_read", json!({ "thread_id": thread.id })) {
-                Ok(_) => world.hit("chaos.bots.chat_mark_read"),
                 Err(err) if is_transient_chaos_err(&err) => {}
                 Err(err) => return Err(err),
             }

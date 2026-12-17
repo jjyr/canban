@@ -1058,6 +1058,11 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "web_flaky.chat_cache_eviction_and_corrupt_recovery_verified",
     "web_flaky.offline_outbox_reconnect_cache_parity_verified",
     "web_flaky.chat_load_error_retry_recovery_verified",
+    "multihost_ui.issue1_zero_lag_remote_chat_and_deltas",
+    "multihost_ui.issue2_composer_input_history",
+    "multihost_ui.issue3_offline_local_intent_and_fifo_replay",
+    "multihost_ui.issue4_cache_first_instant_switching",
+    "multihost_ui.issue5_no_banners_and_compact_reconnect_status",
     "workflow_bot_acp.completed_verified",
     "workflow_bot_acp.retry_verified",
     "workflow_bot_acp.cancel_verified",
@@ -1133,7 +1138,7 @@ const UI_PERF_ASYNC_REQUIRED_COVERAGE: &[&str] = &[
     "ui_perf_async.conv_create_general_scope_and_dedup",
     "ui_perf_async.per_machine_general_multihost",
     "ui_perf_async.conv_create_failure_rollback_and_retry",
-    "ui_perf_async.conv_create_offline_preflight_fast_fail",
+    "ui_perf_async.conv_create_offline_local_intent_queue",
     "ui_perf_async.mobile_conv_create_feedback_and_concurrency",
 ];
 
@@ -1143,6 +1148,7 @@ const MULTIHOST_CHAT_FASTPATH_REQUIRED_COVERAGE: &[&str] = &[
     "multihost_chat_fastpath.high_latency_single_rtt_create",
     "multihost_chat_fastpath.high_latency_single_rtt_update_and_read",
     "multihost_chat_fastpath.high_latency_single_rtt_delete",
+    "multihost_chat_fastpath.high_latency_single_rtt_send_steer_cancel",
     "multihost_chat_fastpath.mismatched_active_project_immediate_followup",
     "multihost_chat_fastpath.local_routing_under_remote_active_project",
     "multihost_chat_fastpath.per_machine_general_e2e_routing",
@@ -1150,6 +1156,15 @@ const MULTIHOST_CHAT_FASTPATH_REQUIRED_COVERAGE: &[&str] = &[
     "multihost_chat_fastpath.wan_handshake_subscribe_under_high_rtt",
     "multihost_chat_fastpath.next_retry_at_lifecycle",
     "multihost_chat_fastpath.remote_channel_rpc_routing",
+];
+
+const MULTIHOST_UI_INTERACTION_REQUIRED_COVERAGE: &[&str] = &[
+    "oracle.bots_invariants_checked",
+    "multihost_ui.issue1_zero_lag_remote_chat_and_deltas",
+    "multihost_ui.issue2_composer_input_history",
+    "multihost_ui.issue3_offline_local_intent_and_fifo_replay",
+    "multihost_ui.issue4_cache_first_instant_switching",
+    "multihost_ui.issue5_no_banners_and_compact_reconnect_status",
 ];
 
 fn full_suite_required_coverage() -> Vec<&'static str> {
@@ -1327,6 +1342,7 @@ fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
         Scenario::ChatToKanbanDelivery => CHAT_DELIVERY_REQUIRED_COVERAGE,
         Scenario::MultihostChiefAggregation => MULTIHOST_CHIEF_REQUIRED_COVERAGE,
         Scenario::MultihostChatFastpath => MULTIHOST_CHAT_FASTPATH_REQUIRED_COVERAGE,
+        Scenario::MultihostUiInteraction => MULTIHOST_UI_INTERACTION_REQUIRED_COVERAGE,
         Scenario::MultiHostWebPayload => MULTI_HOST_WEB_PAYLOAD_REQUIRED_COVERAGE,
         Scenario::WebFlakyReconnectAndStream => WEB_FLAKY_RECONNECT_AND_STREAM_REQUIRED_COVERAGE,
         Scenario::WebGatewayLifecycle => WEB_GATEWAY_LIFECYCLE_REQUIRED_COVERAGE,
@@ -1374,6 +1390,7 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "chaos.bots.conversation_lifecycle",
     "chaos.bots.dispatch_card_mcp",
     "chaos.bots.chat_send_idempotent",
+    "chaos.bots.remote_client_chat_op",
     "chaos.bots.mcp_tool_call",
     "chaos.bots.config_updated",
     "chaos.bots.mode_and_effort_updated",
@@ -2861,8 +2878,8 @@ mod tests {
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(
             all.len(),
-            275,
-            "full suite coverage gate must require 275 properties"
+            284,
+            "full suite coverage gate must require 284 properties"
         );
         assert_eq!(
             unique.len(),
@@ -2888,6 +2905,8 @@ mod tests {
             Scenario::TransportAuth,
             Scenario::UiHoverStability,
             Scenario::UiPerfAsync,
+            Scenario::MultihostChatFastpath,
+            Scenario::MultihostUiInteraction,
             Scenario::MultiHostWebPayload,
             Scenario::WebGatewayLifecycle,
         ] {
@@ -2916,8 +2935,8 @@ mod tests {
         let chaos_unique: BTreeSet<&str> = chaos_all.iter().copied().collect();
         assert_eq!(
             chaos_all.len(),
-            84,
-            "chaos random coverage gate must require 84 properties"
+            85,
+            "chaos random coverage gate must require 85 properties"
         );
         assert_eq!(
             chaos_unique.len(),
@@ -2933,8 +2952,8 @@ mod tests {
         let chaos_24_unique: BTreeSet<&str> = chaos_24_all.iter().copied().collect();
         assert_eq!(
             chaos_24_all.len(),
-            90,
-            "chaos 24-seed coverage gate must require 90 properties"
+            91,
+            "chaos 24-seed coverage gate must require 91 properties"
         );
         assert_eq!(
             chaos_24_unique.len(),

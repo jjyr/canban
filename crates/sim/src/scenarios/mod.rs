@@ -18,6 +18,7 @@ pub mod multi_client_sync;
 pub mod multi_host_web_payload;
 pub mod multihost_chat_fastpath;
 pub mod multihost_chief_aggregation;
+pub mod multihost_ui_interaction;
 pub mod notifications;
 pub mod project_import_export;
 pub mod reclaim;
@@ -81,6 +82,7 @@ pub enum Scenario {
     ChatToKanbanDelivery,
     MultihostChiefAggregation,
     MultihostChatFastpath,
+    MultihostUiInteraction,
     MultiHostWebPayload,
     WebFlakyReconnectAndStream,
     WebGatewayLifecycle,
@@ -118,6 +120,7 @@ impl Scenario {
         Scenario::ChatToKanbanDelivery,
         Scenario::MultihostChiefAggregation,
         Scenario::MultihostChatFastpath,
+        Scenario::MultihostUiInteraction,
         Scenario::MultiHostWebPayload,
         Scenario::WebFlakyReconnectAndStream,
         Scenario::WebGatewayLifecycle,
@@ -155,6 +158,7 @@ impl Scenario {
             Scenario::ChatToKanbanDelivery => "chat_to_kanban_delivery",
             Scenario::MultihostChiefAggregation => "multihost_chief_aggregation",
             Scenario::MultihostChatFastpath => "multihost_chat_fastpath",
+            Scenario::MultihostUiInteraction => "multihost_ui_interaction",
             Scenario::MultiHostWebPayload => "multi_host_web_payload",
             Scenario::WebFlakyReconnectAndStream => "web_flaky_reconnect_and_stream",
             Scenario::WebGatewayLifecycle => "web_gateway_lifecycle",
@@ -205,6 +209,9 @@ impl Scenario {
             }
             "multihost_chat_fastpath" | "chat_fastpath" | "fastpath" => {
                 Ok(Scenario::MultihostChatFastpath)
+            }
+            "multihost_ui_interaction" | "multihost_ui" | "ui_interaction" => {
+                Ok(Scenario::MultihostUiInteraction)
             }
             "multi_host_web_payload" | "web_payload" | "payload" => {
                 Ok(Scenario::MultiHostWebPayload)
@@ -263,6 +270,7 @@ pub fn run_scenario(scenario: Scenario, seed: u64, ops: usize) -> Result<u64> {
         Scenario::ChatToKanbanDelivery => chat_to_kanban_delivery::run(seed),
         Scenario::MultihostChiefAggregation => multihost_chief_aggregation::run(seed),
         Scenario::MultihostChatFastpath => multihost_chat_fastpath::run(seed),
+        Scenario::MultihostUiInteraction => multihost_ui_interaction::run(seed),
         Scenario::MultiHostWebPayload => multi_host_web_payload::run(seed),
         Scenario::WebFlakyReconnectAndStream => web_flaky_reconnect_and_stream::run(seed),
         Scenario::WebGatewayLifecycle => web_gateway_lifecycle::run(seed),

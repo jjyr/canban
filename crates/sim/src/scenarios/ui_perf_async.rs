@@ -2950,6 +2950,114 @@ fn optimistic_ux_and_desktop_invariants(
         "local",
     );
     ensure!(standalone_cw.pending_chat_thread_count() == 1);
+    // Verify CommittedWrites covers `chat.send`, `chat.steer`, and `chat.cancel` honestly:
+    // online receipts overlay onto stale snapshots and reconcile to 0 on converged snapshots,
+    // while `offline_queued: true` receipts do NOT pollute CommittedWrites.
+    {
+        let mut chat_cw = CommittedWrites::default();
+        let send_msg = make_chat_msg(
+            "thread-opt-read",
+            9,
+            "Committed send preview",
+            ChatMessageStatus::Completed,
+            now_ms,
+        );
+        // Offline-queued receipts must NOT create phantom CommittedWrites entries.
+        chat_cw.record(
+            "chat.send",
+            &json!({ "offline_queued": true, "message": send_msg }),
+            "local",
+        );
+        chat_cw.record(
+            "chat.cancel",
+            &json!({ "offline_queued": true, "cancelled": true, "thread_id": "thread-opt-read" }),
+            "local",
+        );
+        ensure!(
+            chat_cw.pending_chat_thread_count() == 0,
+            "offline_queued chat receipts must not pollute CommittedWrites"
+        );
+        // Online `chat.send` with `assistant_message_id` overlays sequence, preview, and active ACP state.
+        chat_cw.record(
+            "chat.send",
+            &json!({ "message": send_msg, "assistant_message_id": "asst-msg-10" }),
+            "local",
+        );
+        ensure!(chat_cw.pending_chat_thread_count() == 1);
+        let mut stale_chat = base_snap.clone();
+        chat_cw.overlay(&mut stale_chat);
+        let overlaid = stale_chat
+            .chat_threads
+            .iter()
+            .find(|t| t.id == "thread-opt-read")
+            .context("missing thread-opt-read in stale snapshot")?;
+        ensure!(
+            overlaid.last_sequence == 9
+                && overlaid.last_preview.as_deref() == Some("Committed send preview")
+                && overlaid
+                    .active_acp_state
+                    .is_some_and(canban_types::AcpSessionState::is_active),
+            "CommittedWrites::overlay for chat.send did not project activity/streaming: {overlaid:?}"
+        );
+        // Online `chat.steer` advances sequence and keeps turn active.
+        let steer_msg = make_chat_msg(
+            "thread-opt-read",
+            11,
+            "Committed steer preview",
+            ChatMessageStatus::Completed,
+            now_ms + 20,
+        );
+        chat_cw.record(
+            "chat.steer",
+            &json!({ "message": steer_msg, "assistant_message_id": "asst-msg-12" }),
+            "local",
+        );
+        let mut stale_steer = base_snap.clone();
+        chat_cw.overlay(&mut stale_steer);
+        let steered = stale_steer
+            .chat_threads
+            .iter()
+            .find(|t| t.id == "thread-opt-read")
+            .unwrap();
+        ensure!(
+            steered.last_sequence == 11
+                && steered.last_preview.as_deref() == Some("Committed steer preview"),
+            "CommittedWrites::overlay for chat.steer did not advance sequence/preview: {steered:?}"
+        );
+        // Online `chat.cancel` clears active_acp_state on stale snapshot and reconciles cleanly.
+        chat_cw.record(
+            "chat.cancel",
+            &json!({ "cancelled": true, "thread_id": "thread-opt-read" }),
+            "local",
+        );
+        let mut stale_cancel = stale_steer.clone();
+        chat_cw.overlay(&mut stale_cancel);
+        let cancelled = stale_cancel
+            .chat_threads
+            .iter()
+            .find(|t| t.id == "thread-opt-read")
+            .unwrap();
+        ensure!(
+            cancelled.active_acp_state.is_none(),
+            "CommittedWrites::overlay for chat.cancel must clear active_acp_state"
+        );
+        // Converged server snapshot drains both chat_activity and chat_cancelled_turns to 0.
+        let mut converged_chat = base_snap.clone();
+        if let Some(t) = converged_chat
+            .chat_threads
+            .iter_mut()
+            .find(|t| t.id == "thread-opt-read")
+        {
+            t.last_sequence = 11;
+            t.active_acp_state = None;
+        }
+        chat_cw.reconcile(&mut converged_chat);
+        ensure!(
+            chat_cw.pending_chat_thread_count() == 0,
+            "CommittedWrites for chat.send/steer/cancel did not drain to 0 on converged snapshot (remaining={})",
+            chat_cw.pending_chat_thread_count()
+        );
+    }
     standalone_cw.record(
         "bot.delete",
         &json!({ "deleted": true, "bot_id": "bot-opt-delete" }),
@@ -5523,7 +5631,8 @@ fn conversation_create_multihost_feedback_and_concurrency(
     world.hit("ui_perf_async.conv_create_failure_rollback_and_retry");
 
     // -------------------------------------------------------------------------
-    // 5. Known-offline & unavailable (AuthFailed) host pre-flight fast-fail
+    // 5. Offline local-intent queuing for `chat.thread.create` (no hard offline rejection)
+    //    + clean rollback on backend AuthFailed error
     // -------------------------------------------------------------------------
     let mut devpc_host_offline = devpc_host_online.clone();
     devpc_host_offline.connection = HostConnectionState::Offline {
@@ -5544,76 +5653,126 @@ fn conversation_create_multihost_feedback_and_concurrency(
     let _ = s.requests();
 
     s.press("New RemoteApp conversation")?;
-    let offline_rpcs: Vec<_> = s
+    let mut offline_rpcs: Vec<_> = s
         .requests()
         .into_iter()
         .filter(|r| r.method == "chat.thread.create")
         .collect();
     ensure!(
-        offline_rpcs.is_empty(),
-        "offline pre-flight check must fail fast without dispatching any chat.thread.create RPC (got {})",
+        offline_rpcs.len() == 1,
+        "offline local-intent queuing must dispatch 1 chat.thread.create RPC to MultiHostClient outbox (got {})",
         offline_rpcs.len()
     );
-    let (creating_offline, pending_offline, op_err_offline) = {
+    let offline_req = offline_rpcs.remove(0);
+    ensure!(
+        offline_req.params["host_id"].as_str() == Some("devpc")
+            && offline_req.params["project_id"].as_str() == Some(remote_proj_id.as_str()),
+        "offline chat.thread.create params mismatch: {:?}",
+        offline_req.params
+    );
+    let offline_thread = make_thread(
+        "thread:conv-devpc-offline-1",
+        "conv-devpc-offline-1",
+        &remote_proj_id,
+        "New conversation",
+    );
+    let _ = offline_req.response.send(Ok(json!({
+        "offline_queued": true,
+        "thread": offline_thread,
+    })));
+    s.pump()?;
+
+    let (creating_offline, pending_offline, selected_offline, has_offline_thread, op_err_offline) = {
         let rpid = remote_proj_id.clone();
         s.read(move |ui| {
+            let snap = ui.snapshot.get_untracked();
             (
                 ui.is_creating_conversation(&rpid),
                 ui.pending.get_untracked(),
+                ui.chats.selected_thread.get_untracked(),
+                snap.chat_threads
+                    .iter()
+                    .any(|t| t.id == "thread:conv-devpc-offline-1"),
                 ui.operation_error.get_untracked(),
             )
         })?
     };
     ensure!(
-        !creating_offline,
-        "offline fast-fail must NOT leave is_creating_conversation == true"
+        !creating_offline && !pending_offline,
+        "offline-queued create must clear creating & pending once receipt returns"
     );
     ensure!(
-        !pending_offline,
-        "offline fast-fail must NOT leave ui.pending == true"
+        op_err_offline.is_empty(),
+        "offline-queued create must NOT set operation_error, got {op_err_offline:?}"
     );
     ensure!(
-        op_err_offline.to_ascii_lowercase().contains("offline") && op_err_offline.contains("devpc"),
-        "offline fast-fail must populate an offline error mentioning 'devpc', got {op_err_offline:?}"
+        has_offline_thread && selected_offline == "thread:conv-devpc-offline-1",
+        "offline-queued create must insert synthetic thread and open it immediately (has={has_offline_thread}, selected={selected_offline:?})"
     );
     ensure!(
         !s.mounted.text("Creating…"),
-        "offline fast-fail must not render 'Creating…' placeholder"
+        "offline-queued create must clear 'Creating…' placeholder once receipt returns"
     );
 
-    // Offline fast-fail on remote machine's General `[+]` leaves devpc General creating=false
-    // while Local General `[+]` still works cleanly.
+    // Offline local-intent queuing on remote machine's General `[+]` dispatches
+    // project_id=__global + host_id=devpc, opens the synthetic offline thread on devpc,
+    // and leaves Local General `[+]` working cleanly while remote devpc is offline.
     s.act(|ui| {
         ui.operation_error.set(String::new());
     })?;
     let _ = s.requests();
     s.press(&devpc_gen_btn)?;
-    let offline_gen_rpcs: Vec<_> = s
+    let mut offline_gen_rpcs: Vec<_> = s
         .requests()
         .into_iter()
         .filter(|r| r.method == "chat.thread.create")
         .collect();
     ensure!(
-        offline_gen_rpcs.is_empty(),
-        "offline remote General (+) must dispatch 0 RPCs (got {})",
-        offline_gen_rpcs.len()
+        offline_gen_rpcs.len() == 1
+            && offline_gen_rpcs[0].params["host_id"].as_str() == Some("devpc")
+            && offline_gen_rpcs[0].params["project_id"].as_str() == Some(GLOBAL_PROJECT_ID),
+        "offline remote General (+) must dispatch 1 chat.thread.create with host_id=devpc + project_id=__global (got {:?})",
+        offline_gen_rpcs
+            .iter()
+            .map(|r| &r.params)
+            .collect::<Vec<_>>()
     );
-    let (creating_devpc_gen_offline, op_err_devpc_gen_offline) = {
+    let offline_gen_thread = make_thread(
+        "thread:conv-devpc-general-offline-1",
+        "conv-devpc-general-offline-1",
+        GLOBAL_PROJECT_ID,
+        "New conversation",
+    );
+    let _ = offline_gen_rpcs.remove(0).response.send(Ok(json!({
+        "offline_queued": true,
+        "thread": offline_gen_thread,
+    })));
+    s.pump()?;
+    let (
+        creating_devpc_gen_offline,
+        selected_devpc_gen_offline,
+        host_devpc_gen_offline,
+        op_err_devpc_gen_offline,
+    ) = {
         let dgs = devpc_gen_scope.clone();
         s.read(move |ui| {
+            let snap = ui.snapshot.get_untracked();
             (
                 ui.is_creating_conversation(&dgs),
+                ui.chats.selected_thread.get_untracked(),
+                snap.entity_hosts
+                    .get("thread:conv-devpc-general-offline-1")
+                    .cloned(),
                 ui.operation_error.get_untracked(),
             )
         })?
     };
     ensure!(
         !creating_devpc_gen_offline
-            && op_err_devpc_gen_offline
-                .to_ascii_lowercase()
-                .contains("offline")
-            && op_err_devpc_gen_offline.contains("devpc"),
-        "offline remote General (+) must fast-fail without spinning (creating={creating_devpc_gen_offline}, err={op_err_devpc_gen_offline:?})"
+            && selected_devpc_gen_offline == "thread:conv-devpc-general-offline-1"
+            && host_devpc_gen_offline.as_deref() == Some("devpc")
+            && op_err_devpc_gen_offline.is_empty(),
+        "offline remote General (+) must open offline-queued thread on devpc without error (creating={creating_devpc_gen_offline}, selected={selected_devpc_gen_offline:?}, host={host_devpc_gen_offline:?}, err={op_err_devpc_gen_offline:?})"
     );
     // Local General `[+]` still works while remote devpc is offline.
     s.press(&local_gen_btn)?;
@@ -5639,7 +5798,7 @@ fn conversation_create_multihost_feedback_and_concurrency(
         .send(Ok(json!({ "thread": local_offline_thread })));
     s.pump()?;
 
-    // Non-Offline disconnected state (AuthFailed) must also fail fast with "is currently unavailable".
+    // Non-queueable backend error (e.g. AuthFailed) must roll back creating/pending and report error cleanly.
     let mut devpc_host_auth_failed = devpc_host_online;
     devpc_host_auth_failed.connection = HostConnectionState::AuthFailed {
         error: "token expired".into(),
@@ -5657,16 +5816,21 @@ fn conversation_create_multihost_feedback_and_concurrency(
     }
     let _ = s.requests();
     s.press("New RemoteApp conversation")?;
-    let auth_failed_rpcs: Vec<_> = s
+    let mut auth_failed_rpcs: Vec<_> = s
         .requests()
         .into_iter()
         .filter(|r| r.method == "chat.thread.create")
         .collect();
     ensure!(
-        auth_failed_rpcs.is_empty(),
-        "AuthFailed pre-flight check must dispatch 0 RPCs (got {})",
+        auth_failed_rpcs.len() == 1,
+        "AuthFailed host must still delegate policy check to backend RPC (got {})",
         auth_failed_rpcs.len()
     );
+    let _ = auth_failed_rpcs
+        .remove(0)
+        .response
+        .send(Err(anyhow!("devpc authentication failed: token expired")));
+    s.pump()?;
     let (creating_auth_failed, pending_auth_failed, op_err_auth_failed) = {
         let rpid = remote_proj_id.clone();
         s.read(move |ui| {
@@ -5679,14 +5843,14 @@ fn conversation_create_multihost_feedback_and_concurrency(
     };
     ensure!(
         !creating_auth_failed && !pending_auth_failed,
-        "AuthFailed fast-fail must leave creating=false and pending=false"
+        "AuthFailed backend rejection must leave creating=false and pending=false"
     );
     ensure!(
-        op_err_auth_failed.contains("is currently unavailable")
+        op_err_auth_failed.contains("authentication failed")
             && op_err_auth_failed.contains("devpc"),
-        "AuthFailed fast-fail must report 'is currently unavailable' for devpc, got {op_err_auth_failed:?}"
+        "AuthFailed backend rejection must populate operation_error for devpc, got {op_err_auth_failed:?}"
     );
-    world.hit("ui_perf_async.conv_create_offline_preflight_fast_fail");
+    world.hit("ui_perf_async.conv_create_offline_local_intent_queue");
 
     Ok(())
 }
@@ -6247,7 +6411,7 @@ fn mobile_conversation_create_feedback_and_concurrency(
         "mobile devpc General mid-flight failure must clear spinner and report error (cleared={m_devpc_gen_cleared}, err={m_devpc_gen_err:?})"
     );
 
-    // 5. Mobile offline pre-flight fast-fail
+    // 5. Mobile offline local-intent queuing (no hard offline rejection)
     let mut devpc_offline = devpc_host_online;
     devpc_offline.connection = HostConnectionState::Offline {
         error: "unreachable".into(),
@@ -6265,22 +6429,48 @@ fn mobile_conversation_create_feedback_and_concurrency(
     }
     let _ = ms.requests();
     ms.press("New MobileRemote conversation")?;
-    let mobile_offline_rpcs: Vec<_> = ms
+    let mut mobile_offline_rpcs: Vec<_> = ms
         .requests()
         .into_iter()
         .filter(|r| r.method == "chat.thread.create")
         .collect();
     ensure!(
-        mobile_offline_rpcs.is_empty(),
-        "mobile offline pre-flight must dispatch 0 RPCs (got {})",
+        mobile_offline_rpcs.len() == 1,
+        "mobile offline local-intent queuing must dispatch 1 chat.thread.create RPC (got {})",
         mobile_offline_rpcs.len()
     );
-    let (creating_offline, pending_offline, err_offline) = {
+    let mobile_offline_thread = make_thread(
+        "thread:conv-mobile-offline-1",
+        "conv-mobile-offline-1",
+        &remote_proj_id,
+        "New conversation",
+    );
+    let _ = mobile_offline_rpcs.remove(0).response.send(Ok(json!({
+        "offline_queued": true,
+        "thread": mobile_offline_thread,
+    })));
+    ms.pump()?;
+    let (
+        creating_offline,
+        pending_offline,
+        has_mobile_offline,
+        offline_host,
+        pushed_route,
+        err_offline,
+    ) = {
         let rpid = remote_proj_id.clone();
-        ms.read(move |ui, _| {
+        ms.read(move |ui, st| {
+            let snap = ui.snapshot.get_untracked();
             (
                 ui.is_creating_conversation(&rpid),
                 ui.pending.get_untracked(),
+                snap.chat_threads
+                    .iter()
+                    .any(|t| t.id == "thread:conv-mobile-offline-1"),
+                snap.entity_hosts
+                    .get("thread:conv-mobile-offline-1")
+                    .cloned(),
+                st.stack.get_untracked().last().cloned(),
                 ui.operation_error.get_untracked(),
             )
         })?
@@ -6288,37 +6478,75 @@ fn mobile_conversation_create_feedback_and_concurrency(
     ensure!(
         !creating_offline
             && !pending_offline
-            && err_offline.to_ascii_lowercase().contains("offline")
-            && err_offline.contains("devpc"),
-        "mobile offline fast-fail must clear creating & pending and report offline devpc (got creating={creating_offline}, pending={pending_offline}, err={err_offline:?})"
+            && has_mobile_offline
+            && offline_host.as_deref() == Some("devpc")
+            && matches!(
+                pushed_route,
+                Some(mobile::MobileRoute::Chat { ref thread_id })
+                    if thread_id == "thread:conv-mobile-offline-1"
+            )
+            && err_offline.is_empty(),
+        "mobile offline-queued create must clear creating & pending, push Chat route with devpc entity_host, and leave operation_error empty (got creating={creating_offline}, pending={pending_offline}, has={has_mobile_offline}, host={offline_host:?}, route={pushed_route:?}, err={err_offline:?})"
     );
 
-    // Mobile offline fast-fail on devpc General `[+]` also dispatches 0 RPCs and leaves creating=false.
-    ms.act(|ui, _| {
+    // Mobile offline local-intent queuing on devpc General `[+]` also dispatches
+    // project_id=__global + host_id=devpc, opens the synthetic thread on devpc, and clears spinner.
+    ms.act(|ui, st| {
+        st.pop();
         ui.operation_error.set(String::new());
     })?;
     let _ = ms.requests();
     ms.press(&mobile_devpc_gen_btn)?;
+    let mut m_offline_gen_rpcs: Vec<_> = ms
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "chat.thread.create")
+        .collect();
     ensure!(
-        ms.requests()
-            .into_iter()
-            .all(|r| r.method != "chat.thread.create"),
-        "mobile offline devpc General (+) must dispatch 0 RPCs"
+        m_offline_gen_rpcs.len() == 1
+            && m_offline_gen_rpcs[0].params["project_id"] == json!(GLOBAL_PROJECT_ID)
+            && m_offline_gen_rpcs[0].params["host_id"] == json!("devpc"),
+        "mobile offline devpc General (+) must dispatch 1 chat.thread.create with host_id=devpc + project_id=__global (got {:?})",
+        m_offline_gen_rpcs
+            .iter()
+            .map(|r| &r.params)
+            .collect::<Vec<_>>()
     );
-    let (creating_gen_off, err_gen_off) = {
+    let m_offline_gen_thread = make_thread(
+        "thread:conv-mobile-devpc-general-offline-1",
+        "conv-mobile-devpc-general-offline-1",
+        GLOBAL_PROJECT_ID,
+        "New conversation",
+    );
+    let _ = m_offline_gen_rpcs.remove(0).response.send(Ok(json!({
+        "offline_queued": true,
+        "thread": m_offline_gen_thread,
+    })));
+    ms.pump()?;
+    let (creating_gen_off, host_gen_off, route_gen_off, err_gen_off) = {
         let dgs = mobile_devpc_gen_scope;
-        ms.read(move |ui, _| {
+        ms.read(move |ui, st| {
+            let snap = ui.snapshot.get_untracked();
             (
                 ui.is_creating_conversation(&dgs),
+                snap.entity_hosts
+                    .get("thread:conv-mobile-devpc-general-offline-1")
+                    .cloned(),
+                st.stack.get_untracked().last().cloned(),
                 ui.operation_error.get_untracked(),
             )
         })?
     };
     ensure!(
         !creating_gen_off
-            && err_gen_off.to_ascii_lowercase().contains("offline")
-            && err_gen_off.contains("devpc"),
-        "mobile offline devpc General (+) must fast-fail without spinning (creating={creating_gen_off}, err={err_gen_off:?})"
+            && host_gen_off.as_deref() == Some("devpc")
+            && matches!(
+                route_gen_off,
+                Some(mobile::MobileRoute::Chat { ref thread_id })
+                    if thread_id == "thread:conv-mobile-devpc-general-offline-1"
+            )
+            && err_gen_off.is_empty(),
+        "mobile offline devpc General (+) must open offline-queued thread on devpc without error (creating={creating_gen_off}, host={host_gen_off:?}, route={route_gen_off:?}, err={err_gen_off:?})"
     );
     world.hit("ui_perf_async.mobile_conv_create_feedback_and_concurrency");
     Ok(())

@@ -2524,21 +2524,60 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
     );
     mounted.press(&mut core, &clock, NEW_CONV_POP)?;
 
-    // 2c. Offline remote machine General `+` must fast-fail without dispatching an RPC.
+    // 2c. Offline remote machine General `+` uses offline local-intent queuing: dispatches
+    //     chat.thread.create with project_id="__global" + host_id="z-offline-b" and opens the
+    //     synthetic offline thread with "General · Offline Box" attribution without error.
     mounted.press(&mut core, &clock, &remote_offline_btn)?;
+    let call_offline_remote = driver
+        .inner
+        .lock()
+        .unwrap()
+        .requests
+        .pop_front()
+        .context("offline remote General (+) tap must dispatch chat.thread.create")?;
+    ensure!(
+        call_offline_remote.method == "chat.thread.create"
+            && call_offline_remote.params["project_id"] == json!(GLOBAL_PROJECT_ID)
+            && call_offline_remote.params["host_id"] == json!("z-offline-b"),
+        "offline remote General (+) must send project_id={GLOBAL_PROJECT_ID} + host_id='z-offline-b', got {}",
+        call_offline_remote.params
+    );
+    let offline_remote_tid = "thread:conv-offline-remote-general-1".to_owned();
+    let offline_remote_thread = ChatThread {
+        id: offline_remote_tid.clone(),
+        owner: ThreadOwner::conversation("conv-offline-remote-general-1", GLOBAL_PROJECT_ID),
+        scope_id: Some(GLOBAL_PROJECT_ID.to_owned()),
+        bot_id: Some(MAIN_BOT_ID.to_owned()),
+        title: "Offline Remote General Chat".to_owned(),
+        acp_agent: None,
+        acp_model: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        pinned: false,
+        last_message_at: now_ms,
+        last_sequence: 0,
+        archived: false,
+        external_channel: None,
+        created_at: now_ms,
+    };
+    let _ = call_offline_remote.response.send(Ok(json!({
+        "offline_queued": true,
+        "thread": offline_remote_thread,
+    })));
+    mounted.pump(&mut core, &clock);
     {
         let st = driver.inner.lock().unwrap();
         ensure!(
-            st.requests.is_empty(),
-            "offline remote General (+) must not dispatch chat.thread.create, got {} requests",
-            st.requests.len()
-        );
-        ensure!(
-            st.operation_error.contains("Offline Box") && st.operation_error.contains("offline"),
-            "offline remote General (+) must set offline operation_error, got {:?}",
+            st.operation_error.is_empty(),
+            "offline-queued remote General (+) must not set operation_error, got {:?}",
             st.operation_error
         );
     }
+    ensure!(
+        mounted.text_node("General · Offline Box").is_some(),
+        "offline-queued remote General chat detail header must show 'General · Offline Box'"
+    );
+    mounted.press(&mut core, &clock, NEW_CONV_POP)?;
 
     // 3. Missing `thread.id` in response must surface an error instead of failing silently.
     mounted.press(&mut core, &clock, &primary_gen_btn)?;

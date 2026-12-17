@@ -19,6 +19,7 @@ use canban_types::{GLOBAL_PROJECT_ID, HostConnectionState, split_qualified_host_
 use serde_json::{Value, json};
 
 use crate::{
+    acp_fake::SimAcpScriptedTurn,
     oracle::InvariantOracle,
     oracle_bots::check_bots_invariants,
     scenarios::finalize_digest,
@@ -127,7 +128,9 @@ pub fn run(seed: u64) -> Result<u64> {
             "chat.messages.list on devpc took {list_elapsed}ms (expected 1 RTT < {max_single_rtt_ms}ms)"
         );
 
-        // Immediate follow-up `chat.send` with mismatched active_project_id.
+        // Immediate follow-up `chat.send` (trigger_turn: false) with mismatched active_project_id
+        // MUST complete in 1 RTT without blocking on a full snapshot refresh.
+        let t_send = world.now_ms();
         let send_res = world
             .client_call(
                 "chat.send",
@@ -144,9 +147,14 @@ pub fn run(seed: u64) -> Result<u64> {
                     "immediate chat.send failed for remote thread '{remote_tid}' with active_project_id='{local_proj}'"
                 )
             })?;
+        let send_elapsed = world.now_ms().saturating_sub(t_send);
         ensure!(
             send_res["message"]["id"].is_string(),
             "chat.send missing message.id: {send_res}"
+        );
+        ensure!(
+            send_elapsed >= min_single_rtt_ms && send_elapsed < max_single_rtt_ms,
+            "chat.send (trigger_turn=false) on devpc took {send_elapsed}ms (expected 1 RTT in {min_single_rtt_ms}..{max_single_rtt_ms}ms)"
         );
 
         // Immediate follow-up `chat.mark_read` must complete in 1 RTT.
@@ -156,7 +164,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 "chat.mark_read",
                 json!({
                     "thread_id": remote_tid,
-                    "last_read_sequence": 1,
+                    "sequence": 1,
                 }),
                 Some(&local_proj),
             )
@@ -253,6 +261,113 @@ pub fn run(seed: u64) -> Result<u64> {
             "chat.thread.delete on devpc took {del_elapsed}ms (expected 1 RTT in {min_single_rtt_ms}..{max_single_rtt_ms}ms)"
         );
         world.hit("multihost_chat_fastpath.high_latency_single_rtt_delete");
+
+        // -----------------------------------------------------------------
+        // 1b. Strict 1-RTT fast-path for `chat.send (trigger_turn: true)`,
+        //     `chat.steer`, and `chat.cancel` against remote `devpc` under high RTT.
+        // -----------------------------------------------------------------
+        let turn_created = world.client_call(
+            "chat.thread.create",
+            json!({
+                "host_id": "devpc",
+                "scope_id": devpc_proj,
+                "title": "High-Latency Turn Fastpath Thread",
+            }),
+            Some(&local_proj),
+        )?;
+        let turn_tid = turn_created["thread"]["id"]
+            .as_str()
+            .context("turn fastpath chat.thread.create missing thread.id")?
+            .to_owned();
+
+        if let Some(acp) = world.acp("devpc") {
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Fastpath streaming chunk 1" }
+                })],
+                cancel_race_yields: 32,
+                ..SimAcpScriptedTurn::default()
+            });
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Fastpath steered chunk 2" }
+                })],
+                cancel_race_yields: 32,
+                ..SimAcpScriptedTurn::default()
+            });
+        }
+
+        let t_send_turn = world.now_ms();
+        let send_turn_res = world
+            .client_call(
+                "chat.send",
+                json!({
+                    "thread_id": turn_tid,
+                    "text": "fastpath-trigger-turn-prompt",
+                    "client_request_key": format!("fastpath-send-turn-{seed}"),
+                    "trigger_turn": true,
+                }),
+                Some(&local_proj),
+            )
+            .context("chat.send (trigger_turn=true) failed on devpc")?;
+        let send_turn_elapsed = world.now_ms().saturating_sub(t_send_turn);
+        ensure!(
+            send_turn_res["message"]["id"].is_string(),
+            "chat.send (trigger_turn=true) missing message.id: {send_turn_res}"
+        );
+        ensure!(
+            send_turn_elapsed >= min_single_rtt_ms && send_turn_elapsed < max_single_rtt_ms,
+            "chat.send (trigger_turn=true) on devpc took {send_turn_elapsed}ms (expected 1 RTT in {min_single_rtt_ms}..{max_single_rtt_ms}ms)"
+        );
+
+        let t_steer = world.now_ms();
+        let steer_res = world
+            .client_call(
+                "chat.steer",
+                json!({
+                    "thread_id": turn_tid,
+                    "text": "fastpath-steer-prompt",
+                    "client_request_key": format!("fastpath-steer-{seed}"),
+                }),
+                Some(&local_proj),
+            )
+            .context("chat.steer failed on devpc")?;
+        let steer_elapsed = world.now_ms().saturating_sub(t_steer);
+        ensure!(
+            steer_res["message"]["id"].is_string(),
+            "chat.steer missing message.id: {steer_res}"
+        );
+        ensure!(
+            steer_elapsed >= min_single_rtt_ms && steer_elapsed < max_single_rtt_ms,
+            "chat.steer on devpc took {steer_elapsed}ms (expected 1 RTT in {min_single_rtt_ms}..{max_single_rtt_ms}ms)"
+        );
+
+        let t_cancel = world.now_ms();
+        let cancel_res = world
+            .client_call(
+                "chat.cancel",
+                json!({ "thread_id": turn_tid }),
+                Some(&local_proj),
+            )
+            .context("chat.cancel failed on devpc")?;
+        let cancel_elapsed = world.now_ms().saturating_sub(t_cancel);
+        ensure!(
+            cancel_res.is_object(),
+            "chat.cancel unexpected response: {cancel_res}"
+        );
+        ensure!(
+            cancel_elapsed >= min_single_rtt_ms && cancel_elapsed < max_single_rtt_ms,
+            "chat.cancel on devpc took {cancel_elapsed}ms (expected 1 RTT in {min_single_rtt_ms}..{max_single_rtt_ms}ms)"
+        );
+        world.hit("multihost_chat_fastpath.high_latency_single_rtt_send_steer_cancel");
+
+        let _ = world.client_call(
+            "chat.thread.delete",
+            json!({ "thread_id": turn_tid }),
+            Some(&local_proj),
+        )?;
 
         // -----------------------------------------------------------------
         // 2. Scope-routed remote thread creation (NO explicit `host_id`) with mismatched `active_project_id`
