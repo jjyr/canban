@@ -11,6 +11,7 @@ pub mod net;
 pub mod oracle;
 pub mod oracle_bots;
 pub mod scenarios;
+pub mod swarm_fake;
 pub mod trace;
 pub mod web_push_fake;
 pub mod wire_telemetry;

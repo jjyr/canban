@@ -940,6 +940,7 @@ pub struct SimServerHandle {
     pub home: PathBuf,
     pub herdr: Arc<SimHerdr>,
     pub acp: Arc<SimAcpTransport>,
+    pub swarm_source: Arc<crate::swarm_fake::SimSwarmSource>,
     pub channel_transport: Arc<SimChannelTransport>,
     pub web_push: Arc<SimWebPushTransport>,
     pub github: Arc<SimGitHubHost>,
@@ -1133,9 +1134,11 @@ impl SimWorld {
                 Arc::clone(&failpoints),
             ));
             let channel_transport = Arc::new(SimChannelTransport::new());
+            let swarm_source = Arc::new(crate::swarm_fake::SimSwarmSource::new());
             let web_push = Arc::new(SimWebPushTransport::new());
             let h_herdr = herdr.clone();
             let h_acp = Arc::clone(&acp);
+            let h_swarm_source = Arc::clone(&swarm_source);
             let h_channel_transport = Arc::clone(&channel_transport);
             let h_web_push = Arc::clone(&web_push);
             let h_github = host_github.clone();
@@ -1170,6 +1173,7 @@ impl SimWorld {
                 let clock = h_clock.clone();
                 let herdr = h_herdr.clone();
                 let acp = Arc::clone(&h_acp);
+                let swarm_source = Arc::clone(&h_swarm_source);
                 let channel_transport = Arc::clone(&h_channel_transport);
                 let web_push = Arc::clone(&h_web_push);
                 let host_github = h_github.clone();
@@ -1218,6 +1222,7 @@ impl SimWorld {
                         noise_rng: Some(noise_rng),
                         acp_transport: Some(acp),
                         channel_transport_factory: Some(channel_transport),
+                        swarm_observation_source: Some(swarm_source),
                     };
                     let server = AppServer::open_with_env(home, PathBuf::from("/bin/echo"), env)
                         .map_err(|e| format!("open_with_env({host_label}): {e:#}"))?;
@@ -1292,6 +1297,7 @@ impl SimWorld {
                     home,
                     herdr,
                     acp,
+                    swarm_source,
                     channel_transport,
                     web_push,
                     github: host_github,

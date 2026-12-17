@@ -4,6 +4,12 @@ pub use acp::{
     AcpBackendKind, AcpRuntimeConfig, acp_args_for_backend, acp_backend_for_catalog_id,
     acp_backend_for_runtime, acp_binary_for_backend, resolve_acp_runtime_config,
 };
+pub mod orchestration;
+pub use orchestration::{
+    InteractiveControlCaps, NoopSwarmObservationSource, ObservedSwarmBoardMessage,
+    ObservedSwarmMember, ObservedSwarmSnapshot, ObservedWorkerTranscriptPage,
+    RuntimeOrchestrationCaps, SubagentSupport, SwarmObservationSource, SwarmSupport,
+};
 #[cfg(feature = "local-exec")]
 mod adapters;
 #[cfg(feature = "local-exec")]

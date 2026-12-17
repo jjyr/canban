@@ -3299,6 +3299,7 @@ steps:
                     has_unread_error: false,
                     last_error: None,
                     active_acp_state: None,
+                    active_orchestration: None,
                     external_channel: None,
                 });
             let base_src = wf_snap
@@ -3441,6 +3442,7 @@ steps:
                     has_unread_error: false,
                     last_error: None,
                     active_acp_state: Some(canban_types::AcpSessionState::Running),
+                    active_orchestration: None,
                     external_channel: None,
                 });
             remote_snap.terminals.push(serde_json::from_value(json!({

@@ -1,6 +1,8 @@
 //! Deterministic, bounded client-side chat history cache and incremental sync planner.
 
-use crate::{ChatContentPart, ChatDeltaPatch, ChatMessage, ChatMessageStatus};
+use crate::{
+    AgentRunStatus, ChatContentPart, ChatDeltaPatch, ChatMessage, ChatMessageStatus, SwarmStatus,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -86,6 +88,18 @@ fn message_has_open_action_card(msg: &ChatMessage) -> bool {
             part,
             ChatContentPart::ActionCard(card) if card.status == "open"
         )
+    })
+}
+
+fn message_has_active_orchestration(msg: &ChatMessage) -> bool {
+    msg.parts.iter().any(|part| match part {
+        ChatContentPart::Subagent { status, .. } => {
+            !AgentRunStatus::from_str_lossy(status).is_terminal()
+        }
+        ChatContentPart::SwarmAnchor { status, .. } => {
+            SwarmStatus::from_str_lossy(status).is_active()
+        }
+        _ => false,
     })
 }
 
@@ -178,6 +192,7 @@ impl ChatHistoryCache {
             .iter()
             .filter(|msg| {
                 msg.status == ChatMessageStatus::Streaming
+                    || message_has_active_orchestration(msg)
                     || (open_actions_changed && message_has_open_action_card(msg))
             })
             .map(|msg| msg.sequence)

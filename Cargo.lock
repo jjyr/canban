@@ -578,6 +578,7 @@ name = "canban-acp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "canban-chat",
  "canban-exec",
  "serde",
  "serde_json",
@@ -839,6 +840,7 @@ dependencies = [
  "canban-mcp",
  "canban-notifications",
  "canban-pty",
+ "canban-runtimes",
  "canban-scheduler",
  "canban-storage",
  "canban-sync",

@@ -83,6 +83,8 @@ pub struct AcpClientCapabilities {
     pub fs: Option<Value>,
     #[serde(default)]
     pub terminal: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagents: Option<Value>,
 }
 
 /// Parameters for ACP `initialize`.
@@ -1179,6 +1181,18 @@ pub struct AcpSessionUpdateParams {
     pub session_id: String,
     #[serde(default)]
     pub update: Value,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
+}
+
+impl AcpSessionUpdateParams {
+    /// Returns the `_meta` object from top-level params or nested inside `update`.
+    pub fn effective_meta(&self) -> Option<&Value> {
+        self.meta
+            .as_ref()
+            .filter(|v| !v.is_null())
+            .or_else(|| self.update.get("_meta").filter(|v| !v.is_null()))
+    }
 }
 
 /// Selectable permission option offered by an ACP agent in `session/request_permission`.
@@ -1200,6 +1214,18 @@ pub struct AcpPermissionRequestParams {
     pub tool_call: Value,
     #[serde(default)]
     pub options: Vec<AcpPermissionOption>,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
+}
+
+impl AcpPermissionRequestParams {
+    /// Returns the `_meta` object from top-level params or nested inside `tool_call`.
+    pub fn effective_meta(&self) -> Option<&Value> {
+        self.meta
+            .as_ref()
+            .filter(|v| !v.is_null())
+            .or_else(|| self.tool_call.get("_meta").filter(|v| !v.is_null()))
+    }
 }
 
 /// User decision returned for an ACP `session/request_permission` request.

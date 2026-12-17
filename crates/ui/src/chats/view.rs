@@ -3825,6 +3825,7 @@ fn render_single_subagent_row(
         started_at,
         finished_at,
         target_thread_id,
+        ..
     } = part
     else {
         return view().into_element();
@@ -4539,6 +4540,31 @@ fn render_part(
         }
         ChatContentPart::Subagent { .. } => {
             render_single_subagent_row(ui, thread_id, part_key, part, ui.chats.expanded_tools)
+        }
+        ChatContentPart::SwarmAnchor {
+            title,
+            status,
+            roster,
+            ..
+        } => {
+            let label = if title.trim().is_empty() {
+                format!("Swarm · {} workers ({status})", roster.len())
+            } else {
+                format!(
+                    "Swarm: {} · {} workers ({status})",
+                    title.trim(),
+                    roster.len()
+                )
+            };
+            view()
+                .w_full()
+                .min_w(px(0.))
+                .pl_2p5()
+                .py_1()
+                .border_l(px(2.))
+                .border_color(BORDER)
+                .child(text(label).text_size(px(12.)).text_color(MUTED))
+                .into_element()
         }
         ChatContentPart::DiffSummary {
             summary,

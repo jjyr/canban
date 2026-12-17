@@ -74,6 +74,7 @@ pub struct ServerRuntimeEnv {
     pub noise_rng: Option<Arc<dyn canban_transport::NoiseRngFactory>>,
     pub acp_transport: Option<Arc<dyn canban_acp::AgentTransport>>,
     pub channel_transport_factory: Option<Arc<dyn channels::ChannelTransportFactory>>,
+    pub swarm_observation_source: Option<Arc<dyn canban_runtimes::SwarmObservationSource>>,
 }
 
 impl Default for ServerRuntimeEnv {
@@ -96,6 +97,7 @@ impl Default for ServerRuntimeEnv {
             noise_rng: None,
             acp_transport: None,
             channel_transport_factory: None,
+            swarm_observation_source: None,
         }
     }
 }
@@ -222,6 +224,7 @@ pub struct AppServer {
     context_watcher: Mutex<Option<notify::RecommendedWatcher>>,
     context_notify: Arc<tokio::sync::Notify>,
     acp_runtime: acp_runtime::AcpRuntime,
+    swarm_observation_source: Mutex<Arc<dyn canban_runtimes::SwarmObservationSource>>,
     channel_transport_factory: Arc<dyn channels::ChannelTransportFactory>,
     channel_poll_notify: Arc<tokio::sync::Notify>,
     channel_runtime: Mutex<channels::ChannelRuntimeState>,
@@ -804,6 +807,7 @@ impl AppServer {
             noise_rng,
             acp_transport,
             channel_transport_factory,
+            swarm_observation_source,
         } = env;
         let development = if exec_runner.is_system() {
             instance::bundled()?
@@ -1030,6 +1034,9 @@ impl AppServer {
         let acp_transport: Arc<dyn canban_acp::AgentTransport> = acp_transport
             .unwrap_or_else(|| Arc::new(canban_acp::AcpProcessTransport::new(exec_runner.clone())));
         let acp_runtime = acp_runtime::AcpRuntime::new(acp_transport);
+        let swarm_observation_source: Arc<dyn canban_runtimes::SwarmObservationSource> =
+            swarm_observation_source
+                .unwrap_or_else(|| Arc::new(canban_runtimes::NoopSwarmObservationSource));
         let channel_transport_factory: Arc<dyn channels::ChannelTransportFactory> =
             channel_transport_factory
                 .unwrap_or_else(|| Arc::new(channels::ProductionChannelTransportFactory));
@@ -1147,6 +1154,7 @@ impl AppServer {
             context_watcher: Mutex::new(None),
             context_notify: Arc::new(tokio::sync::Notify::new()),
             acp_runtime,
+            swarm_observation_source: Mutex::new(swarm_observation_source),
             channel_transport_factory,
             channel_poll_notify: Arc::new(tokio::sync::Notify::new()),
             channel_runtime: Mutex::new(channels::ChannelRuntimeState::default()),
@@ -1666,6 +1674,31 @@ impl AppServer {
             });
         }
     }
+    pub fn swarm_observation_source(&self) -> Arc<dyn canban_runtimes::SwarmObservationSource> {
+        self.swarm_observation_source.lock().unwrap().clone()
+    }
+    pub fn set_swarm_observation_source(
+        &self,
+        source: Arc<dyn canban_runtimes::SwarmObservationSource>,
+    ) {
+        *self.swarm_observation_source.lock().unwrap() = source;
+    }
+    pub(crate) fn emit_orchestration_delta(
+        &self,
+        thread_id: &str,
+        swarm_id: Option<String>,
+        run_id: Option<String>,
+        board_head_seq: Option<u64>,
+    ) {
+        let seq = self.push_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.push_tx.send(state::PushEvent::OrchestrationDelta {
+            seq,
+            thread_id: thread_id.to_owned(),
+            swarm_id,
+            run_id,
+            board_head_seq,
+        });
+    }
     pub(crate) fn emit_web_session_revoked(&self, session_id: &str) {
         let seq = self.push_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = self.push_tx.send(state::PushEvent::WebSessionRevoked {
@@ -2061,6 +2094,7 @@ mod directory;
 mod lifecycle;
 mod notes;
 mod observation;
+mod orchestration;
 mod overview;
 mod presence;
 mod reminders;

@@ -69,6 +69,13 @@ pub enum ClientPushEvent {
         patch: Option<Value>,
         message: Option<Value>,
     },
+    OrchestrationDelta {
+        seq: u64,
+        thread_id: String,
+        swarm_id: Option<String>,
+        run_id: Option<String>,
+        board_head_seq: Option<u64>,
+    },
     WebSessionRevoked {
         seq: u64,
         session_id: String,
@@ -717,6 +724,16 @@ fn subscribe_session(
                     message,
                 }
             }
+            Some("orchestration.delta") => ClientPushEvent::OrchestrationDelta {
+                seq: msg["params"]["seq"].as_u64().unwrap_or(0),
+                thread_id: msg["params"]["thread_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                swarm_id: msg["params"]["swarm_id"].as_str().map(str::to_owned),
+                run_id: msg["params"]["run_id"].as_str().map(str::to_owned),
+                board_head_seq: msg["params"]["board_head_seq"].as_u64(),
+            },
             Some("web.session.revoked") => ClientPushEvent::WebSessionRevoked {
                 seq: msg["params"]["seq"].as_u64().unwrap_or(0),
                 session_id: msg["params"]["session_id"]

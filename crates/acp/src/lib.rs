@@ -6,6 +6,7 @@
 
 pub mod codex_app_server;
 pub mod launch;
+pub mod normalize;
 pub mod protocol;
 pub mod skills;
 pub mod stdio;
@@ -16,6 +17,12 @@ pub use codex_app_server::CodexAppServerSession;
 pub use launch::{
     AcpBackendKind, AcpLaunchConfig, AcpProcessTransport, McpBridgeConfig, STRIPPED_ACP_ENV_KEYS,
     SpawnedAcpSession,
+};
+pub use normalize::{
+    AcpNormalizedEvent, AgentRunControlAction, AgentRunOrigin, AgentRunStatus, ChildTranscriptItem,
+    ChildTranscriptPage, NormalizeContext, SubagentVisibilityTier, SwarmPlanStep, SwarmStatus,
+    UnsupportedCapabilityError, extract_parent_correlation, extract_permission_parent_correlation,
+    is_subagent_tool_name, is_unsupported_capability, normalize_session_update,
 };
 pub use protocol::{
     ACP_PROTOCOL_VERSION, AcpAgentCapabilities, AcpAvailableCommand, AcpClientCapabilities,

@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 pub const BASELINE: u32 = 8;
-pub const CURRENT: u32 = 34;
+pub const CURRENT: u32 = 35;
 pub struct Migration {
     pub version: u32,
     pub up: fn(&Transaction<'_>) -> Result<()>,
@@ -143,6 +143,11 @@ const STEPS: &[Migration] = &[
         version: 34,
         up: bots_and_threads_orchestrator_up,
         down: bots_and_threads_orchestrator_down,
+    },
+    Migration {
+        version: 35,
+        up: subagent_and_swarm_tables_up,
+        down: subagent_and_swarm_tables_down,
     },
 ];
 
@@ -1321,6 +1326,113 @@ fn bots_and_threads_orchestrator_down(tx: &Transaction<'_>) -> Result<()> {
     if has_column(tx, "bots", "orchestrator_json")? {
         tx.execute("ALTER TABLE bots DROP COLUMN orchestrator_json", [])?;
     }
+    Ok(())
+}
+
+fn subagent_and_swarm_tables_up(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS swarm_groups (
+            id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL REFERENCES chat_threads(id) ON DELETE CASCADE,
+            message_id TEXT NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+            provider_swarm_ref TEXT NOT NULL,
+            title TEXT NOT NULL,
+            status TEXT NOT NULL,
+            plan_json TEXT NOT NULL DEFAULT '[]',
+            board_head_seq INTEGER NOT NULL DEFAULT 0,
+            started_at INTEGER NOT NULL,
+            finished_at INTEGER,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS swarm_groups_thread_ref
+            ON swarm_groups(thread_id, provider_swarm_ref);
+        CREATE INDEX IF NOT EXISTS swarm_groups_thread_status
+            ON swarm_groups(thread_id, status);
+        CREATE INDEX IF NOT EXISTS swarm_groups_message
+            ON swarm_groups(message_id);
+
+        CREATE TABLE IF NOT EXISTS agent_runs (
+            id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL REFERENCES chat_threads(id) ON DELETE CASCADE,
+            message_id TEXT NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+            acp_session_id TEXT REFERENCES acp_sessions(id) ON DELETE SET NULL,
+            parent_run_id TEXT REFERENCES agent_runs(id) ON DELETE SET NULL,
+            swarm_id TEXT REFERENCES swarm_groups(id) ON DELETE SET NULL,
+            provider_run_key TEXT NOT NULL,
+            provider_session_id TEXT,
+            origin TEXT NOT NULL,
+            role TEXT NOT NULL,
+            roster_name TEXT,
+            model TEXT,
+            status TEXT NOT NULL,
+            task TEXT NOT NULL DEFAULT '',
+            latest_activity TEXT,
+            summary TEXT,
+            error TEXT,
+            target_thread_id TEXT,
+            depth INTEGER NOT NULL DEFAULT 1,
+            generation INTEGER NOT NULL DEFAULT 1,
+            provisional INTEGER NOT NULL DEFAULT 0,
+            step_count INTEGER NOT NULL DEFAULT 0,
+            has_transcript INTEGER NOT NULL DEFAULT 0,
+            pending_action_id TEXT REFERENCES pending_actions(id) ON DELETE SET NULL,
+            visibility_tier TEXT NOT NULL DEFAULT 'coarse',
+            started_at INTEGER NOT NULL,
+            finished_at INTEGER,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS agent_runs_msg_key
+            ON agent_runs(message_id, provider_run_key);
+        CREATE INDEX IF NOT EXISTS agent_runs_thread_msg
+            ON agent_runs(thread_id, message_id);
+        CREATE INDEX IF NOT EXISTS agent_runs_swarm
+            ON agent_runs(swarm_id);
+        CREATE INDEX IF NOT EXISTS agent_runs_status
+            ON agent_runs(status);
+        CREATE INDEX IF NOT EXISTS agent_runs_parent
+            ON agent_runs(parent_run_id);
+        CREATE INDEX IF NOT EXISTS agent_runs_pending_action
+            ON agent_runs(pending_action_id);
+
+        CREATE TABLE IF NOT EXISTS agent_run_items (
+            run_id TEXT NOT NULL REFERENCES agent_runs(id) ON DELETE CASCADE,
+            sequence INTEGER NOT NULL,
+            provider_item_id TEXT,
+            kind TEXT NOT NULL,
+            role TEXT,
+            name TEXT,
+            status TEXT,
+            text TEXT,
+            detail TEXT,
+            payload_json TEXT NOT NULL DEFAULT 'null',
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (run_id, sequence)
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS agent_run_items_provider_id
+            ON agent_run_items(run_id, provider_item_id)
+            WHERE provider_item_id IS NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS swarm_board_messages (
+            swarm_id TEXT NOT NULL REFERENCES swarm_groups(id) ON DELETE CASCADE,
+            seq INTEGER NOT NULL,
+            sender TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'post',
+            mentions_json TEXT NOT NULL DEFAULT '[]',
+            text TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (swarm_id, seq)
+        );",
+    )?;
+    Ok(())
+}
+
+fn subagent_and_swarm_tables_down(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "DROP TABLE IF EXISTS swarm_board_messages;
+         DROP TABLE IF EXISTS agent_run_items;
+         DROP TABLE IF EXISTS agent_runs;
+         DROP TABLE IF EXISTS swarm_groups;",
+    )?;
     Ok(())
 }
 

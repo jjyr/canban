@@ -359,6 +359,7 @@ pub fn plan_backend_events(
                     message,
                 });
             }
+            backend::BackendEvent::OrchestrationDelta { .. } => {}
             ev @ backend::BackendEvent::Host { .. } => {
                 plan.host_events.push(ev);
             }

@@ -1966,6 +1966,7 @@ pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElem
                                     last_error: None,
                                     last_preview: None,
                                     active_acp_state: None,
+                                    active_orchestration: None,
                                     archived: th.archived,
                                     external_channel: th.external_channel,
                                     created_at: th.created_at,

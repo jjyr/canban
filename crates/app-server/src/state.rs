@@ -31,6 +31,13 @@ pub enum PushEvent {
         patch: Option<Value>,
         message: Option<Value>,
     },
+    OrchestrationDelta {
+        seq: u64,
+        thread_id: String,
+        swarm_id: Option<String>,
+        run_id: Option<String>,
+        board_head_seq: Option<u64>,
+    },
     WebSessionRevoked {
         seq: u64,
         session_id: String,

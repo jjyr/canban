@@ -1,9 +1,11 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use anyhow::Result;
+use serde_json::Value;
 
 use crate::{
     launch::AcpLaunchConfig,
+    normalize::{AgentRunControlAction, ChildTranscriptPage, UnsupportedCapabilityError},
     protocol::{
         AcpEvent, AcpInitializeParams, AcpInitializeResult, AcpJsonRpcId, AcpPermissionResponse,
         AcpSessionCancelParams, AcpSessionLoadParams, AcpSessionLoadResult, AcpSessionNewParams,
@@ -63,6 +65,32 @@ pub trait StructuredSession: Send + Sync {
     /// completes so trailing `session/update` frames queued ahead of the response are never lost).
     fn try_next_event(&self) -> Option<AcpEvent> {
         None
+    }
+
+    /// Fetches a paginated transcript for a live child session/thread on demand.
+    /// Backends without native child-session transcript RPCs return [`UnsupportedCapabilityError`].
+    fn fetch_child_transcript(
+        &self,
+        _child_session_id: &str,
+        _cursor: Option<&str>,
+        _limit: usize,
+    ) -> BoxFuture<'_, Result<ChildTranscriptPage>> {
+        Box::pin(async {
+            Err(UnsupportedCapabilityError::new("on-demand child transcript fetch").into())
+        })
+    }
+
+    /// Issues an interactive control action (`steer`, `interrupt`, `cancel`, `resume`) against a
+    /// live child session/thread. Backends without interactive child control return
+    /// [`UnsupportedCapabilityError`].
+    fn control_child(
+        &self,
+        _child_session_id: &str,
+        _action: AgentRunControlAction,
+    ) -> BoxFuture<'_, Result<Value>> {
+        Box::pin(async {
+            Err(UnsupportedCapabilityError::new("interactive child run control").into())
+        })
     }
 }
 

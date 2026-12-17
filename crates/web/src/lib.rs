@@ -210,6 +210,23 @@ fn item_from_push_event(ev: PushEvent) -> Option<GatewayStreamItem> {
             id: Some(seq.to_string()),
             payload: Some(chat_delta_payload(thread_id, patch, message)),
         })),
+        PushEvent::OrchestrationDelta {
+            seq,
+            thread_id,
+            swarm_id,
+            run_id,
+            board_head_seq,
+        } => Some(GatewayStreamItem::Frame(WebEventFrame {
+            kind: "event",
+            topic: "orchestration.delta".to_owned(),
+            id: Some(seq.to_string()),
+            payload: Some(json!({
+                "thread_id": thread_id,
+                "swarm_id": swarm_id,
+                "run_id": run_id,
+                "board_head_seq": board_head_seq,
+            })),
+        })),
         PushEvent::WebSessionRevoked { session_id, .. } => {
             Some(GatewayStreamItem::SessionRevoked(session_id))
         }
@@ -248,6 +265,23 @@ fn item_from_client_event(ev: ClientPushEvent) -> Option<GatewayStreamItem> {
             topic: "chat.delta".to_owned(),
             id: Some(seq.to_string()),
             payload: Some(chat_delta_payload(thread_id, patch, message)),
+        })),
+        ClientPushEvent::OrchestrationDelta {
+            seq,
+            thread_id,
+            swarm_id,
+            run_id,
+            board_head_seq,
+        } => Some(GatewayStreamItem::Frame(WebEventFrame {
+            kind: "event",
+            topic: "orchestration.delta".to_owned(),
+            id: Some(seq.to_string()),
+            payload: Some(json!({
+                "thread_id": thread_id,
+                "swarm_id": swarm_id,
+                "run_id": run_id,
+                "board_head_seq": board_head_seq,
+            })),
         })),
         ClientPushEvent::WebSessionRevoked { session_id, .. } => {
             Some(GatewayStreamItem::SessionRevoked(session_id))
@@ -297,6 +331,11 @@ pub fn is_rpc_allowed(method: &str) -> bool {
         "utilities.state",
         "usage.state",
         "presence.update",
+        "agent.runs.list",
+        "agent.run.transcript",
+        "agent.run.control",
+        "swarm.get",
+        "swarm.board.list",
     ];
     const ALLOWED_PREFIXES: &[&str] = &[
         "bot.",

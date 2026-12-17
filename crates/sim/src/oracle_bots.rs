@@ -16,8 +16,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Result, ensure};
 use canban_bot_connector::{TELEGRAM_MAX_UTF16_UNITS, utf16_len};
 use canban_bots::{
-    BotScope, ChatContentPart, ChatMessage, ChatSenderKind, PendingAction, PendingActionStatus,
-    SourceTrust,
+    AgentRunStatus, BotScope, ChatContentPart, ChatMessage, ChatSenderKind, MAX_AGENT_RUN_DEPTH,
+    MAX_INLINE_SUBAGENT_STEPS, MAX_INLINE_SWARM_ROSTER, MAX_SWARM_ACTIVITY_CHARS,
+    MAX_SWARM_PREVIEW_CHARS, MAX_SWARM_TITLE_CHARS, PendingAction, PendingActionStatus,
+    SourceTrust, ThreadOrchestrationBadge,
 };
 use canban_mcp::{
     McpActorKind, McpCapabilityDomain, McpPermissionPolicy, McpSourceTrust, McpTokenClaims,
@@ -250,6 +252,73 @@ pub(crate) fn check_bots_invariants_cached(
                             );
                             world.hit("oracle.bots_card_embed_checked");
                         }
+                        ChatContentPart::Subagent {
+                            id, steps, depth, ..
+                        } => {
+                            ensure!(
+                                steps.len() <= MAX_INLINE_SUBAGENT_STEPS,
+                                "[{host_name}] BOUNDED INLINE SUBAGENT VIOLATION: thread '{}' msg '{}' subagent '{}' has {} inline steps (max {})",
+                                thread.id,
+                                msg.id,
+                                id,
+                                steps.len(),
+                                MAX_INLINE_SUBAGENT_STEPS
+                            );
+                            ensure!(
+                                *depth <= MAX_AGENT_RUN_DEPTH,
+                                "[{host_name}] SUBAGENT DEPTH VIOLATION: thread '{}' msg '{}' subagent '{}' has depth={} (max {})",
+                                thread.id,
+                                msg.id,
+                                id,
+                                depth,
+                                MAX_AGENT_RUN_DEPTH
+                            );
+                        }
+                        ChatContentPart::SwarmAnchor {
+                            swarm_id,
+                            title,
+                            roster,
+                            latest_board_preview,
+                            ..
+                        } => {
+                            ensure!(
+                                roster.len() <= MAX_INLINE_SWARM_ROSTER,
+                                "[{host_name}] BOUNDED SWARM ROSTER VIOLATION: thread '{}' msg '{}' swarm '{}' has {} roster entries (max {})",
+                                thread.id,
+                                msg.id,
+                                swarm_id,
+                                roster.len(),
+                                MAX_INLINE_SWARM_ROSTER
+                            );
+                            ensure!(
+                                title.chars().count() <= MAX_SWARM_TITLE_CHARS,
+                                "[{host_name}] BOUNDED SWARM TITLE VIOLATION: swarm '{}' title len={} > {}",
+                                swarm_id,
+                                title.chars().count(),
+                                MAX_SWARM_TITLE_CHARS
+                            );
+                            for w in roster {
+                                if let Some(ref act) = w.latest_activity {
+                                    ensure!(
+                                        act.chars().count() <= MAX_SWARM_ACTIVITY_CHARS,
+                                        "[{host_name}] BOUNDED SWARM WORKER ACTIVITY VIOLATION: swarm '{}' worker '{}' activity len={} > {}",
+                                        swarm_id,
+                                        w.name,
+                                        act.chars().count(),
+                                        MAX_SWARM_ACTIVITY_CHARS
+                                    );
+                                }
+                            }
+                            if let Some(preview) = latest_board_preview {
+                                ensure!(
+                                    preview.text.chars().count() <= MAX_SWARM_PREVIEW_CHARS,
+                                    "[{host_name}] BOUNDED SWARM PREVIEW VIOLATION: swarm '{}' preview len={} > {}",
+                                    swarm_id,
+                                    preview.text.chars().count(),
+                                    MAX_SWARM_PREVIEW_CHARS
+                                );
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -306,6 +375,10 @@ pub(crate) fn check_bots_invariants_cached(
                 }
             }
         }
+
+        // 3b. Orchestration DB invariants: DAG acyclicity, depth <= 8, monotonic lifecycle,
+        //     and Snapshot `active_orchestration` badge DB parity.
+        check_orchestration_db_invariants(host_name, &handle.home, snap)?;
 
         // 4. `Needs You` badge count == open actionable count + unique IDs + resolution integrity.
         let open_list_val =
@@ -718,5 +791,156 @@ fn check_untrusted_hard_wall_policy() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+/// Validates SQLite orchestration invariants for a single host:
+/// 1. `agent_runs` DAG acyclicity & bounded depth (`1 <= depth <= MAX_AGENT_RUN_DEPTH`).
+/// 2. Monotonic lifecycle timestamps (`finished_at >= started_at`) on `agent_runs` and `swarm_groups`,
+///    plus `pending_action_id IS NULL` on terminal `agent_runs`.
+/// 3. Exact DB parity between `Snapshot.chat_threads[].active_orchestration` and SQLite rows.
+fn check_orchestration_db_invariants(
+    host_name: &str,
+    home: &std::path::Path,
+    snap: &canban_types::Snapshot,
+) -> Result<()> {
+    let db_path = home.join("canban.sqlite");
+    if !db_path.exists() {
+        return Ok(());
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+
+    // 1. DAG acyclicity, bounded depth, monotonic lifecycle on `agent_runs`.
+    let mut run_stmt = conn.prepare(
+        "SELECT id, parent_run_id, status, depth, pending_action_id, started_at, finished_at
+         FROM agent_runs",
+    )?;
+    let mut parents: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let run_rows = run_stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, Option<i64>>(6)?,
+        ))
+    })?;
+    for row in run_rows {
+        let (id, parent_id, status_raw, depth, pending_action_id, started_at, finished_at) = row?;
+        ensure!(
+            (1..=i64::from(MAX_AGENT_RUN_DEPTH)).contains(&depth),
+            "[{host_name}] AGENT RUN DEPTH VIOLATION: run '{id}' depth={depth} outside 1..={MAX_AGENT_RUN_DEPTH}"
+        );
+        if let Some(fin) = finished_at {
+            ensure!(
+                fin >= started_at,
+                "[{host_name}] AGENT RUN LIFECYCLE VIOLATION: run '{id}' finished_at ({fin}) < started_at ({started_at})"
+            );
+        }
+        let status = AgentRunStatus::from_str_lossy(&status_raw);
+        if status.is_terminal() {
+            ensure!(
+                pending_action_id.is_none(),
+                "[{host_name}] AGENT RUN TERMINAL PERMISSION VIOLATION: terminal run '{id}' ({status_raw}) retained pending_action_id={pending_action_id:?}"
+            );
+        }
+        parents.insert(id, parent_id);
+    }
+
+    for start_id in parents.keys() {
+        let mut visited = BTreeSet::new();
+        visited.insert(start_id.as_str());
+        let mut cursor = parents.get(start_id).and_then(|p| p.as_deref());
+        while let Some(pid) = cursor {
+            ensure!(
+                visited.insert(pid),
+                "[{host_name}] AGENT RUN DAG CYCLE VIOLATION: cycle detected from run '{start_id}' via '{pid}'"
+            );
+            cursor = parents.get(pid).and_then(|p| p.as_deref());
+        }
+    }
+
+    // 2. Monotonic lifecycle on `swarm_groups`.
+    let mut swarm_stmt = conn.prepare("SELECT id, started_at, finished_at FROM swarm_groups")?;
+    let swarm_rows = swarm_stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, Option<i64>>(2)?,
+        ))
+    })?;
+    for row in swarm_rows {
+        let (sid, started_at, finished_at) = row?;
+        if let Some(fin) = finished_at {
+            ensure!(
+                fin >= started_at,
+                "[{host_name}] SWARM LIFECYCLE VIOLATION: swarm '{sid}' finished_at ({fin}) < started_at ({started_at})"
+            );
+        }
+    }
+
+    // 3. `Snapshot.chat_threads[].active_orchestration` DB parity.
+    for thread in &snap.chat_threads {
+        let active_subagents: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM agent_runs
+             WHERE thread_id = ?1
+               AND swarm_id IS NULL
+               AND status IN ('pending_init', 'running', 'waiting', 'waiting_permission', 'delegated')",
+            [&thread.id],
+            |r| r.get(0),
+        )?;
+        let waiting_permission_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM agent_runs
+             WHERE thread_id = ?1 AND status = 'waiting_permission'",
+            [&thread.id],
+            |r| r.get(0),
+        )?;
+        let active_swarm_id: Option<String> =
+            rusqlite::OptionalExtension::optional(conn.query_row(
+                "SELECT id FROM swarm_groups
+                 WHERE thread_id = ?1 AND status IN ('active', 'waiting')
+                 ORDER BY updated_at DESC, id ASC LIMIT 1",
+                [&thread.id],
+                |r| r.get(0),
+            ))?;
+        let (swarm_working, swarm_total) = if let Some(ref sid) = active_swarm_id {
+            let working: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM agent_runs
+                 WHERE swarm_id = ?1
+                   AND status IN ('pending_init', 'running', 'waiting_permission')",
+                [sid],
+                |r| r.get(0),
+            )?;
+            let total: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM agent_runs WHERE swarm_id = ?1",
+                [sid],
+                |r| r.get(0),
+            )?;
+            (working.max(0) as u16, total.max(0) as u16)
+        } else {
+            (0, 0)
+        };
+        let expected_badge = ThreadOrchestrationBadge {
+            active_subagents: active_subagents.max(0) as u16,
+            waiting_permission_count: waiting_permission_count.max(0) as u16,
+            active_swarm_id,
+            swarm_working,
+            swarm_total,
+        };
+        let expected = (!expected_badge.is_empty()).then_some(expected_badge);
+        ensure!(
+            thread.active_orchestration == expected,
+            "[{host_name}] ACTIVE ORCHESTRATION BADGE PARITY VIOLATION: thread '{}' snapshot={:?} != db={:?}",
+            thread.id,
+            thread.active_orchestration,
+            expected
+        );
+    }
+
     Ok(())
 }

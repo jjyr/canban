@@ -44,6 +44,14 @@ pub enum BackendEvent {
         patch: Option<Value>,
         message: Option<Value>,
     },
+    OrchestrationDelta {
+        host_id: String,
+        seq: u64,
+        thread_id: String,
+        swarm_id: Option<String>,
+        run_id: Option<String>,
+        board_head_seq: Option<u64>,
+    },
 }
 
 impl BackendEvent {
@@ -75,6 +83,21 @@ impl BackendEvent {
                 patch,
                 message,
             },
+            canban_client::ClientEvent::OrchestrationDelta {
+                host_id,
+                seq,
+                thread_id,
+                swarm_id,
+                run_id,
+                board_head_seq,
+            } => Self::OrchestrationDelta {
+                host_id,
+                seq,
+                thread_id,
+                swarm_id,
+                run_id,
+                board_head_seq,
+            },
         }
     }
 
@@ -99,7 +122,8 @@ impl BackendEvent {
             | Self::UtilitiesChanged { host_id, .. }
             | Self::UsageChanged { host_id, .. }
             | Self::HerdrInstall { host_id, .. }
-            | Self::ChatDelta { host_id, .. } => host_id,
+            | Self::ChatDelta { host_id, .. }
+            | Self::OrchestrationDelta { host_id, .. } => host_id,
         }
     }
 

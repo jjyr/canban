@@ -993,6 +993,7 @@ fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) 
             last_error: None,
             last_preview: None,
             active_acp_state: None,
+            active_orchestration: None,
             archived: false,
             external_channel: None,
             created_at: now_ms,
@@ -1060,6 +1061,7 @@ fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) 
                                 last_error: None,
                                 last_preview: None,
                                 active_acp_state: None,
+                                active_orchestration: None,
                                 archived: th.archived,
                                 external_channel: th.external_channel,
                                 created_at: th.created_at,
@@ -6167,6 +6169,32 @@ fn render_mobile_message(
                     expanded_tools,
                 ));
             }
+            ChatContentPart::SwarmAnchor {
+                title,
+                status,
+                roster,
+                ..
+            } => {
+                let label = if title.trim().is_empty() {
+                    format!("Swarm · {} workers ({status})", roster.len())
+                } else {
+                    format!(
+                        "Swarm: {} · {} workers ({status})",
+                        title.trim(),
+                        roster.len()
+                    )
+                };
+                row = row.child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.))
+                        .pl_2p5()
+                        .py_1()
+                        .border_l(px(2.))
+                        .border_color(BORDER)
+                        .child(text(label).text_size(px(12.)).text_color(MUTED)),
+                );
+            }
         }
         idx += 1;
     }
@@ -6746,6 +6774,7 @@ fn render_mobile_single_subagent(
         started_at,
         finished_at,
         target_thread_id,
+        ..
     } = part
     else {
         return view().into_element();

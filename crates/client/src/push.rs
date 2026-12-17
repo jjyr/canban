@@ -24,6 +24,13 @@ pub enum PushFrame {
         patch: Option<Value>,
         message: Option<Value>,
     },
+    OrchestrationDelta {
+        seq: u64,
+        thread_id: String,
+        swarm_id: Option<String>,
+        run_id: Option<String>,
+        board_head_seq: Option<u64>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -166,6 +173,26 @@ impl AsyncSubscribeStream {
                         thread_id,
                         patch,
                         message,
+                    }));
+                }
+                Some("orchestration.delta") => {
+                    let seq = msg["params"]["seq"].as_u64().unwrap_or(0);
+                    let thread_id = msg["params"]["thread_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    if thread_id.is_empty() {
+                        continue;
+                    }
+                    let swarm_id = msg["params"]["swarm_id"].as_str().map(str::to_owned);
+                    let run_id = msg["params"]["run_id"].as_str().map(str::to_owned);
+                    let board_head_seq = msg["params"]["board_head_seq"].as_u64();
+                    return Ok(Some(PushFrame::OrchestrationDelta {
+                        seq,
+                        thread_id,
+                        swarm_id,
+                        run_id,
+                        board_head_seq,
                     }));
                 }
                 _ => continue,

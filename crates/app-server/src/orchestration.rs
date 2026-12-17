@@ -1,0 +1,1295 @@
+//! Unified subagent (`AgentRun`) and multi-agent coordination (`SwarmGroup` / `SwarmBoard`)
+//! persistence, bounded inline chat projection, permission correlation, deterministic swarm
+//! sidecar observation, and on-demand paginated RPC handlers.
+
+use super::*;
+use canban_acp::{
+    AcpNormalizedEvent, AgentRunControlAction, AgentRunOrigin, AgentRunStatus, ChildTranscriptItem,
+    SubagentVisibilityTier, SwarmPlanStep, SwarmStatus, is_unsupported_capability,
+};
+use canban_bots::{
+    AgentRunItemRecord, AgentRunRecord, ChatContentPart, ChatMessage, MAX_AGENT_RUN_DEPTH,
+    MAX_INLINE_SUBAGENT_STEPS, MAX_INLINE_SWARM_ROSTER, MAX_SWARM_ACTIVITY_CHARS,
+    MAX_SWARM_PREVIEW_CHARS, MAX_SWARM_TITLE_CHARS, SwarmBoardMessageRecord, SwarmBoardPreview,
+    SwarmGroupRecord, SwarmPlanProgress, SwarmWorkerSummary, truncate_bounded_chars,
+};
+use canban_runtimes::RuntimeOrchestrationCaps;
+
+/// Outcome of applying a batch of normalized orchestration events within one DB transaction.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OrchestrationApplyResult {
+    pub msg_changed: bool,
+    pub touched_swarm_id: Option<String>,
+    pub touched_run_id: Option<String>,
+    pub board_head_seq: Option<u64>,
+}
+
+fn compute_plan_progress(steps: &[SwarmPlanStep]) -> Option<SwarmPlanProgress> {
+    if steps.is_empty() {
+        return None;
+    }
+    let total = steps.len().min(u16::MAX as usize) as u16;
+    let done = steps
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.status.trim().to_ascii_lowercase().as_str(),
+                "completed" | "done" | "skipped"
+            )
+        })
+        .count()
+        .min(u16::MAX as usize) as u16;
+    Some(SwarmPlanProgress { done, total })
+}
+
+fn find_depth_one_ancestor(db: Db<'_>, run: &AgentRunRecord) -> Result<Option<AgentRunRecord>> {
+    let mut cursor = run.parent_run_id.clone();
+    let mut hops = 0usize;
+    while let Some(pid) = cursor {
+        hops += 1;
+        if hops > (MAX_AGENT_RUN_DEPTH as usize + 2) {
+            break;
+        }
+        let Some(parent) = db.get_agent_run(&pid)? else {
+            break;
+        };
+        if parent.depth <= 1 || parent.parent_run_id.is_none() {
+            return Ok(Some(parent));
+        }
+        cursor = parent.parent_run_id;
+    }
+    Ok(None)
+}
+
+/// Synchronizes a single bounded `ChatContentPart::Subagent` inline projection for `run`
+/// (`depth <= 1`, non-swarm). Always enforces `steps.len() <= MAX_INLINE_SUBAGENT_STEPS` (8).
+pub(crate) fn sync_subagent_part_for_run(
+    db: Db<'_>,
+    msg: &mut ChatMessage,
+    run: &AgentRunRecord,
+) -> Result<bool> {
+    if run.swarm_id.is_some() {
+        return Ok(false);
+    }
+    // Nested depth >= 2 runs are persisted in `agent_runs` and summarized via `nested_run_count`
+    // on their depth-1 ancestor to preserve flat chat hierarchy.
+    if run.depth > 1 {
+        if let Some(root) = find_depth_one_ancestor(db, run)? {
+            return sync_subagent_part_for_run(db, msg, &root);
+        }
+        return Ok(false);
+    }
+
+    let steps = db.latest_agent_run_steps(&run.id, MAX_INLINE_SUBAGENT_STEPS)?;
+    let nested_run_count = db.count_nested_agent_runs(&run.id)?;
+
+    let existing_idx = msg.parts.iter().position(|p| {
+        matches!(
+            p,
+            ChatContentPart::Subagent { id, run_id, .. }
+                if run_id.as_deref() == Some(run.id.as_str())
+                    || id == &run.provider_run_key
+                    || id == &run.id
+        )
+    });
+
+    let projected = ChatContentPart::Subagent {
+        id: run.provider_run_key.clone(),
+        role: run.role.clone(),
+        model: run.model.clone(),
+        status: run.status.as_str().to_owned(),
+        task: run.task.clone(),
+        latest_activity: run.latest_activity.clone(),
+        steps,
+        summary: run.summary.clone(),
+        error: run.error.clone(),
+        started_at: Some(run.started_at),
+        finished_at: run.finished_at,
+        target_thread_id: run.target_thread_id.clone(),
+        run_id: Some(run.id.clone()),
+        parent_run_id: run.parent_run_id.clone(),
+        depth: run.depth,
+        nested_run_count,
+        swarm_id: run.swarm_id.clone(),
+        child_session_id: run.provider_session_id.clone(),
+        step_count: run.step_count,
+        has_transcript: run.has_transcript,
+        pending_action_id: run.pending_action_id.clone(),
+        visibility_tier: run.visibility_tier,
+    };
+
+    if let Some(idx) = existing_idx {
+        if msg.parts[idx] != projected {
+            msg.parts[idx] = projected;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    msg.parts.push(projected);
+    Ok(true)
+}
+
+/// Synchronizes the bounded inline `ChatContentPart::SwarmAnchor` block for `swarm`
+/// (`title <= 120` chars, `roster <= 32`, worker activity `<= 96`, board preview `<= 120`).
+pub(crate) fn sync_swarm_anchor_part(
+    db: Db<'_>,
+    msg: &mut ChatMessage,
+    swarm: &SwarmGroupRecord,
+) -> Result<bool> {
+    let workers = db.list_agent_runs(&swarm.thread_id, None, Some(&swarm.id), true)?;
+    let mut attention_count: u16 = 0;
+    let mut roster = Vec::with_capacity(workers.len().min(MAX_INLINE_SWARM_ROSTER));
+    for worker in &workers {
+        let worker_attention = u16::from(worker.status.needs_attention());
+        attention_count = attention_count.saturating_add(worker_attention);
+        if roster.len() < MAX_INLINE_SWARM_ROSTER {
+            roster.push(SwarmWorkerSummary {
+                run_id: worker.id.clone(),
+                name: worker
+                    .roster_name
+                    .clone()
+                    .unwrap_or_else(|| worker.role.clone()),
+                status: worker.status.as_str().to_owned(),
+                model: worker.model.clone(),
+                latest_activity: worker
+                    .latest_activity
+                    .as_deref()
+                    .map(|s| truncate_bounded_chars(s, MAX_SWARM_ACTIVITY_CHARS)),
+                attention_count: worker_attention,
+                has_transcript: worker.has_transcript || worker.provider_session_id.is_some(),
+            });
+        }
+    }
+
+    let board_message_count = db.count_swarm_board_messages(&swarm.id)?;
+    let latest_board_preview =
+        db.latest_swarm_board_message(&swarm.id)?
+            .map(|b| SwarmBoardPreview {
+                seq: b.seq,
+                sender: b.sender,
+                text: truncate_bounded_chars(&b.text, MAX_SWARM_PREVIEW_CHARS),
+                at: b.created_at,
+            });
+    let plan_progress = compute_plan_progress(&swarm.plan_steps);
+
+    let projected = ChatContentPart::SwarmAnchor {
+        swarm_id: swarm.id.clone(),
+        title: truncate_bounded_chars(&swarm.title, MAX_SWARM_TITLE_CHARS),
+        status: swarm.status.as_str().to_owned(),
+        started_at: Some(swarm.started_at),
+        finished_at: swarm.finished_at,
+        roster,
+        board_message_count,
+        latest_board_preview,
+        attention_count,
+        plan_progress,
+    };
+
+    if let Some(idx) = msg.parts.iter().position(|p| {
+        matches!(
+            p,
+            ChatContentPart::SwarmAnchor { swarm_id, .. } if swarm_id == &swarm.id
+        )
+    }) {
+        if msg.parts[idx] != projected {
+            msg.parts[idx] = projected;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    msg.parts.push(projected);
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ensure_swarm_group_in_tx(
+    db: Db<'_>,
+    thread_id: &str,
+    msg_id: &str,
+    swarm_ref: &str,
+    title: Option<&str>,
+    status: SwarmStatus,
+    plan_steps: Option<Vec<SwarmPlanStep>>,
+    now_ms: u64,
+    next_id: &mut impl FnMut() -> String,
+) -> Result<SwarmGroupRecord> {
+    if let Some(mut existing) = db.get_swarm_group_by_ref(thread_id, swarm_ref)? {
+        if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+            existing.title = truncate_bounded_chars(t, MAX_SWARM_TITLE_CHARS);
+        }
+        // Reject stale active updates once swarm has reached a terminal state.
+        if !existing.status.is_terminal() || status.is_terminal() {
+            existing.status = status;
+        }
+        if let Some(steps) = plan_steps
+            && !steps.is_empty()
+        {
+            existing.plan_steps = steps;
+        }
+        if existing.status.is_terminal() && existing.finished_at.is_none() {
+            existing.finished_at = Some(now_ms.max(existing.started_at));
+        }
+        existing.updated_at = now_ms;
+        db.save_swarm_group(&existing)?;
+        return Ok(existing);
+    }
+
+    let id = format!("swarm-{}", next_id());
+    let title_str = title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(swarm_ref);
+    let record = SwarmGroupRecord {
+        id,
+        thread_id: thread_id.to_owned(),
+        message_id: msg_id.to_owned(),
+        provider_swarm_ref: swarm_ref.to_owned(),
+        title: truncate_bounded_chars(title_str, MAX_SWARM_TITLE_CHARS),
+        status,
+        plan_steps: plan_steps.unwrap_or_default(),
+        board_head_seq: 0,
+        started_at: now_ms,
+        finished_at: status.is_terminal().then_some(now_ms),
+        updated_at: now_ms,
+    };
+    db.save_swarm_group(&record)?;
+    Ok(record)
+}
+
+fn ensure_provisional_run_in_tx(
+    db: Db<'_>,
+    thread_id: &str,
+    msg_id: &str,
+    acp_session_id: Option<&str>,
+    run_key: &str,
+    now_ms: u64,
+    next_id: &mut impl FnMut() -> String,
+) -> Result<AgentRunRecord> {
+    if let Some(existing) = db.get_agent_run_by_message_key(msg_id, run_key)? {
+        return Ok(existing);
+    }
+    if let Some(existing) = db.find_agent_run_by_correlation(thread_id, Some(msg_id), run_key)? {
+        return Ok(existing);
+    }
+    let record = AgentRunRecord {
+        id: format!("run-{}", next_id()),
+        thread_id: thread_id.to_owned(),
+        message_id: msg_id.to_owned(),
+        acp_session_id: acp_session_id.map(str::to_owned),
+        parent_run_id: None,
+        swarm_id: None,
+        provider_run_key: run_key.to_owned(),
+        provider_session_id: None,
+        origin: AgentRunOrigin::SubagentTool,
+        role: "subagent".to_owned(),
+        roster_name: None,
+        model: None,
+        status: AgentRunStatus::Running,
+        task: String::new(),
+        latest_activity: None,
+        summary: None,
+        error: None,
+        target_thread_id: None,
+        depth: 1,
+        generation: 1,
+        provisional: true,
+        step_count: 0,
+        has_transcript: false,
+        pending_action_id: None,
+        visibility_tier: SubagentVisibilityTier::StreamingSteps,
+        started_at: now_ms,
+        finished_at: None,
+        updated_at: now_ms,
+    };
+    db.save_agent_run(&record)?;
+    Ok(record)
+}
+
+/// Applies normalized subagent and swarm events to SQLite tables and updates the bounded inline
+/// projections on `msg`.
+pub(crate) fn apply_normalized_events_in_tx(
+    db: Db<'_>,
+    thread_id: &str,
+    msg: &mut ChatMessage,
+    acp_session_id: Option<&str>,
+    events: Vec<AcpNormalizedEvent>,
+    now_ms: u64,
+    next_id: &mut impl FnMut() -> String,
+) -> Result<OrchestrationApplyResult> {
+    let mut out = OrchestrationApplyResult::default();
+
+    for ev in events {
+        match ev {
+            AcpNormalizedEvent::SwarmUpsert {
+                swarm_ref,
+                title,
+                status,
+                plan_steps,
+            } => {
+                let swarm = ensure_swarm_group_in_tx(
+                    db,
+                    thread_id,
+                    &msg.id,
+                    &swarm_ref,
+                    title.as_deref(),
+                    status,
+                    Some(plan_steps),
+                    now_ms,
+                    next_id,
+                )?;
+                if sync_swarm_anchor_part(db, msg, &swarm)? {
+                    out.msg_changed = true;
+                }
+                out.touched_swarm_id = Some(swarm.id);
+                out.board_head_seq = Some(swarm.board_head_seq);
+            }
+            AcpNormalizedEvent::SwarmBoardPost {
+                swarm_ref,
+                seq,
+                sender,
+                kind,
+                mentions,
+                text,
+                timestamp_ms,
+            } => {
+                let mut swarm = ensure_swarm_group_in_tx(
+                    db,
+                    thread_id,
+                    &msg.id,
+                    &swarm_ref,
+                    None,
+                    SwarmStatus::Active,
+                    None,
+                    now_ms,
+                    next_id,
+                )?;
+                let post = SwarmBoardMessageRecord {
+                    swarm_id: swarm.id.clone(),
+                    seq,
+                    sender,
+                    kind,
+                    mentions,
+                    text,
+                    created_at: timestamp_ms.max(1),
+                };
+                let _ = db.upsert_swarm_board_message(&post)?;
+                swarm.board_head_seq = swarm.board_head_seq.max(seq);
+                if sync_swarm_anchor_part(db, msg, &swarm)? {
+                    out.msg_changed = true;
+                }
+                out.touched_swarm_id = Some(swarm.id);
+                out.board_head_seq = Some(swarm.board_head_seq);
+            }
+            AcpNormalizedEvent::AgentRunUpsert {
+                key,
+                parent_key,
+                swarm_ref,
+                origin,
+                role,
+                roster_name,
+                model,
+                status,
+                task,
+                latest_activity,
+                summary,
+                error,
+                child_session_id,
+                target_thread_id,
+                depth: explicit_depth,
+                visibility_tier,
+            } => {
+                let swarm = if let Some(sref) = swarm_ref.as_deref() {
+                    Some(ensure_swarm_group_in_tx(
+                        db,
+                        thread_id,
+                        &msg.id,
+                        sref,
+                        None,
+                        SwarmStatus::Active,
+                        None,
+                        now_ms,
+                        next_id,
+                    )?)
+                } else {
+                    None
+                };
+
+                let parent_run = if let Some(pkey) = parent_key
+                    .as_deref()
+                    .filter(|p| !p.is_empty() && *p != key.as_str())
+                {
+                    let parent = ensure_provisional_run_in_tx(
+                        db,
+                        thread_id,
+                        &msg.id,
+                        acp_session_id,
+                        pkey,
+                        now_ms,
+                        next_id,
+                    )?;
+                    if parent.provisional && sync_subagent_part_for_run(db, msg, &parent)? {
+                        out.msg_changed = true;
+                    }
+                    Some(parent)
+                } else {
+                    None
+                };
+
+                let computed_depth = if let Some(ref parent) = parent_run {
+                    parent.depth.saturating_add(1).clamp(1, MAX_AGENT_RUN_DEPTH)
+                } else {
+                    explicit_depth.unwrap_or(1).clamp(1, MAX_AGENT_RUN_DEPTH)
+                };
+
+                let existing = db.get_agent_run_by_message_key(&msg.id, &key)?.or_else(|| {
+                    db.find_agent_run_by_correlation(thread_id, Some(&msg.id), &key)
+                        .ok()
+                        .flatten()
+                });
+
+                let mut run = if let Some(mut ex) = existing {
+                    // Reject stale non-terminal status updates after reaching a terminal state
+                    // within the same generation.
+                    if !ex.status.is_terminal() || status.is_terminal() {
+                        ex.status = status;
+                    }
+                    if let Some(r) = role.filter(|s| !s.trim().is_empty()) {
+                        ex.role = r;
+                    }
+                    if roster_name.is_some() {
+                        ex.roster_name = roster_name;
+                    }
+                    if model.is_some() {
+                        ex.model = model;
+                    }
+                    if let Some(t) = task.filter(|s| !s.trim().is_empty()) {
+                        ex.task = t;
+                    }
+                    if latest_activity.is_some() {
+                        ex.latest_activity = latest_activity;
+                    }
+                    if summary.is_some() {
+                        ex.summary = summary;
+                    }
+                    if error.is_some() {
+                        ex.error = error;
+                    }
+                    if child_session_id.is_some() {
+                        ex.provider_session_id = child_session_id;
+                        ex.has_transcript = true;
+                    }
+                    if target_thread_id.is_some() {
+                        ex.target_thread_id = target_thread_id;
+                    }
+                    if let Some(ref sw) = swarm {
+                        ex.swarm_id = Some(sw.id.clone());
+                    }
+                    if let Some(ref pr) = parent_run
+                        && pr.id != ex.id
+                        && ex.parent_run_id.is_none()
+                    {
+                        ex.parent_run_id = Some(pr.id.clone());
+                        ex.depth = computed_depth;
+                    }
+                    if ex.provisional {
+                        ex.provisional = false;
+                        ex.origin = origin;
+                    }
+                    if matches!(
+                        visibility_tier,
+                        SubagentVisibilityTier::FullTranscript
+                            | SubagentVisibilityTier::StreamingSteps
+                    ) && !matches!(ex.visibility_tier, SubagentVisibilityTier::FullTranscript)
+                    {
+                        ex.visibility_tier = visibility_tier;
+                    }
+                    if ex.status.is_terminal() {
+                        ex.pending_action_id = None;
+                        if ex.finished_at.is_none() {
+                            ex.finished_at = Some(now_ms.max(ex.started_at));
+                        }
+                    }
+                    ex.updated_at = now_ms;
+                    ex
+                } else {
+                    let has_transcript = child_session_id.is_some()
+                        || matches!(
+                            visibility_tier,
+                            SubagentVisibilityTier::FullTranscript
+                                | SubagentVisibilityTier::StreamingSteps
+                        );
+                    AgentRunRecord {
+                        id: format!("run-{}", next_id()),
+                        thread_id: thread_id.to_owned(),
+                        message_id: msg.id.clone(),
+                        acp_session_id: acp_session_id.map(str::to_owned),
+                        parent_run_id: parent_run.as_ref().map(|p| p.id.clone()),
+                        swarm_id: swarm.as_ref().map(|s| s.id.clone()),
+                        provider_run_key: key,
+                        provider_session_id: child_session_id,
+                        origin,
+                        role: role
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| roster_name.clone())
+                            .unwrap_or_else(|| "subagent".to_owned()),
+                        roster_name,
+                        model,
+                        status,
+                        task: task.unwrap_or_default(),
+                        latest_activity,
+                        summary,
+                        error,
+                        target_thread_id,
+                        depth: computed_depth,
+                        generation: 1,
+                        provisional: false,
+                        step_count: 0,
+                        has_transcript,
+                        pending_action_id: None,
+                        visibility_tier,
+                        started_at: now_ms,
+                        finished_at: status.is_terminal().then_some(now_ms),
+                        updated_at: now_ms,
+                    }
+                };
+
+                // Guard against cycle before saving (fallback to root if wire correlation cycles).
+                if let Some(ref pid) = run.parent_run_id
+                    && pid == &run.id
+                {
+                    run.parent_run_id = None;
+                    run.depth = 1;
+                }
+                if db.save_agent_run(&run).is_err() {
+                    run.parent_run_id = None;
+                    run.depth = 1;
+                    db.save_agent_run(&run)?;
+                }
+
+                if let Some(ref sw) = swarm {
+                    if sync_swarm_anchor_part(db, msg, sw)? {
+                        out.msg_changed = true;
+                    }
+                    out.touched_swarm_id = Some(sw.id.clone());
+                    out.board_head_seq = Some(sw.board_head_seq);
+                } else if sync_subagent_part_for_run(db, msg, &run)? {
+                    out.msg_changed = true;
+                }
+                out.touched_run_id = Some(run.id);
+            }
+            AcpNormalizedEvent::AgentRunStep {
+                run_key,
+                step_id,
+                kind,
+                name,
+                status,
+                detail,
+                raw_payload,
+            } => {
+                let mut run = ensure_provisional_run_in_tx(
+                    db,
+                    thread_id,
+                    &msg.id,
+                    acp_session_id,
+                    &run_key,
+                    now_ms,
+                    next_id,
+                )?;
+                let item_name = {
+                    let trimmed = name.trim();
+                    (!trimmed.is_empty() && trimmed != "tool").then(|| trimmed.to_owned())
+                };
+                let item = AgentRunItemRecord {
+                    run_id: run.id.clone(),
+                    sequence: 0,
+                    provider_item_id: Some(step_id),
+                    kind,
+                    role: None,
+                    name: item_name,
+                    status: Some(status),
+                    text: None,
+                    detail: detail.clone(),
+                    payload: raw_payload,
+                    created_at: now_ms,
+                };
+                let saved_item = db.upsert_agent_run_item(&item)?;
+                run.step_count = db.count_agent_run_items(&run.id)?;
+                run.has_transcript = true;
+                if matches!(
+                    run.visibility_tier,
+                    SubagentVisibilityTier::Opaque | SubagentVisibilityTier::Coarse
+                ) {
+                    run.visibility_tier = SubagentVisibilityTier::StreamingSteps;
+                }
+                let effective_name = saved_item
+                    .name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("tool");
+                let effective_detail = saved_item.detail.as_deref().or(detail.as_deref());
+                let active_label = match effective_detail {
+                    Some(d) if !d.is_empty() && effective_name != "tool" => {
+                        format!("{effective_name}: {d}")
+                    }
+                    Some(d) if !d.is_empty() => d.to_owned(),
+                    _ => effective_name.to_owned(),
+                };
+                run.latest_activity = Some(active_label);
+                run.updated_at = now_ms;
+                db.save_agent_run(&run)?;
+
+                if let Some(ref sid) = run.swarm_id
+                    && let Some(sw) = db.get_swarm_group(sid)?
+                {
+                    if sync_swarm_anchor_part(db, msg, &sw)? {
+                        out.msg_changed = true;
+                    }
+                    out.touched_swarm_id = Some(sw.id);
+                    out.board_head_seq = Some(sw.board_head_seq);
+                } else if sync_subagent_part_for_run(db, msg, &run)? {
+                    out.msg_changed = true;
+                }
+                out.touched_run_id = Some(run.id);
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Correlates an incoming child ACP permission request with its matching [`AgentRunRecord`],
+/// transitioning the run to `WaitingPermission`, linking `pending_action_id`, and updating the
+/// inline `Subagent` / `SwarmAnchor` projection on `msg`.
+pub(crate) fn correlate_permission_to_agent_run_in_tx(
+    db: Db<'_>,
+    thread_id: &str,
+    msg: &mut ChatMessage,
+    correlation: &str,
+    action_id: &str,
+    now_ms: u64,
+) -> Result<Option<(Option<String>, String)>> {
+    let Some(mut run) = db.find_agent_run_by_correlation(thread_id, Some(&msg.id), correlation)?
+    else {
+        return Ok(None);
+    };
+    if run.status.is_terminal() {
+        return Ok(None);
+    }
+    run.status = AgentRunStatus::WaitingPermission;
+    run.pending_action_id = Some(action_id.to_owned());
+    run.updated_at = now_ms;
+    db.save_agent_run(&run)?;
+
+    if let Some(ref sid) = run.swarm_id
+        && let Some(sw) = db.get_swarm_group(sid)?
+    {
+        let _ = sync_swarm_anchor_part(db, msg, &sw)?;
+    } else {
+        let _ = sync_subagent_part_for_run(db, msg, &run)?;
+    }
+
+    Ok(Some((run.swarm_id, run.id)))
+}
+
+/// Outcome of clearing a resolved `PendingAction` from its correlated `AgentRun`.
+pub(crate) struct ClearedPermissionRun {
+    pub thread_id: String,
+    pub updated_msg: Option<ChatMessage>,
+    pub swarm_id: Option<String>,
+    pub run_id: String,
+}
+
+/// Clears `pending_action_id` and restores `WaitingPermission -> Running` on any [`AgentRunRecord`]
+/// linked to `action_id` once `action.resolve` succeeds.
+pub(crate) fn clear_permission_from_agent_run_in_tx(
+    db: Db<'_>,
+    action_id: &str,
+    now_ms: u64,
+) -> Result<Option<ClearedPermissionRun>> {
+    let Some(mut run) = db.find_agent_run_by_pending_action(action_id)? else {
+        return Ok(None);
+    };
+    run.pending_action_id = None;
+    if run.status == AgentRunStatus::WaitingPermission {
+        run.status = AgentRunStatus::Running;
+    }
+    run.updated_at = now_ms;
+    db.save_agent_run(&run)?;
+
+    let mut updated_msg = None;
+    if let Some(mut msg) = db.get_chat_message(&run.message_id)? {
+        let changed = if let Some(ref sid) = run.swarm_id
+            && let Some(sw) = db.get_swarm_group(sid)?
+        {
+            sync_swarm_anchor_part(db, &mut msg, &sw)?
+        } else {
+            sync_subagent_part_for_run(db, &mut msg, &run)?
+        };
+        if changed {
+            msg.updated_at = now_ms;
+            db.update_chat_message(&msg)?;
+            updated_msg = Some(msg);
+        }
+    }
+
+    Ok(Some(ClearedPermissionRun {
+        thread_id: run.thread_id,
+        updated_msg,
+        swarm_id: run.swarm_id,
+        run_id: run.id,
+    }))
+}
+
+impl AppServer {
+    /// Polls the configured read-only [`canban_runtimes::SwarmObservationSource`] for `thread_id`,
+    /// reconciling swarm roster, plan steps, and incremental board messages into SQLite and
+    /// refreshing the inline `ChatContentPart::SwarmAnchor`.
+    pub fn poll_swarm_observations(&self, thread_id: &str) -> Result<usize> {
+        let thread_id = bots::canonical_thread_id(thread_id);
+        let now_ms = self.now_ms();
+        let (sess_opt, current_head) = {
+            let store = self.store.lock().unwrap();
+            let db = store.db();
+            let sess = db.latest_acp_session_for_thread(thread_id)?;
+            let head = db
+                .list_swarm_groups_for_thread(thread_id)?
+                .into_iter()
+                .map(|s| s.board_head_seq)
+                .max()
+                .unwrap_or(0);
+            (sess, head)
+        };
+        let Some(sess) = sess_opt else {
+            return Ok(0);
+        };
+        let Some(provider_session_id) = sess
+            .provider_session_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return Ok(0);
+        };
+
+        let source = self.swarm_observation_source();
+        let Some(observed) = source.observe_swarm(
+            &sess.backend_kind,
+            provider_session_id,
+            current_head,
+            now_ms,
+        )?
+        else {
+            return Ok(0);
+        };
+
+        let mut events = Vec::new();
+        events.push(AcpNormalizedEvent::SwarmUpsert {
+            swarm_ref: observed.swarm_ref.clone(),
+            title: (!observed.title.trim().is_empty()).then(|| observed.title.clone()),
+            status: observed.status,
+            plan_steps: observed.plan_steps.clone(),
+        });
+        for member in &observed.members {
+            let key = format!("{}:{}", observed.swarm_ref, member.name);
+            events.push(AcpNormalizedEvent::AgentRunUpsert {
+                key,
+                parent_key: None,
+                swarm_ref: Some(observed.swarm_ref.clone()),
+                origin: AgentRunOrigin::SwarmWorker,
+                role: member.role.clone().or_else(|| Some(member.name.clone())),
+                roster_name: Some(member.name.clone()),
+                model: member.model.clone(),
+                status: member.status,
+                task: member.task.clone(),
+                latest_activity: member.latest_activity.clone(),
+                summary: None,
+                error: member.error.clone(),
+                child_session_id: member.child_session_id.clone(),
+                target_thread_id: None,
+                depth: Some(1),
+                visibility_tier: if member.has_transcript || member.child_session_id.is_some() {
+                    SubagentVisibilityTier::FullTranscript
+                } else {
+                    SubagentVisibilityTier::Coarse
+                },
+            });
+        }
+        for bm in &observed.board_messages {
+            events.push(AcpNormalizedEvent::SwarmBoardPost {
+                swarm_ref: observed.swarm_ref.clone(),
+                seq: bm.seq,
+                sender: bm.sender.clone(),
+                kind: bm.kind.clone(),
+                mentions: bm.mentions.clone(),
+                text: bm.text.clone(),
+                timestamp_ms: bm.created_at,
+            });
+        }
+
+        let count = events.len();
+        let mut next_id = || self.next_id();
+        let (updated_msg, apply_res) = self.store.lock().unwrap().write_topic("chat", |db| {
+            let recent = db.list_recent_chat_messages(thread_id, 20)?;
+            let Some(mut target_msg) = recent
+                .into_iter()
+                .rev()
+                .find(|m| m.sender_kind != canban_bots::ChatSenderKind::User)
+            else {
+                return Ok((None, OrchestrationApplyResult::default()));
+            };
+            let res = apply_normalized_events_in_tx(
+                db,
+                thread_id,
+                &mut target_msg,
+                Some(&sess.id),
+                events,
+                now_ms,
+                &mut next_id,
+            )?;
+            let saved_msg = if res.msg_changed {
+                target_msg.updated_at = now_ms;
+                db.update_chat_message(&target_msg)?;
+                Some(target_msg)
+            } else {
+                None
+            };
+            Ok((saved_msg, res))
+        })?;
+
+        if let Some(msg) = updated_msg {
+            self.emit_chat_delta(thread_id, &msg);
+        }
+        if apply_res.touched_swarm_id.is_some() || apply_res.touched_run_id.is_some() {
+            self.emit_orchestration_delta(
+                thread_id,
+                apply_res.touched_swarm_id,
+                apply_res.touched_run_id,
+                apply_res.board_head_seq,
+            );
+            self.emit("chat", None);
+        }
+        Ok(count)
+    }
+
+    // --- On-Demand Paginated Orchestration RPCs ---
+
+    pub(crate) fn agent_runs_list_rpc(&self, p: Value) -> Result<Value> {
+        let raw_tid = p
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("thread_id is required")?;
+        let thread_id = bots::canonical_thread_id(raw_tid);
+        let message_id = p
+            .get("message_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let swarm_id = p
+            .get("swarm_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let include_nested = p
+            .get("include_nested")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let runs = {
+            let store = self.store.lock().unwrap();
+            store
+                .db()
+                .list_agent_runs(thread_id, message_id, swarm_id, include_nested)?
+        };
+        Ok(json!({ "runs": runs }))
+    }
+
+    pub(crate) fn agent_run_transcript_rpc(&self, p: Value) -> Result<Value> {
+        let raw_tid = p
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("thread_id is required")?;
+        let thread_id = bots::canonical_thread_id(raw_tid);
+        let run_id = p
+            .get("run_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("run_id is required")?;
+        let before_sequence = p.get("before_sequence").and_then(Value::as_u64);
+        let after_sequence = p.get("after_sequence").and_then(Value::as_u64);
+        let limit = p
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(50)
+            .clamp(1, 200);
+
+        let (run, local_items, local_has_more, sess_opt) = {
+            let store = self.store.lock().unwrap();
+            let db = store.db();
+            let run = db
+                .get_agent_run(run_id)?
+                .filter(|r| r.thread_id == thread_id)
+                .with_context(|| format!("AgentRun not found: {run_id}"))?;
+            let (items, has_more) =
+                db.list_agent_run_items_page(&run.id, before_sequence, after_sequence, limit)?;
+            let sess = db.latest_acp_session_for_thread(thread_id)?;
+            (run, items, has_more, sess)
+        };
+
+        // Bot delegations redirect to `chat.messages.list` on `target_thread_id`.
+        if run.origin == AgentRunOrigin::BotDelegation && run.target_thread_id.is_some() {
+            let items: Vec<ChildTranscriptItem> = local_items.into_iter().map(Into::into).collect();
+            return Ok(json!({
+                "run": run,
+                "items": items,
+                "has_more": local_has_more,
+                "source": "bot_thread",
+                "target_thread_id": run.target_thread_id,
+            }));
+        }
+
+        // If local DB already has items for this query, return them directly.
+        if !local_items.is_empty() {
+            let items: Vec<ChildTranscriptItem> = local_items.into_iter().map(Into::into).collect();
+            return Ok(json!({
+                "run": run,
+                "items": items,
+                "has_more": local_has_more,
+                "source": "local_db",
+            }));
+        }
+
+        // On local cache miss with a child session ID, try the read-only SwarmObservationSource
+        // first, then fall back to a live StructuredSession::fetch_child_transcript call.
+        if let Some(child_session_id) = run
+            .provider_session_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            if let Some(ref sess) = sess_opt
+                && let Some(ref parent_prov_id) = sess.provider_session_id
+                && let Ok(Some(page)) = self.swarm_observation_source().read_worker_transcript(
+                    &sess.backend_kind,
+                    parent_prov_id,
+                    child_session_id,
+                    after_sequence,
+                    before_sequence,
+                    limit,
+                    self.now_ms(),
+                )
+            {
+                return Ok(json!({
+                    "run": run,
+                    "items": page.items,
+                    "has_more": page.has_more,
+                    "source": "provider_live",
+                }));
+            }
+
+            let live_session = self.acp_runtime.live_session_handle(thread_id);
+            if let Some(session) = live_session {
+                let cursor = before_sequence
+                    .map(|s| format!("before:{s}"))
+                    .or_else(|| after_sequence.map(|s| format!("after:{s}")));
+                let child_id_owned = child_session_id.to_owned();
+                let fetched = self.block_on_acp(async move {
+                    session
+                        .fetch_child_transcript(&child_id_owned, cursor.as_deref(), limit)
+                        .await
+                });
+                match fetched {
+                    Ok(page) => {
+                        return Ok(json!({
+                            "run": run,
+                            "items": page.items,
+                            "has_more": page.has_more,
+                            "source": "provider_live",
+                        }));
+                    }
+                    Err(err) if is_unsupported_capability(&err) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+
+        Ok(json!({
+            "run": run,
+            "items": Vec::<ChildTranscriptItem>::new(),
+            "has_more": false,
+            "source": "local_db",
+        }))
+    }
+
+    pub(crate) fn swarm_get_rpc(&self, p: Value) -> Result<Value> {
+        let raw_tid = p
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("thread_id is required")?;
+        let thread_id = bots::canonical_thread_id(raw_tid);
+        let swarm_id = p
+            .get("swarm_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("swarm_id is required")?;
+
+        let (swarm, roster) = {
+            let store = self.store.lock().unwrap();
+            let db = store.db();
+            let swarm = db
+                .get_swarm_group(swarm_id)?
+                .filter(|s| s.thread_id == thread_id)
+                .with_context(|| format!("Swarm not found: {swarm_id}"))?;
+            let roster = db.list_agent_runs(thread_id, None, Some(&swarm.id), true)?;
+            (swarm, roster)
+        };
+        let plan_steps = swarm.plan_steps.clone();
+        let board_head_seq = swarm.board_head_seq;
+        Ok(json!({
+            "swarm": swarm,
+            "roster": roster,
+            "plan_steps": plan_steps,
+            "board_head_seq": board_head_seq,
+        }))
+    }
+
+    pub(crate) fn swarm_board_list_rpc(&self, p: Value) -> Result<Value> {
+        let raw_tid = p
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("thread_id is required")?;
+        let thread_id = bots::canonical_thread_id(raw_tid);
+        let swarm_id = p
+            .get("swarm_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("swarm_id is required")?;
+        let before_seq = p.get("before_seq").and_then(Value::as_u64);
+        let after_seq = p.get("after_seq").and_then(Value::as_u64);
+        let limit = p
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(50)
+            .clamp(1, 200);
+
+        let (messages, head_seq, has_more) = {
+            let store = self.store.lock().unwrap();
+            let db = store.db();
+            let _swarm = db
+                .get_swarm_group(swarm_id)?
+                .filter(|s| s.thread_id == thread_id)
+                .with_context(|| format!("Swarm not found: {swarm_id}"))?;
+            db.list_swarm_board_messages_page(swarm_id, before_seq, after_seq, limit)?
+        };
+        Ok(json!({
+            "messages": messages,
+            "head_seq": head_seq,
+            "has_more": has_more,
+        }))
+    }
+
+    pub(crate) fn agent_run_control_rpc(&self, p: Value) -> Result<Value> {
+        let raw_tid = p
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("thread_id is required")?;
+        let thread_id = bots::canonical_thread_id(raw_tid);
+        let run_id = p
+            .get("run_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("run_id is required")?;
+        let action_raw = p
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("action is required (steer | interrupt | cancel | resume)")?;
+        let text = p
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let client_request_key = p
+            .get("client_request_key")
+            .or_else(|| p.get("request_key"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let action = match action_raw.to_ascii_lowercase().as_str() {
+            "steer" => {
+                let msg = text.context("text is required for steer action")?;
+                AgentRunControlAction::Steer { text: msg }
+            }
+            "interrupt" => AgentRunControlAction::Interrupt,
+            "cancel" => AgentRunControlAction::Cancel,
+            "resume" => AgentRunControlAction::Resume { text },
+            other => bail!("Invalid agent.run.control action: {other}"),
+        };
+
+        let op_key = client_request_key
+            .as_deref()
+            .map(|k| format!("agent.run.control:{k}"));
+        let fingerprint = canban_context::digest(&serde_json::to_vec(&json!([
+            "agent.run.control",
+            thread_id,
+            run_id,
+            &action
+        ]))?);
+
+        // Idempotent replay check before touching runtime or DB.
+        if let Some(ref key) = op_key {
+            let store = self.store.lock().unwrap();
+            if let Some(cached) = Self::lookup_cached_operation(store.db(), key, &fingerprint)? {
+                return Ok(cached);
+            }
+        }
+
+        let (mut run, backend_kind) = {
+            let store = self.store.lock().unwrap();
+            let db = store.db();
+            let run = db
+                .get_agent_run(run_id)?
+                .filter(|r| r.thread_id == thread_id)
+                .with_context(|| format!("AgentRun not found: {run_id}"))?;
+            let backend_kind = if let Some(ref sid) = run.acp_session_id {
+                db.get_acp_session(sid)?.map(|s| s.backend_kind)
+            } else {
+                db.latest_acp_session_for_thread(thread_id)?
+                    .map(|s| s.backend_kind)
+            }
+            .unwrap_or_default();
+            (run, backend_kind)
+        };
+
+        // Capability gate based on RuntimeOrchestrationCaps.
+        let caps = RuntimeOrchestrationCaps::for_catalog_id(&backend_kind);
+        let supported = match &action {
+            AgentRunControlAction::Steer { .. } => caps.interactive_control.steer,
+            AgentRunControlAction::Interrupt => caps.interactive_control.interrupt,
+            AgentRunControlAction::Cancel => caps.interactive_control.kill,
+            AgentRunControlAction::Resume { .. } => caps.interactive_control.resume,
+        };
+        if !supported {
+            return Err(canban_acp::UnsupportedCapabilityError::new(format!(
+                "agent.run.control({}) on backend '{}'",
+                action.kind_str(),
+                backend_kind
+            ))
+            .into());
+        }
+
+        let child_session_id = run
+            .provider_session_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                canban_acp::UnsupportedCapabilityError::new(
+                    "agent.run.control requires an addressable child_session_id",
+                )
+            })?;
+
+        let session = self
+            .acp_runtime
+            .live_session_handle(thread_id)
+            .context("No active live ACP session for thread")?;
+        let action_clone = action.clone();
+        let child_id_clone = child_session_id.clone();
+        let provider_result = self.block_on_acp(async move {
+            session.control_child(&child_id_clone, action_clone).await
+        })?;
+
+        let now_ms = self.now_ms();
+        match &action {
+            AgentRunControlAction::Cancel | AgentRunControlAction::Interrupt => {
+                run.status = AgentRunStatus::Cancelled;
+                run.pending_action_id = None;
+                run.finished_at = Some(now_ms.max(run.started_at));
+                run.updated_at = now_ms;
+            }
+            AgentRunControlAction::Resume { .. } => {
+                run.generation = run.generation.saturating_add(1);
+                run.status = AgentRunStatus::Running;
+                run.finished_at = None;
+                run.updated_at = now_ms;
+            }
+            AgentRunControlAction::Steer { .. } => {
+                run.updated_at = now_ms;
+            }
+        }
+
+        let response = json!({
+            "ok": true,
+            "run": run,
+            "action": action.kind_str(),
+            "provider_result": provider_result,
+        });
+
+        let updated_msg = self.store.lock().unwrap().write_topic("chat", |db| {
+            db.save_agent_run(&run)?;
+            let mut updated_msg = None;
+            if let Some(mut msg) = db.get_chat_message(&run.message_id)? {
+                let changed = if let Some(ref sid) = run.swarm_id
+                    && let Some(sw) = db.get_swarm_group(sid)?
+                {
+                    sync_swarm_anchor_part(db, &mut msg, &sw)?
+                } else {
+                    sync_subagent_part_for_run(db, &mut msg, &run)?
+                };
+                if changed {
+                    msg.updated_at = now_ms;
+                    db.update_chat_message(&msg)?;
+                    updated_msg = Some(msg);
+                }
+            }
+            if let Some(ref key) = op_key {
+                db.conn.execute(
+                    "INSERT OR REPLACE INTO operations(id,fingerprint,result) VALUES(?1,?2,?3)",
+                    params![key, fingerprint, serde_json::to_string(&response)?],
+                )?;
+            }
+            Ok(updated_msg)
+        })?;
+
+        if let Some(msg) = updated_msg {
+            self.emit_chat_delta(thread_id, &msg);
+        }
+        self.emit_orchestration_delta(thread_id, run.swarm_id.clone(), Some(run.id.clone()), None);
+        self.emit("chat", None);
+
+        Ok(response)
+    }
+
+    fn block_on_acp<F, T>(&self, fut: F) -> Result<T>
+    where
+        F: std::future::Future<Output = Result<T>> + Send + 'static,
+        T: Send + 'static,
+    {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            return tokio::task::block_in_place(|| handle.block_on(fut));
+        }
+        if let Some(handle) = self.runtime_handle.lock().unwrap().clone() {
+            return handle.block_on(fut);
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(fut)
+    }
+}

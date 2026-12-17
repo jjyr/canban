@@ -162,6 +162,14 @@ pub enum ClientEvent {
         patch: Option<Value>,
         message: Option<Value>,
     },
+    OrchestrationDelta {
+        host_id: String,
+        seq: u64,
+        thread_id: String,
+        swarm_id: Option<String>,
+        run_id: Option<String>,
+        board_head_seq: Option<u64>,
+    },
 }
 
 struct RemoteHostSlot {
@@ -543,6 +551,8 @@ fn entity_id_candidates<'a>(method: &str, params: &'a Value) -> Vec<&'a str> {
             "id",
         ],
         m if m.starts_with("action.") => &["action_id", "thread_id", "bot_id", "scope_id", "id"],
+        m if m.starts_with("agent.run") => &["thread_id", "swarm_id", "run_id", "id"],
+        m if m.starts_with("swarm.") => &["thread_id", "swarm_id", "id"],
         m if m.starts_with("channel.") => &[
             "account_id",
             "binding_id",
@@ -3300,6 +3310,10 @@ impl MultiHostClient {
                 | "chat.threads.list"
                 | "acp.commands.list"
                 | "bot.commands.list"
+                | "agent.runs.list"
+                | "agent.run.transcript"
+                | "swarm.get"
+                | "swarm.board.list"
         );
         if is_read_only {
             self.qualify_remote_response(host_id, res);
@@ -5459,6 +5473,22 @@ async fn local_push_supervisor(
                         message,
                     });
                 }
+                Ok(Some(PushFrame::OrchestrationDelta {
+                    seq,
+                    thread_id,
+                    swarm_id,
+                    run_id,
+                    board_head_seq,
+                })) => {
+                    rc.emit(ClientEvent::OrchestrationDelta {
+                        host_id: "local".into(),
+                        seq,
+                        thread_id,
+                        swarm_id,
+                        run_id,
+                        board_head_seq,
+                    });
+                }
                 Ok(None) | Err(_) => break,
             }
         }
@@ -6063,6 +6093,22 @@ async fn host_supervisor_task(
                                 thread_id,
                                 patch,
                                 message,
+                            });
+                        }
+                        Ok(Some(PushFrame::OrchestrationDelta {
+                            seq,
+                            thread_id,
+                            swarm_id,
+                            run_id,
+                            board_head_seq,
+                        })) => {
+                            rc.emit(ClientEvent::OrchestrationDelta {
+                                host_id: host_id.clone(),
+                                seq,
+                                thread_id,
+                                swarm_id,
+                                run_id,
+                                board_head_seq,
                             });
                         }
                         Ok(None) => {

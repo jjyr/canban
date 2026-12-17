@@ -437,7 +437,14 @@ async fn handle_raw_line(
             let params = obj.get("params").cloned().unwrap_or(Value::Null);
             if method == "session/request_permission" {
                 match serde_json::from_value::<AcpPermissionRequestParams>(params) {
-                    Ok(perm_params) => {
+                    Ok(mut perm_params) => {
+                        if perm_params.meta.is_none() {
+                            perm_params.meta = perm_params
+                                .tool_call
+                                .get("_meta")
+                                .filter(|v| !v.is_null())
+                                .cloned();
+                        }
                         let responder = PermissionResponder::new(id.clone(), outbound_tx.clone());
                         let _ = event_tx
                             .send(AcpEvent::PermissionRequest(AcpPermissionRequest {
@@ -478,7 +485,11 @@ async fn handle_raw_line(
             let params = obj.get("params").cloned().unwrap_or(Value::Null);
             if method == "session/update" {
                 match serde_json::from_value::<AcpSessionUpdateParams>(params) {
-                    Ok(update) => {
+                    Ok(mut update) => {
+                        if update.meta.is_none() {
+                            update.meta =
+                                update.update.get("_meta").filter(|v| !v.is_null()).cloned();
+                        }
                         let _ = event_tx.send(AcpEvent::SessionUpdate(update)).await;
                     }
                     Err(err) => {

@@ -2321,8 +2321,41 @@ impl AppServer {
                         let truncated: String = single_line.chars().take(159).collect();
                         format!("{truncated}…")
                     };
+                    let subagent_id = format!("delegate-{}", inserted.id);
+                    let run_id = format!("run-{}", self.next_id());
+                    let delegate_run = canban_bots::AgentRunRecord {
+                        id: run_id.clone(),
+                        thread_id: caller_thread_id.clone(),
+                        message_id: caller_msg.id.clone(),
+                        acp_session_id: None,
+                        parent_run_id: None,
+                        swarm_id: None,
+                        provider_run_key: subagent_id.clone(),
+                        provider_session_id: None,
+                        origin: canban_bots::AgentRunOrigin::BotDelegation,
+                        role: bot.name.clone(),
+                        roster_name: None,
+                        model: bot.model.clone(),
+                        status: canban_bots::AgentRunStatus::Delegated,
+                        task: message_preview.clone(),
+                        latest_activity: None,
+                        summary: None,
+                        error: None,
+                        target_thread_id: Some(thread.id.clone()),
+                        depth: 1,
+                        generation: 1,
+                        provisional: false,
+                        step_count: 0,
+                        has_transcript: false,
+                        pending_action_id: None,
+                        visibility_tier: canban_bots::SubagentVisibilityTier::Coarse,
+                        started_at: now_ms,
+                        finished_at: None,
+                        updated_at: now_ms,
+                    };
+                    let _ = db.save_agent_run(&delegate_run);
                     caller_msg.parts.push(ChatContentPart::Subagent {
-                        id: format!("delegate-{}", inserted.id),
+                        id: subagent_id,
                         role: bot.name.clone(),
                         model: bot.model.clone(),
                         status: "delegated".to_owned(),
@@ -2334,6 +2367,16 @@ impl AppServer {
                         started_at: Some(now_ms),
                         finished_at: None,
                         target_thread_id: Some(thread.id.clone()),
+                        run_id: Some(run_id),
+                        parent_run_id: None,
+                        depth: 1,
+                        nested_run_count: 0,
+                        swarm_id: None,
+                        child_session_id: None,
+                        step_count: 0,
+                        has_transcript: false,
+                        pending_action_id: None,
+                        visibility_tier: canban_bots::SubagentVisibilityTier::Coarse,
                     });
                     caller_msg.updated_at = now_ms;
                     db.update_chat_message(&caller_msg)?;

@@ -704,6 +704,31 @@ where
                             "params": Value::Object(params),
                         })
                     }),
+                    Ok(state::PushEvent::OrchestrationDelta {
+                        seq,
+                        thread_id,
+                        swarm_id,
+                        run_id,
+                        board_head_seq,
+                    }) => want_snapshot.then(|| {
+                        let mut params = serde_json::Map::new();
+                        params.insert("seq".to_owned(), json!(seq));
+                        params.insert("thread_id".to_owned(), json!(thread_id));
+                        if let Some(swarm_id) = swarm_id {
+                            params.insert("swarm_id".to_owned(), json!(swarm_id));
+                        }
+                        if let Some(run_id) = run_id {
+                            params.insert("run_id".to_owned(), json!(run_id));
+                        }
+                        if let Some(board_head_seq) = board_head_seq {
+                            params.insert("board_head_seq".to_owned(), json!(board_head_seq));
+                        }
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "orchestration.delta",
+                            "params": Value::Object(params),
+                        })
+                    }),
                     Ok(state::PushEvent::WebSessionRevoked { seq, session_id }) => {
                         Some(json!({
                             "jsonrpc": "2.0",

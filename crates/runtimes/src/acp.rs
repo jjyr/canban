@@ -49,6 +49,11 @@ impl AcpBackendKind {
     pub fn supports_system_prompt_meta(self) -> bool {
         matches!(self, Self::Agy)
     }
+
+    /// Returns static subagent & swarm orchestration capabilities for this ACP backend.
+    pub fn orchestration_caps(self) -> crate::orchestration::RuntimeOrchestrationCaps {
+        crate::orchestration::RuntimeOrchestrationCaps::for_catalog_id(self.as_str())
+    }
 }
 
 /// Default ACP stdio executable name for a backend kind.

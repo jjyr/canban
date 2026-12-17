@@ -1026,48 +1026,61 @@ impl AppServer {
         });
         let now_ms = self.now_ms();
 
-        let (outcome, updated_card_msg) = self.store.lock().unwrap().write_topic("chat", |db| {
-            let outcome = db.resolve_pending_action(
-                &action_id,
-                now_ms,
-                &resolved_by,
-                &request_key,
-                &resolution,
-            )?;
-            let mut updated_card_msg = None;
-            if let ResolvePendingActionOutcome::Resolved(ref act) = outcome {
-                if let Some(msg_id) = act.message_id.as_deref() {
-                    let _ = super::workflow::mark_action_card_status(
-                        db, msg_id, &act.id, "resolved", now_ms,
-                    );
-                    updated_card_msg = db.get_chat_message(msg_id).ok().flatten();
-                }
-                // Append a durable `bot.action_resolved` event for workflow/event subscribers.
-                let mut ev = canban_timeline::event_at(
-                    act.scope_id.as_deref().unwrap_or(GLOBAL_PROJECT_ID),
-                    act.resource_ref
-                        .as_ref()
-                        .filter(|r| r.kind == "card")
-                        .map(|r| r.id.as_str())
-                        .unwrap_or(""),
-                    "bot.action_resolved",
-                    &resolved_by,
-                    &act.title,
-                    json!({
-                        "action_id": act.id,
-                        "kind": act.kind,
-                        "thread_id": act.thread_id,
-                        "bot_id": act.bot_id,
-                        "source_trust": act.source_trust.as_str(),
-                        "resolution": resolution,
-                    }),
+        let (outcome, updated_card_msg, cleared_run_delta) =
+            self.store.lock().unwrap().write_topic("chat", |db| {
+                let outcome = db.resolve_pending_action(
+                    &action_id,
                     now_ms,
-                );
-                ev.id = self.next_id();
-                let _ = db.append(ev);
-            }
-            Ok((outcome, updated_card_msg))
-        })?;
+                    &resolved_by,
+                    &request_key,
+                    &resolution,
+                )?;
+                let mut updated_card_msg = None;
+                let mut cleared_run_delta = None;
+                if let ResolvePendingActionOutcome::Resolved(ref act) = outcome {
+                    if let Some(msg_id) = act.message_id.as_deref() {
+                        let _ = super::workflow::mark_action_card_status(
+                            db, msg_id, &act.id, "resolved", now_ms,
+                        );
+                        updated_card_msg = db.get_chat_message(msg_id).ok().flatten();
+                    }
+                    if let Some(cleared) =
+                        super::orchestration::clear_permission_from_agent_run_in_tx(
+                            db, &act.id, now_ms,
+                        )?
+                    {
+                        if let Some(msg) = cleared.updated_msg {
+                            updated_card_msg = Some(msg);
+                        }
+                        cleared_run_delta =
+                            Some((cleared.thread_id, cleared.swarm_id, cleared.run_id));
+                    }
+                    // Append a durable `bot.action_resolved` event for workflow/event subscribers.
+                    let mut ev = canban_timeline::event_at(
+                        act.scope_id.as_deref().unwrap_or(GLOBAL_PROJECT_ID),
+                        act.resource_ref
+                            .as_ref()
+                            .filter(|r| r.kind == "card")
+                            .map(|r| r.id.as_str())
+                            .unwrap_or(""),
+                        "bot.action_resolved",
+                        &resolved_by,
+                        &act.title,
+                        json!({
+                            "action_id": act.id,
+                            "kind": act.kind,
+                            "thread_id": act.thread_id,
+                            "bot_id": act.bot_id,
+                            "source_trust": act.source_trust.as_str(),
+                            "resolution": resolution,
+                        }),
+                        now_ms,
+                    );
+                    ev.id = self.next_id();
+                    let _ = db.append(ev);
+                }
+                Ok((outcome, updated_card_msg, cleared_run_delta))
+            })?;
 
         match outcome {
             ResolvePendingActionOutcome::NotFound => {
@@ -1130,6 +1143,9 @@ impl AppServer {
                     };
                 if let Some(msg) = updated_card_msg {
                     self.emit_chat_delta(&action.thread_id, &msg);
+                }
+                if let Some((run_tid, swarm_id, run_id)) = cleared_run_delta {
+                    self.emit_orchestration_delta(&run_tid, swarm_id, Some(run_id), None);
                 }
                 self.emit("chat", None);
                 Ok(json!({

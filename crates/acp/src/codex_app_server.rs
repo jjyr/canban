@@ -313,6 +313,7 @@ where
                 "sessionUpdate": "available_commands_update",
                 "availableCommands": available_commands,
             }),
+            meta: None,
         };
         let _ = self.event_tx.send(AcpEvent::SessionUpdate(update)).await;
     }
@@ -368,6 +369,7 @@ where
                                 "sessionUpdate": "agent_message_chunk",
                                 "content": { "type": "text", "text": "Compacted conversation context." },
                             }),
+                            meta: None,
                         }))
                         .await;
                     return Ok(result.unwrap_or(AcpSessionPromptResult {
@@ -1134,6 +1136,7 @@ fn translate_codex_approval_request(
                 kind: "reject_once".to_owned(),
             },
         ],
+        meta: None,
     })
 }
 
@@ -1163,6 +1166,7 @@ fn translate_codex_notification(
                     "sessionUpdate": "agent_message_chunk",
                     "content": { "type": "text", "text": delta },
                 }),
+                meta: None,
             })
         }
         "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
@@ -1176,6 +1180,7 @@ fn translate_codex_notification(
                     "sessionUpdate": "agent_thought_chunk",
                     "content": { "type": "text", "text": delta },
                 }),
+                meta: None,
             })
         }
         "item/started" => {
@@ -1223,6 +1228,7 @@ fn translate_codex_notification(
                     "status": "running",
                     "rawInput": raw_input,
                 }),
+                meta: None,
             })
         }
         "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
@@ -1242,6 +1248,7 @@ fn translate_codex_notification(
                     "status": "running",
                     "rawOutput": delta,
                 }),
+                meta: None,
             })
         }
         "item/completed" => {
@@ -1266,6 +1273,7 @@ fn translate_codex_notification(
                             "sessionUpdate": "agent_message_chunk",
                             "content": { "type": "text", "text": text },
                         }),
+                        meta: None,
                     })
                 }
                 "commandExecution" | "fileChange" | "mcpToolCall" => {
@@ -1304,6 +1312,7 @@ fn translate_codex_notification(
                     Some(AcpSessionUpdateParams {
                         session_id,
                         update: upd,
+                        meta: None,
                     })
                 }
                 "collabAgentToolCall" | "agent_spawn" | "subagent" => {
@@ -1375,6 +1384,7 @@ fn translate_codex_notification(
                     "sessionUpdate": "plan",
                     "entries": entries,
                 }),
+                meta: None,
             })
         }
         _ => None,
@@ -1517,7 +1527,11 @@ fn build_codex_subagent_update(
         update["error"] = Value::String(e);
     }
 
-    AcpSessionUpdateParams { session_id, update }
+    AcpSessionUpdateParams {
+        session_id,
+        update,
+        meta: None,
+    }
 }
 
 async fn fail_all_pending(

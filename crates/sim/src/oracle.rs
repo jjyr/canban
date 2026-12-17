@@ -1731,6 +1731,48 @@ impl InvariantOracle {
                     );
                 }
             }
+            // Scan orchestration SQLite tables (`agent_runs`, `agent_run_items`, `swarm_groups`,
+            // `swarm_board_messages`) for any leaked plaintext tracked secrets.
+            let db_path = handle.home.join("canban.sqlite");
+            if db_path.exists()
+                && let Ok(conn) = rusqlite::Connection::open_with_flags(
+                    &db_path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+            {
+                let queries = [
+                    (
+                        "agent_runs",
+                        "SELECT COALESCE(task,'') || ' ' || COALESCE(latest_activity,'') || ' ' || COALESCE(summary,'') || ' ' || COALESCE(error,'') FROM agent_runs",
+                    ),
+                    (
+                        "agent_run_items",
+                        "SELECT COALESCE(text,'') || ' ' || COALESCE(detail,'') || ' ' || COALESCE(payload_json,'') FROM agent_run_items",
+                    ),
+                    (
+                        "swarm_groups",
+                        "SELECT COALESCE(title,'') || ' ' || COALESCE(plan_json,'') FROM swarm_groups",
+                    ),
+                    (
+                        "swarm_board_messages",
+                        "SELECT COALESCE(sender,'') || ' ' || COALESCE(text,'') FROM swarm_board_messages",
+                    ),
+                ];
+                for (table, sql) in queries {
+                    if let Ok(mut stmt) = conn.prepare(sql)
+                        && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+                    {
+                        for text in rows.flatten() {
+                            for secret in &self.tracked_secrets {
+                                ensure!(
+                                    !text.contains(secret.as_str()),
+                                    "SECURITY VIOLATION: plaintext secret leaked in [{host_name}] SQLite table {table}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -2393,8 +2435,21 @@ impl InvariantOracle {
             const MAX_SIM_SNAPSHOT_JSON_BYTES: usize = 512 * 1024;
             let raw_bytes = serde_json::to_vec(&snap)
                 .with_context(|| format!("[{host_name}] failed to serialize server Snapshot"))?;
+            let snap_val = serde_json::to_value(snap).unwrap_or(serde_json::Value::Null);
+            if let Some(obj) = snap_val.as_object() {
+                for forbidden in [
+                    "agent_runs",
+                    "agent_run_items",
+                    "swarm_groups",
+                    "swarm_board_messages",
+                ] {
+                    ensure!(
+                        !obj.contains_key(forbidden),
+                        "[{host_name}] BOUNDED SNAPSHOT VIOLATION: Snapshot must never embed '{forbidden}'"
+                    );
+                }
+            }
             if raw_bytes.len() > MAX_SIM_SNAPSHOT_JSON_BYTES {
-                let snap_val = serde_json::to_value(snap).unwrap_or(serde_json::Value::Null);
                 let mut fields: Vec<(String, usize)> =
                     crate::wire_telemetry::measure_snapshot_fields(&snap_val)
                         .into_iter()
@@ -2709,6 +2764,36 @@ impl InvariantOracle {
                 q.state != "delivering",
                 "[{host_name}] post-bounce recovery failed: Question {} stuck in state=\"delivering\"",
                 q.id
+            );
+        }
+        // Post-bounce recovery: 0 active `agent_runs` on dead/missing ACP sessions + clean FK check.
+        let db_path = handle.home.join("canban.sqlite");
+        if db_path.exists() {
+            let conn = rusqlite::Connection::open_with_flags(
+                &db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?;
+            let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check")?;
+            let fk_rows: Vec<(String, i64, String, i64)> = fk_stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            ensure!(
+                fk_rows.is_empty(),
+                "[{host_name}] post-bounce PRAGMA foreign_key_check failed: {fk_rows:?}"
+            );
+            let orphan_active_runs: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM agent_runs r
+                 LEFT JOIN acp_sessions s ON s.id = r.acp_session_id
+                 WHERE r.status IN ('pending_init', 'running', 'waiting', 'waiting_permission', 'delegated')
+                   AND (r.acp_session_id IS NULL
+                        OR s.id IS NULL
+                        OR s.state NOT IN ('starting', 'running', 'waiting_permission'))",
+                [],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                orphan_active_runs == 0,
+                "[{host_name}] post-bounce recovery failed: {orphan_active_runs} active agent_runs remain on dead/missing ACP sessions"
             );
         }
         world.hit("oracle.post_bounce_recovery_checked");

@@ -20,6 +20,7 @@ canban-github.workspace = true
 canban-pty.workspace = true
 canban-mcp.workspace = true
 canban-notifications.workspace = true
+canban-runtimes.workspace = true
 canban-scheduler.workspace = true
 canban-storage.workspace = true
 canban-sync.workspace = true

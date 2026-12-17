@@ -1124,6 +1124,7 @@ impl AppServer {
                     "path": found_path.map(|p| p.to_string_lossy().into_owned()),
                     "is_default": default_agent == id,
                     "supports_orchestrator": kind == canban_runtimes::AcpBackendKind::Agy,
+                    "orchestration_caps": kind.orchestration_caps(),
                     "capabilities": caps,
                 })
             })

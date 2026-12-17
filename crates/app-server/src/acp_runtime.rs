@@ -675,6 +675,17 @@ impl AcpRuntime {
         self.live_sessions.lock().unwrap().contains_key(thread_id)
     }
 
+    pub(crate) fn live_session_handle(
+        &self,
+        thread_id: &str,
+    ) -> Option<Arc<dyn StructuredSession>> {
+        self.live_sessions
+            .lock()
+            .unwrap()
+            .get(thread_id)
+            .map(|entry| Arc::clone(&entry.session))
+    }
+
     pub fn has_pending_permission(&self, action_id: &str) -> bool {
         self.pending_permissions
             .lock()
@@ -732,6 +743,7 @@ impl AcpRuntime {
 pub(crate) fn reconcile_startup_db(db: Db<'_>, now_ms: u64) -> Result<ReconcileReport> {
     let interrupted_messages = db.mark_streaming_messages_interrupted(now_ms)?;
     let _ = db.mark_inflight_delegations_interrupted(now_ms)?;
+    let _ = db.reconcile_inflight_orchestration(now_ms)?;
     let interrupted_sessions = db.mark_active_acp_sessions_interrupted(now_ms)?;
     let superseded_permissions = db.supersede_orphaned_permission_actions(now_ms)?;
     // Reconcile any in-flight Bot-dispatched `waiting_agent` workflow runs so they never
@@ -941,6 +953,16 @@ fn upsert_subagent_part(
             started_at: Some(now_ms),
             finished_at: terminal.then_some(now_ms),
             target_thread_id,
+            run_id: None,
+            parent_run_id: None,
+            depth: 1,
+            nested_run_count: 0,
+            swarm_id: None,
+            child_session_id: None,
+            step_count: 0,
+            has_transcript: false,
+            pending_action_id: None,
+            visibility_tier: canban_bots::SubagentVisibilityTier::Coarse,
         });
         idx
     }
@@ -1255,6 +1277,7 @@ pub(crate) fn apply_session_update_to_parts_at(
                     part_index,
                     ChatContentPart::Subagent {
                         steps,
+                        step_count,
                         latest_activity,
                         ..
                     },
@@ -1285,15 +1308,15 @@ pub(crate) fn apply_session_update_to_parts_at(
                         Some(d) if !d.is_empty() => d.to_owned(),
                         _ => name.clone(),
                     };
-                    const MAX_SUBAGENT_STEPS: usize = 128;
                     steps.push(SubagentStep {
                         id: call_id,
                         name,
                         status,
                         detail,
                     });
-                    if steps.len() > MAX_SUBAGENT_STEPS {
-                        let excess = steps.len() - MAX_SUBAGENT_STEPS;
+                    *step_count = (*step_count).saturating_add(1);
+                    if steps.len() > canban_bots::MAX_INLINE_SUBAGENT_STEPS {
+                        let excess = steps.len() - canban_bots::MAX_INLINE_SUBAGENT_STEPS;
                         steps.drain(0..excess);
                     }
                     *latest_activity = Some(active_label);
@@ -3577,7 +3600,9 @@ impl AppServer {
                                 self.handle_acp_session_update(
                                     &assistant_msg_id,
                                     &thread.id,
-                                    &update.update,
+                                    &acp_session_id,
+                                    backend_kind,
+                                    &update,
                                 );
                             }
                         }
@@ -3621,7 +3646,9 @@ impl AppServer {
                         self.handle_acp_session_update(
                             &assistant_msg_id,
                             &thread.id,
-                            &update.update,
+                            &acp_session_id,
+                            backend_kind,
+                            &update,
                         );
                     }
                 }
@@ -3726,33 +3753,91 @@ impl AppServer {
         }
     }
 
-    fn handle_acp_session_update(&self, msg_id: &str, thread_id: &str, update: &Value) {
+    fn handle_acp_session_update(
+        &self,
+        msg_id: &str,
+        thread_id: &str,
+        acp_session_id: &str,
+        backend_kind: AcpBackendKind,
+        update_params: &canban_acp::AcpSessionUpdateParams,
+    ) {
         let now_ms = self.now_ms();
-        let patch = {
+        let norm_ctx = canban_acp::NormalizeContext::for_backend(backend_kind);
+        let mut next_id = || self.next_id();
+
+        let (patch_opt, full_msg_opt, orch_res) = {
             let mut store = self.store.lock().unwrap();
             store
                 .write_topic("chat", |db| {
                     let Some(mut msg) = db.get_chat_message(msg_id)? else {
-                        return Ok(None);
+                        return Ok((None, None, None));
                     };
                     if msg.status != ChatMessageStatus::Streaming {
-                        return Ok(None);
+                        return Ok((None, None, None));
                     }
-                    if let Some(patch) =
-                        apply_session_update_to_parts_at(msg_id, &mut msg.parts, update, now_ms)
-                    {
+
+                    let known_keys: std::collections::BTreeSet<String> = db
+                        .list_agent_runs(thread_id, Some(msg_id), None, true)?
+                        .into_iter()
+                        .map(|r| r.provider_run_key)
+                        .collect();
+                    let normalized = canban_acp::normalize_session_update(
+                        &norm_ctx,
+                        update_params,
+                        &known_keys,
+                        now_ms,
+                    );
+                    if !normalized.is_empty() {
+                        let apply_res = super::orchestration::apply_normalized_events_in_tx(
+                            db,
+                            thread_id,
+                            &mut msg,
+                            Some(acp_session_id),
+                            normalized,
+                            now_ms,
+                            &mut next_id,
+                        )?;
+                        let updated_msg = if apply_res.msg_changed {
+                            msg.updated_at = now_ms;
+                            db.update_chat_message(&msg)?;
+                            Some(msg)
+                        } else {
+                            None
+                        };
+                        return Ok((None, updated_msg, Some(apply_res)));
+                    }
+
+                    if let Some(patch) = apply_session_update_to_parts_at(
+                        msg_id,
+                        &mut msg.parts,
+                        &update_params.update,
+                        now_ms,
+                    ) {
                         msg.updated_at = now_ms;
                         db.update_chat_message(&msg)?;
-                        Ok(Some(patch))
+                        Ok((Some(patch), None, None))
                     } else {
-                        Ok(None)
+                        Ok((None, None, None))
                     }
                 })
-                .ok()
-                .flatten()
+                .unwrap_or((None, None, None))
         };
-        if let Some(patch) = patch {
+
+        if let Some(patch) = patch_opt {
             self.emit_chat_delta_patch(thread_id, &patch);
+        } else if let Some(msg) = full_msg_opt {
+            self.emit_chat_delta(thread_id, &msg);
+        }
+        if let Some(res) = orch_res
+            && (res.touched_swarm_id.is_some() || res.touched_run_id.is_some())
+        {
+            self.emit_orchestration_delta(
+                thread_id,
+                res.touched_swarm_id,
+                res.touched_run_id,
+                res.board_head_seq,
+            );
+            self.emit("chat", None);
         }
     }
 
@@ -3824,7 +3909,8 @@ impl AppServer {
 
         // Persist PendingAction BEFORE pausing/registering the responder so crash recovery
         // always observes durable state.
-        let updated_msg = {
+        let perm_correlation = canban_acp::extract_permission_parent_correlation(&perm_req.params);
+        let (updated_msg, correlated_run_delta) = {
             let mut store = self.store.lock().unwrap();
             store
                 .write_topic("chat", |db| {
@@ -3845,14 +3931,20 @@ impl AppServer {
                             resource_ref,
                             payload,
                         }));
+                        let correlated = if let Some(ref corr) = perm_correlation {
+                            super::orchestration::correlate_permission_to_agent_run_in_tx(
+                                db, &thread.id, &mut msg, corr, &action_id, now_ms,
+                            )?
+                        } else {
+                            None
+                        };
                         msg.updated_at = now_ms;
                         db.update_chat_message(&msg)?;
-                        return Ok(Some(msg));
+                        return Ok((Some(msg), correlated));
                     }
-                    Ok(None)
+                    Ok((None, None))
                 })
-                .ok()
-                .flatten()
+                .unwrap_or((None, None))
         };
 
         self.acp_runtime.pending_permissions.lock().unwrap().insert(
@@ -3867,6 +3959,9 @@ impl AppServer {
 
         if let Some(msg) = updated_msg {
             self.emit_chat_delta(&thread.id, &msg);
+        }
+        if let Some((swarm_id, run_id)) = correlated_run_delta {
+            self.emit_orchestration_delta(&thread.id, swarm_id, Some(run_id), None);
         }
         self.emit("chat", None);
         self.dispatch_web_push(WebPushMessage {
@@ -4521,6 +4616,21 @@ impl AppServer {
                         }
                     }
                     if touched {
+                        if let Some(mut run) = db.get_agent_run_by_message_key(
+                            &hook.caller_message_id,
+                            &hook.subagent_id,
+                        )? {
+                            run.status = canban_bots::AgentRunStatus::from_str_lossy(status);
+                            if summary.is_some() {
+                                run.summary = summary.clone();
+                            }
+                            if error.is_some() {
+                                run.error = error.clone();
+                            }
+                            run.finished_at = Some(now_ms.max(run.started_at));
+                            run.updated_at = now_ms;
+                            let _ = db.save_agent_run(&run);
+                        }
                         msg.updated_at = now_ms;
                         db.update_chat_message(&msg)?;
                         Ok(Some(msg))

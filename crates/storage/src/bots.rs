@@ -694,12 +694,17 @@ impl Db<'_> {
                 last_error,
                 last_preview,
                 active_acp_state,
+                active_orchestration: None,
                 archived: thread.archived,
                 external_channel: thread.external_channel,
                 created_at: thread.created_at,
             })
         })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        let mut summaries = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        for summary in &mut summaries {
+            summary.active_orchestration = self.thread_orchestration_badge(&summary.id)?;
+        }
+        Ok(summaries)
     }
 
     pub fn get_chat_thread(&self, id: &str) -> Result<Option<ChatThread>> {

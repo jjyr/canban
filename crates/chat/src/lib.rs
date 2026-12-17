@@ -1,10 +1,12 @@
 mod chat_cache;
 mod client_queue;
 mod compaction;
+mod orchestration;
 
 pub use chat_cache::*;
 pub use client_queue::*;
 pub use compaction::*;
+pub use orchestration::*;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -361,6 +363,8 @@ pub struct ChatThreadSummary {
     pub last_preview: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_acp_state: Option<AcpSessionState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_orchestration: Option<ThreadOrchestrationBadge>,
     #[serde(default)]
     pub archived: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -565,6 +569,45 @@ pub enum ChatContentPart {
         finished_at: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_thread_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_run_id: Option<String>,
+        #[serde(default)]
+        depth: u8,
+        #[serde(default)]
+        nested_run_count: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        swarm_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        child_session_id: Option<String>,
+        #[serde(default)]
+        step_count: u32,
+        #[serde(default)]
+        has_transcript: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pending_action_id: Option<String>,
+        #[serde(default)]
+        visibility_tier: SubagentVisibilityTier,
+    },
+    SwarmAnchor {
+        swarm_id: String,
+        title: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finished_at: Option<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        roster: Vec<SwarmWorkerSummary>,
+        #[serde(default)]
+        board_message_count: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        latest_board_preview: Option<SwarmBoardPreview>,
+        #[serde(default)]
+        attention_count: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan_progress: Option<SwarmPlanProgress>,
     },
     DiffSummary {
         summary: String,
@@ -706,6 +749,28 @@ impl ChatMessage {
                                 (false, None) => format!("[Subagent: {role_trimmed}]"),
                                 (true, Some(d)) => format!("[Subagent] {d}"),
                                 (true, None) => "[Subagent]".to_owned(),
+                            };
+                            Some(std::borrow::Cow::Owned(preview))
+                        }
+                        ChatContentPart::SwarmAnchor {
+                            title,
+                            roster,
+                            latest_board_preview,
+                            ..
+                        } => {
+                            let title_trimmed = title.trim();
+                            let preview = if let Some(b) = latest_board_preview
+                                && !b.text.trim().is_empty()
+                            {
+                                if title_trimmed.is_empty() {
+                                    format!("[Swarm] {}: {}", b.sender, b.text.trim())
+                                } else {
+                                    format!("[Swarm: {title_trimmed}] {}", b.text.trim())
+                                }
+                            } else if !title_trimmed.is_empty() {
+                                format!("[Swarm: {title_trimmed}] ({} workers)", roster.len())
+                            } else {
+                                format!("[Swarm] ({} workers)", roster.len())
                             };
                             Some(std::borrow::Cow::Owned(preview))
                         }

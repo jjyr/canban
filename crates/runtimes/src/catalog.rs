@@ -6,7 +6,7 @@
 //! `devin`, `cline`, `grok`, `hermes`, `kilo`, `qodercli`, `letta`, `mastracode`,
 //! `maki`, `muse`), plus helper construction for dynamic Herdr templates.
 
-use crate::acp::AcpBackendKind;
+use crate::{acp::AcpBackendKind, orchestration::RuntimeOrchestrationCaps};
 use canban_types::{ExitAction, ORCHESTRATOR_MODEL_ID, RuntimeConfig, is_orchestrator_model_id};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -382,6 +382,8 @@ pub struct CatalogEntry {
     pub supports_orchestrator: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_backend: Option<AcpBackendKind>,
+    #[serde(default)]
+    pub orchestration_caps: RuntimeOrchestrationCaps,
 }
 
 impl CatalogEntry {
@@ -464,7 +466,7 @@ fn bind_session_instruction(env_var: &str) -> String {
 
 /// Returns all 24 built-in Herdr CLI agents in recommended onboarding order.
 pub fn builtin_catalog() -> Vec<CatalogEntry> {
-    vec![
+    let mut entries = vec![
         CatalogEntry {
             id: "codex".into(),
             display_name: "Codex".into(),
@@ -506,6 +508,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             ]),
             supports_orchestrator: false,
             acp_backend: Some(AcpBackendKind::Codex),
+            orchestration_caps: RuntimeOrchestrationCaps::default(),
         },
         CatalogEntry {
             id: "claude".into(),
@@ -549,6 +552,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             ],
             supports_orchestrator: false,
             acp_backend: None,
+            orchestration_caps: RuntimeOrchestrationCaps::default(),
         },
         CatalogEntry {
             id: "agy".into(),
@@ -591,6 +595,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             default_models: agy_default_models(),
             supports_orchestrator: true,
             acp_backend: Some(AcpBackendKind::Agy),
+            orchestration_caps: RuntimeOrchestrationCaps::default(),
         },
         CatalogEntry {
             id: "gemini".into(),
@@ -626,6 +631,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             ]),
             supports_orchestrator: false,
             acp_backend: None,
+            orchestration_caps: RuntimeOrchestrationCaps::default(),
         },
         CatalogEntry {
             id: "opencode".into(),
@@ -648,6 +654,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             default_models: Vec::new(),
             supports_orchestrator: false,
             acp_backend: None,
+            orchestration_caps: RuntimeOrchestrationCaps::default(),
         },
         CatalogEntry {
             id: "cursor".into(),
@@ -664,6 +671,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             default_models: Vec::new(),
             supports_orchestrator: false,
             acp_backend: None,
+            orchestration_caps: RuntimeOrchestrationCaps::default(),
         },
         CatalogEntry {
             id: "pi".into(),
@@ -680,6 +688,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             default_models: Vec::new(),
             supports_orchestrator: false,
             acp_backend: Some(AcpBackendKind::Pi),
+            orchestration_caps: RuntimeOrchestrationCaps::default(),
         },
         CatalogEntry {
             id: "omp".into(),
@@ -696,6 +705,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             default_models: Vec::new(),
             supports_orchestrator: false,
             acp_backend: None,
+            orchestration_caps: RuntimeOrchestrationCaps::default(),
         },
         CatalogEntry {
             id: "copilot".into(),
@@ -712,6 +722,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             default_models: Vec::new(),
             supports_orchestrator: false,
             acp_backend: None,
+            orchestration_caps: RuntimeOrchestrationCaps::default(),
         },
         CatalogEntry {
             id: "droid".into(),
@@ -728,6 +739,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             default_models: Vec::new(),
             supports_orchestrator: false,
             acp_backend: None,
+            orchestration_caps: RuntimeOrchestrationCaps::default(),
         },
         CatalogEntry {
             id: "amp".into(),
@@ -744,6 +756,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             default_models: Vec::new(),
             supports_orchestrator: false,
             acp_backend: None,
+            orchestration_caps: RuntimeOrchestrationCaps::default(),
         },
         CatalogEntry {
             id: "kimi".into(),
@@ -760,6 +773,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             default_models: Vec::new(),
             supports_orchestrator: false,
             acp_backend: None,
+            orchestration_caps: RuntimeOrchestrationCaps::default(),
         },
         CatalogEntry {
             id: "kiro".into(),
@@ -776,6 +790,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             default_models: Vec::new(),
             supports_orchestrator: false,
             acp_backend: None,
+            orchestration_caps: RuntimeOrchestrationCaps::default(),
         },
         CatalogEntry {
             id: "qwen".into(),
@@ -792,6 +807,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             default_models: Vec::new(),
             supports_orchestrator: false,
             acp_backend: None,
+            orchestration_caps: RuntimeOrchestrationCaps::default(),
         },
         CatalogEntry {
             id: "devin".into(),
@@ -808,6 +824,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             default_models: Vec::new(),
             supports_orchestrator: false,
             acp_backend: None,
+            orchestration_caps: RuntimeOrchestrationCaps::default(),
         },
         CatalogEntry {
             id: "cline".into(),
@@ -824,6 +841,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             default_models: Vec::new(),
             supports_orchestrator: false,
             acp_backend: None,
+            orchestration_caps: RuntimeOrchestrationCaps::default(),
         },
         CatalogEntry {
             id: "grok".into(),
@@ -840,6 +858,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             default_models: Vec::new(),
             supports_orchestrator: false,
             acp_backend: None,
+            orchestration_caps: RuntimeOrchestrationCaps::default(),
         },
         CatalogEntry {
             id: "hermes".into(),
@@ -856,6 +875,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             default_models: Vec::new(),
             supports_orchestrator: false,
             acp_backend: None,
+            orchestration_caps: RuntimeOrchestrationCaps::default(),
         },
         CatalogEntry {
             id: "kilo".into(),
@@ -872,6 +892,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             default_models: Vec::new(),
             supports_orchestrator: false,
             acp_backend: None,
+            orchestration_caps: RuntimeOrchestrationCaps::default(),
         },
         CatalogEntry {
             id: "qodercli".into(),
@@ -888,6 +909,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             default_models: Vec::new(),
             supports_orchestrator: false,
             acp_backend: None,
+            orchestration_caps: RuntimeOrchestrationCaps::default(),
         },
         CatalogEntry {
             id: "letta".into(),
@@ -904,6 +926,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             default_models: Vec::new(),
             supports_orchestrator: false,
             acp_backend: None,
+            orchestration_caps: RuntimeOrchestrationCaps::default(),
         },
         CatalogEntry {
             id: "mastracode".into(),
@@ -920,6 +943,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             default_models: Vec::new(),
             supports_orchestrator: false,
             acp_backend: None,
+            orchestration_caps: RuntimeOrchestrationCaps::default(),
         },
         CatalogEntry {
             id: "maki".into(),
@@ -936,6 +960,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             default_models: Vec::new(),
             supports_orchestrator: false,
             acp_backend: None,
+            orchestration_caps: RuntimeOrchestrationCaps::default(),
         },
         CatalogEntry {
             id: "muse".into(),
@@ -952,8 +977,13 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             default_models: Vec::new(),
             supports_orchestrator: false,
             acp_backend: None,
+            orchestration_caps: RuntimeOrchestrationCaps::default(),
         },
-    ]
+    ];
+    for entry in &mut entries {
+        entry.orchestration_caps = RuntimeOrchestrationCaps::for_catalog_id(&entry.id);
+    }
+    entries
 }
 
 /// Friendly display name for a known built-in preset or binary.

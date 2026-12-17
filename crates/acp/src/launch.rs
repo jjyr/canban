@@ -18,6 +18,7 @@ use tokio::{
 
 use crate::{
     codex_app_server::CodexAppServerSession,
+    normalize::{AgentRunControlAction, ChildTranscriptPage},
     protocol::{
         AcpEvent, AcpInitializeParams, AcpInitializeResult, AcpJsonRpcId, AcpMcpServerConfig,
         AcpMcpServerEnv, AcpPermissionResponse, AcpSessionCancelParams, AcpSessionLoadParams,
@@ -441,6 +442,56 @@ impl StructuredSession for SpawnedAcpSession {
             SpawnedClient::Acp(c) => c.try_next_event(),
             SpawnedClient::CodexAppServer(c) => c.try_next_event(),
         }
+    }
+
+    fn fetch_child_transcript(
+        &self,
+        child_session_id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<ChildTranscriptPage>> {
+        let child_session_id = child_session_id.to_owned();
+        let cursor = cursor.map(str::to_owned);
+        Box::pin(async move {
+            match &self.client {
+                SpawnedClient::Acp(c) => {
+                    StructuredSession::fetch_child_transcript(
+                        c,
+                        &child_session_id,
+                        cursor.as_deref(),
+                        limit,
+                    )
+                    .await
+                }
+                SpawnedClient::CodexAppServer(c) => {
+                    StructuredSession::fetch_child_transcript(
+                        c,
+                        &child_session_id,
+                        cursor.as_deref(),
+                        limit,
+                    )
+                    .await
+                }
+            }
+        })
+    }
+
+    fn control_child(
+        &self,
+        child_session_id: &str,
+        action: AgentRunControlAction,
+    ) -> BoxFuture<'_, Result<Value>> {
+        let child_session_id = child_session_id.to_owned();
+        Box::pin(async move {
+            match &self.client {
+                SpawnedClient::Acp(c) => {
+                    StructuredSession::control_child(c, &child_session_id, action).await
+                }
+                SpawnedClient::CodexAppServer(c) => {
+                    StructuredSession::control_child(c, &child_session_id, action).await
+                }
+            }
+        })
     }
 }
 
