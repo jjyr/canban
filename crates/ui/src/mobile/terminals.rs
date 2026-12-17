@@ -4,9 +4,10 @@
 use super::{
     CardSegment, MobileSheet, MobileState,
     chrome::{
-        confirm_destructive, disclosure_chevron, empty_state, hairline_list_inset, is_ios,
-        is_mobile_os, mobile_button, mobile_footnote, mobile_inline_button, mobile_title,
-        offline_sync_banner, section_header, tab_scroll_bottom_pad, trigger_haptic,
+        confirm_destructive, disclosure_chevron, empty_state, hairline_list_inset,
+        ios_header_reconnect_item, is_ios, is_mobile_os, mobile_button, mobile_footnote,
+        mobile_header_reconnect_indicator, mobile_inline_button, mobile_title, section_header,
+        tab_scroll_bottom_pad, trigger_haptic,
     },
     mobile_hosts,
 };
@@ -451,12 +452,6 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                 .pt_2()
                 .pb(px(tab_scroll_bottom_pad()))
                 .gap_4()
-                .child(
-                    view()
-                        .w_full()
-                        .px_4()
-                        .child(offline_sync_banner(ui, state, None)),
-                )
                 .child(dynamic(move || {
                     let m = model.get();
                     if m.card_agents.is_empty() && m.shells.is_empty() && m.worktrees.is_empty() {
@@ -598,19 +593,27 @@ pub(crate) fn pushed_page(ui: Ui, state: MobileState, terminal_id: String) -> im
                 .items_center()
                 .gap_1()
                 .child(
-                    press_target()
-                        .w(px(44.))
-                        .h(px(44.))
-                        .rounded(px(8.))
+                    view()
+                        .flex_row()
                         .items_center()
-                        .justify_center()
-                        .accessibility_label(Some(SharedString::from("Interrupt")))
+                        .gap_1()
+                        .flex_shrink_0()
+                        .child(mobile_header_reconnect_indicator(ui, state, None))
                         .child(
-                            icon_tinted(Icon::CirclePause, ATTENTION)
-                                .w(px(16.))
-                                .h(px(16.)),
-                        )
-                        .on_press(move |_: &()| interrupt_terminal(ui, tid_gal.clone())),
+                            press_target()
+                                .w(px(44.))
+                                .h(px(44.))
+                                .rounded(px(8.))
+                                .items_center()
+                                .justify_center()
+                                .accessibility_label(Some(SharedString::from("Interrupt")))
+                                .child(
+                                    icon_tinted(Icon::CirclePause, ATTENTION)
+                                        .w(px(16.))
+                                        .h(px(16.)),
+                                )
+                                .on_press(move |_: &()| interrupt_terminal(ui, tid_gal.clone())),
+                        ),
                 )
                 .child(
                     press_target()
@@ -689,7 +692,7 @@ pub(crate) fn pushed_page(ui: Ui, state: MobileState, terminal_id: String) -> im
                     }),
             );
 
-            vec![
+            let mut header_items = vec![
                 HeaderItem::symbol(if state.terminal_fullscreen.get() {
                     "arrow.down.right.and.arrow.up.left"
                 } else {
@@ -705,7 +708,11 @@ pub(crate) fn pushed_page(ui: Ui, state: MobileState, terminal_id: String) -> im
                     .key("term-more")
                     .label("Terminal actions")
                     .menu(menu_items),
-            ]
+            ];
+            if let Some(item) = ios_header_reconnect_item(ui, state, None) {
+                header_items.push(item);
+            }
+            header_items
         });
     } else {
         page = page.header(desktop_header);

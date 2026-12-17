@@ -194,7 +194,7 @@ pub(crate) fn workspace_root() -> impl IntoElement {
         });
     }
     ui.backend_notice
-        .set(backend::server_notice().unwrap_or_default());
+        .set(ui.server_notice().unwrap_or_default());
     updates::restore(ui);
     links::install(ui);
     let mut draft_err_rx = drafts::persistence::subscribe_error_epoch();
@@ -254,9 +254,9 @@ pub(crate) fn workspace_root() -> impl IntoElement {
         let page = ui.page.get();
         let _ = ui.project.get();
         let _ = ui.settings_host.get();
-        if backend::is_connected() {
+        if ui.is_backend_connected() {
             let target = ui.effective_config_host();
-            ui.apply_config(&crate::config_for_host(&target));
+            ui.apply_config(&ui.config_for_host(&target));
             if last_cfg_host.get_untracked() != target {
                 last_cfg_host.set(target);
                 ui.agent_catalog.set(serde_json::Value::Null);
@@ -267,7 +267,7 @@ pub(crate) fn workspace_root() -> impl IntoElement {
         }
     });
     review::init(ui);
-    if let Some(mut events_rx) = backend::subscribe() {
+    if let Some(mut events_rx) = ui.subscribe_backend() {
         ui.spawn(async move {
             while let Some(first) = events_rx.recv().await {
                 let mut events = vec![first];
@@ -433,7 +433,7 @@ pub fn plan_backend_events(
     plan
 }
 
-pub(crate) fn handle_backend_events(ui: Ui, events: Vec<backend::BackendEvent>) {
+pub fn handle_backend_events(ui: Ui, events: Vec<backend::BackendEvent>) {
     let Some(snapshot_ready) = ui.snapshot_ready.try_get() else {
         return;
     };

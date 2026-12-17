@@ -30,6 +30,7 @@ const PREFETCH_REPORT_BATCH_LIMIT: usize = 48;
 
 type DispatchFuture = Pin<Box<dyn Future<Output = anyhow::Result<Value>>>>;
 type RpcDispatcher = Rc<dyn Fn(&'static str, Value, String) -> DispatchFuture>;
+type CachedReadHook = Rc<dyn Fn(&str, &Value, Option<&str>) -> Option<Value>>;
 
 #[derive(Clone)]
 pub(crate) struct WindowRpc {
@@ -140,6 +141,8 @@ pub struct Ui {
     pub(crate) rpc_dispatcher: Stored<Option<WindowRpc>>,
     pub(crate) external_url_opener: Stored<Option<ExternalUrlOpener>>,
     pub(crate) local_hostname_override: Stored<Option<Option<String>>>,
+    pub(crate) backend: Stored<Option<Arc<dyn crate::backend::UiBackend>>>,
+    pub(crate) cached_read_hook: Stored<Option<CachedReadHook>>,
     pub github: crate::github::Browser,
     pub chats: crate::chats::State,
     #[cfg(not(target_arch = "wasm32"))]
@@ -881,8 +884,154 @@ impl Ui {
         }));
     }
 
+    /// Install a `Ui`-scoped [`crate::backend::UiBackend`] (for per-seed DST isolation
+    /// without touching the process-global `BACKEND` singleton).
+    pub fn set_backend(self, backend: Arc<dyn crate::backend::UiBackend>) {
+        self.backend.replace(Some(backend));
+    }
+
+    /// Return the `Ui`-scoped [`crate::backend::UiBackend`] if set, falling back to the
+    /// process-global [`crate::backend::get()`].
+    pub fn backend(self) -> Option<Arc<dyn crate::backend::UiBackend>> {
+        self.backend
+            .try_with(|slot| slot.clone())
+            .flatten()
+            .or_else(crate::backend::get)
+    }
+
+    /// Install an optional synchronous cached-read hook (primarily for DST / custom dispatchers).
+    pub fn set_cached_read_hook<F>(self, hook: F)
+    where
+        F: Fn(&str, &Value, Option<&str>) -> Option<Value> + 'static,
+    {
+        self.cached_read_hook.replace(Some(Rc::new(hook)));
+    }
+
+    /// Synchronously read a cached RPC response via the `Ui`-scoped cache hook or active [`UiBackend`].
+    pub fn cached_read(self, method: &str, params: &Value) -> Option<Value> {
+        let project = self.project.try_get().unwrap_or_default();
+        let active_project = (!project.is_empty()).then_some(project.as_str());
+        if let Some(hook) = self
+            .cached_read_hook
+            .try_with(|slot| slot.clone())
+            .flatten()
+            && let Some(val) = hook(method, params, active_project)
+        {
+            return Some(val);
+        }
+        self.backend()
+            .and_then(|b| b.cached_read(method, params, active_project))
+    }
+
+    /// Returns `true` when either a `Ui`-scoped backend or the global process/web backend is connected.
+    pub fn is_backend_connected(self) -> bool {
+        self.backend().is_some() || crate::backend::is_connected()
+    }
+
+    /// Subscribe to backend push events from the `Ui`-scoped backend if set, else global backend.
+    pub fn subscribe_backend(
+        self,
+    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<crate::backend::BackendEvent>> {
+        self.backend()
+            .map(|b| b.subscribe())
+            .or_else(crate::backend::subscribe)
+    }
+
+    pub fn config_for_host(self, host_id: &str) -> Config {
+        self.backend()
+            .map(|b| b.config_for_host(host_id))
+            .unwrap_or_else(|| crate::backend::config_for_host(host_id))
+    }
+
+    pub fn host_summaries(self) -> Vec<HostSummary> {
+        self.backend()
+            .map(|b| b.host_summaries())
+            .unwrap_or_else(crate::backend::host_summaries)
+    }
+
+    pub fn resolve_target_host(
+        self,
+        method: &str,
+        params: &Value,
+        active_project_id: Option<&str>,
+    ) -> String {
+        self.backend()
+            .map(|b| b.resolve_target_host(method, params, active_project_id))
+            .unwrap_or_else(|| {
+                crate::backend::resolve_target_host(method, params, active_project_id)
+            })
+    }
+
+    pub fn server_notice(self) -> Option<String> {
+        self.backend()
+            .and_then(|b| b.server_notice())
+            .or_else(crate::backend::server_notice)
+    }
+
+    pub fn home_for(self, host_id: &str) -> String {
+        self.backend()
+            .map(|b| b.home_for(host_id))
+            .unwrap_or_else(|| crate::backend::home_for(host_id))
+    }
+
+    pub fn sync_items(self) -> Vec<SyncItemView> {
+        self.backend()
+            .map(|b| b.sync_items())
+            .unwrap_or_else(crate::backend::sync_items)
+    }
+
+    pub fn sync_action(
+        self,
+        host_id: &str,
+        mutation_id: &str,
+        action: SyncAction,
+    ) -> anyhow::Result<()> {
+        if let Some(backend) = self.backend() {
+            return backend.sync_action(host_id, mutation_id, action);
+        }
+        crate::backend::sync_action(host_id, mutation_id, action)
+    }
+
+    pub fn on_foreground(self) {
+        if let Some(backend) = self.backend() {
+            backend.on_foreground();
+            return;
+        }
+        crate::backend::on_foreground();
+    }
+
+    pub async fn call_routed_async(
+        self,
+        method: &'static str,
+        params: Value,
+        active_project_id: Option<&str>,
+    ) -> anyhow::Result<Value> {
+        let dispatcher = self.rpc_dispatcher.with(|rpc| rpc.clone());
+        if let Some(rpc) = dispatcher {
+            let project = active_project_id
+                .map(str::to_owned)
+                .unwrap_or_else(|| self.project.try_get().unwrap_or_default());
+            return (rpc.dispatch)(method, crate::with_ui_projection(method, params), project)
+                .await;
+        }
+        crate::backend::call_routed_async_with(self.backend(), method, params, active_project_id)
+            .await
+    }
+
+    pub async fn call_local_async(self, method: &str, params: Value) -> anyhow::Result<Value> {
+        crate::backend::call_local_async_with(self.backend(), method, params).await
+    }
+
+    pub async fn merged_snapshot_if_changed_async(self) -> anyhow::Result<Option<Snapshot>> {
+        crate::backend::merged_snapshot_if_changed_async_with(self.backend()).await
+    }
+
+    pub async fn merged_runtime_state_async(self) -> anyhow::Result<Option<RuntimeState>> {
+        crate::backend::merged_runtime_state_async_with(self.backend()).await
+    }
+
     pub(crate) fn has_rpc_dispatcher(self) -> bool {
-        self.rpc_dispatcher.with(|rpc| rpc.is_some()) || crate::backend::is_connected()
+        self.rpc_dispatcher.with(|rpc| rpc.is_some()) || self.is_backend_connected()
     }
 
     pub(crate) fn next_request_key(self) -> String {
@@ -900,7 +1049,7 @@ impl Ui {
         if let Some(rpc) = dispatcher {
             (rpc.dispatch)(method, crate::with_ui_projection(method, params), project).await
         } else {
-            crate::backend::call_routed_async(method, params, Some(&project)).await
+            self.call_routed_async(method, params, Some(&project)).await
         }
     }
 
@@ -978,6 +1127,8 @@ impl Ui {
             rpc_dispatcher: stored(None),
             external_url_opener: stored(None),
             local_hostname_override: stored(None),
+            backend: stored(None),
+            cached_read_hook: stored(None),
             github: crate::github::Browser::new(),
             chats: crate::chats::State::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -1419,7 +1570,7 @@ impl Ui {
             .with(|cache| cache.insert((card_id, path), CachedReportBody { version, body }));
     }
     pub fn prefetch_active_reports(self) {
-        if !crate::backend::is_connected() {
+        if !self.is_backend_connected() {
             return;
         }
         let project = self.project.get_untracked();
@@ -1474,12 +1625,9 @@ impl Ui {
         self.spawn(async move {
             let mut items = Vec::with_capacity(pending_keys.len());
             for (cid, path, ver) in pending_keys {
-                let res = crate::backend::call_routed_async(
-                    "resource.read",
-                    json!({"card_id": cid, "path": path}),
-                    None,
-                )
-                .await;
+                let res = self
+                    .call_routed_async("resource.read", json!({"card_id": cid, "path": path}), None)
+                    .await;
                 let body = res
                     .ok()
                     .and_then(|v| v["body"].as_str().or(v["text"].as_str()).map(str::to_owned));
@@ -1636,7 +1784,7 @@ impl Ui {
     }
 
     pub fn ensure_card_timeline(self, card_id: String) {
-        if card_id.is_empty() || !crate::backend::is_connected() {
+        if card_id.is_empty() || !self.is_backend_connected() {
             return;
         }
         let existing = self
@@ -1658,12 +1806,13 @@ impl Ui {
             let cid = card_id.clone();
             self.spawn(async move {
                 let cid_call = cid.clone();
-                let res = crate::backend::call_routed_async(
-                    "timeline.list",
-                    json!({"card_id": cid_call, "tail": true, "limit": 200}),
-                    project_id.as_deref(),
-                )
-                .await;
+                let res = self
+                    .call_routed_async(
+                        "timeline.list",
+                        json!({"card_id": cid_call, "tail": true, "limit": 200}),
+                        project_id.as_deref(),
+                    )
+                    .await;
                 match res {
                     Ok(val) => {
                         let parsed = parse_timeline_page(&val);
@@ -1719,12 +1868,13 @@ impl Ui {
             let cid = card_id.clone();
             self.spawn(async move {
                 let cid_call = cid.clone();
-                let res = crate::backend::call_routed_async(
-                    "timeline.list",
-                    json!({"card_id": cid_call, "after_sequence": after_seq, "limit": 200}),
-                    project_id.as_deref(),
-                )
-                .await;
+                let res = self
+                    .call_routed_async(
+                        "timeline.list",
+                        json!({"card_id": cid_call, "after_sequence": after_seq, "limit": 200}),
+                        project_id.as_deref(),
+                    )
+                    .await;
                 match res {
                     Ok(val) => {
                         let parsed = parse_timeline_page(&val);
@@ -1764,7 +1914,7 @@ impl Ui {
     }
 
     pub fn load_older_card_timeline(self, card_id: String) {
-        if card_id.is_empty() || !crate::backend::is_connected() {
+        if card_id.is_empty() || !self.is_backend_connected() {
             return;
         }
         let existing = self
@@ -1787,12 +1937,13 @@ impl Ui {
         let cid = card_id.clone();
         self.spawn(async move {
             let cid_call = cid.clone();
-            let res = crate::backend::call_routed_async(
-                "timeline.list",
-                json!({"card_id": cid_call, "before_sequence": before_seq, "limit": 200}),
-                project_id.as_deref(),
-            )
-            .await;
+            let res = self
+                .call_routed_async(
+                    "timeline.list",
+                    json!({"card_id": cid_call, "before_sequence": before_seq, "limit": 200}),
+                    project_id.as_deref(),
+                )
+                .await;
             match res {
                 Ok(val) => {
                     let parsed = parse_timeline_page(&val);
@@ -1823,7 +1974,7 @@ impl Ui {
     }
 
     pub fn load_card_timeline_around(self, card_id: String, target_seq: u64) {
-        if card_id.is_empty() || !crate::backend::is_connected() {
+        if card_id.is_empty() || !self.is_backend_connected() {
             return;
         }
         let existing = self
@@ -1844,12 +1995,13 @@ impl Ui {
         let cid = card_id.clone();
         self.spawn(async move {
             let cid_call = cid.clone();
-            let res = crate::backend::call_routed_async(
-                "timeline.list",
-                json!({"card_id": cid_call, "after_sequence": after_seq, "limit": 200}),
-                project_id.as_deref(),
-            )
-            .await;
+            let res = self
+                .call_routed_async(
+                    "timeline.list",
+                    json!({"card_id": cid_call, "after_sequence": after_seq, "limit": 200}),
+                    project_id.as_deref(),
+                )
+                .await;
             match res {
                 Ok(val) => {
                     let parsed = parse_timeline_page(&val);
@@ -2095,7 +2247,7 @@ pub fn refresh(ui: Ui) {
         return;
     }
     let waiters = ui.pull_refresh_waiters.replace(Vec::new());
-    if !crate::backend::is_connected() {
+    if !ui.is_backend_connected() {
         ui.status
             .set("Gallery preview: no AppServer connected".into());
         finish_pull_refresh(waiters);
@@ -2108,12 +2260,12 @@ pub fn refresh(ui: Ui) {
     let cfg_host = ui.effective_config_host();
     ui.spawn(async move {
         let result: Result<anyhow::Result<_>, &'static str> = Ok(async {
-            let Some(snapshot) = crate::backend::merged_snapshot_if_changed_async().await? else {
+            let Some(snapshot) = ui.merged_snapshot_if_changed_async().await? else {
                 return Ok::<_, anyhow::Error>(None);
             };
             let summaries = snapshot_summaries(&snapshot);
             let saved_project = if restore_project {
-                crate::backend::call_local_async("utilities.state", json!({}))
+                ui.call_local_async("utilities.state", json!({}))
                     .await
                     .ok()
                     .and_then(|state| {
@@ -2126,7 +2278,7 @@ pub fn refresh(ui: Ui) {
             };
             Ok::<_, anyhow::Error>(Some((
                 snapshot,
-                crate::config_for_host(&cfg_host),
+                ui.config_for_host(&cfg_host),
                 summaries,
                 saved_project,
             )))
@@ -2244,7 +2396,7 @@ pub fn refresh_runtime(ui: Ui) {
         });
         return;
     }
-    if !crate::backend::is_connected() {
+    if !ui.is_backend_connected() {
         return;
     }
     ui.refreshing.set(true);
@@ -2252,7 +2404,7 @@ pub fn refresh_runtime(ui: Ui) {
     let epoch = ui.snapshot_epoch.get_untracked();
     ui.spawn(async move {
         let result: Result<anyhow::Result<Option<RuntimeState>>, &'static str> =
-            Ok(crate::backend::merged_runtime_state_async().await);
+            Ok(ui.merged_runtime_state_async().await);
         if ui.snapshot_epoch.get_untracked() != epoch {
             ui.refresh_pending.update(|pending| {
                 if *pending == RefreshPending::None {
@@ -2383,8 +2535,7 @@ fn dispatch_complete_inner(
         method == "config.agents.save" && params["op"].as_str() == Some("set_terminal_env_mode");
     let source = ui.location();
     let active_project = ui.project.get_untracked();
-    let target_host =
-        crate::backend::resolve_target_host(method, &params, Some(active_project.as_str()));
+    let target_host = ui.resolve_target_host(method, &params, Some(active_project.as_str()));
     let cfg_host = ui.effective_config_host();
     let config_only = submission::config_only(method);
     let immediate = submission::immediate(method);
@@ -2402,18 +2553,15 @@ fn dispatch_complete_inner(
                     .map(|value| (value, None)))
             } else {
                 Ok(async {
-                    let value = crate::backend::call_routed_async(
-                        method,
-                        params,
-                        Some(active_project.as_str()),
-                    )
-                    .await?;
+                    let value = ui
+                        .call_routed_async(method, params, Some(active_project.as_str()))
+                        .await?;
                     let refreshed = if skip_snapshot {
                         None
                     } else {
-                        crate::backend::merged_snapshot_if_changed_async()
+                        ui.merged_snapshot_if_changed_async()
                             .await?
-                            .map(|snapshot| (snapshot, crate::config_for_host(&cfg_host)))
+                            .map(|snapshot| (snapshot, ui.config_for_host(&cfg_host)))
                     };
                     Ok::<_, anyhow::Error>((value, refreshed))
                 }
@@ -2770,7 +2918,7 @@ pub fn move_card(ui: Ui, card_id: &str, target: &str) {
         .with_untracked(|s| s.cards.iter().find(|c| c.id == card_id).cloned());
     if let Some(c) = card {
         let target_stage = target.to_owned();
-        if !crate::backend::is_connected() {
+        if !ui.has_rpc_dispatcher() {
             ui.snapshot.update(|s| {
                 if let Some(cur) = s.cards.iter_mut().find(|x| x.id == c.id) {
                     cur.stage = target_stage;
@@ -2811,7 +2959,7 @@ pub fn hold_auto_merge(ui: Ui, card_id: &str, fallback_revision: u64, hold: bool
         .as_ref()
         .map(|c| c.revision)
         .unwrap_or(fallback_revision);
-    if !crate::backend::is_connected() {
+    if !ui.has_rpc_dispatcher() {
         ui.snapshot.update(|s| {
             if let Some(cur) = s.cards.iter_mut().find(|x| x.id == card_id) {
                 cur.hold_auto_merge = hold;
@@ -2854,7 +3002,7 @@ pub fn assign_card(ui: Ui, card_id: &str, assignee: Option<&str>) {
         .map(|s| s.trim_start_matches('@'))
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    if !crate::backend::is_connected() {
+    if !ui.has_rpc_dispatcher() {
         ui.snapshot.update(|s| {
             if let Some(cur) = s.cards.iter_mut().find(|x| x.id == card_id) {
                 cur.assignee = next_assignee.clone();
@@ -2890,16 +3038,16 @@ pub fn load_text(ui: Ui, method: &'static str, params: Value) {
     let generation = ui.output_request.get_untracked() + 1;
     ui.output_request.set(generation);
     ui.output.set("Loading…".into());
-    if !crate::backend::is_connected() {
+    if !ui.is_backend_connected() {
         ui.status
             .set("Gallery preview: no AppServer connected".into());
         return;
     }
     let active_project = ui.project.get_untracked();
     ui.spawn(async move {
-        let result: Result<anyhow::Result<Value>, &'static str> = Ok(
-            crate::backend::call_routed_async(method, params, Some(active_project.as_str())).await,
-        );
+        let result: Result<anyhow::Result<Value>, &'static str> = Ok(ui
+            .call_routed_async(method, params, Some(active_project.as_str()))
+            .await);
         if ui.output_request.get_untracked() != generation {
             return;
         }
@@ -2931,7 +3079,7 @@ pub fn load_text(ui: Ui, method: &'static str, params: Value) {
 }
 
 pub fn open_resource(ui: Ui, card_id: String, path: String) {
-    if !crate::backend::is_connected() {
+    if !ui.is_backend_connected() {
         ui.status
             .set("Gallery preview: no AppServer connected".into());
         return;
@@ -2939,13 +3087,20 @@ pub fn open_resource(ui: Ui, card_id: String, path: String) {
     let host_id = ui
         .snapshot
         .with_untracked(|s| s.card_host(&card_id).to_owned());
+    let backend = ui.backend();
     ui.spawn(async move {
         match blocking(move || {
+            let call = |method: &str, params: Value| -> anyhow::Result<Value> {
+                if let Some(ref b) = backend {
+                    b.call_routed(method, crate::with_ui_projection(method, params), None)
+                } else {
+                    crate::routed_call(method, params, None)
+                }
+            };
             let local_open_path = if host_id == "local" {
-                let value = crate::routed_call(
+                let value = call(
                     "resource.materialize",
                     json!({"card_id": card_id, "path": path, "host_id": "local"}),
-                    None,
                 )?;
                 value["path"]
                     .as_str()
@@ -2953,10 +3108,9 @@ pub fn open_resource(ui: Ui, card_id: String, path: String) {
                     .to_owned()
             } else {
                 // Materialize remote attachment bytes into local scratch cache before opening locally.
-                let value = crate::routed_call(
+                let value = call(
                     "resource.read",
                     json!({"card_id": card_id, "path": path, "host_id": host_id}),
-                    None,
                 )?;
                 let scratch_dir = std::env::temp_dir()
                     .join("canban-remote-resources")

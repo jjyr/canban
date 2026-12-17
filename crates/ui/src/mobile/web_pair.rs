@@ -32,6 +32,7 @@ pub fn CanbanWeb() -> impl IntoElement {
     crate::links::install(ui);
     crate::utilities::init(ui);
     crate::github::init(ui);
+    backend_web::init_ws_signals();
     backend_web::install_push_bridge();
 
     // Return to Pairing screen if any RPC reports 401 Unauthorized.
@@ -85,7 +86,7 @@ pub fn CanbanWeb() -> impl IntoElement {
         }
     });
 
-    if let Some(mut events_rx) = crate::backend::subscribe() {
+    if let Some(mut events_rx) = ui.subscribe_backend() {
         ui.spawn(async move {
             while let Some(first) = events_rx.recv().await {
                 let mut events = vec![first];

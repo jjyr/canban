@@ -7,9 +7,10 @@ use super::{
     MobileSheet, MobileState,
     chrome::{
         MOBILE_BODY, MOBILE_CAPTION, MOBILE_FOOTNOTE, MOBILE_SUBHEAD, disclosure_chevron,
-        empty_state, hairline_list, hairline_list_inset, host_connection_status, is_mobile_os,
-        mobile_footnote, mobile_inline_button, mobile_subhead, mobile_switch, mobile_title,
-        section_header, surface_block, tab_scroll_bottom_pad, trigger_haptic,
+        empty_state, hairline_list, hairline_list_inset, host_connection_status,
+        ios_header_reconnect_item, is_ios, is_mobile_os, mobile_footnote,
+        mobile_header_reconnect_indicator, mobile_inline_button, mobile_subhead, mobile_switch,
+        mobile_title, section_header, surface_block, tab_scroll_bottom_pad, trigger_haptic,
     },
     is_tailscale_auto_host, mobile_hosts,
 };
@@ -125,17 +126,17 @@ fn section_action_button(label: &'static str, on_press: impl Fn(&()) + 'static) 
 }
 
 fn sync_items_for_ui(ui: Ui) -> Vec<SyncItemView> {
-    if !crate::backend::is_connected() {
+    if !ui.is_backend_connected() {
         return ui.sync_preview.get();
     }
     let _ = ui.snapshot.get();
     let _ = ui.hosts.get();
-    crate::backend::sync_items()
+    ui.sync_items()
 }
 
 fn dispatch_sync(ui: Ui, host_id: String, mutation_id: String, action: SyncAction) {
     trigger_haptic(Haptic::Selection);
-    if !crate::backend::is_connected() {
+    if !ui.is_backend_connected() {
         ui.sync_preview.update(|items| {
             items.retain(|i| i.mutation_id != mutation_id);
         });
@@ -143,22 +144,28 @@ fn dispatch_sync(ui: Ui, host_id: String, mutation_id: String, action: SyncActio
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]
-    ui.spawn(async move {
-        let res =
-            blocking(move || crate::backend::sync_action(&host_id, &mutation_id, action)).await;
-        match res {
-            Ok(Ok(())) => {
-                ui.notify("Sync queue updated");
-                refresh(ui);
+    {
+        let backend = ui.backend();
+        ui.spawn(async move {
+            let res = blocking(move || match backend {
+                Some(b) => b.sync_action(&host_id, &mutation_id, action),
+                None => crate::backend::sync_action(&host_id, &mutation_id, action),
+            })
+            .await;
+            match res {
+                Ok(Ok(())) => {
+                    ui.notify("Sync queue updated");
+                    refresh(ui);
+                }
+                Ok(Err(e)) => {
+                    ui.operation_error.try_set(format!("{e:#}"));
+                }
+                Err(e) => {
+                    ui.operation_error.try_set(e.to_string());
+                }
             }
-            Ok(Err(e)) => {
-                ui.operation_error.try_set(format!("{e:#}"));
-            }
-            Err(e) => {
-                ui.operation_error.try_set(e.to_string());
-            }
-        }
-    });
+        });
+    }
     #[cfg(target_arch = "wasm32")]
     let _ = (host_id, mutation_id, action);
 }
@@ -166,7 +173,7 @@ fn dispatch_sync(ui: Ui, host_id: String, mutation_id: String, action: SyncActio
 #[cfg(not(target_arch = "wasm32"))]
 fn toggle_host_enabled(ui: Ui, host_id: String, next_enabled: bool) {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(backend) = crate::backend::get().filter(|b| b.has_host_registry()) {
+    if let Some(backend) = ui.backend().filter(|b| b.has_host_registry()) {
         ui.spawn(async move {
             let res = blocking(move || {
                 backend.set_host_enabled(&host_id, next_enabled)?;
@@ -193,7 +200,7 @@ fn toggle_host_enabled(ui: Ui, host_id: String, next_enabled: bool) {
 #[cfg(not(target_arch = "wasm32"))]
 fn remove_host_action(ui: Ui, host_id: String) {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(backend) = crate::backend::get().filter(|b| b.has_host_registry()) {
+    if let Some(backend) = ui.backend().filter(|b| b.has_host_registry()) {
         ui.spawn(async move {
             let res = blocking(move || {
                 backend.remove_host(&host_id)?;
@@ -1243,7 +1250,7 @@ pub(crate) fn theme_picker_sheet_body(ui: Ui, state: MobileState) -> impl IntoEl
                     }))
                     .on_press(move |_: &()| {
                         trigger_haptic(Haptic::Selection);
-                        if !crate::backend::is_connected() {
+                        if !ui.is_backend_connected() {
                             set_theme(&tid);
                             ui.utility.update(|v| {
                                 v["preferences"]["theme"] = json!(tid);
@@ -1304,8 +1311,11 @@ pub(crate) fn host_detail_page(ui: Ui, state: MobileState, host_id: String) -> i
                 .on_press(move |_: &()| state.pop()),
         )
         .child(mobile_title(title_fn).truncate().flex_1().min_w(px(0.)))
-        .child(view().w(px(56.)).flex_shrink_0());
+        .child(view().flex_row().items_center().flex_shrink_0().child(
+            mobile_header_reconnect_indicator(ui, state, Some(host_id.clone())),
+        ));
 
+    let hid_ios = host_id.clone();
     let mut page = nav_page()
         .key(format!("mobile-host:{host_id}"))
         .title(title_fn)
@@ -1315,7 +1325,13 @@ pub(crate) fn host_detail_page(ui: Ui, state: MobileState, host_id: String) -> i
         .hides_bottom_bar_when_pushed(true)
         .on_dismiss(move |_: &()| state.pop());
 
-    if !is_mobile_os() {
+    if is_ios() {
+        page = page.header_right_items(move || {
+            ios_header_reconnect_item(ui, state, Some(&hid_ios))
+                .into_iter()
+                .collect::<Vec<_>>()
+        });
+    } else if !is_mobile_os() {
         page = page.header(desktop_header);
     }
 
@@ -1407,7 +1423,7 @@ pub(crate) fn host_detail_page(ui: Ui, state: MobileState, host_id: String) -> i
 
                     let auth_label = if host.transport_label.eq_ignore_ascii_case("web") {
                         host.transport_label.clone()
-                    } else if is_tailscale_auto_host(&host.id) {
+                    } else if is_tailscale_auto_host(ui, &host.id) {
                         format!("{} · Tailscale WhoIs", host.transport_label)
                     } else {
                         format!("{} · Noise E2EE", host.transport_label)

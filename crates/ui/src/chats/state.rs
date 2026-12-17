@@ -252,6 +252,117 @@ impl QueuedChatMessage {
     }
 }
 
+pub const INPUT_HISTORY_CAP: usize = 100;
+
+/// Optimistic local state for a turn whose `chat.send`/`chat.steer` is in flight
+/// or whose server receipt returned `assistant_message_id` before `chat.delta` arrived.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PendingTurnState {
+    pub started_at_ms: u64,
+    pub request_key: String,
+    pub assistant_message_id: Option<String>,
+    pub baseline_sequence: u64,
+}
+
+/// Bounded, deterministic composer prompt history with live-draft stashing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InputHistory {
+    entries: VecDeque<String>,
+    cursor: Option<usize>,
+    stashed_draft: Option<String>,
+    last_applied: Option<String>,
+}
+
+impl InputHistory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn entries(&self) -> &VecDeque<String> {
+        &self.entries
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn is_browsing(&self) -> bool {
+        self.cursor.is_some()
+    }
+
+    pub fn cursor(&self) -> Option<usize> {
+        self.cursor
+    }
+
+    pub fn stashed_draft(&self) -> Option<&str> {
+        self.stashed_draft.as_deref()
+    }
+
+    pub fn push(&mut self, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.entries.back().map(String::as_str) != Some(trimmed) {
+            self.entries.push_back(trimmed.to_owned());
+            while self.entries.len() > INPUT_HISTORY_CAP {
+                self.entries.pop_front();
+            }
+        }
+        self.reset_cursor();
+    }
+
+    pub fn navigate_up(&mut self, current_draft: &str) -> Option<String> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let next_idx = match self.cursor {
+            None => {
+                self.stashed_draft = Some(current_draft.to_owned());
+                self.entries.len() - 1
+            }
+            Some(0) => return None,
+            Some(idx) => idx - 1,
+        };
+        self.cursor = Some(next_idx);
+        let value = self.entries.get(next_idx).cloned()?;
+        self.last_applied = Some(value.clone());
+        Some(value)
+    }
+
+    pub fn navigate_down(&mut self, _current_draft: &str) -> Option<String> {
+        let idx = self.cursor?;
+        if idx + 1 < self.entries.len() {
+            let next_idx = idx + 1;
+            self.cursor = Some(next_idx);
+            let value = self.entries.get(next_idx).cloned()?;
+            self.last_applied = Some(value.clone());
+            Some(value)
+        } else {
+            self.cursor = None;
+            let restored = self.stashed_draft.take().unwrap_or_default();
+            self.last_applied = None;
+            Some(restored)
+        }
+    }
+
+    pub fn reset_cursor(&mut self) {
+        self.cursor = None;
+        self.stashed_draft = None;
+        self.last_applied = None;
+    }
+
+    pub fn on_draft_changed(&mut self, draft: &str) {
+        if self.cursor.is_some() && self.last_applied.as_deref() != Some(draft) {
+            self.reset_cursor();
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ThreadMessagesState {
     pub messages: Vec<ChatMessage>,
@@ -338,6 +449,12 @@ pub struct State {
     pub images_by_thread: Signal<BTreeMap<String, Vec<ChatImageAttachment>>>,
     pub queued_messages: Signal<BTreeMap<String, Vec<QueuedChatMessage>>>,
     pub cancelled_threads: Signal<BTreeSet<String>>,
+    pub pending_turns: Signal<BTreeMap<String, PendingTurnState>>,
+    pub stopping_threads: Signal<BTreeSet<String>>,
+    pub queued_stop_threads: Signal<BTreeSet<String>>,
+    pub syncing_threads: Signal<BTreeSet<String>>,
+    pub offline_queued_messages: Signal<BTreeMap<String, BTreeSet<String>>>,
+    pub input_history: Stored<InputHistory>,
     pub creating_conversations: Signal<BTreeSet<String>>,
     pub pending_send_key: Signal<Option<String>>,
     pub resolution_keys: Stored<BTreeMap<(String, String), String>>,
@@ -366,6 +483,7 @@ pub struct State {
     pub bot_search_focus_handled: Stored<u64>,
     pub channel: super::channel_state::ChannelState,
     pending_thread_reloads: Stored<BTreeSet<String>>,
+    suppress_next_drain: Stored<BTreeSet<String>>,
     thread_lru: Stored<VecDeque<String>>,
     expanded_tools_lru: Stored<VecDeque<String>>,
     expanded_thinking_lru: Stored<VecDeque<String>>,
@@ -384,6 +502,12 @@ impl State {
             images_by_thread: signal(BTreeMap::new()),
             queued_messages: signal(BTreeMap::new()),
             cancelled_threads: signal(BTreeSet::new()),
+            pending_turns: signal(BTreeMap::new()),
+            stopping_threads: signal(BTreeSet::new()),
+            queued_stop_threads: signal(BTreeSet::new()),
+            syncing_threads: signal(BTreeSet::new()),
+            offline_queued_messages: signal(BTreeMap::new()),
+            input_history: stored(InputHistory::new()),
             creating_conversations: signal(BTreeSet::new()),
             pending_send_key: signal(None),
             resolution_keys: stored(BTreeMap::new()),
@@ -412,6 +536,7 @@ impl State {
             bot_search_focus_handled: stored(0),
             channel: super::channel_state::ChannelState::new(),
             pending_thread_reloads: stored(BTreeSet::new()),
+            suppress_next_drain: stored(BTreeSet::new()),
             thread_lru: stored(VecDeque::new()),
             expanded_tools_lru: stored(VecDeque::new()),
             expanded_thinking_lru: stored(VecDeque::new()),
@@ -2229,8 +2354,35 @@ fn open_thread_inner(ui: Ui, thread_id: String, fetch_messages: bool) {
     let Some(prev_tid) = ui.chats.selected_thread.try_get() else {
         return;
     };
-    let prev_draft = ui.chats.draft.try_get().unwrap_or_default();
     let selected = thread_id.clone();
+    let prev_draft = if prev_tid != selected {
+        let stashed = ui
+            .chats
+            .input_history
+            .try_with(|h| {
+                h.is_browsing()
+                    .then(|| h.stashed_draft().unwrap_or_default().to_owned())
+            })
+            .flatten();
+        reset_input_history_cursor(ui);
+        stashed.unwrap_or_else(|| ui.chats.draft.try_get().unwrap_or_default())
+    } else {
+        ui.chats.draft.try_get().unwrap_or_default()
+    };
+    // Synchronously hydrate from local/client read cache BEFORE switching `selected_thread`
+    // so the very first render of the target conversation shows cached messages at 0ms
+    // without flashing "Loading…".
+    if !selected.is_empty() {
+        hydrate_thread_from_cache(ui, &selected);
+    }
+    let was_fetching_before = ui
+        .chats
+        .threads
+        .with_untracked(|map| map.get(&selected).is_some_and(|st| st.loading))
+        || ui
+            .chats
+            .syncing_threads
+            .with_untracked(|s| s.contains(&selected));
     let scoped_project = ui
         .snapshot
         .with_untracked(|s| thread_scope_project_id(s, &selected));
@@ -2316,11 +2468,23 @@ fn open_thread_inner(ui: Ui, thread_id: String, fetch_messages: bool) {
     });
     touch_thread_lru(ui, &thread_id);
     if fetch_messages {
-        let already_initialized = ui
+        let is_fetching_now = ui
             .chats
             .threads
-            .with_untracked(|map| map.get(&thread_id).is_some_and(|st| st.initialized));
-        load_thread_messages(ui, thread_id, already_initialized);
+            .with_untracked(|map| map.get(&thread_id).is_some_and(|st| st.loading))
+            || ui
+                .chats
+                .syncing_threads
+                .with_untracked(|s| s.contains(&thread_id));
+        // If `init`'s reactive `selected_thread` effect already started the single fetch
+        // during `batch`, do not fire a second duplicate request or queue `pending_thread_reloads`.
+        if !(!was_fetching_before && is_fetching_now) {
+            let already_initialized = ui
+                .chats
+                .threads
+                .with_untracked(|map| map.get(&thread_id).is_some_and(|st| st.initialized));
+            load_thread_messages_inner(ui, thread_id, already_initialized, false);
+        }
     }
 }
 
@@ -2524,10 +2688,6 @@ pub fn create_conversation(ui: Ui, project_id: String) {
         return;
     }
     let target_host = conversation_scope_host(ui, &scope_key);
-    if let Some(err) = offline_remote_host_error(ui, &target_host) {
-        let _ = ui.operation_error.try_set(err);
-        return;
-    }
     let is_general = is_global_project(&scope_key);
     let rpc_project_id = if is_general {
         GLOBAL_PROJECT_ID.to_owned()
@@ -2605,6 +2765,7 @@ pub fn create_conversation(ui: Ui, project_id: String) {
         finish_creating_conversation(ui, &scope_key);
         match res {
             Ok(val) => {
+                let offline_queued = val["offline_queued"] == true;
                 let created = serde_json::from_value::<ChatThread>(val["thread"].clone()).ok();
                 let target_tid = created
                     .as_ref()
@@ -2662,6 +2823,10 @@ pub fn create_conversation(ui: Ui, project_id: String) {
                     open_thread_inner(ui, tid, false);
                     if let Some(n) = ui.chats.composer_focus.try_get() {
                         let _ = ui.chats.composer_focus.try_set(n.wrapping_add(1));
+                    }
+                } else if offline_queued {
+                    if ui.toast.with_untracked(String::is_empty) {
+                        ui.notify("Queued for reconnect");
                     }
                 } else if let Some(e) = ui.chats.epoch.try_get() {
                     let _ = ui.chats.epoch.try_set(e.wrapping_add(1));
@@ -2945,6 +3110,49 @@ pub fn update_conversation(
     });
 }
 
+fn clear_thread_local_state(ui: Ui, tid: &str) {
+    if let Some(mut map) = ui.chats.threads.try_get() {
+        map.remove(tid);
+        let _ = ui.chats.threads.try_set(map);
+    }
+    if let Some(mut map) = ui.chats.pending_turns.try_get() {
+        map.remove(tid);
+        let _ = ui.chats.pending_turns.try_set(map);
+    }
+    if let Some(mut set) = ui.chats.stopping_threads.try_get() {
+        set.remove(tid);
+        let _ = ui.chats.stopping_threads.try_set(set);
+    }
+    if let Some(mut set) = ui.chats.queued_stop_threads.try_get() {
+        set.remove(tid);
+        let _ = ui.chats.queued_stop_threads.try_set(set);
+    }
+    if let Some(mut set) = ui.chats.cancelled_threads.try_get() {
+        set.remove(tid);
+        let _ = ui.chats.cancelled_threads.try_set(set);
+    }
+    if let Some(mut set) = ui.chats.syncing_threads.try_get() {
+        set.remove(tid);
+        let _ = ui.chats.syncing_threads.try_set(set);
+    }
+    if let Some(mut map) = ui.chats.offline_queued_messages.try_get() {
+        map.remove(tid);
+        let _ = ui.chats.offline_queued_messages.try_set(map);
+    }
+    if let Some(mut map) = ui.chats.queued_messages.try_get() {
+        map.remove(tid);
+        let _ = ui.chats.queued_messages.try_set(map);
+    }
+    if let Some(mut map) = ui.chats.drafts_by_thread.try_get() {
+        map.remove(tid);
+        let _ = ui.chats.drafts_by_thread.try_set(map);
+    }
+    if let Some(mut map) = ui.chats.images_by_thread.try_get() {
+        map.remove(tid);
+        let _ = ui.chats.images_by_thread.try_set(map);
+    }
+}
+
 pub fn delete_conversation(ui: Ui, thread_id: String) {
     if thread_id.is_empty() || is_main_thread_id(&thread_id) {
         return;
@@ -2956,10 +3164,7 @@ pub fn delete_conversation(ui: Ui, thread_id: String) {
                 snap.chat_threads.retain(|t| t.id != tid);
                 let _ = ui.snapshot.try_set(snap);
             }
-            if let Some(mut map) = ui.chats.threads.try_get() {
-                map.remove(&tid);
-                let _ = ui.chats.threads.try_set(map);
-            }
+            clear_thread_local_state(ui, &tid);
             if ui.chats.selected_thread.try_get().as_deref() == Some(tid.as_str()) {
                 open_main(ui);
             }
@@ -2991,10 +3196,7 @@ pub fn delete_conversation(ui: Ui, thread_id: String) {
     let tid_cb = thread_id.clone();
     dispatch_complete(ui, "chat.thread.delete", params, move |res| match res {
         Ok(_) => {
-            if let Some(mut map) = ui.chats.threads.try_get() {
-                map.remove(&tid_cb);
-                let _ = ui.chats.threads.try_set(map);
-            }
+            clear_thread_local_state(ui, &tid_cb);
             ui.finish_in_flight(op_id, true, None);
             ui.notify("Conversation deleted");
         }
@@ -3049,10 +3251,15 @@ pub fn init(ui: Ui) {
         }
     });
 
-    // Keep per-thread draft map synchronized with the active thread's draft.
+    // Keep per-thread draft map synchronized with the active thread's draft,
+    // and reset composer input-history cursor whenever the user edits the draft manually.
     effect(move || {
         let tid = ui.chats.selected_thread.get();
         let text = ui.chats.draft.get();
+        let _ = ui
+            .chats
+            .input_history
+            .try_with(|h| h.on_draft_changed(&text));
         if tid.is_empty() {
             return;
         }
@@ -3071,10 +3278,41 @@ pub fn init(ui: Ui) {
         });
     });
 
+    // Reconcile `queued_stop_threads` once a host reconnects or the thread is no longer streaming.
+    effect(move || {
+        let _ = ui.host_connect_epochs.get();
+        let has_queued = ui.chats.queued_stop_threads.with(|s| !s.is_empty());
+        if !has_queued {
+            return;
+        }
+        let to_clear: Vec<String> = ui.chats.queued_stop_threads.with_untracked(|queued| {
+            ui.snapshot.with(|snap| {
+                queued
+                    .iter()
+                    .filter(|tid| {
+                        let host = snap.host_of(tid);
+                        let host_online = !snap.is_host_offline(host);
+                        let still_streaming = thread_is_streaming(snap, tid, &[]);
+                        host_online && !still_streaming
+                    })
+                    .cloned()
+                    .collect()
+            })
+        });
+        if !to_clear.is_empty() {
+            ui.chats.queued_stop_threads.update(|s| {
+                for tid in &to_clear {
+                    s.remove(tid);
+                }
+            });
+        }
+    });
+
     // Auto-drain FIFO queue when a streaming turn finishes naturally.
     let was_streaming: Stored<BTreeMap<String, bool>> = stored(BTreeMap::new());
     let active_stream_state = computed(move || {
         let tid = ui.chats.selected_thread.get();
+        let pending_turn = ui.chats.pending_turns.with(|m| m.contains_key(&tid));
         let msg_streaming = ui.chats.threads.with(|m| {
             m.get(&tid).is_some_and(|st| {
                 st.messages
@@ -3082,7 +3320,9 @@ pub fn init(ui: Ui) {
                     .any(|msg| msg.status == ChatMessageStatus::Streaming)
             })
         });
-        let streaming = msg_streaming || ui.snapshot.with(|s| thread_is_streaming(s, &tid, &[]));
+        let streaming = pending_turn
+            || msg_streaming
+            || ui.snapshot.with(|s| thread_is_streaming(s, &tid, &[]));
         (tid, streaming)
     });
     effect(move || {
@@ -3096,6 +3336,14 @@ pub fn init(ui: Ui) {
             prev
         });
         if prev && !now_streaming {
+            let suppressed = ui
+                .chats
+                .suppress_next_drain
+                .try_with(|s| s.remove(&tid))
+                .unwrap_or(false);
+            if suppressed {
+                return;
+            }
             let was_cancelled = ui
                 .chats
                 .cancelled_threads
@@ -3142,11 +3390,13 @@ pub fn init(ui: Ui) {
         let ready = ui.snapshot_ready.get();
         (on_chats, tid, epoch, ready)
     });
+    let last_chat_epoch = stored(ui.chats.epoch.get_untracked());
     effect(move || {
-        let (on_chats, tid, _, ready) = selected.get();
+        let (on_chats, tid, epoch, ready) = selected.get();
         if !on_chats || !ready {
             return;
         }
+        let epoch_bumped = last_chat_epoch.replace(epoch) != epoch;
         let thread_valid = !tid.is_empty()
             && ui.snapshot.with_untracked(|s| {
                 s.chat_threads.iter().any(|t| t.id == tid) || card_for_thread(s, &tid).is_some()
@@ -3161,7 +3411,7 @@ pub fn init(ui: Ui) {
             tid
         };
         if !resolved_tid.is_empty() {
-            load_thread_messages(ui, resolved_tid, true);
+            load_thread_messages_inner(ui, resolved_tid, true, epoch_bumped);
         }
         let loaded = ui
             .chats
@@ -3174,7 +3424,7 @@ pub fn init(ui: Ui) {
 
     // Listen for `bot_commands` push events so the active Bot's slash command list
     // refreshes live whenever an ACP session advertises updated commands/skills.
-    if let Some(mut events_rx) = crate::backend::subscribe() {
+    if let Some(mut events_rx) = ui.subscribe_backend() {
         ui.spawn(async move {
             while let Some(first) = events_rx.recv().await {
                 let mut batch = vec![first];
@@ -3304,13 +3554,17 @@ fn touch_thread_lru(ui: Ui, thread_id: &str) {
     });
 }
 
+fn is_placeholder_message(msg: &ChatMessage) -> bool {
+    msg.id.starts_with("optimistic:") || msg.sequence == u64::MAX
+}
+
 fn trim_thread_messages(entry: &mut ThreadMessagesState) {
     if entry.messages.len() <= DESKTOP_CHAT_CACHE_MAX_MESSAGES_PER_THREAD {
         return;
     }
     let mut excess = entry.messages.len() - DESKTOP_CHAT_CACHE_MAX_MESSAGES_PER_THREAD;
     entry.messages.retain(|m| {
-        if excess > 0 && !m.id.starts_with("optimistic:") {
+        if excess > 0 && !is_placeholder_message(m) {
             excess -= 1;
             false
         } else {
@@ -3333,6 +3587,7 @@ pub(crate) fn evict_chat_thread_cache_lru(ui: Ui) {
     if !needs_work {
         return;
     }
+    let syncing_snapshot = ui.chats.syncing_threads.get_untracked();
     ui.chats.threads.update(|map| {
         for entry in map.values_mut() {
             trim_thread_messages(entry);
@@ -3340,8 +3595,9 @@ pub(crate) fn evict_chat_thread_cache_lru(ui: Ui) {
         while map.len() > DESKTOP_CHAT_CACHE_MAX_THREADS {
             let can_evict = |id: &str| {
                 id != selected_tid.as_str()
+                    && !syncing_snapshot.contains(id)
                     && map.get(id).is_some_and(|st| {
-                        !st.loading && !st.messages.iter().any(|m| m.id.starts_with("optimistic:"))
+                        !st.loading && !st.messages.iter().any(is_placeholder_message)
                     })
             };
             let mut victim: Option<String> = None;
@@ -3367,6 +3623,54 @@ pub(crate) fn evict_chat_thread_cache_lru(ui: Ui) {
     });
 }
 
+/// Resolve the canonical UI thread key for an incoming `ChatDelta` event from `host_id`.
+///
+/// Prefers `<host_id>::<tid>` when that qualified key exists in `snapshot.chat_threads`,
+/// `snapshot.entity_hosts`, `cached_threads`, or `selected_thread` (collision case such as
+/// `thread:bot:main`). Otherwise matches the unqualified `tid` when it belongs to `host_id`
+/// or is present in `cached_threads` / `selected_thread` for a non-local thread.
+pub fn resolve_chat_delta_thread_key(
+    snapshot: &Snapshot,
+    cached_threads: &BTreeMap<String, ThreadMessagesState>,
+    selected_thread: &str,
+    host_id: &str,
+    thread_id: &str,
+) -> String {
+    let tid = thread_id.trim();
+    if tid.is_empty()
+        || host_id.is_empty()
+        || host_id == "local"
+        || canban_types::split_qualified_host_id(tid).is_some()
+    {
+        return tid.to_owned();
+    }
+    let qualified = canban_types::qualify_host_id(host_id, tid);
+    let has_qualified = selected_thread == qualified
+        || cached_threads.contains_key(&qualified)
+        || snapshot.chat_threads.iter().any(|t| t.id == qualified)
+        || snapshot.entity_hosts.contains_key(&qualified);
+    if has_qualified {
+        return qualified;
+    }
+    let unqualified_in_snapshot = snapshot.chat_threads.iter().any(|t| t.id == tid);
+    let has_unqualified_for_host = if unqualified_in_snapshot {
+        snapshot.host_of(tid) == host_id
+    } else {
+        snapshot.entity_hosts.get(tid).map(String::as_str) == Some(host_id)
+            || ((selected_thread == tid || cached_threads.contains_key(tid))
+                && !snapshot.entity_hosts.contains_key(tid)
+                && !is_main_thread_id(tid))
+    };
+    if has_unqualified_for_host {
+        return tid.to_owned();
+    }
+    if unqualified_in_snapshot || is_main_thread_id(tid) {
+        qualified
+    } else {
+        tid.to_owned()
+    }
+}
+
 pub fn apply_chat_delta_event(
     ui: Ui,
     host_id: &str,
@@ -3378,16 +3682,13 @@ pub fn apply_chat_delta_event(
     if tid.is_empty() {
         return;
     }
-    let qualified_tid = if !host_id.is_empty()
-        && host_id != "local"
-        && canban_types::split_qualified_host_id(tid).is_none()
-    {
-        canban_types::qualify_host_id(host_id, tid)
-    } else {
-        tid.to_owned()
-    };
-
     let selected_tid = ui.chats.selected_thread.try_get().unwrap_or_default();
+    let qualified_tid = ui.snapshot.with_untracked(|snap| {
+        ui.chats.threads.with_untracked(|cached| {
+            resolve_chat_delta_thread_key(snap, cached, &selected_tid, host_id, tid)
+        })
+    });
+
     let on_chats = ui.page.try_get().as_deref() == Some("chats");
     let is_selected = selected_tid == qualified_tid;
 
@@ -3400,7 +3701,7 @@ pub fn apply_chat_delta_event(
         });
     let Some(delta_patch) = parsed_patch else {
         if is_selected {
-            load_thread_messages(ui, qualified_tid, true);
+            load_thread_messages_inner(ui, qualified_tid, true, true);
         }
         return;
     };
@@ -3409,19 +3710,46 @@ pub fn apply_chat_delta_event(
         return;
     }
 
+    let (delta_clears_pending, delta_clears_stop) = match &delta_patch {
+        ChatDeltaPatch::FullMessage { message } => (
+            message.sender_kind != ChatSenderKind::User,
+            message.sender_kind != ChatSenderKind::User
+                && message.status != ChatMessageStatus::Streaming,
+        ),
+        // Incremental delta (`AppendText` / `AppendThinking` / `UpsertPart`) applies to
+        // an active assistant message, so streaming message state now carries the turn.
+        _ => (true, false),
+    };
+
     let is_initialized = ui
         .chats
         .threads
         .with_untracked(|map| map.get(&qualified_tid).is_some_and(|st| st.initialized));
     if !is_initialized {
+        if delta_clears_pending {
+            ui.chats.pending_turns.update(|m| {
+                m.remove(&qualified_tid);
+            });
+        }
+        if delta_clears_stop {
+            ui.chats.stopping_threads.update(|s| {
+                s.remove(&qualified_tid);
+            });
+            ui.chats.queued_stop_threads.update(|s| {
+                s.remove(&qualified_tid);
+            });
+        }
         if is_selected {
-            load_thread_messages(ui, qualified_tid, true);
+            load_thread_messages_inner(ui, qualified_tid, true, true);
         }
         return;
     }
 
     let mut needs_fallback = false;
     let mut mark_read_seq = None;
+    let mut clear_pending_turn = false;
+    let mut clear_stop_intent = false;
+    let mut confirmed_request_keys: Vec<String> = Vec::new();
     ui.chats.threads.update(|map| {
         if let Some(entry) = map.get_mut(&qualified_tid) {
             let prev_highwater = entry.highwater_sequence;
@@ -3429,15 +3757,26 @@ pub fn apply_chat_delta_event(
             let mut has_sequence_gap = false;
             if let ChatDeltaPatch::FullMessage { ref message } = delta_patch {
                 if let Some(key) = message.client_request_key.as_deref() {
+                    confirmed_request_keys.push(key.to_owned());
                     entry.messages.retain(|m| {
                         !(m.id.starts_with("optimistic:")
                             && m.client_request_key.as_deref() == Some(key))
                     });
                 }
+                if message.sender_kind != ChatSenderKind::User {
+                    clear_pending_turn = true;
+                    if message.status != ChatMessageStatus::Streaming {
+                        clear_stop_intent = true;
+                    }
+                }
                 if prev_highwater > 0 && message.sequence > prev_highwater.saturating_add(1) {
                     has_sequence_gap = true;
                     needs_fallback = true;
                 }
+            } else {
+                // Incremental delta (`AppendText` / `AppendThinking` / `UpsertPart`) applies to
+                // an active assistant message, so `msg_streaming` now carries streaming state.
+                clear_pending_turn = true;
             }
             if delta_patch.apply_to(&mut entry.messages) {
                 if matches!(delta_patch, ChatDeltaPatch::FullMessage { .. }) {
@@ -3451,16 +3790,16 @@ pub fn apply_chat_delta_event(
                     if !is_selected {
                         // Drop the partial tail past the gap and mark uninitialized so
                         // opening this cached thread later fetches the missing gap cleanly.
-                        entry.messages.retain(|m| {
-                            m.id.starts_with("optimistic:") || m.sequence <= prev_highwater
-                        });
+                        entry
+                            .messages
+                            .retain(|m| is_placeholder_message(m) || m.sequence <= prev_highwater);
                         entry.initialized = false;
                     }
                 } else {
                     entry.highwater_sequence = entry
                         .messages
                         .iter()
-                        .filter(|m| !m.id.starts_with("optimistic:"))
+                        .filter(|m| !is_placeholder_message(m))
                         .map(|m| m.sequence)
                         .max()
                         .unwrap_or(entry.highwater_sequence);
@@ -3478,6 +3817,32 @@ pub fn apply_chat_delta_event(
             }
         }
     });
+    if clear_pending_turn {
+        ui.chats.pending_turns.update(|m| {
+            m.remove(&qualified_tid);
+        });
+    }
+    if clear_stop_intent {
+        ui.chats.stopping_threads.update(|s| {
+            s.remove(&qualified_tid);
+        });
+        ui.chats.queued_stop_threads.update(|s| {
+            s.remove(&qualified_tid);
+        });
+    }
+    if !confirmed_request_keys.is_empty() {
+        ui.chats.offline_queued_messages.update(|m| {
+            if let Some(set) = m.get_mut(&qualified_tid) {
+                for key in &confirmed_request_keys {
+                    set.remove(key);
+                    set.remove(&format!("optimistic:{key}"));
+                }
+                if set.is_empty() {
+                    m.remove(&qualified_tid);
+                }
+            }
+        });
+    }
     touch_thread_lru(ui, &qualified_tid);
     evict_chat_thread_cache_lru(ui);
 
@@ -3485,40 +3850,172 @@ pub fn apply_chat_delta_event(
         mark_thread_read(ui, qualified_tid.clone(), seq);
     }
     if needs_fallback && is_selected {
-        load_thread_messages(ui, qualified_tid, true);
+        load_thread_messages_inner(ui, qualified_tid, true, true);
     }
 }
 
+/// Synchronously hydrate `ui.chats.threads[thread_id]` from `ui.cached_read("chat.messages.list", ...)`
+/// when the in-memory thread entry is cold/uninitialized. Returns `true` if the thread is now initialized.
+pub fn hydrate_thread_from_cache(ui: Ui, thread_id: &str) -> bool {
+    if thread_id.is_empty() {
+        return false;
+    }
+    let already_initialized = ui
+        .chats
+        .threads
+        .with_untracked(|map| map.get(thread_id).is_some_and(|st| st.initialized));
+    if already_initialized {
+        return true;
+    }
+    let mut params = json!({
+        "thread_id": thread_id,
+        "limit": 100,
+    });
+    if let Some(host_id) = remote_host_for_thread(ui, thread_id) {
+        params["host_id"] = json!(host_id);
+    }
+    let Some(val) = ui.cached_read("chat.messages.list", &params) else {
+        return false;
+    };
+    let Ok(cached_messages) = serde_json::from_value::<Vec<ChatMessage>>(val["messages"].clone())
+    else {
+        return false;
+    };
+    let tid = thread_id.to_owned();
+    ui.chats.threads.update(|map| {
+        let entry = map.entry(tid.clone()).or_default();
+        if entry.initialized {
+            return;
+        }
+        let pending_optimistic: Vec<ChatMessage> = entry
+            .messages
+            .iter()
+            .filter(|m| is_placeholder_message(m))
+            .cloned()
+            .collect();
+        entry.messages = cached_messages;
+        entry.messages.sort_by_key(|m| m.sequence);
+        for opt in pending_optimistic {
+            let matched = opt.client_request_key.as_deref().is_some_and(|key| {
+                entry.messages.iter().any(|m| {
+                    !is_placeholder_message(m) && m.client_request_key.as_deref() == Some(key)
+                })
+            });
+            if !matched && !entry.messages.iter().any(|m| m.id == opt.id) {
+                entry.messages.push(opt);
+            }
+        }
+        entry.highwater_sequence = entry
+            .messages
+            .iter()
+            .filter(|m| !is_placeholder_message(m))
+            .map(|m| m.sequence)
+            .max()
+            .unwrap_or(entry.highwater_sequence);
+        entry.loading = false;
+        entry.initialized = true;
+        entry.error.clear();
+        trim_thread_messages(entry);
+    });
+    touch_thread_lru(ui, thread_id);
+    evict_chat_thread_cache_lru(ui);
+    true
+}
+
+/// Pure predicate deciding whether a background `chat.messages.list` fetch can be skipped
+/// because the cached thread state is already caught up with `snapshot.chat_threads`.
+pub fn should_skip_thread_fetch(
+    snapshot: &Snapshot,
+    thread_id: &str,
+    entry: &ThreadMessagesState,
+    pending_turn: bool,
+    force_reload: bool,
+) -> bool {
+    if force_reload || !entry.initialized || pending_turn {
+        return false;
+    }
+    if thread_is_streaming(snapshot, thread_id, &entry.messages) {
+        return false;
+    }
+    snapshot
+        .chat_threads
+        .iter()
+        .find(|t| t.id == thread_id)
+        .is_some_and(|summary| entry.highwater_sequence >= summary.last_sequence)
+}
+
 pub fn load_thread_messages(ui: Ui, thread_id: String, incremental: bool) {
+    load_thread_messages_inner(ui, thread_id, incremental, !incremental);
+}
+
+fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, force_reload: bool) {
     if !ui.has_rpc_dispatcher() {
         return;
     }
-    let already_loading = ui
+    // Hydrate from synchronous client read cache first so cold/evicted threads render at 0ms.
+    hydrate_thread_from_cache(ui, &thread_id);
+
+    let already_fetching = ui
         .chats
         .threads
-        .with_untracked(|map| map.get(&thread_id).is_some_and(|st| st.loading));
-    if already_loading {
+        .with_untracked(|map| map.get(&thread_id).is_some_and(|st| st.loading))
+        || ui
+            .chats
+            .syncing_threads
+            .with_untracked(|s| s.contains(&thread_id));
+    if already_fetching {
         ui.chats.pending_thread_reloads.with(|set| {
             set.insert(thread_id);
         });
         return;
     }
+
+    let pending_turn = ui
+        .chats
+        .pending_turns
+        .with_untracked(|m| m.contains_key(&thread_id));
+    let skip_fetch = ui.chats.threads.with_untracked(|map| {
+        map.get(&thread_id).is_some_and(|entry| {
+            ui.snapshot.with_untracked(|snap| {
+                should_skip_thread_fetch(snap, &thread_id, entry, pending_turn, force_reload)
+            })
+        })
+    });
+    if skip_fetch {
+        let highwater = ui.chats.threads.with_untracked(|map| {
+            map.get(&thread_id)
+                .map(|st| st.highwater_sequence)
+                .unwrap_or(0)
+        });
+        if highwater > 0 {
+            mark_thread_read(ui, thread_id, highwater);
+        }
+        return;
+    }
+
     ui.chats.pending_thread_reloads.with(|set| {
         set.remove(&thread_id);
     });
-    let after_seq = if incremental {
-        ui.chats.threads.with_untracked(|map| {
-            map.get(&thread_id)
-                .filter(|st| st.initialized && st.highwater_sequence > 0)
-                .map(|st| st.highwater_sequence)
-        })
-    } else {
-        None
-    };
+    let (after_seq, was_initialized) = ui.chats.threads.with_untracked(|map| {
+        let st = map.get(&thread_id);
+        let init = st.is_some_and(|s| s.initialized);
+        let after = if incremental {
+            st.filter(|s| s.initialized && s.highwater_sequence > 0)
+                .map(|s| s.highwater_sequence)
+        } else {
+            None
+        };
+        (after, init)
+    });
 
+    if was_initialized {
+        ui.chats.syncing_threads.update(|s| {
+            s.insert(thread_id.clone());
+        });
+    }
     ui.chats.threads.update(|map| {
         let entry = map.entry(thread_id.clone()).or_default();
-        entry.loading = true;
+        entry.loading = !was_initialized;
         entry.error.clear();
     });
 
@@ -3543,18 +4040,46 @@ pub fn load_thread_messages(ui: Ui, thread_id: String, incremental: bool) {
                 let incoming: Vec<ChatMessage> =
                     serde_json::from_value(val["messages"].clone()).unwrap_or_default();
                 let mut latest_seq = 0u64;
+                let mut confirmed_keys: Vec<String> = Vec::new();
+                let mut saw_real_assistant = false;
                 let alive = if ui.chats.epoch.try_get().is_some() {
+                    let pending_turn = ui
+                        .chats
+                        .pending_turns
+                        .with_untracked(|m| m.get(&tid_cb).cloned());
+                    ui.chats.syncing_threads.update(|s| {
+                        s.remove(&tid_cb);
+                    });
                     ui.chats.threads.update(|map| {
                         let entry = map.entry(tid_cb.clone()).or_default();
+                        let prev_highwater = entry.highwater_sequence;
                         entry.loading = false;
                         entry.initialized = true;
                         entry.error.clear();
                         let pending_optimistic: Vec<ChatMessage> = entry
                             .messages
                             .iter()
-                            .filter(|m| m.id.starts_with("optimistic:"))
+                            .filter(|m| is_placeholder_message(m))
                             .cloned()
                             .collect();
+                        for msg in &incoming {
+                            if let Some(key) = msg.client_request_key.as_deref() {
+                                confirmed_keys.push(key.to_owned());
+                            }
+                            if msg.sender_kind != ChatSenderKind::User
+                                && let Some(ref pending) = pending_turn
+                            {
+                                let matches_assistant_id = pending
+                                    .assistant_message_id
+                                    .as_deref()
+                                    .is_some_and(|aid| msg.id == aid);
+                                let strictly_newer = !is_placeholder_message(msg)
+                                    && msg.sequence > prev_highwater.max(pending.baseline_sequence);
+                                if matches_assistant_id || strictly_newer {
+                                    saw_real_assistant = true;
+                                }
+                            }
+                        }
                         if after_seq.is_none() {
                             entry.messages = incoming;
                         } else {
@@ -3576,26 +4101,52 @@ pub fn load_thread_messages(ui: Ui, thread_id: String, incremental: bool) {
                             entry.messages.sort_by_key(|m| m.sequence);
                         }
                         for opt in pending_optimistic {
-                            let matched = opt.client_request_key.as_deref().is_some_and(|key| {
-                                entry.messages.iter().any(|m| {
-                                    !m.id.starts_with("optimistic:")
-                                        && m.client_request_key.as_deref() == Some(key)
-                                })
-                            });
-                            if !matched && !entry.messages.iter().any(|m| m.id == opt.id) {
+                            let matched_by_id = entry
+                                .messages
+                                .iter()
+                                .any(|m| !is_placeholder_message(m) && m.id == opt.id);
+                            let matched_by_key =
+                                opt.client_request_key.as_deref().is_some_and(|key| {
+                                    entry.messages.iter().any(|m| {
+                                        !is_placeholder_message(m)
+                                            && m.client_request_key.as_deref() == Some(key)
+                                    })
+                                });
+                            if !matched_by_id
+                                && !matched_by_key
+                                && !entry.messages.iter().any(|m| m.id == opt.id)
+                            {
                                 entry.messages.push(opt);
                             }
                         }
                         entry.highwater_sequence = entry
                             .messages
                             .iter()
-                            .filter(|m| !m.id.starts_with("optimistic:"))
+                            .filter(|m| !is_placeholder_message(m))
                             .map(|m| m.sequence)
                             .max()
                             .unwrap_or(entry.highwater_sequence);
                         trim_thread_messages(entry);
                         latest_seq = settled_highwater_sequence(&entry.messages);
                     });
+                    if saw_real_assistant {
+                        ui.chats.pending_turns.update(|m| {
+                            m.remove(&tid_cb);
+                        });
+                    }
+                    if !confirmed_keys.is_empty() {
+                        ui.chats.offline_queued_messages.update(|m| {
+                            if let Some(set) = m.get_mut(&tid_cb) {
+                                for key in &confirmed_keys {
+                                    set.remove(key);
+                                    set.remove(&format!("optimistic:{key}"));
+                                }
+                                if set.is_empty() {
+                                    m.remove(&tid_cb);
+                                }
+                            }
+                        });
+                    }
                     touch_thread_lru(ui, &tid_cb);
                     evict_chat_thread_cache_lru(ui);
                     true
@@ -3611,10 +4162,16 @@ pub fn load_thread_messages(ui: Ui, thread_id: String, incremental: bool) {
             }
             Err(err) => {
                 if ui.chats.epoch.try_get().is_some() {
+                    ui.chats.syncing_threads.update(|s| {
+                        s.remove(&tid_cb);
+                    });
                     ui.chats.threads.update(|map| {
                         let entry = map.entry(tid_cb.clone()).or_default();
                         entry.loading = false;
-                        entry.error = err.to_string();
+                        // Keep showing cached messages cleanly when offline or refresh fails.
+                        if !entry.initialized || entry.messages.is_empty() {
+                            entry.error = err.to_string();
+                        }
                     });
                     true
                 } else {
@@ -3628,7 +4185,7 @@ pub fn load_thread_messages(ui: Ui, thread_id: String, incremental: bool) {
                 .pending_thread_reloads
                 .with(|set| set.remove(&tid_cb));
             if needs_reload {
-                load_thread_messages(ui, tid_cb, true);
+                load_thread_messages_inner(ui, tid_cb, true, true);
             }
         }
     });
@@ -3660,14 +4217,13 @@ fn mark_thread_read(ui: Ui, thread_id: String, sequence: u64) {
         return;
     }
     let op_id = ui.begin_in_flight(thread_id.clone(), InFlightMutationKind::ThreadMarkRead);
-    dispatch_complete(
-        ui,
-        "chat.mark_read",
-        json!({ "thread_id": thread_id, "sequence": sequence }),
-        move |res| {
-            ui.finish_in_flight(op_id, res.is_ok(), None);
-        },
-    );
+    let mut params = json!({ "thread_id": thread_id, "sequence": sequence });
+    if let Some(host_id) = remote_host_for_thread(ui, &thread_id) {
+        params["host_id"] = json!(host_id);
+    }
+    dispatch_complete_concurrent(ui, "chat.mark_read", params, move |res| {
+        ui.finish_in_flight(op_id, res.is_ok(), None);
+    });
 }
 
 fn current_thread_images(ui: Ui, thread_id: &str) -> Vec<ChatImageAttachment> {
@@ -3704,13 +4260,19 @@ pub fn selected_bot_is_enabled(ui: Ui) -> bool {
         .unwrap_or(true)
 }
 
-pub fn is_selected_thread_streaming(ui: Ui) -> bool {
-    let tid = ui.chats.selected_thread.get_untracked();
-    if tid.is_empty() {
+pub fn thread_is_streaming_in_ui(ui: Ui, thread_id: &str) -> bool {
+    if thread_id.is_empty() {
         return false;
     }
+    let pending_turn = ui
+        .chats
+        .pending_turns
+        .with_untracked(|m| m.contains_key(thread_id));
+    if pending_turn {
+        return true;
+    }
     let msg_streaming = ui.chats.threads.with_untracked(|m| {
-        m.get(&tid).is_some_and(|st| {
+        m.get(thread_id).is_some_and(|st| {
             st.messages
                 .iter()
                 .any(|msg| msg.status == ChatMessageStatus::Streaming)
@@ -3719,7 +4281,89 @@ pub fn is_selected_thread_streaming(ui: Ui) -> bool {
     msg_streaming
         || ui
             .snapshot
-            .with_untracked(|s| thread_is_streaming(s, &tid, &[]))
+            .with_untracked(|s| thread_is_streaming(s, thread_id, &[]))
+}
+
+pub fn is_selected_thread_streaming(ui: Ui) -> bool {
+    let tid = ui.chats.selected_thread.get_untracked();
+    thread_is_streaming_in_ui(ui, &tid)
+}
+
+pub fn is_message_offline_queued(ui: Ui, thread_id: &str, msg: &ChatMessage) -> bool {
+    ui.chats.offline_queued_messages.with(|m| {
+        m.get(thread_id).is_some_and(|set| {
+            set.contains(&msg.id)
+                || msg
+                    .client_request_key
+                    .as_deref()
+                    .is_some_and(|k| set.contains(k))
+        })
+    })
+}
+
+pub fn caret_on_first_line(text: &str, line: u32) -> bool {
+    line == 0 || !text.contains('\n')
+}
+
+pub fn caret_on_last_line(text: &str, line: u32) -> bool {
+    let last_line = text.bytes().filter(|&b| b == b'\n').count() as u32;
+    line >= last_line
+}
+
+pub fn push_input_history(ui: Ui, text: &str) {
+    let _ = ui.chats.input_history.try_with(|h| h.push(text));
+}
+
+pub fn reset_input_history_cursor(ui: Ui) {
+    let _ = ui.chats.input_history.try_with(InputHistory::reset_cursor);
+}
+
+pub fn is_browsing_input_history(ui: Ui) -> bool {
+    ui.chats
+        .input_history
+        .try_with(|h| h.is_browsing())
+        .unwrap_or(false)
+}
+
+/// Handle composer `Up` navigation:
+/// 1. When not browsing history and the composer is empty while a FIFO queue exists,
+///    pops the queued head back into the composer (preserving existing queued-edit UX).
+/// 2. Otherwise navigates to the previous submitted prompt in `InputHistory`, stashing
+///    the user's live draft on first entry.
+pub fn composer_history_up(ui: Ui) -> Option<String> {
+    let tid = ui.chats.selected_thread.get_untracked();
+    let current_draft = ui.chats.draft.get_untracked();
+    let browsing = is_browsing_input_history(ui);
+    if !browsing && current_draft.is_empty() && !tid.is_empty() {
+        let has_queue = ui
+            .chats
+            .queued_messages
+            .with_untracked(|q| q.get(&tid).is_some_and(|items| !items.is_empty()));
+        if has_queue {
+            edit_queued_head(ui, tid);
+            return Some(ui.chats.draft.get_untracked());
+        }
+    }
+    let next = ui
+        .chats
+        .input_history
+        .try_with(|h| h.navigate_up(&current_draft))
+        .flatten()?;
+    ui.chats.draft.set(next.clone());
+    Some(next)
+}
+
+/// Handle composer `Down` navigation through `InputHistory`, restoring the stashed live draft
+/// when stepping past the newest entry.
+pub fn composer_history_down(ui: Ui) -> Option<String> {
+    let current_draft = ui.chats.draft.get_untracked();
+    let next = ui
+        .chats
+        .input_history
+        .try_with(|h| h.navigate_down(&current_draft))
+        .flatten()?;
+    ui.chats.draft.set(next.clone());
+    Some(next)
 }
 
 /// Exact `Cmd+Enter` shortcut semantics:
@@ -3794,6 +4438,7 @@ pub fn enqueue_current(ui: Ui) {
         return;
     }
     let now_ms = ui.now_ms();
+    push_input_history(ui, &trimmed);
     let qid = ui.chats.next_request_key("queue", now_ms);
     let item = QueuedChatMessage {
         id: qid,
@@ -3969,6 +4614,9 @@ fn send_payload_with_queue_restore(
     if thread_id.is_empty() || (text.trim().is_empty() && images.is_empty()) {
         return;
     }
+    if clear_composer || restore_queue.is_empty() {
+        push_input_history(ui, &text);
+    }
     let now_ms = ui.now_ms();
     let req_key = if clear_composer && method == "chat.send" {
         ui.chats
@@ -4051,6 +4699,9 @@ fn send_payload_with_queue_restore(
         "text": text,
         "client_request_key": req_key,
     });
+    if let Some(host_id) = remote_host_for_thread(ui, &thread_id) {
+        params["host_id"] = json!(host_id);
+    }
     if let Some(pid) = profile_id {
         params["profile_id"] = json!(pid);
     }
@@ -4062,11 +4713,27 @@ fn send_payload_with_queue_restore(
         params["images"] = Value::Array(encoded);
     }
 
+    let trigger_turn = params
+        .get("trigger_turn")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
     ui.chats.cancelled_threads.update(|s| {
         s.remove(&thread_id);
     });
+    ui.chats.stopping_threads.update(|s| {
+        s.remove(&thread_id);
+    });
+    ui.chats.queued_stop_threads.update(|s| {
+        s.remove(&thread_id);
+    });
+    let _ = ui
+        .chats
+        .suppress_next_drain
+        .try_with(|s| s.remove(&thread_id));
 
-    // 0ms optimistic pending user message bubble + immediate composer clear.
+    // 0ms optimistic pending user message bubble + immediate pending-turn streaming state
+    // so Composer switches to Stop + Queue immediately and rapid Enter routes to queue.
     let opt_id = format!("optimistic:{req_key}");
     let mut opt_parts = Vec::new();
     if !text.trim().is_empty() {
@@ -4097,6 +4764,29 @@ fn send_payload_with_queue_restore(
         created_at: now_ms,
         updated_at: now_ms,
     };
+    if trigger_turn {
+        let cached_highwater = ui
+            .chats
+            .threads
+            .with_untracked(|map| map.get(&thread_id).map_or(0, |st| st.highwater_sequence));
+        let snap_seq = ui.snapshot.with_untracked(|s| {
+            s.chat_threads
+                .iter()
+                .find(|t| t.id == thread_id)
+                .map_or(0, |t| t.last_sequence)
+        });
+        ui.chats.pending_turns.update(|m| {
+            m.insert(
+                thread_id.clone(),
+                PendingTurnState {
+                    started_at_ms: now_ms,
+                    request_key: req_key.clone(),
+                    assistant_message_id: None,
+                    baseline_sequence: cached_highwater.max(snap_seq),
+                },
+            );
+        });
+    }
     ui.chats.threads.update(|map| {
         let entry = map.entry(thread_id.clone()).or_default();
         if !entry.messages.iter().any(|m| m.id == opt_msg.id) {
@@ -4121,17 +4811,75 @@ fn send_payload_with_queue_restore(
     let tid_cb = thread_id.clone();
     let opt_id_cb = opt_id;
     let req_key_cb = req_key;
-    dispatch_complete(ui, method, params, move |res| match res {
+    let bot_sender_id = ui
+        .snapshot
+        .with_untracked(|s| bot_for_thread(s, &thread_id).map(|b| b.id))
+        .unwrap_or_else(|| MAIN_BOT_ID.to_owned());
+    dispatch_complete_concurrent(ui, method, params, move |res| match res {
         Ok(val) => {
-            let mut hydrated = false;
-            if ui.chats.epoch.try_get().is_some() {
-                ui.chats.threads.update(|map| {
-                    let entry = map.entry(tid_cb.clone()).or_default();
-                    entry.messages.retain(|m| {
-                        m.id != opt_id_cb
-                            && m.client_request_key.as_deref() != Some(req_key_cb.as_str())
+            let offline_queued = val["offline_queued"] == true;
+            if offline_queued {
+                // Offline-queued send: do not show fake streaming and never delete the user bubble.
+                let _ = ui.chats.suppress_next_drain.try_with(|s| {
+                    s.insert(tid_cb.clone());
+                });
+                if ui.chats.epoch.try_get().is_some() {
+                    ui.chats.pending_turns.update(|m| {
+                        if m.get(&tid_cb).is_some_and(|p| p.request_key == req_key_cb) {
+                            m.remove(&tid_cb);
+                        }
                     });
                     if let Ok(msg) = serde_json::from_value::<ChatMessage>(val["message"].clone()) {
+                        let msg_id = msg.id.clone();
+                        ui.chats.threads.update(|map| {
+                            let entry = map.entry(tid_cb.clone()).or_default();
+                            entry.messages.retain(|m| m.id != opt_id_cb);
+                            if !entry.messages.iter().any(|m| m.id == msg.id) {
+                                entry.messages.push(msg);
+                            }
+                            entry.initialized = true;
+                            trim_thread_messages(entry);
+                        });
+                        ui.chats.offline_queued_messages.update(|m| {
+                            let set = m.entry(tid_cb.clone()).or_default();
+                            set.insert(msg_id);
+                            set.insert(req_key_cb.clone());
+                        });
+                    } else {
+                        ui.chats.offline_queued_messages.update(|m| {
+                            let set = m.entry(tid_cb.clone()).or_default();
+                            set.insert(opt_id_cb.clone());
+                            set.insert(req_key_cb.clone());
+                        });
+                    }
+                    touch_thread_lru(ui, &tid_cb);
+                    evict_chat_thread_cache_lru(ui);
+                }
+                return;
+            }
+
+            let assistant_message_id = val["assistant_message_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let mut hydrated = false;
+            if ui.chats.epoch.try_get().is_some() {
+                let should_push_assistant_placeholder = assistant_message_id.is_some()
+                    && ui.chats.pending_turns.with_untracked(|m| {
+                        m.get(&tid_cb).is_some_and(|p| p.request_key == req_key_cb)
+                    })
+                    && !ui
+                        .chats
+                        .cancelled_threads
+                        .with_untracked(|s| s.contains(&tid_cb));
+                ui.chats.threads.update(|map| {
+                    let entry = map.entry(tid_cb.clone()).or_default();
+                    if let Ok(msg) = serde_json::from_value::<ChatMessage>(val["message"].clone()) {
+                        entry.messages.retain(|m| {
+                            m.id != opt_id_cb
+                                && m.client_request_key.as_deref() != Some(req_key_cb.as_str())
+                        });
                         if let Some(existing) = entry.messages.iter_mut().find(|m| m.id == msg.id) {
                             *existing = msg;
                         } else {
@@ -4141,15 +4889,60 @@ fn send_payload_with_queue_restore(
                         entry.highwater_sequence = entry
                             .messages
                             .iter()
-                            .filter(|m| !m.id.starts_with("optimistic:"))
+                            .filter(|m| !is_placeholder_message(m))
                             .map(|m| m.sequence)
                             .max()
                             .unwrap_or(entry.highwater_sequence);
                         entry.initialized = true;
-                        trim_thread_messages(entry);
                         hydrated = true;
                     }
+                    if should_push_assistant_placeholder
+                        && let Some(ref aid) = assistant_message_id
+                        && !entry.messages.iter().any(|m| m.id == *aid)
+                    {
+                        let now_reply = ui.now_ms();
+                        entry.messages.push(ChatMessage {
+                            id: aid.clone(),
+                            thread_id: tid_cb.clone(),
+                            sequence: u64::MAX,
+                            client_request_key: None,
+                            sender_kind: ChatSenderKind::Bot,
+                            sender_id: bot_sender_id.clone(),
+                            profile_id: None,
+                            external_sender: None,
+                            parts: Vec::new(),
+                            status: ChatMessageStatus::Streaming,
+                            created_at: now_reply,
+                            updated_at: now_reply,
+                        });
+                        entry.initialized = true;
+                    }
+                    trim_thread_messages(entry);
                 });
+                ui.chats.offline_queued_messages.update(|m| {
+                    if let Some(set) = m.get_mut(&tid_cb) {
+                        set.remove(&opt_id_cb);
+                        set.remove(&req_key_cb);
+                        if set.is_empty() {
+                            m.remove(&tid_cb);
+                        }
+                    }
+                });
+                if let Some(aid) = assistant_message_id {
+                    ui.chats.pending_turns.update(|m| {
+                        if let Some(pending) = m.get_mut(&tid_cb)
+                            && pending.request_key == req_key_cb
+                        {
+                            pending.assistant_message_id = Some(aid);
+                        }
+                    });
+                } else {
+                    ui.chats.pending_turns.update(|m| {
+                        if m.get(&tid_cb).is_some_and(|p| p.request_key == req_key_cb) {
+                            m.remove(&tid_cb);
+                        }
+                    });
+                }
                 touch_thread_lru(ui, &tid_cb);
                 evict_chat_thread_cache_lru(ui);
             }
@@ -4158,7 +4951,15 @@ fn send_payload_with_queue_restore(
             }
         }
         Err(err) => {
+            let _ = ui.chats.suppress_next_drain.try_with(|s| {
+                s.insert(tid_cb.clone());
+            });
             if ui.chats.epoch.try_get().is_some() {
+                ui.chats.pending_turns.update(|m| {
+                    if m.get(&tid_cb).is_some_and(|p| p.request_key == req_key_cb) {
+                        m.remove(&tid_cb);
+                    }
+                });
                 ui.chats.threads.update(|map| {
                     if let Some(entry) = map.get_mut(&tid_cb) {
                         entry.messages.retain(|m| m.id != opt_id_cb);
@@ -4365,30 +5166,72 @@ pub fn cancel_streaming(ui: Ui, thread_id: String) {
     if thread_id.is_empty() {
         return;
     }
+    if ui
+        .chats
+        .stopping_threads
+        .with_untracked(|s| s.contains(&thread_id))
+    {
+        return;
+    }
     ui.chats.cancelled_threads.update(|s| {
         s.insert(thread_id.clone());
     });
+    ui.chats.stopping_threads.update(|s| {
+        s.insert(thread_id.clone());
+    });
+    ui.chats.pending_turns.update(|m| {
+        m.remove(&thread_id);
+    });
+    ui.chats.threads.update(|map| {
+        if let Some(entry) = map.get_mut(&thread_id) {
+            entry.messages.retain(|m| {
+                !(m.sequence == u64::MAX
+                    && m.sender_kind != ChatSenderKind::User
+                    && m.status == ChatMessageStatus::Streaming)
+            });
+        }
+    });
+    let mut params = json!({ "thread_id": thread_id });
+    if let Some(host_id) = remote_host_for_thread(ui, &thread_id) {
+        params["host_id"] = json!(host_id);
+    }
     let tid_cb = thread_id.clone();
-    dispatch_complete(
-        ui,
-        "chat.cancel",
-        json!({ "thread_id": thread_id }),
-        move |res| match res {
-            Ok(_) => {
-                if let Some(e) = ui.chats.epoch.try_get() {
-                    let _ = ui.chats.epoch.try_set(e.wrapping_add(1));
-                }
-            }
-            Err(err) => {
-                if ui.chats.epoch.try_get().is_some() {
-                    ui.chats.cancelled_threads.update(|s| {
+    dispatch_complete_concurrent(ui, "chat.cancel", params, move |res| match res {
+        Ok(val) => {
+            let offline_queued = val["offline_queued"] == true;
+            if ui.chats.epoch.try_get().is_some() {
+                ui.chats.stopping_threads.update(|s| {
+                    s.remove(&tid_cb);
+                });
+                if offline_queued {
+                    ui.chats.queued_stop_threads.update(|s| {
+                        s.insert(tid_cb.clone());
+                    });
+                } else {
+                    ui.chats.queued_stop_threads.update(|s| {
                         s.remove(&tid_cb);
                     });
+                    if let Some(e) = ui.chats.epoch.try_get() {
+                        let _ = ui.chats.epoch.try_set(e.wrapping_add(1));
+                    }
                 }
-                ui.notify_error(format!("Stop failed: {err}"));
             }
-        },
-    );
+        }
+        Err(err) => {
+            if ui.chats.epoch.try_get().is_some() {
+                ui.chats.cancelled_threads.update(|s| {
+                    s.remove(&tid_cb);
+                });
+                ui.chats.stopping_threads.update(|s| {
+                    s.remove(&tid_cb);
+                });
+                ui.chats.queued_stop_threads.update(|s| {
+                    s.remove(&tid_cb);
+                });
+            }
+            ui.notify_error(format!("Stop failed: {err}"));
+        }
+    });
 }
 
 /// Updates the `status` field of all cached `ChatContentPart::ActionCard` parts matching `action_id`.
@@ -4427,7 +5270,7 @@ pub fn resolve_action(ui: Ui, action_id: String, option_id: String, decision_lab
         return;
     }
 
-    if !crate::backend::is_connected() {
+    if !ui.is_backend_connected() {
         set_action_card_status(ui, &action_id, "resolved");
         let aid = action_id.clone();
         ui.snapshot.update(|s| {
@@ -4473,7 +5316,7 @@ pub fn resolve_action(ui: Ui, action_id: String, option_id: String, decision_lab
         "approved": approved,
     });
     ui.spawn(async move {
-        let res = crate::backend::call_routed_async("action.resolve", params, None).await;
+        let res = ui.call_routed_async("action.resolve", params, None).await;
         if let Some(mut s) = ui.chats.resolving_actions.try_get() {
             s.remove(&aid_cb);
             let _ = ui.chats.resolving_actions.try_set(s);
@@ -5002,7 +5845,7 @@ fn create_bot_from_draft(ui: Ui, draft: BotSettingsDraft) {
         "local".to_owned()
     };
     ui.spawn(async move {
-        let res = crate::backend::call_routed_async("bot.create", params, None).await;
+        let res = ui.call_routed_async("bot.create", params, None).await;
         match res {
             Ok(val) => {
                 ui.record_committed_write("bot.create", &val, &target_host);

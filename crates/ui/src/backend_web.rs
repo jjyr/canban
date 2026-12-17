@@ -120,7 +120,9 @@ struct WebState {
     ws_wanted: bool,
     ws_attempt_failed: bool,
     ws_state: Option<Signal<WsConnectionState>>,
+    ws_state_value: WsConnectionState,
     ws_banner_visible: Option<Signal<bool>>,
+    ws_banner_visible_value: bool,
     ws_banner_timer_gen: u64,
     coalescer: ReconnectCoalescer,
     last_ws_seq: Option<u64>,
@@ -175,7 +177,9 @@ impl Default for WebState {
             ws_wanted: false,
             ws_attempt_failed: false,
             ws_state: None,
+            ws_state_value: WsConnectionState::Disconnected,
             ws_banner_visible: None,
+            ws_banner_visible_value: false,
             ws_banner_timer_gen: 0,
             coalescer: ReconnectCoalescer::default(),
             last_ws_seq: None,
@@ -765,7 +769,9 @@ fn static_topic(raw: &str) -> &'static str {
 fn ensure_ws_state_signal() -> Signal<WsConnectionState> {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
-        if let Some(sig) = st.ws_state {
+        if let Some(sig) = st.ws_state
+            && untracked(|| sig.try_get()).is_some()
+        {
             sig
         } else {
             let initial = if st.ws_connected {
@@ -773,10 +779,11 @@ fn ensure_ws_state_signal() -> Signal<WsConnectionState> {
             } else if st.ws_wanted && st.authenticated {
                 WsConnectionState::Reconnecting
             } else {
-                WsConnectionState::Disconnected
+                st.ws_state_value
             };
             let sig = signal(initial);
             st.ws_state = Some(sig);
+            st.ws_state_value = initial;
             sig
         }
     })
@@ -785,25 +792,42 @@ fn ensure_ws_state_signal() -> Signal<WsConnectionState> {
 fn ensure_ws_banner_signal() -> Signal<bool> {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
-        if let Some(sig) = st.ws_banner_visible {
+        if let Some(sig) = st.ws_banner_visible
+            && untracked(|| sig.try_get()).is_some()
+        {
             sig
         } else {
-            let sig = signal(false);
+            let sig = signal(st.ws_banner_visible_value);
             st.ws_banner_visible = Some(sig);
             sig
         }
     })
 }
 
+/// Eagerly initializes WebSocket status signals in the root reactive scope so child `dynamic`
+/// view switches can never dispose the cached signals.
+pub fn init_ws_signals() {
+    let _ = ensure_ws_state_signal();
+    let _ = ensure_ws_banner_signal();
+}
+
 fn set_ws_state(next: WsConnectionState) {
-    let sig = STATE.with(|s| s.borrow().ws_state);
+    let sig = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.ws_state_value = next;
+        st.ws_state
+    });
     if let Some(sig) = sig {
         let _ = sig.try_set(next);
     }
 }
 
 fn set_ws_banner_visible(visible: bool) {
-    let sig = STATE.with(|s| s.borrow().ws_banner_visible);
+    let sig = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.ws_banner_visible_value = visible;
+        st.ws_banner_visible
+    });
     if let Some(sig) = sig {
         let _ = sig.try_set(visible);
     }

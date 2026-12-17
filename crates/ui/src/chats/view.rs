@@ -91,6 +91,8 @@ struct ComposerFooterModel {
     supports_image: bool,
     has_acp_runtime: bool,
     streaming: bool,
+    stopping: bool,
+    queued_stop: bool,
 }
 
 fn acp_runtime_icon(agent_id: &str) -> Icon {
@@ -1731,6 +1733,10 @@ fn message_feed(ui: Ui) -> impl IntoElement {
 
     let streaming_state = computed(move || {
         let thread_id = ui.chats.selected_thread.get();
+        let pending_started = ui
+            .chats
+            .pending_turns
+            .with(|m| m.get(&thread_id).map(|p| p.started_at_ms));
         let (has_streaming_msg, fallback_started_at, streaming_phase) =
             ui.chats.threads.with(|m| {
                 let msgs = m
@@ -1753,7 +1759,9 @@ fn message_feed(ui: Ui) -> impl IntoElement {
         if has_streaming_msg {
             Some(streaming_phase.unwrap_or_else(|| ("Thinking…".to_owned(), fallback_started_at)))
         } else {
-            None
+            pending_started.map(|started_at| {
+                streaming_phase.unwrap_or_else(|| ("Thinking…".to_owned(), started_at))
+            })
         }
     });
     let is_streaming = computed(move || streaming_state.with(Option::is_some));
@@ -2407,6 +2415,8 @@ fn render_message(
 
     if is_user {
         let is_optimistic = msg.id.starts_with("optimistic:");
+        let is_offline_queued = state::is_message_offline_queued(ui, &msg.thread_id, &msg);
+        let is_pending_bubble = is_optimistic || is_offline_queued;
         let mut bubble = view()
             .max_w(Percentage(0.78))
             .min_w(px(0.))
@@ -2415,7 +2425,7 @@ fn render_message(
             .px_3p5()
             .py_2p5()
             .child(body_parts);
-        if is_optimistic {
+        if is_pending_bubble {
             bubble = bubble.opacity(0.75);
         }
 
@@ -2425,13 +2435,22 @@ fn render_message(
             .justify_end()
             .gap_1p5()
             .opacity(move || {
-                if is_optimistic || hovered.get() || always_show_retry {
+                if is_pending_bubble || hovered.get() || always_show_retry {
                     1.0_f32
                 } else {
                     0.0_f32
                 }
             });
-        if is_optimistic {
+        if is_offline_queued {
+            hover_meta = hover_meta.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(status_dot(ATTENTION))
+                    .child(muted("Queued").text_size(px(11.)).text_color(ATTENTION)),
+            );
+        } else if is_optimistic {
             hover_meta = hover_meta.child(
                 view()
                     .flex_row()
@@ -5381,36 +5400,94 @@ fn composer(ui: Ui) -> impl IntoElement {
         );
     });
 
-    // Up arrow on an empty composer pulls the queued head back into the editor.
+    // Up/Down arrows navigate composer input history at the top/bottom line boundary
+    // (preserving queued-head pull on empty composer and normal multi-line caret movement).
     effect(move || {
-        let tid = ui.chats.selected_thread.get();
-        let has_queue = ui
-            .chats
-            .queued_messages
-            .with(|q| q.get(&tid).is_some_and(|items| !items.is_empty()));
-        let draft_empty = ui.chats.draft.with(String::is_empty);
-        if !editor.active.get()
-            || editor.held.get()
-            || !shortcut_allowed()
-            || !draft_empty
-            || !has_queue
-        {
+        let _ = editor.focus_epoch.get();
+        if !editor.active.get() || editor.held.get() || !shortcut_allowed() {
             return;
         }
-        on_key_with(
-            "up",
-            KeyOptions {
-                when: nsh_core::keymap::When::Always,
-                over_focused: nsh_core::keymap::OverFocused::Always,
-                ..Default::default()
-            },
-            move |_| {
-                let current_tid = ui.chats.selected_thread.get_untracked();
-                if ui.chats.draft.with_untracked(String::is_empty) {
-                    state::edit_queued_head(ui, current_tid);
-                }
-            },
-        );
+        let bind_arrows = move || {
+            on_key_with(
+                "up",
+                KeyOptions {
+                    when: nsh_core::keymap::When::Always,
+                    over_focused: nsh_core::keymap::OverFocused::Always,
+                    ..Default::default()
+                },
+                move |_| {
+                    let at_first_line = editor
+                        .editor
+                        .api::<nsh_base::EditorApi>()
+                        .map(|api| {
+                            let val = api.value();
+                            let line = api.selections().last().map(|s| s.head.line).unwrap_or(0);
+                            state::caret_on_first_line(&val, line)
+                        })
+                        .unwrap_or(true);
+                    if at_first_line && state::composer_history_up(ui).is_some() {
+                        if let Some(api) = editor.editor.api::<nsh_base::EditorApi>() {
+                            api.hide_completions();
+                        }
+                        spawn(async move {
+                            next_frame().await;
+                            if let Some(api) = editor.editor.api::<nsh_base::EditorApi>() {
+                                let val = api.value();
+                                let first_line_utf16 = val
+                                    .split('\n')
+                                    .next()
+                                    .map(|s| s.encode_utf16().count() as u32)
+                                    .unwrap_or(0);
+                                let pos = api.offset_to_position(first_line_utf16);
+                                api.set_selections(vec![nsh_base::EditorSelection::caret(pos)]);
+                            }
+                        });
+                        return;
+                    }
+                    if let Some(api) = editor.editor.api::<nsh_base::EditorApi>() {
+                        api.run(nsh_base::EditorCommand::MoveUp);
+                    }
+                },
+            );
+            on_key_with(
+                "down",
+                KeyOptions {
+                    when: nsh_core::keymap::When::Always,
+                    over_focused: nsh_core::keymap::OverFocused::Always,
+                    ..Default::default()
+                },
+                move |_| {
+                    let browsing = state::is_browsing_input_history(ui);
+                    let at_last_line = editor
+                        .editor
+                        .api::<nsh_base::EditorApi>()
+                        .map(|api| {
+                            let val = api.value();
+                            let line = api.selections().last().map(|s| s.head.line).unwrap_or(0);
+                            state::caret_on_last_line(&val, line)
+                        })
+                        .unwrap_or(true);
+                    if browsing && at_last_line && state::composer_history_down(ui).is_some() {
+                        if let Some(api) = editor.editor.api::<nsh_base::EditorApi>() {
+                            api.hide_completions();
+                        }
+                        spawn(async move {
+                            next_frame().await;
+                            if let Some(api) = editor.editor.api::<nsh_base::EditorApi>() {
+                                let end = api.offset_to_position(u32::MAX);
+                                api.set_selections(vec![nsh_base::EditorSelection::caret(end)]);
+                            }
+                        });
+                        return;
+                    }
+                    if let Some(api) = editor.editor.api::<nsh_base::EditorApi>() {
+                        api.run(nsh_base::EditorCommand::MoveDown);
+                    }
+                },
+            );
+        };
+        bind_arrows();
+        set_timeout(std::time::Duration::ZERO, bind_arrows);
     });
 
     editor.on_paste_files(move |files, uris| {
@@ -5566,6 +5643,12 @@ fn composer(ui: Ui) -> impl IntoElement {
         let profiles = ui.runtimes.get();
         let runtimes = ui.chats.acp_runtimes.get();
         let has_acp_runtime = state::has_available_acp_runtime(&runtimes, &profiles);
+        let pending_turn = ui.chats.pending_turns.with(|m| m.contains_key(&thread_id));
+        let stopping = ui.chats.stopping_threads.with(|s| s.contains(&thread_id));
+        let queued_stop = ui
+            .chats
+            .queued_stop_threads
+            .with(|s| s.contains(&thread_id));
         let msg_streaming = ui.chats.threads.with(|m| {
             m.get(&thread_id).is_some_and(|st| {
                 st.messages
@@ -5579,7 +5662,8 @@ fn composer(ui: Ui) -> impl IntoElement {
             let bot_id = bot.as_ref().map(|b| b.id.clone());
             let bot_enabled = bot.as_ref().is_none_or(|b| b.enabled);
             let supports_image = state::thread_supports_image(&runtimes, thread, bot.as_ref());
-            let streaming = msg_streaming || state::thread_is_streaming(snap, &thread_id, &[]);
+            let streaming =
+                pending_turn || msg_streaming || state::thread_is_streaming(snap, &thread_id, &[]);
             ComposerFooterModel {
                 thread_id,
                 bot_id,
@@ -5587,6 +5671,8 @@ fn composer(ui: Ui) -> impl IntoElement {
                 supports_image,
                 has_acp_runtime,
                 streaming,
+                stopping,
+                queued_stop,
             }
         })
     });
@@ -5768,8 +5854,19 @@ fn composer(ui: Ui) -> impl IntoElement {
                                     Variant::Primary,
                                     move |_| ui.open_settings_section("agents"),
                                 ));
+                            } else if fm.queued_stop {
+                                right = right.child(status("Stop queued", Tone::Attention)).child(
+                                    crate::components::composer::desktop_send_button(
+                                        false,
+                                        move || !composer_non_empty.get(),
+                                        move |_| {
+                                            state::send_message(ui);
+                                        },
+                                    ),
+                                );
                             } else if fm.streaming {
                                 let tid_cancel = fm.thread_id.clone();
+                                let is_stopping = fm.stopping;
                                 right = right
                                     .child(when(
                                         move || composer_non_empty.get(),
@@ -5783,7 +5880,7 @@ fn composer(ui: Ui) -> impl IntoElement {
                                         },
                                     ))
                                     .child(crate::components::composer::desktop_stop_button(
-                                        move || ui.is_method_pending("chat.cancel"),
+                                        move || is_stopping,
                                         move |_| {
                                             state::cancel_streaming(ui, tid_cancel.clone());
                                         },
@@ -5792,10 +5889,7 @@ fn composer(ui: Ui) -> impl IntoElement {
                                 right =
                                     right.child(crate::components::composer::desktop_send_button(
                                         false,
-                                        move || {
-                                            !composer_non_empty.get()
-                                                || ui.is_method_pending("chat.send")
-                                        },
+                                        move || !composer_non_empty.get(),
                                         move |_| {
                                             state::send_message(ui);
                                         },

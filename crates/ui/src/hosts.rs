@@ -139,10 +139,14 @@ pub fn close_overlays(ui: Ui) {
 pub fn refresh_discovery(ui: Ui) {
     #[cfg(feature = "native-client")]
     {
-        if ui.discovery_loading.get_untracked() || !crate::backend::is_connected() {
+        if ui.discovery_loading.get_untracked() || !ui.is_backend_connected() {
             return;
         }
-        let Some(provider) = crate::backend::discovery_provider() else {
+        let Some(provider) = ui
+            .backend()
+            .and_then(|b| b.discovery_provider())
+            .or_else(crate::backend::discovery_provider)
+        else {
             return;
         };
         ui.discovery_loading.set(true);
@@ -159,7 +163,7 @@ pub fn refresh_discovery(ui: Ui) {
 }
 
 pub fn reconnect_host(ui: Ui, host_id: Option<String>) {
-    if let Some(backend) = crate::backend::get().filter(|b| b.has_host_registry()) {
+    if let Some(backend) = ui.backend().filter(|b| b.has_host_registry()) {
         ui.spawn(async move {
             let target = host_id.clone();
             let _ = blocking(move || {
@@ -263,7 +267,7 @@ pub fn update_host_daemon(ui: Ui, summary: HostSummary) {
         },
     );
 
-    if let Some(backend) = crate::backend::get().filter(|b| b.has_host_registry()) {
+    if let Some(backend) = ui.backend().filter(|b| b.has_host_registry()) {
         ui.notify(format!("Updating Canban daemon on {host_name}…"));
         ui.spawn(async move {
             let hid = host_id.clone();
@@ -1374,158 +1378,6 @@ pub fn new_project_host_picker(
 }
 
 /// Calm read-only banner shown at the top of `Board` / `Card` when viewing an offline cached remote Project.
-#[derive(Clone, PartialEq)]
-struct OfflineBannerModel {
-    host_id: String,
-    host_name: String,
-    is_updating: bool,
-    pending_mutations: usize,
-    sync_conflicts: usize,
-    connection: HostConnectionState,
-    next_retry_at: Option<u64>,
-    mismatch_sum: Option<HostSummary>,
-}
-
-pub fn offline_banner(ui: Ui) -> impl IntoElement {
-    let banner_model = computed(move || {
-        let _ = ui.project.get();
-        let host_id = if ui.page.get() == "review" {
-            crate::review::git_host(ui)
-        } else {
-            ui.active_project_host()
-        };
-        let list = effective_hosts(ui);
-        let host_sum = list
-            .into_iter()
-            .find(|h| h.id == host_id)
-            .or_else(|| ui.snapshot.with(|s| s.host_summary(&host_id).cloned()));
-        let host_name = host_sum
-            .as_ref()
-            .map(|h| h.name.clone())
-            .unwrap_or_else(|| {
-                ui.snapshot
-                    .with(|s| s.host_display_name(&host_id).to_owned())
-            });
-        let is_updating = host_sum.as_ref().is_some_and(HostSummary::is_updating);
-        let pending_mutations = host_sum.as_ref().map(|h| h.pending_mutations).unwrap_or(0);
-        let sync_conflicts = host_sum.as_ref().map(|h| h.sync_conflicts).unwrap_or(0);
-        let connection = host_sum
-            .as_ref()
-            .map(|h| h.connection.clone())
-            .unwrap_or_else(|| HostConnectionState::Offline {
-                error: String::new(),
-                cached_at: None,
-            });
-        let next_retry_at = host_sum.as_ref().and_then(|h| h.next_retry_at);
-        let mismatch_sum =
-            host_sum.filter(|h| matches!(h.connection, HostConnectionState::ApiMismatch { .. }));
-        OfflineBannerModel {
-            host_id,
-            host_name,
-            is_updating,
-            pending_mutations,
-            sync_conflicts,
-            connection,
-            next_retry_at,
-            mismatch_sum,
-        }
-    });
-    when(
-        move || {
-            if ui.page.get() == "review" {
-                crate::review::git_host_offline(ui)
-            } else {
-                ui.is_active_project_offline()
-            }
-        },
-        move || {
-            dynamic(move || {
-                let OfflineBannerModel {
-                    host_id,
-                    host_name,
-                    is_updating,
-                    pending_mutations,
-                    sync_conflicts,
-                    connection,
-                    next_retry_at,
-                    mismatch_sum,
-                } = banner_model.get();
-                let hid_rec = host_id.clone();
-                let hid_diag = host_id;
-                let mut trailing = view().flex_row().items_center().gap_1p5();
-                if pending_mutations > 0 || sync_conflicts > 0 {
-                    trailing =
-                        trailing.child(compact_action("Sync…", Variant::Secondary, move |_| {
-                            open_sync_modal(ui)
-                        }));
-                }
-                if is_updating {
-                    trailing = trailing.child(
-                        compact_action("Updating…", Variant::Secondary, |_| {}).disabled(|| true),
-                    );
-                } else {
-                    if let Some(h_upd) = mismatch_sum {
-                        trailing = trailing.child(compact_action(
-                            "Update Daemon",
-                            Variant::Primary,
-                            move |_| update_host_daemon(ui, h_upd.clone()),
-                        ));
-                    }
-                    trailing = trailing.child(compact_action(
-                        "Retry now",
-                        Variant::Secondary,
-                        move |_| {
-                            reconnect_host(ui, Some(hid_rec.clone()));
-                        },
-                    ));
-                }
-                trailing =
-                    trailing.child(compact_action("Diagnostics", Variant::Quiet, move |_| {
-                        open_host_settings(ui, hid_diag.clone(), "diagnostics");
-                    }));
-                let banner_bg = if is_updating {
-                    SELECTED
-                } else {
-                    ATTENTION_SURFACE
-                };
-                let banner_border = if is_updating { ACCENT } else { ATTENTION };
-                let sync_counts = format_sync_counts(pending_mutations, sync_conflicts);
-                let suffix = if sync_counts.is_empty() {
-                    String::new()
-                } else {
-                    format!(" · {sync_counts}")
-                };
-                let live_detail = live_offline_status_text(ui, connection, next_retry_at);
-                let banner_text = move || {
-                    let detail = live_detail();
-                    SharedString::from(format!("{host_name} · {detail}{suffix}"))
-                };
-                view()
-                    .px_4()
-                    .py_2()
-                    .bg(banner_bg)
-                    .border_b_1()
-                    .border_color(banner_border)
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .min_w(px(0.))
-                            .child(live_dot(banner_border))
-                            .child(label(banner_text).text_size(px(12.5))),
-                    )
-                    .child(trailing)
-            })
-        },
-    )
-}
-
 fn finish_host_registration(
     ui: Ui,
     saved: SavedHost,
@@ -1534,7 +1386,7 @@ fn finish_host_registration(
     feedback: Signal<String>,
     feedback_tone: Signal<Tone>,
 ) {
-    let Some(backend) = crate::backend::get().filter(|b| b.has_host_registry()) else {
+    let Some(backend) = ui.backend().filter(|b| b.has_host_registry()) else {
         let sum = HostSummary {
             id: saved.id.clone(),
             name: saved.name.clone(),
@@ -2457,8 +2309,8 @@ fn connect_uri_tab(
 /// Sync queue & conflict resolution modal (`popup == "sync"`).
 pub fn sync_modal(ui: Ui) -> impl IntoElement {
     let refresh = signal(0u64);
-    let items = signal(if crate::backend::is_connected() {
-        crate::backend::sync_items()
+    let items = signal(if ui.is_backend_connected() {
+        ui.sync_items()
     } else {
         ui.sync_preview.get_untracked()
     });
@@ -2472,9 +2324,15 @@ pub fn sync_modal(ui: Ui) -> impl IntoElement {
         let _ = refresh.get();
         let _ = ui.hosts.get();
         let _ = ui.snapshot_epoch.get();
-        if crate::backend::is_connected() {
+        if ui.is_backend_connected() {
+            let backend = ui.backend();
             ui.spawn(async move {
-                if let Ok(loaded) = blocking(crate::backend::sync_items).await {
+                if let Ok(loaded) = blocking(move || match backend {
+                    Some(b) => b.sync_items(),
+                    None => crate::backend::sync_items(),
+                })
+                .await
+                {
                     let _ = items.try_set(loaded);
                 }
             });
@@ -2483,49 +2341,51 @@ pub fn sync_modal(ui: Ui) -> impl IntoElement {
         }
     });
 
-    let dispatch_sync_action = move |host_id: String,
-                                     mutation_id: String,
-                                     sync_action: SyncAction| {
-        if busy_id.get_untracked().is_some() {
-            return;
-        }
-        feedback.set(None);
-        if !crate::backend::is_connected() {
-            ui.sync_preview.update(|list| {
-                list.retain(|entry| {
-                    !(entry.host_id == host_id && entry.mutation_id == mutation_id)
+    let dispatch_sync_action =
+        move |host_id: String, mutation_id: String, sync_action: SyncAction| {
+            if busy_id.get_untracked().is_some() {
+                return;
+            }
+            feedback.set(None);
+            if !ui.is_backend_connected() {
+                ui.sync_preview.update(|list| {
+                    list.retain(|entry| {
+                        !(entry.host_id == host_id && entry.mutation_id == mutation_id)
+                    });
                 });
+                if editing_id.get_untracked().as_deref() == Some(mutation_id.as_str()) {
+                    editing_id.set(None);
+                }
+                return;
+            }
+            busy_id.set(Some(mutation_id.clone()));
+            let backend = ui.backend();
+            ui.spawn(async move {
+                let res = blocking(move || match backend {
+                    Some(b) => b.sync_action(&host_id, &mutation_id, sync_action),
+                    None => crate::backend::sync_action(&host_id, &mutation_id, sync_action),
+                })
+                .await;
+                let _ = busy_id.try_set(None);
+                match res {
+                    Ok(Ok(())) => {
+                        let _ = editing_id.try_set(None);
+                        refresh.update(|v| *v += 1);
+                        crate::presenter::refresh(ui);
+                    }
+                    Ok(Err(e)) => {
+                        let msg = format!("Sync action failed: {e}");
+                        let _ = feedback.try_set(Some((msg.clone(), Tone::Danger)));
+                        ui.notify(msg);
+                    }
+                    Err(e) => {
+                        let msg = format!("Sync action failed: {e}");
+                        let _ = feedback.try_set(Some((msg.clone(), Tone::Danger)));
+                        ui.notify(msg);
+                    }
+                }
             });
-            if editing_id.get_untracked().as_deref() == Some(mutation_id.as_str()) {
-                editing_id.set(None);
-            }
-            return;
-        }
-        busy_id.set(Some(mutation_id.clone()));
-        ui.spawn(async move {
-            let res =
-                blocking(move || crate::backend::sync_action(&host_id, &mutation_id, sync_action))
-                    .await;
-            let _ = busy_id.try_set(None);
-            match res {
-                Ok(Ok(())) => {
-                    let _ = editing_id.try_set(None);
-                    refresh.update(|v| *v += 1);
-                    crate::presenter::refresh(ui);
-                }
-                Ok(Err(e)) => {
-                    let msg = format!("Sync action failed: {e}");
-                    let _ = feedback.try_set(Some((msg.clone(), Tone::Danger)));
-                    ui.notify(msg);
-                }
-                Err(e) => {
-                    let msg = format!("Sync action failed: {e}");
-                    let _ = feedback.try_set(Some((msg.clone(), Tone::Danger)));
-                    ui.notify(msg);
-                }
-            }
-        });
-    };
+        };
 
     on_key_with(
         "escape",
@@ -3030,7 +2890,7 @@ pub fn settings_section_view(ui: Ui) -> impl IntoElement {
     reload_devices();
 
     let reload_saved = move || {
-        if let Some(backend) = crate::backend::get().filter(|b| b.has_host_registry()) {
+        if let Some(backend) = ui.backend().filter(|b| b.has_host_registry()) {
             saved_map.set(backend.saved_hosts());
             let mut sums = backend.host_summaries();
             if let Some(local) = sums
@@ -3158,7 +3018,7 @@ pub fn settings_section_view(ui: Ui) -> impl IntoElement {
                             Variant::Quiet,
                             move |_| {
                                 if let Some(backend) =
-                                    crate::backend::get().filter(|b| b.has_host_registry())
+                                    ui.backend().filter(|b| b.has_host_registry())
                                 {
                                     if let Err(e) =
                                         backend.set_host_enabled(&hid_toggle, !is_enabled)
@@ -3292,7 +3152,7 @@ pub fn settings_section_view(ui: Ui) -> impl IntoElement {
                                     move |_| {
                                         remove_confirm_id.set(None);
                                         if let Some(backend) =
-                                            crate::backend::get().filter(|b| b.has_host_registry())
+                                            ui.backend().filter(|b| b.has_host_registry())
                                         {
                                             if let Err(e) = backend.remove_host(&confirm_id) {
                                                 ui.operation_error.set(format!("{e:#}"));
@@ -3334,7 +3194,7 @@ pub fn settings_section_view(ui: Ui) -> impl IntoElement {
                         .child(compact_action("Save", Variant::Primary, move |_| {
                             let next = rename_draft.get_untracked();
                             if let Some(backend) =
-                                crate::backend::get().filter(|b| b.has_host_registry())
+                                ui.backend().filter(|b| b.has_host_registry())
                             {
                                 match backend.rename_host(&save_id, &next) {
                                     Ok(()) => {

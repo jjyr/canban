@@ -1122,7 +1122,7 @@ pub(crate) async fn cached_read(
     {
         cache
             .load_async(key, async move || {
-                crate::backend::call_routed_async(method, params, Some(&project))
+                ui.call_routed_async(method, params, Some(&project))
                     .await
                     .map_err(|e| format!("{e:#}"))
             })
@@ -1130,9 +1130,14 @@ pub(crate) async fn cached_read(
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        let backend = ui.backend();
         blocking(move || {
             cache.load(key, || {
-                crate::routed_call(method, params, Some(&project)).map_err(|e| format!("{e:#}"))
+                let res = match backend {
+                    Some(b) => b.call_routed(method, params, Some(&project)),
+                    None => crate::routed_call(method, params, Some(&project)),
+                };
+                res.map_err(|e| format!("{e:#}"))
             })
         })
         .await
@@ -1684,7 +1689,6 @@ pub fn screen(ui: Ui) -> impl IntoElement {
             .otherwise(move || sidebar::render_top_bar(ui)),
         )
         .child(sidebar::repository_picker(ui))
-        .child(crate::hosts::offline_banner(ui))
         .child(
             view()
                 .flex_1()

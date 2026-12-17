@@ -1,10 +1,11 @@
 //! Read-your-writes while a background (possibly cached remote) snapshot catches up.
 //! Only server-confirmed replies enter this overlay; failed submissions never do.
 use canban_types::{
-    Bot, BotSchedule, Card, CardRead, CardResolution, ChannelAccountSummary, ChannelBinding,
-    ChatThreadSummary, ConfigurationSession, EnvEntryMeta, Event, ManagedWorktree,
-    OrchestratorConfig, PairingRequest, PairingStatus, PendingAction, PendingActionStatus, Project,
-    ReviewDraft, ScheduleState, Snapshot, TerminalContext, TerminalEntry,
+    AcpSessionState, Bot, BotSchedule, Card, CardRead, CardResolution, ChannelAccountSummary,
+    ChannelBinding, ChatMessage, ChatThreadSummary, ConfigurationSession, EnvEntryMeta, Event,
+    ManagedWorktree, OrchestratorConfig, PairingRequest, PairingStatus, PendingAction,
+    PendingActionStatus, Project, ReviewDraft, ScheduleState, Snapshot, TerminalContext,
+    TerminalEntry,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -88,6 +89,29 @@ pub fn immediate(method: &str) -> bool {
     )
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChatActivityReceipt {
+    last_sequence: u64,
+    last_message_at: u64,
+    last_preview: Option<String>,
+    started_turn: bool,
+}
+
+fn chat_thread_matches(
+    snapshot: &Snapshot,
+    thread_id: &str,
+    host: &str,
+    candidate_id: &str,
+) -> bool {
+    if candidate_id == thread_id {
+        return host.is_empty() || snapshot.host_of(candidate_id) == host;
+    }
+    !host.is_empty()
+        && host != "local"
+        && canban_types::split_qualified_host_id(thread_id).is_none()
+        && candidate_id == canban_types::qualify_host_id(host, thread_id)
+}
+
 #[derive(Default, Debug)]
 pub struct CommittedWrites {
     cards: BTreeMap<String, Card>,
@@ -112,6 +136,8 @@ pub struct CommittedWrites {
     chat_threads: BTreeMap<String, (ChatThreadSummary, String)>,
     deleted_chat_threads: BTreeSet<String>,
     chat_read_cursors: BTreeMap<String, u64>,
+    chat_activity: BTreeMap<(String, String), ChatActivityReceipt>,
+    chat_cancelled_turns: BTreeSet<(String, String)>,
     bots: BTreeMap<String, (Bot, String)>,
     deleted_bots: BTreeSet<String>,
     bot_schedules: BTreeMap<String, (BotSchedule, String)>,
@@ -225,7 +251,11 @@ impl CommittedWrites {
     }
 
     pub fn pending_chat_thread_count(&self) -> usize {
-        self.chat_threads.len() + self.deleted_chat_threads.len() + self.chat_read_cursors.len()
+        self.chat_threads.len()
+            + self.deleted_chat_threads.len()
+            + self.chat_read_cursors.len()
+            + self.chat_activity.len()
+            + self.chat_cancelled_turns.len()
     }
 
     pub fn pending_bot_count(&self) -> usize {
@@ -418,6 +448,9 @@ impl CommittedWrites {
     }
 
     pub fn record(&mut self, method: &str, reply: &Value, host: &str) {
+        if reply.get("offline_queued").and_then(Value::as_bool) == Some(true) {
+            return;
+        }
         if method == "card.remove" && reply["removed"] == true {
             if let Some(id) = reply["card_id"].as_str() {
                 self.cards.remove(id);
@@ -622,7 +655,8 @@ impl CommittedWrites {
                 if let (Some(tid), Some(seq)) = (
                     reply["read_cursor"]["thread_id"].as_str(),
                     reply["read_cursor"]["last_read_sequence"].as_u64(),
-                ) {
+                ) && seq <= i64::MAX as u64
+                {
                     self.chat_read_cursors
                         .entry(tid.to_owned())
                         .and_modify(|cur| *cur = (*cur).max(seq))
@@ -724,8 +758,50 @@ impl CommittedWrites {
                     self.record_channel_account(account, host);
                 }
             }
-            "bot.memory.update" | "chat.send" | "chat.steer" | "chat.cancel"
-            | "host.set_primary" => {}
+            "chat.send" | "chat.steer" => {
+                if reply["offline_queued"] == true {
+                    return;
+                }
+                if let Ok(msg) = serde_json::from_value::<ChatMessage>(reply["message"].clone()) {
+                    let started_turn = reply["assistant_message_id"]
+                        .as_str()
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty());
+                    let key = (msg.thread_id.clone(), host.to_owned());
+                    self.chat_cancelled_turns.remove(&key);
+                    let receipt = ChatActivityReceipt {
+                        last_sequence: msg.sequence,
+                        last_message_at: msg.created_at,
+                        last_preview: msg.preview_text(140),
+                        started_turn,
+                    };
+                    let replace = self
+                        .chat_activity
+                        .get(&key)
+                        .is_none_or(|prev| prev.last_sequence <= receipt.last_sequence);
+                    if replace {
+                        self.chat_activity.insert(key, receipt);
+                    }
+                }
+            }
+            "chat.cancel" => {
+                if reply["offline_queued"] == true {
+                    return;
+                }
+                if reply["cancelled"] == true
+                    && let Some(tid) = reply["thread_id"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    let key = (tid.to_owned(), host.to_owned());
+                    if let Some(act) = self.chat_activity.get_mut(&key) {
+                        act.started_turn = false;
+                    }
+                    self.chat_cancelled_turns.insert(key);
+                }
+            }
+            "bot.memory.update" | "host.set_primary" => {}
             "env.save" => {
                 if let Ok(meta) =
                     serde_json::from_value::<BTreeMap<String, EnvEntryMeta>>(reply["env"].clone())
@@ -966,6 +1042,48 @@ impl CommittedWrites {
                     existing.unread_count = existing
                         .unread_count
                         .min(existing.last_sequence.saturating_sub(seq));
+                }
+            }
+        }
+        for ((tid, host), receipt) in &self.chat_activity {
+            let matched_idx = snapshot
+                .chat_threads
+                .iter()
+                .position(|t| chat_thread_matches(snapshot, tid, host, &t.id));
+            if let Some(idx) = matched_idx {
+                let existing = &mut snapshot.chat_threads[idx];
+                if receipt.last_sequence > existing.last_sequence {
+                    existing.last_sequence = receipt.last_sequence;
+                    existing.last_message_at =
+                        existing.last_message_at.max(receipt.last_message_at);
+                    if let Some(ref preview) = receipt.last_preview {
+                        existing.last_preview = Some(preview.clone());
+                    }
+                    if receipt.started_turn
+                        && !existing
+                            .active_acp_state
+                            .is_some_and(AcpSessionState::is_active)
+                    {
+                        existing.active_acp_state = Some(AcpSessionState::Starting);
+                    }
+                }
+            }
+        }
+        for (tid, host) in &self.chat_cancelled_turns {
+            let matched_ids: Vec<String> = snapshot
+                .chat_threads
+                .iter()
+                .filter(|t| chat_thread_matches(snapshot, tid, host, &t.id))
+                .map(|t| t.id.clone())
+                .collect();
+            for existing in &mut snapshot.chat_threads {
+                if matched_ids.contains(&existing.id) {
+                    existing.active_acp_state = None;
+                }
+            }
+            for sess in &mut snapshot.acp_sessions {
+                if matched_ids.contains(&sess.thread_id) && sess.state.is_active() {
+                    sess.state = AcpSessionState::Interrupted;
                 }
             }
         }
@@ -1248,6 +1366,27 @@ impl CommittedWrites {
                 .chat_threads
                 .iter()
                 .any(|t| &t.id == id && t.last_read_sequence < *seq)
+        });
+        self.chat_activity.retain(|(tid, host), receipt| {
+            snapshot.chat_threads.iter().any(|t| {
+                chat_thread_matches(snapshot, tid, host, &t.id)
+                    && t.last_sequence < receipt.last_sequence
+            })
+        });
+        self.chat_cancelled_turns.retain(|(tid, host)| {
+            let matched_ids: Vec<&str> = snapshot
+                .chat_threads
+                .iter()
+                .filter(|t| chat_thread_matches(snapshot, tid, host, &t.id))
+                .map(|t| t.id.as_str())
+                .collect();
+            snapshot.chat_threads.iter().any(|t| {
+                matched_ids.contains(&t.id.as_str())
+                    && t.active_acp_state.is_some_and(AcpSessionState::is_active)
+            }) || snapshot
+                .acp_sessions
+                .iter()
+                .any(|s| matched_ids.contains(&s.thread_id.as_str()) && s.state.is_active())
         });
         self.bots.retain(|id, (saved, _)| {
             !snapshot

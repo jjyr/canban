@@ -187,6 +187,17 @@ pub trait UiBackend: Send + Sync + 'static {
         active_project_id: Option<&str>,
     ) -> String;
 
+    /// Synchronously read a cached response for a read-only RPC (e.g. `chat.messages.list`),
+    /// returning `None` when uncached or unsupported.
+    fn cached_read(
+        &self,
+        _method: &str,
+        _params: &Value,
+        _active_project_id: Option<&str>,
+    ) -> Option<Value> {
+        None
+    }
+
     /// Optional banner notice reported by the connected server.
     fn server_notice(&self) -> Option<String> {
         None
@@ -350,74 +361,163 @@ pub async fn call_routed_async(
     params: Value,
     active_project_id: Option<&str>,
 ) -> Result<Value> {
+    call_routed_async_with(get(), method, params, active_project_id).await
+}
+
+pub async fn call_routed_async_with(
+    backend: Option<Arc<dyn UiBackend>>,
+    method: &str,
+    params: Value,
+    active_project_id: Option<&str>,
+) -> Result<Value> {
+    if let Some(backend) = backend {
+        let params = crate::with_ui_projection(method, params);
+        #[cfg(target_arch = "wasm32")]
+        {
+            return backend.call_routed(method, params, active_project_id);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let method = method.to_owned();
+            let project = active_project_id.map(str::to_owned);
+            return nsh_core::prelude::blocking(move || {
+                backend.call_routed(&method, params, project.as_deref())
+            })
+            .await
+            .map_err(|err| anyhow::anyhow!("Background task cancelled: {err}"))?;
+        }
+    }
     #[cfg(target_arch = "wasm32")]
     {
         crate::backend_web::call_routed(method, params, active_project_id).await
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let method = method.to_owned();
-        let project = active_project_id.map(str::to_owned);
-        nsh_core::prelude::blocking(move || call_routed(&method, params, project.as_deref()))
-            .await
-            .map_err(|err| anyhow::anyhow!("Background task cancelled: {err}"))?
+        let _ = (method, params, active_project_id);
+        anyhow::bail!("Gallery preview: no AppServer connected")
     }
 }
 
 pub async fn call_local_async(method: &str, params: Value) -> Result<Value> {
+    call_local_async_with(get(), method, params).await
+}
+
+pub async fn call_local_async_with(
+    backend: Option<Arc<dyn UiBackend>>,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
+    if let Some(backend) = backend {
+        let params = crate::with_ui_projection(method, params);
+        #[cfg(target_arch = "wasm32")]
+        {
+            return backend.call_local(method, params);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let method = method.to_owned();
+            return nsh_core::prelude::blocking(move || backend.call_local(&method, params))
+                .await
+                .map_err(|err| anyhow::anyhow!("Background task cancelled: {err}"))?;
+        }
+    }
     #[cfg(target_arch = "wasm32")]
     {
         crate::backend_web::call_local(method, params).await
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let method = method.to_owned();
-        nsh_core::prelude::blocking(move || call_local(&method, params))
-            .await
-            .map_err(|err| anyhow::anyhow!("Background task cancelled: {err}"))?
+        let _ = (method, params);
+        anyhow::bail!("Gallery preview: no AppServer connected")
     }
 }
 
 pub async fn call_all_hosts_async(method: &str, params: Value) -> Vec<(String, Result<Value>)> {
+    call_all_hosts_async_with(get(), method, params).await
+}
+
+pub async fn call_all_hosts_async_with(
+    backend: Option<Arc<dyn UiBackend>>,
+    method: &str,
+    params: Value,
+) -> Vec<(String, Result<Value>)> {
+    if let Some(backend) = backend {
+        let params = crate::with_ui_projection(method, params);
+        #[cfg(target_arch = "wasm32")]
+        {
+            return backend.call_all_hosts(method, params);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let method = method.to_owned();
+            return nsh_core::prelude::blocking(move || backend.call_all_hosts(&method, params))
+                .await
+                .unwrap_or_else(|err| {
+                    vec![(
+                        "local".to_owned(),
+                        Err(anyhow::anyhow!("Background task cancelled: {err}")),
+                    )]
+                });
+        }
+    }
     #[cfg(target_arch = "wasm32")]
     {
         crate::backend_web::call_all_hosts(method, params).await
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let method = method.to_owned();
-        nsh_core::prelude::blocking(move || call_all_hosts(&method, params))
-            .await
-            .unwrap_or_else(|err| {
-                vec![(
-                    "local".to_owned(),
-                    Err(anyhow::anyhow!("Background task cancelled: {err}")),
-                )]
-            })
+        let _ = (method, params);
+        vec![(
+            "local".to_owned(),
+            Err(anyhow::anyhow!("Gallery preview: no AppServer connected")),
+        )]
     }
 }
 
 pub async fn merged_snapshot_async() -> Result<Snapshot> {
+    merged_snapshot_async_with(get()).await
+}
+
+pub async fn merged_snapshot_async_with(backend: Option<Arc<dyn UiBackend>>) -> Result<Snapshot> {
+    if let Some(backend) = backend {
+        #[cfg(target_arch = "wasm32")]
+        {
+            return backend.merged_snapshot();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            return nsh_core::prelude::blocking(move || backend.merged_snapshot())
+                .await
+                .map_err(|err| anyhow::anyhow!("Background task cancelled: {err}"))?;
+        }
+    }
     #[cfg(target_arch = "wasm32")]
     {
         crate::backend_web::merged_snapshot().await
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        nsh_core::prelude::blocking(merged_snapshot)
-            .await
-            .map_err(|err| anyhow::anyhow!("Background task cancelled: {err}"))?
+        anyhow::bail!("Gallery preview: no AppServer connected")
     }
 }
 
 pub async fn merged_snapshot_if_changed_async() -> Result<Option<Snapshot>> {
+    merged_snapshot_if_changed_async_with(get()).await
+}
+
+pub async fn merged_snapshot_if_changed_async_with(
+    backend: Option<Arc<dyn UiBackend>>,
+) -> Result<Option<Snapshot>> {
+    if backend.is_some() {
+        return merged_snapshot_async_with(backend).await.map(Some);
+    }
     #[cfg(target_arch = "wasm32")]
     {
         crate::backend_web::merged_snapshot_if_changed().await
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        merged_snapshot_async().await.map(Some)
+        merged_snapshot_async_with(None).await.map(Some)
     }
 }
 
@@ -432,15 +532,31 @@ pub fn clear_snapshot_hash() {
 }
 
 pub async fn merged_runtime_state_async() -> Result<Option<RuntimeState>> {
+    merged_runtime_state_async_with(get()).await
+}
+
+pub async fn merged_runtime_state_async_with(
+    backend: Option<Arc<dyn UiBackend>>,
+) -> Result<Option<RuntimeState>> {
+    if let Some(backend) = backend {
+        #[cfg(target_arch = "wasm32")]
+        {
+            return backend.merged_runtime_state();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            return nsh_core::prelude::blocking(move || backend.merged_runtime_state())
+                .await
+                .map_err(|err| anyhow::anyhow!("Background task cancelled: {err}"))?;
+        }
+    }
     #[cfg(target_arch = "wasm32")]
     {
         crate::backend_web::merged_runtime_state().await
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        nsh_core::prelude::blocking(merged_runtime_state)
-            .await
-            .map_err(|err| anyhow::anyhow!("Background task cancelled: {err}"))?
+        Ok(None)
     }
 }
 
@@ -983,6 +1099,16 @@ impl UiBackend for ClientBackend {
     ) -> String {
         self.client
             .resolve_target_host(method, params, active_project_id)
+    }
+
+    fn cached_read(
+        &self,
+        method: &str,
+        params: &Value,
+        active_project_id: Option<&str>,
+    ) -> Option<Value> {
+        self.client
+            .read_cached_response(method, params, active_project_id)
     }
 
     fn server_notice(&self) -> Option<String> {

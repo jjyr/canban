@@ -6,6 +6,10 @@ pub mod card;
 pub(crate) mod channels;
 pub mod chats;
 pub mod chrome;
+pub use chrome::{
+    MOBILE_HEADER_RECONNECT_A11Y_LABEL, MobileHeaderReconnectStatus, MobileReconnectAction,
+    compute_mobile_header_reconnect_status,
+};
 pub mod diff;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pairing;
@@ -451,10 +455,10 @@ pub fn mobile_hosts(ui: Ui) -> Vec<HostSummary> {
 }
 
 /// Returns `true` when `host_id` is configured to use automatic Tailscale `WhoIs` sign-in.
-pub(crate) fn is_tailscale_auto_host(host_id: &str) -> bool {
+pub(crate) fn is_tailscale_auto_host(ui: Ui, host_id: &str) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        crate::backend::get()
+        ui.backend()
             .and_then(|b| b.saved_hosts().into_iter().find(|h| h.id == host_id))
             .is_some_and(|saved| {
                 matches!(
@@ -468,7 +472,7 @@ pub(crate) fn is_tailscale_auto_host(host_id: &str) -> bool {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = host_id;
+        let _ = (ui, host_id);
         false
     }
 }
@@ -644,11 +648,61 @@ fn render_sheet_modal(ui: Ui, state: MobileState, active: MobileSheet) -> AnyEle
     chrome::mobile_sheet(title, medium_default, close_cb, body).into_element()
 }
 
-fn gallery_root_header(state: MobileState, nav_model: Memo<RootNavModel>) -> impl IntoElement {
-    dynamic(move || {
+fn gallery_root_header(
+    ui: Ui,
+    state: MobileState,
+    nav_model: Memo<RootNavModel>,
+) -> impl IntoElement {
+    let left = dynamic(move || {
         let m = nav_model.get();
-        let right: AnyElement = match m.tab {
-            MobileTab::Chats => view().into_element(),
+        if m.tab == MobileTab::Board {
+            press_target()
+                .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                .min_h(px(44.))
+                .min_w(px(0.))
+                .max_w(px(260.))
+                .overflow_hidden()
+                .px_3()
+                .rounded(px(10.))
+                .bg(INSET)
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .active(|s| s.opacity(0.72).scale(0.97))
+                .child(
+                    text(m.active_project_name.clone())
+                        .text_size(px(15.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(TEXT)
+                        .truncate()
+                        .flex_1()
+                        .min_w(px(0.)),
+                )
+                .child(
+                    icon_tinted(Icon::ChevronDown, MUTED)
+                        .w(px(14.))
+                        .h(px(14.))
+                        .flex_shrink_0(),
+                )
+                .on_press(move |_: &()| {
+                    chrome::trigger_haptic(Haptic::Selection);
+                    state.open_sheet(MobileSheet::ProjectPicker);
+                })
+                .into_element()
+        } else {
+            text(root_title(&m))
+                .text_size(px(21.))
+                .font_weight(FontWeight::BOLD)
+                .letter_spacing(px(-0.3))
+                .text_color(TEXT)
+                .into_element()
+        }
+    });
+
+    let tab_action = dynamic(move || {
+        let m = nav_model.get();
+        match m.tab {
+            MobileTab::Chats => view().hidden().into_element(),
             MobileTab::Board => {
                 let pid = m.active_project_id.clone();
                 let has_proj = !pid.is_empty();
@@ -709,66 +763,33 @@ fn gallery_root_header(state: MobileState, nav_model: Memo<RootNavModel>) -> imp
                 })
                 .into_element(),
             #[cfg(target_arch = "wasm32")]
-            MobileTab::Settings => view().into_element(),
-        };
+            MobileTab::Settings => view().hidden().into_element(),
+        }
+    });
 
-        let left: AnyElement = if m.tab == MobileTab::Board {
-            press_target()
-                .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
-                .min_h(px(44.))
-                .min_w(px(0.))
-                .max_w(px(260.))
-                .overflow_hidden()
-                .px_3()
-                .rounded(px(10.))
-                .bg(INSET)
-                .flex_row()
-                .items_center()
-                .gap_1p5()
-                .active(|s| s.opacity(0.72).scale(0.97))
-                .child(
-                    text(m.active_project_name.clone())
-                        .text_size(px(15.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(TEXT)
-                        .truncate()
-                        .flex_1()
-                        .min_w(px(0.)),
-                )
-                .child(
-                    icon_tinted(Icon::ChevronDown, MUTED)
-                        .w(px(14.))
-                        .h(px(14.))
-                        .flex_shrink_0(),
-                )
-                .on_press(move |_: &()| {
-                    chrome::trigger_haptic(Haptic::Selection);
-                    state.open_sheet(MobileSheet::ProjectPicker);
-                })
-                .into_element()
-        } else {
-            text(root_title(&m))
-                .text_size(px(21.))
-                .font_weight(FontWeight::BOLD)
-                .letter_spacing(px(-0.3))
-                .text_color(TEXT)
-                .into_element()
-        };
+    // Keep `mobile_header_reconnect_indicator` mounted outside the `nav_model` `dynamic` blocks
+    // so tab or project switches never dispose its signals or live reconnect countdown timers.
+    let right = view()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .flex_shrink_0()
+        .child(chrome::mobile_header_reconnect_indicator(ui, state, None))
+        .child(tab_action);
 
-        view()
-            .w_full()
-            .h(px(52.))
-            .px_4()
-            .border_b_1()
-            .border_color(BORDER)
-            .bg(BACKGROUND)
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .child(left)
-            .child(right)
-    })
+    view()
+        .w_full()
+        .h(px(52.))
+        .px_4()
+        .border_b_1()
+        .border_color(BORDER)
+        .bg(BACKGROUND)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(left)
+        .child(right)
 }
 
 fn render_pushed_route(ui: Ui, state: MobileState, route: MobileRoute) -> AnyElement {
@@ -798,7 +819,7 @@ fn ios_tab_right_items(
     root_nav_model: Memo<RootNavModel>,
     tab: MobileTab,
 ) -> Vec<HeaderItem> {
-    match tab {
+    let mut items = match tab {
         MobileTab::Chats => Vec::new(),
         MobileTab::Board => {
             let m = root_nav_model.get();
@@ -859,7 +880,11 @@ fn ios_tab_right_items(
                     state.open_pairing(None);
                 }),
         ],
+    };
+    if let Some(item) = chrome::ios_header_reconnect_item(ui, state, None) {
+        items.push(item);
     }
+    items
 }
 
 fn tab_root_content(ui: Ui, state: MobileState, tab: MobileTab) -> AnyElement {
@@ -943,63 +968,6 @@ fn retained_web_tab_layer(ui: Ui, state: MobileState, tab: MobileTab) -> View {
         ))
 }
 
-#[cfg(target_arch = "wasm32")]
-fn ws_reconnect_banner() -> impl IntoElement {
-    when(crate::backend_web::ws_banner_visible, move || {
-        let label = move || match crate::backend_web::ws_connection_state() {
-            crate::backend_web::WsConnectionState::Disconnected => "Disconnected",
-            crate::backend_web::WsConnectionState::Reconnecting => "Reconnecting…",
-            crate::backend_web::WsConnectionState::Connected => "",
-        };
-        view()
-            .w_full()
-            .min_h(px(36.))
-            .px_4()
-            .py_1p5()
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(BORDER)
-            .bg(ATTENTION_SURFACE)
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(view().w(px(6.)).h(px(6.)).rounded_full().bg(ATTENTION))
-                    .child(
-                        text(label)
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ATTENTION),
-                    ),
-            )
-            .child(
-                press_target()
-                    .min_h(px(44.))
-                    .min_w(px(44.))
-                    .px_2p5()
-                    .rounded(px(6.))
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .active(|s| s.opacity(0.65))
-                    .child(
-                        text("Retry")
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(ACCENT),
-                    )
-                    .on_press(move |_: &()| {
-                        crate::backend_web::retry_ws_connect();
-                    }),
-            )
-    })
-}
-
 /// Reusable production mobile shell rendered by [`CanbanMobile`] and Gallery phone scenes.
 pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
     #[cfg(not(target_arch = "wasm32"))]
@@ -1069,7 +1037,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             .header_style_with(|s| s.text_color(TEXT).tint_color(ACCENT))
             .title(move || root_title(&root_nav_model.get()))
             .header_back_title(move || root_back_title(root_nav_model.get().tab))
-            .header(gallery_root_header(state, root_nav_model))
+            .header(gallery_root_header(ui, state, root_nav_model))
             .child(root_body);
 
         let stack = nav_stack().child(root_page).child(each(
@@ -1081,7 +1049,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         let shell = view().size_full().flex_col().min_h(px(0.)).bg(BACKGROUND);
         #[cfg(target_arch = "wasm32")]
         {
-            shell.child(ws_reconnect_banner()).child(
+            shell.child(
                 view()
                     .relative()
                     .flex_1()
@@ -1251,7 +1219,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn has_configured_host(ui: Ui) -> bool {
-    crate::backend::get().is_some_and(|backend| {
+    ui.backend().is_some_and(|backend| {
         backend.remote_client().is_none() || !backend.saved_hosts().is_empty()
     }) || ui.hosts.with_untracked(|h| !h.is_empty())
 }
@@ -1267,7 +1235,7 @@ pub fn CanbanMobile() -> impl IntoElement {
 
     // Seed device-local preferences (theme) synchronously on pure-remote startup
     // so the very first rendered frame uses the saved theme without flashing the default palette.
-    if let Some(backend) = crate::backend::get().filter(|b| b.remote_client().is_some())
+    if let Some(backend) = ui.backend().filter(|b| b.remote_client().is_some())
         && let Ok(state_val) = backend.call_local("utilities.state", serde_json::json!({}))
     {
         ui.utility.set(state_val);
@@ -1287,7 +1255,7 @@ pub fn CanbanMobile() -> impl IntoElement {
         }
     });
 
-    if let Some(mut events_rx) = crate::backend::subscribe() {
+    if let Some(mut events_rx) = ui.subscribe_backend() {
         ui.spawn(async move {
             while let Some(first) = events_rx.recv().await {
                 let mut events = vec![first];
@@ -1328,7 +1296,7 @@ pub fn CanbanMobile() -> impl IntoElement {
         let cur = lifecycle();
         let was = prev_lifecycle.replace(cur);
         if cur == Lifecycle::Active && was != Lifecycle::Active {
-            crate::backend::on_foreground();
+            ui.on_foreground();
             if has_configured_host(ui) {
                 crate::presenter::refresh(ui);
             }

@@ -8,7 +8,7 @@ use canban_ui_kit::{tokens::*, *};
 use nsh_base::{alert_dialog, dialog};
 use nsh_core::{
     Haptic, HapticImpact, PanActivation, PanDirection,
-    element::{PanEvent, Spring},
+    element::{PanEvent, Spring, header::HeaderItem},
     mobile::{TabBarItem, tab_bar},
     prelude::*,
 };
@@ -499,223 +499,290 @@ pub(crate) fn confirm_destructive(
     });
 }
 
-/// Rounded inset offline/sync alert card shown inside mobile scroll content when relevant.
-/// Renders `view().hidden()` (`display: none`) when idle so flex `gap` reserves zero height.
-pub(crate) fn offline_sync_banner(
-    ui: Ui,
-    state: MobileState,
-    scope_host_id: Option<String>,
-) -> impl IntoElement {
-    offline_sync_banner_inner(ui, state, scope_host_id, false)
+/// Accessibility label for the compact mobile header reconnect status control.
+pub const MOBILE_HEADER_RECONNECT_A11Y_LABEL: &str = "Connection status";
+
+/// Action performed when the user taps the compact mobile header reconnect status indicator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MobileReconnectAction {
+    RetryWebSocket,
+    ReconnectHost(Option<String>),
+    OpenSyncConflicts,
+    OpenHostDetail(String),
 }
 
-/// Edge-inset variant (`px_4 pt_2`) for containers without horizontal padding (such as `Board`).
-pub(crate) fn offline_sync_banner_inset(
-    ui: Ui,
-    state: MobileState,
-    scope_host_id: Option<String>,
-) -> impl IntoElement {
-    offline_sync_banner_inner(ui, state, scope_host_id, true)
+/// Pure, DST-observable state for the compact mobile header reconnect indicator.
+/// Returns `None` (zero layout footprint) when all connections and queues are healthy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MobileHeaderReconnectStatus {
+    pub label: String,
+    pub tone: Tone,
+    pub action: MobileReconnectAction,
+    pub live_offline: Option<(HostConnectionState, Option<u64>)>,
+    pub pending_total: usize,
 }
 
-fn offline_sync_banner_inner(
-    ui: Ui,
-    state: MobileState,
-    scope_host_id: Option<String>,
-    with_outer_padding: bool,
-) -> impl IntoElement {
-    #[derive(Clone, PartialEq, Eq)]
-    struct BannerModel {
-        kind: u8, // 0 = hidden, 1 = offline, 2 = conflict, 3 = pending
-        text: String,
-        suffix: String,
-        cta: &'static str,
-        open_sync: bool,
-        host_id: Option<String>,
-        offline_live: Option<(HostConnectionState, Option<u64>)>,
+/// Pure projection computing the compact mobile header reconnect indicator state.
+pub fn compute_mobile_header_reconnect_status(
+    ws_status_label: Option<&str>,
+    hosts: &[HostSummary],
+    now_ms: u64,
+) -> Option<MobileHeaderReconnectStatus> {
+    if let Some(ws_label) = ws_status_label.map(str::trim).filter(|s| !s.is_empty()) {
+        let tone = if ws_label.starts_with("Reconnecting") {
+            Tone::Info
+        } else {
+            Tone::Attention
+        };
+        return Some(MobileHeaderReconnectStatus {
+            label: ws_label.to_owned(),
+            tone,
+            action: MobileReconnectAction::RetryWebSocket,
+            live_offline: None,
+            pending_total: 0,
+        });
     }
 
-    let model = computed(move || {
-        let hosts = mobile_hosts(ui);
-        let scoped: Vec<HostSummary> = match &scope_host_id {
-            Some(hid) => hosts.into_iter().filter(|h| &h.id == hid).collect(),
-            None => hosts,
-        };
-        let offline_hosts: Vec<&HostSummary> =
-            scoped.iter().filter(|h| !h.is_connected()).collect();
-        let pending_total: usize = scoped.iter().map(|h| h.pending_mutations).sum();
-        let conflict_total: usize = scoped.iter().map(|h| h.sync_conflicts).sum();
+    let conflict_total: usize = hosts.iter().map(|h| h.sync_conflicts).sum();
+    if conflict_total > 0 {
+        return Some(MobileHeaderReconnectStatus {
+            label: format!(
+                "{conflict_total} sync issue{}",
+                if conflict_total == 1 { "" } else { "s" }
+            ),
+            tone: Tone::Attention,
+            action: MobileReconnectAction::OpenSyncConflicts,
+            live_offline: None,
+            pending_total: 0,
+        });
+    }
 
-        if conflict_total > 0 {
-            BannerModel {
-                kind: 2,
-                text: format!(
-                    "{conflict_total} sync issue{} need attention",
-                    if conflict_total == 1 { "" } else { "s" }
-                ),
-                suffix: String::new(),
-                cta: "Resolve",
-                open_sync: true,
-                host_id: None,
-                offline_live: None,
+    let offline_hosts: Vec<&HostSummary> = hosts.iter().filter(|h| !h.is_connected()).collect();
+    let pending_total: usize = hosts.iter().map(|h| h.pending_mutations).sum();
+    if !offline_hosts.is_empty() {
+        let primary = offline_hosts
+            .iter()
+            .filter_map(|h| h.next_retry_at.map(|ts| (ts, *h)))
+            .min_by_key(|(ts, _)| *ts)
+            .map(|(_, h)| h)
+            .or_else(|| {
+                offline_hosts.iter().copied().find(|h| {
+                    matches!(
+                        h.connection,
+                        HostConnectionState::Connecting | HostConnectionState::Reconnecting { .. }
+                    )
+                })
+            })
+            .unwrap_or(offline_hosts[0]);
+        let is_reconnecting = matches!(
+            primary.connection,
+            HostConnectionState::Connecting | HostConnectionState::Reconnecting { .. }
+        );
+        let label = match &primary.connection {
+            HostConnectionState::Connecting | HostConnectionState::Reconnecting { .. } => {
+                "Reconnecting…".to_owned()
             }
-        } else if !offline_hosts.is_empty() {
-            let names = offline_hosts
-                .iter()
-                .map(|h| h.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let suffix = if pending_total > 0 {
-                format!(" · {pending_total} change(s) queued")
-            } else {
-                " · showing cached data".to_owned()
-            };
-            let offline_live = if offline_hosts.len() == 1 {
-                Some((
-                    offline_hosts[0].connection.clone(),
-                    offline_hosts[0].next_retry_at,
-                ))
-            } else {
-                offline_hosts
-                    .iter()
-                    .filter_map(|h| h.next_retry_at.map(|ts| (ts, h)))
-                    .min_by_key(|(ts, _)| *ts)
-                    .map(|(_, h)| (h.connection.clone(), h.next_retry_at))
-                    .or_else(|| {
-                        offline_hosts
-                            .iter()
-                            .find(|h| {
-                                matches!(
-                                    h.connection,
-                                    HostConnectionState::Connecting
-                                        | HostConnectionState::Reconnecting { .. }
-                                )
-                            })
-                            .map(|h| (h.connection.clone(), h.next_retry_at))
-                    })
-            };
-            BannerModel {
-                kind: 1,
-                text: names,
-                suffix,
-                cta: "Retry",
-                open_sync: false,
-                host_id: (offline_hosts.len() == 1).then(|| offline_hosts[0].id.clone()),
-                offline_live,
+            HostConnectionState::Updating { .. } => "Updating…".to_owned(),
+            HostConnectionState::ApiMismatch { .. } => "Update".to_owned(),
+            HostConnectionState::KeyMismatch { .. } => "Key mismatch".to_owned(),
+            _ => {
+                if let Some(retry_at) = primary.next_retry_at
+                    && retry_at > now_ms
+                {
+                    let secs = retry_at.saturating_sub(now_ms).div_ceil(1000).max(1);
+                    format!("Retry in {secs}s")
+                } else if pending_total > 0 {
+                    format!("Offline · {pending_total} queued")
+                } else {
+                    "Offline".to_owned()
+                }
             }
-        } else if pending_total > 0 {
-            BannerModel {
-                kind: 3,
-                text: format!("Syncing {pending_total} pending change(s)…"),
-                suffix: String::new(),
-                cta: "Queue",
-                open_sync: true,
-                host_id: None,
-                offline_live: None,
-            }
+        };
+        let host_id = (offline_hosts.len() == 1).then(|| offline_hosts[0].id.clone());
+        let action = if matches!(primary.connection, HostConnectionState::ApiMismatch { .. }) {
+            MobileReconnectAction::OpenHostDetail(primary.id.clone())
         } else {
-            BannerModel {
-                kind: 0,
-                text: String::new(),
-                suffix: String::new(),
-                cta: "",
-                open_sync: false,
-                host_id: None,
-                offline_live: None,
-            }
+            MobileReconnectAction::ReconnectHost(host_id)
+        };
+        return Some(MobileHeaderReconnectStatus {
+            label,
+            tone: if is_reconnecting {
+                Tone::Info
+            } else {
+                Tone::Attention
+            },
+            action,
+            live_offline: Some((primary.connection.clone(), primary.next_retry_at)),
+            pending_total,
+        });
+    }
+
+    if pending_total > 0 {
+        return Some(MobileHeaderReconnectStatus {
+            label: format!("{pending_total} queued"),
+            tone: Tone::Info,
+            action: MobileReconnectAction::OpenSyncConflicts,
+            live_offline: None,
+            pending_total,
+        });
+    }
+
+    None
+}
+
+pub(crate) fn active_mobile_header_reconnect_status(
+    ui: Ui,
+    scope_host_id: Option<&str>,
+) -> Option<MobileHeaderReconnectStatus> {
+    #[cfg(target_arch = "wasm32")]
+    let ws_label = if crate::backend_web::ws_banner_visible() {
+        match crate::backend_web::ws_connection_state() {
+            crate::backend_web::WsConnectionState::Disconnected => Some("Offline"),
+            crate::backend_web::WsConnectionState::Reconnecting => Some("Reconnecting…"),
+            crate::backend_web::WsConnectionState::Connected => None,
         }
-    });
+    } else {
+        None
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let ws_label: Option<&str> = None;
+
+    let hosts = mobile_hosts(ui);
+    let scoped: Vec<HostSummary> = match scope_host_id {
+        Some(hid) => hosts.into_iter().filter(|h| h.id == hid).collect(),
+        None => hosts,
+    };
+    compute_mobile_header_reconnect_status(ws_label, &scoped, ui.now_ms())
+}
+
+pub(crate) fn trigger_mobile_reconnect_action(
+    ui: Ui,
+    state: MobileState,
+    action: &MobileReconnectAction,
+) {
+    trigger_haptic(Haptic::Selection);
+    match action {
+        MobileReconnectAction::RetryWebSocket => {
+            #[cfg(target_arch = "wasm32")]
+            crate::backend_web::retry_ws_connect();
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::hosts::reconnect_host(ui, None);
+        }
+        MobileReconnectAction::ReconnectHost(host_id) => {
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = (ui, host_id);
+                crate::backend_web::retry_ws_connect();
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::hosts::reconnect_host(ui, host_id.clone());
+        }
+        MobileReconnectAction::OpenSyncConflicts => {
+            state.open_sheet(MobileSheet::SyncConflicts);
+        }
+        MobileReconnectAction::OpenHostDetail(host_id) => {
+            state.push_host_detail(host_id.clone());
+        }
+    }
+}
+
+/// Optional iOS native navigation-bar `HeaderItem` for the compact mobile reconnect indicator.
+/// Returns `None` when all connections and queues are healthy.
+pub(crate) fn ios_header_reconnect_item(
+    ui: Ui,
+    state: MobileState,
+    scope_host_id: Option<&str>,
+) -> Option<HeaderItem> {
+    let st = active_mobile_header_reconnect_status(ui, scope_host_id)?;
+    let symbol = match st.action {
+        MobileReconnectAction::OpenSyncConflicts => "exclamationmark.triangle",
+        MobileReconnectAction::OpenHostDetail(_) => "arrow.down.circle",
+        _ => "arrow.clockwise",
+    };
+    let action = st.action;
+    Some(
+        HeaderItem::symbol(symbol)
+            .key("mobile-reconnect-status")
+            .label(st.label)
+            .on_press(move || trigger_mobile_reconnect_action(ui, state, &action)),
+    )
+}
+
+/// Compact, borderless reconnect status indicator placed inside Mobile nav headers.
+/// Renders `view().hidden()` (zero layout footprint) when all hosts/WebSocket are connected.
+pub(crate) fn mobile_header_reconnect_indicator(
+    ui: Ui,
+    state: MobileState,
+    scope_host_id: Option<String>,
+) -> impl IntoElement {
+    let status_memo =
+        computed(move || active_mobile_header_reconnect_status(ui, scope_host_id.as_deref()));
 
     dynamic(move || {
-        let m = model.get();
-        if m.kind == 0 {
+        let Some(st) = status_memo.get() else {
             return view().hidden();
-        }
-        let tone = match m.kind {
-            2 | 1 => Tone::Attention,
-            _ => Tone::Info,
         };
-        let (bg, fg) = tone_colors(tone);
-        let open_sync = m.open_sync;
-        let host_id = m.host_id;
-        let banner_label: AnyElement = if m.kind == 1 {
-            if let Some((conn, next_retry_at)) = m.offline_live {
-                let live_status = crate::hosts::live_offline_status_text(ui, conn, next_retry_at);
-                let names = m.text;
-                let suffix = m.suffix;
-                text(move || {
-                    let st = live_status();
-                    format!("{names} · {st}{suffix}")
-                })
-                .text_size(px(13.5))
-                .line_height(px(18.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(fg)
-                .flex_1()
-                .min_w(px(0.))
-                .into_element()
-            } else {
-                text(format!("Offline ({}){}", m.text, m.suffix))
-                    .text_size(px(13.5))
-                    .line_height(px(18.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(fg)
-                    .flex_1()
-                    .min_w(px(0.))
-                    .into_element()
-            }
+        let dot_color = match st.tone {
+            Tone::Attention | Tone::Danger => ATTENTION,
+            _ => ACCENT,
+        };
+        let fg = match st.tone {
+            Tone::Attention | Tone::Danger => ATTENTION,
+            _ => ACCENT,
+        };
+        let action = st.action.clone();
+        let pending_total = st.pending_total;
+        let label_el: AnyElement = if let Some((conn, next_retry_at)) = st.live_offline {
+            let live_status = crate::hosts::live_offline_status_text(ui, conn, next_retry_at);
+            text(move || {
+                let base = live_status();
+                if pending_total > 0 {
+                    SharedString::from(format!("{base} · {pending_total} queued"))
+                } else {
+                    base
+                }
+            })
+            .text_size(px(12.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(fg)
+            .tabular_nums()
+            .truncate()
+            .into_element()
         } else {
-            text(m.text)
-                .text_size(px(13.5))
-                .line_height(px(18.))
+            text(st.label)
+                .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(fg)
-                .flex_1()
-                .min_w(px(0.))
+                .tabular_nums()
+                .truncate()
                 .into_element()
         };
-        let card = view()
-            .w_full()
-            .rounded(px(10.))
-            .px_3p5()
-            .py_2p5()
-            .bg(bg)
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_2p5()
-            .child(banner_label)
-            .child(
-                press_target()
-                    .min_h(px(44.))
-                    .min_w(px(44.))
-                    .px_3()
-                    .rounded(px(8.))
-                    .bg(SURFACE)
-                    .items_center()
-                    .justify_center()
-                    .active(|s| s.opacity(0.75))
-                    .child(
-                        text(m.cta)
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(fg),
-                    )
-                    .on_press(move |_: &()| {
-                        trigger_haptic(Haptic::Selection);
-                        if open_sync {
-                            state.open_sheet(MobileSheet::SyncConflicts);
-                        } else {
-                            crate::hosts::reconnect_host(ui, host_id.clone());
-                        }
-                    }),
-            );
 
-        if with_outer_padding {
-            view().w_full().flex_shrink_0().px_4().pt_2().child(card)
-        } else {
-            card
-        }
+        view().flex_shrink_0().child(
+            press_target()
+                .min_h(px(44.))
+                .px_2p5()
+                .rounded_full()
+                .bg(CLEAR)
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .cursor_pointer()
+                .active(|s| s.opacity(0.65))
+                .accessibility_label(Some(SharedString::from(MOBILE_HEADER_RECONNECT_A11Y_LABEL)))
+                .child(
+                    view()
+                        .w(px(6.))
+                        .h(px(6.))
+                        .rounded_full()
+                        .bg(dot_color)
+                        .flex_shrink_0(),
+                )
+                .child(label_el)
+                .on_press(move |_: &()| {
+                    trigger_mobile_reconnect_action(ui, state, &action);
+                }),
+        )
     })
 }
 

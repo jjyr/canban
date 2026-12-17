@@ -6,10 +6,10 @@ use super::terminals;
 use super::{
     CardSegment, MobileSheet, MobileState,
     chrome::{
-        MOBILE_BODY, empty_state, hairline_divider, is_ios, mobile_body, mobile_button,
-        mobile_field, mobile_footnote, mobile_inline_button, mobile_segmented_control,
-        mobile_subhead, mobile_title, offline_sync_banner, section_header, surface_block,
-        trigger_haptic,
+        MOBILE_BODY, empty_state, hairline_divider, ios_header_reconnect_item, is_ios, mobile_body,
+        mobile_button, mobile_field, mobile_footnote, mobile_header_reconnect_indicator,
+        mobile_inline_button, mobile_segmented_control, mobile_subhead, mobile_title,
+        section_header, surface_block, trigger_haptic,
     },
     diff,
 };
@@ -897,6 +897,8 @@ pub(crate) fn pushed_page(
                 .flex_row()
                 .items_center()
                 .gap_1p5()
+                .flex_shrink_0()
+                .child(mobile_header_reconnect_indicator(ui, state, None))
                 .child(
                     press_target()
                         .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
@@ -937,8 +939,6 @@ pub(crate) fn pushed_page(
                 ),
         );
 
-    let host_scope = computed(move || model.get().map(|m| m.host_id).filter(|h| !h.is_empty()));
-
     let mut page = nav_page()
         .key(format!("mobile-card:{card_id}"))
         .title(title_fn)
@@ -954,12 +954,16 @@ pub(crate) fn pushed_page(
 
     if is_ios() {
         page = page.header_right_items(move || {
-            vec![
+            let mut items = vec![
                 HeaderItem::symbol("ellipsis.circle")
                     .key("card-more")
                     .label("Card actions")
                     .menu(more_menu()),
-            ]
+            ];
+            if let Some(item) = ios_header_reconnect_item(ui, state, None) {
+                items.push(item);
+            }
+            items
         });
     } else {
         page = page.header(desktop_header);
@@ -1052,12 +1056,6 @@ pub(crate) fn pushed_page(
                         ))
                 },
             ))
-            .child(dynamic(move || {
-                view()
-                    .w_full()
-                    .px_4()
-                    .child(offline_sync_banner(ui, state, host_scope.get()))
-            }))
             .child({
                 let pane_stack = view()
                     .flex_1()

@@ -3,9 +3,10 @@
 use super::{
     CardSegment, MobileState,
     chrome::{
-        empty_state, hairline_divider, hairline_list_inset, is_ios, mobile_button, mobile_field,
-        mobile_footnote, mobile_inline_button, mobile_sheet, mobile_switch, mobile_title,
-        offline_sync_banner, section_header, trigger_haptic,
+        empty_state, hairline_divider, hairline_list_inset, ios_header_reconnect_item, is_ios,
+        mobile_button, mobile_field, mobile_footnote, mobile_header_reconnect_indicator,
+        mobile_inline_button, mobile_sheet, mobile_switch, mobile_title, section_header,
+        trigger_haptic,
     },
 };
 use crate::chats::state::{find_main_thread_id, strip_host_prefix};
@@ -367,7 +368,7 @@ pub fn pushed_page(ui: Ui, state: MobileState) -> impl IntoElement {
 
     if is_ios() {
         page = page.header_right_items(move || {
-            vec![
+            let mut items = vec![
                 HeaderItem::symbol("plus")
                     .key("schedules-create")
                     .label("New Schedule")
@@ -382,7 +383,11 @@ pub fn pushed_page(ui: Ui, state: MobileState) -> impl IntoElement {
                         trigger_haptic(Haptic::Selection);
                         crate::presenter::refresh(ui);
                     }),
-            ]
+            ];
+            if let Some(item) = ios_header_reconnect_item(ui, state, None) {
+                items.push(item);
+            }
+            items
         });
     } else {
         page = page.header(
@@ -432,6 +437,8 @@ pub fn pushed_page(ui: Ui, state: MobileState) -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .gap_1()
+                        .flex_shrink_0()
+                        .child(mobile_header_reconnect_indicator(ui, state, None))
                         .child(
                             press_target()
                                 .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
@@ -520,7 +527,6 @@ fn screen_with_create(ui: Ui, state: MobileState, create_open: Signal<bool>) -> 
                 .pt_2()
                 .pb(px(40.))
                 .gap_5()
-                .child(offline_sync_banner(ui, state, None))
                 .child(dynamic(move || {
                     let m = model.get();
                     if m.schedules.is_empty()

@@ -5,9 +5,9 @@ use super::{
     bots::{account_status_color, channel_platform_icon},
     chrome::{
         MOBILE_BODY, MOBILE_SUBHEAD, confirm_destructive, empty_state, hairline_divider,
-        hairline_list_inset, is_ios, mobile_button, mobile_footnote, mobile_inline_button,
-        mobile_segmented_control, mobile_title, offline_sync_banner, section_header,
-        tab_scroll_bottom_pad, trigger_haptic,
+        hairline_list_inset, ios_header_reconnect_item, is_ios, mobile_button, mobile_footnote,
+        mobile_header_reconnect_indicator, mobile_inline_button, mobile_segmented_control,
+        mobile_title, section_header, tab_scroll_bottom_pad, trigger_haptic,
     },
 };
 use crate::InFlightMutationKind;
@@ -1179,7 +1179,6 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         .flex_col()
         .min_h(px(0.))
         .bg(BACKGROUND)
-        .child(offline_sync_banner(ui, state, None))
         .child(
             scroll().flex_1().min_h(px(0.)).child(
                 view()
@@ -2037,7 +2036,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
 
     if is_ios() {
         page = page.header_right_items(move || {
-            vec![
+            let mut items = vec![
                 HeaderItem::symbol("plus")
                     .key("channels-add")
                     .label("Add Channel")
@@ -2045,7 +2044,11 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         trigger_haptic(Haptic::Selection);
                         add_open.set(true);
                     }),
-            ]
+            ];
+            if let Some(item) = ios_header_reconnect_item(ui, state, None) {
+                items.push(item);
+            }
+            items
         });
     } else {
         page = page.header(
@@ -2091,32 +2094,44 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         .child(mobile_title("Channels").truncate()),
                 )
                 .child(
-                    press_target()
-                        .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
-                        .w(px(44.))
-                        .h(px(44.))
-                        .min_w(px(44.))
-                        .min_h(px(44.))
-                        .rounded_full()
+                    view()
+                        .flex_row()
                         .items_center()
-                        .justify_center()
-                        .active(|s| s.opacity(0.65).scale(0.94))
-                        .accessibility_label(Some(SharedString::from("Add Channel")))
+                        .gap_1()
+                        .flex_shrink_0()
+                        .child(mobile_header_reconnect_indicator(ui, state, None))
                         .child(
-                            view()
-                                .w(px(34.))
-                                .h(px(34.))
+                            press_target()
+                                .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                                .w(px(44.))
+                                .h(px(44.))
+                                .min_w(px(44.))
+                                .min_h(px(44.))
                                 .rounded_full()
-                                .bg(ACCENT_FILL)
                                 .items_center()
                                 .justify_center()
-                                .pointer_events(PointerEvents::None)
-                                .child(icon_tinted(Icon::Plus, ON_ACCENT).w(px(16.)).h(px(16.))),
-                        )
-                        .on_press(move |_: &()| {
-                            trigger_haptic(Haptic::Selection);
-                            add_open.set(true);
-                        }),
+                                .active(|s| s.opacity(0.65).scale(0.94))
+                                .accessibility_label(Some(SharedString::from("Add Channel")))
+                                .child(
+                                    view()
+                                        .w(px(34.))
+                                        .h(px(34.))
+                                        .rounded_full()
+                                        .bg(ACCENT_FILL)
+                                        .items_center()
+                                        .justify_center()
+                                        .pointer_events(PointerEvents::None)
+                                        .child(
+                                            icon_tinted(Icon::Plus, ON_ACCENT)
+                                                .w(px(16.))
+                                                .h(px(16.)),
+                                        ),
+                                )
+                                .on_press(move |_: &()| {
+                                    trigger_haptic(Haptic::Selection);
+                                    add_open.set(true);
+                                }),
+                        ),
                 ),
         );
     }

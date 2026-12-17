@@ -35,7 +35,6 @@ pub fn screen(ui: Ui) -> impl IntoElement {
         .flex_1()
         .min_h(px(0.))
         .min_w(px(0.))
-        .child(crate::hosts::offline_banner(ui))
         .child(
             view()
                 .flex_1()

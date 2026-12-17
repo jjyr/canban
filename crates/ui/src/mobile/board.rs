@@ -6,8 +6,8 @@ use super::{
     chrome::{
         MOBILE_CAPTION, MOBILE_FOOTNOTE, disclosure_chevron, empty_state, hairline_divider_inset,
         hairline_list_inset, is_mobile_os, mobile_button, mobile_field, mobile_footnote,
-        mobile_inline_button, mobile_subhead, mobile_title, offline_sync_banner_inset,
-        section_header, tab_scroll_bottom_pad, trigger_haptic,
+        mobile_inline_button, mobile_subhead, mobile_title, section_header, tab_scroll_bottom_pad,
+        trigger_haptic,
     },
     mobile_hosts,
 };
@@ -724,16 +724,6 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             )
     });
 
-    let scoped_banner = dynamic(move || -> AnyElement {
-        #[cfg(target_arch = "wasm32")]
-        if !strip_ready.get() {
-            return view().hidden().into_element();
-        }
-        let hid = header_model.get().host_id;
-        let scope = (!hid.is_empty()).then_some(hid);
-        offline_sync_banner_inset(ui, state, scope).into_element()
-    });
-
     let pager = view()
         .flex_1()
         .w_full()
@@ -1031,7 +1021,6 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         .min_h(px(0.))
         .bg(BACKGROUND)
         .child(stage_strip)
-        .child(scoped_banner)
         .child(pager)
 }
 
