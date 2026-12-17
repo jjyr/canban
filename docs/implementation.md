@@ -4,7 +4,7 @@ Canban is a native Rust desktop workbench (macOS AppKit/Metal and Linux GTK4 via
 
 Current protocol & schema baselines:
 - **Workflow YAML schema:** `schema: 14` (`crates/workflow-engine/src/migrations.rs`)
-- **Desktop API:** `DESKTOP_API = 118` (`crates/updater/src/lib.rs`)
+- **Desktop API:** `DESKTOP_API = 119` (`crates/updater/src/lib.rs`)
 - **NSH pin:** `79cdf201c902501d60cb01e786373207c05e33af` (`Cargo.toml`)
 
 ## Shipped Core Capabilities
@@ -26,7 +26,7 @@ Current protocol & schema baselines:
 ### Multi-Host `Noise_XX` E2EE, Sync & Mobile Web App
 - **Mandatory `Noise_XX_25519_ChaChaPoly_BLAKE2s` E2EE** over `yamux/1` TCP (`canban-transport`, zero plaintext downgrade) with pure X25519 public-key auth (`authorized_devices.json`), strict `?pk=` host-key pinning, Tailscale `WhoIs` auto-auth, and on-demand Tailnet discovery (`host.discover_canban`). See [Multi-Host Daemons](multi-host.md).
 - **Offline 3-way sync (`canban-sync`):** Up to 500 queued offline mutations per host with optimistic overlays, 64 MiB per-host read cache, and FIFO replay with 3-way field merge. See [Offline Sync](offline-sync.md).
-- **Mobile Web App (PWA):** Served by `canban-web` / `canban-web-app` (WebAssembly) alongside `canban-ios` native host support, sharing `canban-client`. See [Unified Client](unified-client.md) and [Mobile Interaction](mobile-interaction.md).
+- **Mobile Web App (PWA):** Served by `canban-web` / `canban-web-app` (WebAssembly) alongside `canban-ios` native host support, sharing `canban-client`. Supports optional **Cloudflare Named Tunnel** (`cloudflared`, Vault-encrypted token, optional Cloudflare Access) alongside **Tailscale Serve** for HTTPS exposure (both can run simultaneously). See [Unified Client](unified-client.md), [Mobile Interaction](mobile-interaction.md), and [Cloudflare Tunnel](cloudflare-tunnel.md).
 
 ### GitHub Workspace, Git Workbench, Insights & Notifications
 - **GitHub (`canban-github`):** `gh` CLI primary transport + optional `canban-app` Device Flow fallback, automatic remote detection, Issue/PR intake, Board filters, remote PR review, automated `canban review publish`, and disposable file-backed ETag caches. See [GitHub Workspace](github-workspace.md).

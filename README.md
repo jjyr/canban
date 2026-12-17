@@ -75,7 +75,7 @@ Connect remote Linux development machines directly over end-to-end encrypted lin
 ## Privacy &amp; Security
 
 - **Local-first, zero telemetry**: No cloud account, no analytics, and no tracking. Boards, tasks, workflows, and logs stay on your own machines.
-- **Encrypted secrets**: Workflow secrets and messaging channel tokens are encrypted at rest locally and never stored in plaintext.
+- **Encrypted secrets**: Workflow secrets, messaging channel tokens, and Cloudflare Tunnel tokens are encrypted at rest locally and never stored in plaintext.
 - **Direct end-to-end encryption**: Connections between your desktop, remote Linux hosts, and mobile web app are encrypted directly with no relay servers.
 - **Simulation-tested reliability**: Sync, workflows, channels, and UI state are continuously verified with deterministic simulation testing (`mise run sim`).
 
@@ -97,7 +97,7 @@ curl -fsSL https://canban.dev/install.sh | bash -s -- --headless
 
 ### Mobile Web App (iOS Safari &amp; Android Chrome)
 
-Start the built-in web gateway and scan the QR code from your phone (works locally or over Tailscale Serve HTTPS, and supports **Add to Home Screen**):
+Start the built-in web gateway and scan the QR code from your phone (works locally, over **Tailscale Serve**, or via an optional **Cloudflare Named Tunnel** HTTPS hostname—both can run simultaneously—and supports **Add to Home Screen**; see [Cloudflare Tunnel Guide](docs/cloudflare-tunnel.md)):
 
 ```bash
 canban web start

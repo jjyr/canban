@@ -143,6 +143,8 @@ class WebsiteTest(unittest.TestCase):
                     self.assertNotIn("canban webui", text.lower())
                     self.assertNotIn("canban card adopt", text.lower())
                     self.assertNotIn("canban reply", text.lower())
+                    self.assertNotIn("trycloudflare", text.lower())
+                    self.assertNotIn("quick tunnel", text.lower())
                     self.assertNotIn("terminals sidebar", text.lower())
                     self.assertNotIn("terminals 侧边栏", text.lower())
                     self.assertNotIn("terminals 側邊欄", text.lower())
@@ -433,8 +435,14 @@ class WebsiteTest(unittest.TestCase):
         for lang in website.LANGUAGE_CODES:
             docs_html = (self.output / website.route(lang, "docs").lstrip("/") / "index.html").read_text()
             self.assertIn('id="privacy-security"', docs_html, lang)
+            remote_html = (self.output / website.route(lang, "docs/remote-hosts").lstrip("/") / "index.html").read_text()
+            self.assertIn('id="cloudflare-tunnel"', remote_html, lang)
             localized_remote_md = (self.output / website.md_route(lang, "docs/remote-hosts").lstrip("/")).read_text()
-            for term in ("Noise_XX", "trust_tailscale_self", "host.discover_canban", "WhoIs"):
+            for term in (
+                "Noise_XX", "trust_tailscale_self", "host.discover_canban", "WhoIs",
+                "Cloudflare Named Tunnel", "cloudflared", "TUNNEL_TOKEN", "CF-Connecting-IP",
+                "--cloudflare-tunnel", "--cloudflare-url", "CANBAN_CF_TUNNEL_TOKEN", "Cloudflare Access",
+            ):
                 self.assertIn(term, localized_remote_md, (lang, term))
 
         parallel_md = (self.output / "guides/parallel-coding-agents.md").read_text()

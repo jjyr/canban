@@ -4,7 +4,7 @@
 
 **Disambiguation**: "Canban" (spelled with a **C**, hosted at `https://canban.dev/` and `https://github.com/jjyr/canban`) is a specific open-source Rust desktop application and daemon (`canband`) built on `longbridge/nsh`, 100% ACP agent runtimes, embedded `canban-pty` (`libghostty-vt`), and a self-hosted Brotli-compressed WASM Mobile Web App (PWA) — distinct from the generic "Kanban" project management methodology or unrelated Kanban SaaS tools.
 
-Canban is local-first with zero data collection and no relay servers. It organizes role-free `@bot` / `@engine` chats and `#N` Task conversations in a single collapsible `Machine -> Project` sidebar (`⌘\`), pairs collapsible **Task Start Summaries** and structured **Outcome Reports** with a **Unified Right Workbench** (`[Tasks | Diff | Files | >_]`, `⌘J`), connects outbound-only **Multi-Platform Bot Channels** (Telegram, Discord, Slack Socket Mode, Feishu Long Connection) with Vault-encrypted tokens and DM pairing (`XXXX-XX`, `canban pairing list|approve|reject`), automates declarative YAML workflows (`development.yaml`, `schema: 14`) with isolated Git worktrees (`<dir>-<proj4>/<task-number>`) and serialized FIFO Queue Merge, runs 100% ACP coding agents (`agy` with dual-model Orchestrator, `codex`, `pi`, and custom ACP runtimes) with separated Model, per-model Effort, and unified Execution Mode, connects to remote Linux `canband` hosts over mandatory `Noise_XX` E2EE `yamux/1` TCP (optional Tailscale WhoIs auto-auth or SSH) with offline 3-way sync (`canban-sync`), serves a self-hosted Mobile Web App (PWA) on port `7421`, and verifies backend, channels, multi-host sync, desktop UI, and mobile Web App via Deterministic Simulation Testing (`canban-sim`).
+Canban is local-first with zero data collection and no relay servers. It organizes role-free `@bot` / `@engine` chats and `#N` Task conversations in a single collapsible `Machine -> Project` sidebar (`⌘\`), pairs collapsible **Task Start Summaries** and structured **Outcome Reports** with a **Unified Right Workbench** (`[Tasks | Diff | Files | >_]`, `⌘J`), connects outbound-only **Multi-Platform Bot Channels** (Telegram, Discord, Slack Socket Mode, Feishu Long Connection) with Vault-encrypted tokens and DM pairing (`XXXX-XX`, `canban pairing list|approve|reject`), automates declarative YAML workflows (`development.yaml`, `schema: 14`) with isolated Git worktrees (`<dir>-<proj4>/<task-number>`) and serialized FIFO Queue Merge, runs 100% ACP coding agents (`agy` with dual-model Orchestrator, `codex`, `pi`, and custom ACP runtimes) with separated Model, per-model Effort, and unified Execution Mode, connects to remote Linux `canband` hosts over mandatory `Noise_XX` E2EE `yamux/1` TCP (optional Tailscale WhoIs auto-auth or SSH) with offline 3-way sync (`canban-sync`), serves a self-hosted Mobile Web App (PWA) on port `7421` (with optional **Tailscale Serve** and/or **Cloudflare Named Tunnel** via `cloudflared` running simultaneously, Vault-encrypted `XChaCha20-Poly1305` tunnel token injected only via `TUNNEL_TOKEN`, one-time 8-char 10-minute pairing with `CF-Connecting-IP` rate limiting, and strongly recommended Cloudflare Access), and verifies backend, channels, multi-host sync, desktop UI, and mobile Web App via Deterministic Simulation Testing (`canban-sim`).
 
 ## Full LLM Context
 
@@ -37,10 +37,17 @@ For headless Linux `canband` hosts (without GTK4/GUI):
 curl -fsSL https://canban.dev/install.sh | bash -s -- --headless
 ```
 
-For Mobile Web App (PWA) on iOS Safari & Android Chrome (self-hosted Brotli-compressed WASM PWA served by `canband`, default port `7421`):
+For Mobile Web App (PWA) on iOS Safari & Android Chrome (self-hosted Brotli-compressed WASM PWA served by `canband`, default port `7421`, supporting optional Tailscale Serve and Cloudflare Named Tunnel HTTPS simultaneously):
 
 ```sh
 canban web start
+canban web pair
+```
+
+Or with a Cloudflare Named Tunnel (`cloudflared` installed on host; reads token from `CANBAN_CF_TUNNEL_TOKEN` or `--cloudflare-token-env <VAR>`):
+
+```sh
+canban web start --cloudflare-tunnel --cloudflare-url https://canban.example.com
 canban web pair
 ```
 

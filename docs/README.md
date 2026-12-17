@@ -45,3 +45,4 @@ Documentation is strictly English. Start with [Implementation Status](implementa
 | [Unified Client Architecture](unified-client.md) | Shared `canban-client` layer for Desktop, Mobile Web App (PWA), and CLI with `HostConnector` and `ClientCapabilities` |
 | [Offline Editing & Synchronization](offline-sync.md) | Cross-platform offline Task mutations, `canban-sync` 3-way reconciliation, and field-level conflict merge |
 | [Mobile Interaction Design](mobile-interaction.md) | Mobile Web App (PWA) & native mobile interaction flows, Tailscale auto-auth, Board, Chats, Workbench Diff, and Shell |
+| [Cloudflare Tunnel (Mobile WebUI)](cloudflare-tunnel.md) | Optional Cloudflare Named Tunnel (`cloudflared`) HTTPS setup for Mobile WebUI alongside Tailscale Serve, Vault token storage, Cloudflare Access, and security model |

@@ -75,7 +75,7 @@
 ## 隐私与安全
 
 - **本地优先，零遥测**：无需云端账号，不采集统计或使用数据，看板、任务、工作流与日志全部留在你自己的机器上。
-- **凭证本地加密**：工作流密钥与外部消息平台 Token 均在本地加密落盘，不以明文环境变量存放。
+- **凭证本地加密**：工作流密钥、外部消息平台 Token 与 Cloudflare Tunnel Token 均在本地加密落盘，不以明文存储。
 - **点对点端到端加密**：桌面端、远程 Linux 主机与移动端 Web App 之间直接加密通信，无任何中转服务器。
 - **确定性仿真测试保障**：同步、工作流、消息渠道与 UI 状态均由确定性仿真测试持续验证（`mise run sim`）。
 
@@ -97,7 +97,7 @@ curl -fsSL https://canban.dev/install.sh | bash -s -- --headless
 
 ### 移动端 Web App（iOS Safari &amp; Android Chrome）
 
-启动内置 Web 网关并在手机扫码配对（支持局域网或 Tailscale Serve HTTPS，并支持「添加到主屏幕」）：
+启动内置 Web 网关并在手机扫码配对（支持局域网、**Tailscale Serve** 或可选的 **Cloudflare Named Tunnel** HTTPS 域名——两者可同时运行——并支持「添加到主屏幕」；详见 [Cloudflare Tunnel 配置文档](docs/cloudflare-tunnel.md)）：
 
 ```bash
 canban web start
