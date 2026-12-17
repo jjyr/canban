@@ -743,6 +743,7 @@ pub async fn merged_runtime_state() -> Result<Option<RuntimeState>> {
 fn static_topic(raw: &str) -> &'static str {
     match raw {
         "chat" | "chat.delta" | "chat.message" | "bot_commands" | "bot" | "bots" => "chat",
+        "orchestration" | "orchestration.delta" => "orchestration",
         "github" => "github",
         "terminals" => "terminals",
         "reclaim" => "reclaim",
@@ -1004,6 +1005,24 @@ pub fn install_ws_bridge() {
             "herdr.install" => BackendEvent::HerdrInstall {
                 host_id,
                 state: inner,
+            },
+            "orchestration.delta" => BackendEvent::OrchestrationDelta {
+                host_id,
+                seq: seq.unwrap_or(0),
+                thread_id: inner
+                    .get("thread_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                swarm_id: inner
+                    .get("swarm_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                run_id: inner
+                    .get("run_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                board_head_seq: inner.get("board_head_seq").and_then(Value::as_u64),
             },
             _ => {
                 let card_id = inner

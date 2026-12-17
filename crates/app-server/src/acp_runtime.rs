@@ -918,7 +918,9 @@ fn upsert_subagent_part(
             *existing_task = t;
         }
         if latest_activity.is_some() {
-            *existing_activity = latest_activity;
+            *existing_activity = latest_activity.as_deref().map(|s| {
+                canban_bots::truncate_bounded_chars(s, canban_bots::MAX_SWARM_ACTIVITY_CHARS)
+            });
         }
         if summary.is_some() {
             *existing_summary = summary;
@@ -946,7 +948,9 @@ fn upsert_subagent_part(
             model,
             status,
             task: task.unwrap_or_default(),
-            latest_activity,
+            latest_activity: latest_activity.as_deref().map(|s| {
+                canban_bots::truncate_bounded_chars(s, canban_bots::MAX_SWARM_ACTIVITY_CHARS)
+            }),
             steps: Vec::new(),
             summary,
             error,
@@ -1071,11 +1075,12 @@ struct CommandsQuery {
 
 /// Apply an incoming ACP `session/update` JSON payload onto `parts`, returning the incremental
 /// [`ChatDeltaPatch`] describing the mutation if modified.
-pub(crate) fn apply_session_update_to_parts_at(
+fn apply_session_update_to_parts_with_options(
     msg_id: &str,
     parts: &mut Vec<ChatContentPart>,
     update: &Value,
     now_ms: u64,
+    allow_subagent_classification: bool,
 ) -> Option<ChatDeltaPatch> {
     let kind = update
         .get("sessionUpdate")
@@ -1176,7 +1181,9 @@ pub(crate) fn apply_session_update_to_parts_at(
                 part: parts[part_index].clone(),
             })
         }
-        "subagent_update" | "subagent_started" | "subagent_delta" | "subagent_completed" => {
+        "subagent_update" | "subagent_started" | "subagent_delta" | "subagent_completed"
+            if allow_subagent_classification =>
+        {
             let subagent_id = extract_str_field(
                 update,
                 &[
@@ -1271,8 +1278,9 @@ pub(crate) fn apply_session_update_to_parts_at(
 
             // 1. If this tool call belongs to an existing Subagent via `parentToolCallId`,
             //    nest it into `Subagent.steps` and update `latest_activity`.
-            if let Some(parent_id) =
-                extract_str_field(update, &["parentToolCallId", "parent_tool_call_id"])
+            if allow_subagent_classification
+                && let Some(parent_id) =
+                    extract_str_field(update, &["parentToolCallId", "parent_tool_call_id"])
                 && let Some((
                     part_index,
                     ChatContentPart::Subagent {
@@ -1301,7 +1309,10 @@ pub(crate) fn apply_session_update_to_parts_at(
                         Some(d) if !d.is_empty() => d.to_owned(),
                         _ => existing_step.name.clone(),
                     };
-                    *latest_activity = Some(active_label);
+                    *latest_activity = Some(canban_bots::truncate_bounded_chars(
+                        &active_label,
+                        canban_bots::MAX_SWARM_ACTIVITY_CHARS,
+                    ));
                 } else {
                     let active_label = match detail.as_deref() {
                         Some(d) if !d.is_empty() && name != "tool" => format!("{name}: {d}"),
@@ -1319,7 +1330,10 @@ pub(crate) fn apply_session_update_to_parts_at(
                         let excess = steps.len() - canban_bots::MAX_INLINE_SUBAGENT_STEPS;
                         steps.drain(0..excess);
                     }
-                    *latest_activity = Some(active_label);
+                    *latest_activity = Some(canban_bots::truncate_bounded_chars(
+                        &active_label,
+                        canban_bots::MAX_SWARM_ACTIVITY_CHARS,
+                    ));
                 }
                 return Some(ChatDeltaPatch::UpsertPart {
                     message_id: msg_id.to_owned(),
@@ -1329,16 +1343,18 @@ pub(crate) fn apply_session_update_to_parts_at(
             }
 
             // 2. If this tool call represents a Subagent spawn/update, upsert `ChatContentPart::Subagent`.
-            let existing_subagent = parts
-                .iter()
-                .any(|p| matches!(p, ChatContentPart::Subagent { id, .. } if id == &call_id));
-            let is_subagent_kind = update
-                .get("kind")
-                .and_then(Value::as_str)
-                .is_some_and(|k| k.eq_ignore_ascii_case("subagent"));
+            let existing_subagent = allow_subagent_classification
+                && parts
+                    .iter()
+                    .any(|p| matches!(p, ChatContentPart::Subagent { id, .. } if id == &call_id));
+            let is_subagent_kind = allow_subagent_classification
+                && update
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .is_some_and(|k| k.eq_ignore_ascii_case("subagent"));
             let is_subagent_call = existing_subagent
                 || is_subagent_kind
-                || raw_name.is_some_and(is_subagent_tool_name);
+                || (allow_subagent_classification && raw_name.is_some_and(is_subagent_tool_name));
 
             if is_subagent_call {
                 let role = extract_str_field(
@@ -3807,11 +3823,15 @@ impl AppServer {
                         return Ok((None, updated_msg, Some(apply_res)));
                     }
 
-                    if let Some(patch) = apply_session_update_to_parts_at(
+                    // `normalize_session_update` above is authoritative for subagent/swarm
+                    // classification (including `pi` capability gating), so disable legacy
+                    // subagent heuristics on fallback.
+                    if let Some(patch) = apply_session_update_to_parts_with_options(
                         msg_id,
                         &mut msg.parts,
                         &update_params.update,
                         now_ms,
+                        false,
                     ) {
                         msg.updated_at = now_ms;
                         db.update_chat_message(&msg)?;
@@ -4087,7 +4107,7 @@ impl AppServer {
             .unwrap()
             .retain(|_, v| v.thread_id != thread_id);
 
-        let (cancelled, interrupted_msgs) =
+        let (cancelled, interrupted_msgs, reconciled_orch_count, orch_updated_msgs) =
             self.store.lock().unwrap().write_topic("chat", |db| {
                 let mut changed = live.is_some();
                 let mut interrupted = Vec::new();
@@ -4109,8 +4129,23 @@ impl AppServer {
                     db.save_acp_session(&sess)?;
                     changed = true;
                 }
+                let (orch_reconciled, orch_msgs) = db.reconcile_orchestration_for_thread(
+                    thread_id,
+                    None,
+                    now_ms,
+                    "Turn cancelled",
+                )?;
+                if orch_reconciled > 0 || !orch_msgs.is_empty() {
+                    changed = true;
+                }
+                // Refresh interrupted messages so emitted chat.delta reflects reconciled inline parts.
+                for msg in &mut interrupted {
+                    if let Some(refreshed) = orch_msgs.iter().find(|m| m.id == msg.id) {
+                        *msg = refreshed.clone();
+                    }
+                }
                 db.supersede_orphaned_permission_actions(now_ms)?;
-                Ok((changed, interrupted))
+                Ok((changed, interrupted, orch_reconciled, orch_msgs))
             })?;
         for msg in &interrupted_msgs {
             self.emit_chat_delta(thread_id, msg);
@@ -4137,6 +4172,14 @@ impl AppServer {
                     Some("Merge batch turn cancelled".to_owned()),
                 );
             }
+        }
+        for msg in &orch_updated_msgs {
+            if !interrupted_msgs.iter().any(|m| m.id == msg.id) {
+                self.emit_chat_delta(thread_id, msg);
+            }
+        }
+        if reconciled_orch_count > 0 || !orch_updated_msgs.is_empty() {
+            self.emit_orchestration_delta(thread_id, None, None, None);
         }
         self.emit("chat", None);
         Ok(cancelled)
@@ -4226,7 +4269,7 @@ impl AppServer {
     ) {
         let now_ms = self.now_ms();
         let last_error_for_hook = last_error.clone();
-        let final_msg = {
+        let (final_msg, orch_reconciled, orch_updated_msgs) = {
             let mut store = self.store.lock().unwrap();
             store
                 .write_topic("chat", |db| {
@@ -4242,15 +4285,37 @@ impl AppServer {
                             sess.updated_at = now_ms;
                             db.save_acp_session(&sess)?;
                         }
-                        return Ok(Some(msg));
+                        let (orch_count, orch_msgs) = if sess_state != AcpSessionState::Idle {
+                            let reason = match sess_state {
+                                AcpSessionState::Failed => "ACP turn failed",
+                                _ => "ACP turn interrupted",
+                            };
+                            db.reconcile_orchestration_for_thread(
+                                thread_id,
+                                Some(acp_session_id),
+                                now_ms,
+                                reason,
+                            )?
+                        } else {
+                            (0, Vec::new())
+                        };
+                        let refreshed = db.get_chat_message(msg_id)?.unwrap_or(msg);
+                        return Ok((Some(refreshed), orch_count, orch_msgs));
                     }
-                    Ok(None)
+                    Ok((None, 0, Vec::new()))
                 })
-                .ok()
-                .flatten()
+                .unwrap_or((None, 0, Vec::new()))
         };
         if let Some(ref msg) = final_msg {
             self.emit_chat_delta(thread_id, msg);
+            for extra in &orch_updated_msgs {
+                if extra.id != msg.id {
+                    self.emit_chat_delta(thread_id, extra);
+                }
+            }
+            if orch_reconciled > 0 || !orch_updated_msgs.is_empty() {
+                self.emit_orchestration_delta(thread_id, None, None, None);
+            }
             if msg_status == ChatMessageStatus::Completed {
                 self.deliver_channel_outbound_reply(thread_id, msg);
             } else {
@@ -4317,13 +4382,13 @@ impl AppServer {
             .remove(msg_id);
         let now_ms = self.now_ms();
         let mut thread_id_opt = None;
-        let final_msg = {
+        let (final_msg, orch_reconciled, orch_updated_msgs) = {
             let mut store = self.store.lock().unwrap();
             store
                 .write_topic("chat", |db| {
                     if let Some(mut msg) = db.get_chat_message(msg_id)? {
                         if msg.status != ChatMessageStatus::Streaming {
-                            return Ok(None);
+                            return Ok((None, 0, Vec::new()));
                         }
                         if msg.parts.is_empty() {
                             msg.parts.push(ChatContentPart::Text {
@@ -4340,16 +4405,34 @@ impl AppServer {
                             sess.updated_at = now_ms;
                             db.save_acp_session(&sess)?;
                         }
-                        return Ok(Some(msg));
+                        let (orch_count, orch_msgs) = if let Some(ref tid) = thread_id_opt {
+                            db.reconcile_orchestration_for_thread(
+                                tid,
+                                Some(acp_session_id),
+                                now_ms,
+                                "ACP turn failed",
+                            )?
+                        } else {
+                            (0, Vec::new())
+                        };
+                        let refreshed = db.get_chat_message(msg_id)?.unwrap_or(msg);
+                        return Ok((Some(refreshed), orch_count, orch_msgs));
                     }
-                    Ok(None)
+                    Ok((None, 0, Vec::new()))
                 })
-                .ok()
-                .flatten()
+                .unwrap_or((None, 0, Vec::new()))
         };
         self.mcp_registry.revoke_session(acp_session_id);
         if let (Some(tid), Some(msg)) = (thread_id_opt, final_msg) {
             self.emit_chat_delta(&tid, &msg);
+            for extra in &orch_updated_msgs {
+                if extra.id != msg.id {
+                    self.emit_chat_delta(&tid, extra);
+                }
+            }
+            if orch_reconciled > 0 || !orch_updated_msgs.is_empty() {
+                self.emit_orchestration_delta(&tid, None, None, None);
+            }
         }
         if let Some(hook) = self.acp_runtime.take_delegation_writeback(msg_id) {
             self.apply_delegation_writeback(&hook, "failed", None, Some(err_text.to_owned()));
@@ -4584,12 +4667,12 @@ impl AppServer {
         error: Option<String>,
     ) {
         let now_ms = self.now_ms();
-        let updated = {
+        let (updated, updated_run_id) = {
             let mut store = self.store.lock().unwrap();
             store
                 .write_topic("chat", |db| {
                     let Some(mut msg) = db.get_chat_message(&hook.caller_message_id)? else {
-                        return Ok(None);
+                        return Ok((None, None));
                     };
                     let mut touched = false;
                     for part in &mut msg.parts {
@@ -4598,6 +4681,7 @@ impl AppServer {
                             status: part_status,
                             summary: part_summary,
                             error: part_error,
+                            started_at,
                             finished_at,
                             ..
                         } = part
@@ -4610,39 +4694,47 @@ impl AppServer {
                             if error.is_some() {
                                 *part_error = error.clone();
                             }
-                            *finished_at = Some(now_ms);
+                            *finished_at = Some(started_at.map_or(now_ms, |s| now_ms.max(s)));
                             touched = true;
                             break;
                         }
                     }
                     if touched {
+                        let mut run_id_opt = None;
                         if let Some(mut run) = db.get_agent_run_by_message_key(
                             &hook.caller_message_id,
                             &hook.subagent_id,
                         )? {
-                            run.status = canban_bots::AgentRunStatus::from_str_lossy(status);
+                            if !run.status.is_terminal() {
+                                run.status = canban_bots::AgentRunStatus::from_str_lossy(status);
+                            }
                             if summary.is_some() {
                                 run.summary = summary.clone();
                             }
                             if error.is_some() {
                                 run.error = error.clone();
                             }
-                            run.finished_at = Some(now_ms.max(run.started_at));
+                            if run.finished_at.is_none() {
+                                run.finished_at = Some(now_ms.max(run.started_at));
+                            }
                             run.updated_at = now_ms;
-                            let _ = db.save_agent_run(&run);
+                            db.save_agent_run(&run)?;
+                            run_id_opt = Some(run.id);
                         }
                         msg.updated_at = now_ms;
                         db.update_chat_message(&msg)?;
-                        Ok(Some(msg))
+                        Ok((Some(msg), run_id_opt))
                     } else {
-                        Ok(None)
+                        Ok((None, None))
                     }
                 })
-                .ok()
-                .flatten()
+                .unwrap_or((None, None))
         };
         if let Some(msg) = updated {
             self.emit_chat_delta(&hook.caller_thread_id, &msg);
+            if let Some(rid) = updated_run_id {
+                self.emit_orchestration_delta(&hook.caller_thread_id, None, Some(rid), None);
+            }
             self.emit("chat", None);
         }
     }

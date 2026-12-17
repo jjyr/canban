@@ -2323,11 +2323,14 @@ impl AppServer {
                     };
                     let subagent_id = format!("delegate-{}", inserted.id);
                     let run_id = format!("run-{}", self.next_id());
+                    let caller_acp_session_id = db
+                        .latest_acp_session_for_thread(caller_thread_id)?
+                        .map(|s| s.id);
                     let delegate_run = canban_bots::AgentRunRecord {
                         id: run_id.clone(),
                         thread_id: caller_thread_id.clone(),
                         message_id: caller_msg.id.clone(),
-                        acp_session_id: None,
+                        acp_session_id: caller_acp_session_id,
                         parent_run_id: None,
                         swarm_id: None,
                         provider_run_key: subagent_id.clone(),
@@ -2353,7 +2356,7 @@ impl AppServer {
                         finished_at: None,
                         updated_at: now_ms,
                     };
-                    let _ = db.save_agent_run(&delegate_run);
+                    db.save_agent_run(&delegate_run)?;
                     caller_msg.parts.push(ChatContentPart::Subagent {
                         id: subagent_id,
                         role: bot.name.clone(),

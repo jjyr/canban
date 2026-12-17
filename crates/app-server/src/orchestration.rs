@@ -99,7 +99,10 @@ pub(crate) fn sync_subagent_part_for_run(
         model: run.model.clone(),
         status: run.status.as_str().to_owned(),
         task: run.task.clone(),
-        latest_activity: run.latest_activity.clone(),
+        latest_activity: run
+            .latest_activity
+            .as_deref()
+            .map(|s| truncate_bounded_chars(s, MAX_SWARM_ACTIVITY_CHARS)),
         steps,
         summary: run.summary.clone(),
         error: run.error.clone(),
@@ -435,22 +438,43 @@ pub(crate) fn apply_normalized_events_in_tx(
                     None
                 };
 
-                let computed_depth = if let Some(ref parent) = parent_run {
-                    parent.depth.saturating_add(1).clamp(1, MAX_AGENT_RUN_DEPTH)
-                } else {
-                    explicit_depth.unwrap_or(1).clamp(1, MAX_AGENT_RUN_DEPTH)
-                };
-
                 let existing = db.get_agent_run_by_message_key(&msg.id, &key)?.or_else(|| {
                     db.find_agent_run_by_correlation(thread_id, Some(&msg.id), &key)
                         .ok()
                         .flatten()
                 });
 
+                let candidate_run_id = existing.as_ref().map(|ex| ex.id.as_str()).unwrap_or("");
+                let (validated_parent_id, computed_depth) = if let Some(ref parent) = parent_run {
+                    if let Some(chain_depth) =
+                        db.validated_parent_chain_depth(candidate_run_id, &parent.id)?
+                    {
+                        (Some(parent.id.clone()), chain_depth.saturating_add(1))
+                    } else {
+                        // Detach rather than creating a cycle or exceeding MAX_AGENT_RUN_DEPTH (8).
+                        (None, 1)
+                    }
+                } else {
+                    (
+                        None,
+                        explicit_depth.unwrap_or(1).clamp(1, MAX_AGENT_RUN_DEPTH),
+                    )
+                };
+
+                let bounded_activity = latest_activity
+                    .as_deref()
+                    .map(|s| truncate_bounded_chars(s, MAX_SWARM_ACTIVITY_CHARS))
+                    .filter(|s| !s.is_empty());
+
                 let mut run = if let Some(mut ex) = existing {
-                    // Reject stale non-terminal status updates after reaching a terminal state
-                    // within the same generation.
-                    if !ex.status.is_terminal() || status.is_terminal() {
+                    // Enforce monotonic lifecycle within the same generation:
+                    // - Terminal runs never regress or switch terminal states within the same generation.
+                    // - `Stopped -> active` revival explicitly bumps `generation` and clears `finished_at`.
+                    if !ex.status.is_terminal() {
+                        if ex.status == AgentRunStatus::Stopped && status.is_active() {
+                            ex.generation = ex.generation.saturating_add(1);
+                            ex.finished_at = None;
+                        }
                         ex.status = status;
                     }
                     if let Some(r) = role.filter(|s| !s.trim().is_empty()) {
@@ -465,8 +489,8 @@ pub(crate) fn apply_normalized_events_in_tx(
                     if let Some(t) = task.filter(|s| !s.trim().is_empty()) {
                         ex.task = t;
                     }
-                    if latest_activity.is_some() {
-                        ex.latest_activity = latest_activity;
+                    if bounded_activity.is_some() {
+                        ex.latest_activity = bounded_activity;
                     }
                     if summary.is_some() {
                         ex.summary = summary;
@@ -484,11 +508,11 @@ pub(crate) fn apply_normalized_events_in_tx(
                     if let Some(ref sw) = swarm {
                         ex.swarm_id = Some(sw.id.clone());
                     }
-                    if let Some(ref pr) = parent_run
-                        && pr.id != ex.id
+                    if let Some(ref pid) = validated_parent_id
+                        && pid != &ex.id
                         && ex.parent_run_id.is_none()
                     {
-                        ex.parent_run_id = Some(pr.id.clone());
+                        ex.parent_run_id = Some(pid.clone());
                         ex.depth = computed_depth;
                     }
                     if ex.provisional {
@@ -523,7 +547,7 @@ pub(crate) fn apply_normalized_events_in_tx(
                         thread_id: thread_id.to_owned(),
                         message_id: msg.id.clone(),
                         acp_session_id: acp_session_id.map(str::to_owned),
-                        parent_run_id: parent_run.as_ref().map(|p| p.id.clone()),
+                        parent_run_id: validated_parent_id,
                         swarm_id: swarm.as_ref().map(|s| s.id.clone()),
                         provider_run_key: key,
                         provider_session_id: child_session_id,
@@ -536,7 +560,7 @@ pub(crate) fn apply_normalized_events_in_tx(
                         model,
                         status,
                         task: task.unwrap_or_default(),
-                        latest_activity,
+                        latest_activity: bounded_activity,
                         summary,
                         error,
                         target_thread_id,
@@ -553,18 +577,16 @@ pub(crate) fn apply_normalized_events_in_tx(
                     }
                 };
 
-                // Guard against cycle before saving (fallback to root if wire correlation cycles).
-                if let Some(ref pid) = run.parent_run_id
-                    && pid == &run.id
-                {
-                    run.parent_run_id = None;
-                    run.depth = 1;
+                // Re-validate parent chain before saving (propagates real DB/failpoint errors).
+                if let Some(ref pid) = run.parent_run_id {
+                    if let Some(chain_depth) = db.validated_parent_chain_depth(&run.id, pid)? {
+                        run.depth = chain_depth.saturating_add(1);
+                    } else {
+                        run.parent_run_id = None;
+                        run.depth = 1;
+                    }
                 }
-                if db.save_agent_run(&run).is_err() {
-                    run.parent_run_id = None;
-                    run.depth = 1;
-                    db.save_agent_run(&run)?;
-                }
+                db.save_agent_run(&run)?;
 
                 if let Some(ref sw) = swarm {
                     if sync_swarm_anchor_part(db, msg, sw)? {
@@ -634,7 +656,10 @@ pub(crate) fn apply_normalized_events_in_tx(
                     Some(d) if !d.is_empty() => d.to_owned(),
                     _ => effective_name.to_owned(),
                 };
-                run.latest_activity = Some(active_label);
+                run.latest_activity = Some(truncate_bounded_chars(
+                    &active_label,
+                    MAX_SWARM_ACTIVITY_CHARS,
+                ));
                 run.updated_at = now_ms;
                 db.save_agent_run(&run)?;
 
@@ -952,8 +977,14 @@ impl AppServer {
             }));
         }
 
-        // If local DB already has items for this query, return them directly.
-        if !local_items.is_empty() {
+        let prefer_live = p
+            .get("prefer_live")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        // If local DB already has items for this query (and caller didn't explicitly ask for live),
+        // return them directly.
+        if !prefer_live && !local_items.is_empty() {
             let items: Vec<ChildTranscriptItem> = local_items.into_iter().map(Into::into).collect();
             return Ok(json!({
                 "run": run,
@@ -1218,9 +1249,13 @@ impl AppServer {
         let now_ms = self.now_ms();
         match &action {
             AgentRunControlAction::Cancel | AgentRunControlAction::Interrupt => {
-                run.status = AgentRunStatus::Cancelled;
-                run.pending_action_id = None;
-                run.finished_at = Some(now_ms.max(run.started_at));
+                if !run.status.is_terminal() {
+                    run.status = AgentRunStatus::Cancelled;
+                    run.pending_action_id = None;
+                    if run.finished_at.is_none() {
+                        run.finished_at = Some(now_ms.max(run.started_at));
+                    }
+                }
                 run.updated_at = now_ms;
             }
             AgentRunControlAction::Resume { .. } => {
@@ -1282,9 +1317,24 @@ impl AppServer {
         T: Send + 'static,
     {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            return tokio::task::block_in_place(|| handle.block_on(fut));
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                return tokio::task::block_in_place(|| handle.block_on(fut));
+            }
+            // CurrentThread runtime (e.g. SimWorld): `block_in_place` panics on single-threaded
+            // Tokio runtimes, so execute on a dedicated OS thread with a lightweight current_thread
+            // runtime and join.
+            return std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                rt.block_on(fut)
+            })
+            .join()
+            .map_err(|_| anyhow::anyhow!("ACP helper thread panicked"))?;
         }
-        if let Some(handle) = self.runtime_handle.lock().unwrap().clone() {
+        if let Some(handle) = self.runtime_handle.lock().unwrap().clone()
+            && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        {
             return handle.block_on(fut);
         }
         let rt = tokio::runtime::Builder::new_current_thread()

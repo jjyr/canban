@@ -2722,7 +2722,9 @@ impl MultiHostClient {
             }
         }
 
-        if method.starts_with("chat.")
+        if (method.starts_with("chat.")
+            || method.starts_with("agent.run")
+            || method.starts_with("swarm."))
             && let Some(tid) = params["thread_id"]
                 .as_str()
                 .map(str::trim)

@@ -985,7 +985,9 @@ impl Db<'_> {
                     id,
                     status,
                     error,
+                    started_at,
                     finished_at,
+                    pending_action_id,
                     ..
                 } = part
                     && id.starts_with("delegate-")
@@ -996,7 +998,8 @@ impl Db<'_> {
                     if error.is_none() {
                         *error = Some("Interrupted by daemon restart".to_owned());
                     }
-                    *finished_at = Some(now_ms);
+                    *finished_at = Some(started_at.map_or(now_ms, |s| now_ms.max(s)));
+                    *pending_action_id = None;
                     touched = true;
                 }
             }

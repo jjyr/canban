@@ -1734,12 +1734,17 @@ impl InvariantOracle {
             // Scan orchestration SQLite tables (`agent_runs`, `agent_run_items`, `swarm_groups`,
             // `swarm_board_messages`) for any leaked plaintext tracked secrets.
             let db_path = handle.home.join("canban.sqlite");
-            if db_path.exists()
-                && let Ok(conn) = rusqlite::Connection::open_with_flags(
+            if db_path.exists() {
+                let conn = rusqlite::Connection::open_with_flags(
                     &db_path,
                     rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
                 )
-            {
+                .with_context(|| {
+                    format!(
+                        "[{host_name}] failed to open {} for orchestration secret hygiene scan",
+                        db_path.display()
+                    )
+                })?;
                 let queries = [
                     (
                         "agent_runs",
@@ -1759,16 +1764,27 @@ impl InvariantOracle {
                     ),
                 ];
                 for (table, sql) in queries {
-                    if let Ok(mut stmt) = conn.prepare(sql)
-                        && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
-                    {
-                        for text in rows.flatten() {
-                            for secret in &self.tracked_secrets {
-                                ensure!(
-                                    !text.contains(secret.as_str()),
-                                    "SECURITY VIOLATION: plaintext secret leaked in [{host_name}] SQLite table {table}"
-                                );
-                            }
+                    let mut stmt = conn.prepare(sql).with_context(|| {
+                        format!("[{host_name}] failed to prepare secret hygiene scan for {table}")
+                    })?;
+                    let rows =
+                        stmt.query_map([], |r| r.get::<_, String>(0))
+                            .with_context(|| {
+                                format!(
+                                    "[{host_name}] failed to query {table} for secret hygiene scan"
+                                )
+                            })?;
+                    for row in rows {
+                        let text = row.with_context(|| {
+                            format!(
+                                "[{host_name}] failed to decode {table} row in secret hygiene scan"
+                            )
+                        })?;
+                        for secret in &self.tracked_secrets {
+                            ensure!(
+                                !text.contains(secret.as_str()),
+                                "SECURITY VIOLATION: plaintext secret leaked in [{host_name}] SQLite table {table}"
+                            );
                         }
                     }
                 }
@@ -2794,6 +2810,21 @@ impl InvariantOracle {
             ensure!(
                 orphan_active_runs == 0,
                 "[{host_name}] post-bounce recovery failed: {orphan_active_runs} active agent_runs remain on dead/missing ACP sessions"
+            );
+            let orphan_active_swarms: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM swarm_groups g
+                 WHERE g.status IN ('active', 'waiting')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM acp_sessions s
+                       WHERE s.thread_id = g.thread_id
+                         AND s.state IN ('starting', 'running', 'waiting_permission')
+                   )",
+                [],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                orphan_active_swarms == 0,
+                "[{host_name}] post-bounce recovery failed: {orphan_active_swarms} active swarm_groups remain on threads without active ACP sessions"
             );
         }
         world.hit("oracle.post_bounce_recovery_checked");

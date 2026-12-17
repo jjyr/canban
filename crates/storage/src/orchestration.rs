@@ -137,21 +137,25 @@ fn swarm_board_message_from_row(row: &Row<'_>) -> rusqlite::Result<SwarmBoardMes
 }
 
 impl Db<'_> {
-    /// Checks whether setting `run_id`'s parent to `candidate_parent_id` would introduce a cycle.
-    fn would_create_agent_run_cycle(
+    /// Walks the ancestor chain of `candidate_parent_id` and returns `Some(chain_depth)`
+    /// (where root = 1) if attaching `run_id` under `candidate_parent_id` is acyclic and keeps
+    /// the child within `MAX_AGENT_RUN_DEPTH`, or `None` if it would introduce a cycle or exceed
+    /// `MAX_AGENT_RUN_DEPTH`.
+    pub fn validated_parent_chain_depth(
         &self,
         run_id: &str,
         candidate_parent_id: &str,
-    ) -> Result<bool> {
+    ) -> Result<Option<u8>> {
         let mut cursor = Some(candidate_parent_id.to_owned());
-        let mut hops = 0usize;
+        let mut depth: usize = 0;
         while let Some(curr) = cursor {
             if curr == run_id {
-                return Ok(true);
+                return Ok(None);
             }
-            hops += 1;
-            if hops > (MAX_AGENT_RUN_DEPTH as usize + 4) {
-                return Ok(true);
+            depth += 1;
+            if depth >= MAX_AGENT_RUN_DEPTH as usize {
+                // Child would be at depth > MAX_AGENT_RUN_DEPTH (or cycle).
+                return Ok(None);
             }
             cursor = self
                 .conn
@@ -163,25 +167,57 @@ impl Db<'_> {
                 .optional()?
                 .flatten();
         }
-        Ok(false)
+        Ok(Some(depth as u8))
     }
 
-    /// Upserts an [`AgentRunRecord`], enforcing DAG acyclicity, bounded depth (`<= 8`),
-    /// and monotonic lifecycle timestamps (`finished_at >= started_at`).
+    /// Upserts an [`AgentRunRecord`], enforcing DAG acyclicity, strict ancestor chain depth
+    /// (`<= 8`), terminal status immutability within the same `generation`, and monotonic
+    /// lifecycle timestamps (`finished_at >= started_at`).
     pub fn save_agent_run(&self, run: &AgentRunRecord) -> Result<()> {
-        if let Some(parent_id) = run.parent_run_id.as_deref()
-            && self.would_create_agent_run_cycle(&run.id, parent_id)?
+        let effective_depth = if let Some(parent_id) = run.parent_run_id.as_deref() {
+            let Some(parent_chain_depth) = self.validated_parent_chain_depth(&run.id, parent_id)?
+            else {
+                bail!(
+                    "AgentRun '{}' parent '{}' violates DAG acyclicity or MAX_AGENT_RUN_DEPTH ({})",
+                    run.id,
+                    parent_id,
+                    MAX_AGENT_RUN_DEPTH
+                );
+            };
+            parent_chain_depth.saturating_add(1)
+        } else {
+            run.depth.clamp(1, MAX_AGENT_RUN_DEPTH)
+        };
+
+        let generation = run.generation.max(1);
+        if let Some((existing_status_raw, existing_gen)) = self
+            .conn
+            .query_row(
+                "SELECT status, generation FROM agent_runs WHERE id = ?1",
+                [&run.id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()?
         {
-            bail!(
-                "AgentRun '{}' parent '{}' would introduce a cycle",
-                run.id,
-                parent_id
-            );
+            let existing_status = AgentRunStatus::from_str_lossy(&existing_status_raw);
+            let existing_gen = existing_gen.max(1) as u64;
+            if existing_status.is_terminal()
+                && generation <= existing_gen
+                && run.status != existing_status
+            {
+                bail!(
+                    "cannot transition terminal AgentRun '{}' ({}) to '{}' within generation {} (existing {})",
+                    run.id,
+                    existing_status.as_str(),
+                    run.status.as_str(),
+                    generation,
+                    existing_gen
+                );
+            }
         }
 
-        let depth = run.depth.clamp(1, MAX_AGENT_RUN_DEPTH);
+        let depth = effective_depth.clamp(1, MAX_AGENT_RUN_DEPTH);
         let finished_at = run.finished_at.map(|fin| fin.max(run.started_at));
-        let generation = run.generation.max(1);
 
         self.conn.execute(
             "INSERT INTO agent_runs (
@@ -299,7 +335,7 @@ impl Db<'_> {
                         "SELECT {AGENT_RUN_COLS} FROM agent_runs \
                          WHERE thread_id = ?1 AND message_id = ?2 \
                            AND (id = ?3 OR provider_run_key = ?3 OR provider_session_id = ?3) \
-                         ORDER BY updated_at DESC LIMIT 1"
+                         ORDER BY updated_at DESC, id ASC LIMIT 1"
                     ),
                     params![thread_id, msg_id, correlation],
                     agent_run_from_row,
@@ -313,7 +349,7 @@ impl Db<'_> {
                     "SELECT {AGENT_RUN_COLS} FROM agent_runs \
                      WHERE thread_id = ?1 \
                        AND (id = ?2 OR provider_run_key = ?2 OR provider_session_id = ?2) \
-                     ORDER BY updated_at DESC LIMIT 1"
+                     ORDER BY updated_at DESC, id ASC LIMIT 1"
                 ),
                 params![thread_id, correlation],
                 agent_run_from_row,
@@ -331,7 +367,7 @@ impl Db<'_> {
                 &format!(
                     "SELECT {AGENT_RUN_COLS} FROM agent_runs \
                      WHERE pending_action_id = ?1 \
-                     ORDER BY updated_at DESC LIMIT 1"
+                     ORDER BY updated_at DESC, id ASC LIMIT 1"
                 ),
                 [action_id],
                 agent_run_from_row,
@@ -885,6 +921,15 @@ impl Db<'_> {
              WHERE status IN ('active', 'waiting')",
             [now_i64],
         )?;
+        // 3b. Unconditionally clear any remaining stale `pending_action_id` on non-active/terminal
+        //     `agent_runs` because all in-memory permission responders are dead after restart.
+        let _ = self.conn.execute(
+            "UPDATE agent_runs
+             SET pending_action_id = NULL,
+                 updated_at = ?1
+             WHERE pending_action_id IS NOT NULL",
+            [now_i64],
+        )?;
 
         // 4. Reconcile inline Subagent & SwarmAnchor parts in persisted chat_messages.
         let mut msg_ids_stmt = self.conn.prepare(
@@ -898,67 +943,218 @@ impl Db<'_> {
             let Some(mut msg) = self.get_chat_message(&msg_id)? else {
                 continue;
             };
-            let mut touched = false;
-            for part in &mut msg.parts {
-                match part {
-                    ChatContentPart::Subagent {
-                        status,
-                        error,
-                        started_at,
-                        finished_at,
-                        pending_action_id,
-                        swarm_id,
-                        ..
-                    } => {
-                        let parsed = AgentRunStatus::from_str_lossy(status);
-                        if parsed.is_active() {
-                            if swarm_id.is_some() {
-                                *status = AgentRunStatus::Stopped.as_str().to_owned();
-                            } else {
-                                *status = AgentRunStatus::Cancelled.as_str().to_owned();
-                                if error.is_none() {
-                                    *error = Some("Interrupted by daemon restart".to_owned());
-                                }
-                                let fin = started_at.map_or(now_ms, |s| now_ms.max(s));
-                                if finished_at.is_none() {
-                                    *finished_at = Some(fin);
-                                }
-                            }
-                            *pending_action_id = None;
-                            touched = true;
-                        }
-                    }
-                    ChatContentPart::SwarmAnchor {
-                        status,
-                        started_at,
-                        finished_at,
-                        roster,
-                        attention_count,
-                        ..
-                    } if SwarmStatus::from_str_lossy(status).is_active() => {
-                        *status = SwarmStatus::Cancelled.as_str().to_owned();
-                        let fin = started_at.map_or(now_ms, |s| now_ms.max(s));
-                        if finished_at.is_none() {
-                            *finished_at = Some(fin);
-                        }
-                        for worker in roster.iter_mut() {
-                            if AgentRunStatus::from_str_lossy(&worker.status).is_active() {
-                                worker.status = AgentRunStatus::Stopped.as_str().to_owned();
-                                worker.attention_count = 0;
-                            }
-                        }
-                        *attention_count = 0;
-                        touched = true;
-                    }
-                    _ => {}
-                }
-            }
-            if touched {
+            if Self::reconcile_message_inline_orchestration(
+                &mut msg,
+                now_ms,
+                "Interrupted by daemon restart",
+                true,
+            ) {
                 msg.updated_at = now_ms;
                 self.update_chat_message(&msg)?;
             }
         }
 
         Ok((stopped_workers + cancelled_runs, reconciled_swarms))
+    }
+
+    /// Reconciles active `agent_runs`, active `swarm_groups`, and inline `Subagent`/`SwarmAnchor`
+    /// parts for a specific `thread_id` (optionally scoped to `acp_session_id`) when a turn is
+    /// cancelled, interrupted, or fails. Returns `(reconciled_rows, updated_messages)`.
+    pub fn reconcile_orchestration_for_thread(
+        &self,
+        thread_id: &str,
+        acp_session_id: Option<&str>,
+        now_ms: u64,
+        reason: &str,
+    ) -> Result<(usize, Vec<canban_types::ChatMessage>)> {
+        let now_i64 = now_ms as i64;
+        let (stopped_workers, cancelled_runs) = if let Some(sid) = acp_session_id {
+            let sw = self.conn.execute(
+                "UPDATE agent_runs
+                 SET status = 'stopped',
+                     pending_action_id = NULL,
+                     updated_at = ?1
+                 WHERE thread_id = ?2
+                   AND (acp_session_id = ?3 OR acp_session_id IS NULL)
+                   AND swarm_id IS NOT NULL
+                   AND status IN ('pending_init', 'running', 'waiting', 'waiting_permission', 'delegated')",
+                params![now_i64, thread_id, sid],
+            )?;
+            let cr = self.conn.execute(
+                "UPDATE agent_runs
+                 SET status = 'cancelled',
+                     error = COALESCE(error, ?4),
+                     pending_action_id = NULL,
+                     finished_at = COALESCE(finished_at, MAX(started_at, ?1)),
+                     updated_at = ?1
+                 WHERE thread_id = ?2
+                   AND (acp_session_id = ?3 OR acp_session_id IS NULL)
+                   AND swarm_id IS NULL
+                   AND status IN ('pending_init', 'running', 'waiting', 'waiting_permission', 'delegated')",
+                params![now_i64, thread_id, sid, reason],
+            )?;
+            let _ = self.conn.execute(
+                "UPDATE agent_runs
+                 SET pending_action_id = NULL,
+                     updated_at = ?1
+                 WHERE thread_id = ?2
+                   AND (acp_session_id = ?3 OR acp_session_id IS NULL)
+                   AND pending_action_id IS NOT NULL",
+                params![now_i64, thread_id, sid],
+            )?;
+            (sw, cr)
+        } else {
+            let sw = self.conn.execute(
+                "UPDATE agent_runs
+                 SET status = 'stopped',
+                     pending_action_id = NULL,
+                     updated_at = ?1
+                 WHERE thread_id = ?2
+                   AND swarm_id IS NOT NULL
+                   AND status IN ('pending_init', 'running', 'waiting', 'waiting_permission', 'delegated')",
+                params![now_i64, thread_id],
+            )?;
+            let cr = self.conn.execute(
+                "UPDATE agent_runs
+                 SET status = 'cancelled',
+                     error = COALESCE(error, ?3),
+                     pending_action_id = NULL,
+                     finished_at = COALESCE(finished_at, MAX(started_at, ?1)),
+                     updated_at = ?1
+                 WHERE thread_id = ?2
+                   AND swarm_id IS NULL
+                   AND status IN ('pending_init', 'running', 'waiting', 'waiting_permission', 'delegated')",
+                params![now_i64, thread_id, reason],
+            )?;
+            let _ = self.conn.execute(
+                "UPDATE agent_runs
+                 SET pending_action_id = NULL,
+                     updated_at = ?1
+                 WHERE thread_id = ?2
+                   AND pending_action_id IS NOT NULL",
+                params![now_i64, thread_id],
+            )?;
+            (sw, cr)
+        };
+
+        let reconciled_swarms = self.conn.execute(
+            "UPDATE swarm_groups
+             SET status = 'cancelled',
+                 finished_at = COALESCE(finished_at, MAX(started_at, ?1)),
+                 updated_at = ?1
+             WHERE thread_id = ?2
+               AND status IN ('active', 'waiting')",
+            params![now_i64, thread_id],
+        )?;
+
+        let mut msg_ids_stmt = self.conn.prepare(
+            "SELECT id FROM chat_messages
+             WHERE thread_id = ?1
+               AND (parts_json LIKE '%\"subagent\"%' OR parts_json LIKE '%\"swarm_anchor\"%')",
+        )?;
+        let msg_ids: Vec<String> = msg_ids_stmt
+            .query_map([thread_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut updated_msgs = Vec::new();
+        for msg_id in msg_ids {
+            let Some(mut msg) = self.get_chat_message(&msg_id)? else {
+                continue;
+            };
+            if Self::reconcile_message_inline_orchestration(&mut msg, now_ms, reason, true) {
+                msg.updated_at = now_ms;
+                self.update_chat_message(&msg)?;
+                updated_msgs.push(msg);
+            }
+        }
+
+        Ok((
+            stopped_workers + cancelled_runs + reconciled_swarms,
+            updated_msgs,
+        ))
+    }
+
+    fn reconcile_message_inline_orchestration(
+        msg: &mut canban_types::ChatMessage,
+        now_ms: u64,
+        reason: &str,
+        clear_all_pending_actions: bool,
+    ) -> bool {
+        let mut touched = false;
+        for part in &mut msg.parts {
+            match part {
+                ChatContentPart::Subagent {
+                    status,
+                    error,
+                    started_at,
+                    finished_at,
+                    pending_action_id,
+                    swarm_id,
+                    ..
+                } => {
+                    let parsed = AgentRunStatus::from_str_lossy(status);
+                    if parsed.is_active() {
+                        if swarm_id.is_some() {
+                            *status = AgentRunStatus::Stopped.as_str().to_owned();
+                        } else {
+                            *status = AgentRunStatus::Cancelled.as_str().to_owned();
+                            if error.is_none() {
+                                *error = Some(reason.to_owned());
+                            }
+                            let fin = started_at.map_or(now_ms, |s| now_ms.max(s));
+                            if finished_at.is_none() {
+                                *finished_at = Some(fin);
+                            }
+                        }
+                        *pending_action_id = None;
+                        touched = true;
+                    } else if clear_all_pending_actions && pending_action_id.is_some() {
+                        *pending_action_id = None;
+                        touched = true;
+                    }
+                }
+                ChatContentPart::SwarmAnchor {
+                    status,
+                    started_at,
+                    finished_at,
+                    roster,
+                    attention_count,
+                    ..
+                } => {
+                    if SwarmStatus::from_str_lossy(status).is_active() {
+                        *status = SwarmStatus::Cancelled.as_str().to_owned();
+                        let fin = started_at.map_or(now_ms, |s| now_ms.max(s));
+                        if finished_at.is_none() {
+                            *finished_at = Some(fin);
+                        }
+                        touched = true;
+                    }
+                    let mut recomputed_attention: u16 = 0;
+                    for worker in roster.iter_mut() {
+                        let st = AgentRunStatus::from_str_lossy(&worker.status);
+                        if st.is_active() {
+                            worker.status = AgentRunStatus::Stopped.as_str().to_owned();
+                            if worker.attention_count != 0 {
+                                worker.attention_count = 0;
+                            }
+                            touched = true;
+                        } else if clear_all_pending_actions
+                            && st != AgentRunStatus::Failed
+                            && worker.attention_count != 0
+                        {
+                            worker.attention_count = 0;
+                            touched = true;
+                        }
+                        recomputed_attention =
+                            recomputed_attention.saturating_add(worker.attention_count);
+                    }
+                    if *attention_count != recomputed_attention {
+                        *attention_count = recomputed_attention;
+                        touched = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        touched
     }
 }

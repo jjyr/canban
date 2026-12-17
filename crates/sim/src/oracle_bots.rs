@@ -253,7 +253,11 @@ pub(crate) fn check_bots_invariants_cached(
                             world.hit("oracle.bots_card_embed_checked");
                         }
                         ChatContentPart::Subagent {
-                            id, steps, depth, ..
+                            id,
+                            steps,
+                            depth,
+                            latest_activity,
+                            ..
                         } => {
                             ensure!(
                                 steps.len() <= MAX_INLINE_SUBAGENT_STEPS,
@@ -273,6 +277,18 @@ pub(crate) fn check_bots_invariants_cached(
                                 depth,
                                 MAX_AGENT_RUN_DEPTH
                             );
+                            if let Some(act) = latest_activity {
+                                ensure!(
+                                    act.chars().count() <= MAX_SWARM_ACTIVITY_CHARS,
+                                    "[{host_name}] BOUNDED SUBAGENT ACTIVITY VIOLATION: thread '{}' msg '{}' subagent '{}' activity len={} > {}",
+                                    thread.id,
+                                    msg.id,
+                                    id,
+                                    act.chars().count(),
+                                    MAX_SWARM_ACTIVITY_CHARS
+                                );
+                            }
+                            world.hit("oracle.orchestration_inline_checked");
                         }
                         ChatContentPart::SwarmAnchor {
                             swarm_id,
@@ -318,6 +334,7 @@ pub(crate) fn check_bots_invariants_cached(
                                     MAX_SWARM_PREVIEW_CHARS
                                 );
                             }
+                            world.hit("oracle.orchestration_inline_checked");
                         }
                         _ => {}
                     }
@@ -378,7 +395,7 @@ pub(crate) fn check_bots_invariants_cached(
 
         // 3b. Orchestration DB invariants: DAG acyclicity, depth <= 8, monotonic lifecycle,
         //     and Snapshot `active_orchestration` badge DB parity.
-        check_orchestration_db_invariants(host_name, &handle.home, snap)?;
+        check_orchestration_db_invariants(world, host_name, &handle.home, snap)?;
 
         // 4. `Needs You` badge count == open actionable count + unique IDs + resolution integrity.
         let open_list_val =
@@ -800,6 +817,7 @@ fn check_untrusted_hard_wall_policy() -> Result<()> {
 ///    plus `pending_action_id IS NULL` on terminal `agent_runs`.
 /// 3. Exact DB parity between `Snapshot.chat_threads[].active_orchestration` and SQLite rows.
 fn check_orchestration_db_invariants(
+    world: &SimWorld,
     host_name: &str,
     home: &std::path::Path,
     snap: &canban_types::Snapshot,
@@ -861,6 +879,11 @@ fn check_orchestration_db_invariants(
                 visited.insert(pid),
                 "[{host_name}] AGENT RUN DAG CYCLE VIOLATION: cycle detected from run '{start_id}' via '{pid}'"
             );
+            ensure!(
+                visited.len() <= MAX_AGENT_RUN_DEPTH as usize,
+                "[{host_name}] AGENT RUN ANCESTOR CHAIN DEPTH VIOLATION: run '{start_id}' chain length {} exceeded MAX_AGENT_RUN_DEPTH ({MAX_AGENT_RUN_DEPTH})",
+                visited.len()
+            );
             cursor = parents.get(pid).and_then(|p| p.as_deref());
         }
     }
@@ -874,14 +897,19 @@ fn check_orchestration_db_invariants(
             r.get::<_, Option<i64>>(2)?,
         ))
     })?;
+    let mut swarm_count = 0usize;
     for row in swarm_rows {
         let (sid, started_at, finished_at) = row?;
+        swarm_count += 1;
         if let Some(fin) = finished_at {
             ensure!(
                 fin >= started_at,
                 "[{host_name}] SWARM LIFECYCLE VIOLATION: swarm '{sid}' finished_at ({fin}) < started_at ({started_at})"
             );
         }
+    }
+    if !parents.is_empty() || swarm_count > 0 {
+        world.hit("oracle.orchestration_db_checked");
     }
 
     // 3. `Snapshot.chat_threads[].active_orchestration` DB parity.
