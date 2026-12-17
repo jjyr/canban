@@ -1,6 +1,6 @@
 //! Mobile Chats root tab & pushed Chat thread view:
 //! - Root list: pinned `Bot` (`MAIN_THREAD_ID`), decoupled ACP runtime cold-start check,
-//!   and `GENERAL` + per-`Project` Conversation sections with instant `+` creation.
+//!   and per-`Machine` `General` + `Project` Conversation sections with instant `+` creation.
 //! - Pushed thread (`MobileRoute::Chat { thread_id }`): ultra-minimal flat canvas with unified
 //!   ACP engine/model pill, collapsible sticky `Needs You (N)` bar (global for `Bot`,
 //!   per-thread filtered for Conversations), rich Markdown rendering (Copy action),
@@ -662,11 +662,12 @@ struct ConversationGroup {
     project_id: String,
     label: String,
     heading: String,
+    is_general: bool,
     creating: bool,
     conversations: Vec<ConversationRow>,
 }
 
-type MachineProjectSection = chat_state::MachineProjectGroup<ConversationGroup>;
+type MachineChatSection = chat_state::MachineChatGroup<ConversationGroup, ConversationGroup>;
 
 #[derive(Clone, PartialEq)]
 struct ChatsListModel {
@@ -675,8 +676,7 @@ struct ChatsListModel {
     show_onboarding: bool,
     search_active: bool,
     bots: Vec<super::bots::BotListRow>,
-    general: Option<ConversationGroup>,
-    machines: Vec<MachineProjectSection>,
+    machines: Vec<MachineChatSection>,
     archived_conversations: Vec<ConversationRow>,
 }
 
@@ -712,7 +712,7 @@ fn build_chats_list_model(ui: Ui) -> ChatsListModel {
         let operating_host = chat_state::operating_host_id(&hosts, s);
         let bots = super::bots::build_bots_list(s, &runtimes, &operating_host, &query);
 
-        let mut general_rows: Vec<ConversationRow> = Vec::new();
+        let mut general_by_host: BTreeMap<String, Vec<ConversationRow>> = BTreeMap::new();
         let mut by_project: BTreeMap<String, Vec<ConversationRow>> = BTreeMap::new();
         let mut archived_conversations: Vec<ConversationRow> = Vec::new();
 
@@ -720,17 +720,24 @@ fn build_chats_list_model(ui: Ui) -> ChatsListModel {
             if !thread.owner.is_conversation() {
                 continue;
             }
+            let thread_host = s.host_of(&thread.id);
             let raw_pid = thread_conversation_project_id(thread);
             let matched_project = raw_pid
                 .filter(|pid| !is_global_project(pid))
                 .and_then(|pid| {
-                    s.projects
-                        .iter()
-                        .find(|p| p.id == pid || strip_host_prefix(&p.id) == strip_host_prefix(pid))
+                    s.projects.iter().find(|p| {
+                        p.id == pid
+                            || (s.host_of(&p.id) == thread_host
+                                && strip_host_prefix(&p.id) == strip_host_prefix(pid))
+                    })
                 });
-            let group_label = matched_project
-                .map(|p| p.name.clone())
-                .unwrap_or_else(|| "General".to_owned());
+            let group_label = matched_project.map(|p| p.name.clone()).unwrap_or_else(|| {
+                if thread.archived {
+                    chat_state::general_display_name(s, thread_host)
+                } else {
+                    "General".to_owned()
+                }
+            });
             let title = if thread.title.trim().is_empty() {
                 "New conversation".to_owned()
             } else {
@@ -763,7 +770,10 @@ fn build_chats_list_model(ui: Ui) -> ChatsListModel {
             } else if let Some(proj) = matched_project {
                 by_project.entry(proj.id.clone()).or_default().push(row);
             } else {
-                general_rows.push(row);
+                general_by_host
+                    .entry(thread_host.to_owned())
+                    .or_default()
+                    .push(row);
             }
         }
 
@@ -776,44 +786,66 @@ fn build_chats_list_model(ui: Ui) -> ChatsListModel {
             });
         };
 
-        if search_active {
-            general_rows.retain(|row| conversation_matches_query(row, None, &query));
+        for list in general_by_host.values_mut() {
+            sort_convs(list);
         }
-
-        sort_convs(&mut general_rows);
         for list in by_project.values_mut() {
             sort_convs(list);
         }
         sort_convs(&mut archived_conversations);
 
-        let general_creating = creating_scopes.contains(GLOBAL_PROJECT_ID);
-        let general = (!search_active || !general_rows.is_empty() || general_creating).then(|| {
-            ConversationGroup {
-                project_id: GLOBAL_PROJECT_ID.to_owned(),
-                label: "General".to_owned(),
-                heading: "GENERAL".to_owned(),
-                creating: general_creating,
-                conversations: general_rows,
+        let mut extra_host_ids: Vec<String> = general_by_host.keys().cloned().collect();
+        for scope in &creating_scopes {
+            if is_global_project(scope)
+                && let Some((host, _)) = canban_types::split_qualified_host_id(scope)
+                && !host.trim().is_empty()
+            {
+                extra_host_ids.push(host.trim().to_owned());
             }
-        });
+        }
 
-        let machines = chat_state::group_projects_by_machine(s, &hosts, |project, machine_name| {
-            let mut convs = by_project.remove(&project.id).unwrap_or_default();
-            let creating = creating_scopes.contains(&project.id);
-            if search_active {
-                convs.retain(|row| conversation_matches_query(row, Some(machine_name), &query));
-                if convs.is_empty() && !creating {
-                    return None;
+        let machines = chat_state::group_chat_machines(
+            s,
+            &hosts,
+            extra_host_ids,
+            |host_id, machine_name| {
+                let scope_id = chat_state::general_scope_for_host(host_id);
+                let mut convs = general_by_host.remove(host_id).unwrap_or_default();
+                let creating = creating_scopes.contains(&scope_id);
+                if search_active {
+                    convs.retain(|row| conversation_matches_query(row, Some(machine_name), &query));
+                    if convs.is_empty() && !creating {
+                        return None;
+                    }
                 }
-            }
-            Some(ConversationGroup {
-                project_id: project.id.clone(),
-                label: project.name.clone(),
-                heading: project.name.clone(),
-                creating,
-                conversations: convs,
-            })
-        });
+                Some(ConversationGroup {
+                    project_id: scope_id,
+                    label: "General".to_owned(),
+                    heading: "General".to_owned(),
+                    is_general: true,
+                    creating,
+                    conversations: convs,
+                })
+            },
+            |project, machine_name| {
+                let mut convs = by_project.remove(&project.id).unwrap_or_default();
+                let creating = creating_scopes.contains(&project.id);
+                if search_active {
+                    convs.retain(|row| conversation_matches_query(row, Some(machine_name), &query));
+                    if convs.is_empty() && !creating {
+                        return None;
+                    }
+                }
+                Some(ConversationGroup {
+                    project_id: project.id.clone(),
+                    label: project.name.clone(),
+                    heading: project.name.clone(),
+                    is_general: false,
+                    creating,
+                    conversations: convs,
+                })
+            },
+        );
 
         let show_onboarding = !has_acp_runtime;
 
@@ -823,7 +855,6 @@ fn build_chats_list_model(ui: Ui) -> ChatsListModel {
             show_onboarding,
             search_active,
             bots,
-            general,
             machines,
             archived_conversations,
         }
@@ -920,19 +951,30 @@ fn seed_empty_thread_cache(ui: Ui, thread_id: &str) {
 }
 
 fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) {
-    let normalized_project = chat_state::normalize_conversation_scope(&project_id);
-    if chat_state::is_creating_conversation_untracked(ui, &normalized_project) {
+    let scope_key = chat_state::resolve_conversation_scope(ui, &project_id);
+    if chat_state::is_creating_conversation_untracked(ui, &scope_key) {
         return;
     }
+    let target_host = chat_state::conversation_scope_host(ui, &scope_key);
+    if let Some(err) = chat_state::offline_remote_host_error(ui, &target_host) {
+        let _ = ui.operation_error.try_set(err);
+        return;
+    }
+    let is_general = is_global_project(&scope_key);
+    let rpc_project_id = if is_general {
+        GLOBAL_PROJECT_ID.to_owned()
+    } else {
+        scope_key.clone()
+    };
     trigger_haptic(Haptic::Selection);
     if !ui.has_rpc_dispatcher() {
         let now_ms = ui.now_ms();
-        let conv_id = format!("conv-local-{now_ms}");
+        let conv_id = ui.chats.next_request_key("conv", now_ms);
         let thread_id = format!("thread:{conv_id}");
         let summary = ChatThreadSummary {
             id: thread_id.clone(),
-            owner: ThreadOwner::conversation(conv_id, normalized_project.clone()),
-            scope_id: Some(normalized_project),
+            owner: ThreadOwner::conversation(conv_id, rpc_project_id.clone()),
+            scope_id: Some(rpc_project_id),
             bot_id: Some(MAIN_BOT_ID.to_owned()),
             title: "New conversation".to_owned(),
             acp_agent: None,
@@ -951,6 +993,10 @@ fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) 
             created_at: now_ms,
         };
         ui.snapshot.update(|s| {
+            if !target_host.is_empty() {
+                s.entity_hosts
+                    .insert(thread_id.clone(), target_host.clone());
+            }
             s.chat_threads.push(summary);
         });
         seed_empty_thread_cache(ui, &thread_id);
@@ -958,35 +1004,15 @@ fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) 
         return;
     }
 
-    let target_host = remote_host_for_entity(ui, &normalized_project).or_else(|| {
-        if is_global_project(&normalized_project) {
-            let hosts = ui.hosts.get_untracked();
-            let op_host = ui
-                .snapshot
-                .with_untracked(|s| chat_state::operating_host_id(&hosts, s));
-            (op_host != "local" && !op_host.is_empty()).then_some(op_host)
-        } else {
-            None
-        }
-    });
-    if let Some(ref host) = target_host
-        && let Some(err) = chat_state::offline_remote_host_error(ui, host)
-    {
-        let _ = ui.operation_error.try_set(err);
+    if !chat_state::start_creating_conversation(ui, &scope_key) {
         return;
     }
 
-    if !chat_state::start_creating_conversation(ui, &normalized_project) {
-        return;
+    let mut params = json!({ "project_id": rpc_project_id });
+    if !target_host.is_empty() {
+        params["host_id"] = json!(&target_host);
     }
 
-    let mut params = json!({ "project_id": normalized_project });
-    if let Some(ref host) = target_host {
-        params["host_id"] = json!(host);
-    }
-
-    let pid_for_host = normalized_project.clone();
-    let scope_key = normalized_project;
     dispatch_complete_concurrent(ui, "chat.thread.create", params, move |res| {
         chat_state::finish_creating_conversation(ui, &scope_key);
         match res {
@@ -1001,18 +1027,12 @@ fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) 
                     .filter(|s| !s.is_empty());
                 if let Some(raw_tid) = raw_tid_opt {
                     let tid = raw_tid.to_owned();
-                    let resolved_host = target_host.clone().or_else(|| {
-                        canban_types::split_qualified_host_id(&pid_for_host)
-                            .map(|(host, _)| host.to_owned())
-                    });
                     if let Some(th) = created_thread
                         && let Some(mut snap) = ui.snapshot.try_get()
                     {
                         let mut changed = false;
-                        if let Some(ref host) = resolved_host
-                            && !snap.entity_hosts.contains_key(&tid)
-                        {
-                            snap.entity_hosts.insert(tid.clone(), host.clone());
+                        if !target_host.is_empty() && !snap.entity_hosts.contains_key(&tid) {
+                            snap.entity_hosts.insert(tid.clone(), target_host.clone());
                             changed = true;
                         }
                         if !snap.chat_threads.iter().any(|t| t.id == tid) {
@@ -1058,10 +1078,14 @@ fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) 
     });
 }
 
-fn creating_conversation_row(indented: bool) -> AnyElement {
-    let row = view().w_full().min_h(px(48.)).py_2().pr_4();
-    let row = if indented { row.pl_8() } else { row.pl_4() };
-    row.flex_row()
+fn creating_conversation_row() -> AnyElement {
+    view()
+        .w_full()
+        .min_h(px(48.))
+        .py_2()
+        .pl_8()
+        .pr_4()
+        .flex_row()
         .items_center()
         .gap_2p5()
         .opacity(0.75)
@@ -1078,12 +1102,7 @@ fn creating_conversation_row(indented: bool) -> AnyElement {
         .into_element()
 }
 
-fn conversation_row(
-    row: ConversationRow,
-    now_ms: u64,
-    state: MobileState,
-    indented: bool,
-) -> AnyElement {
+fn conversation_row(row: ConversationRow, now_ms: u64, state: MobileState) -> AnyElement {
     let tid = row.thread_id.clone();
     let is_active = row.active_state.is_some_and(|st| st.is_active());
     let preview_text = row
@@ -1124,14 +1143,12 @@ fn conversation_row(
             .into_element()
     });
 
-    let target = press_target().w_full().min_h(px(48.)).py_2().pr_4();
-    let target = if indented {
-        target.pl_8()
-    } else {
-        target.pl_4()
-    };
-
-    target
+    press_target()
+        .w_full()
+        .min_h(px(48.))
+        .py_2()
+        .pl_8()
+        .pr_4()
         .flex_row()
         .items_center()
         .justify_between()
@@ -1683,21 +1700,18 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         col = col.child(onboarding_checklist(&m, state));
                     }
 
-                    let has_general_convs = m
-                        .general
-                        .as_ref()
-                        .is_some_and(|g| !g.conversations.is_empty());
-                    let has_machine_convs = m
-                        .machines
-                        .iter()
-                        .any(|mach| mach.projects.iter().any(|p| !p.conversations.is_empty()));
+                    let has_machine_convs = m.machines.iter().any(|mach| {
+                        mach.general
+                            .as_ref()
+                            .is_some_and(|g| !g.conversations.is_empty() || g.creating)
+                            || mach
+                                .projects
+                                .iter()
+                                .any(|p| !p.conversations.is_empty() || p.creating)
+                    });
                     let archived_count = m.archived_conversations.len();
 
-                    if m.search_active
-                        && m.bots.is_empty()
-                        && !has_general_convs
-                        && !has_machine_convs
-                    {
+                    if m.search_active && m.bots.is_empty() && !has_machine_convs {
                         col = col.child(empty_state(
                             Icon::Search,
                             Tone::Neutral,
@@ -1720,79 +1734,8 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                             col.child(super::bots::render_bots_section(ui, state, m.bots, now_ms));
                     }
 
-                    if let Some(general) = m.general {
-                        let pid = general.project_id.clone();
-                        let general_creating = general.creating;
-                        let new_conv_btn = press_target()
-                            .w(px(44.))
-                            .h(px(44.))
-                            .rounded(px(8.))
-                            .items_center()
-                            .justify_center()
-                            .flex_shrink_0()
-                            .active(|s| s.bg(INSET).opacity(0.72))
-                            .disabled(general_creating)
-                            .disabled_style(|s| s.opacity(0.4))
-                            .accessibility_label(Some(SharedString::from(if general_creating {
-                                "Creating General conversation"
-                            } else {
-                                "New General conversation"
-                            })))
-                            .child(if general_creating {
-                                loading_spinner(15., ACCENT).into_element()
-                            } else {
-                                icon_tinted(Icon::Plus, ACCENT)
-                                    .w(px(18.))
-                                    .h(px(18.))
-                                    .into_element()
-                            })
-                            .on_press(move |_: &()| {
-                                create_and_open_conversation(ui, state, pid.clone());
-                            })
-                            .into_element();
-
-                        if general_creating || !general.conversations.is_empty() {
-                            let mut rows: Vec<AnyElement> = Vec::with_capacity(
-                                general.conversations.len() + usize::from(general_creating),
-                            );
-                            if general_creating {
-                                rows.push(creating_conversation_row(false));
-                            }
-                            rows.extend(
-                                general
-                                    .conversations
-                                    .into_iter()
-                                    .map(|row| conversation_row(row, now_ms, state, false)),
-                            );
-                            col =
-                                col.child(
-                                    view()
-                                        .w_full()
-                                        .gap_1()
-                                        .child(view().px_3().child(section_header(
-                                            general.heading,
-                                            Some(new_conv_btn),
-                                        )))
-                                        .child(hairline_divider())
-                                        .child(hairline_list_inset(rows, 16.0))
-                                        .child(hairline_divider()),
-                                );
-                        } else {
-                            col =
-                                col.child(
-                                    view()
-                                        .w_full()
-                                        .gap_1()
-                                        .child(view().px_3().child(section_header(
-                                            general.heading,
-                                            Some(new_conv_btn),
-                                        )))
-                                        .child(hairline_divider()),
-                                );
-                        }
-                    }
-
                     for machine in m.machines {
+                        let machine_name = machine.machine_name.clone();
                         let mut mach_col = view().w_full().min_w(px(0.)).gap_2();
                         let is_reconnecting = matches!(
                             machine.offline_connection,
@@ -1806,7 +1749,11 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                             && !matches!(
                                 machine.offline_connection,
                                 Some(canban_types::HostConnectionState::KeyMismatch { .. })
-                            );
+                            )
+                            && !machine
+                                .offline_connection
+                                .as_ref()
+                                .is_some_and(chat_state::is_disabled_host_connection);
                         let offline_host_id = machine.host_id.clone();
                         let offline_conn = machine.offline_connection.clone();
                         let offline_retry_at = machine.next_retry_at;
@@ -1904,13 +1851,19 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         mach_col = mach_col.child(machine_header);
 
                         let mut projects_col = view().w_full().min_w(px(0.)).gap_3();
-                        for project in machine.projects {
-                            let pid = project.project_id.clone();
-                            let proj_creating = project.creating;
-                            let a11y_label = if proj_creating {
-                                format!("Creating {} conversation", project.label)
+                        for group in machine.general.into_iter().chain(machine.projects) {
+                            let pid = group.project_id.clone();
+                            let group_creating = group.creating;
+                            let a11y_label = if group.is_general {
+                                if group_creating {
+                                    chat_state::general_creating_button_label(&machine_name, false)
+                                } else {
+                                    chat_state::general_create_button_label(&machine_name)
+                                }
+                            } else if group_creating {
+                                format!("Creating {} conversation", group.label)
                             } else {
-                                format!("New {} conversation", project.label)
+                                format!("New {} conversation", group.label)
                             };
                             let new_conv_btn = press_target()
                                 .w(px(44.))
@@ -1920,10 +1873,10 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                 .justify_center()
                                 .flex_shrink_0()
                                 .active(|s| s.bg(INSET).opacity(0.72))
-                                .disabled(proj_creating)
+                                .disabled(group_creating)
                                 .disabled_style(|s| s.opacity(0.4))
                                 .accessibility_label(Some(SharedString::from(a11y_label)))
-                                .child(if proj_creating {
+                                .child(if group_creating {
                                     loading_spinner(15., ACCENT).into_element()
                                 } else {
                                     icon_tinted(Icon::Plus, ACCENT)
@@ -1935,6 +1888,11 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                     create_and_open_conversation(ui, state, pid.clone());
                                 });
 
+                            let group_icon = if group.is_general {
+                                Icon::MessageSquare
+                            } else {
+                                Icon::Folder
+                            };
                             let proj_header = view()
                                 .w_full()
                                 .min_w(px(0.))
@@ -1953,13 +1911,13 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                         .flex_1()
                                         .min_w(px(0.))
                                         .child(
-                                            icon_tinted(Icon::Folder, MUTED)
+                                            icon_tinted(group_icon, MUTED)
                                                 .w(px(15.))
                                                 .h(px(15.))
                                                 .flex_shrink_0(),
                                         )
                                         .child(
-                                            text(project.heading)
+                                            text(group.heading)
                                                 .text_size(px(15.))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(TEXT)
@@ -1970,18 +1928,18 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                 )
                                 .child(new_conv_btn);
 
-                            if proj_creating || !project.conversations.is_empty() {
+                            if group_creating || !group.conversations.is_empty() {
                                 let mut rows: Vec<AnyElement> = Vec::with_capacity(
-                                    project.conversations.len() + usize::from(proj_creating),
+                                    group.conversations.len() + usize::from(group_creating),
                                 );
-                                if proj_creating {
-                                    rows.push(creating_conversation_row(true));
+                                if group_creating {
+                                    rows.push(creating_conversation_row());
                                 }
                                 rows.extend(
-                                    project
+                                    group
                                         .conversations
                                         .into_iter()
-                                        .map(|row| conversation_row(row, now_ms, state, true)),
+                                        .map(|row| conversation_row(row, now_ms, state)),
                                 );
                                 projects_col = projects_col.child(
                                     view()
@@ -2175,15 +2133,22 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
             .or_else(|| chat_state::card_for_thread(s, thread_id).map(|c| c.project_id.clone()))
             .or_else(|| bot.and_then(|b| b.scope_id.clone()));
         let subtitle = if is_conversation {
+            let thread_host = s.host_of(thread_id);
             let label = match scope_id.as_deref() {
-                None => "General".to_owned(),
-                Some(pid) if is_global_project(pid) => "General".to_owned(),
+                None => chat_state::general_display_name(s, thread_host),
+                Some(pid) if is_global_project(pid) => {
+                    chat_state::general_display_name(s, thread_host)
+                }
                 Some(pid) => s
                     .projects
                     .iter()
-                    .find(|p| p.id == pid || strip_host_prefix(&p.id) == strip_host_prefix(pid))
+                    .find(|p| {
+                        p.id == pid
+                            || (s.host_of(&p.id) == thread_host
+                                && strip_host_prefix(&p.id) == strip_host_prefix(pid))
+                    })
                     .map(|p| p.name.clone())
-                    .unwrap_or_else(|| "General".to_owned()),
+                    .unwrap_or_else(|| chat_state::general_display_name(s, thread_host)),
             };
             Some(label)
         } else {

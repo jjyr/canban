@@ -444,7 +444,7 @@ impl State {
         }
     }
 
-    fn next_request_key(self, prefix: &str, now_ms: u64) -> String {
+    pub(crate) fn next_request_key(self, prefix: &str, now_ms: u64) -> String {
         let seq = self.request_seq.with(|n| *n).wrapping_add(1);
         self.request_seq.replace(seq);
         format!("{prefix}-{now_ms}-{seq}")
@@ -637,6 +637,61 @@ pub struct MachineProjectGroup<P> {
     pub projects: Vec<P>,
 }
 
+/// 2-level `Machine -> General + Projects` section shared by Desktop sidebar, Mobile Chats, and DST.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachineChatGroup<G, P> {
+    pub host_id: String,
+    pub machine_name: String,
+    pub offline: bool,
+    pub offline_connection: Option<HostConnectionState>,
+    pub next_retry_at: Option<u64>,
+    pub general: Option<G>,
+    pub projects: Vec<P>,
+}
+
+struct MachineMeta {
+    is_local: bool,
+    machine_name: String,
+    offline: bool,
+    offline_connection: Option<HostConnectionState>,
+    next_retry_at: Option<u64>,
+}
+
+fn resolve_machine_meta(snapshot: &Snapshot, hosts: &[HostSummary], host_id: &str) -> MachineMeta {
+    let summary = hosts
+        .iter()
+        .find(|h| h.id == host_id)
+        .or_else(|| snapshot.host_summaries.get(host_id));
+    let is_local = host_id == "local" || summary.is_some_and(|h| h.is_local);
+    let machine_name = summary
+        .map(|h| h.name.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if is_local {
+                "Local".to_owned()
+            } else {
+                host_id.to_owned()
+            }
+        });
+    let offline = summary.is_some_and(|h| h.is_offline());
+    let (offline_connection, next_retry_at) = if offline {
+        (
+            summary.map(|h| h.connection.clone()),
+            summary.and_then(|h| h.next_retry_at),
+        )
+    } else {
+        (None, None)
+    };
+    MachineMeta {
+        is_local,
+        machine_name,
+        offline,
+        offline_connection,
+        next_retry_at,
+    }
+}
+
 /// Groups `snapshot.projects` by machine/host ID, resolving display name and offline state from
 /// `hosts` (falling back to `snapshot.host_summaries`). Local/primary machine is ordered first,
 /// followed by remote machines sorted alphabetically by display name. Machines whose `build_project`
@@ -657,45 +712,21 @@ where
     let mut buckets: BTreeMap<String, Bucket<P>> = BTreeMap::new();
     for project in &snapshot.projects {
         let host_id = snapshot.host_of(&project.id);
-        let summary = hosts
-            .iter()
-            .find(|h| h.id == host_id)
-            .or_else(|| snapshot.host_summaries.get(host_id));
-        let is_local = host_id == "local" || summary.is_some_and(|h| h.is_local);
-        let machine_name = summary
-            .map(|h| h.name.trim())
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                if is_local {
-                    "Local".to_owned()
-                } else {
-                    host_id.to_owned()
-                }
-            });
-        let offline = summary.is_some_and(|h| h.is_offline());
-        let (offline_connection, next_retry_at) = if offline {
-            (
-                summary.map(|h| h.connection.clone()),
-                summary.and_then(|h| h.next_retry_at),
-            )
-        } else {
-            (None, None)
-        };
+        let meta = resolve_machine_meta(snapshot, hosts, host_id);
 
-        let Some(item) = build_project(project, &machine_name) else {
+        let Some(item) = build_project(project, &meta.machine_name) else {
             continue;
         };
         buckets
             .entry(host_id.to_owned())
             .or_insert_with(|| Bucket {
-                is_local,
+                is_local: meta.is_local,
                 section: MachineProjectGroup {
                     host_id: host_id.to_owned(),
-                    machine_name,
-                    offline,
-                    offline_connection,
-                    next_retry_at,
+                    machine_name: meta.machine_name,
+                    offline: meta.offline,
+                    offline_connection: meta.offline_connection,
+                    next_retry_at: meta.next_retry_at,
                     projects: Vec::new(),
                 },
             })
@@ -705,6 +736,116 @@ where
     }
 
     let mut ordered: Vec<Bucket<P>> = buckets.into_values().collect();
+    ordered.sort_by(|a, b| {
+        (!a.is_local)
+            .cmp(&!b.is_local)
+            .then_with(|| {
+                a.section
+                    .machine_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.section.machine_name.to_ascii_lowercase())
+            })
+            .then_with(|| a.section.host_id.cmp(&b.section.host_id))
+    });
+    ordered.into_iter().map(|b| b.section).collect()
+}
+
+/// Returns `true` when `conn` represents a host explicitly disabled in Settings.
+pub fn is_disabled_host_connection(conn: &HostConnectionState) -> bool {
+    matches!(
+        conn,
+        HostConnectionState::Offline { error, .. } if error.trim().eq_ignore_ascii_case("disabled")
+    )
+}
+
+/// Groups all known machines (`hosts`, `snapshot.host_summaries`, hosts referenced by
+/// `snapshot.projects`, and any `extra_host_ids` such as General threads or in-flight creates,
+/// falling back to `"local"` when no hosts exist) along with each machine's optional `General`
+/// section and filtered `projects`. Disabled hosts from `hosts` are omitted unless already
+/// present in `snapshot.host_summaries` (e.g. offline-cached) or referenced by projects/threads.
+///
+/// Local/primary machine is ordered first, followed by remote machines sorted alphabetically
+/// (case-insensitive) by `machine_name`, tie-breaking by `host_id`. Machines whose `build_general`
+/// returns `None` and whose filtered `projects` list is empty are omitted.
+pub fn group_chat_machines<G, P, FG, FP>(
+    snapshot: &Snapshot,
+    hosts: &[HostSummary],
+    extra_host_ids: impl IntoIterator<Item = String>,
+    mut build_general: FG,
+    mut build_project: FP,
+) -> Vec<MachineChatGroup<G, P>>
+where
+    FG: FnMut(&str, &str) -> Option<G>,
+    FP: FnMut(&Project, &str) -> Option<P>,
+{
+    struct Bucket<G, P> {
+        is_local: bool,
+        section: MachineChatGroup<G, P>,
+    }
+
+    let mut known_hosts: BTreeSet<String> = BTreeSet::new();
+    for h in hosts {
+        let id = h.id.trim();
+        if !id.is_empty() && !is_disabled_host_connection(&h.connection) {
+            known_hosts.insert(id.to_owned());
+        }
+    }
+    for k in snapshot.host_summaries.keys() {
+        let id = k.trim();
+        if !id.is_empty() {
+            known_hosts.insert(id.to_owned());
+        }
+    }
+    let mut projects_by_host: BTreeMap<String, Vec<&Project>> = BTreeMap::new();
+    for project in &snapshot.projects {
+        let host_id = snapshot.host_of(&project.id).trim();
+        if !host_id.is_empty() {
+            known_hosts.insert(host_id.to_owned());
+            projects_by_host
+                .entry(host_id.to_owned())
+                .or_default()
+                .push(project);
+        }
+    }
+    for raw in extra_host_ids {
+        let id = raw.trim();
+        if !id.is_empty() {
+            known_hosts.insert(id.to_owned());
+        }
+    }
+    if known_hosts.is_empty() {
+        known_hosts.insert("local".to_owned());
+    }
+
+    let mut ordered: Vec<Bucket<G, P>> = Vec::with_capacity(known_hosts.len());
+    for host_id in known_hosts {
+        let meta = resolve_machine_meta(snapshot, hosts, &host_id);
+        let general = build_general(&host_id, &meta.machine_name);
+        let mut projects = Vec::new();
+        if let Some(host_projects) = projects_by_host.remove(&host_id) {
+            for project in host_projects {
+                if let Some(item) = build_project(project, &meta.machine_name) {
+                    projects.push(item);
+                }
+            }
+        }
+        if general.is_none() && projects.is_empty() {
+            continue;
+        }
+        ordered.push(Bucket {
+            is_local: meta.is_local,
+            section: MachineChatGroup {
+                host_id,
+                machine_name: meta.machine_name,
+                offline: meta.offline,
+                offline_connection: meta.offline_connection,
+                next_retry_at: meta.next_retry_at,
+                general,
+                projects,
+            },
+        });
+    }
+
     ordered.sort_by(|a, b| {
         (!a.is_local)
             .cmp(&!b.is_local)
@@ -2182,19 +2323,124 @@ fn open_thread_inner(ui: Ui, thread_id: String, fetch_messages: bool) {
     }
 }
 
-/// Normalize a conversation creation scope (`GLOBAL_PROJECT_ID` for General, or trimmed `project_id`).
+/// Returns the canonical General conversation scope key for `host_id`:
+/// - `""` or `"local"` -> `GLOBAL_PROJECT_ID` (`"__global"`)
+/// - remote host `<h>` -> `qualify_host_id(h, GLOBAL_PROJECT_ID)` (`"host::<h>::__global"`)
+pub fn general_scope_for_host(host_id: &str) -> String {
+    let trimmed = host_id.trim();
+    if trimmed.is_empty() || trimmed == "local" {
+        GLOBAL_PROJECT_ID.to_owned()
+    } else {
+        canban_types::qualify_host_id(trimmed, GLOBAL_PROJECT_ID)
+    }
+}
+
+/// Returns the display label for a General thread on `host_id`, consistent with
+/// `Snapshot::project_display_name` (`"General · <host>"` for remote hosts, `"General"` for local).
+pub fn general_display_name(snapshot: &Snapshot, host_id: &str) -> String {
+    let trimmed = host_id.trim();
+    if trimmed.is_empty() || trimmed == "local" {
+        "General".to_owned()
+    } else {
+        let display = snapshot.host_display_name(trimmed).trim();
+        let label = if display.is_empty() { trimmed } else { display };
+        format!("General · {label}")
+    }
+}
+
+/// Canonical accessibility / tooltip label for a machine's `General [+]` button when idle.
+pub fn general_create_button_label(machine_name: &str) -> String {
+    format!("New {machine_name} General conversation")
+}
+
+/// Canonical accessibility / tooltip label for a machine's `General [+]` button while creating.
+pub fn general_creating_button_label(machine_name: &str, ellipsis: bool) -> String {
+    if ellipsis {
+        format!("Creating {machine_name} General conversation…")
+    } else {
+        format!("Creating {machine_name} General conversation")
+    }
+}
+
+/// Normalize a conversation creation scope (`GLOBAL_PROJECT_ID` for local General,
+/// `host::<host>::__global` for remote General, or trimmed `project_id`).
 pub fn normalize_conversation_scope(project_id: &str) -> String {
     let trimmed = project_id.trim();
-    if trimmed.is_empty() || is_global_project(trimmed) {
+    if trimmed.is_empty() {
+        return GLOBAL_PROJECT_ID.to_owned();
+    }
+    if let Some((host, raw)) = canban_types::split_qualified_host_id(trimmed)
+        && (raw.trim().is_empty() || is_global_project(raw))
+    {
+        return general_scope_for_host(host);
+    }
+    if let Some(raw) = trimmed.strip_prefix("local::")
+        && (raw.trim().is_empty() || is_global_project(raw))
+    {
+        return GLOBAL_PROJECT_ID.to_owned();
+    }
+    if is_global_project(trimmed) {
         GLOBAL_PROJECT_ID.to_owned()
     } else {
         trimmed.to_owned()
     }
 }
 
+/// Resolves a conversation scope against `ui`'s current operating host so unqualified
+/// General scopes (`""`, `"__global"`, `"__global__"`) map to `general_scope_for_host(&operating_host)`.
+pub fn resolve_conversation_scope(ui: Ui, project_id: &str) -> String {
+    let normalized = normalize_conversation_scope(project_id);
+    if normalized == GLOBAL_PROJECT_ID {
+        let hosts = ui.hosts.get_untracked();
+        let op_host = ui.snapshot.with_untracked(|s| operating_host_id(&hosts, s));
+        general_scope_for_host(&op_host)
+    } else {
+        normalized
+    }
+}
+
+/// Resolves the target host ID (`"local"` or a remote host ID) for a resolved conversation scope key.
+pub fn conversation_scope_host(ui: Ui, scope_key: &str) -> String {
+    if is_global_project(scope_key) {
+        if let Some((host, _)) = canban_types::split_qualified_host_id(scope_key) {
+            let trimmed = host.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+        return "local".to_owned();
+    }
+    let resolved = ui
+        .snapshot
+        .with_untracked(|s| s.project_host(scope_key).to_owned());
+    if resolved == "local"
+        && let Some((host, _)) = canban_types::split_qualified_host_id(scope_key)
+        && !host.is_empty()
+    {
+        host.to_owned()
+    } else {
+        resolved
+    }
+}
+
 /// Reactively returns whether a `chat.thread.create` request is currently in flight for `project_id`.
 pub fn is_creating_conversation(ui: Ui, project_id: &str) -> bool {
-    let scope = normalize_conversation_scope(project_id);
+    let normalized = normalize_conversation_scope(project_id);
+    let scope = if normalized == GLOBAL_PROJECT_ID {
+        let op_host = ui.hosts.with(|hosts| {
+            if hosts.iter().any(|h| h.is_local || h.id == "local") {
+                Some("local".to_owned())
+            } else if let Some(h) = hosts.iter().find(|h| !h.is_offline()) {
+                Some(h.id.clone())
+            } else {
+                hosts.first().map(|h| h.id.clone())
+            }
+        });
+        let op_host = op_host.unwrap_or_else(|| ui.snapshot.with(operating_host_id_from_snapshot));
+        general_scope_for_host(&op_host)
+    } else {
+        normalized
+    };
     ui.chats
         .creating_conversations
         .with(|set| set.contains(&scope))
@@ -2202,7 +2448,7 @@ pub fn is_creating_conversation(ui: Ui, project_id: &str) -> bool {
 
 /// Non-reactively returns whether a `chat.thread.create` request is currently in flight for `project_id`.
 pub fn is_creating_conversation_untracked(ui: Ui, project_id: &str) -> bool {
-    let scope = normalize_conversation_scope(project_id);
+    let scope = resolve_conversation_scope(ui, project_id);
     ui.chats
         .creating_conversations
         .with_untracked(|set| set.contains(&scope))
@@ -2269,13 +2515,24 @@ pub fn offline_remote_host_error(ui: Ui, host_id: &str) -> Option<String> {
     None
 }
 
-/// Immediately create a new blank conversation under General (`GLOBAL_PROJECT_ID`) or a Project,
-/// open it, and focus the composer without any modal form.
+/// Immediately create a new blank conversation under General (`GLOBAL_PROJECT_ID` or
+/// `general_scope_for_host(host_id)`) or a Project, open it, and focus the composer without any modal form.
 pub fn create_conversation(ui: Ui, project_id: String) {
-    let normalized_project = normalize_conversation_scope(&project_id);
-    if is_creating_conversation_untracked(ui, &normalized_project) {
+    let scope_key = resolve_conversation_scope(ui, &project_id);
+    if is_creating_conversation_untracked(ui, &scope_key) {
         return;
     }
+    let target_host = conversation_scope_host(ui, &scope_key);
+    if let Some(err) = offline_remote_host_error(ui, &target_host) {
+        let _ = ui.operation_error.try_set(err);
+        return;
+    }
+    let is_general = is_global_project(&scope_key);
+    let rpc_project_id = if is_general {
+        GLOBAL_PROJECT_ID.to_owned()
+    } else {
+        scope_key.clone()
+    };
     let now_ms = ui.now_ms();
 
     if !ui.has_rpc_dispatcher() {
@@ -2283,8 +2540,8 @@ pub fn create_conversation(ui: Ui, project_id: String) {
         let thread_id = format!("thread:{conv_id}");
         let summary = ChatThreadSummary {
             id: thread_id.clone(),
-            owner: ThreadOwner::conversation(conv_id, normalized_project.clone()),
-            scope_id: Some(normalized_project),
+            owner: ThreadOwner::conversation(conv_id, rpc_project_id.clone()),
+            scope_id: Some(rpc_project_id),
             bot_id: Some(MAIN_BOT_ID.to_owned()),
             title: "New conversation".to_owned(),
             pinned: false,
@@ -2303,6 +2560,10 @@ pub fn create_conversation(ui: Ui, project_id: String) {
             created_at: now_ms,
         };
         if let Some(mut snap) = ui.snapshot.try_get() {
+            if !target_host.is_empty() {
+                snap.entity_hosts
+                    .insert(thread_id.clone(), target_host.clone());
+            }
             snap.chat_threads.push(summary);
             let _ = ui.snapshot.try_set(snap);
         }
@@ -2327,42 +2588,15 @@ pub fn create_conversation(ui: Ui, project_id: String) {
         return;
     }
 
-    let target_host = if is_global_project(&normalized_project) {
-        let hosts = ui.hosts.get_untracked();
-        ui.snapshot.with_untracked(|s| operating_host_id(&hosts, s))
-    } else {
-        let resolved = ui
-            .snapshot
-            .with_untracked(|s| s.project_host(&normalized_project).to_owned());
-        if resolved == "local"
-            && let Some((host, _)) = canban_types::split_qualified_host_id(&normalized_project)
-            && !host.is_empty()
-        {
-            host.to_owned()
-        } else {
-            resolved
-        }
-    };
-    if let Some(err) = offline_remote_host_error(ui, &target_host) {
-        let _ = ui.operation_error.try_set(err);
-        return;
-    }
-    let rpc_project_id = if is_global_project(&normalized_project) {
-        GLOBAL_PROJECT_ID.to_owned()
-    } else {
-        normalized_project.clone()
-    };
-
-    if !start_creating_conversation(ui, &normalized_project) {
+    if !start_creating_conversation(ui, &scope_key) {
         return;
     }
 
     let mut params = json!({ "project_id": rpc_project_id });
-    if !target_host.is_empty() && target_host != "local" {
+    if !target_host.is_empty() {
         params["host_id"] = json!(&target_host);
     }
 
-    let scope_key = normalized_project;
     dispatch_complete_concurrent(ui, "chat.thread.create", params, move |res| {
         finish_creating_conversation(ui, &scope_key);
         match res {

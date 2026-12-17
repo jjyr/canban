@@ -15,7 +15,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use canban_types::HostConnectionState;
+use canban_types::{GLOBAL_PROJECT_ID, HostConnectionState, split_qualified_host_id};
 use serde_json::{Value, json};
 
 use crate::{
@@ -354,6 +354,173 @@ pub fn run(seed: u64) -> Result<u64> {
             "5 local follow-up chat RPCs took {local_ops_elapsed}ms (must stay local, < {one_way_ms}ms)"
         );
         world.hit("multihost_chat_fastpath.local_routing_under_remote_active_project");
+
+        // -----------------------------------------------------------------
+        // 3b. Real end-to-end per-machine General routing & merge_remote_snapshot:
+        //     (a) Local General (`project_id: "__global"`, `host_id: "local"`) under remote `active_project_id`
+        //     (b) Remote General (`project_id: "__global"`, `host_id: "devpc"`) under local `active_project_id`
+        // -----------------------------------------------------------------
+        let t_local_gen = world.now_ms();
+        let local_gen_created = world.client_call(
+            "chat.thread.create",
+            json!({
+                "project_id": GLOBAL_PROJECT_ID,
+                "host_id": "local",
+                "title": "Real Local General Under Remote Active",
+            }),
+            Some(&devpc_proj),
+        )?;
+        let local_gen_elapsed = world.now_ms().saturating_sub(t_local_gen);
+        ensure!(
+            local_gen_elapsed < one_way_ms,
+            "local General chat.thread.create took {local_gen_elapsed}ms (must stay local < {one_way_ms}ms even when active_project_id is remote)"
+        );
+        let local_gen_tid = local_gen_created["thread"]["id"]
+            .as_str()
+            .context("local General chat.thread.create missing thread.id")?
+            .to_owned();
+
+        // Immediate follow-up on the new local General thread while active_project_id is still remote.
+        let t_local_gen_ops = world.now_ms();
+        let _ = world.client_call(
+            "chat.send",
+            json!({
+                "thread_id": local_gen_tid,
+                "text": "local-general-under-remote-active",
+                "client_request_key": format!("fastpath-local-gen-send-{seed}-1"),
+                "trigger_turn": false,
+            }),
+            Some(&devpc_proj),
+        )?;
+        let local_gen_msgs = world.client_call(
+            "chat.messages.list",
+            json!({ "thread_id": local_gen_tid, "limit": 10 }),
+            Some(&devpc_proj),
+        )?;
+        let local_gen_ops_elapsed = world.now_ms().saturating_sub(t_local_gen_ops);
+        ensure!(
+            local_gen_ops_elapsed < one_way_ms,
+            "local General follow-ups took {local_gen_ops_elapsed}ms (must stay local < {one_way_ms}ms)"
+        );
+        ensure!(
+            local_gen_msgs["messages"]
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty()),
+            "local General chat.messages.list returned empty messages: {local_gen_msgs}"
+        );
+
+        // Remote General creation while active_project_id points to local_proj.
+        let t_remote_gen = world.now_ms();
+        let remote_gen_created = world.client_call(
+            "chat.thread.create",
+            json!({
+                "project_id": GLOBAL_PROJECT_ID,
+                "host_id": "devpc",
+                "title": "Real Remote General Under Local Active",
+            }),
+            Some(&local_proj),
+        )?;
+        let remote_gen_elapsed = world.now_ms().saturating_sub(t_remote_gen);
+        ensure!(
+            remote_gen_elapsed >= min_single_rtt_ms && remote_gen_elapsed <= max_single_rtt_ms,
+            "remote General chat.thread.create took {remote_gen_elapsed}ms (expected 1 RTT in {min_single_rtt_ms}..{max_single_rtt_ms}ms)"
+        );
+        let remote_gen_tid = remote_gen_created["thread"]["id"]
+            .as_str()
+            .context("remote General chat.thread.create missing thread.id")?
+            .to_owned();
+
+        // Confirm authoritative server placement on real AppServers (zero cross-host misrouting).
+        let local_srv_state = world.server_call("local-server", "app.state", json!({}))?;
+        let devpc_srv_state = world.server_call("devpc", "app.state", json!({}))?;
+        let srv_has_thread = |state: &Value, tid: &str| {
+            state["snapshot"]["chat_threads"]
+                .as_array()
+                .or_else(|| state["chat_threads"].as_array())
+                .is_some_and(|arr| arr.iter().any(|t| t["id"].as_str() == Some(tid)))
+        };
+        ensure!(
+            srv_has_thread(&local_srv_state, &local_gen_tid)
+                && !srv_has_thread(&devpc_srv_state, &local_gen_tid),
+            "local General thread {local_gen_tid} must persist ONLY on local-server, not devpc"
+        );
+        ensure!(
+            srv_has_thread(&devpc_srv_state, &remote_gen_tid)
+                && !srv_has_thread(&local_srv_state, &remote_gen_tid),
+            "remote General thread {remote_gen_tid} must persist ONLY on devpc, not local-server"
+        );
+
+        // Restore normal WAN latency briefly so `heal_and_quiesce` runs real `merge_remote_snapshot`
+        // within `client_run_on`'s 15s virtual-time budget, then verify unqualified remote General
+        // thread preserves host ownership via `entity_hosts` and groups strictly under `devpc`.
+        world.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(20));
+        world.heal_and_quiesce(15_000)?;
+        let merged = world.client_merged_snapshot()?;
+        ensure!(
+            split_qualified_host_id(&remote_gen_tid).is_none(),
+            "non-colliding remote General thread ID should stay unqualified after real AppServer create, got {remote_gen_tid:?}"
+        );
+        ensure!(
+            merged.host_of(&local_gen_tid) == "local" && merged.host_of(&remote_gen_tid) == "devpc",
+            "real merge_remote_snapshot must preserve host_of: local={} remote={}",
+            merged.host_of(&local_gen_tid),
+            merged.host_of(&remote_gen_tid),
+        );
+        let merged_hosts: Vec<_> = merged.host_summaries.values().cloned().collect();
+        let mut gen_by_host: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for t in &merged.chat_threads {
+            if !t.archived
+                && t.owner.is_conversation()
+                && canban_ui::chats::state::conversation_project_id(t)
+                    .is_some_and(|pid| canban_ui::chats::state::is_global_project(&pid))
+            {
+                gen_by_host
+                    .entry(merged.host_of(&t.id).to_owned())
+                    .or_default()
+                    .push(t.id.clone());
+            }
+        }
+        let extra_hosts: Vec<String> = gen_by_host.keys().cloned().collect();
+        let grouped = canban_ui::chats::group_chat_machines(
+            &merged,
+            &merged_hosts,
+            extra_hosts,
+            |hid, _| Some(gen_by_host.remove(hid).unwrap_or_default()),
+            |p, _| Some(p.id.clone()),
+        );
+        let local_group = grouped
+            .iter()
+            .find(|m| m.host_id == "local")
+            .context("grouped real merged snapshot missing local machine")?;
+        let devpc_group = grouped
+            .iter()
+            .find(|m| m.host_id == "devpc")
+            .context("grouped real merged snapshot missing devpc machine")?;
+        ensure!(
+            local_group
+                .general
+                .as_ref()
+                .is_some_and(|ids| ids.contains(&local_gen_tid) && !ids.contains(&remote_gen_tid)),
+            "local General group must contain only local_gen_tid, got {:?}",
+            local_group.general
+        );
+        ensure!(
+            devpc_group
+                .general
+                .as_ref()
+                .is_some_and(|ids| ids.contains(&remote_gen_tid) && !ids.contains(&local_gen_tid)),
+            "devpc General group must contain only remote_gen_tid, got {:?}",
+            devpc_group.general
+        );
+        ensure!(
+            canban_ui::chats::general_display_name(&merged, merged.host_of(&local_gen_tid))
+                == "General"
+                && canban_ui::chats::general_display_name(&merged, merged.host_of(&remote_gen_tid))
+                    == format!("General · {}", merged.host_display_name("devpc")),
+            "general_display_name on real merged snapshot failed"
+        );
+        world.hit("multihost_chat_fastpath.per_machine_general_e2e_routing");
 
         // -----------------------------------------------------------------
         // 4. Extreme 30,000ms RTT spike probe (15,000ms one-way) — verifies

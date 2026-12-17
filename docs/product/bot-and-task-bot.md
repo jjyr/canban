@@ -54,5 +54,5 @@ In the desktop `Chats` view, the collapsible right-hand Workbench separates Bot-
 
 ## Cross-platform alignment
 
-- **Desktop:** 42pt top chrome (with global `Hosts` pill), collapsible `Machine -> Project` sidebar, and collapsible Right Workbench (`Tasks | Diff | Files | >_`).
+- **Desktop:** 42pt top chrome (with global `Hosts` pill), collapsible `Machine -> General + Projects` sidebar, and collapsible Right Workbench (`Tasks | Diff | Files | >_`).
 - **Mobile Web App (PWA) & iOS:** 3-tab root bar (`Chats | Board | Settings`, with `Schedules` pushed inside `Settings`). Opening a Task pushes the Task workspace (`Conversation | Diff | Shell` on native iOS; `Conversation | Diff` on WebUI/PWA) switched via the top `SegmentedControl` with no competing outer horizontal carousel. All clients consume incremental `chat.delta` patches, coalesced reconnects, and FIFO chat outbox delivery.

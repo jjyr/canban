@@ -1,6 +1,6 @@
 //! Local archive metadata projection. Search never opens compressed resources,
 //! reads Terminals or changes the selected Project.
-use canban_types::{Card, GLOBAL_PROJECT_ID, Snapshot};
+use canban_types::{Card, Snapshot};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,8 +31,12 @@ pub fn conversation_entries(snapshot: &Snapshot, query: &str) -> Vec<Conversatio
                 t.title.clone()
             };
             let scope_label = match crate::chats::state::conversation_project_id(t) {
-                None => "General".to_owned(),
-                Some(pid) if pid == GLOBAL_PROJECT_ID => "General".to_owned(),
+                None => {
+                    crate::chats::state::general_display_name(snapshot, snapshot.host_of(&t.id))
+                }
+                Some(pid) if crate::chats::state::is_global_project(&pid) => {
+                    crate::chats::state::general_display_name(snapshot, snapshot.host_of(&t.id))
+                }
                 Some(pid) => {
                     if snapshot.projects.iter().any(|p| p.id == pid) {
                         snapshot.project_display_name(&pid)

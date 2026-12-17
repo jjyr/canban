@@ -4,7 +4,7 @@ Canban is a Kanban-centered engineering workbench built on **Human Context**: a 
 
 - **Two-Layer Architecture:** Layer 1 **Bots** (`Main` + Custom Bots, reachable in-app and via outbound-only Telegram, Discord, Slack, and Feishu channels) coordinate across Projects and delegate work to Layer 2 **Tasks** (each owning an isolated Git worktree, unified Timeline, and ACP Task Bot session).
 - **Unified Runtime:** A standalone `AppServer` (`canban serve` / remote `canband`) owns SQLite persistence, the `schema: 14` Workflow Engine, Scheduler, FIFO Batch Merge Queue, and embedded `canban-pty` (`libghostty-vt`) for manual `>_ Shell` and script steps.
-- **Native Desktop & Mobile Web App:** Desktop runs in native Rust/NSH with a collapsible `Machine -> Project` sidebar and Unified Right Workbench (`Tasks | Diff | Files | >_`); Mobile runs as a WebAssembly PWA served by `canban-web` / `canban-web-app`.
+- **Native Desktop & Mobile Web App:** Desktop runs in native Rust/NSH with a collapsible `Machine -> General + Projects` sidebar and Unified Right Workbench (`Tasks | Diff | Files | >_`); Mobile runs as a WebAssembly PWA served by `canban-web` / `canban-web-app`.
 - **DST-First Verification:** Core backend, sync, client, scheduler, workflow, and protocol behavior is verified through Deterministic Simulation Testing (`crates/sim`).
 
 Documentation is strictly English. Start with [Implementation Status](implementation.md) and [Canban Architecture](architecture.md) for current shipped behavior, then follow the topic guides below.

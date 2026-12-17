@@ -179,9 +179,11 @@ fn build_header_model(ui: Ui) -> HeaderModel {
                     t.title.clone()
                 };
                 let group_label = match state::conversation_project_id(t) {
-                    Some(ref pid) if state::is_global_project(pid) => "General".to_owned(),
+                    Some(ref pid) if state::is_global_project(pid) => {
+                        state::general_display_name(snap, snap.host_of(&t.id))
+                    }
                     Some(ref pid) => snap.project_display_name(pid),
-                    None => "General".to_owned(),
+                    None => state::general_display_name(snap, snap.host_of(&t.id)),
                 };
                 (format!("{group_label} / {raw_title}"), raw_title)
             } else {

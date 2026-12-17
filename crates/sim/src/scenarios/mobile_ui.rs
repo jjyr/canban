@@ -1520,6 +1520,87 @@ fn verify_chats_badge_and_machine_hierarchy(now_ms: u64, template_project: &Proj
         filtered
     );
 
+    // `group_chat_machines` includes an empty remote machine (0 projects) with its General section,
+    // preserves local-first + case-insensitive alphabetical ordering, and hides empty search misses.
+    let mut hosts_with_empty = hosts.clone();
+    hosts_with_empty.push(HostSummary {
+        id: "empty-box".to_owned(),
+        name: "Alpha Empty".to_owned(),
+        is_local: false,
+        transport_label: "tailscale".to_owned(),
+        endpoint_label: String::new(),
+        ssh_target: None,
+        server_id: None,
+        server_pubkey_fingerprint: None,
+        connection: HostConnectionState::Connected {
+            rtt_ms: 15,
+            api_version: 1,
+            version: String::new(),
+            platform: String::new(),
+        },
+        active_agents: 0,
+        max_agents: 2,
+        project_count: 0,
+        reconnect_count: 0,
+        last_synced_at: Some(now_ms),
+        pending_mutations: 0,
+        sync_conflicts: 0,
+        next_retry_at: None,
+    });
+    hosts_with_empty.push(HostSummary {
+        id: "disabled-box".to_owned(),
+        name: "Disabled Box".to_owned(),
+        is_local: false,
+        transport_label: "tailscale".to_owned(),
+        endpoint_label: String::new(),
+        ssh_target: None,
+        server_id: None,
+        server_pubkey_fingerprint: None,
+        connection: HostConnectionState::Offline {
+            error: "Disabled".to_owned(),
+            cached_at: None,
+        },
+        active_agents: 0,
+        max_agents: 2,
+        project_count: 0,
+        reconnect_count: 0,
+        last_synced_at: None,
+        pending_mutations: 0,
+        sync_conflicts: 0,
+        next_retry_at: None,
+    });
+    let chat_machines = canban_ui::chats::group_chat_machines(
+        &snap,
+        &hosts_with_empty,
+        std::iter::empty(),
+        |hid, _| Some(canban_ui::chats::general_scope_for_host(hid)),
+        |p, _| Some(p.name.clone()),
+    );
+    let ordered_ids: Vec<&str> = chat_machines.iter().map(|m| m.host_id.as_str()).collect();
+    ensure!(
+        ordered_ids == vec!["local", "empty-box", "devpc", "z-box"],
+        "group_chat_machines must include empty remote machine sorted alphabetically after local and omit disabled hosts, got {ordered_ids:?}"
+    );
+    ensure!(
+        chat_machines[1].projects.is_empty()
+            && chat_machines[1].general.as_deref()
+                == Some(canban_ui::chats::general_scope_for_host("empty-box").as_str()),
+        "empty remote machine must still have its General section with host-qualified scope, got {:?}",
+        chat_machines[1]
+    );
+    let search_filtered = canban_ui::chats::group_chat_machines(
+        &snap,
+        &hosts_with_empty,
+        std::iter::empty(),
+        |hid, _| (hid == "empty-box").then(|| hid.to_owned()),
+        |_, _| Option::<String>::None,
+    );
+    ensure!(
+        search_filtered.len() == 1 && search_filtered[0].host_id == "empty-box",
+        "group_chat_machines must omit machines with neither General nor Project matches, got {:?}",
+        search_filtered
+    );
+
     Ok(())
 }
 
@@ -1529,7 +1610,12 @@ struct MobileChatsListProbeProps {
     snapshot: Prop<Value>,
     #[prop(default)]
     now_ms: Prop<u64>,
+    #[prop(default)]
+    search_query: Prop<String>,
 }
+
+const MOBILE_CHATS_SEARCH_DEVPC: &str = "Mobile chats search devpc";
+const MOBILE_CHATS_SEARCH_CLEAR: &str = "Mobile chats search clear";
 
 #[component]
 fn MobileChatsListProbe(props: MobileChatsListProbeProps) -> impl IntoElement {
@@ -1539,18 +1625,58 @@ fn MobileChatsListProbe(props: MobileChatsListProbeProps) -> impl IntoElement {
     let state = MobileState::new();
     let snapshot: Snapshot =
         serde_json::from_value(props.snapshot.get_untracked()).expect("simulated snapshot");
-    let hosts = snapshot.host_summaries.values().cloned().collect();
+    let mut hosts: Vec<HostSummary> = snapshot.host_summaries.values().cloned().collect();
+    // Inject a disabled host into `ui.hosts` (not in `snapshot.host_summaries`) to prove mounted
+    // Mobile Chats filters disabled hosts out instead of showing a dead machine/Retry/General row.
+    hosts.push(HostSummary {
+        id: "disabled-box".to_owned(),
+        name: "Disabled Box".to_owned(),
+        is_local: false,
+        transport_label: "tailscale".to_owned(),
+        endpoint_label: String::new(),
+        ssh_target: None,
+        server_id: None,
+        server_pubkey_fingerprint: None,
+        connection: HostConnectionState::Offline {
+            error: "Disabled".to_owned(),
+            cached_at: None,
+        },
+        active_agents: 0,
+        max_agents: 2,
+        project_count: 0,
+        reconnect_count: 0,
+        last_synced_at: None,
+        pending_mutations: 0,
+        sync_conflicts: 0,
+        next_retry_at: None,
+    });
     let mut runtimes = AcpRuntimesState::fallback_preview();
     runtimes.loaded = true;
+    let initial_query = props.search_query.get_untracked();
     batch(move || {
         ui.runtime_clock.set(now_ms);
         ui.apply_hosts(hosts);
         ui.snapshot.set(snapshot);
         ui.chats.acp_runtimes.set(runtimes);
+        ui.chats.bot_search.set(initial_query);
         state.select_tab(MobileTab::Chats);
     });
 
-    view().size_full().child(mobile::screen(ui, state))
+    view()
+        .size_full()
+        .child(
+            view()
+                .absolute()
+                .label(MOBILE_CHATS_SEARCH_DEVPC)
+                .on_press(move |_: &()| ui.chats.bot_search.set("devpc".to_owned())),
+        )
+        .child(
+            view()
+                .absolute()
+                .label(MOBILE_CHATS_SEARCH_CLEAR)
+                .on_press(move |_: &()| ui.chats.bot_search.set(String::new())),
+        )
+        .child(mobile::screen(ui, state))
 }
 
 fn verify_mobile_chats_hierarchy_layout(now_ms: u64, template_project: &Project) -> Result<()> {
@@ -1561,6 +1687,28 @@ fn verify_mobile_chats_hierarchy_layout(now_ms: u64, template_project: &Project)
         version: String::new(),
         platform: String::new(),
     };
+    snap.host_summaries.insert(
+        "local".to_owned(),
+        HostSummary {
+            id: "local".to_owned(),
+            name: "This Mac".to_owned(),
+            is_local: true,
+            transport_label: "local".to_owned(),
+            endpoint_label: String::new(),
+            ssh_target: None,
+            server_id: None,
+            server_pubkey_fingerprint: None,
+            connection: connected.clone(),
+            active_agents: 0,
+            max_agents: 2,
+            project_count: 0,
+            reconnect_count: 0,
+            last_synced_at: Some(now_ms),
+            pending_mutations: 0,
+            sync_conflicts: 0,
+            next_retry_at: None,
+        },
+    );
     snap.host_summaries.insert(
         "devpc".to_owned(),
         HostSummary {
@@ -1599,10 +1747,10 @@ fn verify_mobile_chats_hierarchy_layout(now_ms: u64, template_project: &Project)
         make_project(&devpc_proj_b, "infra"),
     ];
 
-    let make_conv =
-        |id: &str, scope: &str, title: &str, preview: &str, ts: u64| ChatThreadSummary {
-            id: format!("thread:{id}"),
-            owner: ThreadOwner::conversation(id, scope),
+    let make_conv = |tid: &str, conv_id: &str, scope: &str, title: &str, preview: &str, ts: u64| {
+        ChatThreadSummary {
+            id: tid.to_owned(),
+            owner: ThreadOwner::conversation(conv_id, scope),
             scope_id: Some(scope.to_owned()),
             bot_id: Some(MAIN_BOT_ID.to_owned()),
             title: title.to_owned(),
@@ -1620,17 +1768,40 @@ fn verify_mobile_chats_hierarchy_layout(now_ms: u64, template_project: &Project)
             archived: false,
             external_channel: None,
             created_at: ts,
-        };
+        }
+    };
+
+    // Use an UNQUALIFIED remote General thread ID so host routing relies strictly on `entity_hosts`
+    // (mirroring real `merge_remote_snapshot` for non-colliding remote threads).
+    let devpc_general_tid = "thread:conv-general-devpc".to_owned();
+    snap.entity_hosts
+        .insert("thread:conv-general-local".to_owned(), "local".to_owned());
+    snap.entity_hosts
+        .insert(devpc_general_tid.clone(), "devpc".to_owned());
+    snap.entity_hosts
+        .insert("thread:conv-proj-1".to_owned(), "devpc".to_owned());
+    snap.entity_hosts
+        .insert("thread:conv-proj-2".to_owned(), "devpc".to_owned());
 
     snap.chat_threads = vec![
         make_conv(
-            "conv-general-1",
+            "thread:conv-general-local",
+            "conv-general-local",
             GLOBAL_PROJECT_ID,
-            "General Sync Check",
-            "Checking general thread inset",
+            "Local General Check",
+            "Checking local general thread",
             now_ms,
         ),
         make_conv(
+            &devpc_general_tid,
+            "conv-general-devpc",
+            GLOBAL_PROJECT_ID,
+            "General Sync Check",
+            "Checking remote general thread inset",
+            now_ms,
+        ),
+        make_conv(
+            "thread:conv-proj-1",
             "conv-proj-1",
             &devpc_proj_a,
             "Refactor Mobile Chats Hierarchy",
@@ -1638,6 +1809,7 @@ fn verify_mobile_chats_hierarchy_layout(now_ms: u64, template_project: &Project)
             now_ms,
         ),
         make_conv(
+            "thread:conv-proj-2",
             "conv-proj-2",
             &devpc_proj_a,
             "Verify Divider Inset",
@@ -1656,6 +1828,7 @@ fn verify_mobile_chats_hierarchy_layout(now_ms: u64, template_project: &Project)
         MobileChatsListProbeProps {
             snapshot: snap_val.clone().into(),
             now_ms: now_ms.into(),
+            search_query: String::new().into(),
         }
     }));
     let mut mounted = Mounted::default();
@@ -1673,6 +1846,21 @@ fn verify_mobile_chats_hierarchy_layout(now_ms: u64, template_project: &Project)
             );
         }
     }
+
+    // No legacy top-level "GENERAL" section heading, and disabled remote hosts must be hidden.
+    ensure!(
+        mounted.text_node("GENERAL").is_none(),
+        "Mobile Chats must not render legacy top-level 'GENERAL' section"
+    );
+    ensure!(
+        mounted.text_node("DISABLED BOX").is_none()
+            && mounted
+                .node(&canban_ui::chats::general_create_button_label(
+                    "Disabled Box"
+                ))
+                .is_none(),
+        "Mobile Chats must omit disabled remote hosts from machine list"
+    );
 
     // 2. Machine header (`DEVPC`) and Project header (`canban-remote`) leading rows align at x ≈ 16px.
     let devpc_text_id = mounted
@@ -1712,7 +1900,7 @@ fn verify_mobile_chats_hierarchy_layout(now_ms: u64, template_project: &Project)
         "Project header ({proj_leading_rect:?}) must left-align with machine header ({devpc_leading_rect:?})"
     );
 
-    // 3. Child Conversation rows under a Project are indented strictly further right (x ≈ 32px vs 16px).
+    // 3. Child Conversation rows under both General and Projects are indented to x ≈ 32px.
     let proj_conv1_id = mounted
         .text_node("Refactor Mobile Chats Hierarchy")
         .context("missing project child conversation 1 text")?;
@@ -1736,23 +1924,24 @@ fn verify_mobile_chats_hierarchy_layout(now_ms: u64, template_project: &Project)
         "Project child conversation 2 must be indented to x ≈ 32px, got {proj_conv2_rect:?}"
     );
 
-    // 4. GENERAL conversations stay at 16px left inset.
+    // 4. Per-machine General child conversations share the same 32px left inset as Project conversations.
     let gen_conv_id = mounted
         .text_node("General Sync Check")
-        .context("missing GENERAL conversation text")?;
+        .context("missing remote General conversation text")?;
     let gen_conv_rect = mounted
         .abs_rect(gen_conv_id)
-        .context("missing GENERAL conversation rect")?;
+        .context("missing remote General conversation rect")?;
     ensure!(
-        (gen_conv_rect.0 - 16.0).abs() <= 0.5,
-        "GENERAL conversation must stay at x ≈ 16px left inset, got {gen_conv_rect:?}"
+        (gen_conv_rect.0 - 32.0).abs() <= 0.5,
+        "Per-machine General conversation must be indented to x ≈ 32px, got {gen_conv_rect:?}"
     );
 
-    // 5. Strict vertical ordering with zero vertical overlap across headers and child rows.
+    // 5. Strict vertical ordering with zero vertical overlap across machines, General, and projects.
     let ordered_labels = [
-        "GENERAL",
-        "General Sync Check",
+        "THIS MAC",
+        "Local General Check",
         "DEVPC",
+        "General Sync Check",
         "canban-remote",
         "Refactor Mobile Chats Hierarchy",
         "Verify Divider Inset",
@@ -1776,6 +1965,43 @@ fn verify_mobile_chats_hierarchy_layout(now_ms: u64, template_project: &Project)
             "Mobile Chats '{a_lbl}' ({a:?}) vertically overlapped '{b_lbl}' ({b:?})"
         );
     }
+
+    // 5b. Exact per-machine "General" sub-heading Y-ordering (zero orphan "General" above first machine).
+    let mut general_heading_ys: Vec<f32> = mounted
+        .texts
+        .iter()
+        .filter(|(_, text)| text.as_str() == "General")
+        .filter_map(|(&id, _)| mounted.abs_rect(id).map(|r| r.1))
+        .collect();
+    general_heading_ys.sort_by(f32::total_cmp);
+    ensure!(
+        general_heading_ys.len() == 2,
+        "Mobile Chats must render exactly 2 'General' sub-headings (THIS MAC + DEVPC), got {general_heading_ys:?}"
+    );
+    let y_this_mac = rects[0].1.1;
+    let y_local_gen = rects[1].1.1;
+    let y_devpc = rects[2].1.1;
+    let y_devpc_gen = rects[3].1.1;
+    ensure!(
+        general_heading_ys.iter().all(|&y| y > y_this_mac)
+            && y_this_mac < general_heading_ys[0]
+            && general_heading_ys[0] < y_local_gen
+            && y_local_gen < y_devpc
+            && y_devpc < general_heading_ys[1]
+            && general_heading_ys[1] < y_devpc_gen,
+        "Mobile 'General' sub-headings ({general_heading_ys:?}) must sit strictly below their owning machine headings (this_mac={y_this_mac}, local_gen={y_local_gen}, devpc={y_devpc}, devpc_gen={y_devpc_gen})"
+    );
+
+    // Both machines expose distinct General '+' buttons.
+    ensure!(
+        mounted
+            .node(&canban_ui::chats::general_create_button_label("This Mac"))
+            .is_some()
+            && mounted
+                .node(&canban_ui::chats::general_create_button_label("devpc"))
+                .is_some(),
+        "Mobile Chats must render distinct per-machine General (+) buttons"
+    );
 
     // 6. Project `+` action button stays within 390px viewport and does not overlap project title.
     let proj_add_id = mounted
@@ -1809,6 +2035,25 @@ fn verify_mobile_chats_hierarchy_layout(now_ms: u64, template_project: &Project)
         "Mobile tab bar ({tab_bar_rect:?}) must sit flush at viewport bottom (844.0), leaving 0px gap"
     );
 
+    // 8. Search by machine name (`devpc`) matches remote General conversation and omits This Mac.
+    mounted.press(&mut core, &clock, MOBILE_CHATS_SEARCH_DEVPC)?;
+    ensure!(
+        mounted.text_node("DEVPC").is_some()
+            && mounted.text_node("General Sync Check").is_some()
+            && mounted.text_node("THIS MAC").is_none()
+            && mounted.text_node("Local General Check").is_none(),
+        "searching by machine name 'devpc' must match devpc General conversations and omit non-matching machines"
+    );
+    mounted.press(&mut core, &clock, MOBILE_CHATS_SEARCH_CLEAR)?;
+
+    // 9. Non-RPC / Gallery mode remote General creation stamps entity_hosts="devpc" and opens with "General · devpc".
+    let devpc_gen_btn = canban_ui::chats::general_create_button_label("devpc");
+    mounted.press(&mut core, &clock, &devpc_gen_btn)?;
+    ensure!(
+        mounted.text_node("General · devpc").is_some(),
+        "non-RPC/Gallery remote General create must stamp entity_hosts='devpc' and show 'General · devpc'"
+    );
+
     Ok(())
 }
 
@@ -1825,6 +2070,8 @@ struct NewConvDriverInner {
     stack: Vec<MobileRoute>,
     tab_stacks: [Vec<MobileRoute>; 3],
     operation_error: String,
+    creating_global: bool,
+    creating_op_general: bool,
 }
 
 #[derive(Clone, Default)]
@@ -1873,6 +2120,8 @@ struct MobileNewConvProbeProps {
 
 const NEW_CONV_SWITCH_BOARD: &str = "New conv probe switch board";
 const NEW_CONV_POP: &str = "New conv probe pop";
+const NEW_CONV_CREATE_UNQUALIFIED_GLOBAL: &str = "New conv probe unqualified global";
+const NEW_CONV_CREATE_EMPTY_SCOPE: &str = "New conv probe empty scope";
 
 #[component]
 fn MobileNewConvProbe(props: MobileNewConvProbeProps) -> impl IntoElement {
@@ -1900,6 +2149,7 @@ fn MobileNewConvProbe(props: MobileNewConvProbeProps) -> impl IntoElement {
     let state = MobileState::new();
     let snapshot: Snapshot =
         serde_json::from_value(props.snapshot.get_untracked()).expect("simulated snapshot");
+    let op_host_for_effect = canban_ui::chats::state::operating_host_id_from_snapshot(&snapshot);
     let hosts = snapshot.host_summaries.values().cloned().collect();
     batch(move || {
         ui.runtime_clock.set(now_ms);
@@ -1913,11 +2163,18 @@ fn MobileNewConvProbe(props: MobileNewConvProbeProps) -> impl IntoElement {
         let stack = state.stack.get();
         let tab_stacks = state.tab_stacks.get();
         let operation_error = ui.operation_error.get();
+        let creating_global = canban_ui::chats::is_creating_conversation(ui, GLOBAL_PROJECT_ID);
+        let creating_op_general = canban_ui::chats::is_creating_conversation(
+            ui,
+            &canban_ui::chats::general_scope_for_host(&op_host_for_effect),
+        );
         let mut guard = observe_driver.lock().unwrap();
         guard.tab = tab;
         guard.stack = stack;
         guard.tab_stacks = tab_stacks;
         guard.operation_error = operation_error;
+        guard.creating_global = creating_global;
+        guard.creating_op_general = creating_op_general;
     });
 
     view()
@@ -1934,16 +2191,103 @@ fn MobileNewConvProbe(props: MobileNewConvProbeProps) -> impl IntoElement {
                 .label(NEW_CONV_POP)
                 .on_press(move |_: &()| state.pop()),
         )
+        .child(
+            view()
+                .absolute()
+                .label(NEW_CONV_CREATE_UNQUALIFIED_GLOBAL)
+                .on_press(move |_: &()| {
+                    canban_ui::chats::create_conversation(ui, GLOBAL_PROJECT_ID.to_owned());
+                }),
+        )
+        .child(
+            view()
+                .absolute()
+                .label(NEW_CONV_CREATE_EMPTY_SCOPE)
+                .on_press(move |_: &()| {
+                    canban_ui::chats::create_conversation(ui, String::new());
+                }),
+        )
         .child(mobile::screen(ui, state))
 }
 
 fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) -> Result<()> {
+    let mut snap = base_snapshot.clone();
+    snap.host_summaries.insert(
+        "z-empty-remote".to_owned(),
+        HostSummary {
+            id: "z-empty-remote".to_owned(),
+            name: "Remote Box".to_owned(),
+            is_local: false,
+            transport_label: "tailscale".to_owned(),
+            endpoint_label: String::new(),
+            ssh_target: None,
+            server_id: None,
+            server_pubkey_fingerprint: None,
+            connection: HostConnectionState::Connected {
+                rtt_ms: 25,
+                api_version: 1,
+                version: String::new(),
+                platform: String::new(),
+            },
+            active_agents: 0,
+            max_agents: 2,
+            project_count: 0,
+            reconnect_count: 0,
+            last_synced_at: Some(now_ms),
+            pending_mutations: 0,
+            sync_conflicts: 0,
+            next_retry_at: None,
+        },
+    );
+    snap.host_summaries.insert(
+        "z-offline-b".to_owned(),
+        HostSummary {
+            id: "z-offline-b".to_owned(),
+            name: "Offline Box".to_owned(),
+            is_local: false,
+            transport_label: "tailscale".to_owned(),
+            endpoint_label: String::new(),
+            ssh_target: None,
+            server_id: None,
+            server_pubkey_fingerprint: None,
+            connection: HostConnectionState::Offline {
+                error: "connection refused".to_owned(),
+                cached_at: Some(now_ms),
+            },
+            active_agents: 0,
+            max_agents: 2,
+            project_count: 0,
+            reconnect_count: 1,
+            last_synced_at: Some(now_ms),
+            pending_mutations: 0,
+            sync_conflicts: 0,
+            next_retry_at: None,
+        },
+    );
+    let op_host = canban_ui::chats::state::operating_host_id_from_snapshot(&snap);
+    let op_machine_name = snap
+        .host_summaries
+        .get(&op_host)
+        .map(|h| h.name.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if op_host == "local" {
+                "Local".to_owned()
+            } else {
+                op_host.clone()
+            }
+        });
+    let primary_gen_btn = canban_ui::chats::general_create_button_label(&op_machine_name);
+    let remote_online_btn = canban_ui::chats::general_create_button_label("Remote Box");
+    let remote_offline_btn = canban_ui::chats::general_create_button_label("Offline Box");
+
     let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
     let _clock = clock.enter();
     let mut core = Core::new(ApproxTextEngine, size(px(412.), px(915.)));
     core.set_components(nsh_base::registry());
     let driver = NewConvDriver::default();
-    let snap_val = json!(base_snapshot);
+    let snap_val = json!(snap);
     let probe_driver = driver.clone();
     core.mount_root(&Root::new::<MobileNewConvProbe>(move || {
         MobileNewConvProbeProps {
@@ -1955,20 +2299,104 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
     let mut mounted = Mounted::default();
     mounted.pump(&mut core, &clock);
 
-    // 1. Inline `GENERAL` `+` ("New General conversation") button must be rendered on MobileTab::Chats
-    //    (and no redundant top-bar "New conversation" button).
+    // 1. Remote-only mobile client must have op_host != "local" and zero phantom "LOCAL" machine.
+    ensure!(
+        op_host != "local",
+        "verify_mobile_new_conversation_flow expects remote-only mobile snapshot (op_host={op_host:?})"
+    );
+    ensure!(
+        mounted.text_node("LOCAL").is_none()
+            && mounted
+                .node(&canban_ui::chats::general_create_button_label("Local"))
+                .is_none(),
+        "remote-only mobile client must NEVER render a phantom LOCAL machine or Local General button"
+    );
+
+    // Per-machine General `+` buttons must be rendered on MobileTab::Chats
+    // (and no redundant top-bar "New conversation" button).
     ensure!(
         mounted.node("New conversation").is_none(),
         "MobileTab::Chats top bar must not render a redundant 'New conversation' button"
     );
     ensure!(
-        mounted.node("New General conversation").is_some(),
-        "MobileTab::Chats must render inline 'New General conversation' (+) button"
+        mounted.node(&primary_gen_btn).is_some(),
+        "MobileTab::Chats must render inline '{primary_gen_btn}' (+) button"
+    );
+    ensure!(
+        mounted.node(&remote_online_btn).is_some() && mounted.node(&remote_offline_btn).is_some(),
+        "MobileTab::Chats must render empty remote machines with their General (+) buttons"
     );
 
-    // 2. Tap `+`, switch to Board mid-RPC, then resolve `chat.thread.create`:
+    // 1b. Unqualified GLOBAL_PROJECT_ID / "" creation on a remote-only client resolves to op_host
+    //     without spawning a phantom LOCAL machine and deduplicates across both forms.
+    mounted.press(&mut core, &clock, NEW_CONV_CREATE_UNQUALIFIED_GLOBAL)?;
+    let call_unqual =
+        driver.inner.lock().unwrap().requests.pop_front().context(
+            "unqualified GLOBAL_PROJECT_ID create on remote-only client must dispatch RPC",
+        )?;
+    ensure!(
+        call_unqual.method == "chat.thread.create"
+            && call_unqual.params["project_id"] == json!(GLOBAL_PROJECT_ID)
+            && call_unqual.params["host_id"] == json!(op_host),
+        "unqualified GLOBAL_PROJECT_ID on remote-only client must route to op_host={op_host:?}, got {}",
+        call_unqual.params
+    );
+    {
+        let st = driver.inner.lock().unwrap();
+        ensure!(
+            st.creating_global && st.creating_op_general,
+            "unqualified GLOBAL_PROJECT_ID on remote-only client must mark both GLOBAL_PROJECT_ID and general_scope_for_host(op_host) as creating (global={}, op={})",
+            st.creating_global,
+            st.creating_op_general
+        );
+    }
+    ensure!(
+        mounted.text_node("LOCAL").is_none(),
+        "in-flight unqualified GLOBAL_PROJECT_ID on remote-only client must NOT spawn phantom LOCAL machine"
+    );
+    // Empty-string scope must dedup silently while in flight.
+    mounted.press(&mut core, &clock, NEW_CONV_CREATE_EMPTY_SCOPE)?;
+    ensure!(
+        driver.inner.lock().unwrap().requests.is_empty(),
+        "empty-string scope must dedup against in-flight unqualified GLOBAL_PROJECT_ID on remote-only client"
+    );
+    let unqual_tid = "thread:conv-remote-only-unqual-1".to_owned();
+    let unqual_thread = ChatThread {
+        id: unqual_tid.clone(),
+        owner: ThreadOwner::conversation("conv-remote-only-unqual-1", GLOBAL_PROJECT_ID),
+        scope_id: Some(GLOBAL_PROJECT_ID.to_owned()),
+        bot_id: Some(MAIN_BOT_ID.to_owned()),
+        title: "Remote Only Unqualified General".to_owned(),
+        acp_agent: None,
+        acp_model: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        pinned: false,
+        last_message_at: now_ms,
+        last_sequence: 0,
+        archived: false,
+        external_channel: None,
+        created_at: now_ms,
+    };
+    let _ = call_unqual
+        .response
+        .send(Ok(json!({ "thread": unqual_thread })));
+    mounted.pump(&mut core, &clock);
+    {
+        let st = driver.inner.lock().unwrap();
+        ensure!(
+            !st.creating_global && !st.creating_op_general,
+            "completing unqualified GLOBAL_PROJECT_ID must clear creating state"
+        );
+    }
+    ensure!(
+        mounted.text_node("LOCAL").is_none(),
+        "completed unqualified GLOBAL_PROJECT_ID on remote-only client must NOT spawn phantom LOCAL machine"
+    );
+
+    // 2. Tap operating machine General `+`, switch to Board mid-RPC, then resolve `chat.thread.create`:
     //    must navigate to MobileRoute::Chat { thread_id } on MobileTab::Chats (not Board).
-    mounted.press(&mut core, &clock, "New General conversation")?;
+    mounted.press(&mut core, &clock, &primary_gen_btn)?;
     let call = driver
         .inner
         .lock()
@@ -1982,8 +2410,9 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
         call.method
     );
     ensure!(
-        call.params["project_id"] == json!(GLOBAL_PROJECT_ID),
-        "expected project_id={GLOBAL_PROJECT_ID}, got {}",
+        call.params["project_id"] == json!(GLOBAL_PROJECT_ID)
+            && call.params["host_id"] == json!(op_host),
+        "expected project_id={GLOBAL_PROJECT_ID} + host_id={op_host}, got {}",
         call.params
     );
 
@@ -2036,11 +2465,74 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
         );
     }
 
-    // Pop back to Chats root before testing error paths.
+    // Pop back to Chats root before testing remote & error paths.
     mounted.press(&mut core, &clock, NEW_CONV_POP)?;
 
+    // 2b. Remote online empty machine General `+` sends project_id="__global" + host_id="z-empty-remote"
+    //     and opens chat detail with "General · Remote Box" attribution.
+    mounted.press(&mut core, &clock, &remote_online_btn)?;
+    let call_remote = driver
+        .inner
+        .lock()
+        .unwrap()
+        .requests
+        .pop_front()
+        .context("remote General (+) tap must dispatch chat.thread.create")?;
+    ensure!(
+        call_remote.method == "chat.thread.create"
+            && call_remote.params["project_id"] == json!(GLOBAL_PROJECT_ID)
+            && call_remote.params["host_id"] == json!("z-empty-remote"),
+        "remote General (+) must send project_id={GLOBAL_PROJECT_ID} + host_id='z-empty-remote', got {}",
+        call_remote.params
+    );
+    // Use an UNQUALIFIED thread ID (matching real non-colliding AppServer output) so the
+    // "General · Remote Box" subtitle genuinely verifies `entity_hosts` stamping in Mobile.
+    let remote_tid = "thread:conv-remote-general-1".to_owned();
+    let remote_thread = ChatThread {
+        id: remote_tid.clone(),
+        owner: ThreadOwner::conversation("conv-remote-general-1", GLOBAL_PROJECT_ID),
+        scope_id: Some(GLOBAL_PROJECT_ID.to_owned()),
+        bot_id: Some(MAIN_BOT_ID.to_owned()),
+        title: "Remote General Chat".to_owned(),
+        acp_agent: None,
+        acp_model: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        pinned: false,
+        last_message_at: now_ms,
+        last_sequence: 0,
+        archived: false,
+        external_channel: None,
+        created_at: now_ms,
+    };
+    let _ = call_remote
+        .response
+        .send(Ok(json!({ "thread": remote_thread })));
+    mounted.pump(&mut core, &clock);
+    ensure!(
+        mounted.text_node("General · Remote Box").is_some(),
+        "remote General chat detail header must show 'General · Remote Box'"
+    );
+    mounted.press(&mut core, &clock, NEW_CONV_POP)?;
+
+    // 2c. Offline remote machine General `+` must fast-fail without dispatching an RPC.
+    mounted.press(&mut core, &clock, &remote_offline_btn)?;
+    {
+        let st = driver.inner.lock().unwrap();
+        ensure!(
+            st.requests.is_empty(),
+            "offline remote General (+) must not dispatch chat.thread.create, got {} requests",
+            st.requests.len()
+        );
+        ensure!(
+            st.operation_error.contains("Offline Box") && st.operation_error.contains("offline"),
+            "offline remote General (+) must set offline operation_error, got {:?}",
+            st.operation_error
+        );
+    }
+
     // 3. Missing `thread.id` in response must surface an error instead of failing silently.
-    mounted.press(&mut core, &clock, "New General conversation")?;
+    mounted.press(&mut core, &clock, &primary_gen_btn)?;
     let call_missing = driver
         .inner
         .lock()
@@ -2065,7 +2557,7 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
     }
 
     // 4. RPC error must surface in operation_error without navigating.
-    mounted.press(&mut core, &clock, "New General conversation")?;
+    mounted.press(&mut core, &clock, &primary_gen_btn)?;
     let call_err = driver
         .inner
         .lock()

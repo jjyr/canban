@@ -6,7 +6,7 @@ Canban's desktop UI is built in native Rust on NSH (`nsh-core` / `nsh-base`), se
 
 ```text
 canban-ui
-  Sidebar: collapsible Machine -> Project tree
+  Sidebar: collapsible Machine -> General + Projects tree
   Screens: Chats / Board / Task / Git / Schedules / Insights / Settings
   Collapsible Right Workbench: [Tasks | Diff | Files | >_ Shell]
   Global overlays: Quick Open & Command Palette / Hosts popover
@@ -37,7 +37,7 @@ Unified 42-point Window Chrome (all pages)
   +-- Center: window drag region
   +-- Right: page primary actions + Workbench toggle + Hosts pill
 
-Collapsible Sidebar: Machine -> Project tree
+Collapsible Sidebar: Machine -> General + Projects tree
   +-- Chats (100% ACP Bot home: Main + Custom Bots, Task Outcome Reports)
   +-- Board (Project Kanban columns, Backlog / Develop / Review, Archive)
   +-- Task workspace (context, Timeline, approvals, @agent composer)

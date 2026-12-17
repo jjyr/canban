@@ -4,14 +4,14 @@
 //! collapsible (`⌘\`) workspace sidebar:
 //! - Top: Unified `[🔍 Search…  ⌘K]` bar (opens Quick Open)
 //! - Body: `BOTS [+]` (default `Bot` + user Bots + platform badges + nested `#group` threads),
-//!   `GENERAL [▦] [+]`, and `Machine -> Projects [▦] [⑂] [+]` + nested conversations
+//!   and `Machine -> General [+] + Projects [▦] [⑂] [+]` + nested conversations
 //! - Footer (36pt): `Schedules (N)` + `Archive` + `Insights` + `Updates` + `Settings`
 
-use crate::chats::state::{self, MachineProjectGroup};
+use crate::chats::state::{self, MachineChatGroup};
 use crate::presenter::*;
 use canban_types::{
-    AcpSessionState, ChannelAccountStatus, ChannelPlatform, GLOBAL_PROJECT_ID, HostConnectionState,
-    MAIN_THREAD_ID, bot_thread_id,
+    AcpSessionState, ChannelAccountStatus, ChannelPlatform, HostConnectionState, MAIN_THREAD_ID,
+    bot_thread_id,
 };
 use canban_ui_kit::{tokens::*, *};
 use nsh_core::prelude::*;
@@ -76,6 +76,13 @@ fn archive_task_conversation(ui: Ui, card_id: &str) {
 }
 
 #[derive(Clone, PartialEq, Eq)]
+struct GeneralRow {
+    scope_id: String,
+    creating: bool,
+    conversations: Vec<ConversationRow>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
 struct ProjectRow {
     project_id: String,
     name: String,
@@ -88,9 +95,7 @@ struct ProjectRow {
 #[derive(Clone, PartialEq, Eq)]
 struct WorkspaceSidebarModel {
     bots: Vec<BotRow>,
-    creating_general: bool,
-    general_conversations: Vec<ConversationRow>,
-    machines: Vec<MachineProjectGroup<ProjectRow>>,
+    machines: Vec<MachineChatGroup<GeneralRow, ProjectRow>>,
     active_page: String,
     active_project: String,
     selected_thread: String,
@@ -294,7 +299,8 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
             }
         }
 
-        // Collect General & Project conversations alongside active non-archived Task conversations.
+        // Collect per-host General & Project conversations alongside active non-archived Task conversations.
+        let mut general_by_host: BTreeMap<String, Vec<ConversationRow>> = BTreeMap::new();
         let mut convs_by_project: BTreeMap<String, Vec<ConversationRow>> = BTreeMap::new();
         for t in &snap.chat_threads {
             if t.archived {
@@ -309,20 +315,25 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                 } else {
                     t.title.clone()
                 };
-                convs_by_project
-                    .entry(pid)
-                    .or_default()
-                    .push(ConversationRow {
-                        thread_id: t.id.clone(),
-                        title,
-                        card_id: None,
-                        card_number: None,
-                        is_merge_batch: false,
-                        attention_tooltip: None,
-                        unread_count: t.unread_count as usize,
-                        streaming: t.active_acp_state.is_some_and(AcpSessionState::is_active),
-                        created_at: t.created_at,
-                    });
+                let row = ConversationRow {
+                    thread_id: t.id.clone(),
+                    title,
+                    card_id: None,
+                    card_number: None,
+                    is_merge_batch: false,
+                    attention_tooltip: None,
+                    unread_count: t.unread_count as usize,
+                    streaming: t.active_acp_state.is_some_and(AcpSessionState::is_active),
+                    created_at: t.created_at,
+                };
+                if state::is_global_project(&pid) {
+                    general_by_host
+                        .entry(snap.host_of(&t.id).to_owned())
+                        .or_default()
+                        .push(row);
+                } else {
+                    convs_by_project.entry(pid).or_default().push(row);
+                }
                 continue;
             }
 
@@ -342,15 +353,14 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                         .iter()
                         .find(|b| b.thread_id.as_deref() == Some(t.id.as_str())),
                 };
-                let pid = batch_opt
+                let pid_opt = batch_opt
                     .map(|b| b.project_id.clone())
                     .or_else(|| match &t.owner {
                         canban_types::ThreadOwner::Resource(r) => r.scope_id.clone(),
                         _ => None,
                     })
                     .or_else(|| t.scope_id.clone())
-                    .filter(|s| !s.trim().is_empty() && !state::is_global_project(s))
-                    .unwrap_or_else(|| GLOBAL_PROJECT_ID.to_owned());
+                    .filter(|s| !s.trim().is_empty() && !state::is_global_project(s));
                 let streaming = t.active_acp_state.is_some_and(AcpSessionState::is_active)
                     || snap
                         .acp_sessions
@@ -391,20 +401,31 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                 } else {
                     "Merge batch".to_owned()
                 };
-                convs_by_project
-                    .entry(pid)
-                    .or_default()
-                    .push(ConversationRow {
-                        thread_id: t.id.clone(),
-                        title,
-                        card_id: None,
-                        card_number: None,
-                        is_merge_batch: true,
-                        attention_tooltip,
-                        unread_count: t.unread_count as usize,
-                        streaming,
-                        created_at: t.created_at,
-                    });
+                let row = ConversationRow {
+                    thread_id: t.id.clone(),
+                    title,
+                    card_id: None,
+                    card_number: None,
+                    is_merge_batch: true,
+                    attention_tooltip,
+                    unread_count: t.unread_count as usize,
+                    streaming,
+                    created_at: t.created_at,
+                };
+                if let Some(pid) = pid_opt {
+                    convs_by_project.entry(pid).or_default().push(row);
+                } else {
+                    let th = snap.host_of(&t.id);
+                    let host = if th == "local" {
+                        batch_opt.map(|b| snap.host_of(&b.id)).unwrap_or(th)
+                    } else {
+                        th
+                    };
+                    general_by_host
+                        .entry(host.to_owned())
+                        .or_default()
+                        .push(row);
+                }
                 continue;
             }
 
@@ -429,13 +450,6 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
             if card.archived_at.is_some() || card.removed_at.is_some() {
                 continue;
             }
-            let pid = if card.project_id.trim().is_empty()
-                || state::is_global_project(&card.project_id)
-            {
-                GLOBAL_PROJECT_ID.to_owned()
-            } else {
-                card.project_id.clone()
-            };
             let title = if !card.title.trim().is_empty() {
                 card.title.clone()
             } else if !t.title.trim().is_empty() {
@@ -443,72 +457,105 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
             } else {
                 format!("Task #{}", card.number)
             };
-            convs_by_project
-                .entry(pid)
-                .or_default()
-                .push(ConversationRow {
-                    thread_id: t.id.clone(),
-                    title,
-                    card_id: Some(card.id.clone()),
-                    card_number: Some(card.number),
-                    is_merge_batch: false,
-                    attention_tooltip: crate::components::activity::task_needs_attention(
-                        snap, card,
-                    ),
-                    unread_count: t.unread_count as usize,
-                    streaming,
-                    created_at: t.created_at,
-                });
+            let row = ConversationRow {
+                thread_id: t.id.clone(),
+                title,
+                card_id: Some(card.id.clone()),
+                card_number: Some(card.number),
+                is_merge_batch: false,
+                attention_tooltip: crate::components::activity::task_needs_attention(snap, card),
+                unread_count: t.unread_count as usize,
+                streaming,
+                created_at: t.created_at,
+            };
+            if card.project_id.trim().is_empty() || state::is_global_project(&card.project_id) {
+                let th = snap.host_of(&t.id);
+                let host = if th == "local" {
+                    snap.card_host(&card.id)
+                } else {
+                    th
+                };
+                general_by_host
+                    .entry(host.to_owned())
+                    .or_default()
+                    .push(row);
+            } else {
+                convs_by_project
+                    .entry(card.project_id.clone())
+                    .or_default()
+                    .push(row);
+            }
+        }
+        for list in general_by_host.values_mut() {
+            list.sort_by(compare_conversation_rows);
         }
         for list in convs_by_project.values_mut() {
             list.sort_by(compare_conversation_rows);
         }
 
-        let general_conversations = convs_by_project
-            .remove(GLOBAL_PROJECT_ID)
-            .unwrap_or_default();
-
-        let machines = state::group_projects_by_machine(snap, &hosts, |project, _machine_name| {
-            let mut convs = convs_by_project.remove(&project.id).unwrap_or_default();
-            let bare = state::strip_host_prefix(&project.id);
-            if bare != project.id
-                && let Some(extra) = convs_by_project.remove(bare)
+        let mut extra_host_ids: Vec<String> = general_by_host.keys().cloned().collect();
+        for scope in &creating_scopes {
+            if state::is_global_project(scope)
+                && let Some((host, _)) = canban_types::split_qualified_host_id(scope)
+                && !host.trim().is_empty()
             {
-                convs.extend(extra);
-                convs.sort_by(compare_conversation_rows);
+                extra_host_ids.push(host.trim().to_owned());
             }
-            let repo_backed = !project.directory.trim().is_empty()
-                || project.github.is_some()
-                || project.detected_github.is_some();
-            let host = snap.project_host(&project.id);
-            let pending_review_count = if repo_backed {
-                st_review.draft_store.with(|store| {
-                    crate::review::model::rail_pending_count_pure(
-                        active_draft_scope.as_ref(),
-                        active_draft_len,
-                        store,
-                        host,
-                        &project.id,
-                        &active_page,
-                    )
+        }
+
+        let machines = state::group_chat_machines(
+            snap,
+            &hosts,
+            extra_host_ids,
+            |host_id, _machine_name| {
+                let scope_id = state::general_scope_for_host(host_id);
+                let conversations = general_by_host.remove(host_id).unwrap_or_default();
+                Some(GeneralRow {
+                    creating: creating_scopes.contains(&scope_id),
+                    scope_id,
+                    conversations,
                 })
-            } else {
-                0
-            };
-            Some(ProjectRow {
-                project_id: project.id.clone(),
-                name: project.name.clone(),
-                repo_backed,
-                pending_review_count,
-                creating: creating_scopes.contains(&project.id),
-                conversations: convs,
-            })
-        });
+            },
+            |project, _machine_name| {
+                let mut convs = convs_by_project.remove(&project.id).unwrap_or_default();
+                let bare = state::strip_host_prefix(&project.id);
+                if bare != project.id
+                    && let Some(extra) = convs_by_project.remove(bare)
+                {
+                    convs.extend(extra);
+                    convs.sort_by(compare_conversation_rows);
+                }
+                let repo_backed = !project.directory.trim().is_empty()
+                    || project.github.is_some()
+                    || project.detected_github.is_some();
+                let host = snap.project_host(&project.id);
+                let pending_review_count = if repo_backed {
+                    st_review.draft_store.with(|store| {
+                        crate::review::model::rail_pending_count_pure(
+                            active_draft_scope.as_ref(),
+                            active_draft_len,
+                            store,
+                            host,
+                            &project.id,
+                            &active_page,
+                        )
+                    })
+                } else {
+                    0
+                };
+                Some(ProjectRow {
+                    project_id: project.id.clone(),
+                    name: project.name.clone(),
+                    repo_backed,
+                    pending_review_count,
+                    creating: creating_scopes.contains(&project.id),
+                    conversations: convs,
+                })
+            },
+        );
 
         WorkspaceSidebarModel {
             bots,
-            creating_general: creating_scopes.contains(GLOBAL_PROJECT_ID),
-            general_conversations,
             machines,
             active_page,
             active_project,
@@ -746,116 +793,9 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                 }
             }
 
-            // 2. GENERAL [▦] [+]
-            let general_board_active =
-                on_board && (m.active_project.is_empty() || m.active_project == GLOBAL_PROJECT_ID);
-            col = col.child(section_heading_row(
-                "GENERAL",
-                true,
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_0p5()
-                    .child(mini_icon_btn(
-                        Icon::Board,
-                        "Open All-Projects Board",
-                        general_board_active,
-                        move || {
-                            let pane = ui.focused_pane();
-                            pane.project.set(GLOBAL_PROJECT_ID.to_owned());
-                            pane.open_board();
-                        },
-                    ))
-                    .child(mini_create_conv_btn(
-                        "New General conversation",
-                        "Creating General conversation…",
-                        m.creating_general,
-                        move || {
-                            state::create_conversation(
-                                ui.focused_pane(),
-                                GLOBAL_PROJECT_ID.to_owned(),
-                            );
-                        },
-                    )),
-            ));
-
-            if m.creating_general {
-                col = col.child(creating_conversation_item());
-            }
-
-            for conv in m.general_conversations {
-                let selected = on_chats && m.selected_thread == conv.thread_id;
-                let tid = conv.thread_id.clone();
-                if let (Some(card_id), Some(card_number)) =
-                    (conv.card_id.as_deref(), conv.card_number)
-                {
-                    let cid_archive = card_id.to_owned();
-                    col = col.child(task_conversation_item(
-                        ui,
-                        card_id.to_owned(),
-                        card_number,
-                        conv.title,
-                        conv.attention_tooltip,
-                        selected,
-                        conv.unread_count,
-                        conv.streaming,
-                        move || state::open_thread(ui.focused_pane(), tid.clone()),
-                        move || archive_task_conversation(ui, &cid_archive),
-                    ));
-                } else if conv.is_merge_batch {
-                    let tid_archive = conv.thread_id.clone();
-                    col = col.child(merge_batch_conversation_item(
-                        ui,
-                        conv,
-                        selected,
-                        move || state::open_thread(ui.focused_pane(), tid.clone()),
-                        move || {
-                            state::update_conversation(
-                                ui.focused_pane(),
-                                tid_archive.clone(),
-                                None,
-                                Some(true),
-                                None,
-                                None,
-                            );
-                        },
-                    ));
-                } else {
-                    let tid_rename = conv.thread_id.clone();
-                    let title_rename = conv.title.clone();
-                    let tid_archive = conv.thread_id.clone();
-                    col = col.child(conversation_item(
-                        ui,
-                        conv,
-                        selected,
-                        move || state::open_thread(ui.focused_pane(), tid.clone()),
-                        move || {
-                            let pane = ui.focused_pane();
-                            if pane.page.get_untracked() != "chats" {
-                                pane.navigate("chats");
-                            }
-                            state::open_rename_conversation(
-                                pane,
-                                tid_rename.clone(),
-                                title_rename.clone(),
-                            );
-                        },
-                        move || {
-                            state::update_conversation(
-                                ui.focused_pane(),
-                                tid_archive.clone(),
-                                None,
-                                Some(true),
-                                None,
-                                None,
-                            );
-                        },
-                    ));
-                }
-            }
-
-            // 3. Machine -> Projects [▦] [⑂] [+]
+            // 2. Machine -> General [+] + Projects [▦] [⑂] [+]
             for machine in m.machines {
+                let machine_name = machine.machine_name.clone();
                 col = col.child(machine_heading(
                     ui,
                     machine.host_id,
@@ -864,6 +804,47 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                     machine.offline_connection,
                     machine.next_retry_at,
                 ));
+                if let Some(general) = machine.general {
+                    let scope_conv = general.scope_id.clone();
+                    let actions = view()
+                        .flex_row()
+                        .items_center()
+                        .gap_0p5()
+                        .flex_shrink_0()
+                        .child(mini_create_conv_btn(
+                            state::general_create_button_label(&machine_name),
+                            state::general_creating_button_label(&machine_name, true),
+                            general.creating,
+                            move || {
+                                state::create_conversation(ui.focused_pane(), scope_conv.clone());
+                            },
+                        ));
+
+                    col = col.child(project_heading_row("General".to_owned(), false, actions));
+
+                    if general.creating {
+                        col = col.child(
+                            view()
+                                .w_full()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .pl_3()
+                                .child(creating_conversation_item()),
+                        );
+                    }
+
+                    for conv in general.conversations {
+                        let selected = on_chats && m.selected_thread == conv.thread_id;
+                        col = col.child(
+                            view()
+                                .w_full()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .pl_3()
+                                .child(render_sidebar_conversation_row(ui, conv, selected)),
+                        );
+                    }
+                }
                 for project in machine.projects {
                     let pid_board = project.project_id.clone();
                     let pid_diff = project.project_id.clone();
@@ -931,83 +912,13 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
 
                     for conv in project.conversations {
                         let selected = on_chats && m.selected_thread == conv.thread_id;
-                        let tid = conv.thread_id.clone();
-                        let row_el = if let (Some(card_id), Some(card_number)) =
-                            (conv.card_id.as_deref(), conv.card_number)
-                        {
-                            let cid_archive = card_id.to_owned();
-                            task_conversation_item(
-                                ui,
-                                card_id.to_owned(),
-                                card_number,
-                                conv.title,
-                                conv.attention_tooltip,
-                                selected,
-                                conv.unread_count,
-                                conv.streaming,
-                                move || state::open_thread(ui.focused_pane(), tid.clone()),
-                                move || archive_task_conversation(ui, &cid_archive),
-                            )
-                            .into_element()
-                        } else if conv.is_merge_batch {
-                            let tid_archive = conv.thread_id.clone();
-                            merge_batch_conversation_item(
-                                ui,
-                                conv,
-                                selected,
-                                move || state::open_thread(ui.focused_pane(), tid.clone()),
-                                move || {
-                                    state::update_conversation(
-                                        ui.focused_pane(),
-                                        tid_archive.clone(),
-                                        None,
-                                        Some(true),
-                                        None,
-                                        None,
-                                    );
-                                },
-                            )
-                            .into_element()
-                        } else {
-                            let tid_rename = conv.thread_id.clone();
-                            let title_rename = conv.title.clone();
-                            let tid_archive = conv.thread_id.clone();
-                            conversation_item(
-                                ui,
-                                conv,
-                                selected,
-                                move || state::open_thread(ui.focused_pane(), tid.clone()),
-                                move || {
-                                    let pane = ui.focused_pane();
-                                    if pane.page.get_untracked() != "chats" {
-                                        pane.navigate("chats");
-                                    }
-                                    state::open_rename_conversation(
-                                        pane,
-                                        tid_rename.clone(),
-                                        title_rename.clone(),
-                                    );
-                                },
-                                move || {
-                                    state::update_conversation(
-                                        ui.focused_pane(),
-                                        tid_archive.clone(),
-                                        None,
-                                        Some(true),
-                                        None,
-                                        None,
-                                    );
-                                },
-                            )
-                            .into_element()
-                        };
                         col = col.child(
                             view()
                                 .w_full()
                                 .min_w(px(0.))
                                 .overflow_hidden()
                                 .pl_3()
-                                .child(row_el),
+                                .child(render_sidebar_conversation_row(ui, conv, selected)),
                         );
                     }
                 }
@@ -1016,6 +927,73 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
             col.into_element()
         })))
         .child(footer)
+}
+
+fn render_sidebar_conversation_row(ui: Ui, conv: ConversationRow, selected: bool) -> AnyElement {
+    let tid = conv.thread_id.clone();
+    if let (Some(card_id), Some(card_number)) = (conv.card_id.as_deref(), conv.card_number) {
+        let cid_archive = card_id.to_owned();
+        task_conversation_item(
+            ui,
+            card_id.to_owned(),
+            card_number,
+            conv.title,
+            conv.attention_tooltip,
+            selected,
+            conv.unread_count,
+            conv.streaming,
+            move || state::open_thread(ui.focused_pane(), tid.clone()),
+            move || archive_task_conversation(ui, &cid_archive),
+        )
+        .into_element()
+    } else if conv.is_merge_batch {
+        let tid_archive = conv.thread_id.clone();
+        merge_batch_conversation_item(
+            ui,
+            conv,
+            selected,
+            move || state::open_thread(ui.focused_pane(), tid.clone()),
+            move || {
+                state::update_conversation(
+                    ui.focused_pane(),
+                    tid_archive.clone(),
+                    None,
+                    Some(true),
+                    None,
+                    None,
+                );
+            },
+        )
+        .into_element()
+    } else {
+        let tid_rename = conv.thread_id.clone();
+        let title_rename = conv.title.clone();
+        let tid_archive = conv.thread_id.clone();
+        conversation_item(
+            ui,
+            conv,
+            selected,
+            move || state::open_thread(ui.focused_pane(), tid.clone()),
+            move || {
+                let pane = ui.focused_pane();
+                if pane.page.get_untracked() != "chats" {
+                    pane.navigate("chats");
+                }
+                state::open_rename_conversation(pane, tid_rename.clone(), title_rename.clone());
+            },
+            move || {
+                state::update_conversation(
+                    ui.focused_pane(),
+                    tid_archive.clone(),
+                    None,
+                    Some(true),
+                    None,
+                    None,
+                );
+            },
+        )
+        .into_element()
+    }
 }
 
 fn footer_icon_btn(
@@ -1186,7 +1164,10 @@ fn machine_heading(
         && !matches!(
             offline_connection,
             Some(HostConnectionState::KeyMismatch { .. })
-        );
+        )
+        && !offline_connection
+            .as_ref()
+            .is_some_and(state::is_disabled_host_connection);
     let offline_trailing = offline.then(move || {
         let conn = offline_connection.unwrap_or_else(|| HostConnectionState::Offline {
             error: String::new(),

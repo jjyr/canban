@@ -15,10 +15,10 @@ use canban_types::{
     ChannelAccountSummary, ChannelBinding, ChannelBindingKind, ChannelPlatform,
     ChannelPolicyConfig, ChatContentPart, ChatDeltaPatch, ChatMessage, ChatMessageStatus,
     ChatSenderKind, ChatThread, ChatThreadSummary, GLOBAL_PROJECT_ID, HostConnectionState,
-    HostSummary, ManagedWorktree, OrchestratorConfig, PairingRequest, PairingStatus, PendingAction,
-    PendingActionStatus, PermissionPolicy, Project, ScheduleOverlap, ScheduleState, Snapshot,
-    SourceTrust, Stage, TerminalContext, TerminalEntry, TerminalGitSync, TerminalGitWorktree,
-    ThreadOwner, Workflow,
+    HostSummary, ManagedWorktree, MergeBatch, MergeStrategy, OrchestratorConfig, PairingRequest,
+    PairingStatus, PendingAction, PendingActionStatus, PermissionPolicy, Project, ResourceRef,
+    ScheduleOverlap, ScheduleState, Snapshot, SourceTrust, Stage, TerminalContext, TerminalEntry,
+    TerminalGitSync, TerminalGitWorktree, ThreadOwner, Workflow, qualify_host_id,
 };
 use canban_ui::{
     card_actions,
@@ -4615,8 +4615,8 @@ fn conversation_create_multihost_feedback_and_concurrency(
         local_req.params
     );
     ensure!(
-        local_req.params.get("host_id").is_none(),
-        "local RPC should not include remote host_id: {:?}",
+        local_req.params.get("host_id").and_then(Value::as_str) == Some("local"),
+        "local RPC must explicitly target host_id='local': {:?}",
         local_req.params
     );
 
@@ -4762,29 +4762,74 @@ fn conversation_create_multihost_feedback_and_concurrency(
     world.hit("ui_perf_async.conv_create_completion_and_cleanup");
 
     // -------------------------------------------------------------------------
-    // 3b. General (GLOBAL_PROJECT_ID / "") scope normalization & dedup
+    // 3b. Per-machine Local General (GLOBAL_PROJECT_ID / "") scope normalization & dedup
     // -------------------------------------------------------------------------
-    let _ = s.requests();
-    s.press("New General conversation")?;
-    let (creating_global, creating_empty, op_err_general) = s.read(|ui| {
-        (
-            ui.is_creating_conversation(GLOBAL_PROJECT_ID),
-            ui.is_creating_conversation(""),
-            ui.operation_error.get_untracked(),
-        )
-    })?;
     ensure!(
-        creating_global && creating_empty,
-        "General create must mark both GLOBAL_PROJECT_ID and '' as creating"
+        chats_state::general_scope_for_host("") == GLOBAL_PROJECT_ID
+            && chats_state::general_scope_for_host("local") == GLOBAL_PROJECT_ID
+            && chats_state::general_scope_for_host("devpc")
+                == qualify_host_id("devpc", GLOBAL_PROJECT_ID)
+            && chats_state::normalize_conversation_scope("") == GLOBAL_PROJECT_ID
+            && chats_state::normalize_conversation_scope("__global__") == GLOBAL_PROJECT_ID
+            && chats_state::normalize_conversation_scope("local::__global") == GLOBAL_PROJECT_ID
+            && chats_state::normalize_conversation_scope(&qualify_host_id("local", "__global__"))
+                == GLOBAL_PROJECT_ID
+            && chats_state::normalize_conversation_scope(&qualify_host_id("devpc", "__global__"))
+                == qualify_host_id("devpc", GLOBAL_PROJECT_ID),
+        "per-host General scope normalization invariants failed"
+    );
+
+    // No legacy top-level GENERAL section or Open All-Projects Board button in Desktop sidebar.
+    ensure!(
+        s.mounted.node("Open All-Projects Board").is_none(),
+        "Desktop sidebar must not mount removed 'Open All-Projects Board' button"
+    );
+    ensure!(
+        !s.mounted
+            .attached
+            .iter()
+            .any(|id| s.mounted.visible(*id)
+                && s.mounted.texts.get(id).is_some_and(|t| t == "GENERAL")),
+        "Desktop sidebar must not render legacy top-level 'GENERAL' heading"
+    );
+
+    let local_gen_btn = chats_state::general_create_button_label(&local_host.name);
+    let local_gen_creating_btn = chats_state::general_creating_button_label(&local_host.name, true);
+    let devpc_gen_btn = chats_state::general_create_button_label(&devpc_host_online.name);
+    let devpc_gen_scope = chats_state::general_scope_for_host("devpc");
+
+    // Even when the active project belongs to remote `devpc`, pressing Local General `[+]`
+    // must explicitly target `host_id: "local"` with `project_id: "__global"`.
+    {
+        let rpid = remote_proj_id.clone();
+        s.act(move |ui| {
+            ui.project.set(rpid);
+        })?;
+    }
+    let _ = s.requests();
+    s.press(&local_gen_btn)?;
+    let (creating_global, creating_empty, creating_devpc_gen, op_err_general) = {
+        let dgs = devpc_gen_scope.clone();
+        s.read(move |ui| {
+            (
+                ui.is_creating_conversation(GLOBAL_PROJECT_ID),
+                ui.is_creating_conversation(""),
+                ui.is_creating_conversation(&dgs),
+                ui.operation_error.get_untracked(),
+            )
+        })?
+    };
+    ensure!(
+        creating_global && creating_empty && !creating_devpc_gen,
+        "Local General create must mark GLOBAL_PROJECT_ID and '' as creating without affecting devpc General"
     );
     ensure!(
         op_err_general.is_empty(),
         "General create must not set operation_error, got {op_err_general:?}"
     );
-    let general_creating_btn = s
-        .mounted
-        .node("Creating General conversation…")
-        .context("sidebar must mount 'Creating General conversation…' button while in flight")?;
+    let general_creating_btn = s.mounted.node(&local_gen_creating_btn).with_context(|| {
+        format!("sidebar must mount '{local_gen_creating_btn}' button while in flight")
+    })?;
     ensure!(
         s.mounted.is_disabled(general_creating_btn),
         "General create button must be disabled while creating"
@@ -4804,6 +4849,12 @@ fn conversation_create_multihost_feedback_and_concurrency(
         general_reqs.len()
     );
     let general_req = general_reqs.remove(0);
+    ensure!(
+        general_req.params["project_id"] == json!(GLOBAL_PROJECT_ID)
+            && general_req.params["host_id"] == json!("local"),
+        "Local General create must send project_id={GLOBAL_PROJECT_ID} + host_id='local', got {}",
+        general_req.params
+    );
 
     // Calling create_conversation with "" while GLOBAL_PROJECT_ID is in flight must dedup silently.
     s.act(|ui| {
@@ -4839,7 +4890,506 @@ fn conversation_create_multihost_feedback_and_concurrency(
         !creating_global_done && selected_general == "thread-general-1",
         "General create must clear creating state and open thread-general-1 (creating={creating_global_done}, selected={selected_general:?})"
     );
+    ensure!(
+        s.mounted.text("General / General Chat"),
+        "Local General thread header must display 'General / General Chat'"
+    );
     world.hit("ui_perf_async.conv_create_general_scope_and_dedup");
+
+    // -------------------------------------------------------------------------
+    // 3c. Multi-host per-machine General isolation, empty remote machine, independent spinners,
+    //     and remote General thread header attribution
+    // -------------------------------------------------------------------------
+    let empty_box_host = HostSummary {
+        id: "empty-box".into(),
+        name: "Empty Box".into(),
+        is_local: false,
+        transport_label: "tailscale".into(),
+        endpoint_label: "empty.ts.net:9443".into(),
+        ssh_target: None,
+        server_id: Some("srv-empty-box".into()),
+        server_pubkey_fingerprint: Some("fp-empty-box".into()),
+        connection: HostConnectionState::Connected {
+            rtt_ms: 420,
+            api_version: 1,
+            version: "0.1.0".into(),
+            platform: "linux".into(),
+        },
+        active_agents: 0,
+        max_agents: 2,
+        project_count: 0,
+        reconnect_count: 0,
+        last_synced_at: Some(now_ms),
+        pending_mutations: 0,
+        sync_conflicts: 0,
+        next_retry_at: None,
+    };
+    // Use an UNQUALIFIED remote General thread ID so sidebar placement relies strictly on `entity_hosts`.
+    let devpc_general_tid = "thread-devpc-general-seed".to_owned();
+    let devpc_general_summary = ChatThreadSummary {
+        id: devpc_general_tid.clone(),
+        owner: ThreadOwner::conversation("conv-devpc-general-seed", GLOBAL_PROJECT_ID),
+        scope_id: Some(GLOBAL_PROJECT_ID.to_owned()),
+        bot_id: Some("main".to_owned()),
+        title: "Devpc General Seed".to_owned(),
+        acp_agent: None,
+        acp_model: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        pinned: false,
+        last_message_at: now_ms,
+        last_sequence: 1,
+        last_read_sequence: 1,
+        unread_count: 0,
+        last_preview: None,
+        active_acp_state: None,
+        archived: false,
+        external_channel: None,
+        created_at: now_ms,
+    };
+    // Seed an UNQUALIFIED remote General card thread (host attribution on card.id only -> tests card_host fallback)
+    // and an UNQUALIFIED remote General merge-batch thread (host attribution on batch.id only -> tests batch fallback).
+    let devpc_gen_card_id = "card-devpc-general-1".to_owned();
+    let devpc_gen_card_tid = format!("thread:card:{devpc_gen_card_id}");
+    let mut devpc_gen_card = s
+        .read(|ui| {
+            ui.snapshot
+                .with_untracked(|snap| snap.cards.first().cloned())
+        })?
+        .context("fixture missing template card")?;
+    devpc_gen_card.id = devpc_gen_card_id.clone();
+    devpc_gen_card.project_id = GLOBAL_PROJECT_ID.to_owned();
+    devpc_gen_card.number = 901;
+    devpc_gen_card.title = "Devpc General Card Task".to_owned();
+    devpc_gen_card.stage = "develop".to_owned();
+    devpc_gen_card.archived_at = None;
+    devpc_gen_card.removed_at = None;
+    devpc_gen_card.resolution = None;
+    devpc_gen_card.created_at = now_ms;
+    let devpc_gen_card_thread = ChatThreadSummary {
+        id: devpc_gen_card_tid,
+        owner: ThreadOwner::Resource(ResourceRef::new(
+            "card",
+            devpc_gen_card_id.clone(),
+            Some(GLOBAL_PROJECT_ID.to_owned()),
+        )),
+        scope_id: Some(GLOBAL_PROJECT_ID.to_owned()),
+        bot_id: None,
+        title: "Devpc General Card Task".to_owned(),
+        acp_agent: None,
+        acp_model: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        pinned: false,
+        last_message_at: now_ms.saturating_sub(5_000),
+        last_sequence: 1,
+        last_read_sequence: 0,
+        unread_count: 1,
+        last_preview: None,
+        active_acp_state: None,
+        archived: false,
+        external_channel: None,
+        created_at: now_ms.saturating_sub(5_000),
+    };
+    let devpc_gen_batch_id = "batch-devpc-general-1".to_owned();
+    let devpc_gen_batch_tid = format!("thread:merge_batch:{devpc_gen_batch_id}");
+    let devpc_gen_batch = MergeBatch {
+        id: devpc_gen_batch_id.clone(),
+        project_id: GLOBAL_PROJECT_ID.to_owned(),
+        profile_id: "default".to_owned(),
+        provider_session_id: None,
+        thread_id: Some(devpc_gen_batch_tid.clone()),
+        target_branch: "main".to_owned(),
+        target_head: "deadbeef".to_owned(),
+        strategy: MergeStrategy::default(),
+        sync_upstream: false,
+        test_command: None,
+        worktree: "/tmp/batch".to_owned(),
+        state: "running".to_owned(),
+        failure_kind: None,
+        conflict_card_number: None,
+        conflict_files: Vec::new(),
+        test_output: None,
+        items: Vec::new(),
+        prompt: String::new(),
+        error: None,
+        queued_at: Some(now_ms),
+        started_at: Some(now_ms),
+        created_at: now_ms.saturating_sub(10_000),
+        updated_at: now_ms,
+    };
+    let devpc_gen_batch_thread = ChatThreadSummary {
+        id: devpc_gen_batch_tid,
+        owner: ThreadOwner::Resource(ResourceRef::new(
+            "merge_batch",
+            devpc_gen_batch_id.clone(),
+            Some(GLOBAL_PROJECT_ID.to_owned()),
+        )),
+        scope_id: Some(GLOBAL_PROJECT_ID.to_owned()),
+        bot_id: None,
+        title: "Devpc General Merge Batch".to_owned(),
+        acp_agent: None,
+        acp_model: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        pinned: false,
+        last_message_at: now_ms.saturating_sub(10_000),
+        last_sequence: 1,
+        last_read_sequence: 1,
+        unread_count: 0,
+        last_preview: None,
+        active_acp_state: None,
+        archived: false,
+        external_channel: None,
+        created_at: now_ms.saturating_sub(10_000),
+    };
+    // Include a disabled remote host in `ui.hosts` (absent from `snap.host_summaries`) to prove
+    // Desktop sidebar omits disabled hosts instead of leaking a dead machine / Retry / General row.
+    let disabled_box_host = HostSummary {
+        id: "disabled-box".into(),
+        name: "Disabled Box".into(),
+        is_local: false,
+        transport_label: "tailscale".into(),
+        endpoint_label: "disabled.ts.net:9443".into(),
+        ssh_target: None,
+        server_id: None,
+        server_pubkey_fingerprint: None,
+        connection: HostConnectionState::Offline {
+            error: "Disabled".into(),
+            cached_at: None,
+        },
+        active_agents: 0,
+        max_agents: 2,
+        project_count: 0,
+        reconnect_count: 0,
+        last_synced_at: None,
+        pending_mutations: 0,
+        sync_conflicts: 0,
+        next_retry_at: None,
+    };
+    {
+        let hosts = vec![
+            local_host.clone(),
+            devpc_host_online.clone(),
+            empty_box_host.clone(),
+            disabled_box_host,
+        ];
+        let eb_summary = empty_box_host.clone();
+        let dgs_tid = devpc_general_tid.clone();
+        let dgs_row = devpc_general_summary;
+        let card_id = devpc_gen_card_id.clone();
+        let batch_id = devpc_gen_batch_id.clone();
+        s.act(move |ui| {
+            ui.hosts.set(hosts);
+            ui.snapshot.update(|snap| {
+                snap.host_summaries.insert("empty-box".into(), eb_summary);
+                snap.entity_hosts.insert(dgs_tid, "devpc".into());
+                snap.entity_hosts.insert(card_id, "devpc".into());
+                snap.entity_hosts.insert(batch_id, "devpc".into());
+                snap.cards.push(devpc_gen_card);
+                snap.merge_batches.push(devpc_gen_batch);
+                snap.chat_threads.push(dgs_row);
+                snap.chat_threads.push(devpc_gen_card_thread);
+                snap.chat_threads.push(devpc_gen_batch_thread);
+            });
+        })?;
+    }
+
+    // Disabled remote host must NOT render a machine heading or General `[+]` button.
+    ensure!(
+        !s.mounted.text("DISABLED BOX")
+            && s.mounted
+                .node(&chats_state::general_create_button_label("Disabled Box"))
+                .is_none(),
+        "Desktop sidebar must omit disabled remote hosts"
+    );
+
+    // Verify strict sidebar ordering including per-machine "General" sub-headings,
+    // remote General card thread, and remote General merge-batch thread.
+    let local_heading_upper = local_host.name.to_uppercase();
+    let sidebar_y = |s: &PerfSession, needle: &str| -> Result<f32> {
+        let rect = s
+            .mounted
+            .attached
+            .iter()
+            .copied()
+            .filter(|id| {
+                s.mounted.visible(*id) && s.mounted.texts.get(id).is_some_and(|t| t == needle)
+            })
+            .filter_map(|id| s.mounted.abs_rect(id))
+            .find(|rect| rect.0 < canban_ui::rail::WORKSPACE_SIDEBAR_WIDTH)
+            .with_context(|| format!("missing Desktop sidebar text {needle:?}"))?;
+        Ok(rect.1)
+    };
+    let mut sidebar_general_hdr_ys: Vec<f32> = s
+        .mounted
+        .attached
+        .iter()
+        .copied()
+        .filter(|id| {
+            s.mounted.visible(*id) && s.mounted.texts.get(id).is_some_and(|t| t == "General")
+        })
+        .filter_map(|id| s.mounted.abs_rect(id))
+        .filter(|rect| rect.0 < canban_ui::rail::WORKSPACE_SIDEBAR_WIDTH)
+        .map(|rect| rect.1)
+        .collect();
+    sidebar_general_hdr_ys.sort_by(f32::total_cmp);
+    ensure!(
+        sidebar_general_hdr_ys.len() == 3,
+        "Desktop sidebar must render exactly 3 'General' sub-headings (Local, DEVPC, EMPTY BOX), got {sidebar_general_hdr_ys:?}"
+    );
+    let y_local_hdr = sidebar_y(&s, &local_heading_upper)?;
+    let y_local_gen = sidebar_y(&s, "General Chat")?;
+    let y_devpc_hdr = sidebar_y(&s, "DEVPC")?;
+    let y_devpc_gen = sidebar_y(&s, "Devpc General Seed")?;
+    let y_devpc_card = sidebar_y(&s, "Devpc General Card Task")?;
+    let y_devpc_batch = sidebar_y(&s, "Devpc General Merge Batch")?;
+    let y_empty_hdr = sidebar_y(&s, "EMPTY BOX")?;
+    ensure!(
+        sidebar_general_hdr_ys.iter().all(|&y| y > y_local_hdr)
+            && y_local_hdr < sidebar_general_hdr_ys[0]
+            && sidebar_general_hdr_ys[0] < y_local_gen
+            && y_local_gen < y_devpc_hdr
+            && y_devpc_hdr < sidebar_general_hdr_ys[1]
+            && sidebar_general_hdr_ys[1] < y_devpc_gen
+            && y_devpc_gen < y_devpc_card
+            && y_devpc_card < y_devpc_batch
+            && y_devpc_batch < y_empty_hdr
+            && y_empty_hdr < sidebar_general_hdr_ys[2],
+        "Desktop sidebar must isolate General convs/cards/merge-batches strictly under their owning machine's General heading: hdrs={sidebar_general_hdr_ys:?}, local_hdr={y_local_hdr}, local_gen={y_local_gen}, devpc_hdr={y_devpc_hdr}, devpc_gen={y_devpc_gen}, devpc_card={y_devpc_card}, devpc_batch={y_devpc_batch}, empty_hdr={y_empty_hdr}"
+    );
+
+    // Archive model + blank-name host fallback check for remote General threads.
+    {
+        let mut archive_snap = s.read(|ui| ui.snapshot.get_untracked())?;
+        archive_snap.host_summaries.insert(
+            "blank-host".into(),
+            HostSummary {
+                id: "blank-host".into(),
+                name: "   ".into(),
+                is_local: false,
+                transport_label: "tailscale".into(),
+                endpoint_label: String::new(),
+                ssh_target: None,
+                server_id: None,
+                server_pubkey_fingerprint: None,
+                connection: devpc_host_online.connection.clone(),
+                active_agents: 0,
+                max_agents: 2,
+                project_count: 0,
+                reconnect_count: 0,
+                last_synced_at: Some(now_ms),
+                pending_mutations: 0,
+                sync_conflicts: 0,
+                next_retry_at: None,
+            },
+        );
+        archive_snap
+            .entity_hosts
+            .insert("thread-arch-local".into(), "local".into());
+        archive_snap
+            .entity_hosts
+            .insert("thread-arch-devpc".into(), "devpc".into());
+        archive_snap
+            .entity_hosts
+            .insert("thread-arch-blank".into(), "blank-host".into());
+        let mk_arch = |tid: &str, cid: &str, title: &str| ChatThreadSummary {
+            id: tid.to_owned(),
+            owner: ThreadOwner::conversation(cid, GLOBAL_PROJECT_ID),
+            scope_id: Some(GLOBAL_PROJECT_ID.to_owned()),
+            bot_id: Some("main".to_owned()),
+            title: title.to_owned(),
+            acp_agent: None,
+            acp_model: None,
+            reasoning_effort: None,
+            orchestrator: None,
+            pinned: false,
+            last_message_at: now_ms,
+            last_sequence: 1,
+            last_read_sequence: 1,
+            unread_count: 0,
+            last_preview: None,
+            active_acp_state: None,
+            archived: true,
+            external_channel: None,
+            created_at: now_ms,
+        };
+        archive_snap.chat_threads.extend([
+            mk_arch("thread-arch-local", "c-arch-local", "Archived Local Gen"),
+            mk_arch("thread-arch-devpc", "c-arch-devpc", "Archived Devpc Gen"),
+            mk_arch("thread-arch-blank", "c-arch-blank", "Archived Blank Gen"),
+        ]);
+        let entries = canban_ui::archive::model::conversation_entries(&archive_snap, "");
+        let label_of = |tid: &str| {
+            entries
+                .iter()
+                .find(|e| e.thread_id == tid)
+                .map(|e| e.scope_label.as_str())
+        };
+        ensure!(
+            label_of("thread-arch-local") == Some("General")
+                && label_of("thread-arch-devpc") == Some("General · devpc")
+                && label_of("thread-arch-blank") == Some("General · blank-host"),
+            "archive conversation_entries must format local/remote/blank-name General scope_label cleanly: local={:?} devpc={:?} blank={:?}",
+            label_of("thread-arch-local"),
+            label_of("thread-arch-devpc"),
+            label_of("thread-arch-blank"),
+        );
+    }
+
+    // Empty remote machine (`empty-box`, 0 projects) renders its General `[+]` button and
+    // tracks in-flight creation independently from Local General and devpc General.
+    let empty_gen_btn = chats_state::general_create_button_label(&empty_box_host.name);
+    let empty_gen_creating_btn =
+        chats_state::general_creating_button_label(&empty_box_host.name, true);
+    let empty_gen_scope = chats_state::general_scope_for_host("empty-box");
+    let _ = s.requests();
+    s.press(&empty_gen_btn)?;
+    let (creating_empty_box, creating_local_still_false, creating_devpc_still_false) = {
+        let egs = empty_gen_scope.clone();
+        let dgs = devpc_gen_scope.clone();
+        s.read(move |ui| {
+            (
+                ui.is_creating_conversation(&egs),
+                ui.is_creating_conversation(GLOBAL_PROJECT_ID),
+                ui.is_creating_conversation(&dgs),
+            )
+        })?
+    };
+    ensure!(
+        creating_empty_box && !creating_local_still_false && !creating_devpc_still_false,
+        "starting General create on empty-box must NOT spin Local or devpc General"
+    );
+    ensure!(
+        s.mounted.node(&empty_gen_creating_btn).is_some()
+            && s.mounted.node(&local_gen_btn).is_some()
+            && s.mounted.node(&devpc_gen_btn).is_some(),
+        "empty-box General button must show creating state while Local and devpc General buttons stay idle"
+    );
+    let mut empty_reqs: Vec<RpcRequest> = s
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "chat.thread.create")
+        .collect();
+    ensure!(
+        empty_reqs.len() == 1,
+        "expected 1 chat.thread.create RPC for empty-box General, got {}",
+        empty_reqs.len()
+    );
+    let empty_req = empty_reqs.remove(0);
+    ensure!(
+        empty_req.params["project_id"] == json!(GLOBAL_PROJECT_ID)
+            && empty_req.params["host_id"] == json!("empty-box"),
+        "empty-box General create must send project_id={GLOBAL_PROJECT_ID} + host_id='empty-box', got {}",
+        empty_req.params
+    );
+
+    // Concurrently start Local General while empty-box General is still in flight.
+    s.press(&local_gen_btn)?;
+    let mut conc_local_gen_reqs: Vec<RpcRequest> = s
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "chat.thread.create")
+        .collect();
+    ensure!(
+        conc_local_gen_reqs.len() == 1,
+        "expected concurrent Local General create while empty-box General is in flight, got {}",
+        conc_local_gen_reqs.len()
+    );
+    let conc_local_gen_req = conc_local_gen_reqs.remove(0);
+    let conc_local_thread = make_thread(
+        "thread-general-local-2",
+        "conv-general-local-2",
+        GLOBAL_PROJECT_ID,
+        "Local Concurrent General",
+    );
+    let _ = conc_local_gen_req
+        .response
+        .send(Ok(json!({ "thread": conc_local_thread })));
+    s.pump()?;
+    let (local_gen_cleared, empty_box_still_creating) = {
+        let egs = empty_gen_scope.clone();
+        s.read(move |ui| {
+            (
+                !ui.is_creating_conversation(GLOBAL_PROJECT_ID),
+                ui.is_creating_conversation(&egs),
+            )
+        })?
+    };
+    ensure!(
+        local_gen_cleared && empty_box_still_creating,
+        "completing Local General must NOT clear in-flight empty-box General spinner"
+    );
+
+    // Capture a stale snapshot (omitting the upcoming remote General thread) to verify
+    // `CommittedWrites` overlay preserves BOTH the unqualified thread and `entity_hosts["..."] = "empty-box"`.
+    let stale_empty_snap = s.read(|ui| ui.snapshot.get_untracked())?;
+
+    // Now resolve empty-box General create with an UNQUALIFIED thread ID and verify host attribution.
+    let empty_box_tid = "thread-empty-box-general-1".to_owned();
+    let empty_box_thread = make_thread(
+        &empty_box_tid,
+        "conv-empty-box-general-1",
+        GLOBAL_PROJECT_ID,
+        "Empty Box General Chat",
+    );
+    let _ = empty_req
+        .response
+        .send(Ok(json!({ "thread": empty_box_thread })));
+    s.pump()?;
+    let (empty_box_done, selected_empty_box, empty_box_entity_host) = {
+        let egs = empty_gen_scope.clone();
+        let tid = empty_box_tid.clone();
+        s.read(move |ui| {
+            let snap = ui.snapshot.get_untracked();
+            (
+                !ui.is_creating_conversation(&egs),
+                ui.chats.selected_thread.get_untracked(),
+                snap.entity_hosts.get(&tid).cloned(),
+            )
+        })?
+    };
+    ensure!(
+        empty_box_done
+            && selected_empty_box == empty_box_tid
+            && empty_box_entity_host.as_deref() == Some("empty-box"),
+        "empty-box General completion must clear spinner, select thread, and stamp entity_hosts='empty-box' (done={empty_box_done}, selected={selected_empty_box:?}, host={empty_box_entity_host:?})"
+    );
+    ensure!(
+        s.mounted
+            .text("General · Empty Box / Empty Box General Chat"),
+        "Remote General thread header must display 'General · Empty Box / Empty Box General Chat'"
+    );
+
+    // Apply stale snapshot omitting `empty_box_tid` and prove `CommittedWrites` retains both
+    // the unqualified thread and its `empty-box` host affinity under `EMPTY BOX`.
+    s.apply_snapshot(stale_empty_snap)?;
+    let (empty_survived_stale, empty_stale_host) = {
+        let tid = empty_box_tid.clone();
+        s.read(move |ui| {
+            let snap = ui.snapshot.get_untracked();
+            (
+                snap.chat_threads.iter().any(|t| t.id == tid),
+                snap.entity_hosts.get(&tid).cloned(),
+            )
+        })?
+    };
+    ensure!(
+        empty_survived_stale && empty_stale_host.as_deref() == Some("empty-box"),
+        "CommittedWrites must preserve unqualified remote General thread & entity_hosts='empty-box' across stale snapshot (survived={empty_survived_stale}, host={empty_stale_host:?})"
+    );
+    let y_empty_hdr_after_stale = sidebar_y(&s, "EMPTY BOX")?;
+    let y_empty_gen_after_stale = sidebar_y(&s, "Empty Box General Chat")?;
+    ensure!(
+        y_empty_hdr_after_stale < y_empty_gen_after_stale,
+        "Empty Box General thread must stay under EMPTY BOX after stale snapshot (hdr={y_empty_hdr_after_stale}, thread={y_empty_gen_after_stale})"
+    );
+    ensure!(
+        s.mounted
+            .text("General · Empty Box / Empty Box General Chat"),
+        "Remote General thread header must still display 'General · Empty Box / Empty Box General Chat' after stale snapshot"
+    );
+    world.hit("ui_perf_async.per_machine_general_multihost");
 
     // -------------------------------------------------------------------------
     // 4. Mid-flight failure/disconnect rollback + subsequent retry recovery
@@ -5006,6 +5556,64 @@ fn conversation_create_multihost_feedback_and_concurrency(
         !s.mounted.text("Creating…"),
         "offline fast-fail must not render 'Creating…' placeholder"
     );
+
+    // Offline fast-fail on remote machine's General `[+]` leaves devpc General creating=false
+    // while Local General `[+]` still works cleanly.
+    s.act(|ui| {
+        ui.operation_error.set(String::new());
+    })?;
+    let _ = s.requests();
+    s.press(&devpc_gen_btn)?;
+    let offline_gen_rpcs: Vec<_> = s
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "chat.thread.create")
+        .collect();
+    ensure!(
+        offline_gen_rpcs.is_empty(),
+        "offline remote General (+) must dispatch 0 RPCs (got {})",
+        offline_gen_rpcs.len()
+    );
+    let (creating_devpc_gen_offline, op_err_devpc_gen_offline) = {
+        let dgs = devpc_gen_scope.clone();
+        s.read(move |ui| {
+            (
+                ui.is_creating_conversation(&dgs),
+                ui.operation_error.get_untracked(),
+            )
+        })?
+    };
+    ensure!(
+        !creating_devpc_gen_offline
+            && op_err_devpc_gen_offline
+                .to_ascii_lowercase()
+                .contains("offline")
+            && op_err_devpc_gen_offline.contains("devpc"),
+        "offline remote General (+) must fast-fail without spinning (creating={creating_devpc_gen_offline}, err={op_err_devpc_gen_offline:?})"
+    );
+    // Local General `[+]` still works while remote devpc is offline.
+    s.press(&local_gen_btn)?;
+    let mut local_while_remote_offline_reqs: Vec<RpcRequest> = s
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "chat.thread.create")
+        .collect();
+    ensure!(
+        local_while_remote_offline_reqs.len() == 1,
+        "Local General (+) must still dispatch while devpc is offline (got {})",
+        local_while_remote_offline_reqs.len()
+    );
+    let local_offline_req = local_while_remote_offline_reqs.remove(0);
+    let local_offline_thread = make_thread(
+        "thread-general-local-while-offline",
+        "conv-general-local-while-offline",
+        GLOBAL_PROJECT_ID,
+        "Local While Remote Offline",
+    );
+    let _ = local_offline_req
+        .response
+        .send(Ok(json!({ "thread": local_offline_thread })));
+    s.pump()?;
 
     // Non-Offline disconnected state (AuthFailed) must also fail fast with "is currently unavailable".
     let mut devpc_host_auth_failed = devpc_host_online;
@@ -5503,6 +6111,118 @@ fn mobile_conversation_create_feedback_and_concurrency(
         "mobile 'Creating…' row must clear after failure"
     );
 
+    // 4b. Mobile per-machine General concurrency, dedup, and mid-flight failure rollback.
+    let mobile_devpc_gen_btn = chats_state::general_create_button_label(&devpc_host_online.name);
+    let mobile_devpc_gen_creating_btn =
+        chats_state::general_creating_button_label(&devpc_host_online.name, false);
+    let mobile_local_gen_btn = chats_state::general_create_button_label(&local_host.name);
+    let mobile_devpc_gen_scope = chats_state::general_scope_for_host("devpc");
+
+    let _ = ms.requests();
+    ms.press(&mobile_devpc_gen_btn)?;
+    let (m_creating_devpc_gen, m_creating_local_gen) = {
+        let dgs = mobile_devpc_gen_scope.clone();
+        ms.read(move |ui, _| {
+            (
+                ui.is_creating_conversation(&dgs),
+                ui.is_creating_conversation(GLOBAL_PROJECT_ID),
+            )
+        })?
+    };
+    ensure!(
+        m_creating_devpc_gen && !m_creating_local_gen,
+        "mobile devpc General create must spin devpc General without affecting local General"
+    );
+    ensure!(
+        ms.mounted.node(&mobile_devpc_gen_creating_btn).is_some(),
+        "mobile devpc General button must switch to '{mobile_devpc_gen_creating_btn}' while in flight"
+    );
+    let mut m_devpc_gen_reqs: Vec<RpcRequest> = ms
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "chat.thread.create")
+        .collect();
+    ensure!(
+        m_devpc_gen_reqs.len() == 1
+            && m_devpc_gen_reqs[0].params["project_id"] == json!(GLOBAL_PROJECT_ID)
+            && m_devpc_gen_reqs[0].params["host_id"] == json!("devpc"),
+        "mobile devpc General create must dispatch project_id=__global + host_id=devpc, got {:?}",
+        m_devpc_gen_reqs
+            .iter()
+            .map(|r| &r.params)
+            .collect::<Vec<_>>()
+    );
+    let m_devpc_gen_req = m_devpc_gen_reqs.remove(0);
+
+    // Duplicate tap on in-flight mobile devpc General must dedup silently.
+    ms.press(&mobile_devpc_gen_creating_btn)?;
+    ensure!(
+        ms.requests()
+            .into_iter()
+            .all(|r| r.method != "chat.thread.create"),
+        "mobile duplicate tap on devpc General must not dispatch a second RPC"
+    );
+
+    // Concurrently tap local General on Mobile while devpc General is in flight.
+    ms.press(&mobile_local_gen_btn)?;
+    let mut m_local_gen_reqs: Vec<RpcRequest> = ms
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "chat.thread.create")
+        .collect();
+    ensure!(
+        m_local_gen_reqs.len() == 1
+            && m_local_gen_reqs[0].params["project_id"] == json!(GLOBAL_PROJECT_ID)
+            && m_local_gen_reqs[0].params["host_id"] == json!("local"),
+        "mobile concurrent local General create must dispatch project_id=__global + host_id=local"
+    );
+    let m_local_gen_req = m_local_gen_reqs.remove(0);
+    let m_local_gen_thread = make_thread(
+        "thread-mobile-local-gen-1",
+        "conv-mobile-local-gen-1",
+        GLOBAL_PROJECT_ID,
+        "Mobile Local General",
+    );
+    let _ = m_local_gen_req
+        .response
+        .send(Ok(json!({ "thread": m_local_gen_thread })));
+    ms.pump()?;
+    ms.act(|_, st| {
+        st.pop();
+    })?;
+    let (m_local_gen_done, m_devpc_gen_still) = {
+        let dgs = mobile_devpc_gen_scope.clone();
+        ms.read(move |ui, _| {
+            (
+                !ui.is_creating_conversation(GLOBAL_PROJECT_ID),
+                ui.is_creating_conversation(&dgs),
+            )
+        })?
+    };
+    ensure!(
+        m_local_gen_done && m_devpc_gen_still,
+        "mobile local General completion must NOT clear in-flight devpc General spinner"
+    );
+
+    // Inject mid-flight failure on mobile devpc General and confirm rollback clears spinner.
+    let _ = m_devpc_gen_req
+        .response
+        .send(Err(anyhow!("mobile devpc general timeout")));
+    ms.pump()?;
+    let (m_devpc_gen_cleared, m_devpc_gen_err) = {
+        let dgs = mobile_devpc_gen_scope.clone();
+        ms.read(move |ui, _| {
+            (
+                !ui.is_creating_conversation(&dgs),
+                ui.operation_error.get_untracked(),
+            )
+        })?
+    };
+    ensure!(
+        m_devpc_gen_cleared && m_devpc_gen_err.contains("mobile devpc general timeout"),
+        "mobile devpc General mid-flight failure must clear spinner and report error (cleared={m_devpc_gen_cleared}, err={m_devpc_gen_err:?})"
+    );
+
     // 5. Mobile offline pre-flight fast-fail
     let mut devpc_offline = devpc_host_online;
     devpc_offline.connection = HostConnectionState::Offline {
@@ -5547,6 +6267,34 @@ fn mobile_conversation_create_feedback_and_concurrency(
             && err_offline.to_ascii_lowercase().contains("offline")
             && err_offline.contains("devpc"),
         "mobile offline fast-fail must clear creating & pending and report offline devpc (got creating={creating_offline}, pending={pending_offline}, err={err_offline:?})"
+    );
+
+    // Mobile offline fast-fail on devpc General `[+]` also dispatches 0 RPCs and leaves creating=false.
+    ms.act(|ui, _| {
+        ui.operation_error.set(String::new());
+    })?;
+    let _ = ms.requests();
+    ms.press(&mobile_devpc_gen_btn)?;
+    ensure!(
+        ms.requests()
+            .into_iter()
+            .all(|r| r.method != "chat.thread.create"),
+        "mobile offline devpc General (+) must dispatch 0 RPCs"
+    );
+    let (creating_gen_off, err_gen_off) = {
+        let dgs = mobile_devpc_gen_scope;
+        ms.read(move |ui, _| {
+            (
+                ui.is_creating_conversation(&dgs),
+                ui.operation_error.get_untracked(),
+            )
+        })?
+    };
+    ensure!(
+        !creating_gen_off
+            && err_gen_off.to_ascii_lowercase().contains("offline")
+            && err_gen_off.contains("devpc"),
+        "mobile offline devpc General (+) must fast-fail without spinning (creating={creating_gen_off}, err={err_gen_off:?})"
     );
     world.hit("ui_perf_async.mobile_conv_create_feedback_and_concurrency");
     Ok(())
