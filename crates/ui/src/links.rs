@@ -251,21 +251,272 @@ pub fn open(ui: Ui, url: &str) {
                 crate::review::open_standalone_pr(ui, reference.repository, num, reference.url);
                 return;
             }
-            ui.spawn(async move {
-                #[cfg(feature = "local-host")]
-                let opened = matches!(
-                    blocking(move || crate::platform::open_external(&url)).await,
-                    Ok(Ok(()))
-                );
-                #[cfg(not(feature = "local-host"))]
-                let opened = nsh_core::prelude::open_url(url).await;
-                if !opened {
-                    ui.operation_error
-                        .try_set("Could not open the link in your browser".into());
-                }
-            });
+            ui.open_external_url(url);
         }
         Destination::Other => {}
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChatLinkTarget {
+    Web(String),
+    File {
+        authority: Option<String>,
+        path: String,
+        /// Zero-based `(line, column)` jump target.
+        jump: Option<(u32, u32)>,
+    },
+    Ignore,
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    if out.contains(&0) {
+        return None;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn split_colon_number(text: &str) -> Option<(&str, u32)> {
+    let (left, last) = text.rsplit_once(':')?;
+    let value = last.parse::<u32>().ok()?;
+    (value > 0 && !left.is_empty()).then(|| (left, value - 1))
+}
+
+fn parse_colon_location(text: &str) -> (&str, Option<(u32, u32)>) {
+    let text = text.trim();
+    if let Some((prefix, last)) = split_colon_number(text) {
+        if let Some((path, line)) = split_colon_number(prefix) {
+            return (path, Some((line, last)));
+        }
+        return (prefix, Some((last, 0)));
+    }
+    (text, None)
+}
+
+fn parse_fragment_point(part: &str) -> Option<(u32, u32)> {
+    let s = part.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let rest = s.strip_prefix(['L', 'l']).unwrap_or(s);
+    if let Some((line_str, col_str)) = rest.split_once(['C', 'c', ':']) {
+        let line = line_str.parse::<u32>().ok().filter(|&n| n > 0)?;
+        let col = col_str.parse::<u32>().ok().filter(|&n| n > 0)?;
+        return Some((line - 1, col - 1));
+    }
+    let line = rest.parse::<u32>().ok().filter(|&n| n > 0)?;
+    Some((line - 1, 0))
+}
+
+fn parse_fragment_location(fragment: &str) -> Option<(u32, u32)> {
+    let frag = fragment.trim();
+    if let Some((start, end)) = frag.split_once('-') {
+        let pos = parse_fragment_point(start)?;
+        parse_fragment_point(end)?;
+        return Some(pos);
+    }
+    parse_fragment_point(frag)
+}
+
+fn is_valid_uri_scheme(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn is_colon_line_spec(s: &str) -> bool {
+    if let Some((line, col)) = s.split_once(':') {
+        line.parse::<u32>().is_ok_and(|n| n > 0) && col.parse::<u32>().is_ok_and(|n| n > 0)
+    } else {
+        s.parse::<u32>().is_ok_and(|n| n > 0)
+    }
+}
+
+/// Parses a Markdown link destination clicked inside a Chat session.
+///
+/// - `http://` and `https://` URLs with a host resolve to [`ChatLinkTarget::Web`].
+/// - `file://` URIs (including `file://localhost/...`, `file://<host>/...`, percent-encoded
+///   paths, `#L10`, `#L10-L20`, `#L10C5`, `:10`, `:10:5`) and workspace/absolute file paths
+///   resolve to [`ChatLinkTarget::File`].
+/// - Dangerous or unsupported URI schemes (`javascript:`, `data:`, `mailto:`, `ftp://`, etc.)
+///   and document anchors (`#heading`) resolve to [`ChatLinkTarget::Ignore`].
+pub fn parse_chat_link(raw: &str) -> ChatLinkTarget {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("//")
+        || trimmed.contains('\0')
+    {
+        return ChatLinkTarget::Ignore;
+    }
+
+    if let Ok(url) = url::Url::parse(trimmed)
+        && matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+    {
+        return ChatLinkTarget::Web(url.into());
+    }
+
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        let parsed = url::Url::parse(trimmed)
+            .ok()
+            .filter(|url| url.scheme() == "file");
+        let (raw_host, raw_path, raw_fragment) = if let Some(ref url) = parsed {
+            (
+                url.host_str().unwrap_or_default(),
+                url.path(),
+                url.fragment(),
+            )
+        } else {
+            let rest = &trimmed[7..];
+            let (without_frag, frag) = match rest.split_once('#') {
+                Some((before, f)) => (before, Some(f)),
+                None => (rest, None),
+            };
+            let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+            let Some((host, path_tail)) = without_query.split_once('/') else {
+                return ChatLinkTarget::Ignore;
+            };
+            // Keep leading '/' by slicing from the separator in `without_query`.
+            let slash_idx = host.len();
+            let _ = path_tail;
+            (host, &without_query[slash_idx..], frag)
+        };
+        let Some(decoded) = percent_decode(raw_path) else {
+            return ChatLinkTarget::Ignore;
+        };
+        let (path_str, colon_jump) = parse_colon_location(&decoded);
+        let path_str = path_str.trim();
+        if path_str.is_empty() || path_str == "/" {
+            return ChatLinkTarget::Ignore;
+        }
+        let authority = (!raw_host.is_empty() && !raw_host.eq_ignore_ascii_case("localhost"))
+            .then(|| raw_host.to_owned());
+        let jump = raw_fragment
+            .and_then(parse_fragment_location)
+            .or(colon_jump);
+        return ChatLinkTarget::File {
+            authority,
+            path: path_str.to_owned(),
+            jump,
+        };
+    }
+
+    // Reject any other explicit `scheme://...` URI.
+    if let Some((scheme, _)) = trimmed.split_once("://")
+        && is_valid_uri_scheme(scheme)
+    {
+        return ChatLinkTarget::Ignore;
+    }
+
+    let (without_frag, raw_fragment) = match trimmed.split_once('#') {
+        Some((before, frag)) => (before, Some(frag)),
+        None => (trimmed, None),
+    };
+    let path_part = without_frag
+        .split('?')
+        .next()
+        .unwrap_or(without_frag)
+        .trim();
+    if path_part.is_empty() {
+        return ChatLinkTarget::Ignore;
+    }
+
+    // Reject non-HTTP/non-file URI schemes such as `javascript:`, `data:`, `mailto:`, `tel:`,
+    // `card:`, `tag:`, etc., while allowing relative file paths with `:line[:col]` like
+    // `lib.rs:10:5`, `src/lib.rs:10`, or `./Makefile:20`.
+    if let Some(colon_idx) = path_part.find(':') {
+        let slash_idx = path_part.find('/');
+        if slash_idx.is_none_or(|s| colon_idx < s) {
+            // If a `/` appears after the colon (e.g. `data:text/html`, `javascript:1/2`),
+            // it cannot be a trailing `:line[:col]` location.
+            if slash_idx.is_some() {
+                return ChatLinkTarget::Ignore;
+            }
+            let (before, after) = path_part.split_at(colon_idx);
+            let after = &after[1..];
+            if !before.contains('.') || !is_colon_line_spec(after) {
+                return ChatLinkTarget::Ignore;
+            }
+        }
+    }
+
+    let Some(decoded) = percent_decode(path_part) else {
+        return ChatLinkTarget::Ignore;
+    };
+    let (path_str, colon_jump) = parse_colon_location(&decoded);
+    let path_str = path_str.trim();
+    if path_str.is_empty() || path_str == "/" {
+        return ChatLinkTarget::Ignore;
+    }
+    let jump = raw_fragment
+        .and_then(parse_fragment_location)
+        .or(colon_jump);
+    ChatLinkTarget::File {
+        authority: None,
+        path: path_str.to_owned(),
+        jump,
+    }
+}
+
+/// Handles a Markdown link press inside a Desktop Chat session.
+pub fn open_chat_link(ui: Ui, thread_id: &str, raw: &str) {
+    match parse_chat_link(raw) {
+        ChatLinkTarget::Web(url) => {
+            ui.open_external_url(url);
+        }
+        ChatLinkTarget::File {
+            authority,
+            path,
+            jump,
+        } => {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let scope = crate::files::chat_thread_scope(ui, thread_id);
+                crate::files::open_file_link(ui, scope, authority.as_deref(), path, jump);
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = (thread_id, authority, path, jump);
+            }
+        }
+        ChatLinkTarget::Ignore => {}
+    }
+}
+
+/// Handles a Markdown link press inside Mobile/WebUI Chat.
+/// Opens validated `http://`/`https://` links in the browser and never passes `file://`
+/// or unsafe schemes to `open_external` / `open_url`.
+pub fn open_mobile_chat_link(ui: Ui, raw: &str) {
+    if let ChatLinkTarget::Web(url) = parse_chat_link(raw) {
+        ui.open_external_url(url);
     }
 }
 fn load(ui: Ui, url: String, title: String, value: Signal<Preview>, loading: Signal<bool>) {

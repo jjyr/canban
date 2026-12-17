@@ -1,8 +1,16 @@
 use super::mobile_ui::Mounted;
 use anyhow::{Context, Result, ensure};
-use canban_types::{Snapshot, TerminalContext, TerminalEntry, TerminalRuntime, WorkspaceFile};
+use canban_types::{
+    AcpSessionRecord, AcpSessionState, Bot, BotScope, ChatContentPart, ChatMessage,
+    ChatMessageStatus, ChatSenderKind, ChatThreadSummary, HostConnectionState, HostSummary,
+    MAIN_BOT_ID, MAIN_THREAD_ID, Project, RichEmbed, Snapshot, TerminalContext, TerminalEntry,
+    TerminalRuntime, ThreadOwner, WorkspaceFile, qualify_host_id,
+};
 use canban_ui::{
+    chats::state::{AcpRuntimesState, ThreadMessagesState},
     files::{self, sidebar::WorkbenchTab},
+    links::{self, ChatLinkTarget},
+    mobile::{self, MobileState},
     presenter::Ui,
 };
 use nsh_base::editor::{EditorPosition, EditorRange, EditorSelection};
@@ -890,6 +898,7 @@ pub(super) fn verify(now: u64, seed: u64, snapshot: &Snapshot, file: Value) -> R
     large.press("Undo document edit")?;
     ensure!(large.read()?.text == original);
     verify_workbench(now, seed)?;
+    verify_chat_links(now, seed)?;
     Ok(())
 }
 
@@ -1279,7 +1288,8 @@ impl WorkbenchSession {
         let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now));
         let _time = clock.enter();
         let _rt = runtime.enter();
-        let mut core = Core::new(ApproxTextEngine, size(px(1280.), px(800.)));
+        let mut core = Core::new(ApproxTextEngine, size(px(1280.), px(1400.)));
+        core.set_content_culling(false);
         core.set_environment(nsh_core::element::Environment {
             os: nsh_core::platform::Os::MacOs,
             ..Default::default()
@@ -1502,6 +1512,1578 @@ fn verify_workbench(now: u64, seed: u64) -> Result<()> {
             && wb.active_shell_terminal_id()? == aux_id,
         "commands::execute(new-terminal) must delegate to Workbench Shell: {obs_new:?}"
     );
+
+    Ok(())
+}
+
+const CL_SELECT_THREAD: &str = "ChatLinks select thread";
+const CL_READ_EDITOR: &str = "ChatLinks read editor";
+const CL_READ_TOAST: &str = "ChatLinks read toast";
+const CL_DIRECT_OPEN: &str = "ChatLinks direct open";
+const CL_DIRECT_MOBILE_OPEN: &str = "ChatLinks direct mobile open";
+const CL_SET_DRAWER_AND_TAB: &str = "ChatLinks set drawer and tab";
+const CL_OBSERVE_UI: &str = "ChatLinks observe ui";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ChatLinksUiState {
+    drawer_open: bool,
+    sidebar_open: bool,
+    workbench_tab: WorkbenchTab,
+}
+
+#[derive(Default)]
+struct ChatLinksInput {
+    thread_id: String,
+    direct_url: String,
+    opened_urls: Vec<String>,
+    file_reads: Vec<(String, String, String)>,
+    files: BTreeMap<(String, String), WorkspaceFile>,
+    editor_reading: Option<Reading>,
+    toast: String,
+    hold_read: bool,
+    release_read: Option<oneshot::Sender<()>>,
+    target_drawer_open: bool,
+    target_workbench_tab: WorkbenchTab,
+    ui_state: Option<ChatLinksUiState>,
+}
+
+#[derive(Default, Clone)]
+struct ChatLinksDriver(Arc<Mutex<ChatLinksInput>>);
+impl PartialEq for ChatLinksDriver {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Local for ChatLinksDriver {}
+impl JsValue for ChatLinksDriver {
+    fn ts_type(_: &mut TsTypes) -> String {
+        "never".into()
+    }
+    fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
+        Err(PropError("Rust-only chat links probe".into()))
+    }
+    fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
+        Err(PropError("Rust-only chat links probe".into()))
+    }
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct DesktopChatLinksProbeProps {
+    #[prop(default)]
+    snapshot: Prop<Value>,
+    #[prop(default)]
+    messages_by_thread: Prop<Value>,
+    #[prop(default)]
+    initial_thread: Prop<String>,
+    #[prop(default)]
+    expanded_keys: Prop<Value>,
+    #[prop(default)]
+    now_ms: Prop<u64>,
+    #[prop(default)]
+    seed: Prop<u64>,
+    #[prop(default)]
+    driver: Prop<ChatLinksDriver>,
+}
+
+#[component]
+fn DesktopChatLinksProbe(props: DesktopChatLinksProbeProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let now = props.now_ms.get_untracked();
+    let ui = Ui::with_clock(move || now);
+    let snapshot: Snapshot =
+        serde_json::from_value(props.snapshot.get_untracked()).expect("chat links snapshot");
+    let hosts: Vec<HostSummary> = snapshot.host_summaries.values().cloned().collect();
+    let messages_by_thread: BTreeMap<String, Vec<ChatMessage>> =
+        serde_json::from_value(props.messages_by_thread.get_untracked())
+            .expect("chat links messages");
+    let expanded_keys: Vec<String> =
+        serde_json::from_value(props.expanded_keys.get_untracked()).expect("expanded keys");
+    let initial_thread = props.initial_thread.get_untracked();
+    let driver = props.driver.get_untracked();
+
+    let mut runtimes = AcpRuntimesState::fallback_preview();
+    runtimes.loaded = true;
+    batch(|| {
+        ui.runtime_clock.set(now);
+        ui.page.set("chats".into());
+        ui.apply_hosts(hosts);
+        ui.snapshot.set(snapshot);
+        ui.snapshot_ready.set(true);
+        ui.chats.acp_runtimes.set(runtimes);
+        ui.chats.selected_thread.set(initial_thread);
+        ui.chats.expanded_tools.update(|set| {
+            for k in expanded_keys {
+                set.insert(k);
+            }
+        });
+        ui.chats.threads.update(|map| {
+            for (tid, msgs) in messages_by_thread {
+                let highwater = msgs.iter().map(|m| m.sequence).max().unwrap_or(0);
+                map.insert(
+                    tid,
+                    ThreadMessagesState {
+                        messages: msgs,
+                        loading: false,
+                        initialized: true,
+                        highwater_sequence: highwater,
+                        error: String::new(),
+                    },
+                );
+            }
+        });
+    });
+
+    ui.set_local_hostname_override(Some("dev-macbook.local".into()));
+
+    let opener_driver = driver.clone();
+    ui.set_external_url_opener(move |url| {
+        opener_driver.0.lock().unwrap().opened_urls.push(url);
+        true
+    });
+
+    let rpc_driver = driver.clone();
+    ui.set_rpc_dispatcher(
+        canban_types::deterministic_id_gen(props.seed.get_untracked()),
+        move |method, params, _| {
+            let (response, delayed) = if method == "workspace.file.read" {
+                let host = params["host_id"].as_str().unwrap_or_default().to_owned();
+                let dir = params["directory"].as_str().unwrap_or_default().to_owned();
+                let req_path = params["path"].as_str().unwrap_or_default().to_owned();
+                let mut input = rpc_driver.0.lock().unwrap();
+                input
+                    .file_reads
+                    .push((host.clone(), dir.clone(), req_path.clone()));
+                let resolved = if req_path.starts_with('/') {
+                    req_path.clone()
+                } else if !dir.is_empty() {
+                    format!("{}/{}", dir.trim_end_matches('/'), req_path)
+                } else {
+                    req_path.clone()
+                };
+                let resp = match input.files.get(&(host, resolved)).cloned() {
+                    Some(file) => serde_json::to_value(file).map_err(anyhow::Error::from),
+                    None => Err(anyhow::anyhow!("Cannot open {req_path}")),
+                };
+                let wait = std::mem::take(&mut input.hold_read).then(|| {
+                    let (tx, rx) = oneshot::channel();
+                    input.release_read = Some(tx);
+                    rx
+                });
+                (resp, wait)
+            } else {
+                (Ok(json!({})), None)
+            };
+            async move {
+                if let Some(wait) = delayed {
+                    let _ = wait.await;
+                }
+                response
+            }
+        },
+    );
+
+    let sel_driver = driver.clone();
+    let read_driver = driver.clone();
+    let toast_driver = driver.clone();
+    let direct_driver = driver.clone();
+    let prep_driver = driver.clone();
+    let obs_driver = driver.clone();
+
+    view()
+        .size_full()
+        .child(view().label(CL_SELECT_THREAD).on_press(move |_: &()| {
+            let tid = sel_driver.0.lock().unwrap().thread_id.clone();
+            ui.chats.selected_thread.set(tid);
+        }))
+        .child(view().label(CL_READ_EDITOR).on_press(move |_: &()| {
+            let reading = files::active_editor(ui).map(|api| Reading {
+                text: api.value(),
+                selection: api.selections(),
+                visible: api.visible_range(),
+                offset: api.scroll_offset().y.0,
+            });
+            read_driver.0.lock().unwrap().editor_reading = reading;
+        }))
+        .child(view().label(CL_READ_TOAST).on_press(move |_: &()| {
+            toast_driver.0.lock().unwrap().toast = ui.toast.get_untracked();
+        }))
+        .child(view().label(CL_DIRECT_OPEN).on_press(move |_: &()| {
+            let (tid, url) = {
+                let d = direct_driver.0.lock().unwrap();
+                (d.thread_id.clone(), d.direct_url.clone())
+            };
+            links::open_chat_link(ui, &tid, &url);
+        }))
+        .child(view().label(CL_SET_DRAWER_AND_TAB).on_press(move |_: &()| {
+            let (drawer_open, tab) = {
+                let d = prep_driver.0.lock().unwrap();
+                (d.target_drawer_open, d.target_workbench_tab)
+            };
+            files::sidebar::open_tab(ui, tab);
+            ui.chats.drawer_open.set(drawer_open);
+        }))
+        .child(view().label(CL_OBSERVE_UI).on_press(move |_: &()| {
+            obs_driver.0.lock().unwrap().ui_state = Some(ChatLinksUiState {
+                drawer_open: ui.chats.drawer_open.get_untracked(),
+                sidebar_open: files::sidebar::is_open(ui),
+                workbench_tab: files::sidebar::active_tab(ui),
+            });
+        }))
+        .child(canban_ui::frame::screen(ui))
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct MobileChatLinksProbeProps {
+    #[prop(default)]
+    snapshot: Prop<Value>,
+    #[prop(default)]
+    messages: Prop<Value>,
+    #[prop(default)]
+    thread_id: Prop<String>,
+    #[prop(default)]
+    now_ms: Prop<u64>,
+    #[prop(default)]
+    seed: Prop<u64>,
+    #[prop(default)]
+    driver: Prop<ChatLinksDriver>,
+}
+
+#[component]
+fn MobileChatLinksProbe(props: MobileChatLinksProbeProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let now = props.now_ms.get_untracked();
+    let ui = Ui::with_clock(move || now);
+    let state = MobileState::new();
+    let snapshot: Snapshot =
+        serde_json::from_value(props.snapshot.get_untracked()).expect("mobile links snapshot");
+    let hosts: Vec<HostSummary> = snapshot.host_summaries.values().cloned().collect();
+    let messages: Vec<ChatMessage> =
+        serde_json::from_value(props.messages.get_untracked()).expect("mobile links messages");
+    let thread_id = props.thread_id.get_untracked();
+    let driver = props.driver.get_untracked();
+
+    let mut runtimes = AcpRuntimesState::fallback_preview();
+    runtimes.loaded = true;
+    batch(|| {
+        ui.runtime_clock.set(now);
+        ui.apply_hosts(hosts);
+        ui.snapshot.set(snapshot);
+        ui.snapshot_ready.set(true);
+        ui.chats.acp_runtimes.set(runtimes);
+        let highwater = messages.iter().map(|m| m.sequence).max().unwrap_or(0);
+        ui.chats.threads.update(|map| {
+            map.insert(
+                thread_id.clone(),
+                ThreadMessagesState {
+                    messages,
+                    loading: false,
+                    initialized: true,
+                    highwater_sequence: highwater,
+                    error: String::new(),
+                },
+            );
+        });
+    });
+
+    let opener_driver = driver.clone();
+    ui.set_external_url_opener(move |url| {
+        opener_driver.0.lock().unwrap().opened_urls.push(url);
+        true
+    });
+
+    let rpc_driver = driver.clone();
+    ui.set_rpc_dispatcher(
+        canban_types::deterministic_id_gen(props.seed.get_untracked()),
+        move |method, params, _| {
+            if method == "workspace.file.read" {
+                rpc_driver.0.lock().unwrap().file_reads.push((
+                    params["host_id"].as_str().unwrap_or_default().to_owned(),
+                    params["directory"].as_str().unwrap_or_default().to_owned(),
+                    params["path"].as_str().unwrap_or_default().to_owned(),
+                ));
+            }
+            async move { Ok(json!({})) }
+        },
+    );
+
+    state.push_chat(thread_id);
+    let direct_driver = driver.clone();
+
+    view()
+        .size_full()
+        .child(
+            view()
+                .absolute()
+                .label(CL_DIRECT_MOBILE_OPEN)
+                .on_press(move |_: &()| {
+                    let url = direct_driver.0.lock().unwrap().direct_url.clone();
+                    links::open_mobile_chat_link(ui, &url);
+                }),
+        )
+        .child(mobile::screen(ui, state))
+}
+
+#[derive(Default)]
+struct ChatLinksMounted {
+    labels: std::collections::HashMap<nsh_core::NodeId, String>,
+    texts: std::collections::HashMap<nsh_core::NodeId, String>,
+    text_links: std::collections::HashMap<
+        nsh_core::NodeId,
+        Vec<(String, nsh_core::NodeId, nsh_core::EventMask)>,
+    >,
+    parent: std::collections::HashMap<nsh_core::NodeId, nsh_core::NodeId>,
+    events: std::collections::HashMap<nsh_core::NodeId, nsh_core::EventMask>,
+}
+
+fn utf16_slice(text: &str, start: u32, end: u32) -> Option<String> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let s = start as usize;
+    let e = end as usize;
+    if s > e || e > units.len() {
+        return None;
+    }
+    String::from_utf16(&units[s..e]).ok()
+}
+
+impl ChatLinksMounted {
+    fn pump(&mut self, core: &mut Core<ApproxTextEngine>, clock: &Clock) {
+        let mut quiet = 0;
+        for _ in 0..64 {
+            clock.advance_to(clock.now() + Duration::from_millis(16));
+            core.run_frame(clock.now());
+            core.run_component_tasks();
+            let Some(batch) = core.commit() else {
+                quiet += 1;
+                if quiet >= 3 && !core.wants_frame() && !core.has_paced_mounts() {
+                    return;
+                }
+                continue;
+            };
+            quiet = 0;
+            for item in batch.items {
+                match item {
+                    nsh_core::MountItem::Insert { child, parent, .. } => {
+                        self.parent.insert(child, parent);
+                    }
+                    nsh_core::MountItem::Remove { id } => {
+                        self.parent.remove(&id);
+                    }
+                    nsh_core::MountItem::Delete { id } => {
+                        self.labels.remove(&id);
+                        self.texts.remove(&id);
+                        self.text_links.remove(&id);
+                        self.parent.remove(&id);
+                        self.events.remove(&id);
+                    }
+                    nsh_core::MountItem::Events { id, events } => {
+                        self.events.insert(id, events);
+                    }
+                    nsh_core::MountItem::ViewProps { id, props } => {
+                        self.labels.remove(&id);
+                        if let Some(label) = &props.accessibility.label {
+                            self.labels.insert(id, label.to_string());
+                        }
+                    }
+                    nsh_core::MountItem::AccessibilityLabel { id, label } => {
+                        self.labels.remove(&id);
+                        if let Some(label) = label {
+                            self.labels.insert(id, label.to_string());
+                        }
+                    }
+                    nsh_core::MountItem::Text { id, text, .. } => {
+                        let links: Vec<_> = text
+                            .links
+                            .iter()
+                            .filter_map(|link| {
+                                utf16_slice(&text.text, link.start, link.end)
+                                    .map(|label| (label, link.node, link.events))
+                            })
+                            .collect();
+                        if links.is_empty() {
+                            self.text_links.remove(&id);
+                        } else {
+                            self.text_links.insert(id, links);
+                        }
+                        self.texts.insert(id, text.text.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn node(&self, label: &str) -> Option<nsh_core::NodeId> {
+        self.labels
+            .iter()
+            .find_map(|(id, found)| (found == label).then_some(*id))
+    }
+
+    fn has_text(&self, text: &str) -> bool {
+        self.texts.values().any(|found| found == text)
+    }
+
+    fn press_label(
+        &mut self,
+        core: &mut Core<ApproxTextEngine>,
+        clock: &Clock,
+        label: &str,
+    ) -> Result<()> {
+        let node = self
+            .node(label)
+            .with_context(|| format!("missing labeled node {label}"))?;
+        ensure!(
+            core.component_event(node, EventKind::Press, &EventPayload::None),
+            "no press handler for {label}"
+        );
+        self.pump(core, clock);
+        Ok(())
+    }
+
+    fn find_pressable_text(&self, text: &str) -> Option<nsh_core::NodeId> {
+        for links in self.text_links.values() {
+            for (label, node, events) in links {
+                if label == text && events.contains(EventKind::Press) {
+                    return Some(*node);
+                }
+            }
+        }
+        for (&id, found) in &self.texts {
+            if found != text {
+                continue;
+            }
+            let mut cur = Some(id);
+            while let Some(nid) = cur {
+                if self
+                    .events
+                    .get(&nid)
+                    .is_some_and(|mask| mask.contains(EventKind::Press))
+                {
+                    return Some(nid);
+                }
+                cur = self.parent.get(&nid).copied();
+            }
+        }
+        None
+    }
+
+    fn press_link_text(
+        &mut self,
+        core: &mut Core<ApproxTextEngine>,
+        clock: &Clock,
+        link_text: &str,
+    ) -> Result<()> {
+        let node = self
+            .find_pressable_text(link_text)
+            .with_context(|| format!("missing pressable link text `{link_text}`"))?;
+        ensure!(
+            core.component_event(node, EventKind::Press, &EventPayload::None),
+            "failed to dispatch Press to link `{link_text}`"
+        );
+        self.pump(core, clock);
+        Ok(())
+    }
+}
+
+fn numbered_file(path: &str, tag: &str) -> WorkspaceFile {
+    let text: String = (1..=30)
+        .map(|i| format!("{tag} line {i:02} content abcdefgh\n"))
+        .collect();
+    WorkspaceFile {
+        path: path.to_owned(),
+        text,
+        revision: format!("rev-{tag}"),
+    }
+}
+
+fn verify_chat_links(now: u64, seed: u64) -> Result<()> {
+    // 0. Pure link parser checks for edge cases & unsafe schemes.
+    ensure!(
+        links::parse_chat_link("https://example.com/a?x=1#y")
+            == ChatLinkTarget::Web("https://example.com/a?x=1#y".into())
+            && links::parse_chat_link("http://localhost:3000/test")
+                == ChatLinkTarget::Web("http://localhost:3000/test".into()),
+        "http/https links must resolve to Web"
+    );
+    ensure!(
+        links::parse_chat_link("file:///srv/my%20file.rs#L10C5")
+            == ChatLinkTarget::File {
+                authority: None,
+                path: "/srv/my file.rs".into(),
+                jump: Some((9, 4)),
+            }
+            && links::parse_chat_link("file://localhost/srv/a.rs#L10-L20")
+                == ChatLinkTarget::File {
+                    authority: None,
+                    path: "/srv/a.rs".into(),
+                    jump: Some((9, 0)),
+                }
+            && links::parse_chat_link("file://remote-box/srv/a.rs:12:3")
+                == ChatLinkTarget::File {
+                    authority: Some("remote-box".into()),
+                    path: "/srv/a.rs".into(),
+                    jump: Some((11, 2)),
+                }
+            && links::parse_chat_link("lib.rs:10:5")
+                == ChatLinkTarget::File {
+                    authority: None,
+                    path: "lib.rs".into(),
+                    jump: Some((9, 4)),
+                }
+            && links::parse_chat_link("README.md:12")
+                == ChatLinkTarget::File {
+                    authority: None,
+                    path: "README.md".into(),
+                    jump: Some((11, 0)),
+                },
+        "file:// and workspace path links must parse authority, decoded path, and 0-based jump"
+    );
+    for blocked in [
+        "javascript:alert(1)",
+        "javascript:1",
+        "javascript:1/2",
+        "data:text/html,<script>alert(1)</script>",
+        "vbscript:msgbox(1)",
+        "mailto:user@example.com",
+        "tel:12345",
+        "ftp://host/file.rs",
+        "file:///tmp/bad%00path.rs",
+        "file:///",
+        "#section-heading",
+        "//example.com/protocol-relative",
+    ] {
+        ensure!(
+            links::parse_chat_link(blocked) == ChatLinkTarget::Ignore,
+            "unsafe or non-file link `{blocked}` must be ignored"
+        );
+    }
+
+    // 1. Build a multi-host Snapshot (local + remote-a + remote-b with IPv6 endpoint).
+    let remote_general_tid = qualify_host_id("remote-a", MAIN_THREAD_ID);
+    let remote_proj_id = qualify_host_id("remote-a", "proj-r");
+    let remote_proj_bot_id = qualify_host_id("remote-a", "proj-bot");
+    let remote_proj_tid = qualify_host_id("remote-a", "thread:bot:proj-bot");
+    let remote_proj_b_id = qualify_host_id("remote-a", "proj-b");
+    let remote_proj_b_bot_id = qualify_host_id("remote-a", "proj-b-bot");
+    let remote_proj_b_tid = qualify_host_id("remote-a", "thread:bot:proj-b-bot");
+    let remote_sub_tid = qualify_host_id("remote-a", "thread:bot:remote-sub");
+    let local_general_tid = MAIN_THREAD_ID.to_owned();
+    let local_only_tid = "thread:bot:local-only".to_owned();
+
+    let mut snap = Snapshot::default();
+    snap.host_summaries.insert(
+        "local".into(),
+        HostSummary {
+            id: "local".into(),
+            name: "This Mac".into(),
+            is_local: true,
+            transport_label: "Local".into(),
+            endpoint_label: "local".into(),
+            ssh_target: None,
+            server_id: None,
+            server_pubkey_fingerprint: None,
+            connection: HostConnectionState::Connected {
+                rtt_ms: 1,
+                api_version: 1,
+                version: "0.1.0".into(),
+                platform: "macos".into(),
+            },
+            active_agents: 0,
+            max_agents: 2,
+            project_count: 0,
+            reconnect_count: 0,
+            last_synced_at: Some(now),
+            pending_mutations: 0,
+            sync_conflicts: 0,
+            next_retry_at: None,
+        },
+    );
+    snap.host_summaries.insert(
+        "remote-a".into(),
+        HostSummary {
+            id: "remote-a".into(),
+            name: "Remote Box".into(),
+            is_local: false,
+            transport_label: "SSH".into(),
+            endpoint_label: "remote-box.ts.net:7443".into(),
+            ssh_target: Some("dev@remote-box.local".into()),
+            server_id: None,
+            server_pubkey_fingerprint: None,
+            connection: HostConnectionState::Connected {
+                rtt_ms: 1,
+                api_version: 1,
+                version: "0.1.0".into(),
+                platform: "macos".into(),
+            },
+            active_agents: 0,
+            max_agents: 2,
+            project_count: 2,
+            reconnect_count: 0,
+            last_synced_at: Some(now),
+            pending_mutations: 0,
+            sync_conflicts: 0,
+            next_retry_at: None,
+        },
+    );
+    snap.host_summaries.insert(
+        "remote-b".into(),
+        HostSummary {
+            id: "remote-b".into(),
+            name: "Other Box".into(),
+            is_local: false,
+            transport_label: "SSH".into(),
+            endpoint_label: "http://[fd7a::2]:7443".into(),
+            ssh_target: Some("dev@other-box".into()),
+            server_id: None,
+            server_pubkey_fingerprint: None,
+            connection: HostConnectionState::Connected {
+                rtt_ms: 1,
+                api_version: 1,
+                version: "0.1.0".into(),
+                platform: "macos".into(),
+            },
+            active_agents: 0,
+            max_agents: 2,
+            project_count: 0,
+            reconnect_count: 0,
+            last_synced_at: Some(now),
+            pending_mutations: 0,
+            sync_conflicts: 0,
+            next_retry_at: None,
+        },
+    );
+
+    let remote_project: Project = serde_json::from_value(json!({
+        "id": remote_proj_id,
+        "name": "Remote Repo",
+        "directory": "/srv/repo",
+        "workflow": canban_types::Workflow::default(),
+        "target_branch": "main",
+        "created_at": now,
+    }))?;
+    let remote_project_b: Project = serde_json::from_value(json!({
+        "id": remote_proj_b_id,
+        "name": "Remote Repo B",
+        "directory": "/srv/repo-b",
+        "workflow": canban_types::Workflow::default(),
+        "target_branch": "main",
+        "created_at": now,
+    }))?;
+    snap.projects.push(remote_project);
+    snap.projects.push(remote_project_b);
+    snap.entity_hosts
+        .insert(remote_proj_id.clone(), "remote-a".into());
+    snap.entity_hosts
+        .insert(remote_proj_b_id.clone(), "remote-a".into());
+
+    let remote_main_bot = Bot {
+        id: qualify_host_id("remote-a", MAIN_BOT_ID),
+        slug: MAIN_BOT_ID.into(),
+        name: "Remote Main".into(),
+        scope: BotScope::Global,
+        scope_id: None,
+        builtin: true,
+        enabled: true,
+        profile_id: "codex".into(),
+        acp_agent: "codex".into(),
+        model: None,
+        mode: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        role_instruction: String::new(),
+        permission_policy: Default::default(),
+        enabled_toolsets: Vec::new(),
+        external_bindings: BTreeMap::new(),
+        created_at: now,
+        updated_at: now,
+    };
+    let remote_proj_bot = Bot {
+        id: remote_proj_bot_id.clone(),
+        slug: "proj-bot".into(),
+        name: "Repo Bot".into(),
+        scope: BotScope::Project,
+        scope_id: Some(remote_proj_id.clone()),
+        builtin: false,
+        enabled: true,
+        profile_id: "codex".into(),
+        acp_agent: "codex".into(),
+        model: None,
+        mode: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        role_instruction: String::new(),
+        permission_policy: Default::default(),
+        enabled_toolsets: Vec::new(),
+        external_bindings: BTreeMap::new(),
+        created_at: now,
+        updated_at: now,
+    };
+    let remote_proj_b_bot = Bot {
+        id: remote_proj_b_bot_id.clone(),
+        slug: "proj-b-bot".into(),
+        name: "Repo B Bot".into(),
+        scope: BotScope::Project,
+        scope_id: Some(remote_proj_b_id.clone()),
+        builtin: false,
+        enabled: true,
+        profile_id: "codex".into(),
+        acp_agent: "codex".into(),
+        model: None,
+        mode: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        role_instruction: String::new(),
+        permission_policy: Default::default(),
+        enabled_toolsets: Vec::new(),
+        external_bindings: BTreeMap::new(),
+        created_at: now,
+        updated_at: now,
+    };
+    let local_main_bot = Bot {
+        id: MAIN_BOT_ID.into(),
+        slug: MAIN_BOT_ID.into(),
+        name: "Local Main".into(),
+        scope: BotScope::Global,
+        scope_id: None,
+        builtin: true,
+        enabled: true,
+        profile_id: "codex".into(),
+        acp_agent: "codex".into(),
+        model: None,
+        mode: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        role_instruction: String::new(),
+        permission_policy: Default::default(),
+        enabled_toolsets: Vec::new(),
+        external_bindings: BTreeMap::new(),
+        created_at: now,
+        updated_at: now,
+    };
+    snap.bots.push(remote_main_bot.clone());
+    snap.bots.push(remote_proj_bot.clone());
+    snap.bots.push(remote_proj_b_bot.clone());
+    snap.bots.push(local_main_bot.clone());
+    snap.entity_hosts
+        .insert(remote_main_bot.id.clone(), "remote-a".into());
+    snap.entity_hosts
+        .insert(remote_proj_bot.id.clone(), "remote-a".into());
+    snap.entity_hosts
+        .insert(remote_proj_b_bot.id.clone(), "remote-a".into());
+    snap.entity_hosts
+        .insert(local_main_bot.id.clone(), "local".into());
+
+    let make_thread =
+        |id: &str, bot_id: &str, scope_id: Option<String>, title: &str| ChatThreadSummary {
+            id: id.to_owned(),
+            owner: ThreadOwner::Bot {
+                bot_id: bot_id.to_owned(),
+            },
+            scope_id,
+            bot_id: Some(bot_id.to_owned()),
+            title: title.to_owned(),
+            acp_agent: Some("codex".into()),
+            acp_model: None,
+            reasoning_effort: None,
+            orchestrator: None,
+            pinned: false,
+            last_message_at: now,
+            last_sequence: 1,
+            last_read_sequence: 1,
+            unread_count: 0,
+            last_preview: None,
+            active_acp_state: None,
+            archived: false,
+            external_channel: None,
+            created_at: now,
+        };
+    snap.chat_threads.push(make_thread(
+        &remote_general_tid,
+        &remote_main_bot.id,
+        None,
+        "Remote Main",
+    ));
+    snap.chat_threads.push(make_thread(
+        &remote_proj_tid,
+        &remote_proj_bot.id,
+        Some(remote_proj_id.clone()),
+        "Repo Bot",
+    ));
+    snap.chat_threads.push(make_thread(
+        &remote_proj_b_tid,
+        &remote_proj_b_bot.id,
+        Some(remote_proj_b_id.clone()),
+        "Repo B Bot",
+    ));
+    snap.chat_threads.push(make_thread(
+        &remote_sub_tid,
+        &remote_main_bot.id,
+        None,
+        "Remote Subagent",
+    ));
+    snap.chat_threads.push(make_thread(
+        &local_general_tid,
+        &local_main_bot.id,
+        None,
+        "Local Main",
+    ));
+    snap.chat_threads.push(make_thread(
+        &local_only_tid,
+        &local_main_bot.id,
+        None,
+        "Local Only",
+    ));
+    snap.entity_hosts
+        .insert(remote_general_tid.clone(), "remote-a".into());
+    snap.entity_hosts
+        .insert(remote_proj_tid.clone(), "remote-a".into());
+    snap.entity_hosts
+        .insert(remote_proj_b_tid.clone(), "remote-a".into());
+    snap.entity_hosts
+        .insert(remote_sub_tid.clone(), "remote-a".into());
+    snap.entity_hosts
+        .insert(local_general_tid.clone(), "local".into());
+    snap.entity_hosts
+        .insert(local_only_tid.clone(), "local".into());
+
+    // Attach an ACP session with a custom worktree cwd to `remote_sub_tid`.
+    let remote_sub_acp_id = qualify_host_id("remote-a", "acp-sub-1");
+    snap.acp_sessions.push(AcpSessionRecord {
+        id: remote_sub_acp_id.clone(),
+        thread_id: remote_sub_tid.clone(),
+        profile_id: "codex".into(),
+        backend_kind: "acp".into(),
+        provider_session_id: None,
+        cwd: "/srv/sub-worktree".into(),
+        state: AcpSessionState::Idle,
+        owner: ThreadOwner::Bot {
+            bot_id: remote_main_bot.id.clone(),
+        },
+        generation: 1,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    });
+    snap.entity_hosts
+        .insert(remote_sub_acp_id, "remote-a".into());
+
+    let remote_general_msg = ChatMessage {
+        id: "msg-rg-1".into(),
+        thread_id: remote_general_tid.clone(),
+        sequence: 1,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: remote_main_bot.id.clone(),
+        profile_id: None,
+        external_sender: None,
+        status: ChatMessageStatus::Completed,
+        parts: vec![
+            ChatContentPart::Text {
+                text: [
+                    "See [Remote Docs](https://example.com/docs?q=1#top),",
+                    "[Percent Note](file:///srv/remote/my%20notes.rs#L10C5),",
+                    "[Percent Note Again](file:///srv/remote/my%20notes.rs#L22C3),",
+                    "[Remote Host File](file://remote-box/srv/remote/host.rs#L15-L20),",
+                    "[Remote Internal Host](file://ubuntu-internal-01/srv/remote/internal.rs#L4),",
+                    "[Localhost Alias](file://localhost/srv/remote/colon.rs:12:3),",
+                    "[Wrong Host](file://other-box/srv/secret.rs),",
+                    "[Wrong IPv6 Host](file://[fd7a::2]/srv/secret.rs),",
+                    "[Local Hostname On Remote](file://dev-macbook/Users/a/local.rs),",
+                    "[Local Anchor](#heading).",
+                ]
+                .join(" "),
+            },
+            ChatContentPart::RichEmbed(RichEmbed {
+                kind: "task_outcome".into(),
+                title: "Completed".into(),
+                subtitle: None,
+                status: None,
+                resource_ref: None,
+                fields: Vec::new(),
+                payload: json!({
+                    "outcome": "completed",
+                    "summary": "Check [Outcome Web](https://example.com/outcome) and [Outcome File](file:///srv/remote/outcome.rs#L6).",
+                }),
+            }),
+            ChatContentPart::Subagent {
+                id: "sub-1".into(),
+                role: "Investigator".into(),
+                model: None,
+                status: "done".into(),
+                task: "Inspect remote files".into(),
+                latest_activity: None,
+                steps: Vec::new(),
+                summary: Some("Found [Subagent File](file:///srv/remote/sub.rs#L7C2).".into()),
+                error: None,
+                started_at: Some(now.saturating_sub(1000)),
+                finished_at: Some(now),
+                target_thread_id: None,
+            },
+            ChatContentPart::Subagent {
+                id: "sub-remote".into(),
+                role: "Remote Worker".into(),
+                model: None,
+                status: "done".into(),
+                task: "Inspect remote sub-worktree".into(),
+                latest_activity: None,
+                steps: Vec::new(),
+                summary: Some("Check [Sub Relative](mod.rs#L5).".into()),
+                error: None,
+                started_at: Some(now.saturating_sub(1000)),
+                finished_at: Some(now),
+                // Unqualified remote subagent thread id: must qualify onto `remote-a`.
+                target_thread_id: Some("thread:bot:remote-sub".into()),
+            },
+            ChatContentPart::Subagent {
+                id: "sub-escape".into(),
+                role: "Escape Attempt".into(),
+                model: None,
+                status: "done".into(),
+                task: "Attempt cross-host local thread collision".into(),
+                latest_activity: None,
+                steps: Vec::new(),
+                summary: Some("Read [Sub Escape](file:///etc/hosts#L2).".into()),
+                error: None,
+                started_at: Some(now.saturating_sub(1000)),
+                finished_at: Some(now),
+                // Collides with local thread `thread:bot:local-only`; MUST NOT escape to `"local"`.
+                target_thread_id: Some(local_only_tid.clone()),
+            },
+            ChatContentPart::Subagent {
+                id: "sub-local-prefix".into(),
+                role: "Local Prefix Attempt".into(),
+                model: None,
+                status: "done".into(),
+                task: "Attempt explicit local host prefix".into(),
+                latest_activity: None,
+                steps: Vec::new(),
+                summary: Some("Read [Sub Explicit Local](file:///etc/hosts#L3).".into()),
+                error: None,
+                started_at: Some(now.saturating_sub(1000)),
+                finished_at: Some(now),
+                target_thread_id: Some(format!("local::{MAIN_THREAD_ID}")),
+            },
+        ],
+        client_request_key: None,
+        created_at: now,
+        updated_at: now,
+    };
+
+    let remote_proj_msg = ChatMessage {
+        id: "msg-rp-1".into(),
+        thread_id: remote_proj_tid.clone(),
+        sequence: 1,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: remote_proj_bot.id.clone(),
+        profile_id: None,
+        external_sender: None,
+        status: ChatMessageStatus::Completed,
+        parts: vec![ChatContentPart::Text {
+            text: "Inspect [Workspace Relative](src/lib.rs#L8), [Outside Project](file:///tmp/outside.log#L4), and [Stale Delayed](file:///tmp/stale.log#L4)."
+                .into(),
+        }],
+        client_request_key: None,
+        created_at: now,
+        updated_at: now,
+    };
+
+    let remote_proj_b_msg = ChatMessage {
+        id: "msg-rpb-1".into(),
+        thread_id: remote_proj_b_tid.clone(),
+        sequence: 1,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: remote_proj_b_bot.id.clone(),
+        profile_id: None,
+        external_sender: None,
+        status: ChatMessageStatus::Completed,
+        parts: vec![ChatContentPart::Text {
+            text: "Inspect [Repo B File](src/b.rs#L2).".into(),
+        }],
+        client_request_key: None,
+        created_at: now,
+        updated_at: now,
+    };
+
+    let local_general_msg = ChatMessage {
+        id: "msg-lg-1".into(),
+        thread_id: local_general_tid.clone(),
+        sequence: 1,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: local_main_bot.id.clone(),
+        profile_id: None,
+        external_sender: None,
+        status: ChatMessageStatus::Completed,
+        parts: vec![ChatContentPart::Text {
+            text: "Reject [Foreign Host On Local](file://unknown-foreign-host/etc/hosts), [Remote Known On Local](file://remote-box/srv/remote/host.rs), [Remote IPv6 On Local](file://[fd7a::2]/srv/secret.rs), and accept [Own Local Hostname](file://dev-macbook/Users/a/local.rs#L3)."
+                .into(),
+        }],
+        client_request_key: None,
+        created_at: now,
+        updated_at: now,
+    };
+
+    let mut messages_by_thread = BTreeMap::new();
+    messages_by_thread.insert(remote_general_tid.clone(), vec![remote_general_msg]);
+    messages_by_thread.insert(remote_proj_tid.clone(), vec![remote_proj_msg]);
+    messages_by_thread.insert(remote_proj_b_tid.clone(), vec![remote_proj_b_msg]);
+    messages_by_thread.insert(local_general_tid.clone(), vec![local_general_msg]);
+
+    let driver = ChatLinksDriver::default();
+    {
+        let mut d = driver.0.lock().unwrap();
+        for (path, tag) in [
+            ("/srv/remote/my notes.rs", "notes"),
+            ("/srv/remote/host.rs", "host"),
+            ("/srv/remote/internal.rs", "internal"),
+            ("/srv/remote/colon.rs", "colon"),
+            ("/srv/remote/outcome.rs", "outcome"),
+            ("/srv/remote/sub.rs", "sub"),
+            ("/srv/sub-worktree/mod.rs", "submod"),
+            ("/etc/hosts", "remoteetc"),
+            ("/srv/repo/src/lib.rs", "repolib"),
+            ("/tmp/outside.log", "outside"),
+            ("/tmp/stale.log", "stale"),
+            ("/srv/repo-b/src/b.rs", "repob"),
+        ] {
+            d.files
+                .insert(("remote-a".into(), path.into()), numbered_file(path, tag));
+        }
+        d.files.insert(
+            ("local".into(), "/Users/a/local.rs".into()),
+            numbered_file("/Users/a/local.rs", "localfile"),
+        );
+    }
+
+    let expanded_keys = vec![
+        "msg-rg-1:subagent:2:sub-1".to_owned(),
+        "msg-rg-1:subagent:3:sub-remote".to_owned(),
+        "msg-rg-1:subagent:4:sub-escape".to_owned(),
+        "msg-rg-1:subagent:5:sub-local-prefix".to_owned(),
+    ];
+    let snapshot_val = serde_json::to_value(&snap)?;
+    let messages_val = serde_json::to_value(&messages_by_thread)?;
+    let expanded_val = serde_json::to_value(&expanded_keys)?;
+
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now));
+    let mut core = Core::new(ApproxTextEngine, size(px(1280.), px(1400.)));
+    core.set_content_culling(false);
+    core.set_environment(nsh_core::element::Environment {
+        os: nsh_core::platform::Os::MacOs,
+        ..Default::default()
+    });
+    core.set_components(nsh_base::registry());
+    {
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        let capture = driver.clone();
+        let init_tid = remote_general_tid.clone();
+        core.mount_root(&Root::new::<DesktopChatLinksProbe>(move || {
+            DesktopChatLinksProbeProps {
+                snapshot: snapshot_val.clone().into(),
+                messages_by_thread: messages_val.clone().into(),
+                initial_thread: init_tid.clone().into(),
+                expanded_keys: expanded_val.clone().into(),
+                now_ms: now.into(),
+                seed: seed.into(),
+                driver: capture.clone().into(),
+            }
+        }));
+    }
+    let mut mounted = ChatLinksMounted::default();
+    {
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        mounted.pump(&mut core, &clock);
+    }
+
+    let read_editor_until = |mounted: &mut ChatLinksMounted,
+                             core: &mut Core<ApproxTextEngine>,
+                             expected_tag: &str,
+                             expected_pos: EditorPosition|
+     -> Result<Reading> {
+        let target = [EditorSelection::caret(expected_pos)];
+        let mut last = None;
+        for _ in 0..10 {
+            {
+                let _time = clock.enter();
+                let _rt = runtime.enter();
+                mounted.press_label(core, &clock, CL_READ_EDITOR)?;
+            }
+            let reading = driver.0.lock().unwrap().editor_reading.take();
+            if let Some(ref r) = reading
+                && r.text.contains(expected_tag)
+                && r.selection == target
+            {
+                return Ok(r.clone());
+            }
+            last = reading;
+        }
+        anyhow::bail!("editor did not display `{expected_tag}` at {expected_pos:?}; last={last:?}")
+    };
+
+    // 1a. Remote General thread: https:// opens browser without calling workspace.file.read.
+    {
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        mounted.press_link_text(&mut core, &clock, "Remote Docs")?;
+    }
+    {
+        let d = driver.0.lock().unwrap();
+        ensure!(
+            d.opened_urls == ["https://example.com/docs?q=1#top"] && d.file_reads.is_empty(),
+            "https:// link in Desktop Chat must invoke browser opener only: urls={:?}, reads={:?}",
+            d.opened_urls,
+            d.file_reads
+        );
+    }
+
+    // 1b. Remote General thread (WorkbenchProjectContext::Unselected): file:// with %20 & #L10C5
+    //     routes workspace.file.read to remote-a, displays the tab & editor (not Projects picker),
+    //     and jumps to (9, 4).
+    {
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        mounted.press_link_text(&mut core, &clock, "Percent Note")?;
+    }
+    ensure!(
+        mounted.node("Close Workbench").is_some()
+            && mounted.node("Source file").is_some()
+            && mounted.node("Close my notes.rs").is_some()
+            && mounted.has_text("my notes.rs"),
+        "clicking file:// in an unscoped General remote chat must show the opened file in Workbench Files (close_wb={}, source={}, close_tab={}, has_name={}, reads={:?}, all_texts={:?})",
+        mounted.node("Close Workbench").is_some(),
+        mounted.node("Source file").is_some(),
+        mounted.node("Close my notes.rs").is_some(),
+        mounted.has_text("my notes.rs"),
+        driver.0.lock().unwrap().file_reads,
+        mounted.texts.values().collect::<Vec<_>>()
+    );
+    read_editor_until(
+        &mut mounted,
+        &mut core,
+        "notes line 10",
+        EditorPosition::new(9, 4),
+    )?;
+    {
+        let d = driver.0.lock().unwrap();
+        ensure!(
+            d.opened_urls.len() == 1
+                && d.file_reads.last()
+                    == Some(&(
+                        "remote-a".into(),
+                        String::new(),
+                        "/srv/remote/my notes.rs".into()
+                    )),
+            "file:// link must route to remote-a with decoded path and never open browser: {:?}",
+            d.file_reads
+        );
+    }
+
+    // 1b-ii. Bot Drawer mutual exclusion, Workbench tab switching (Diff -> Files), and re-clicking
+    //        an already-open file at a different line/column updates jump position cleanly.
+    {
+        {
+            let mut d = driver.0.lock().unwrap();
+            d.target_drawer_open = true;
+            d.target_workbench_tab = WorkbenchTab::Diff;
+        }
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        mounted.press_label(&mut core, &clock, CL_SET_DRAWER_AND_TAB)?;
+        mounted.press_link_text(&mut core, &clock, "Percent Note Again")?;
+        mounted.press_label(&mut core, &clock, CL_OBSERVE_UI)?;
+    }
+    {
+        let obs = driver
+            .0
+            .lock()
+            .unwrap()
+            .ui_state
+            .take()
+            .context("missing ui_state observation")?;
+        ensure!(
+            !obs.drawer_open && obs.sidebar_open && obs.workbench_tab == WorkbenchTab::Files,
+            "clicking a file link must close Bot Drawer and switch Workbench from Diff to Files: {obs:?}"
+        );
+    }
+    read_editor_until(
+        &mut mounted,
+        &mut core,
+        "notes line 22",
+        EditorPosition::new(21, 2),
+    )?;
+
+    // 1c. Remote host's own hostname (`file://remote-box/...#L15-L20`) is accepted.
+    {
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        mounted.press_link_text(&mut core, &clock, "Remote Host File")?;
+    }
+    read_editor_until(
+        &mut mounted,
+        &mut core,
+        "host line 15",
+        EditorPosition::new(14, 0),
+    )?;
+    ensure!(
+        driver.0.lock().unwrap().file_reads.last()
+            == Some(&(
+                "remote-a".into(),
+                String::new(),
+                "/srv/remote/host.rs".into()
+            )),
+        "remote hostname authority must route to remote-a"
+    );
+
+    // 1d. Unrecognized internal hostname on a remote session is NOT spuriously rejected.
+    {
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        mounted.press_link_text(&mut core, &clock, "Remote Internal Host")?;
+    }
+    read_editor_until(
+        &mut mounted,
+        &mut core,
+        "internal line 04",
+        EditorPosition::new(3, 0),
+    )?;
+
+    // 1e. `file://localhost/...:12:3` on remote session resolves on remote-a with line/col jump.
+    {
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        mounted.press_link_text(&mut core, &clock, "Localhost Alias")?;
+    }
+    read_editor_until(
+        &mut mounted,
+        &mut core,
+        "colon line 12",
+        EditorPosition::new(11, 2),
+    )?;
+
+    // 1f. Authority pointing to another known host (`other-box` = `remote-b`), IPv6 endpoint
+    //     (`[fd7a::2]` = `remote-b`), or the local machine's hostname (`dev-macbook`) is rejected.
+    let reads_before = driver.0.lock().unwrap().file_reads.len();
+    let urls_before = driver.0.lock().unwrap().opened_urls.len();
+    for bad_remote_link in ["Wrong Host", "Wrong IPv6 Host", "Local Hostname On Remote"] {
+        {
+            let _time = clock.enter();
+            let _rt = runtime.enter();
+            mounted.press_link_text(&mut core, &clock, bad_remote_link)?;
+            mounted.press_label(&mut core, &clock, CL_READ_TOAST)?;
+        }
+        let d = driver.0.lock().unwrap();
+        ensure!(
+            d.file_reads.len() == reads_before
+                && d.opened_urls.len() == urls_before
+                && d.toast == "File link points to another machine",
+            "remote session must reject `{bad_remote_link}` without RPC or browser open: toast={:?}",
+            d.toast
+        );
+    }
+
+    // 1g. Document anchor and unsafe schemes do nothing (no RPC, no browser open).
+    {
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        mounted.press_link_text(&mut core, &clock, "Local Anchor")?;
+        for unsafe_url in ["javascript:alert(1)", "data:text/html,hi", "file:///"] {
+            {
+                let mut d = driver.0.lock().unwrap();
+                d.thread_id = remote_general_tid.clone();
+                d.direct_url = unsafe_url.into();
+            }
+            mounted.press_label(&mut core, &clock, CL_DIRECT_OPEN)?;
+        }
+    }
+    {
+        let d = driver.0.lock().unwrap();
+        ensure!(
+            d.file_reads.len() == reads_before && d.opened_urls.len() == urls_before,
+            "unsafe schemes and anchors must never trigger file read or browser open"
+        );
+    }
+
+    // 1h. Outcome report summary & Subagent summary links (including host-affinity isolation).
+    {
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        mounted.press_link_text(&mut core, &clock, "Outcome Web")?;
+    }
+    ensure!(
+        driver
+            .0
+            .lock()
+            .unwrap()
+            .opened_urls
+            .last()
+            .map(String::as_str)
+            == Some("https://example.com/outcome"),
+        "outcome report summary web link must open browser"
+    );
+    {
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        mounted.press_link_text(&mut core, &clock, "Outcome File")?;
+    }
+    read_editor_until(
+        &mut mounted,
+        &mut core,
+        "outcome line 06",
+        EditorPosition::new(5, 0),
+    )?;
+    {
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        mounted.press_link_text(&mut core, &clock, "Subagent File")?;
+    }
+    read_editor_until(
+        &mut mounted,
+        &mut core,
+        "sub line 07",
+        EditorPosition::new(6, 1),
+    )?;
+
+    // Unqualified remote `Subagent.target_thread_id` qualifies onto `remote-a` and uses its cwd.
+    {
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        mounted.press_link_text(&mut core, &clock, "Sub Relative")?;
+    }
+    read_editor_until(
+        &mut mounted,
+        &mut core,
+        "submod line 05",
+        EditorPosition::new(4, 0),
+    )?;
+    ensure!(
+        driver.0.lock().unwrap().file_reads.last()
+            == Some(&(
+                "remote-a".into(),
+                "/srv/sub-worktree".into(),
+                "mod.rs".into()
+            )),
+        "remote subagent target_thread_id must qualify onto parent remote host and use its cwd"
+    );
+
+    // Colliding local `target_thread_id` and explicit `local::` prefix MUST stay on `remote-a`.
+    for (link_label, expected_line) in [("Sub Escape", 1_u32), ("Sub Explicit Local", 2_u32)] {
+        {
+            let _time = clock.enter();
+            let _rt = runtime.enter();
+            mounted.press_link_text(&mut core, &clock, link_label)?;
+        }
+        read_editor_until(
+            &mut mounted,
+            &mut core,
+            "remoteetc line",
+            EditorPosition::new(expected_line, 0),
+        )?;
+        ensure!(
+            driver.0.lock().unwrap().file_reads.last()
+                == Some(&("remote-a".into(), String::new(), "/etc/hosts".into())),
+            "remote subagent `{link_label}` must never escape to local host: {:?}",
+            driver.0.lock().unwrap().file_reads.last()
+        );
+    }
+
+    // 2. Remote Project-scoped thread: relative path uses project directory, and out-of-project
+    //    `file:///tmp/outside.log` still displays its tab and editor in Workbench Files.
+    {
+        driver.0.lock().unwrap().thread_id = remote_proj_tid.clone();
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        mounted.press_label(&mut core, &clock, CL_SELECT_THREAD)?;
+        mounted.press_link_text(&mut core, &clock, "Workspace Relative")?;
+    }
+    read_editor_until(
+        &mut mounted,
+        &mut core,
+        "repolib line 08",
+        EditorPosition::new(7, 0),
+    )?;
+    ensure!(
+        driver.0.lock().unwrap().file_reads.last()
+            == Some(&("remote-a".into(), "/srv/repo".into(), "src/lib.rs".into())),
+        "relative markdown file link must pass thread project directory to workspace.file.read"
+    );
+    {
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        mounted.press_link_text(&mut core, &clock, "Outside Project")?;
+    }
+    read_editor_until(
+        &mut mounted,
+        &mut core,
+        "outside line 04",
+        EditorPosition::new(3, 0),
+    )?;
+    ensure!(
+        mounted.has_text("outside.log") && mounted.node("Source file").is_some(),
+        "out-of-project file link must display its tab and editor in Workbench Files"
+    );
+
+    // 2b. Stale in-flight `workspace.file.read` interrupted by switching Chat threads must be
+    //     dropped on completion without opening or pinning the stale file into the new project.
+    {
+        driver.0.lock().unwrap().hold_read = true;
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        mounted.press_link_text(&mut core, &clock, "Stale Delayed")?;
+    }
+    let release_stale = driver
+        .0
+        .lock()
+        .unwrap()
+        .release_read
+        .take()
+        .context("delayed stale file read did not start")?;
+    {
+        driver.0.lock().unwrap().thread_id = remote_proj_b_tid.clone();
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        mounted.press_label(&mut core, &clock, CL_SELECT_THREAD)?;
+        let _ = release_stale.send(());
+        mounted.pump(&mut core, &clock);
+    }
+    ensure!(
+        mounted.node("Close stale.log").is_none() && !mounted.has_text("stale.log"),
+        "stale in-flight file read from previous chat thread must not open or pin into new project"
+    );
+    // Open a legitimate file in Project B and confirm `stale.log` never leaked into its tabs.
+    {
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        mounted.press_link_text(&mut core, &clock, "Repo B File")?;
+    }
+    read_editor_until(
+        &mut mounted,
+        &mut core,
+        "repob line 02",
+        EditorPosition::new(1, 0),
+    )?;
+    ensure!(
+        mounted.node("Close b.rs").is_some()
+            && mounted.node("Close stale.log").is_none()
+            && mounted.node("Close outside.log").is_none(),
+        "Project B must show its own tab and never leak Project A or stale pinned tabs"
+    );
+
+    // 3. Local session rejects foreign host, remote known host, and remote IPv6 authorities,
+    //    and accepts its own injected local hostname.
+    {
+        driver.0.lock().unwrap().thread_id = local_general_tid.clone();
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        mounted.press_label(&mut core, &clock, CL_SELECT_THREAD)?;
+    }
+    let reads_before_local = driver.0.lock().unwrap().file_reads.len();
+    let urls_before_local = driver.0.lock().unwrap().opened_urls.len();
+    for bad_local_link in [
+        "Foreign Host On Local",
+        "Remote Known On Local",
+        "Remote IPv6 On Local",
+    ] {
+        {
+            let _time = clock.enter();
+            let _rt = runtime.enter();
+            mounted.press_link_text(&mut core, &clock, bad_local_link)?;
+            mounted.press_label(&mut core, &clock, CL_READ_TOAST)?;
+        }
+        let d = driver.0.lock().unwrap();
+        ensure!(
+            d.file_reads.len() == reads_before_local
+                && d.opened_urls.len() == urls_before_local
+                && d.toast == "File link points to another machine",
+            "local session must reject `{bad_local_link}` authority"
+        );
+    }
+    {
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        mounted.press_link_text(&mut core, &clock, "Own Local Hostname")?;
+    }
+    read_editor_until(
+        &mut mounted,
+        &mut core,
+        "localfile line 03",
+        EditorPosition::new(2, 0),
+    )?;
+    ensure!(
+        driver.0.lock().unwrap().file_reads.last()
+            == Some(&("local".into(), String::new(), "/Users/a/local.rs".into())),
+        "local session must accept its own local hostname"
+    );
+
+    // 4. Mobile / WebUI Chat (`render_mobile_markdown`): https:// opens browser; file:// &
+    //    unsafe schemes never invoke browser opener or workspace.file.read.
+    let mobile_driver = ChatLinksDriver::default();
+    let mobile_msg = ChatMessage {
+        id: "msg-mob-1".into(),
+        thread_id: remote_general_tid.clone(),
+        sequence: 1,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: remote_main_bot.id,
+        profile_id: None,
+        external_sender: None,
+        status: ChatMessageStatus::Completed,
+        parts: vec![ChatContentPart::Text {
+            text: "Tap [Mobile Web](https://example.com/mobile) or [Mobile File](file:///srv/remote/host.rs)."
+                .into(),
+        }],
+        client_request_key: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let mobile_snap_val = serde_json::to_value(&snap)?;
+    let mobile_msgs_val = serde_json::to_value(vec![mobile_msg])?;
+    let mut mobile_core = Core::new(ApproxTextEngine, size(px(412.), px(844.)));
+    mobile_core.set_content_culling(false);
+    mobile_core.set_environment(nsh_core::element::Environment {
+        os: nsh_core::platform::Os::Ios,
+        ..Default::default()
+    });
+    mobile_core.set_components(nsh_base::registry());
+    {
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        let capture = mobile_driver.clone();
+        let tid = remote_general_tid;
+        mobile_core.mount_root(&Root::new::<MobileChatLinksProbe>(move || {
+            MobileChatLinksProbeProps {
+                snapshot: mobile_snap_val.clone().into(),
+                messages: mobile_msgs_val.clone().into(),
+                thread_id: tid.clone().into(),
+                now_ms: now.into(),
+                seed: seed.into(),
+                driver: capture.clone().into(),
+            }
+        }));
+    }
+    let mut mobile_mounted = ChatLinksMounted::default();
+    {
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        mobile_mounted.pump(&mut mobile_core, &clock);
+        mobile_mounted.press_link_text(&mut mobile_core, &clock, "Mobile Web")?;
+        mobile_mounted.press_link_text(&mut mobile_core, &clock, "Mobile File")?;
+        for blocked in [
+            "file:///srv/remote/host.rs",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+        ] {
+            mobile_driver.0.lock().unwrap().direct_url = blocked.into();
+            mobile_mounted.press_label(&mut mobile_core, &clock, CL_DIRECT_MOBILE_OPEN)?;
+        }
+    }
+    {
+        let d = mobile_driver.0.lock().unwrap();
+        ensure!(
+            d.opened_urls == ["https://example.com/mobile"] && d.file_reads.is_empty(),
+            "mobile chat markdown must open https:// in browser and never pass file:// or unsafe schemes: urls={:?}, reads={:?}",
+            d.opened_urls,
+            d.file_reads
+        );
+    }
 
     Ok(())
 }

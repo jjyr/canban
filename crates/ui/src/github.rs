@@ -53,17 +53,11 @@ pub fn open_url(ui: Ui, url: String) {
         ui.operation_error.set("Invalid GitHub URL".into());
         return;
     }
-    if !crate::backend::is_connected() {
+    if !ui.has_external_url_opener() && !crate::backend::is_connected() {
         ui.notify(format!("Fixture: opens {url}"));
         return;
     }
-    ui.spawn(async move {
-        let result = blocking(move || crate::platform::open_external(&url)).await;
-        if !matches!(result, Ok(Ok(()))) {
-            ui.operation_error
-                .set("Could not open GitHub in the browser".into());
-        }
-    });
+    ui.open_external_url_with_error(url, "Could not open GitHub in the browser");
 }
 
 /// Resolves the browser jump URL for a GitHub comment, inline PR thread comment, or review.

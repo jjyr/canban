@@ -2589,6 +2589,24 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
         }))
 }
 
+pub(super) fn active_project_file_scope_untracked(ui: Ui) -> Option<ProjectFileScope> {
+    let pid = resolved_project_id_untracked(ui)?;
+    let selected_wt = active_worktree_for_project_untracked(ui, &pid);
+    ui.snapshot.with_untracked(|s| {
+        s.projects.iter().find(|p| p.id == pid).map(|p| {
+            let dir = selected_wt
+                .as_ref()
+                .map(|wt| wt.worktree_path.clone())
+                .unwrap_or_else(|| p.directory.clone());
+            ProjectFileScope {
+                project_id: pid.clone(),
+                host: s.project_host(&p.id).to_owned(),
+                directory: dir,
+            }
+        })
+    })
+}
+
 fn workbench_files(ui: Ui) -> impl IntoElement {
     let resolved_target = computed(move || {
         let pid = match resolve_workbench_project(ui) {
@@ -2603,10 +2621,28 @@ fn workbench_files(ui: Ui) -> impl IntoElement {
                     .as_ref()
                     .map(|wt| wt.worktree_path.clone())
                     .unwrap_or_else(|| p.directory.clone());
-                (s.project_host(&p.id).to_owned(), dir)
+                ProjectFileScope {
+                    project_id: pid.clone(),
+                    host: s.project_host(&p.id).to_owned(),
+                    directory: dir,
+                }
             })
         });
         Some((pid, project_filter))
+    });
+
+    // `None` => show project picker (unselected project context and no open files).
+    // `Some(filter)` => show Files chrome + editor (`filter = None` for unscoped threads).
+    let view_filter = computed(move || match resolved_target.get() {
+        Some((_pid, project_filter)) => Some(project_filter),
+        None => {
+            let has_open_files = ui.files.tabs.with(|tabs| {
+                ui.files
+                    .docs
+                    .with(|docs| tabs.iter().any(|k| docs.contains_key(k)))
+            });
+            has_open_files.then_some(None)
+        }
     });
 
     view()
@@ -2614,17 +2650,21 @@ fn workbench_files(ui: Ui) -> impl IntoElement {
         .min_w(px(0.))
         .min_h(px(0.))
         .flex_col()
-        .child(dynamic(move || match resolved_target.get() {
+        .child(dynamic(move || match view_filter.get() {
             None => untracked(|| workbench_project_picker(ui).into_element()),
-            Some((_pid, project_filter)) => untracked(|| {
+            Some(project_filter) => untracked(|| {
                 let filter_for_tabs = project_filter.clone();
                 let has_open_tabs = computed(move || {
                     let all_keys = ui.files.tabs.get();
-                    if let Some((ref host, ref dir)) = filter_for_tabs {
-                        ui.files.docs.with(|docs| {
-                            all_keys.iter().any(|k| {
-                                docs.get(k)
-                                    .is_some_and(|doc| doc_matches_project(k, doc, host, dir))
+                    if let Some(ref scope) = filter_for_tabs {
+                        ui.files.pinned_in_project.with(|pinned| {
+                            let extra = pinned.get(&scope.project_id);
+                            ui.files.docs.with(|docs| {
+                                all_keys.iter().any(|k| {
+                                    docs.get(k).is_some_and(|doc| {
+                                        doc_visible_in_scope(k, doc, scope, extra)
+                                    })
+                                })
                             })
                         })
                     } else {

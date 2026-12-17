@@ -2106,7 +2106,11 @@ fn render_diff_line_row(
             let content = if is_editing {
                 remote_pr_comment_editor(ui, cid, ctx.pr_target.clone()).into_element()
             } else {
-                canban_ui_kit::markdown::reader(move || body_txt.clone()).into_element()
+                canban_ui_kit::markdown::reader(move || body_txt.clone())
+                    .on_link_press(move |e: &nsh_base::TextViewLinkPressEvent| {
+                        crate::links::open(ui, &e.url)
+                    })
+                    .into_element()
             };
             rows = rows.child(comment_card.child(content));
         }
@@ -2241,7 +2245,11 @@ fn render_pending_comment_card_with_jump(
                 )
                 .child(actions),
         )
-        .child(canban_ui_kit::markdown::reader(move || body_txt.clone()))
+        .child(
+            canban_ui_kit::markdown::reader(move || body_txt.clone()).on_link_press(
+                move |e: &nsh_base::TextViewLinkPressEvent| crate::links::open(ui, &e.url),
+            ),
+        )
 }
 
 fn inline_composer_box(ui: Ui, target: LineTarget) -> View {

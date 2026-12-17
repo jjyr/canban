@@ -1968,6 +1968,7 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                                         && is_grouped_with_prev(&f.messages[msg_idx - 1], msg);
                                     container = container.child(render_message(
                                         ui,
+                                        &f.thread_id,
                                         msg.clone(),
                                         f.bot_id.as_deref(),
                                         f.task_card_id.as_deref(),
@@ -2201,9 +2202,21 @@ fn is_grouped_with_prev(prev: &ChatMessage, curr: &ChatMessage) -> bool {
     curr.created_at.saturating_sub(prev.created_at) <= GROUP_WINDOW_MS
 }
 
+fn chat_rich_reader(ui: Ui, thread_id: &str, body: &str) -> View {
+    let tid = thread_id.to_owned();
+    canban_ui_kit::markdown::rich_reader_with_links(
+        body,
+        move || {
+            ui.notify("Copied");
+        },
+        move |href| crate::links::open_chat_link(ui, &tid, href),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_message(
     ui: Ui,
+    thread_id: &str,
     msg: ChatMessage,
     thread_bot_id: Option<&str>,
     task_card_id: Option<&str>,
@@ -2313,6 +2326,7 @@ fn render_message(
                     let part_key = format!("{}:{part_idx}", msg.id);
                     body_parts = body_parts.child(render_part(
                         ui,
+                        thread_id,
                         &part_key,
                         part,
                         pending_actions,
@@ -2331,6 +2345,7 @@ fn render_message(
             }
             body_parts = body_parts.child(render_subagent_group(
                 ui,
+                thread_id,
                 &msg.id,
                 start,
                 &msg.parts[start..idx],
@@ -2341,6 +2356,7 @@ fn render_message(
             let part_key = format!("{}:{idx}", msg.id);
             body_parts = body_parts.child(render_part(
                 ui,
+                thread_id,
                 &part_key,
                 &msg.parts[idx],
                 pending_actions,
@@ -3020,7 +3036,12 @@ fn outcome_visual_style(outcome: &str) -> (&'static str, String, ThemeColor) {
     }
 }
 
-fn render_outcome_report(ui: Ui, data: OutcomeReportData, timestamp: &str) -> View {
+fn render_outcome_report(
+    ui: Ui,
+    thread_id: &str,
+    data: OutcomeReportData,
+    timestamp: &str,
+) -> View {
     let (icon_glyph, status_title, tone_color) = outcome_visual_style(&data.outcome);
 
     let mut header_left = view()
@@ -3081,11 +3102,13 @@ fn render_outcome_report(ui: Ui, data: OutcomeReportData, timestamp: &str) -> Vi
         .child(header_row);
 
     if !data.summary.trim().is_empty() {
-        block = block.child(view().w_full().min_w(px(0.)).overflow_hidden().child(
-            canban_ui_kit::markdown::rich_reader(&data.summary, move || {
-                ui.notify("Copied");
-            }),
-        ));
+        block = block.child(
+            view()
+                .w_full()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .child(chat_rich_reader(ui, thread_id, &data.summary)),
+        );
     }
 
     if data.commit_or_diff.is_some() || data.card_id.is_some() {
@@ -3711,6 +3734,7 @@ fn format_subagent_group_header(parts: &[ChatContentPart]) -> (String, SubagentV
 
 pub(crate) fn render_subagent_group(
     ui: Ui,
+    thread_id: &str,
     msg_id: &str,
     start_idx: usize,
     parts: &[ChatContentPart],
@@ -3718,7 +3742,7 @@ pub(crate) fn render_subagent_group(
 ) -> AnyElement {
     if parts.len() == 1 {
         let key = format!("{msg_id}:subagent:{start_idx}");
-        return render_single_subagent_row(ui, &key, &parts[0], expanded_keys);
+        return render_single_subagent_row(ui, thread_id, &key, &parts[0], expanded_keys);
     }
 
     let collapse_key = format!("{msg_id}:subagent-group-collapsed:{start_idx}");
@@ -3731,6 +3755,7 @@ pub(crate) fn render_subagent_group(
         .map(|(offset, part)| (start_idx + offset, part.clone()))
         .collect();
     let msg_id_owned = msg_id.to_owned();
+    let thread_id_owned = thread_id.to_owned();
 
     let header_btn = press_target()
         .self_start()
@@ -3766,7 +3791,13 @@ pub(crate) fn render_subagent_group(
                 let mut list = view().w_full().min_w(px(0.)).gap_1p5().pl_2();
                 for (part_idx, part) in &owned_parts {
                     let key = format!("{msg_id_owned}:subagent:{part_idx}");
-                    list = list.child(render_single_subagent_row(ui, &key, part, expanded_keys));
+                    list = list.child(render_single_subagent_row(
+                        ui,
+                        &thread_id_owned,
+                        &key,
+                        part,
+                        expanded_keys,
+                    ));
                 }
                 list
             },
@@ -3776,6 +3807,7 @@ pub(crate) fn render_subagent_group(
 
 fn render_single_subagent_row(
     ui: Ui,
+    thread_id: &str,
     part_key: &str,
     part: &ChatContentPart,
     expanded_keys: Signal<BTreeSet<String>>,
@@ -3959,6 +3991,34 @@ fn render_single_subagent_row(
 
     let task_owned = task.trim().to_owned();
     let steps_owned = steps.clone();
+    let effective_thread_id = ui.snapshot.with_untracked(|s| {
+        let parent_host = canban_types::split_qualified_host_id(thread_id)
+            .map(|(h, _)| h)
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| s.host_of(thread_id));
+        let Some(raw_tid) = target_thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|tid| !tid.is_empty())
+        else {
+            return thread_id.to_owned();
+        };
+        let candidate =
+            if parent_host != "local" && canban_types::split_qualified_host_id(raw_tid).is_none() {
+                canban_types::qualify_host_id(parent_host, raw_tid)
+            } else {
+                raw_tid.to_owned()
+            };
+        let candidate_host = canban_types::split_qualified_host_id(&candidate)
+            .map(|(h, _)| h)
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| s.host_of(&candidate));
+        if candidate_host == parent_host && s.chat_threads.iter().any(|t| t.id == candidate) {
+            candidate
+        } else {
+            thread_id.to_owned()
+        }
+    });
     let summary_owned = summary
         .as_deref()
         .map(str::trim)
@@ -4079,9 +4139,7 @@ fn render_single_subagent_row(
                         ));
                 }
                 if let Some(sum) = summary_owned.as_deref() {
-                    detail = detail.child(canban_ui_kit::markdown::rich_reader(sum, move || {
-                        ui.notify("Copied");
-                    }));
+                    detail = detail.child(chat_rich_reader(ui, &effective_thread_id, sum));
                 }
                 if let Some(err) = error_owned.as_deref() {
                     detail = detail.child(
@@ -4377,6 +4435,7 @@ fn render_diff_summary(
 
 fn render_part(
     ui: Ui,
+    thread_id: &str,
     part_key: &str,
     part: &ChatContentPart,
     pending_actions: &[PendingAction],
@@ -4387,9 +4446,7 @@ fn render_part(
         ChatContentPart::Text { text } => view()
             .min_w(px(0.))
             .gap_1()
-            .child(canban_ui_kit::markdown::rich_reader(text, move || {
-                ui.notify("Copied");
-            }))
+            .child(chat_rich_reader(ui, thread_id, text))
             .into_element(),
         ChatContentPart::Image {
             name,
@@ -4475,13 +4532,13 @@ fn render_part(
                     error.as_deref(),
                     task_card_id,
                 );
-                render_outcome_report(ui, data, timestamp).into_element()
+                render_outcome_report(ui, thread_id, data, timestamp).into_element()
             } else {
                 render_single_tool_row(ui, part_key, part)
             }
         }
         ChatContentPart::Subagent { .. } => {
-            render_single_subagent_row(ui, part_key, part, ui.chats.expanded_tools)
+            render_single_subagent_row(ui, thread_id, part_key, part, ui.chats.expanded_tools)
         }
         ChatContentPart::DiffSummary {
             summary,
@@ -4501,7 +4558,7 @@ fn render_part(
         ChatContentPart::RichEmbed(embed) => {
             if embed.kind.eq_ignore_ascii_case("task_outcome") {
                 let data = outcome_data_from_embed(embed, task_card_id);
-                return render_outcome_report(ui, data, timestamp).into_element();
+                return render_outcome_report(ui, thread_id, data, timestamp).into_element();
             }
             if embed.kind.eq_ignore_ascii_case("task_step_start") {
                 let raw_prompt = embed.payload["prompt"]

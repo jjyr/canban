@@ -12,7 +12,11 @@ use nsh_base::editor::{
 };
 use nsh_core::{file_dialog::SaveDialog, keymap::When, prelude::*};
 use serde_json::json;
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    time::Duration,
+};
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum Target {
@@ -126,6 +130,7 @@ pub(crate) struct State {
     pub shell_terminal_id: Signal<String>,
     docs: Signal<BTreeMap<Key, Document>>,
     tabs: Signal<Vec<Key>>,
+    pinned_in_project: Signal<BTreeMap<String, BTreeSet<Key>>>,
     pub(crate) selected: Signal<Option<Key>>,
     untitled_seq: Signal<u64>,
     close_prompt: Signal<Option<ClosePrompt>>,
@@ -152,6 +157,7 @@ impl State {
             shell_terminal_id: signal(String::new()),
             docs: signal(BTreeMap::new()),
             tabs: signal(Vec::new()),
+            pinned_in_project: signal(BTreeMap::new()),
             selected: signal(None),
             untitled_seq: signal(0),
             close_prompt: signal(None),
@@ -327,9 +333,8 @@ fn default_scope(ui: Ui) -> Scope {
                 }
                 return make_scope(host, dir, name);
             }
-            let host =
-                crate::backend::resolve_target_host("workspace.file.search", &json!({}), None);
-            return make_scope(host, String::new(), String::new());
+            let tid = pane.chats.selected_thread.get_untracked();
+            return chat_thread_scope(pane, &tid);
         }
         _ => {}
     }
@@ -595,44 +600,246 @@ fn local_hostname() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Resolves the host, working directory, and display label for a Chat thread so file links
+/// open on the thread's actual host and workspace/worktree/project directory.
+pub(crate) fn chat_thread_scope(ui: Ui, thread_id: &str) -> Scope {
+    let hosts = ui.hosts.with_untracked(Clone::clone);
+    let selected_wt = ui.files.workbench_worktree.get_untracked();
+    let fallback_wb_project = ui.files.workbench_project.get_untracked();
+
+    ui.snapshot.with_untracked(|snap| {
+        let host = canban_types::split_qualified_host_id(thread_id)
+            .map(|(h, _)| h)
+            .filter(|h| !h.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                snap.entity_hosts
+                    .get(thread_id)
+                    .filter(|h| !h.is_empty())
+                    .cloned()
+            })
+            .or_else(|| {
+                crate::chats::state::card_for_thread(snap, thread_id)
+                    .map(|c| snap.card_host(&c.id).to_owned())
+            })
+            .or_else(|| {
+                crate::chats::state::thread_scope_project_id(snap, thread_id)
+                    .map(|pid| snap.project_host(&pid).to_owned())
+            })
+            .or_else(|| {
+                snap.acp_sessions
+                    .iter()
+                    .find(|s| s.thread_id == thread_id)
+                    .and_then(|s| {
+                        let h = snap.host_of(&s.id);
+                        (!h.is_empty()).then(|| h.to_owned())
+                    })
+            })
+            .or_else(|| {
+                crate::chats::state::bot_for_thread(snap, thread_id).and_then(|b| {
+                    let h = snap.host_of(&b.id);
+                    (!h.is_empty()).then(|| h.to_owned())
+                })
+            })
+            .unwrap_or_else(|| crate::chats::state::operating_host_id(&hosts, snap));
+
+        let card = crate::chats::state::card_for_thread(snap, thread_id);
+        let project_id = crate::chats::state::thread_scope_project_id(snap, thread_id);
+        let project = project_id
+            .as_deref()
+            .and_then(|pid| snap.projects.iter().find(|p| p.id == pid));
+
+        let acp_cwd = snap
+            .acp_sessions
+            .iter()
+            .filter(|s| s.thread_id == thread_id && !s.cwd.trim().is_empty())
+            .max_by_key(|s| (s.state.is_active(), s.updated_at))
+            .map(|s| s.cwd.trim().to_owned());
+
+        if let Some(dir) = acp_cwd {
+            let label = card
+                .map(|c| format!("Card #{}", c.number))
+                .or_else(|| project.map(|p| p.name.clone()))
+                .unwrap_or_else(|| filename(&dir).to_owned());
+            return make_scope(host, dir, label);
+        }
+
+        if let Some(card) = card {
+            let card_dir = card
+                .worktree
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .or_else(|| {
+                    card.workspace
+                        .as_ref()
+                        .map(|w| w.path.trim())
+                        .filter(|p| !p.is_empty())
+                });
+            if let Some(dir) = card_dir {
+                let label = card
+                    .workspace
+                    .as_ref()
+                    .and_then(|w| w.branch.as_deref())
+                    .filter(|b| !b.trim().is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("Card #{}", card.number));
+                return make_scope(host, dir.to_owned(), label);
+            }
+        }
+
+        if let Some(project) = project {
+            if let Some(wt) = selected_wt
+                .as_ref()
+                .filter(|wt| wt.project_id == project.id && !wt.worktree_path.is_empty())
+            {
+                return make_scope(
+                    host,
+                    wt.worktree_path.clone(),
+                    format!("{} · {}", project.name, wt.branch),
+                );
+            }
+            return make_scope(host, project.directory.clone(), project.name.clone());
+        }
+
+        if let Some(pid) = fallback_wb_project.as_deref()
+            && let Some(p) = snap.projects.iter().find(|p| p.id == pid)
+            && snap.project_host(&p.id) == host
+        {
+            if let Some(wt) = selected_wt
+                .as_ref()
+                .filter(|wt| wt.project_id == p.id && !wt.worktree_path.is_empty())
+            {
+                return make_scope(
+                    host,
+                    wt.worktree_path.clone(),
+                    format!("{} · {}", p.name, wt.branch),
+                );
+            }
+            return make_scope(host, p.directory.clone(), p.name.clone());
+        }
+
+        let label = snap
+            .chat_threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .map(|t| t.title.trim().to_owned())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_default();
+        make_scope(host, String::new(), label)
+    })
+}
+
 fn same_hostname(a: &str, b: &str) -> bool {
     fn normalize(s: &str) -> &str {
+        let s = s.trim();
+        let s = s
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or(s);
         let s = s.trim().trim_end_matches('.');
         s.strip_suffix(".local").unwrap_or(s)
     }
-    a.eq_ignore_ascii_case(b) || normalize(a).eq_ignore_ascii_case(normalize(b))
+    let a = normalize(a);
+    let b = normalize(b);
+    !a.is_empty() && !b.is_empty() && a.eq_ignore_ascii_case(b)
+}
+
+fn effective_local_hostname(ui: Ui) -> Option<String> {
+    match ui.local_hostname_override() {
+        Some(overridden) => overridden,
+        None => local_hostname(),
+    }
+}
+
+fn host_from_endpoint(raw: &str) -> Option<&str> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let s = s.split_once("://").map_or(s, |(_, rest)| rest);
+    let s = s.split(['/', '?', '#']).next().unwrap_or("");
+    let s = s.rsplit('@').next().unwrap_or(s);
+    if let Some(bracketed) = s.strip_prefix('[') {
+        return bracketed.split(']').next().filter(|h| !h.is_empty());
+    }
+    let host = s.split(':').next().unwrap_or(s).trim();
+    (!host.is_empty()).then_some(host)
+}
+
+fn host_summary_matches_hostname(host: &canban_types::HostSummary, hostname: &str) -> bool {
+    same_hostname(&host.id, hostname)
+        || same_hostname(&host.name, hostname)
+        || host_from_endpoint(&host.endpoint_label).is_some_and(|h| same_hostname(h, hostname))
+        || host
+            .ssh_target
+            .as_deref()
+            .and_then(host_from_endpoint)
+            .is_some_and(|h| same_hostname(h, hostname))
+}
+
+fn authority_allowed_for_scope(ui: Ui, scope_host: &str, hostname: &str) -> bool {
+    let mut hosts = ui.hosts.with_untracked(Clone::clone);
+    ui.snapshot.with_untracked(|snap| {
+        for summary in snap.host_summaries.values() {
+            if !hosts.iter().any(|h| h.id == summary.id) {
+                hosts.push(summary.clone());
+            }
+        }
+    });
+
+    // 1. Accept if the hostname explicitly identifies the target session's own host.
+    if same_hostname(scope_host, hostname)
+        || hosts
+            .iter()
+            .any(|h| h.id == scope_host && host_summary_matches_hostname(h, hostname))
+    {
+        return true;
+    }
+
+    // 2. Reject if the hostname explicitly identifies a different known host.
+    //    Check known hosts before the OS local hostname so a remote host name that
+    //    happens to match the local machine's hostname is never misrouted to `local`.
+    if hosts
+        .iter()
+        .any(|h| h.id != scope_host && host_summary_matches_hostname(h, hostname))
+    {
+        return false;
+    }
+
+    // 3. Check against the local machine's hostname (or DST-injected override):
+    //    - On `local`: accept only when it matches the local hostname; reject foreign hosts.
+    //    - On remote: reject links pointing to the local machine's hostname, while allowing
+    //      unrecognized remote OS hostnames that differ from the Canban display name/SSH alias.
+    let matches_local_os =
+        effective_local_hostname(ui).is_some_and(|local| same_hostname(&local, hostname));
+    if scope_host == "local" {
+        return matches_local_os;
+    }
+    !matches_local_os
+}
+
+pub(crate) fn open_file_link(
+    ui: Ui,
+    scope: Scope,
+    authority: Option<&str>,
+    path: String,
+    jump: Option<(u32, u32)>,
+) {
+    if let Some(hostname) = authority
+        && !authority_allowed_for_scope(ui, &scope.host, hostname)
+    {
+        ui.notify("File link points to another machine");
+        return;
+    }
+    ui.focus_pane();
+    open(ui, scope, path, jump);
 }
 
 #[cfg(feature = "native-client")]
 pub(crate) fn open_terminal_link(ui: Ui, scope: Scope, link: canban_terminal::FileLink) {
-    if let Some(hostname) = link.authority.as_deref() {
-        let authority = ui.hosts.with_untracked(|hosts| {
-            hosts
-                .iter()
-                .find(|host| {
-                    same_hostname(&host.name, hostname)
-                        || same_hostname(&host.endpoint_label, hostname)
-                        || host.ssh_target.as_deref().is_some_and(|target| {
-                            target
-                                .rsplit('@')
-                                .next()
-                                .is_some_and(|target| same_hostname(target, hostname))
-                        })
-                })
-                .map(|host| host.id.clone())
-        });
-        if authority.as_ref().is_some_and(|host| *host != scope.host)
-            || authority.is_none()
-                && scope.host == "local"
-                && local_hostname().is_none_or(|host| !same_hostname(&host, hostname))
-        {
-            ui.notify("File link points to another machine");
-            return;
-        }
-    }
-    ui.focus_pane();
     let (path, jump) = parse_location(&link.path);
-    open(ui, scope, path.to_owned(), jump);
+    open_file_link(ui, scope, link.authority.as_deref(), path.to_owned(), jump);
 }
 
 fn create_document(
@@ -661,6 +868,12 @@ pub fn open(ui: Ui, scope: Scope, path: String, jump: Option<(u32, u32)>) {
     let epoch = ui.files.open_epoch.get_untracked().wrapping_add(1);
     ui.files.open_epoch.set(epoch);
     let location = ui.location();
+    let chat_thread = (location.page == "chats").then(|| {
+        (
+            ui.chats.selected_thread.get_untracked(),
+            ui.focused_pane().chats.selected_thread.get_untracked(),
+        )
+    });
     ui.spawn(async move {
         let result = ui
             .call_pane_rpc(
@@ -669,7 +882,14 @@ pub fn open(ui: Ui, scope: Scope, path: String, jump: Option<(u32, u32)>) {
             )
             .await
             .and_then(|value| Ok(serde_json::from_value::<WorkspaceFile>(value)?));
-        if ui.files.open_epoch.try_get() != Some(epoch) || ui.location() != location {
+        let thread_changed = chat_thread.as_ref().is_some_and(|(own, focused)| {
+            ui.chats.selected_thread.try_get().as_ref() != Some(own)
+                || ui.focused_pane().chats.selected_thread.try_get().as_ref() != Some(focused)
+        });
+        if ui.files.open_epoch.try_get() != Some(epoch)
+            || ui.location() != location
+            || thread_changed
+        {
             return;
         }
         let file = match result {
@@ -756,12 +976,31 @@ pub(crate) fn new_file_in_scope(ui: Ui, scope: Scope) {
 }
 
 fn select_tab(ui: Ui, key: Key) {
+    let active_scope = sidebar::active_project_file_scope_untracked(ui);
     batch(|| {
+        // Mutual exclusion: opening right Workbench closes Bot Drawer.
+        ui.chats.drawer_open.set(false);
+        ui.focused_pane().chats.drawer_open.set(false);
         ui.files.tabs.update(|tabs| {
             if !tabs.contains(&key) {
                 tabs.push(key.clone());
             }
         });
+        if let Some(scope) = active_scope {
+            let matches = ui.files.docs.with_untracked(|docs| {
+                docs.get(&key).is_some_and(|doc| {
+                    doc_matches_project(&key, doc, &scope.host, &scope.directory)
+                })
+            });
+            if !matches {
+                ui.files.pinned_in_project.update(|pinned| {
+                    pinned
+                        .entry(scope.project_id)
+                        .or_default()
+                        .insert(key.clone());
+                });
+            }
+        }
         ui.files.selected.set(Some(key));
         ui.files.workbench_tab.set(sidebar::WorkbenchTab::Files);
         ui.files.sidebar_open.set(true);
@@ -770,20 +1009,30 @@ fn select_tab(ui: Ui, key: Key) {
 }
 
 fn remove_tab(ui: Ui, key: &Key) {
-    ui.files.tabs.update(|tabs| {
-        if let Some(index) = tabs.iter().position(|id| id == key) {
-            tabs.remove(index);
-            if ui.files.selected.get_untracked().as_ref() == Some(key) {
-                ui.files
-                    .selected
-                    .set(tabs.get(index.saturating_sub(1)).cloned());
+    batch(|| {
+        let mut next_selected = None;
+        ui.files.tabs.update(|tabs| {
+            if let Some(index) = tabs.iter().position(|id| id == key) {
+                tabs.remove(index);
+                if ui.files.selected.get_untracked().as_ref() == Some(key) {
+                    next_selected = Some(tabs.get(index.saturating_sub(1)).cloned());
+                }
             }
+        });
+        if let Some(next) = next_selected {
+            ui.files.selected.set(next);
         }
     });
 }
 
 fn force_close_tab(ui: Ui, key: &Key) {
     remove_tab(ui, key);
+    ui.files.pinned_in_project.update(|pinned| {
+        pinned.retain(|_, keys| {
+            keys.remove(key);
+            !keys.is_empty()
+        });
+    });
     ui.files.docs.update(|docs| {
         docs.remove(key);
     });
@@ -906,6 +1155,13 @@ fn path_in_directory(path: &str, dir: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('\\'))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProjectFileScope {
+    pub(crate) project_id: String,
+    pub(crate) host: String,
+    pub(crate) directory: String,
+}
+
 fn doc_matches_project(key: &Key, doc: &Document, host: &str, directory: &str) -> bool {
     if key.host != host {
         return false;
@@ -914,7 +1170,17 @@ fn doc_matches_project(key: &Key, doc: &Document, host: &str, directory: &str) -
         || key.path().is_some_and(|p| path_in_directory(p, directory))
 }
 
-pub(crate) fn chrome_scoped(ui: Ui, project_filter: Option<(String, String)>) -> impl IntoElement {
+fn doc_visible_in_scope(
+    key: &Key,
+    doc: &Document,
+    scope: &ProjectFileScope,
+    pinned: Option<&BTreeSet<Key>>,
+) -> bool {
+    doc_matches_project(key, doc, &scope.host, &scope.directory)
+        || pinned.is_some_and(|keys| keys.contains(key))
+}
+
+pub(crate) fn chrome_scoped(ui: Ui, project_filter: Option<ProjectFileScope>) -> impl IntoElement {
     let new_file_filter = project_filter.clone();
     view()
         .h_full()
@@ -926,19 +1192,24 @@ pub(crate) fn chrome_scoped(ui: Ui, project_filter: Option<(String, String)>) ->
             scroll()
                 .horizontal()
                 .scrollbar(false)
+                .h_full()
                 .flex_1()
                 .min_w(px(0.))
                 .child(view().flex_row().h_full().child(dynamic(move || {
                     let all_keys = ui.files.tabs.get();
-                    let keys: Vec<Key> = if let Some((ref host, ref dir)) = project_filter {
-                        ui.files.docs.with(|docs| {
-                            all_keys
-                                .into_iter()
-                                .filter(|k| {
-                                    docs.get(k)
-                                        .is_some_and(|doc| doc_matches_project(k, doc, host, dir))
-                                })
-                                .collect()
+                    let keys: Vec<Key> = if let Some(ref scope) = project_filter {
+                        ui.files.pinned_in_project.with(|pinned| {
+                            let extra = pinned.get(&scope.project_id);
+                            ui.files.docs.with(|docs| {
+                                all_keys
+                                    .into_iter()
+                                    .filter(|k| {
+                                        docs.get(k).is_some_and(|doc| {
+                                            doc_visible_in_scope(k, doc, scope, extra)
+                                        })
+                                    })
+                                    .collect()
+                            })
                         })
                     } else {
                         all_keys
@@ -1006,9 +1277,9 @@ pub(crate) fn chrome_scoped(ui: Ui, project_filter: Option<(String, String)>) ->
                 }))),
         )
         .child(chrome_button(Icon::Note, "New File", move |_| {
-            if let Some((host, dir)) = new_file_filter.clone() {
-                let label = filename(&dir).to_owned();
-                new_file_in_scope(ui, make_scope(host, dir, label));
+            if let Some(scope) = new_file_filter.clone() {
+                let label = filename(&scope.directory).to_owned();
+                new_file_in_scope(ui, make_scope(scope.host, scope.directory, label));
             } else {
                 new_file(ui);
             }
@@ -1260,6 +1531,13 @@ fn retarget_after_save_as(ui: Ui, old_key: &Key, doc: Document, file: WorkspaceF
                 tabs.push(new_key.clone());
             }
         });
+        ui.files.pinned_in_project.update(|pinned| {
+            for keys in pinned.values_mut() {
+                if keys.remove(old_key) {
+                    keys.insert(new_key.clone());
+                }
+            }
+        });
         if ui.files.selected.get_untracked().as_ref() == Some(old_key) || already_in_tabs {
             ui.files.selected.set(Some(new_key.clone()));
         }
@@ -1447,9 +1725,16 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
             let Some(api) = editor.api::<EditorApi>() else {
                 return;
             };
-            let max =
-                text.with_untracked(|value| value.split('\n').count().saturating_sub(1) as u32);
-            let at = EditorPosition::new(line.min(max), column);
+            let (target_line, target_col) = text.with_untracked(|value| {
+                let lines: Vec<&str> = value.split('\n').collect();
+                let max_line = lines.len().saturating_sub(1) as u32;
+                let clamped_line = line.min(max_line);
+                let max_col = lines.get(clamped_line as usize).map_or(0, |s| {
+                    s.trim_end_matches('\r').encode_utf16().count() as u32
+                });
+                (clamped_line, column.min(max_col))
+            });
+            let at = EditorPosition::new(target_line, target_col);
             let caret = vec![EditorSelection::caret(at)];
             selection.set(caret.clone());
             api.set_selections(caret);
@@ -1674,32 +1959,37 @@ pub fn screen(ui: Ui) -> impl IntoElement {
     screen_scoped(ui, None)
 }
 
-pub(crate) fn screen_scoped(ui: Ui, project_filter: Option<(String, String)>) -> impl IntoElement {
+pub(crate) fn screen_scoped(ui: Ui, project_filter: Option<ProjectFileScope>) -> impl IntoElement {
     let new_file_filter = project_filter.clone();
     let active = computed(move || {
         let selected = ui.files.selected.get();
         let tabs = ui.files.tabs.get();
-        ui.files.docs.with(|docs| {
-            let matches = |key: &Key, doc: &Document| match project_filter.as_ref() {
-                Some((host, dir)) => doc_matches_project(key, doc, host, dir),
-                None => true,
-            };
-            if let Some(key) = selected
-                && let Some(doc) = docs.get(&key)
-                && matches(&key, doc)
-            {
-                return Some((key, doc.clone()));
-            }
-            if project_filter.is_some() {
-                for key in tabs {
-                    if let Some(doc) = docs.get(&key)
-                        && matches(&key, doc)
-                    {
-                        return Some((key, doc.clone()));
+        ui.files.pinned_in_project.with(|pinned| {
+            let extra = project_filter
+                .as_ref()
+                .and_then(|scope| pinned.get(&scope.project_id));
+            ui.files.docs.with(|docs| {
+                let matches = |key: &Key, doc: &Document| match project_filter.as_ref() {
+                    Some(scope) => doc_visible_in_scope(key, doc, scope, extra),
+                    None => true,
+                };
+                if let Some(key) = selected
+                    && let Some(doc) = docs.get(&key)
+                    && matches(&key, doc)
+                {
+                    return Some((key, doc.clone()));
+                }
+                if project_filter.is_some() {
+                    for key in tabs {
+                        if let Some(doc) = docs.get(&key)
+                            && matches(&key, doc)
+                        {
+                            return Some((key, doc.clone()));
+                        }
                     }
                 }
-            }
-            None
+                None
+            })
         })
     });
     view()
@@ -1721,9 +2011,12 @@ pub(crate) fn screen_scoped(ui: Ui, project_filter: Option<(String, String)>) ->
                         action("New File", Variant::Quiet, {
                             let filter = new_file_filter.clone();
                             move |_| {
-                                if let Some((host, dir)) = filter.clone() {
-                                    let label = filename(&dir).to_owned();
-                                    new_file_in_scope(ui, make_scope(host, dir, label));
+                                if let Some(scope) = filter.clone() {
+                                    let label = filename(&scope.directory).to_owned();
+                                    new_file_in_scope(
+                                        ui,
+                                        make_scope(scope.host, scope.directory, label),
+                                    );
                                 } else {
                                     new_file(ui);
                                 }

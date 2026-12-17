@@ -369,7 +369,10 @@ fn render_mobile_markdown(ui: Ui, source: &str) -> View {
             MarkdownSegment::Prose(prose) => {
                 container = container.child(
                     canban_ui_kit::markdown::reader(move || prose.clone())
-                        .text_size(px(MOBILE_BODY)),
+                        .text_size(px(MOBILE_BODY))
+                        .on_link_press(move |e: &nsh_base::TextViewLinkPressEvent| {
+                            crate::links::open_mobile_chat_link(ui, &e.url)
+                        }),
                 );
             }
             MarkdownSegment::CodeBlock { lang, code } => {

@@ -125,6 +125,8 @@ pub struct InstalledFonts {
     pub others: Vec<String>,
 }
 
+type ExternalUrlOpener = Rc<dyn Fn(String) -> bool>;
+
 #[derive(Clone, Copy)]
 pub struct Ui {
     /// Commands outlive transient buttons/lists, but end with the window.
@@ -136,6 +138,8 @@ pub struct Ui {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) files: crate::files::State,
     pub(crate) rpc_dispatcher: Stored<Option<WindowRpc>>,
+    pub(crate) external_url_opener: Stored<Option<ExternalUrlOpener>>,
+    pub(crate) local_hostname_override: Stored<Option<Option<String>>>,
     pub github: crate::github::Browser,
     pub chats: crate::chats::State,
     #[cfg(not(target_arch = "wasm32"))]
@@ -807,6 +811,62 @@ impl Ui {
         self.clock.with(|now| now())
     }
 
+    /// Use a window-scoped local hostname override for deterministic simulation testing.
+    pub fn set_local_hostname_override(self, hostname: Option<String>) {
+        self.local_hostname_override.replace(Some(hostname));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn local_hostname_override(self) -> Option<Option<String>> {
+        self.local_hostname_override.with(|host| host.clone())
+    }
+
+    /// Use a window-scoped external URL opener for deterministic simulation testing.
+    pub fn set_external_url_opener(self, opener: impl Fn(String) -> bool + 'static) {
+        self.external_url_opener.replace(Some(Rc::new(opener)));
+    }
+
+    pub(crate) fn has_external_url_opener(self) -> bool {
+        self.external_url_opener.with(|opener| opener.is_some())
+    }
+
+    /// Opens a validated `http://` or `https://` URL in the browser.
+    /// Non-HTTP(S) schemes (including `file://`, `javascript:`, `data:`) are rejected.
+    pub(crate) fn open_external_url(self, url: String) {
+        self.open_external_url_with_error(url, "Could not open the link in your browser");
+    }
+
+    pub(crate) fn open_external_url_with_error(self, url: String, error_message: &'static str) {
+        let Ok(parsed) = url::Url::parse(url.trim()) else {
+            return;
+        };
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return;
+        }
+        let target: String = parsed.into();
+        let custom = self.external_url_opener.with(|opener| opener.clone());
+        self.spawn(async move {
+            let opened = if let Some(opener) = custom {
+                opener(target)
+            } else {
+                #[cfg(feature = "local-host")]
+                {
+                    matches!(
+                        blocking(move || crate::platform::open_external(&target)).await,
+                        Ok(Ok(()))
+                    )
+                }
+                #[cfg(not(feature = "local-host"))]
+                {
+                    nsh_core::prelude::open_url(target).await
+                }
+            };
+            if !opened {
+                let _ = self.operation_error.try_set(error_message.into());
+            }
+        });
+    }
+
     /// Use a window-scoped RPC adapter for presenter dispatch.
     pub fn set_rpc_dispatcher<F, Fut>(self, ids: Arc<dyn IdGen>, dispatch: F)
     where
@@ -916,6 +976,8 @@ impl Ui {
             #[cfg(not(target_arch = "wasm32"))]
             files: crate::files::State::new(),
             rpc_dispatcher: stored(None),
+            external_url_opener: stored(None),
+            local_hostname_override: stored(None),
             github: crate::github::Browser::new(),
             chats: crate::chats::State::new(),
             #[cfg(not(target_arch = "wasm32"))]

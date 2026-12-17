@@ -315,16 +315,32 @@ fn render_code_block(language: String, code: String, on_copy: impl Fn() + 'stati
 /// via NSH's Markdown TextView and fenced code blocks with a language header, monospace font,
 /// horizontal scrolling, and a one-click Copy button.
 pub fn rich_reader(body: &str, on_copy: impl Fn() + Clone + 'static) -> View {
+    rich_reader_with_links(body, on_copy, |_| {})
+}
+
+/// Rich read-only Markdown with a link-press callback wired onto every rendered prose segment.
+pub fn rich_reader_with_links(
+    body: &str,
+    on_copy: impl Fn() + Clone + 'static,
+    on_link: impl Fn(&str) + Clone + 'static,
+) -> View {
     let segments = split_markdown_segments(body);
     let mut container = view().w_full().min_w(px(0.)).gap_2();
     if segments.is_empty() && !body.is_empty() {
         let content = body.to_owned();
-        return container.child(reader(move || content.clone()));
+        return container.child(
+            reader(move || content.clone())
+                .on_link_press(move |e: &nsh_base::TextViewLinkPressEvent| on_link(&e.url)),
+        );
     }
     for segment in segments {
         match segment {
             MarkdownSegment::Prose(prose) => {
-                container = container.child(reader(move || prose.clone()));
+                let on_link = on_link.clone();
+                container = container
+                    .child(reader(move || prose.clone()).on_link_press(
+                        move |e: &nsh_base::TextViewLinkPressEvent| on_link(&e.url),
+                    ));
             }
             MarkdownSegment::CodeBlock { language, code } => {
                 container = container.child(render_code_block(language, code, on_copy.clone()));

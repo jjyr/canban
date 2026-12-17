@@ -3883,25 +3883,11 @@ enum WebUrlSource {
 }
 
 fn open_external_url(ui: Ui, url: &'static str) {
-    if !crate::backend::is_connected() {
+    if !ui.has_external_url_opener() && !crate::backend::is_connected() {
         ui.notify(format!("Fixture: opens {url}"));
         return;
     }
-    let target = url.to_owned();
-    ui.spawn(async move {
-        #[cfg(feature = "local-host")]
-        let opened = matches!(
-            blocking(move || crate::platform::open_external(&target)).await,
-            Ok(Ok(()))
-        );
-        #[cfg(not(feature = "local-host"))]
-        let opened = nsh_core::prelude::open_url(target).await;
-        if !opened {
-            let _ = ui
-                .operation_error
-                .try_set("Could not open link in browser".into());
-        }
-    });
+    ui.open_external_url_with_error(url.to_owned(), "Could not open link in browser");
 }
 
 fn validate_cloudflare_public_url(raw: &str) -> Result<String, &'static str> {
