@@ -466,9 +466,21 @@ async fn serve_stream(
         let compress_reply = compress_zstd && !is_compression_excluded_method(&method);
         let srv = server.clone();
         let params = input["params"].clone();
-        let call_res = server
-            .run_work(move || srv.call_inner(&method, params, true))
-            .await?;
+        let call_res = match method.as_str() {
+            "agent.run.transcript" => srv
+                .agent_run_transcript_rpc_async(params)
+                .await
+                .map(|r| (r, false)),
+            "agent.run.control" => srv
+                .agent_run_control_rpc_async(params)
+                .await
+                .map(|r| (r, false)),
+            _ => {
+                server
+                    .run_work(move || srv.call_inner(&method, params, true))
+                    .await?
+            }
+        };
         let (reply, mut deferred_stop) = match call_res {
             Ok((result, pending_stop)) => (
                 json!({"jsonrpc":"2.0","id":id,"result":result}),

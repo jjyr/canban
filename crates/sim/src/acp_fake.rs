@@ -41,6 +41,9 @@ pub const FP_ACP_LOAD_UNSUPPORTED: &str = "acp.load_unsupported";
 pub const FP_ACP_SET_MODEL_UNSUPPORTED: &str = "acp.set_model_unsupported";
 /// Failpoint: reject `session/set_mode` with JSON-RPC `-32601` to exercise session rotation fallback.
 pub const FP_ACP_SET_MODE_UNSUPPORTED: &str = "acp.set_mode_unsupported";
+/// Failpoint: inject a transient JSON-RPC error when fetching a Codex child thread transcript
+/// (`thread/read` or `thread/items/list`).
+pub const FP_ACP_SUBAGENT_TRANSCRIPT_FETCH_FAULT: &str = "acp.subagent.transcript_fetch_fault";
 
 const DEFAULT_DUPLEX_CAPACITY: usize = 4096;
 const DEFAULT_PARTIAL_CHUNK_BYTES: usize = 11;
@@ -176,10 +179,39 @@ impl SimAcpPayloadSummary {
     }
 }
 
+/// Turn metadata tracked for a simulated Codex child thread (`thread/turns/list`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SimCodexChildTurn {
+    pub id: String,
+    pub status: String,
+}
+
+/// Simulated Codex v0.174 child thread backing `thread/read`, `thread/turns/list`,
+/// `thread/items/list`, `turn/steer`, `turn/interrupt`, `thread/unsubscribe`, and `thread/resume`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SimCodexChildThread {
+    pub thread_id: String,
+    pub parent_thread_id: Option<String>,
+    pub depth: u8,
+    pub agent_role: Option<String>,
+    pub agent_nickname: Option<String>,
+    pub agent_path: Option<String>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub status: String,
+    pub turns: Vec<SimCodexChildTurn>,
+    pub items: Vec<Value>,
+    pub steered_messages: Vec<String>,
+    pub interrupted_count: usize,
+    pub unsubscribed_count: usize,
+    pub resumed_count: usize,
+}
+
 /// Inspectable shared state for [`SimAcpTransport`].
 #[derive(Debug, Default)]
 pub struct SimAcpState {
     pub sessions: BTreeMap<String, SimAcpSessionRecord>,
+    pub codex_child_threads: BTreeMap<String, SimCodexChildThread>,
     pub scripted_turns: VecDeque<SimAcpScriptedTurn>,
     pub hold_merge_queue_turns: bool,
     pub connections: usize,
@@ -257,6 +289,25 @@ impl SimAcpTransport {
     /// Returns a snapshot of a known session record by `session_id`.
     pub fn session_record(&self, session_id: &str) -> Option<SimAcpSessionRecord> {
         self.state.lock().unwrap().sessions.get(session_id).cloned()
+    }
+
+    /// Registers or replaces a simulated Codex child thread for on-demand transcript & control RPCs.
+    pub fn register_codex_child_thread(&self, child: SimCodexChildThread) {
+        self.state
+            .lock()
+            .unwrap()
+            .codex_child_threads
+            .insert(child.thread_id.clone(), child);
+    }
+
+    /// Returns a snapshot of a simulated Codex child thread by `thread_id`.
+    pub fn codex_child_thread(&self, thread_id: &str) -> Option<SimCodexChildThread> {
+        self.state
+            .lock()
+            .unwrap()
+            .codex_child_threads
+            .get(thread_id)
+            .cloned()
     }
 
     /// Returns a snapshot of all recorded ACP wire prompt telemetry records in chronological order.
@@ -1222,6 +1273,10 @@ async fn run_sim_codex_app_server_agent(
                             rec.cancelled = false;
                             rec.last_active_ms = now_ms;
                             true
+                        } else if let Some(child) = st.codex_child_threads.get_mut(&thread_id) {
+                            child.resumed_count += 1;
+                            child.status = "active".to_owned();
+                            true
                         } else {
                             false
                         }
@@ -1250,9 +1305,374 @@ async fn run_sim_codex_app_server_agent(
                     }
                 }
             }
+            "thread/read" => {
+                if let Some(req_id) = id {
+                    let chunk = active_chunk_bytes(&failpoints, None);
+                    if let Err(err_msg) = failpoints.check(FP_ACP_SUBAGENT_TRANSCRIPT_FETCH_FAULT) {
+                        let err = json!({
+                            "jsonrpc": JSONRPC_VERSION,
+                            "id": req_id,
+                            "error": {
+                                "code": -32050,
+                                "message": format!("thread/read failed: {err_msg}")
+                            }
+                        });
+                        if write_json_line(&mut agent_tx, &err, chunk).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    let thread_id = params
+                        .get("threadId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let now_sec = clock.now_ms() / 1000;
+                    let thread_json = {
+                        let st = state.lock().unwrap();
+                        if let Some(child) = st.codex_child_threads.get(&thread_id) {
+                            let status_type = if child.status.trim().is_empty() {
+                                "idle"
+                            } else {
+                                child.status.as_str()
+                            };
+                            let status_obj = if status_type == "active" {
+                                json!({ "type": "active", "activeFlags": [] })
+                            } else {
+                                json!({ "type": status_type })
+                            };
+                            Some(json!({
+                                "id": child.thread_id,
+                                "parentThreadId": child.parent_thread_id,
+                                "agentRole": child.agent_role,
+                                "agentNickname": child.agent_nickname,
+                                "model": child.model,
+                                "reasoningEffort": child.reasoning_effort,
+                                "createdAt": now_sec,
+                                "status": status_obj,
+                                "source": {
+                                    "subAgent": {
+                                        "thread_spawn": {
+                                            "parent_thread_id": child.parent_thread_id.clone().unwrap_or_default(),
+                                            "depth": child.depth.max(1),
+                                            "agent_path": child.agent_path,
+                                            "agent_role": child.agent_role,
+                                            "agent_nickname": child.agent_nickname,
+                                        }
+                                    }
+                                },
+                                "turns": [],
+                            }))
+                        } else {
+                            st.sessions.get(&thread_id).map(|rec| {
+                                json!({
+                                    "id": rec.session_id,
+                                    "createdAt": rec.created_at_ms / 1000,
+                                    "status": { "type": "idle" },
+                                    "turns": [],
+                                })
+                            })
+                        }
+                    };
+                    if let Some(thread_obj) = thread_json {
+                        let resp = json!({
+                            "jsonrpc": JSONRPC_VERSION,
+                            "id": req_id,
+                            "result": { "thread": thread_obj }
+                        });
+                        if write_json_line(&mut agent_tx, &resp, chunk).await.is_err() {
+                            break;
+                        }
+                    } else {
+                        let err = json!({
+                            "jsonrpc": JSONRPC_VERSION,
+                            "id": req_id,
+                            "error": {
+                                "code": -32002,
+                                "message": format!("unknown threadId '{thread_id}'")
+                            }
+                        });
+                        if write_json_line(&mut agent_tx, &err, chunk).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            "thread/turns/list" => {
+                if let Some(req_id) = id {
+                    let chunk = active_chunk_bytes(&failpoints, None);
+                    let thread_id = params
+                        .get("threadId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let sort_desc = params
+                        .get("sortDirection")
+                        .and_then(Value::as_str)
+                        .unwrap_or("desc")
+                        == "desc";
+                    let limit = params
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                        .unwrap_or(50)
+                        .clamp(1, 200);
+                    let offset = params
+                        .get("cursor")
+                        .and_then(Value::as_str)
+                        .and_then(|c| c.strip_prefix("turn-off:"))
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let turns_opt = {
+                        let st = state.lock().unwrap();
+                        st.codex_child_threads
+                            .get(&thread_id)
+                            .map(|c| c.turns.clone())
+                    };
+                    if let Some(mut turns) = turns_opt {
+                        if sort_desc {
+                            turns.reverse();
+                        }
+                        let total = turns.len();
+                        let page: Vec<Value> = turns
+                            .into_iter()
+                            .skip(offset)
+                            .take(limit)
+                            .map(|t| json!({ "id": t.id, "status": t.status, "items": [] }))
+                            .collect();
+                        let next_off = offset + page.len();
+                        let next_cursor =
+                            (next_off < total).then(|| format!("turn-off:{next_off}"));
+                        let resp = json!({
+                            "jsonrpc": JSONRPC_VERSION,
+                            "id": req_id,
+                            "result": {
+                                "data": page,
+                                "nextCursor": next_cursor,
+                                "backwardsCursor": Value::Null,
+                            }
+                        });
+                        if write_json_line(&mut agent_tx, &resp, chunk).await.is_err() {
+                            break;
+                        }
+                    } else {
+                        let err = json!({
+                            "jsonrpc": JSONRPC_VERSION,
+                            "id": req_id,
+                            "error": {
+                                "code": -32002,
+                                "message": format!("unknown threadId '{thread_id}'")
+                            }
+                        });
+                        if write_json_line(&mut agent_tx, &err, chunk).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            "thread/items/list" => {
+                if let Some(req_id) = id {
+                    let chunk = active_chunk_bytes(&failpoints, None);
+                    if let Err(err_msg) = failpoints.check(FP_ACP_SUBAGENT_TRANSCRIPT_FETCH_FAULT) {
+                        let err = json!({
+                            "jsonrpc": JSONRPC_VERSION,
+                            "id": req_id,
+                            "error": {
+                                "code": -32050,
+                                "message": format!("thread/items/list failed: {err_msg}")
+                            }
+                        });
+                        if write_json_line(&mut agent_tx, &err, chunk).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    let thread_id = params
+                        .get("threadId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let turn_filter = params
+                        .get("turnId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let sort_desc = params
+                        .get("sortDirection")
+                        .and_then(Value::as_str)
+                        .unwrap_or("asc")
+                        == "desc";
+                    let limit = params
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                        .unwrap_or(50)
+                        .clamp(1, 200);
+                    let offset = params
+                        .get("cursor")
+                        .and_then(Value::as_str)
+                        .and_then(|c| c.strip_prefix("item-off:"))
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let items_opt = {
+                        let st = state.lock().unwrap();
+                        st.codex_child_threads
+                            .get(&thread_id)
+                            .map(|c| c.items.clone())
+                    };
+                    if let Some(mut items) = items_opt {
+                        if let Some(ref tf) = turn_filter {
+                            items.retain(|entry| {
+                                entry.get("turnId").and_then(Value::as_str) == Some(tf.as_str())
+                            });
+                        }
+                        if sort_desc {
+                            items.reverse();
+                        }
+                        let total = items.len();
+                        let page: Vec<Value> = items.into_iter().skip(offset).take(limit).collect();
+                        let next_off = offset + page.len();
+                        let next_cursor =
+                            (next_off < total).then(|| format!("item-off:{next_off}"));
+                        let resp = json!({
+                            "jsonrpc": JSONRPC_VERSION,
+                            "id": req_id,
+                            "result": {
+                                "data": page,
+                                "nextCursor": next_cursor,
+                                "backwardsCursor": Value::Null,
+                            }
+                        });
+                        if write_json_line(&mut agent_tx, &resp, chunk).await.is_err() {
+                            break;
+                        }
+                    } else {
+                        let err = json!({
+                            "jsonrpc": JSONRPC_VERSION,
+                            "id": req_id,
+                            "error": {
+                                "code": -32002,
+                                "message": format!("unknown threadId '{thread_id}'")
+                            }
+                        });
+                        if write_json_line(&mut agent_tx, &err, chunk).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            "turn/steer" => {
+                if let Some(req_id) = id {
+                    let chunk = active_chunk_bytes(&failpoints, None);
+                    let thread_id = params
+                        .get("threadId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let expected_turn_id = params
+                        .get("expectedTurnId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let text = extract_codex_prompt_blocks(&params).join("\n");
+                    let now_ms = clock.now_ms();
+                    let steer_res: std::result::Result<String, String> = {
+                        let mut st = state.lock().unwrap();
+                        if let Some(child) = st.codex_child_threads.get_mut(&thread_id) {
+                            let active_matches = child
+                                .turns
+                                .iter()
+                                .any(|t| t.id == expected_turn_id && t.status == "inProgress");
+                            if active_matches {
+                                child.steered_messages.push(text.clone());
+                                let item_idx = child.items.len() + 1;
+                                child.items.push(json!({
+                                    "turnId": expected_turn_id,
+                                    "startedAtMs": now_ms,
+                                    "completedAtMs": now_ms,
+                                    "item": {
+                                        "type": "userMessage",
+                                        "id": format!("steer-item-{item_idx}"),
+                                        "content": [{ "type": "text", "text": text }],
+                                    }
+                                }));
+                                Ok(expected_turn_id)
+                            } else {
+                                Err(format!(
+                                    "expectedTurnId '{expected_turn_id}' is not active on thread '{thread_id}'"
+                                ))
+                            }
+                        } else {
+                            Err(format!("unknown threadId '{thread_id}'"))
+                        }
+                    };
+                    let frame = match steer_res {
+                        Ok(turn_id) => json!({
+                            "jsonrpc": JSONRPC_VERSION,
+                            "id": req_id,
+                            "result": { "turnId": turn_id }
+                        }),
+                        Err(msg) => json!({
+                            "jsonrpc": JSONRPC_VERSION,
+                            "id": req_id,
+                            "error": { "code": -32002, "message": msg }
+                        }),
+                    };
+                    if write_json_line(&mut agent_tx, &frame, chunk).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            "thread/unsubscribe" => {
+                if let Some(req_id) = id {
+                    let chunk = active_chunk_bytes(&failpoints, None);
+                    let thread_id = params
+                        .get("threadId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let status = {
+                        let mut st = state.lock().unwrap();
+                        if let Some(child) = st.codex_child_threads.get_mut(&thread_id) {
+                            child.unsubscribed_count += 1;
+                            child.status = "notLoaded".to_owned();
+                            for turn in &mut child.turns {
+                                if turn.status == "inProgress" {
+                                    turn.status = "interrupted".to_owned();
+                                }
+                            }
+                            "unsubscribed"
+                        } else {
+                            "notLoaded"
+                        }
+                    };
+                    let resp = json!({
+                        "jsonrpc": JSONRPC_VERSION,
+                        "id": req_id,
+                        "result": { "status": status }
+                    });
+                    if write_json_line(&mut agent_tx, &resp, chunk).await.is_err() {
+                        break;
+                    }
+                }
+            }
             "turn/interrupt" => {
                 if let Some(tid) = params.get("threadId").and_then(Value::as_str) {
                     record_cancel(&state, tid, clock.now_ms());
+                    let target_turn = params.get("turnId").and_then(Value::as_str);
+                    let mut st = state.lock().unwrap();
+                    if let Some(child) = st.codex_child_threads.get_mut(tid) {
+                        child.interrupted_count += 1;
+                        child.status = "idle".to_owned();
+                        for turn in &mut child.turns {
+                            if turn.status == "inProgress"
+                                && target_turn.is_none_or(|t| t == turn.id)
+                            {
+                                turn.status = "interrupted".to_owned();
+                            }
+                        }
+                    }
                 }
                 if let Some(req_id) = id {
                     let chunk = active_chunk_bytes(&failpoints, None);
@@ -1354,6 +1774,57 @@ async fn run_sim_codex_app_server_agent(
                 let turn_id = format!("turn-sim-{}", id_gen.next_id());
                 let prompt_blocks = extract_codex_prompt_blocks(&params);
                 let prompt_text = prompt_blocks.join("\n");
+
+                // Child thread `turn/start` (e.g. from `control_child(Resume { text })`)
+                // updates the simulated child thread directly without consuming a parent scripted turn.
+                let is_child_thread = {
+                    let mut st = state.lock().unwrap();
+                    if let Some(child) = st.codex_child_threads.get_mut(&thread_id) {
+                        let now_ms = clock.now_ms();
+                        child.status = "active".to_owned();
+                        child.turns.push(SimCodexChildTurn {
+                            id: turn_id.clone(),
+                            status: "inProgress".to_owned(),
+                        });
+                        if !prompt_text.is_empty() {
+                            let idx = child.items.len() + 1;
+                            child.items.push(json!({
+                                "turnId": turn_id,
+                                "startedAtMs": now_ms,
+                                "completedAtMs": now_ms,
+                                "item": {
+                                    "type": "userMessage",
+                                    "id": format!("resume-item-{idx}"),
+                                    "content": [{ "type": "text", "text": prompt_text }],
+                                }
+                            }));
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if is_child_thread {
+                    let chunk = active_chunk_bytes(&failpoints, None);
+                    let start_resp = json!({
+                        "jsonrpc": JSONRPC_VERSION,
+                        "id": req_id,
+                        "result": {
+                            "turn": {
+                                "id": turn_id,
+                                "status": "inProgress",
+                            }
+                        }
+                    });
+                    if write_json_line(&mut agent_tx, &start_resp, chunk)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+
                 let prompt_images = extract_codex_prompt_images(&params);
                 let turn = {
                     let mut st = state.lock().unwrap();
@@ -1607,6 +2078,35 @@ fn codex_notification_from_update(
     default_item_id: &str,
     update: &Value,
 ) -> Option<Value> {
+    // Allow scenarios to inject authentic raw Codex v0.174 JSON-RPC notifications verbatim.
+    if let Some(raw_notif) = update.get("codexNotification") {
+        let method = raw_notif.get("method").and_then(Value::as_str)?;
+        let mut params = raw_notif
+            .get("params")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        if let Some(obj) = params.as_object_mut() {
+            if method.starts_with("item/") || method.starts_with("turn/") {
+                obj.entry("threadId")
+                    .or_insert_with(|| Value::String(thread_id.to_owned()));
+                obj.entry("turnId")
+                    .or_insert_with(|| Value::String(turn_id.to_owned()));
+            }
+            if let Some(item_obj) = obj.get_mut("item").and_then(Value::as_object_mut)
+                && item_obj.get("type").and_then(Value::as_str) == Some("collabAgentToolCall")
+            {
+                item_obj
+                    .entry("senderThreadId")
+                    .or_insert_with(|| Value::String(thread_id.to_owned()));
+            }
+        }
+        return Some(json!({
+            "jsonrpc": JSONRPC_VERSION,
+            "method": method,
+            "params": params,
+        }));
+    }
+
     let kind = update
         .get("sessionUpdate")
         .and_then(Value::as_str)
@@ -1698,7 +2198,8 @@ fn codex_notification_from_update(
         }
         "subagent_update" => {
             let subagent_id = update
-                .get("subagentId")
+                .get("agentThreadId")
+                .or_else(|| update.get("subagentId"))
                 .or_else(|| update.get("id"))
                 .and_then(Value::as_str)
                 .unwrap_or(default_item_id);
@@ -1710,76 +2211,69 @@ fn codex_notification_from_update(
                 status,
                 "completed" | "done" | "failed" | "error" | "cancelled" | "canceled"
             );
-            if is_terminal {
-                let mut item = json!({
-                    "type": "collabAgentToolCall",
-                    "id": subagent_id,
-                    "status": status,
-                });
-                for key in [
-                    "role",
-                    "model",
-                    "task",
-                    "latestActivity",
-                    "summary",
-                    "error",
-                ] {
-                    if let Some(v) = update.get(key) {
-                        item[key] = v.clone();
-                    }
-                }
-                Some(json!({
-                    "jsonrpc": JSONRPC_VERSION,
-                    "method": "item/completed",
-                    "params": {
-                        "threadId": thread_id,
-                        "turnId": turn_id,
-                        "item": item,
-                    }
-                }))
+            let agent_status = match status {
+                "pending_init" | "pendingInit" => "pendingInit",
+                "completed" | "done" => "completed",
+                "failed" | "error" => "errored",
+                "cancelled" | "canceled" => "interrupted",
+                _ => "running",
+            };
+            let tool = if is_terminal {
+                "wait"
             } else if update.get("latestActivity").is_some() && update.get("task").is_none() {
-                let activity = update
-                    .get("latestActivity")
+                "sendInput"
+            } else {
+                "spawnAgent"
+            };
+            let agent_message = if is_terminal {
+                update
+                    .get("summary")
+                    .or_else(|| update.get("error"))
                     .and_then(Value::as_str)
-                    .unwrap_or("");
-                let mut params = json!({
+            } else {
+                update.get("latestActivity").and_then(Value::as_str)
+            };
+            let mut agent_state = json!({ "status": agent_status });
+            if let Some(msg) = agent_message {
+                agent_state["message"] = Value::String(msg.to_owned());
+            }
+            let mut item = json!({
+                "type": "collabAgentToolCall",
+                "id": format!("call-{tool}-{subagent_id}"),
+                "tool": tool,
+                "status": "completed",
+                "senderThreadId": thread_id,
+                "receiverThreadIds": [subagent_id],
+                "agentsStates": {
+                    subagent_id: agent_state,
+                },
+            });
+            if let Some(role) = update.get("role").and_then(Value::as_str) {
+                item["source"] = json!({
+                    "subAgent": {
+                        "thread_spawn": {
+                            "parent_thread_id": thread_id,
+                            "depth": 1,
+                            "agent_role": role,
+                        }
+                    }
+                });
+            }
+            if let Some(model) = update.get("model") {
+                item["model"] = model.clone();
+            }
+            if let Some(task) = update.get("task") {
+                item["prompt"] = task.clone();
+            }
+            Some(json!({
+                "jsonrpc": JSONRPC_VERSION,
+                "method": "item/completed",
+                "params": {
                     "threadId": thread_id,
                     "turnId": turn_id,
-                    "itemId": subagent_id,
-                    "subagentId": subagent_id,
-                    "status": status,
-                    "latestActivity": activity,
-                    "delta": activity,
-                });
-                if let Some(role) = update.get("role") {
-                    params["role"] = role.clone();
+                    "item": item,
                 }
-                Some(json!({
-                    "jsonrpc": JSONRPC_VERSION,
-                    "method": "item/collabAgentToolCall/delta",
-                    "params": params,
-                }))
-            } else {
-                let mut item = json!({
-                    "type": "collabAgentToolCall",
-                    "id": subagent_id,
-                    "status": status,
-                });
-                for key in ["role", "model", "task", "latestActivity"] {
-                    if let Some(v) = update.get(key) {
-                        item[key] = v.clone();
-                    }
-                }
-                Some(json!({
-                    "jsonrpc": JSONRPC_VERSION,
-                    "method": "item/started",
-                    "params": {
-                        "threadId": thread_id,
-                        "turnId": turn_id,
-                        "item": item,
-                    }
-                }))
-            }
+            }))
         }
         _ => None,
     }

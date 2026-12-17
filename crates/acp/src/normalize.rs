@@ -347,6 +347,117 @@ pub fn normalize_session_update(
                 kind,
             )
         }
+        "subagent_activity" => {
+            let Some(run_key) = extract_str(
+                update,
+                &[
+                    "agentThreadId",
+                    "agent_thread_id",
+                    "childSessionId",
+                    "child_session_id",
+                    "subagentId",
+                    "subagent_id",
+                ],
+            )
+            .map(str::to_owned) else {
+                return Vec::new();
+            };
+            let step_id = extract_str(update, &["itemId", "item_id", "stepId", "step_id", "id"])
+                .unwrap_or("subagent-activity")
+                .to_owned();
+            let activity_kind = extract_str(update, &["kind", "activityKind", "activity_kind"])
+                .unwrap_or("interacted");
+            let phase = extract_str(update, &["phase"]).unwrap_or("completed");
+            let run_status = match activity_kind {
+                "started" | "interacted" => AgentRunStatus::Running,
+                "interrupted" => AgentRunStatus::Cancelled,
+                "completed" => AgentRunStatus::Completed,
+                _ => extract_str(update, &["status"])
+                    .map(AgentRunStatus::from_str_lossy)
+                    .unwrap_or(AgentRunStatus::Running),
+            };
+            let step_status = if phase == "started" {
+                "running"
+            } else if activity_kind == "interrupted" {
+                "cancelled"
+            } else {
+                "completed"
+            };
+            let agent_path = extract_str(update, &["agentPath", "agent_path"]);
+            let derived_role = extract_str(update, &["role", "agentRole", "agent_role", "agent"])
+                .or_else(|| {
+                    agent_path.and_then(|p| {
+                        p.rsplit('/')
+                            .find(|seg| !seg.trim().is_empty())
+                            .map(str::trim)
+                    })
+                })
+                .map(str::to_owned);
+            let detail = extract_str(
+                update,
+                &[
+                    "detail",
+                    "message",
+                    "latestActivity",
+                    "latest_activity",
+                    "agentPath",
+                    "agent_path",
+                ],
+            )
+            .map(str::to_owned);
+            let parent_key = extract_parent_correlation(update, meta).filter(|p| p != &run_key);
+            let raw_payload = update
+                .get("rawItem")
+                .cloned()
+                .unwrap_or_else(|| update.clone());
+
+            vec![
+                AcpNormalizedEvent::AgentRunUpsert {
+                    key: run_key.clone(),
+                    parent_key,
+                    swarm_ref: extract_str(
+                        update,
+                        &["swarmId", "swarm_id", "swarmRef", "swarm_ref"],
+                    )
+                    .map(str::to_owned),
+                    origin: AgentRunOrigin::ChildSession,
+                    role: derived_role,
+                    roster_name: extract_str(
+                        update,
+                        &[
+                            "rosterName",
+                            "roster_name",
+                            "agentNickname",
+                            "agent_nickname",
+                            "nickname",
+                        ],
+                    )
+                    .map(str::to_owned),
+                    model: extract_str(update, &["model"]).map(str::to_owned),
+                    status: run_status,
+                    task: None,
+                    latest_activity: detail.clone(),
+                    summary: None,
+                    error: None,
+                    child_session_id: Some(run_key.clone()),
+                    target_thread_id: None,
+                    depth: update
+                        .get("depth")
+                        .and_then(Value::as_u64)
+                        .and_then(|d| u8::try_from(d).ok()),
+                    visibility_tier: SubagentVisibilityTier::FullTranscript,
+                },
+                AcpNormalizedEvent::AgentRunStep {
+                    run_key,
+                    step_id,
+                    kind: "subagent_activity".to_owned(),
+                    name: activity_kind.to_owned(),
+                    status: step_status.to_owned(),
+                    detail,
+                    raw_payload,
+                },
+            ]
+        }
         "swarm_update" => {
             let swarm_ref = extract_str(update, &["swarmId", "swarm_id", "swarmRef", "swarm_ref"])
                 .unwrap_or("swarm")

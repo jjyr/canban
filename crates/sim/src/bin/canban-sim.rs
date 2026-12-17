@@ -1366,6 +1366,9 @@ fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
         Scenario::ChannelMultiplatformAndAcpMode => {
             CHANNEL_MULTIPLATFORM_AND_ACP_MODE_REQUIRED_COVERAGE
         }
+        Scenario::CodexSubagent => {
+            canban_sim::scenarios::codex_subagent::CODEX_SUBAGENT_REQUIRED_COVERAGE
+        }
         _ => &[],
     }
 }

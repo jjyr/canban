@@ -9,6 +9,7 @@ pub mod channel_telegram_lifecycle;
 pub mod chaos;
 pub mod chat_to_kanban_delivery;
 pub mod client_pages;
+pub mod codex_subagent;
 pub mod env_sync;
 mod file_editor_ui;
 pub mod github_sync;
@@ -92,6 +93,7 @@ pub enum Scenario {
     ChannelTelegramLifecycle,
     ChannelSecurityAndFormatting,
     ChannelMultiplatformAndAcpMode,
+    CodexSubagent,
     Chaos,
 }
 
@@ -131,6 +133,7 @@ impl Scenario {
         Scenario::ChannelTelegramLifecycle,
         Scenario::ChannelSecurityAndFormatting,
         Scenario::ChannelMultiplatformAndAcpMode,
+        Scenario::CodexSubagent,
     ];
 
     pub fn name(&self) -> &'static str {
@@ -170,6 +173,7 @@ impl Scenario {
             Scenario::ChannelTelegramLifecycle => "channel_telegram_lifecycle",
             Scenario::ChannelSecurityAndFormatting => "channel_security_and_formatting",
             Scenario::ChannelMultiplatformAndAcpMode => "channel_multiplatform_and_acp_mode",
+            Scenario::CodexSubagent => "codex_subagent",
             Scenario::Chaos => "chaos",
         }
     }
@@ -239,6 +243,7 @@ impl Scenario {
             "channel_multiplatform_and_acp_mode" | "channel_multiplatform" | "acp_mode" => {
                 Ok(Scenario::ChannelMultiplatformAndAcpMode)
             }
+            "codex_subagent" | "codex" => Ok(Scenario::CodexSubagent),
             "chaos" | "fuzz" => Ok(Scenario::Chaos),
             other => bail!(
                 "Unknown scenario '{other}'. Expected one of: card_automation, remote_faults, github_sync, client_pages, env_sync, herdr_lifecycle, reclaim, notifications, schedules_and_budget, workflow_faults, multi_client_sync, transport_auth, workspaces_delivery, project_import_export, sessions_and_adoption, review_and_events, scheduler_cross_contention, ui_hover_stability, ui_perf_async, acp_lifecycle_recovery, mcp_permission_and_security, bot_kanban_decoupling, chat_to_kanban_delivery, multihost_chief_aggregation, multi_host_web_payload, web_flaky_reconnect_and_stream, web_gateway_lifecycle, workflow_bot_acp_execution, channel_telegram_lifecycle, channel_security_and_formatting, chaos"
@@ -284,6 +289,7 @@ pub fn run_scenario(scenario: Scenario, seed: u64, ops: usize) -> Result<u64> {
         Scenario::ChannelTelegramLifecycle => channel_telegram_lifecycle::run(seed),
         Scenario::ChannelSecurityAndFormatting => channel_security_and_formatting::run(seed),
         Scenario::ChannelMultiplatformAndAcpMode => channel_multiplatform_and_acp_mode::run(seed),
+        Scenario::CodexSubagent => codex_subagent::run(seed),
         Scenario::Chaos => chaos::run(seed, ops),
     }
 }

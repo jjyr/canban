@@ -24,6 +24,7 @@ use tokio::{
 };
 
 use crate::{
+    normalize::{AgentRunControlAction, ChildTranscriptItem, ChildTranscriptPage},
     protocol::{
         ACP_PROTOCOL_VERSION, AcpContentBlock, AcpEvent, AcpImplementationInfo,
         AcpInitializeParams, AcpInitializeResult, AcpJsonRpcError, AcpJsonRpcId,
@@ -45,6 +46,8 @@ const ERR_METHOD_NOT_FOUND: i64 = -32601;
 const ERR_STREAM_CLOSED: i64 = -32099;
 const SKILLS_LIST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CODEX_SKILLS: usize = 500;
+const MAX_CHILD_TRANSCRIPT_SCAN_ITEMS: usize = 2000;
+const MAX_CHILD_TRANSCRIPT_PAGE_ROUNDS: usize = 40;
 
 type PendingMap =
     BTreeMap<AcpJsonRpcId, oneshot::Sender<std::result::Result<Value, AcpJsonRpcError>>>;
@@ -82,6 +85,7 @@ where
     outbound_tx: mpsc::Sender<Vec<u8>>,
     pending: Arc<Mutex<PendingMap>>,
     active_turn: Arc<Mutex<Option<ActiveTurn>>>,
+    root_thread_id: Arc<Mutex<Option<String>>>,
     state: Mutex<CodexSessionState>,
     event_tx: mpsc::Sender<AcpEvent>,
     event_rx: Mutex<mpsc::Receiver<AcpEvent>>,
@@ -124,6 +128,7 @@ where
         let (event_tx, event_rx) = mpsc::channel::<AcpEvent>(EVENT_CHANNEL_CAPACITY);
         let pending = Arc::new(Mutex::new(PendingMap::new()));
         let active_turn = Arc::new(Mutex::new(None));
+        let root_thread_id = Arc::new(Mutex::new(None));
 
         let writer_pending = Arc::clone(&pending);
         let writer_active_turn = Arc::clone(&active_turn);
@@ -136,12 +141,14 @@ where
 
         let reader_pending = Arc::clone(&pending);
         let reader_active_turn = Arc::clone(&active_turn);
+        let reader_root_thread = Arc::clone(&root_thread_id);
         let reader_outbound = outbound_tx.clone();
         let reader_event_tx = event_tx.clone();
         let reader_task = tokio::spawn(run_reader(
             reader,
             reader_pending,
             reader_active_turn,
+            reader_root_thread,
             reader_outbound,
             reader_event_tx,
         ));
@@ -151,6 +158,7 @@ where
             outbound_tx,
             pending,
             active_turn,
+            root_thread_id,
             state: Mutex::new(CodexSessionState::default()),
             event_tx,
             event_rx: Mutex::new(event_rx),
@@ -236,6 +244,7 @@ where
         let value = self.request("thread/start", Value::Object(req)).await?;
         let thread_id = extract_thread_id(&value)
             .context("codex app-server thread/start result missing thread.id")?;
+        *self.root_thread_id.lock().await = Some(thread_id.clone());
         self.refresh_available_commands(&thread_id, &cwd).await;
         Ok(AcpSessionNewResult {
             session_id: thread_id,
@@ -257,6 +266,7 @@ where
         }
         let value = self.request("thread/resume", Value::Object(req)).await?;
         let thread_id = extract_thread_id(&value).unwrap_or(requested_id);
+        *self.root_thread_id.lock().await = Some(thread_id.clone());
         self.refresh_available_commands(&thread_id, &cwd).await;
         Ok(AcpSessionLoadResult {
             session_id: thread_id,
@@ -575,6 +585,363 @@ where
         let mut rx = self.event_rx.try_lock().ok()?;
         rx.try_recv().ok()
     }
+
+    async fn find_child_turn(
+        &self,
+        child_thread_id: &str,
+    ) -> Result<(Option<String>, Option<String>)> {
+        let resp = self
+            .request(
+                "thread/turns/list",
+                json!({
+                    "threadId": child_thread_id,
+                    "itemsView": "notLoaded",
+                    "sortDirection": "desc",
+                    "limit": 10,
+                }),
+            )
+            .await?;
+        let data = resp
+            .get("data")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut in_progress = None;
+        let mut latest = None;
+        for turn in data {
+            let Some(tid) = turn
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if latest.is_none() {
+                latest = Some(tid.to_owned());
+            }
+            if turn.get("status").and_then(Value::as_str) == Some("inProgress") {
+                in_progress = Some(tid.to_owned());
+                break;
+            }
+        }
+        Ok((in_progress, latest))
+    }
+
+    /// Fetches a paginated transcript for a live Codex child thread via `thread/read`
+    /// (`includeTurns: false`), `thread/turns/list`, and paginated `thread/items/list`.
+    pub async fn fetch_child_transcript(
+        &self,
+        child_thread_id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<ChildTranscriptPage> {
+        let thread_id = child_thread_id.trim();
+        if thread_id.is_empty() {
+            bail!("codex child threadId is required");
+        }
+        let page_limit = limit.clamp(1, 200);
+
+        let thread_resp = self
+            .request(
+                "thread/read",
+                json!({
+                    "threadId": thread_id,
+                    "includeTurns": false,
+                }),
+            )
+            .await?;
+        let fallback_created_at = thread_resp
+            .get("thread")
+            .and_then(|t| t.get("createdAt"))
+            .and_then(Value::as_u64)
+            .map(|sec| sec.saturating_mul(1000))
+            .unwrap_or(0);
+
+        // Validate paginated turns metadata per Codex v0.174 contract without hydrating full history.
+        let _turns_resp = self
+            .request(
+                "thread/turns/list",
+                json!({
+                    "threadId": thread_id,
+                    "itemsView": "notLoaded",
+                    "sortDirection": "asc",
+                    "limit": 100,
+                }),
+            )
+            .await?;
+
+        let trimmed_cursor = cursor.map(str::trim).filter(|c| !c.is_empty());
+        let before_seq = trimmed_cursor
+            .and_then(|c| c.strip_prefix("before:"))
+            .and_then(|n| n.parse::<u64>().ok());
+        let after_seq = trimmed_cursor
+            .and_then(|c| c.strip_prefix("after:"))
+            .and_then(|n| n.parse::<u64>().ok());
+        let opaque_cursor = if before_seq.is_none() && after_seq.is_none() {
+            trimmed_cursor
+        } else {
+            None
+        };
+
+        if before_seq.is_none() && after_seq.is_none() {
+            let mut req = Map::new();
+            req.insert("threadId".to_owned(), Value::String(thread_id.to_owned()));
+            req.insert("sortDirection".to_owned(), Value::String("asc".to_owned()));
+            req.insert("limit".to_owned(), json!(page_limit));
+            if let Some(c) = opaque_cursor {
+                req.insert("cursor".to_owned(), Value::String(c.to_owned()));
+            }
+            let items_resp = self
+                .request("thread/items/list", Value::Object(req))
+                .await?;
+            let entries = items_resp
+                .get("data")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let next_cursor = items_resp
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let overflow = entries.len() > page_limit;
+            let items: Vec<ChildTranscriptItem> = entries
+                .iter()
+                .take(page_limit)
+                .enumerate()
+                .map(|(idx, entry)| {
+                    map_codex_thread_item_entry(entry, (idx as u64) + 1, fallback_created_at)
+                })
+                .collect();
+            let has_more = overflow || next_cursor.is_some();
+            return Ok(ChildTranscriptPage {
+                child_session_id: thread_id.to_owned(),
+                items,
+                has_more,
+                next_cursor,
+            });
+        }
+
+        // Sequence-anchored pagination (`before:<seq>` or `after:<seq>`): scan ascending
+        // pages from `thread/items/list` with bounded rounds and assign deterministic 1-based
+        // monotonic sequences across the child thread.
+        let batch_limit = page_limit.clamp(50, 200);
+        let mut all_items: Vec<ChildTranscriptItem> = Vec::new();
+        let mut wire_cursor: Option<String> = None;
+        let mut server_has_more = false;
+        let stop_after = match (after_seq, before_seq) {
+            (Some(a), _) => (a as usize)
+                .saturating_add(page_limit)
+                .saturating_add(1)
+                .min(MAX_CHILD_TRANSCRIPT_SCAN_ITEMS),
+            (None, Some(b)) => (b as usize).min(MAX_CHILD_TRANSCRIPT_SCAN_ITEMS),
+            (None, None) => page_limit,
+        };
+
+        for _ in 0..MAX_CHILD_TRANSCRIPT_PAGE_ROUNDS {
+            let mut req = Map::new();
+            req.insert("threadId".to_owned(), Value::String(thread_id.to_owned()));
+            req.insert("sortDirection".to_owned(), Value::String("asc".to_owned()));
+            req.insert("limit".to_owned(), json!(batch_limit));
+            if let Some(ref c) = wire_cursor {
+                req.insert("cursor".to_owned(), Value::String(c.clone()));
+            }
+            let items_resp = self
+                .request("thread/items/list", Value::Object(req))
+                .await?;
+            let entries = items_resp
+                .get("data")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            for entry in entries {
+                if all_items.len() >= MAX_CHILD_TRANSCRIPT_SCAN_ITEMS {
+                    break;
+                }
+                let seq = (all_items.len() as u64) + 1;
+                all_items.push(map_codex_thread_item_entry(entry, seq, fallback_created_at));
+            }
+            wire_cursor = items_resp
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            server_has_more = wire_cursor.is_some();
+            if wire_cursor.is_none() || entries.is_empty() || all_items.len() >= stop_after {
+                break;
+            }
+        }
+
+        if let Some(after) = after_seq {
+            let filtered: Vec<ChildTranscriptItem> = all_items
+                .into_iter()
+                .filter(|it| it.sequence > after)
+                .collect();
+            let has_more = filtered.len() > page_limit || server_has_more;
+            let items: Vec<ChildTranscriptItem> = filtered.into_iter().take(page_limit).collect();
+            let next_cursor = if has_more {
+                items.last().map(|it| format!("after:{}", it.sequence))
+            } else {
+                None
+            };
+            return Ok(ChildTranscriptPage {
+                child_session_id: thread_id.to_owned(),
+                items,
+                has_more,
+                next_cursor,
+            });
+        }
+
+        let before = before_seq.unwrap_or(u64::MAX);
+        let filtered: Vec<ChildTranscriptItem> = all_items
+            .into_iter()
+            .filter(|it| it.sequence < before)
+            .collect();
+        let has_more = filtered.len() > page_limit;
+        let skip = filtered.len().saturating_sub(page_limit);
+        let items: Vec<ChildTranscriptItem> = filtered.into_iter().skip(skip).collect();
+        let next_cursor = if has_more {
+            items.first().map(|it| format!("before:{}", it.sequence))
+        } else {
+            None
+        };
+        Ok(ChildTranscriptPage {
+            child_session_id: thread_id.to_owned(),
+            items,
+            has_more,
+            next_cursor,
+        })
+    }
+
+    /// Issues an interactive control action (`steer`, `interrupt`, `cancel`, `resume`) against
+    /// a live Codex child thread using verified Codex v0.174 JSON-RPC methods (`turn/steer`,
+    /// `turn/interrupt`, `thread/unsubscribe`, `thread/resume` + `turn/start`).
+    pub async fn control_child(
+        &self,
+        child_thread_id: &str,
+        action: AgentRunControlAction,
+    ) -> Result<Value> {
+        let thread_id = child_thread_id.trim();
+        if thread_id.is_empty() {
+            bail!("codex child threadId is required");
+        }
+
+        match action {
+            AgentRunControlAction::Steer { text } => {
+                let prompt = text.trim();
+                if prompt.is_empty() {
+                    bail!("steer text must not be empty");
+                }
+                let (in_progress_turn_id, _) = self.find_child_turn(thread_id).await?;
+                let expected_turn_id = in_progress_turn_id.with_context(|| {
+                    format!("codex child thread '{thread_id}' has no active turn to steer")
+                })?;
+                let resp = self
+                    .request(
+                        "turn/steer",
+                        json!({
+                            "threadId": thread_id,
+                            "expectedTurnId": expected_turn_id,
+                            "input": [{ "type": "text", "text": prompt }],
+                        }),
+                    )
+                    .await?;
+                let turn_id = resp
+                    .get("turnId")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&expected_turn_id);
+                Ok(json!({
+                    "method": "turn/steer",
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "result": resp,
+                }))
+            }
+            AgentRunControlAction::Interrupt => {
+                let (in_progress_turn_id, latest_turn_id) = self.find_child_turn(thread_id).await?;
+                if let Some(turn_id) = in_progress_turn_id.or(latest_turn_id) {
+                    let resp = self
+                        .request(
+                            "turn/interrupt",
+                            json!({
+                                "threadId": thread_id,
+                                "turnId": turn_id,
+                            }),
+                        )
+                        .await?;
+                    Ok(json!({
+                        "method": "turn/interrupt",
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "result": resp,
+                    }))
+                } else {
+                    Ok(json!({
+                        "method": "turn/interrupt",
+                        "threadId": thread_id,
+                        "noop": true,
+                    }))
+                }
+            }
+            AgentRunControlAction::Cancel => {
+                if let Ok((Some(turn_id), _)) = self.find_child_turn(thread_id).await {
+                    let _ = self
+                        .request(
+                            "turn/interrupt",
+                            json!({
+                                "threadId": thread_id,
+                                "turnId": turn_id,
+                            }),
+                        )
+                        .await;
+                }
+                let resp = self
+                    .request("thread/unsubscribe", json!({ "threadId": thread_id }))
+                    .await?;
+                Ok(json!({
+                    "method": "thread/unsubscribe",
+                    "threadId": thread_id,
+                    "result": resp,
+                }))
+            }
+            AgentRunControlAction::Resume { text } => {
+                let resume_resp = self
+                    .request(
+                        "thread/resume",
+                        json!({
+                            "threadId": thread_id,
+                            "excludeTurns": true,
+                        }),
+                    )
+                    .await?;
+                let started_turn_id = if let Some(prompt) =
+                    text.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    let start_resp = self
+                        .request(
+                            "turn/start",
+                            json!({
+                                "threadId": thread_id,
+                                "input": [{ "type": "text", "text": prompt }],
+                            }),
+                        )
+                        .await?;
+                    extract_turn_id(&start_resp)
+                } else {
+                    None
+                };
+                Ok(json!({
+                    "method": "thread/resume",
+                    "threadId": thread_id,
+                    "turnId": started_turn_id,
+                    "result": resume_resp,
+                }))
+            }
+        }
+    }
 }
 
 impl<R, W> StructuredSession for CodexAppServerSession<R, W>
@@ -642,6 +1009,29 @@ where
 
     fn try_next_event(&self) -> Option<AcpEvent> {
         CodexAppServerSession::try_next_event(self)
+    }
+
+    fn fetch_child_transcript(
+        &self,
+        child_session_id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<ChildTranscriptPage>> {
+        let child_id = child_session_id.to_owned();
+        let cursor = cursor.map(str::to_owned);
+        Box::pin(async move {
+            CodexAppServerSession::fetch_child_transcript(self, &child_id, cursor.as_deref(), limit)
+                .await
+        })
+    }
+
+    fn control_child(
+        &self,
+        child_session_id: &str,
+        action: AgentRunControlAction,
+    ) -> BoxFuture<'_, Result<Value>> {
+        let child_id = child_session_id.to_owned();
+        Box::pin(async move { CodexAppServerSession::control_child(self, &child_id, action).await })
     }
 }
 
@@ -838,16 +1228,36 @@ async fn run_writer<W: AsyncWrite + Unpin + Send + 'static>(
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct PendingSpawnMeta {
+    prompt: Option<String>,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+    role: Option<String>,
+    roster_name: Option<String>,
+    agent_path: Option<String>,
+    parent_thread_id: Option<String>,
+    depth: Option<u8>,
+}
+
+#[derive(Default)]
+struct ReaderState {
+    streamed_text_items: BTreeSet<String>,
+    known_child_threads: BTreeSet<String>,
+    pending_spawns: BTreeMap<String, PendingSpawnMeta>,
+}
+
 async fn run_reader<R: AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
     pending: Arc<Mutex<PendingMap>>,
     active_turn: Arc<Mutex<Option<ActiveTurn>>>,
+    root_thread_id: Arc<Mutex<Option<String>>>,
     outbound_tx: mpsc::Sender<Vec<u8>>,
     event_tx: mpsc::Sender<AcpEvent>,
 ) {
     let mut line_buf: Vec<u8> = Vec::with_capacity(READ_CHUNK_SIZE);
     let mut chunk = [0u8; READ_CHUNK_SIZE];
-    let mut streamed_text_items: BTreeSet<String> = BTreeSet::new();
+    let mut reader_state = ReaderState::default();
 
     loop {
         match reader.read(&mut chunk).await {
@@ -858,9 +1268,10 @@ async fn run_reader<R: AsyncRead + Unpin + Send + 'static>(
                         &trailing,
                         &pending,
                         &active_turn,
+                        &root_thread_id,
                         &outbound_tx,
                         &event_tx,
-                        &mut streamed_text_items,
+                        &mut reader_state,
                     )
                     .await;
                 }
@@ -885,9 +1296,10 @@ async fn run_reader<R: AsyncRead + Unpin + Send + 'static>(
                         &raw_line,
                         &pending,
                         &active_turn,
+                        &root_thread_id,
                         &outbound_tx,
                         &event_tx,
-                        &mut streamed_text_items,
+                        &mut reader_state,
                     )
                     .await;
                 }
@@ -910,9 +1322,10 @@ async fn handle_raw_line(
     raw_bytes: &[u8],
     pending: &Arc<Mutex<PendingMap>>,
     active_turn: &Arc<Mutex<Option<ActiveTurn>>>,
+    root_thread_id: &Arc<Mutex<Option<String>>>,
     outbound_tx: &mpsc::Sender<Vec<u8>>,
     event_tx: &mpsc::Sender<AcpEvent>,
-    streamed_text_items: &mut BTreeSet<String>,
+    reader_state: &mut ReaderState,
 ) {
     let line = match std::str::from_utf8(raw_bytes) {
         Ok(s) => s.trim(),
@@ -964,7 +1377,13 @@ async fn handle_raw_line(
         // Server-to-client approval requests.
         (Some(method), Some(id)) => {
             let params = obj.get("params").cloned().unwrap_or(Value::Null);
-            if let Some(perm_params) = translate_codex_approval_request(method, &params) {
+            let root_tid = root_thread_id.lock().await.clone();
+            if let Some(perm_params) = translate_codex_approval_request(
+                method,
+                &params,
+                root_tid.as_deref(),
+                &reader_state.known_child_threads,
+            ) {
                 let responder =
                     PermissionResponder::new_codex_approval(id.clone(), outbound_tx.clone());
                 let _ = event_tx
@@ -986,17 +1405,24 @@ async fn handle_raw_line(
         (Some(method), None) => {
             let params = obj.get("params").cloned().unwrap_or(Value::Null);
             if method == "turn/completed" {
+                let completed_thread_id = params.get("threadId").and_then(Value::as_str);
                 let completed_turn_id = extract_turn_id(&params);
                 let mut guard = active_turn.lock().await;
-                let matches_active = match (guard.as_ref(), completed_turn_id.as_deref()) {
-                    (Some(current), Some(cid)) => {
-                        current.turn_id.as_deref().is_none_or(|tid| tid == cid)
+                let matches_active = match guard.as_ref() {
+                    Some(current) => {
+                        let thread_ok = completed_thread_id
+                            .is_none_or(|ctid| ctid.is_empty() || ctid == current.thread_id);
+                        let turn_ok =
+                            match (current.turn_id.as_deref(), completed_turn_id.as_deref()) {
+                                (Some(expected), Some(cid)) => expected == cid,
+                                _ => true,
+                            };
+                        thread_ok && turn_ok
                     }
-                    (Some(_), None) => true,
-                    (None, _) => false,
+                    None => false,
                 };
                 if matches_active {
-                    streamed_text_items.clear();
+                    reader_state.streamed_text_items.clear();
                     let turn_result = build_turn_result(&params);
                     if let Some(current) = guard.take() {
                         let _ = current.done_tx.send(turn_result);
@@ -1023,9 +1449,13 @@ async fn handle_raw_line(
                     .await;
                 return;
             }
-            if let Some(update) = translate_codex_notification(method, &params, streamed_text_items)
-            {
-                let _ = event_tx.send(AcpEvent::SessionUpdate(update)).await;
+            let root_tid = root_thread_id.lock().await.clone();
+            let updates =
+                translate_codex_notification(method, &params, root_tid.as_deref(), reader_state);
+            if !updates.is_empty() {
+                for update in updates {
+                    let _ = event_tx.send(AcpEvent::SessionUpdate(update)).await;
+                }
             } else {
                 let _ = event_tx
                     .send(AcpEvent::Notification {
@@ -1077,6 +1507,8 @@ async fn handle_raw_line(
 fn translate_codex_approval_request(
     method: &str,
     params: &Value,
+    root_thread_id: Option<&str>,
+    known_child_threads: &BTreeSet<String>,
 ) -> Option<AcpPermissionRequestParams> {
     let (default_title, kind) = match method {
         "item/commandExecution/requestApproval" | "execCommandApproval" => {
@@ -1098,12 +1530,19 @@ fn translate_codex_approval_request(
         _ => return None,
     };
 
-    let session_id = params
+    let raw_thread_id = params
         .get("threadId")
         .or_else(|| params.get("conversationId"))
         .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
+        .unwrap_or_default();
+    let is_child_thread = !raw_thread_id.is_empty()
+        && (known_child_threads.contains(raw_thread_id)
+            || root_thread_id.is_some_and(|root| !root.is_empty() && root != raw_thread_id));
+    let session_id = if is_child_thread {
+        root_thread_id.unwrap_or(raw_thread_id).to_owned()
+    } else {
+        raw_thread_id.to_owned()
+    };
     let tool_call_id = params
         .get("itemId")
         .or_else(|| params.get("callId"))
@@ -1111,14 +1550,19 @@ fn translate_codex_approval_request(
         .unwrap_or("codex-approval")
         .to_owned();
 
+    let mut tool_call = json!({
+        "toolCallId": tool_call_id,
+        "title": default_title,
+        "kind": kind,
+        "rawInput": params,
+    });
+    if is_child_thread {
+        tool_call["agentThreadId"] = Value::String(raw_thread_id.to_owned());
+    }
+
     Some(AcpPermissionRequestParams {
         session_id,
-        tool_call: json!({
-            "toolCallId": tool_call_id,
-            "title": default_title,
-            "kind": kind,
-            "rawInput": params,
-        }),
+        tool_call,
         options: vec![
             AcpPermissionOption {
                 option_id: "allow_once".to_owned(),
@@ -1143,8 +1587,9 @@ fn translate_codex_approval_request(
 fn translate_codex_notification(
     method: &str,
     params: &Value,
-    streamed_text_items: &mut BTreeSet<String>,
-) -> Option<AcpSessionUpdateParams> {
+    root_thread_id: Option<&str>,
+    reader_state: &mut ReaderState,
+) -> Vec<AcpSessionUpdateParams> {
     let session_id = params
         .get("threadId")
         .and_then(Value::as_str)
@@ -1153,94 +1598,122 @@ fn translate_codex_notification(
 
     match method {
         "item/agentMessage/delta" => {
-            let delta = params.get("delta").and_then(Value::as_str)?;
-            if delta.is_empty() {
-                return None;
-            }
+            let Some(delta) = params
+                .get("delta")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return Vec::new();
+            };
             if let Some(item_id) = params.get("itemId").and_then(Value::as_str) {
-                streamed_text_items.insert(item_id.to_owned());
+                reader_state.streamed_text_items.insert(item_id.to_owned());
             }
-            Some(AcpSessionUpdateParams {
+            vec![AcpSessionUpdateParams {
                 session_id,
                 update: json!({
                     "sessionUpdate": "agent_message_chunk",
                     "content": { "type": "text", "text": delta },
                 }),
                 meta: None,
-            })
+            }]
         }
         "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
-            let delta = params.get("delta").and_then(Value::as_str)?;
-            if delta.is_empty() {
-                return None;
-            }
-            Some(AcpSessionUpdateParams {
+            let Some(delta) = params
+                .get("delta")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return Vec::new();
+            };
+            vec![AcpSessionUpdateParams {
                 session_id,
                 update: json!({
                     "sessionUpdate": "agent_thought_chunk",
                     "content": { "type": "text", "text": delta },
                 }),
                 meta: None,
-            })
+            }]
         }
         "item/started" => {
-            let item = params.get("item")?;
-            let item_type = item.get("type").and_then(Value::as_str)?;
+            let Some(item) = params.get("item") else {
+                return Vec::new();
+            };
+            let Some(item_type) = item.get("type").and_then(Value::as_str) else {
+                return Vec::new();
+            };
             let item_id = item
                 .get("id")
                 .and_then(Value::as_str)
                 .unwrap_or("codex-item");
-            if matches!(
-                item_type,
-                "collabAgentToolCall" | "agent_spawn" | "subagent"
-            ) {
-                return Some(build_codex_subagent_update(
-                    session_id, item, item_id, "running",
-                ));
+            match item_type {
+                "collabAgentToolCall" => translate_collab_agent_tool_call(
+                    &session_id,
+                    root_thread_id,
+                    item,
+                    item_id,
+                    true,
+                    reader_state,
+                ),
+                "subAgentActivity" => translate_subagent_activity(
+                    &session_id,
+                    root_thread_id,
+                    item,
+                    item_id,
+                    true,
+                    reader_state,
+                )
+                .into_iter()
+                .collect(),
+                "commandExecution" | "fileChange" | "mcpToolCall" => {
+                    let (title, raw_input) = match item_type {
+                        "commandExecution" => (
+                            item.get("command")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Run command")
+                                .to_owned(),
+                            item.clone(),
+                        ),
+                        "fileChange" => ("Edit files".to_owned(), item.clone()),
+                        "mcpToolCall" => (
+                            item.get("tool")
+                                .or_else(|| item.get("server"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("MCP tool")
+                                .to_owned(),
+                            item.get("arguments")
+                                .cloned()
+                                .unwrap_or_else(|| item.clone()),
+                        ),
+                        _ => unreachable!(),
+                    };
+                    vec![AcpSessionUpdateParams {
+                        session_id,
+                        update: json!({
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": item_id,
+                            "title": title,
+                            "status": "running",
+                            "rawInput": raw_input,
+                        }),
+                        meta: None,
+                    }]
+                }
+                _ => Vec::new(),
             }
-            let (title, raw_input) = match item_type {
-                "commandExecution" => (
-                    item.get("command")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Run command")
-                        .to_owned(),
-                    item.clone(),
-                ),
-                "fileChange" => ("Edit files".to_owned(), item.clone()),
-                "mcpToolCall" => (
-                    item.get("tool")
-                        .or_else(|| item.get("server"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("MCP tool")
-                        .to_owned(),
-                    item.get("arguments")
-                        .cloned()
-                        .unwrap_or_else(|| item.clone()),
-                ),
-                _ => return None,
-            };
-            Some(AcpSessionUpdateParams {
-                session_id,
-                update: json!({
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": item_id,
-                    "title": title,
-                    "status": "running",
-                    "rawInput": raw_input,
-                }),
-                meta: None,
-            })
         }
         "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
             let item_id = params
                 .get("itemId")
                 .and_then(Value::as_str)
                 .unwrap_or("codex-item");
-            let delta = params.get("delta").and_then(Value::as_str)?;
-            if delta.is_empty() {
-                return None;
-            }
-            Some(AcpSessionUpdateParams {
+            let Some(delta) = params
+                .get("delta")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return Vec::new();
+            };
+            vec![AcpSessionUpdateParams {
                 session_id,
                 update: json!({
                     "sessionUpdate": "tool_call_update",
@@ -1249,32 +1722,39 @@ fn translate_codex_notification(
                     "rawOutput": delta,
                 }),
                 meta: None,
-            })
+            }]
         }
         "item/completed" => {
-            let item = params.get("item")?;
-            let item_type = item.get("type").and_then(Value::as_str)?;
+            let Some(item) = params.get("item") else {
+                return Vec::new();
+            };
+            let Some(item_type) = item.get("type").and_then(Value::as_str) else {
+                return Vec::new();
+            };
             let item_id = item
                 .get("id")
                 .and_then(Value::as_str)
                 .unwrap_or("codex-item");
             match item_type {
                 "agentMessage" => {
-                    if streamed_text_items.contains(item_id) {
-                        return None;
+                    if reader_state.streamed_text_items.contains(item_id) {
+                        return Vec::new();
                     }
-                    let text = item.get("text").and_then(Value::as_str)?;
-                    if text.is_empty() {
-                        return None;
-                    }
-                    Some(AcpSessionUpdateParams {
+                    let Some(text) = item
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return Vec::new();
+                    };
+                    vec![AcpSessionUpdateParams {
                         session_id,
                         update: json!({
                             "sessionUpdate": "agent_message_chunk",
                             "content": { "type": "text", "text": text },
                         }),
                         meta: None,
-                    })
+                    }]
                 }
                 "commandExecution" | "fileChange" | "mcpToolCall" => {
                     let status = match item
@@ -1309,65 +1789,88 @@ fn translate_codex_notification(
                     if let Some(err) = error {
                         upd["error"] = Value::String(err);
                     }
-                    Some(AcpSessionUpdateParams {
+                    vec![AcpSessionUpdateParams {
                         session_id,
                         update: upd,
                         meta: None,
-                    })
+                    }]
                 }
-                "collabAgentToolCall" | "agent_spawn" | "subagent" => {
-                    let default_status = match item
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .unwrap_or("completed")
-                    {
-                        "failed" | "declined" | "error" => "failed",
-                        "cancelled" | "canceled" | "interrupted" => "cancelled",
-                        _ => "completed",
-                    };
-                    Some(build_codex_subagent_update(
-                        session_id,
-                        item,
-                        item_id,
-                        default_status,
-                    ))
-                }
-                _ => None,
+                "collabAgentToolCall" => translate_collab_agent_tool_call(
+                    &session_id,
+                    root_thread_id,
+                    item,
+                    item_id,
+                    false,
+                    reader_state,
+                ),
+                "subAgentActivity" => translate_subagent_activity(
+                    &session_id,
+                    root_thread_id,
+                    item,
+                    item_id,
+                    false,
+                    reader_state,
+                )
+                .into_iter()
+                .collect(),
+                _ => Vec::new(),
             }
         }
-        "item/collabAgentToolCall/delta"
-        | "collabAgentToolCall/delta"
-        | "collabAgentToolCall"
-        | "agent_spawn"
-        | "subagent_started"
-        | "subagent_delta"
-        | "subagent_completed"
-        | "subagent/started"
-        | "subagent/delta"
-        | "subagent/completed"
-        | "subagent/update" => {
-            let src = params.get("item").unwrap_or(params);
-            let default_id = params
-                .get("itemId")
-                .or_else(|| params.get("subagentId"))
-                .or_else(|| params.get("callId"))
-                .and_then(Value::as_str)
-                .unwrap_or("codex-subagent");
-            let default_status = match method {
-                "subagent_completed" | "subagent/completed" => "completed",
-                _ => "running",
+        "thread/started" => translate_codex_thread_started(params, root_thread_id, reader_state)
+            .into_iter()
+            .collect(),
+        "thread/status/changed" => {
+            if session_id.is_empty()
+                || !reader_state.known_child_threads.contains(&session_id)
+                || root_thread_id.is_some_and(|root| root == session_id)
+            {
+                return Vec::new();
+            }
+            let status_type = params
+                .get("status")
+                .and_then(|s| s.get("type").and_then(Value::as_str).or_else(|| s.as_str()))
+                .unwrap_or("");
+            let mapped = match status_type {
+                "active" => "running",
+                "idle" => "waiting",
+                "systemError" => "failed",
+                "notLoaded" => "stopped",
+                _ => return Vec::new(),
             };
-            Some(build_codex_subagent_update(
-                session_id,
-                src,
-                default_id,
-                default_status,
-            ))
+            vec![AcpSessionUpdateParams {
+                session_id: root_thread_id.unwrap_or(&session_id).to_owned(),
+                update: json!({
+                    "sessionUpdate": "subagent_update",
+                    "agentThreadId": session_id,
+                    "subagentId": session_id,
+                    "status": mapped,
+                }),
+                meta: None,
+            }]
+        }
+        "thread/closed" => {
+            if session_id.is_empty()
+                || !reader_state.known_child_threads.contains(&session_id)
+                || root_thread_id.is_some_and(|root| root == session_id)
+            {
+                return Vec::new();
+            }
+            vec![AcpSessionUpdateParams {
+                session_id: root_thread_id.unwrap_or(&session_id).to_owned(),
+                update: json!({
+                    "sessionUpdate": "subagent_update",
+                    "agentThreadId": session_id,
+                    "subagentId": session_id,
+                    "status": "cancelled",
+                }),
+                meta: None,
+            }]
         }
         "turn/plan/updated" => {
-            let entries: Vec<Value> = params
-                .get("plan")
-                .and_then(Value::as_array)?
+            let Some(plan) = params.get("plan").and_then(Value::as_array) else {
+                return Vec::new();
+            };
+            let entries: Vec<Value> = plan
                 .iter()
                 .filter_map(|step| {
                     let content = step.get("step").and_then(Value::as_str)?;
@@ -1378,26 +1881,73 @@ fn translate_codex_notification(
                     Some(json!({ "content": content, "status": status }))
                 })
                 .collect();
-            Some(AcpSessionUpdateParams {
+            vec![AcpSessionUpdateParams {
                 session_id,
                 update: json!({
                     "sessionUpdate": "plan",
                     "entries": entries,
                 }),
                 meta: None,
-            })
+            }]
         }
-        _ => None,
+        _ => Vec::new(),
     }
 }
 
-fn normalize_codex_subagent_status(raw: &str) -> &str {
+fn non_empty_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| {
+        val.get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
+}
+
+fn role_from_agent_path(path: &str) -> Option<&str> {
+    path.rsplit('/')
+        .map(str::trim)
+        .find(|seg| !seg.is_empty() && *seg != "root")
+}
+
+#[derive(Default)]
+struct ParsedThreadSpawn {
+    parent_thread_id: Option<String>,
+    depth: Option<u8>,
+    agent_path: Option<String>,
+    agent_role: Option<String>,
+    agent_nickname: Option<String>,
+}
+
+fn parse_thread_spawn_source(val: &Value) -> ParsedThreadSpawn {
+    let Some(spawn) = val
+        .get("source")
+        .and_then(|s| s.get("subAgent").or_else(|| s.get("sub_agent")))
+        .and_then(|sa| sa.get("thread_spawn").or_else(|| sa.get("threadSpawn")))
+    else {
+        return ParsedThreadSpawn::default();
+    };
+    ParsedThreadSpawn {
+        parent_thread_id: non_empty_str(spawn, &["parent_thread_id", "parentThreadId"])
+            .map(str::to_owned),
+        depth: spawn
+            .get("depth")
+            .and_then(Value::as_u64)
+            .and_then(|d| u8::try_from(d).ok())
+            .filter(|&d| d > 0),
+        agent_path: non_empty_str(spawn, &["agent_path", "agentPath"]).map(str::to_owned),
+        agent_role: non_empty_str(spawn, &["agent_role", "agentRole"]).map(str::to_owned),
+        agent_nickname: non_empty_str(spawn, &["agent_nickname", "agentNickname"])
+            .map(str::to_owned),
+    }
+}
+
+fn normalize_codex_collab_agent_status(raw: &str) -> &'static str {
     match raw.trim() {
-        "inProgress" | "in_progress" | "started" | "running" => "running",
+        "pendingInit" | "pending_init" => "pending_init",
+        "running" | "inProgress" | "in_progress" | "started" => "running",
         "completed" | "done" | "succeeded" => "completed",
-        "failed" | "declined" | "error" => "failed",
-        "cancelled" | "canceled" | "interrupted" => "cancelled",
-        other if !other.is_empty() => other,
+        "errored" | "failed" | "declined" | "error" | "notFound" | "not_found" => "failed",
+        "interrupted" | "shutdown" | "cancelled" | "canceled" => "cancelled",
         _ => "running",
     }
 }
@@ -1419,118 +1969,599 @@ fn extract_codex_text_field(val: &Value) -> Option<String> {
         })
 }
 
-fn build_codex_subagent_update(
-    session_id: String,
-    src: &Value,
-    default_id: &str,
-    default_status: &str,
-) -> AcpSessionUpdateParams {
-    let subagent_id = src
-        .get("subagentId")
-        .or_else(|| src.get("subagent_id"))
-        .or_else(|| src.get("callId"))
-        .or_else(|| src.get("itemId"))
-        .or_else(|| src.get("id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(default_id);
+fn translate_codex_thread_started(
+    params: &Value,
+    root_thread_id: Option<&str>,
+    reader_state: &mut ReaderState,
+) -> Option<AcpSessionUpdateParams> {
+    let thread = params.get("thread")?;
+    let child_thread_id = non_empty_str(thread, &["id"])?.to_owned();
+    let spawn = parse_thread_spawn_source(thread);
+    let parent_thread_id = spawn.parent_thread_id.or_else(|| {
+        non_empty_str(thread, &["parentThreadId", "parent_thread_id"]).map(str::to_owned)
+    });
 
-    let args = src.get("arguments").or_else(|| src.get("rawInput"));
+    // Only translate subagent threads (root threads have neither parentThreadId nor thread_spawn).
+    let parent_id = parent_thread_id?;
+    if parent_id == child_thread_id {
+        return None;
+    }
 
-    let role = src
-        .get("role")
-        .or_else(|| src.get("agentRole"))
-        .or_else(|| src.get("agent_role"))
-        .or_else(|| src.get("agent"))
-        .or_else(|| src.get("agentType"))
-        .or_else(|| src.get("subagentType"))
+    reader_state
+        .known_child_threads
+        .insert(child_thread_id.clone());
+
+    let role = spawn
+        .agent_role
+        .or_else(|| non_empty_str(thread, &["agentRole", "agent_role", "role"]).map(str::to_owned))
         .or_else(|| {
-            args.and_then(|a| {
-                a.get("role")
-                    .or_else(|| a.get("agent"))
-                    .or_else(|| a.get("agent_type"))
-            })
-        })
-        .or_else(|| src.get("tool"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    let model = src
-        .get("model")
-        .or_else(|| args.and_then(|a| a.get("model")))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    let status = src
+            spawn
+                .agent_path
+                .as_deref()
+                .and_then(role_from_agent_path)
+                .map(str::to_owned)
+        });
+    let roster_name = spawn
+        .agent_nickname
+        .or_else(|| non_empty_str(thread, &["agentNickname", "agent_nickname"]).map(str::to_owned));
+    let model = non_empty_str(thread, &["model"]).map(str::to_owned);
+    let reasoning_effort =
+        non_empty_str(thread, &["reasoningEffort", "reasoning_effort"]).map(str::to_owned);
+    let status = match thread
         .get("status")
-        .and_then(Value::as_str)
-        .map(normalize_codex_subagent_status)
-        .unwrap_or(default_status);
-
-    let task = src
-        .get("task")
-        .or_else(|| src.get("prompt"))
-        .or_else(|| src.get("description"))
-        .or_else(|| {
-            args.and_then(|a| {
-                a.get("task")
-                    .or_else(|| a.get("prompt"))
-                    .or_else(|| a.get("description"))
-            })
-        })
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    let latest_activity = src
-        .get("latestActivity")
-        .or_else(|| src.get("latest_activity"))
-        .or_else(|| src.get("activity"))
-        .or_else(|| src.get("delta"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    let summary = src
-        .get("summary")
-        .or_else(|| src.get("result"))
-        .or_else(|| src.get("output"))
-        .or_else(|| src.get("aggregatedOutput"))
-        .and_then(extract_codex_text_field);
-
-    let error = src.get("error").and_then(extract_codex_text_field);
+        .and_then(|s| s.get("type").and_then(Value::as_str).or_else(|| s.as_str()))
+    {
+        Some("active") => "running",
+        Some("idle") => "waiting",
+        Some("systemError") => "failed",
+        Some("notLoaded") => "pending_init",
+        _ => "pending_init",
+    };
 
     let mut update = json!({
         "sessionUpdate": "subagent_update",
-        "subagentId": subagent_id,
+        "agentThreadId": child_thread_id,
+        "subagentId": child_thread_id,
         "status": status,
     });
+    // Only attach `parentThreadId` when spawned by another child subagent (depth >= 2).
+    // Root-spawned children attach directly to the top-level session without creating a
+    // provisional parent run for the root thread.
+    let is_nested = root_thread_id.is_some_and(|root| !root.is_empty() && parent_id != root)
+        || spawn.depth.is_some_and(|d| d > 1);
+    if is_nested {
+        update["parentThreadId"] = Value::String(parent_id.clone());
+    }
+    if let Some(d) = spawn.depth {
+        update["depth"] = json!(d);
+    }
+    if let Some(r) = role {
+        update["role"] = Value::String(r);
+    }
+    if let Some(nick) = roster_name {
+        update["rosterName"] = Value::String(nick);
+    }
+    if let Some(path) = spawn.agent_path {
+        update["agentPath"] = Value::String(path);
+    }
+    if let Some(m) = model {
+        update["model"] = Value::String(m);
+    }
+    if let Some(effort) = reasoning_effort {
+        update["reasoningEffort"] = Value::String(effort);
+    }
+
+    Some(AcpSessionUpdateParams {
+        session_id: root_thread_id.unwrap_or(&parent_id).to_owned(),
+        update,
+        meta: None,
+    })
+}
+
+fn translate_collab_agent_tool_call(
+    session_id: &str,
+    root_thread_id: Option<&str>,
+    item: &Value,
+    item_id: &str,
+    is_started: bool,
+    reader_state: &mut ReaderState,
+) -> Vec<AcpSessionUpdateParams> {
+    let tool = non_empty_str(item, &["tool"]);
+    let item_status = non_empty_str(item, &["status"]);
+    let sender_thread_id = non_empty_str(item, &["senderThreadId", "sender_thread_id"]);
+    let spawn = parse_thread_spawn_source(item);
+
+    let prompt = non_empty_str(item, &["prompt", "task", "description"]).map(str::to_owned);
+    let model = non_empty_str(item, &["model"]).map(str::to_owned);
+    let reasoning_effort =
+        non_empty_str(item, &["reasoningEffort", "reasoning_effort"]).map(str::to_owned);
+    let role = spawn
+        .agent_role
+        .clone()
+        .or_else(|| {
+            non_empty_str(
+                item,
+                &["agentRole", "agent_role", "role", "agent", "agentType"],
+            )
+            .map(str::to_owned)
+        })
+        .or_else(|| {
+            spawn
+                .agent_path
+                .as_deref()
+                .and_then(role_from_agent_path)
+                .map(str::to_owned)
+        });
+    let roster_name = spawn.agent_nickname.clone().or_else(|| {
+        non_empty_str(item, &["agentNickname", "agent_nickname", "nickname"]).map(str::to_owned)
+    });
+
+    // Collect canonical target child thread IDs deterministically:
+    // 1. `receiverThreadIds[]` in wire order
+    // 2. Any additional keys present in `agentsStates` in sorted BTreeMap order
+    let mut target_thread_ids: Vec<String> = Vec::new();
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+    if let Some(arr) = item.get("receiverThreadIds").and_then(Value::as_array) {
+        for v in arr {
+            if let Some(tid) = v.as_str().map(str::trim).filter(|s| !s.is_empty())
+                && seen_ids.insert(tid.to_owned())
+            {
+                target_thread_ids.push(tid.to_owned());
+            }
+        }
+    }
+    let agents_states: BTreeMap<String, &Value> = item
+        .get("agentsStates")
+        .and_then(Value::as_object)
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| {
+                    let trimmed = k.trim();
+                    (!trimmed.is_empty()).then(|| (trimmed.to_owned(), v))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    for tid in agents_states.keys() {
+        if seen_ids.insert(tid.clone()) {
+            target_thread_ids.push(tid.clone());
+        }
+    }
+
+    if target_thread_ids.is_empty() {
+        if tool == Some("listAgents") {
+            return Vec::new();
+        }
+        if let Some(explicit_tid) = non_empty_str(
+            item,
+            &[
+                "agentThreadId",
+                "agent_thread_id",
+                "childSessionId",
+                "child_session_id",
+                "subagentId",
+                "subagent_id",
+            ],
+        ) {
+            target_thread_ids.push(explicit_tid.to_owned());
+        } else if is_started {
+            // `spawnAgent` `item/started` may arrive before `receiverThreadIds` is assigned.
+            // Stash metadata keyed by `item_id` so `item/completed` merges it into the single
+            // canonical child-thread `AgentRun` instead of creating a duplicate keyed by `item_id`.
+            reader_state.pending_spawns.insert(
+                item_id.to_owned(),
+                PendingSpawnMeta {
+                    prompt,
+                    model,
+                    reasoning_effort,
+                    role,
+                    roster_name,
+                    agent_path: spawn.agent_path,
+                    parent_thread_id: spawn
+                        .parent_thread_id
+                        .or_else(|| sender_thread_id.map(str::to_owned)),
+                    depth: spawn.depth,
+                },
+            );
+            return Vec::new();
+        } else if item_status == Some("failed") {
+            reader_state.pending_spawns.remove(item_id);
+            target_thread_ids.push(item_id.to_owned());
+        } else {
+            reader_state.pending_spawns.remove(item_id);
+            return Vec::new();
+        }
+    }
+
+    let stashed = if is_started {
+        reader_state.pending_spawns.get(item_id).cloned()
+    } else {
+        reader_state.pending_spawns.remove(item_id)
+    };
+
+    let effective_prompt = prompt.or_else(|| stashed.as_ref().and_then(|s| s.prompt.clone()));
+    let effective_model = model.or_else(|| stashed.as_ref().and_then(|s| s.model.clone()));
+    let effective_effort =
+        reasoning_effort.or_else(|| stashed.as_ref().and_then(|s| s.reasoning_effort.clone()));
+    let effective_role = role.or_else(|| stashed.as_ref().and_then(|s| s.role.clone()));
+    let effective_roster_name =
+        roster_name.or_else(|| stashed.as_ref().and_then(|s| s.roster_name.clone()));
+    let effective_agent_path = spawn
+        .agent_path
+        .or_else(|| stashed.as_ref().and_then(|s| s.agent_path.clone()));
+    let effective_parent = spawn
+        .parent_thread_id
+        .or_else(|| sender_thread_id.map(str::to_owned))
+        .or_else(|| stashed.as_ref().and_then(|s| s.parent_thread_id.clone()));
+    let effective_depth = spawn
+        .depth
+        .or_else(|| stashed.as_ref().and_then(|s| s.depth));
+
+    let explicit_task = non_empty_str(item, &["task"]).map(str::to_owned);
+    let explicit_activity =
+        non_empty_str(item, &["latestActivity", "latest_activity", "activity"]).map(str::to_owned);
+    let explicit_summary = item
+        .get("summary")
+        .or_else(|| item.get("result"))
+        .or_else(|| item.get("output"))
+        .and_then(extract_codex_text_field);
+    let explicit_error = item.get("error").and_then(extract_codex_text_field);
+
+    let root_ref = root_thread_id
+        .filter(|s| !s.is_empty())
+        .unwrap_or(session_id);
+    let mut updates = Vec::with_capacity(target_thread_ids.len());
+
+    for tid in target_thread_ids {
+        reader_state.known_child_threads.insert(tid.clone());
+        let state_obj = agents_states.get(&tid).copied();
+        let agent_state_status = state_obj.and_then(|s| non_empty_str(s, &["status"]));
+        let agent_state_message = state_obj.and_then(|s| non_empty_str(s, &["message"]));
+
+        let status = if let Some(raw_agent_status) = agent_state_status {
+            normalize_codex_collab_agent_status(raw_agent_status)
+        } else {
+            match (tool, item_status, is_started) {
+                (_, Some("failed"), _) => "failed",
+                (Some("spawnAgent"), _, true) => "pending_init",
+                (Some("spawnAgent"), _, false) => "running",
+                (
+                    Some("sendInput") | Some("sendMessage") | Some("followupTask")
+                    | Some("resumeAgent"),
+                    _,
+                    _,
+                ) => "running",
+                (Some("wait"), _, _) => "running",
+                (Some("interruptAgent") | Some("closeAgent"), _, true) => "running",
+                (Some("interruptAgent") | Some("closeAgent"), _, false) => "cancelled",
+                (_, Some(st), _) => normalize_codex_collab_agent_status(st),
+                (_, None, true) => "running",
+                (_, None, false) => "completed",
+            }
+        };
+
+        let task = if let Some(ref t) = explicit_task {
+            Some(t.clone())
+        } else if tool == Some("spawnAgent") || tool.is_none() {
+            effective_prompt.clone()
+        } else {
+            None
+        };
+
+        let latest_activity = if matches!(agent_state_status, Some("running" | "pendingInit")) {
+            agent_state_message
+                .map(str::to_owned)
+                .or_else(|| explicit_activity.clone())
+        } else if matches!(tool, Some("sendInput" | "sendMessage" | "followupTask")) {
+            effective_prompt
+                .clone()
+                .or_else(|| explicit_activity.clone())
+        } else {
+            explicit_activity.clone()
+        };
+
+        let summary = if agent_state_status == Some("completed") {
+            agent_state_message
+                .map(str::to_owned)
+                .or_else(|| explicit_summary.clone())
+        } else {
+            explicit_summary.clone()
+        };
+
+        let error = if matches!(agent_state_status, Some("errored" | "notFound")) {
+            agent_state_message
+                .map(str::to_owned)
+                .or_else(|| explicit_error.clone())
+        } else {
+            explicit_error.clone()
+        };
+
+        let mut update = json!({
+            "sessionUpdate": "subagent_update",
+            "agentThreadId": tid,
+            "subagentId": tid,
+            "status": status,
+        });
+        if let Some(t) = tool {
+            update["collabTool"] = Value::String(t.to_owned());
+        }
+        if let Some(ref parent_id) = effective_parent
+            && parent_id != &tid
+            && parent_id != session_id
+            && parent_id != root_ref
+        {
+            update["parentThreadId"] = Value::String(parent_id.clone());
+        }
+        if let Some(d) = effective_depth {
+            update["depth"] = json!(d);
+        }
+        if let Some(ref r) = effective_role {
+            update["role"] = Value::String(r.clone());
+        }
+        if let Some(ref nick) = effective_roster_name {
+            update["rosterName"] = Value::String(nick.clone());
+        }
+        if let Some(ref path) = effective_agent_path {
+            update["agentPath"] = Value::String(path.clone());
+        }
+        if let Some(ref m) = effective_model {
+            update["model"] = Value::String(m.clone());
+        }
+        if let Some(ref effort) = effective_effort {
+            update["reasoningEffort"] = Value::String(effort.clone());
+        }
+        if let Some(t) = task {
+            update["task"] = Value::String(t);
+        }
+        if let Some(act) = latest_activity {
+            update["latestActivity"] = Value::String(act);
+        }
+        if let Some(sum) = summary {
+            update["summary"] = Value::String(sum);
+        }
+        if let Some(err) = error {
+            update["error"] = Value::String(err);
+        }
+
+        updates.push(AcpSessionUpdateParams {
+            session_id: if session_id.is_empty() {
+                root_ref.to_owned()
+            } else {
+                session_id.to_owned()
+            },
+            update,
+            meta: None,
+        });
+    }
+
+    updates
+}
+
+fn translate_subagent_activity(
+    session_id: &str,
+    root_thread_id: Option<&str>,
+    item: &Value,
+    item_id: &str,
+    is_started: bool,
+    reader_state: &mut ReaderState,
+) -> Option<AcpSessionUpdateParams> {
+    let agent_thread_id = non_empty_str(item, &["agentThreadId", "agent_thread_id"])?;
+    reader_state
+        .known_child_threads
+        .insert(agent_thread_id.to_owned());
+
+    let kind = non_empty_str(item, &["kind"]).unwrap_or("interacted");
+    let agent_path = non_empty_str(item, &["agentPath", "agent_path"]);
+    let role = non_empty_str(item, &["agentRole", "agent_role", "role"])
+        .or_else(|| agent_path.and_then(role_from_agent_path));
+    let model = non_empty_str(item, &["model"]);
+    let reasoning_effort = non_empty_str(item, &["reasoningEffort", "reasoning_effort"]);
+    let detail = non_empty_str(item, &["detail", "message", "summary"]).or(agent_path);
+    let phase = if is_started { "started" } else { "completed" };
+
+    let mut update = json!({
+        "sessionUpdate": "subagent_activity",
+        "agentThreadId": agent_thread_id,
+        "itemId": item_id,
+        "kind": kind,
+        "phase": phase,
+        "rawItem": item,
+    });
+    if let Some(path) = agent_path {
+        update["agentPath"] = Value::String(path.to_owned());
+    }
     if let Some(r) = role {
         update["role"] = Value::String(r.to_owned());
     }
     if let Some(m) = model {
         update["model"] = Value::String(m.to_owned());
     }
-    if let Some(t) = task {
-        update["task"] = Value::String(t.to_owned());
+    if let Some(effort) = reasoning_effort {
+        update["reasoningEffort"] = Value::String(effort.to_owned());
     }
-    if let Some(a) = latest_activity {
-        update["latestActivity"] = Value::String(a.to_owned());
-    }
-    if let Some(s) = summary {
-        update["summary"] = Value::String(s);
-    }
-    if let Some(e) = error {
-        update["error"] = Value::String(e);
+    if let Some(d) = detail {
+        update["detail"] = Value::String(d.to_owned());
     }
 
-    AcpSessionUpdateParams {
-        session_id,
+    let root_ref = root_thread_id
+        .filter(|s| !s.is_empty())
+        .unwrap_or(session_id);
+    Some(AcpSessionUpdateParams {
+        session_id: if session_id.is_empty() {
+            root_ref.to_owned()
+        } else {
+            session_id.to_owned()
+        },
         update,
         meta: None,
+    })
+}
+
+fn map_codex_thread_item_entry(
+    entry: &Value,
+    sequence: u64,
+    fallback_created_at: u64,
+) -> ChildTranscriptItem {
+    let item = entry.get("item").unwrap_or(entry);
+    let item_type = item.get("type").and_then(Value::as_str).unwrap_or("item");
+    let provider_item_id = non_empty_str(item, &["id"]).map(str::to_owned);
+    let created_at = entry
+        .get("startedAtMs")
+        .or_else(|| entry.get("completedAtMs"))
+        .and_then(Value::as_u64)
+        .unwrap_or(fallback_created_at);
+
+    let (kind, role, name, status, text, detail) = match item_type {
+        "userMessage" => {
+            let joined = item
+                .get("content")
+                .and_then(Value::as_array)
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .filter_map(|p| p.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| non_empty_str(item, &["text"]).map(str::to_owned));
+            (
+                "user_message".to_owned(),
+                Some("user".to_owned()),
+                None,
+                Some("completed".to_owned()),
+                joined,
+                None,
+            )
+        }
+        "agentMessage" => (
+            "agent_message".to_owned(),
+            Some("assistant".to_owned()),
+            None,
+            Some("completed".to_owned()),
+            non_empty_str(item, &["text"]).map(str::to_owned),
+            None,
+        ),
+        "reasoning" => {
+            let joined = item
+                .get("summary")
+                .or_else(|| item.get("content"))
+                .and_then(Value::as_array)
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| non_empty_str(item, &["text"]).map(str::to_owned));
+            (
+                "reasoning".to_owned(),
+                Some("assistant".to_owned()),
+                None,
+                Some("completed".to_owned()),
+                joined,
+                None,
+            )
+        }
+        "commandExecution" => {
+            let cmd = non_empty_str(item, &["command"]).map(str::to_owned);
+            let out = non_empty_str(item, &["aggregatedOutput"]).map(str::to_owned);
+            let st = non_empty_str(item, &["status"]).map(str::to_owned);
+            (
+                "command_execution".to_owned(),
+                None,
+                cmd.clone(),
+                st,
+                out,
+                cmd,
+            )
+        }
+        "fileChange" => {
+            let st = non_empty_str(item, &["status"]).map(str::to_owned);
+            let paths = item
+                .get("changes")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| c.get("path").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .filter(|s| !s.is_empty());
+            (
+                "file_change".to_owned(),
+                None,
+                Some("fileChange".to_owned()),
+                st,
+                None,
+                paths,
+            )
+        }
+        "mcpToolCall" => {
+            let tool_name = non_empty_str(item, &["tool", "server"]).map(str::to_owned);
+            let st = non_empty_str(item, &["status"]).map(str::to_owned);
+            let out = item
+                .get("result")
+                .or_else(|| item.get("error"))
+                .and_then(extract_codex_text_field);
+            ("mcp_tool_call".to_owned(), None, tool_name, st, out, None)
+        }
+        "collabAgentToolCall" => {
+            let tool_name = non_empty_str(item, &["tool"]).map(str::to_owned);
+            let st = non_empty_str(item, &["status"]).map(str::to_owned);
+            let prompt = non_empty_str(item, &["prompt"]).map(str::to_owned);
+            (
+                "collab_agent_tool_call".to_owned(),
+                None,
+                tool_name,
+                st,
+                None,
+                prompt,
+            )
+        }
+        "subAgentActivity" => {
+            let act_kind = non_empty_str(item, &["kind"]).map(str::to_owned);
+            let path = non_empty_str(item, &["agentPath"]).map(str::to_owned);
+            (
+                "subagent_activity".to_owned(),
+                None,
+                act_kind,
+                Some("completed".to_owned()),
+                None,
+                path,
+            )
+        }
+        "plan" => (
+            "plan".to_owned(),
+            Some("assistant".to_owned()),
+            None,
+            Some("completed".to_owned()),
+            non_empty_str(item, &["text"]).map(str::to_owned),
+            None,
+        ),
+        other => (
+            other.to_owned(),
+            None,
+            non_empty_str(item, &["name", "tool"]).map(str::to_owned),
+            non_empty_str(item, &["status"]).map(str::to_owned),
+            extract_codex_text_field(item),
+            None,
+        ),
+    };
+
+    ChildTranscriptItem {
+        sequence,
+        provider_item_id,
+        kind,
+        role,
+        name,
+        status,
+        text,
+        detail,
+        payload: item.clone(),
+        created_at,
     }
 }
 

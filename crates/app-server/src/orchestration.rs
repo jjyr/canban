@@ -1067,6 +1067,44 @@ impl AppServer {
     }
 
     pub(crate) fn agent_run_transcript_rpc(&self, p: Value) -> Result<Value> {
+        match self.prepare_agent_run_transcript(p)? {
+            TranscriptPrep::Ready(resp) => Ok(resp),
+            TranscriptPrep::LiveFetch {
+                run,
+                session,
+                child_session_id,
+                cursor,
+                limit,
+            } => {
+                let fetched = self.block_on_acp(async move {
+                    session
+                        .fetch_child_transcript(&child_session_id, cursor.as_deref(), limit)
+                        .await
+                });
+                Self::finish_agent_run_transcript(*run, fetched)
+            }
+        }
+    }
+
+    pub(crate) async fn agent_run_transcript_rpc_async(&self, p: Value) -> Result<Value> {
+        match self.prepare_agent_run_transcript(p)? {
+            TranscriptPrep::Ready(resp) => Ok(resp),
+            TranscriptPrep::LiveFetch {
+                run,
+                session,
+                child_session_id,
+                cursor,
+                limit,
+            } => {
+                let fetched = session
+                    .fetch_child_transcript(&child_session_id, cursor.as_deref(), limit)
+                    .await;
+                Self::finish_agent_run_transcript(*run, fetched)
+            }
+        }
+    }
+
+    fn prepare_agent_run_transcript(&self, p: Value) -> Result<TranscriptPrep> {
         let raw_tid = p
             .get("thread_id")
             .and_then(Value::as_str)
@@ -1082,6 +1120,12 @@ impl AppServer {
             .context("run_id is required")?;
         let before_sequence = p.get("before_sequence").and_then(Value::as_u64);
         let after_sequence = p.get("after_sequence").and_then(Value::as_u64);
+        let explicit_cursor = p
+            .get("cursor")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let limit = p
             .get("limit")
             .and_then(Value::as_u64)
@@ -1105,13 +1149,13 @@ impl AppServer {
         // Bot delegations redirect to `chat.messages.list` on `target_thread_id`.
         if run.origin == AgentRunOrigin::BotDelegation && run.target_thread_id.is_some() {
             let items: Vec<ChildTranscriptItem> = local_items.into_iter().map(Into::into).collect();
-            return Ok(json!({
+            return Ok(TranscriptPrep::Ready(json!({
                 "run": run,
                 "items": items,
                 "has_more": local_has_more,
                 "source": "bot_thread",
                 "target_thread_id": run.target_thread_id,
-            }));
+            })));
         }
 
         let prefer_live = p
@@ -1123,16 +1167,16 @@ impl AppServer {
         // return them directly.
         if !prefer_live && !local_items.is_empty() {
             let items: Vec<ChildTranscriptItem> = local_items.into_iter().map(Into::into).collect();
-            return Ok(json!({
+            return Ok(TranscriptPrep::Ready(json!({
                 "run": run,
                 "items": items,
                 "has_more": local_has_more,
                 "source": "local_db",
-            }));
+            })));
         }
 
-        // On local cache miss with a child session ID, try the read-only SwarmObservationSource
-        // first, then fall back to a live StructuredSession::fetch_child_transcript call.
+        // On local cache miss or `prefer_live` with a child session ID, try the read-only
+        // SwarmObservationSource first, then fall back to live `StructuredSession::fetch_child_transcript`.
         if let Some(child_session_id) = run
             .provider_session_id
             .as_deref()
@@ -1150,46 +1194,57 @@ impl AppServer {
                     self.now_ms(),
                 )
             {
-                return Ok(json!({
+                return Ok(TranscriptPrep::Ready(json!({
                     "run": run,
                     "items": page.items,
                     "has_more": page.has_more,
                     "source": "provider_live",
-                }));
+                })));
             }
 
-            let live_session = self.acp_runtime.live_session_handle(thread_id);
-            if let Some(session) = live_session {
-                let cursor = before_sequence
-                    .map(|s| format!("before:{s}"))
+            if let Some(session) = self.acp_runtime.live_session_handle(thread_id) {
+                let child_session_id = child_session_id.to_owned();
+                let cursor = explicit_cursor
+                    .or_else(|| before_sequence.map(|s| format!("before:{s}")))
                     .or_else(|| after_sequence.map(|s| format!("after:{s}")));
-                let child_id_owned = child_session_id.to_owned();
-                let fetched = self.block_on_acp(async move {
-                    session
-                        .fetch_child_transcript(&child_id_owned, cursor.as_deref(), limit)
-                        .await
+                return Ok(TranscriptPrep::LiveFetch {
+                    run: Box::new(run),
+                    session,
+                    child_session_id,
+                    cursor,
+                    limit,
                 });
-                match fetched {
-                    Ok(page) => {
-                        return Ok(json!({
-                            "run": run,
-                            "items": page.items,
-                            "has_more": page.has_more,
-                            "source": "provider_live",
-                        }));
-                    }
-                    Err(err) if is_unsupported_capability(&err) => {}
-                    Err(err) => return Err(err),
-                }
             }
         }
 
-        Ok(json!({
+        Ok(TranscriptPrep::Ready(json!({
             "run": run,
             "items": Vec::<ChildTranscriptItem>::new(),
             "has_more": false,
             "source": "local_db",
-        }))
+        })))
+    }
+
+    fn finish_agent_run_transcript(
+        run: AgentRunRecord,
+        fetched: Result<canban_acp::ChildTranscriptPage>,
+    ) -> Result<Value> {
+        match fetched {
+            Ok(page) => Ok(json!({
+                "run": run,
+                "items": page.items,
+                "has_more": page.has_more,
+                "next_cursor": page.next_cursor,
+                "source": "provider_live",
+            })),
+            Err(err) if is_unsupported_capability(&err) => Ok(json!({
+                "run": run,
+                "items": Vec::<ChildTranscriptItem>::new(),
+                "has_more": false,
+                "source": "local_db",
+            })),
+            Err(err) => Err(err),
+        }
     }
 
     pub(crate) fn swarm_get_rpc(&self, p: Value) -> Result<Value> {
@@ -1273,13 +1328,80 @@ impl AppServer {
     }
 
     pub(crate) fn agent_run_control_rpc(&self, p: Value) -> Result<Value> {
+        match self.prepare_agent_run_control(p)? {
+            ControlPrep::Cached(resp) => Ok(resp),
+            ControlPrep::NoopTerminal {
+                run,
+                action,
+                op_key,
+                fingerprint,
+            } => self.finish_terminal_control_noop(*run, action, op_key, fingerprint),
+            ControlPrep::Execute {
+                thread_id,
+                run,
+                action,
+                op_key,
+                fingerprint,
+                session,
+                child_session_id,
+            } => {
+                let action_clone = action.clone();
+                let provider_result = self.block_on_acp(async move {
+                    session.control_child(&child_session_id, action_clone).await
+                })?;
+                self.finish_agent_run_control(
+                    &thread_id,
+                    *run,
+                    action,
+                    op_key,
+                    fingerprint,
+                    provider_result,
+                )
+            }
+        }
+    }
+
+    pub(crate) async fn agent_run_control_rpc_async(&self, p: Value) -> Result<Value> {
+        match self.prepare_agent_run_control(p)? {
+            ControlPrep::Cached(resp) => Ok(resp),
+            ControlPrep::NoopTerminal {
+                run,
+                action,
+                op_key,
+                fingerprint,
+            } => self.finish_terminal_control_noop(*run, action, op_key, fingerprint),
+            ControlPrep::Execute {
+                thread_id,
+                run,
+                action,
+                op_key,
+                fingerprint,
+                session,
+                child_session_id,
+            } => {
+                let provider_result = session
+                    .control_child(&child_session_id, action.clone())
+                    .await?;
+                self.finish_agent_run_control(
+                    &thread_id,
+                    *run,
+                    action,
+                    op_key,
+                    fingerprint,
+                    provider_result,
+                )
+            }
+        }
+    }
+
+    fn prepare_agent_run_control(&self, p: Value) -> Result<ControlPrep> {
         let raw_tid = p
             .get("thread_id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .context("thread_id is required")?;
-        let thread_id = bots::canonical_thread_id(raw_tid);
+        let thread_id = bots::canonical_thread_id(raw_tid).to_owned();
         let run_id = p
             .get("run_id")
             .and_then(Value::as_str)
@@ -1331,11 +1453,11 @@ impl AppServer {
         if let Some(ref key) = op_key {
             let store = self.store.lock().unwrap();
             if let Some(cached) = Self::lookup_cached_operation(store.db(), key, &fingerprint)? {
-                return Ok(cached);
+                return Ok(ControlPrep::Cached(cached));
             }
         }
 
-        let (mut run, backend_kind) = {
+        let (run, backend_kind) = {
             let store = self.store.lock().unwrap();
             let db = store.db();
             let run = db
@@ -1345,7 +1467,7 @@ impl AppServer {
             let backend_kind = if let Some(ref sid) = run.acp_session_id {
                 db.get_acp_session(sid)?.map(|s| s.backend_kind)
             } else {
-                db.latest_acp_session_for_thread(thread_id)?
+                db.latest_acp_session_for_thread(&thread_id)?
                     .map(|s| s.backend_kind)
             }
             .unwrap_or_default();
@@ -1379,16 +1501,78 @@ impl AppServer {
                 )
             })?;
 
+        // Enforce terminal/generation immutability before invoking provider control RPCs.
+        if run.status.is_terminal() {
+            match &action {
+                AgentRunControlAction::Steer { .. } => {
+                    bail!(
+                        "Cannot steer terminal AgentRun '{}' (status: {}); resume it first",
+                        run.id,
+                        run.status.as_str()
+                    );
+                }
+                AgentRunControlAction::Interrupt | AgentRunControlAction::Cancel => {
+                    return Ok(ControlPrep::NoopTerminal {
+                        run: Box::new(run),
+                        action,
+                        op_key,
+                        fingerprint,
+                    });
+                }
+                AgentRunControlAction::Resume { .. } => {}
+            }
+        }
+
         let session = self
             .acp_runtime
-            .live_session_handle(thread_id)
+            .live_session_handle(&thread_id)
             .context("No active live ACP session for thread")?;
-        let action_clone = action.clone();
-        let child_id_clone = child_session_id.clone();
-        let provider_result = self.block_on_acp(async move {
-            session.control_child(&child_id_clone, action_clone).await
-        })?;
+        Ok(ControlPrep::Execute {
+            thread_id,
+            run: Box::new(run),
+            action,
+            op_key,
+            fingerprint,
+            session,
+            child_session_id,
+        })
+    }
 
+    fn finish_terminal_control_noop(
+        &self,
+        run: AgentRunRecord,
+        action: AgentRunControlAction,
+        op_key: Option<String>,
+        fingerprint: String,
+    ) -> Result<Value> {
+        let response = json!({
+            "ok": true,
+            "noop": true,
+            "run": run,
+            "action": action.kind_str(),
+            "provider_result": Value::Null,
+        });
+        if let Some(ref key) = op_key {
+            self.store.lock().unwrap().write_topic("chat", |db| {
+                db.conn.execute(
+                    "INSERT OR REPLACE INTO operations(id,fingerprint,result) VALUES(?1,?2,?3)",
+                    params![key, fingerprint, serde_json::to_string(&response)?],
+                )?;
+                Ok(())
+            })?;
+        }
+        Ok(response)
+    }
+
+    fn finish_agent_run_control(
+        &self,
+        thread_id: &str,
+        mut run: AgentRunRecord,
+        action: AgentRunControlAction,
+        op_key: Option<String>,
+        fingerprint: String,
+        provider_result: Value,
+    ) -> Result<Value> {
         let now_ms = self.now_ms();
         match &action {
             AgentRunControlAction::Cancel | AgentRunControlAction::Interrupt => {
@@ -1405,6 +1589,7 @@ impl AppServer {
                 run.generation = run.generation.saturating_add(1);
                 run.status = AgentRunStatus::Running;
                 run.finished_at = None;
+                run.error = None;
                 run.updated_at = now_ms;
             }
             AgentRunControlAction::Steer { .. } => {
@@ -1485,4 +1670,34 @@ impl AppServer {
             .build()?;
         rt.block_on(fut)
     }
+}
+
+enum TranscriptPrep {
+    Ready(Value),
+    LiveFetch {
+        run: Box<AgentRunRecord>,
+        session: Arc<dyn canban_acp::StructuredSession>,
+        child_session_id: String,
+        cursor: Option<String>,
+        limit: usize,
+    },
+}
+
+enum ControlPrep {
+    Cached(Value),
+    NoopTerminal {
+        run: Box<AgentRunRecord>,
+        action: AgentRunControlAction,
+        op_key: Option<String>,
+        fingerprint: String,
+    },
+    Execute {
+        thread_id: String,
+        run: Box<AgentRunRecord>,
+        action: AgentRunControlAction,
+        op_key: Option<String>,
+        fingerprint: String,
+        session: Arc<dyn canban_acp::StructuredSession>,
+        child_session_id: String,
+    },
 }
