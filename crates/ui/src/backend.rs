@@ -8,9 +8,159 @@
 
 use anyhow::Result;
 use canban_types::{
-    AppEvent, Config, HostSummary, RuntimeState, SavedHost, Snapshot, SyncAction, SyncItemView,
+    AgentRunControlAction, AgentRunRecord, AppEvent, ChildTranscriptItem, Config, HostSummary,
+    RuntimeState, SavedHost, Snapshot, SwarmBoardMessageRecord, SwarmGroupRecord, SwarmPlanStep,
+    SyncAction, SyncItemView,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentRunsListResponse {
+    #[serde(default)]
+    pub runs: Vec<AgentRunRecord>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct AgentRunTranscriptResponse {
+    pub run: AgentRunRecord,
+    #[serde(default)]
+    pub items: Vec<ChildTranscriptItem>,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub target_thread_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SwarmGetResponse {
+    pub swarm: SwarmGroupRecord,
+    #[serde(default)]
+    pub roster: Vec<AgentRunRecord>,
+    #[serde(default)]
+    pub plan_steps: Vec<SwarmPlanStep>,
+    #[serde(default)]
+    pub board_head_seq: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SwarmBoardListResponse {
+    #[serde(default)]
+    pub messages: Vec<SwarmBoardMessageRecord>,
+    #[serde(default)]
+    pub head_seq: u64,
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct AgentRunControlResponse {
+    #[serde(default)]
+    pub ok: bool,
+    pub run: AgentRunRecord,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub provider_result: Value,
+}
+
+pub fn agent_runs_list_params(
+    thread_id: &str,
+    message_id: Option<&str>,
+    swarm_id: Option<&str>,
+    include_nested: bool,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("thread_id".into(), json!(thread_id));
+    if let Some(mid) = message_id.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("message_id".into(), json!(mid));
+    }
+    if let Some(sid) = swarm_id.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("swarm_id".into(), json!(sid));
+    }
+    obj.insert("include_nested".into(), json!(include_nested));
+    Value::Object(obj)
+}
+
+pub fn agent_run_transcript_params(
+    thread_id: &str,
+    run_id: &str,
+    before_sequence: Option<u64>,
+    after_sequence: Option<u64>,
+    limit: Option<usize>,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("thread_id".into(), json!(thread_id));
+    obj.insert("run_id".into(), json!(run_id));
+    if let Some(before) = before_sequence {
+        obj.insert("before_sequence".into(), json!(before));
+    }
+    if let Some(after) = after_sequence {
+        obj.insert("after_sequence".into(), json!(after));
+    }
+    if let Some(lim) = limit {
+        obj.insert("limit".into(), json!(lim));
+    }
+    Value::Object(obj)
+}
+
+pub fn swarm_get_params(thread_id: &str, swarm_id: &str) -> Value {
+    json!({
+        "thread_id": thread_id,
+        "swarm_id": swarm_id,
+    })
+}
+
+pub fn swarm_board_list_params(
+    thread_id: &str,
+    swarm_id: &str,
+    before_seq: Option<u64>,
+    after_seq: Option<u64>,
+    limit: Option<usize>,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("thread_id".into(), json!(thread_id));
+    obj.insert("swarm_id".into(), json!(swarm_id));
+    if let Some(before) = before_seq {
+        obj.insert("before_seq".into(), json!(before));
+    }
+    if let Some(after) = after_seq {
+        obj.insert("after_seq".into(), json!(after));
+    }
+    if let Some(lim) = limit {
+        obj.insert("limit".into(), json!(lim));
+    }
+    Value::Object(obj)
+}
+
+pub fn agent_run_control_params(
+    thread_id: &str,
+    run_id: &str,
+    action: &AgentRunControlAction,
+    client_request_key: Option<&str>,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("thread_id".into(), json!(thread_id));
+    obj.insert("run_id".into(), json!(run_id));
+    obj.insert("action".into(), json!(action.kind_str()));
+    match action {
+        AgentRunControlAction::Steer { text } => {
+            obj.insert("text".into(), json!(text));
+        }
+        AgentRunControlAction::Resume { text: Some(text) } => {
+            obj.insert("text".into(), json!(text));
+        }
+        AgentRunControlAction::Interrupt
+        | AgentRunControlAction::Cancel
+        | AgentRunControlAction::Resume { text: None } => {}
+    }
+    if let Some(key) = client_request_key.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("client_request_key".into(), json!(key));
+    }
+    Value::Object(obj)
+}
 #[cfg(feature = "native-client")]
 use std::sync::OnceLock;
 use std::{path::PathBuf, sync::Arc};
@@ -317,6 +467,73 @@ pub trait UiBackend: Send + Sync + 'static {
     fn remote_client(&self) -> Option<Arc<canban_client::RemoteClient>> {
         None
     }
+
+    fn agent_runs_list(
+        &self,
+        thread_id: &str,
+        message_id: Option<&str>,
+        swarm_id: Option<&str>,
+        include_nested: bool,
+    ) -> Result<AgentRunsListResponse> {
+        let val = self.call_routed(
+            "agent.runs.list",
+            agent_runs_list_params(thread_id, message_id, swarm_id, include_nested),
+            None,
+        )?;
+        Ok(serde_json::from_value(val)?)
+    }
+
+    fn agent_run_transcript(
+        &self,
+        thread_id: &str,
+        run_id: &str,
+        before_sequence: Option<u64>,
+        after_sequence: Option<u64>,
+        limit: Option<usize>,
+    ) -> Result<AgentRunTranscriptResponse> {
+        let val = self.call_routed(
+            "agent.run.transcript",
+            agent_run_transcript_params(thread_id, run_id, before_sequence, after_sequence, limit),
+            None,
+        )?;
+        Ok(serde_json::from_value(val)?)
+    }
+
+    fn swarm_get(&self, thread_id: &str, swarm_id: &str) -> Result<SwarmGetResponse> {
+        let val = self.call_routed("swarm.get", swarm_get_params(thread_id, swarm_id), None)?;
+        Ok(serde_json::from_value(val)?)
+    }
+
+    fn swarm_board_list(
+        &self,
+        thread_id: &str,
+        swarm_id: &str,
+        before_seq: Option<u64>,
+        after_seq: Option<u64>,
+        limit: Option<usize>,
+    ) -> Result<SwarmBoardListResponse> {
+        let val = self.call_routed(
+            "swarm.board.list",
+            swarm_board_list_params(thread_id, swarm_id, before_seq, after_seq, limit),
+            None,
+        )?;
+        Ok(serde_json::from_value(val)?)
+    }
+
+    fn agent_run_control(
+        &self,
+        thread_id: &str,
+        run_id: &str,
+        action: &AgentRunControlAction,
+        client_request_key: Option<&str>,
+    ) -> Result<AgentRunControlResponse> {
+        let val = self.call_routed(
+            "agent.run.control",
+            agent_run_control_params(thread_id, run_id, action, client_request_key),
+            None,
+        )?;
+        Ok(serde_json::from_value(val)?)
+    }
 }
 
 #[cfg(feature = "native-client")]
@@ -396,6 +613,73 @@ pub async fn call_routed_async_with(
         let _ = (method, params, active_project_id);
         anyhow::bail!("Gallery preview: no AppServer connected")
     }
+}
+
+pub async fn agent_runs_list_async(
+    thread_id: &str,
+    message_id: Option<&str>,
+    swarm_id: Option<&str>,
+    include_nested: bool,
+) -> Result<AgentRunsListResponse> {
+    let val = call_routed_async(
+        "agent.runs.list",
+        agent_runs_list_params(thread_id, message_id, swarm_id, include_nested),
+        None,
+    )
+    .await?;
+    Ok(serde_json::from_value(val)?)
+}
+
+pub async fn agent_run_transcript_async(
+    thread_id: &str,
+    run_id: &str,
+    before_sequence: Option<u64>,
+    after_sequence: Option<u64>,
+    limit: Option<usize>,
+) -> Result<AgentRunTranscriptResponse> {
+    let val = call_routed_async(
+        "agent.run.transcript",
+        agent_run_transcript_params(thread_id, run_id, before_sequence, after_sequence, limit),
+        None,
+    )
+    .await?;
+    Ok(serde_json::from_value(val)?)
+}
+
+pub async fn swarm_get_async(thread_id: &str, swarm_id: &str) -> Result<SwarmGetResponse> {
+    let val = call_routed_async("swarm.get", swarm_get_params(thread_id, swarm_id), None).await?;
+    Ok(serde_json::from_value(val)?)
+}
+
+pub async fn swarm_board_list_async(
+    thread_id: &str,
+    swarm_id: &str,
+    before_seq: Option<u64>,
+    after_seq: Option<u64>,
+    limit: Option<usize>,
+) -> Result<SwarmBoardListResponse> {
+    let val = call_routed_async(
+        "swarm.board.list",
+        swarm_board_list_params(thread_id, swarm_id, before_seq, after_seq, limit),
+        None,
+    )
+    .await?;
+    Ok(serde_json::from_value(val)?)
+}
+
+pub async fn agent_run_control_async(
+    thread_id: &str,
+    run_id: &str,
+    action: &AgentRunControlAction,
+    client_request_key: Option<&str>,
+) -> Result<AgentRunControlResponse> {
+    let val = call_routed_async(
+        "agent.run.control",
+        agent_run_control_params(thread_id, run_id, action, client_request_key),
+        None,
+    )
+    .await?;
+    Ok(serde_json::from_value(val)?)
 }
 
 pub async fn call_local_async(method: &str, params: Value) -> Result<Value> {

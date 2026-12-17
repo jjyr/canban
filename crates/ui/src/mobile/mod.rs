@@ -11,6 +11,7 @@ pub use chrome::{
     compute_mobile_header_reconnect_status,
 };
 pub mod diff;
+pub mod orchestration;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pairing;
 pub mod schedules;
@@ -108,6 +109,11 @@ pub enum MobileRoute {
     },
     Schedules,
     Channels,
+    Swarm {
+        thread_id: String,
+        swarm_id: String,
+        title: String,
+    },
 }
 
 impl MobileRoute {
@@ -119,6 +125,7 @@ impl MobileRoute {
             Self::HostDetail { host_id } => format!("host:{host_id}"),
             Self::Schedules => "schedules".to_owned(),
             Self::Channels => "channels".to_owned(),
+            Self::Swarm { swarm_id, .. } => format!("swarm:{swarm_id}"),
         }
     }
 }
@@ -140,6 +147,11 @@ pub enum MobileSheet {
     CreateBot,
     BotSettings(String),
     BindChannel(String),
+    AgentRun {
+        thread_id: String,
+        run_id: String,
+        role: String,
+    },
 }
 
 impl MobileSheet {
@@ -280,6 +292,14 @@ impl MobileState {
 
     pub fn push_channels(self) {
         self.push_route(MobileRoute::Channels);
+    }
+
+    pub fn push_swarm(self, thread_id: String, swarm_id: String, title: String) {
+        self.push_route(MobileRoute::Swarm {
+            thread_id,
+            swarm_id,
+            title,
+        });
     }
 
     pub fn pop(self) {
@@ -644,6 +664,22 @@ fn render_sheet_modal(ui: Ui, state: MobileState, active: MobileSheet) -> AnyEle
             "Bind Channel".into(),
             channels::bind_channel_sheet_body(ui, state, bot_id).into_element(),
         ),
+        MobileSheet::AgentRun {
+            thread_id,
+            run_id,
+            role,
+        } => {
+            let header = if role.trim().is_empty() {
+                "Subagent".into()
+            } else {
+                format!("Subagent · {}", role.trim())
+            };
+            (
+                header,
+                orchestration::agent_run_sheet_body(ui, state, thread_id, run_id, role)
+                    .into_element(),
+            )
+        }
     };
     chrome::mobile_sheet(title, medium_default, close_cb, body).into_element()
 }
@@ -810,6 +846,11 @@ fn render_pushed_route(ui: Ui, state: MobileState, route: MobileRoute) -> AnyEle
         }
         MobileRoute::Schedules => schedules::pushed_page(ui, state).into_element(),
         MobileRoute::Channels => channels::screen(ui, state).into_element(),
+        MobileRoute::Swarm {
+            thread_id,
+            swarm_id,
+            title,
+        } => orchestration::swarm_pushed_page(ui, state, thread_id, swarm_id, title).into_element(),
     }
 }
 

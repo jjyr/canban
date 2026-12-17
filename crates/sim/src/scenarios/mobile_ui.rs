@@ -358,6 +358,43 @@ impl Mounted {
         self.pump(core, clock);
         Ok(())
     }
+
+    pub(super) fn all_texts(&self) -> Vec<String> {
+        self.texts.values().cloned().collect()
+    }
+
+    pub(super) fn press_label(
+        &mut self,
+        core: &mut Core<ApproxTextEngine>,
+        clock: &Clock,
+        label: &str,
+    ) -> Result<()> {
+        self.press(core, clock, label)
+    }
+
+    pub(super) fn press_text_contains(
+        &mut self,
+        core: &mut Core<ApproxTextEngine>,
+        clock: &Clock,
+        needle: &str,
+    ) -> Result<()> {
+        let start = self
+            .texts
+            .iter()
+            .find_map(|(&id, txt)| txt.contains(needle).then_some(id))
+            .with_context(|| format!("missing text containing '{needle}'"))?;
+        let mut cur = Some(start);
+        while let Some(node) = cur {
+            if core.listens(node, EventKind::Press)
+                && core.component_event(node, EventKind::Press, &EventPayload::None)
+            {
+                self.pump(core, clock);
+                return Ok(());
+            }
+            cur = self.parent.get(&node).copied();
+        }
+        anyhow::bail!("no press handler on or above text '{needle}'")
+    }
 }
 
 pub(super) fn verify(world: &mut SimWorld, card_id: &str, project_id: &str) -> Result<()> {

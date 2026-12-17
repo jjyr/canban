@@ -67,7 +67,16 @@ pub struct AcpRuntimeEntry {
     #[serde(default)]
     pub supports_orchestrator: bool,
     #[serde(default)]
+    pub orchestration_caps: Option<canban_runtimes::RuntimeOrchestrationCaps>,
+    #[serde(default)]
     pub capabilities: Option<AcpRuntimeCapabilities>,
+}
+
+impl AcpRuntimeEntry {
+    pub fn effective_orchestration_caps(&self) -> canban_runtimes::RuntimeOrchestrationCaps {
+        self.orchestration_caps
+            .unwrap_or_else(|| canban_runtimes::RuntimeOrchestrationCaps::for_catalog_id(&self.id))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -92,6 +101,9 @@ impl AcpRuntimesState {
                     path: Some("/usr/local/bin/agy".to_owned()),
                     is_default: true,
                     supports_orchestrator: true,
+                    orchestration_caps: Some(
+                        canban_runtimes::RuntimeOrchestrationCaps::for_catalog_id("agy"),
+                    ),
                     capabilities: Some(AcpRuntimeCapabilities {
                         models: vec![
                             AcpChoiceOption {
@@ -139,6 +151,9 @@ impl AcpRuntimesState {
                     path: Some("/usr/local/bin/codex".to_owned()),
                     is_default: false,
                     supports_orchestrator: false,
+                    orchestration_caps: Some(
+                        canban_runtimes::RuntimeOrchestrationCaps::for_catalog_id("codex"),
+                    ),
                     capabilities: Some(AcpRuntimeCapabilities {
                         models: vec![AcpChoiceOption {
                             id: "gpt-5.4".to_owned(),
@@ -166,6 +181,9 @@ impl AcpRuntimesState {
                     path: None,
                     is_default: false,
                     supports_orchestrator: false,
+                    orchestration_caps: Some(
+                        canban_runtimes::RuntimeOrchestrationCaps::for_catalog_id("pi"),
+                    ),
                     capabilities: None,
                 },
             ],
@@ -482,6 +500,7 @@ pub struct State {
     pub bot_search_focus: Signal<u64>,
     pub bot_search_focus_handled: Stored<u64>,
     pub channel: super::channel_state::ChannelState,
+    pub orchestration: super::orchestration::OrchestrationInspectorState,
     pending_thread_reloads: Stored<BTreeSet<String>>,
     suppress_next_drain: Stored<BTreeSet<String>>,
     thread_lru: Stored<VecDeque<String>>,
@@ -535,6 +554,7 @@ impl State {
             bot_search_focus: signal(0),
             bot_search_focus_handled: stored(0),
             channel: super::channel_state::ChannelState::new(),
+            orchestration: super::orchestration::OrchestrationInspectorState::new(),
             pending_thread_reloads: stored(BTreeSet::new()),
             suppress_next_drain: stored(BTreeSet::new()),
             thread_lru: stored(VecDeque::new()),
@@ -566,6 +586,7 @@ impl State {
             bot_search_focus: signal(0),
             bot_search_focus_handled: stored(0),
             channel: self.channel.for_pane(),
+            orchestration: self.orchestration.for_pane(),
             ..self
         }
     }
@@ -1706,11 +1727,12 @@ pub fn is_subagent_terminal(status: &str) -> bool {
             | "cancelled"
             | "canceled"
             | "interrupted"
+            | "stopped"
             | "delegated"
     )
 }
 
-/// Derive the live streaming phase (`Thinking…`, `Running <tool>…`, `Running <role>…`, `Writing…`) and start timestamp.
+/// Derive the live streaming phase (`Thinking…`, `Running <tool>…`, `Running <role>…`, `Waiting for swarm…`, `Writing…`) and start timestamp.
 pub fn streaming_phase_and_start(
     snapshot: &Snapshot,
     thread_id: &str,
@@ -1732,6 +1754,11 @@ pub fn streaming_phase_and_start(
                 } else {
                     format!("Running {name}…")
                 })
+            }
+            ChatContentPart::SwarmAnchor { status, .. }
+                if canban_types::SwarmStatus::from_str_lossy(status).is_active() =>
+            {
+                Some("Waiting for swarm…".to_owned())
             }
             _ => None,
         });
@@ -5279,7 +5306,7 @@ pub fn resolve_action(ui: Ui, action_id: String, option_id: String, decision_lab
         return;
     }
 
-    if !ui.is_backend_connected() {
+    if !ui.has_rpc_dispatcher() {
         set_action_card_status(ui, &action_id, "resolved");
         let aid = action_id.clone();
         ui.snapshot.update(|s| {
@@ -5436,6 +5463,7 @@ pub fn open_create_bot_drawer(ui: Ui) {
             pane.files.sidebar_focused.set(false);
         }
         pane.chats.acp_picker_open.set(false);
+        pane.chats.orchestration.close();
         pane.chats.drawer_tab.set(DrawerTab::General);
         pane.chats.drawer_open.set(true);
         pane.chats
@@ -5535,6 +5563,7 @@ fn open_drawer_for_bot(ui: Ui, bot: Bot, tab: DrawerTab) {
             ui.files.sidebar_focused.set(false);
         }
         ui.chats.acp_picker_open.set(false);
+        ui.chats.orchestration.close();
         ui.chats.drawer_tab.set(tab);
         ui.chats.drawer_open.set(true);
         ui.chats

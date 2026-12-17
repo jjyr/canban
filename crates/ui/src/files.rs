@@ -1001,6 +1001,10 @@ fn select_tab(ui: Ui, key: Key) {
                 });
             }
         }
+        ui.chats.drawer_open.set(false);
+        ui.focused_pane().chats.drawer_open.set(false);
+        ui.chats.orchestration.close();
+        ui.focused_pane().chats.orchestration.close();
         ui.files.selected.set(Some(key));
         ui.files.workbench_tab.set(sidebar::WorkbenchTab::Files);
         ui.files.sidebar_open.set(true);

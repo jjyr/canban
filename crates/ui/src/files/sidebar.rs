@@ -87,6 +87,8 @@ pub fn open_tab(ui: Ui, tab: WorkbenchTab) {
         // Mutual exclusion: opening right Workbench closes Bot Drawer.
         ui.chats.drawer_open.set(false);
         ui.focused_pane().chats.drawer_open.set(false);
+        ui.chats.orchestration.close();
+        ui.focused_pane().chats.orchestration.close();
         if tab == WorkbenchTab::Diff {
             ui.files.workbench_diff_file.set(None);
         }
@@ -111,6 +113,8 @@ pub fn open_worktree_tab(ui: Ui, target: WorkbenchWorktreeTarget, tab: Workbench
     batch(move || {
         ui.chats.drawer_open.set(false);
         ui.focused_pane().chats.drawer_open.set(false);
+        ui.chats.orchestration.close();
+        ui.focused_pane().chats.orchestration.close();
         if !target_project.is_empty() {
             ui.files.workbench_project.set(Some(target_project));
         }

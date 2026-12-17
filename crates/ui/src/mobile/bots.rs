@@ -44,6 +44,7 @@ pub(crate) struct NestedExternalThreadRow {
     pub needs_you: usize,
     pub last_message_at: u64,
     pub active_state: Option<AcpSessionState>,
+    pub active_orchestration: Option<canban_types::ThreadOrchestrationBadge>,
 }
 
 /// Unified row model for the pinned default `Bot` and all user-created Bots.
@@ -61,6 +62,7 @@ pub(crate) struct BotListRow {
     pub preview: Option<String>,
     pub last_message_at: u64,
     pub active_state: Option<AcpSessionState>,
+    pub active_orchestration: Option<canban_types::ThreadOrchestrationBadge>,
     pub nested_threads: Vec<NestedExternalThreadRow>,
 }
 
@@ -224,6 +226,7 @@ fn nested_threads_for_bot(
                 needs_you,
                 last_message_at: t.last_message_at,
                 active_state,
+                active_orchestration: t.active_orchestration.clone(),
             }
         })
         .collect();
@@ -392,6 +395,7 @@ pub(crate) fn build_bots_list(
             preview,
             last_message_at: primary_thread.map(|t| t.last_message_at).unwrap_or(0),
             active_state,
+            active_orchestration: primary_thread.and_then(|t| t.active_orchestration.clone()),
             nested_threads,
         });
     }
@@ -496,7 +500,36 @@ fn render_bot_row(row: BotListRow, now_ms: u64, state: MobileState) -> AnyElemen
                         .flex_row()
                         .items_center()
                         .gap_1p5()
-                        .children(is_active.then(|| super::chrome::mobile_live_dot(ACCENT)))
+                        .children({
+                            let waiting_perm = row
+                                .active_orchestration
+                                .as_ref()
+                                .is_some_and(|b| b.waiting_permission_count > 0);
+                            let orch_active = row
+                                .active_orchestration
+                                .as_ref()
+                                .is_some_and(|b| b.active_subagents > 0 || b.swarm_working > 0);
+                            if waiting_perm {
+                                Some(status_dot(ATTENTION))
+                            } else if is_active || orch_active {
+                                Some(super::chrome::mobile_live_dot(ACCENT))
+                            } else {
+                                None
+                            }
+                        })
+                        .children(
+                            crate::chats::orchestration::format_thread_orchestration_counter(
+                                row.active_orchestration.as_ref(),
+                            )
+                            .map(|c| {
+                                text(c)
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(11.))
+                                    .text_color(MUTED)
+                                    .tabular_nums()
+                                    .flex_shrink_0()
+                            }),
+                        )
                         .child(
                             icon_tinted(provider_icon, title_color)
                                 .w(px(15.))

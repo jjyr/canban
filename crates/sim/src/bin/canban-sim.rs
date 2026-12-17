@@ -832,9 +832,33 @@ const UI_HOVER_REQUIRED_COVERAGE: &[&str] = &[
     canban_sim::scenarios::COMPOSER_QUEUE_BAR_COVERAGE,
 ];
 
+// The subagent & swarm UI probe mounts real desktop + mobile components without a SimWorld.
+const SUBAGENT_SWARM_UI_REQUIRED_COVERAGE: &[&str] = &[
+    "sim.scenario.started",
+    "sim.scenario.passed",
+    "subagent_swarm_ui.full_swarm_desktop_inspector",
+    "subagent_swarm_ui.orchestration_delta_narrow_refresh",
+    "subagent_swarm_ui.auto_collapse_and_manual_pin_rules",
+    "subagent_swarm_ui.codex_rich_subagent_and_control",
+    "subagent_swarm_ui.claude_nested_and_inline_approval",
+    "subagent_swarm_ui.coarse_subagent_zero_empty_chrome",
+    "subagent_swarm_ui.pi_zero_orchestration_chrome",
+    "subagent_swarm_ui.sidebar_and_mobile_badge_parity",
+    "subagent_swarm_ui.mobile_swarm_route_and_agent_sheet",
+];
+
 const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     canban_sim::scenarios::UI_HOVER_STABILITY_COVERAGE,
     canban_sim::scenarios::COMPOSER_QUEUE_BAR_COVERAGE,
+    "subagent_swarm_ui.full_swarm_desktop_inspector",
+    "subagent_swarm_ui.orchestration_delta_narrow_refresh",
+    "subagent_swarm_ui.auto_collapse_and_manual_pin_rules",
+    "subagent_swarm_ui.codex_rich_subagent_and_control",
+    "subagent_swarm_ui.claude_nested_and_inline_approval",
+    "subagent_swarm_ui.coarse_subagent_zero_empty_chrome",
+    "subagent_swarm_ui.pi_zero_orchestration_chrome",
+    "subagent_swarm_ui.sidebar_and_mobile_badge_parity",
+    "subagent_swarm_ui.mobile_swarm_route_and_agent_sheet",
     "oracle.post_bounce_recovery_checked",
     "oracle.outbox_file_scanned",
     "oracle.committed_durability_checked",
@@ -1400,6 +1424,7 @@ fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
         Scenario::CodexSubagent => {
             canban_sim::scenarios::codex_subagent::CODEX_SUBAGENT_REQUIRED_COVERAGE
         }
+        Scenario::SubagentSwarmUi => canban_sim::scenarios::subagent_swarm_ui::COVERAGE_PROPERTIES,
         _ => &[],
     }
 }
@@ -2041,6 +2066,11 @@ fn run_suite(
         .all(|entry| entry.scenario == Scenario::UiHoverStability)
     {
         UI_HOVER_REQUIRED_COVERAGE.to_vec()
+    } else if plan
+        .iter()
+        .all(|entry| entry.scenario == Scenario::SubagentSwarmUi)
+    {
+        SUBAGENT_SWARM_UI_REQUIRED_COVERAGE.to_vec()
     } else {
         [BASE_REQUIRED_COVERAGE, &scenario_required].concat()
     };
@@ -2419,6 +2449,13 @@ fn random_required_coverage(
         .eq_ignore_ascii_case("ui_hover_stability")
     {
         return UI_HOVER_REQUIRED_COVERAGE.to_vec();
+    }
+    if scenario_arg
+        .trim()
+        .eq_ignore_ascii_case("subagent_swarm_ui")
+        || scenario_arg.trim().eq_ignore_ascii_case("orchestration_ui")
+    {
+        return SUBAGENT_SWARM_UI_REQUIRED_COVERAGE.to_vec();
     }
     let mut random_req = BASE_REQUIRED_COVERAGE.to_vec();
     if scenario_arg.trim().eq_ignore_ascii_case("chaos") && passed >= 10 {

@@ -1413,12 +1413,45 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
 }
 
 pub fn screen(ui: Ui) -> impl IntoElement {
+    const MIN_INSPECTOR: f32 = 340.;
+    const MAX_INSPECTOR: f32 = 720.;
+    const DEFAULT_INSPECTOR: f32 = 400.;
+    let open = computed(move || ui.chats.orchestration.is_open());
+    let presence = canban_ui_kit::motion::Presence::new(open);
+    let preferred = ui.chats.orchestration.pane_width;
+    let dragging = signal(false);
+    let drag_start_x = stored(0.0_f32);
+    let drag_start_w = stored(DEFAULT_INSPECTOR);
+    let handle_hovered = signal(false);
+
+    let inspector_width = move || {
+        let raw = preferred.get();
+        let target = if raw >= MIN_INSPECTOR {
+            raw
+        } else {
+            DEFAULT_INSPECTOR
+        };
+        target.clamp(MIN_INSPECTOR, MAX_INSPECTOR)
+    };
+
     view()
         .relative()
         .flex_1()
         .min_h(px(0.))
         .min_w(px(0.))
         .flex_col()
+        .on_mouse_move(move |ev: &MouseEvent| {
+            if dragging.get_untracked() {
+                let delta = drag_start_x.with(|x| *x) - ev.page_position.x.0;
+                let next = (drag_start_w.with(|w| *w) + delta).clamp(MIN_INSPECTOR, MAX_INSPECTOR);
+                preferred.set(next);
+            }
+        })
+        .on_mouse_up(move |_: &MouseEvent| {
+            if dragging.get_untracked() {
+                dragging.set(false);
+            }
+        })
         .child(
             view()
                 .flex_1()
@@ -1439,6 +1472,79 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                 .child(when(
                     move || ui.chats.drawer_open.get(),
                     move || super::bot_drawer::bot_drawer(ui),
+                ))
+                .child(when(
+                    move || presence.mounted.get(),
+                    move || {
+                        let full = ui.narrow.get();
+                        let resize_handle = view()
+                            .w(px(5.))
+                            .h_full()
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_center()
+                            .cursor(Cursor::ColResize)
+                            .label("Resize Orchestration Inspector")
+                            .on_mouse_enter(move |_: &MouseEvent| handle_hovered.set(true))
+                            .on_mouse_leave(move |_: &MouseEvent| handle_hovered.set(false))
+                            .on_press_down(move |ev: &PressEvent| {
+                                drag_start_x.replace(ev.page_position.x.0);
+                                drag_start_w.replace(inspector_width());
+                                dragging.set(true);
+                            })
+                            .on_press_up(move |_: &PressEvent| {
+                                if dragging.get_untracked() {
+                                    dragging.set(false);
+                                }
+                            })
+                            .child(
+                                view()
+                                    .h_full()
+                                    .w(move || {
+                                        px(if handle_hovered.get() || dragging.get() {
+                                            3.
+                                        } else {
+                                            1.
+                                        })
+                                    })
+                                    .bg(move || {
+                                        if handle_hovered.get() || dragging.get() {
+                                            ACCENT
+                                        } else {
+                                            BORDER
+                                        }
+                                    }),
+                            );
+
+                        let mut pane = view()
+                            .element_ref(&presence.region)
+                            .h_full()
+                            .flex_row()
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .accessibility_elements_hidden(move || !open.get())
+                            .pointer_events(move || {
+                                if open.get() {
+                                    PointerEvents::Auto
+                                } else {
+                                    PointerEvents::None
+                                }
+                            })
+                            .bind_opacity(&presence.opacity)
+                            .bg(SURFACE);
+                        if full {
+                            pane = pane.flex_1().min_w(px(0.));
+                        } else {
+                            pane = pane.w(move || px(inspector_width())).child(resize_handle);
+                        }
+                        pane.child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .min_h(px(0.))
+                                .child(super::orchestration::render_inspector_pane(ui)),
+                        )
+                    },
                 )),
         )
         .child(when(
@@ -1622,6 +1728,10 @@ fn render_strip_open_action(ui: Ui, act: PendingAction) -> impl IntoElement {
     }
 
     let is_pairing = act.kind == "channel_pairing";
+    let display_title = match super::orchestration::pending_action_source_tag(&act) {
+        Some(tag) => format!("{tag} · {}", act.title),
+        None => act.title,
+    };
     view()
         .w_full()
         .py_1p5()
@@ -1652,7 +1762,7 @@ fn render_strip_open_action(ui: Ui, act: PendingAction) -> impl IntoElement {
                         .flex_shrink_0()
                 }))
                 .child(
-                    label(act.title)
+                    label(display_title)
                         .font_weight(FontWeight::MEDIUM)
                         .text_size(px(12.5))
                         .flex_1()
@@ -2210,6 +2320,10 @@ fn is_grouped_with_prev(prev: &ChatMessage, curr: &ChatMessage) -> bool {
     curr.created_at.saturating_sub(prev.created_at) <= GROUP_WINDOW_MS
 }
 
+pub(super) fn chat_rich_reader_pub(ui: Ui, thread_id: &str, body: &str) -> View {
+    chat_rich_reader(ui, thread_id, body)
+}
+
 fn chat_rich_reader(ui: Ui, thread_id: &str, body: &str) -> View {
     let tid = thread_id.to_owned();
     canban_ui_kit::markdown::rich_reader_with_links(
@@ -2335,6 +2449,7 @@ fn render_message(
                     body_parts = body_parts.child(render_part(
                         ui,
                         thread_id,
+                        &msg.id,
                         &part_key,
                         part,
                         pending_actions,
@@ -2351,12 +2466,14 @@ fn render_message(
             {
                 idx += 1;
             }
-            body_parts = body_parts.child(render_subagent_group(
+            body_parts = body_parts.child(super::orchestration::render_subagent_group(
                 ui,
                 thread_id,
                 &msg.id,
                 start,
                 &msg.parts[start..idx],
+                msg.status == ChatMessageStatus::Streaming,
+                pending_actions,
                 ui.chats.expanded_tools,
             ));
             has_body_children = true;
@@ -2365,6 +2482,7 @@ fn render_message(
             body_parts = body_parts.child(render_part(
                 ui,
                 thread_id,
+                &msg.id,
                 &part_key,
                 &msg.parts[idx],
                 pending_actions,
@@ -3623,558 +3741,6 @@ fn render_single_tool_row(ui: Ui, part_key: &str, part: &ChatContentPart) -> Any
         .into_element()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SubagentVisualState {
-    Running,
-    Done,
-    Failed,
-    Delegated,
-    Cancelled,
-}
-
-fn classify_subagent_status(status: &str) -> SubagentVisualState {
-    match status.trim().to_ascii_lowercase().as_str() {
-        "completed" | "done" | "ok" => SubagentVisualState::Done,
-        "failed" | "error" => SubagentVisualState::Failed,
-        "delegated" => SubagentVisualState::Delegated,
-        "cancelled" | "canceled" | "interrupted" => SubagentVisualState::Cancelled,
-        _ => SubagentVisualState::Running,
-    }
-}
-
-fn subagent_accent_color(state: SubagentVisualState) -> ThemeColor {
-    match state {
-        SubagentVisualState::Running => ACCENT,
-        SubagentVisualState::Done => SUCCESS,
-        SubagentVisualState::Failed => ATTENTION,
-        SubagentVisualState::Delegated | SubagentVisualState::Cancelled => MUTED,
-    }
-}
-
-fn subagent_status_indicator(state: SubagentVisualState) -> AnyElement {
-    match state {
-        SubagentVisualState::Running => live_dot(ACCENT).into_element(),
-        SubagentVisualState::Done => text("✓")
-            .text_size(px(12.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(SUCCESS)
-            .flex_shrink_0()
-            .into_element(),
-        SubagentVisualState::Failed => text("!")
-            .text_size(px(12.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(ATTENTION)
-            .flex_shrink_0()
-            .into_element(),
-        SubagentVisualState::Delegated => text("→")
-            .text_size(px(12.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(MUTED)
-            .flex_shrink_0()
-            .into_element(),
-        SubagentVisualState::Cancelled => text("–")
-            .text_size(px(12.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(MUTED)
-            .flex_shrink_0()
-            .into_element(),
-    }
-}
-
-fn truncate_inline(raw: &str, max_chars: usize) -> String {
-    let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if compact.chars().count() <= max_chars {
-        compact
-    } else {
-        let prefix: String = compact.chars().take(max_chars.saturating_sub(1)).collect();
-        format!("{prefix}…")
-    }
-}
-
-fn toggle_key_in_set(keys: Signal<BTreeSet<String>>, key: String) {
-    keys.update(|set| {
-        if !set.remove(&key) {
-            set.insert(key);
-        }
-    });
-}
-
-fn format_subagent_group_header(parts: &[ChatContentPart]) -> (String, SubagentVisualState) {
-    let mut running = 0usize;
-    let mut done = 0usize;
-    let mut failed = 0usize;
-    let mut delegated = 0usize;
-    let mut cancelled = 0usize;
-    for part in parts {
-        if let ChatContentPart::Subagent { status, .. } = part {
-            match classify_subagent_status(status) {
-                SubagentVisualState::Running => running += 1,
-                SubagentVisualState::Done => done += 1,
-                SubagentVisualState::Failed => failed += 1,
-                SubagentVisualState::Delegated => delegated += 1,
-                SubagentVisualState::Cancelled => cancelled += 1,
-            }
-        }
-    }
-    let mut segments = Vec::new();
-    if running > 0 {
-        segments.push(format!("{running} running"));
-    }
-    if done > 0 {
-        segments.push(format!("{done} done"));
-    }
-    if failed > 0 {
-        segments.push(format!("{failed} failed"));
-    }
-    if delegated > 0 {
-        segments.push(format!("{delegated} delegated"));
-    }
-    if cancelled > 0 {
-        segments.push(format!("{cancelled} cancelled"));
-    }
-    let summary = if segments.is_empty() {
-        format!("Subagents · {}", parts.len())
-    } else {
-        format!("Subagents · {}", segments.join(", "))
-    };
-    let group_state = if running > 0 {
-        SubagentVisualState::Running
-    } else if failed > 0 {
-        SubagentVisualState::Failed
-    } else if done > 0 {
-        SubagentVisualState::Done
-    } else if delegated > 0 {
-        SubagentVisualState::Delegated
-    } else {
-        SubagentVisualState::Cancelled
-    };
-    (summary, group_state)
-}
-
-pub(crate) fn render_subagent_group(
-    ui: Ui,
-    thread_id: &str,
-    msg_id: &str,
-    start_idx: usize,
-    parts: &[ChatContentPart],
-    expanded_keys: Signal<BTreeSet<String>>,
-) -> AnyElement {
-    if parts.len() == 1 {
-        let key = format!("{msg_id}:subagent:{start_idx}");
-        return render_single_subagent_row(ui, thread_id, &key, &parts[0], expanded_keys);
-    }
-
-    let collapse_key = format!("{msg_id}:subagent-group-collapsed:{start_idx}");
-    let toggle_key = collapse_key.clone();
-    let collapsed = computed(move || expanded_keys.with(|s| s.contains(&collapse_key)));
-    let (header_label, group_state) = format_subagent_group_header(parts);
-    let owned_parts: Vec<(usize, ChatContentPart)> = parts
-        .iter()
-        .enumerate()
-        .map(|(offset, part)| (start_idx + offset, part.clone()))
-        .collect();
-    let msg_id_owned = msg_id.to_owned();
-    let thread_id_owned = thread_id.to_owned();
-
-    let header_btn = press_target()
-        .self_start()
-        .flex_row()
-        .items_center()
-        .gap_1p5()
-        .py_0p5()
-        .px_1p5()
-        .rounded(px(5.))
-        .hover(|s| s.bg(INSET))
-        .on_press(move || toggle_key_in_set(expanded_keys, toggle_key.clone()))
-        .child(subagent_status_indicator(group_state))
-        .child(
-            label(header_label)
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if group_state == SubagentVisualState::Running {
-                    TEXT
-                } else {
-                    MUTED
-                }),
-        )
-        .child(muted(move || if collapsed.get() { "▸" } else { "▾" }).text_size(px(11.)));
-
-    view()
-        .w_full()
-        .min_w(px(0.))
-        .gap_1p5()
-        .child(header_btn)
-        .child(when(
-            move || !collapsed.get(),
-            move || {
-                let mut list = view().w_full().min_w(px(0.)).gap_1p5().pl_2();
-                for (part_idx, part) in &owned_parts {
-                    let key = format!("{msg_id_owned}:subagent:{part_idx}");
-                    list = list.child(render_single_subagent_row(
-                        ui,
-                        &thread_id_owned,
-                        &key,
-                        part,
-                        expanded_keys,
-                    ));
-                }
-                list
-            },
-        ))
-        .into_element()
-}
-
-fn render_single_subagent_row(
-    ui: Ui,
-    thread_id: &str,
-    part_key: &str,
-    part: &ChatContentPart,
-    expanded_keys: Signal<BTreeSet<String>>,
-) -> AnyElement {
-    let ChatContentPart::Subagent {
-        id,
-        role,
-        model,
-        status,
-        task,
-        latest_activity,
-        steps,
-        summary,
-        error,
-        started_at,
-        finished_at,
-        target_thread_id,
-        ..
-    } = part
-    else {
-        return view().into_element();
-    };
-
-    let row_key = if id.is_empty() {
-        part_key.to_owned()
-    } else {
-        format!("{part_key}:{id}")
-    };
-    let toggle_row_key = row_key.clone();
-    let row_key_check = row_key.clone();
-    let expanded = computed(move || expanded_keys.with(|s| s.contains(&row_key_check)));
-
-    let steps_key = format!("{row_key}:steps");
-    let toggle_steps_key = steps_key.clone();
-    let steps_key_check = steps_key.clone();
-    let steps_expanded = computed(move || expanded_keys.with(|s| s.contains(&steps_key_check)));
-
-    let visual_state = classify_subagent_status(status);
-    let accent = subagent_accent_color(visual_state);
-    let role_text = if role.trim().is_empty() {
-        "Subagent".to_owned()
-    } else {
-        role.trim().to_owned()
-    };
-    let model_text = model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-
-    let elapsed_el: Option<AnyElement> = match (*started_at, *finished_at) {
-        (Some(start), Some(end)) if start > 0 => Some(
-            muted(state::format_elapsed_streaming(start, end))
-                .text_size(px(11.))
-                .tabular_nums()
-                .flex_shrink_0()
-                .into_element(),
-        ),
-        (Some(start), None) if start > 0 && visual_state == SubagentVisualState::Running => {
-            let elapsed_sig = signal(state::format_elapsed_streaming(start, ui.now_ms()));
-            let timer = set_interval(Duration::from_millis(500), move || {
-                let _ = elapsed_sig.try_set(state::format_elapsed_streaming(start, ui.now_ms()));
-            });
-            cleanup(move || drop(timer));
-            Some(
-                text(move || elapsed_sig.get())
-                    .text_size(px(11.))
-                    .text_color(MUTED)
-                    .tabular_nums()
-                    .flex_shrink_0()
-                    .into_element(),
-            )
-        }
-        (Some(start), None) if start > 0 => Some(
-            muted(state::format_elapsed_streaming(start, ui.now_ms()))
-                .text_size(px(11.))
-                .tabular_nums()
-                .flex_shrink_0()
-                .into_element(),
-        ),
-        _ => None,
-    };
-
-    let (preview_text, preview_is_error) = if visual_state == SubagentVisualState::Failed {
-        if let Some(err) = error.as_deref().filter(|s| !s.trim().is_empty()) {
-            (Some(truncate_inline(err, 96)), true)
-        } else if let Some(act) = latest_activity.as_deref().filter(|s| !s.trim().is_empty()) {
-            (Some(truncate_inline(act, 96)), false)
-        } else {
-            (None, false)
-        }
-    } else if visual_state == SubagentVisualState::Done {
-        if let Some(sum) = summary.as_deref().filter(|s| !s.trim().is_empty()) {
-            (Some(truncate_inline(sum, 96)), false)
-        } else if let Some(act) = latest_activity.as_deref().filter(|s| !s.trim().is_empty()) {
-            (Some(truncate_inline(act, 96)), false)
-        } else if !task.trim().is_empty() {
-            (Some(truncate_inline(task, 96)), false)
-        } else {
-            (None, false)
-        }
-    } else if let Some(act) = latest_activity.as_deref().filter(|s| !s.trim().is_empty()) {
-        (Some(truncate_inline(act, 96)), false)
-    } else if !task.trim().is_empty() {
-        (Some(truncate_inline(task, 96)), false)
-    } else {
-        (None, false)
-    };
-
-    let mut header_press = press_target()
-        .flex_1()
-        .min_w(px(0.))
-        .flex_row()
-        .items_center()
-        .gap_1p5()
-        .py_0p5()
-        .px_1()
-        .rounded(px(4.))
-        .hover(|s| s.bg(INSET))
-        .on_press(move || toggle_key_in_set(expanded_keys, toggle_row_key.clone()))
-        .child(subagent_status_indicator(visual_state))
-        .child(
-            label(role_text)
-                .text_size(px(12.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(TEXT)
-                .flex_shrink_0(),
-        );
-
-    if let Some(m) = model_text {
-        header_press = header_press.child(
-            view()
-                .px_1p5()
-                .py(px(1.))
-                .rounded(px(4.))
-                .bg(INSET)
-                .flex_shrink_0()
-                .child(muted(m).text_size(px(10.5))),
-        );
-    }
-
-    if let Some(elapsed) = elapsed_el {
-        header_press = header_press.child(elapsed);
-    }
-
-    if let Some(preview) = preview_text {
-        let preview_label = label(preview)
-            .text_size(px(11.5))
-            .text_color(if preview_is_error { ATTENTION } else { MUTED })
-            .truncate()
-            .min_w(px(0.))
-            .flex_1();
-        header_press = header_press.child(preview_label);
-    } else {
-        header_press = header_press.child(view().flex_1().min_w(px(0.)));
-    }
-
-    header_press = header_press.child(
-        muted(move || if expanded.get() { "▾" } else { "▸" })
-            .text_size(px(11.))
-            .flex_shrink_0(),
-    );
-
-    let mut header_row = view()
-        .w_full()
-        .min_w(px(0.))
-        .flex_row()
-        .items_center()
-        .gap_1p5()
-        .child(header_press);
-
-    if let Some(tid) = target_thread_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let open_tid = tid.to_owned();
-        header_row = header_row.child(compact_action("Open →", Variant::Quiet, move |_| {
-            state::open_thread(ui, open_tid.clone());
-        }));
-    }
-
-    let task_owned = task.trim().to_owned();
-    let steps_owned = steps.clone();
-    let effective_thread_id = ui.snapshot.with_untracked(|s| {
-        let parent_host = canban_types::split_qualified_host_id(thread_id)
-            .map(|(h, _)| h)
-            .filter(|h| !h.is_empty())
-            .unwrap_or_else(|| s.host_of(thread_id));
-        let Some(raw_tid) = target_thread_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|tid| !tid.is_empty())
-        else {
-            return thread_id.to_owned();
-        };
-        let candidate =
-            if parent_host != "local" && canban_types::split_qualified_host_id(raw_tid).is_none() {
-                canban_types::qualify_host_id(parent_host, raw_tid)
-            } else {
-                raw_tid.to_owned()
-            };
-        let candidate_host = canban_types::split_qualified_host_id(&candidate)
-            .map(|(h, _)| h)
-            .filter(|h| !h.is_empty())
-            .unwrap_or_else(|| s.host_of(&candidate));
-        if candidate_host == parent_host && s.chat_threads.iter().any(|t| t.id == candidate) {
-            candidate
-        } else {
-            thread_id.to_owned()
-        }
-    });
-    let summary_owned = summary
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let error_owned = error
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-
-    view()
-        .w_full()
-        .min_w(px(0.))
-        .pl_2p5()
-        .py_0p5()
-        .border_l(px(2.))
-        .border_color(accent)
-        .gap_0p5()
-        .child(header_row)
-        .child(when(
-            move || expanded.get(),
-            move || {
-                let mut detail = view()
-                    .w_full()
-                    .min_w(px(0.))
-                    .pl_1()
-                    .pt_1()
-                    .pb_0p5()
-                    .gap_1p5();
-                if !task_owned.is_empty() {
-                    detail =
-                        detail.child(muted(task_owned.clone()).text_size(px(12.)).select_text());
-                }
-                if !steps_owned.is_empty() {
-                    let count = steps_owned.len();
-                    let steps_label = if count == 1 {
-                        "Ran 1 tool".to_owned()
-                    } else {
-                        format!("Ran {count} tools")
-                    };
-                    let toggle_steps = toggle_steps_key.clone();
-                    let steps_list_data = steps_owned.clone();
-                    detail = detail
-                        .child(
-                            press_target()
-                                .self_start()
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .py_0p5()
-                                .px_1()
-                                .rounded(px(4.))
-                                .hover(|s| s.bg(INSET))
-                                .on_press(move || {
-                                    toggle_key_in_set(expanded_keys, toggle_steps.clone())
-                                })
-                                .child(
-                                    muted(steps_label)
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::MEDIUM),
-                                )
-                                .child(
-                                    muted(move || if steps_expanded.get() { "▾" } else { "▸" })
-                                        .text_size(px(10.5)),
-                                ),
-                        )
-                        .child(when(
-                            move || steps_expanded.get(),
-                            move || {
-                                let mut col = view().w_full().min_w(px(0.)).pl_2().gap_1();
-                                for step in &steps_list_data {
-                                    let (glyph, color) =
-                                        match step.status.trim().to_ascii_lowercase().as_str() {
-                                            "completed" | "done" | "ok" => ("✓", SUCCESS),
-                                            "failed" | "error" => ("!", ATTENTION),
-                                            "running" | "in_progress" | "pending" | "" => {
-                                                ("●", ACCENT)
-                                            }
-                                            _ => ("○", MUTED),
-                                        };
-                                    let mut step_row = view()
-                                        .w_full()
-                                        .min_w(px(0.))
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .child(
-                                            text(glyph)
-                                                .text_size(px(11.))
-                                                .text_color(color)
-                                                .flex_shrink_0(),
-                                        )
-                                        .child(
-                                            label(step.name.clone())
-                                                .text_size(px(11.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .flex_shrink_0(),
-                                        );
-                                    if let Some(step_detail) = step
-                                        .detail
-                                        .as_deref()
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                    {
-                                        step_row = step_row.child(
-                                            muted(truncate_inline(step_detail, 96))
-                                                .text_size(px(11.5))
-                                                .truncate()
-                                                .min_w(px(0.))
-                                                .flex_1(),
-                                        );
-                                    }
-                                    col = col.child(step_row);
-                                }
-                                col
-                            },
-                        ));
-                }
-                if let Some(sum) = summary_owned.as_deref() {
-                    detail = detail.child(chat_rich_reader(ui, &effective_thread_id, sum));
-                }
-                if let Some(err) = error_owned.as_deref() {
-                    detail = detail.child(
-                        label(err.to_owned())
-                            .text_size(px(12.))
-                            .text_color(ATTENTION)
-                            .select_text(),
-                    );
-                }
-                detail
-            },
-        ))
-        .into_element()
-}
-
 pub(crate) fn render_image_preview(name: &str, mime_type: &str, data_base64: &str) -> View {
     let uri = format!("data:{mime_type};base64,{data_base64}");
     let caption = if name.trim().is_empty() {
@@ -4453,9 +4019,11 @@ fn render_diff_summary(
     container.into_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_part(
     ui: Ui,
     thread_id: &str,
+    msg_id: &str,
     part_key: &str,
     part: &ChatContentPart,
     pending_actions: &[PendingAction],
@@ -4557,34 +4125,42 @@ fn render_part(
                 render_single_tool_row(ui, part_key, part)
             }
         }
-        ChatContentPart::Subagent { .. } => {
-            render_single_subagent_row(ui, thread_id, part_key, part, ui.chats.expanded_tools)
-        }
+        ChatContentPart::Subagent { .. } => super::orchestration::render_single_subagent_row(
+            ui,
+            thread_id,
+            msg_id,
+            part_key,
+            part,
+            pending_actions,
+            ui.chats.expanded_tools,
+        ),
         ChatContentPart::SwarmAnchor {
+            swarm_id,
             title,
             status,
+            started_at,
+            finished_at,
             roster,
-            ..
-        } => {
-            let label = if title.trim().is_empty() {
-                format!("Swarm · {} workers ({status})", roster.len())
-            } else {
-                format!(
-                    "Swarm: {} · {} workers ({status})",
-                    title.trim(),
-                    roster.len()
-                )
-            };
-            view()
-                .w_full()
-                .min_w(px(0.))
-                .pl_2p5()
-                .py_1()
-                .border_l(px(2.))
-                .border_color(BORDER)
-                .child(text(label).text_size(px(12.)).text_color(MUTED))
-                .into_element()
-        }
+            board_message_count,
+            latest_board_preview,
+            attention_count,
+            plan_progress,
+        } => super::orchestration::render_swarm_anchor(
+            ui,
+            thread_id,
+            part_key,
+            swarm_id,
+            title,
+            status,
+            *started_at,
+            *finished_at,
+            roster,
+            *board_message_count,
+            latest_board_preview.as_ref(),
+            *attention_count,
+            *plan_progress,
+            ui.chats.expanded_tools,
+        ),
         ChatContentPart::DiffSummary {
             summary,
             files_changed,

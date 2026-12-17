@@ -297,12 +297,23 @@ pub struct ChatDeltaPush {
     pub message: Option<serde_json::Value>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrchestrationDeltaPush {
+    pub host_id: String,
+    pub seq: u64,
+    pub thread_id: String,
+    pub swarm_id: Option<String>,
+    pub run_id: Option<String>,
+    pub board_head_seq: Option<u64>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct BackendEventPlan {
     pub local_update_pushes: Vec<serde_json::Value>,
     pub local_utility_pushes: Vec<serde_json::Value>,
     pub usage_pushes: Vec<(String, serde_json::Value)>,
     pub chat_deltas: Vec<ChatDeltaPush>,
+    pub orchestration_deltas: Vec<OrchestrationDeltaPush>,
     pub host_events: Vec<backend::BackendEvent>,
     pub notification_resync: bool,
     pub refresh_local_side_channels: bool,
@@ -359,7 +370,23 @@ pub fn plan_backend_events(
                     message,
                 });
             }
-            backend::BackendEvent::OrchestrationDelta { .. } => {}
+            backend::BackendEvent::OrchestrationDelta {
+                host_id,
+                seq,
+                thread_id,
+                swarm_id,
+                run_id,
+                board_head_seq,
+            } => {
+                plan.orchestration_deltas.push(OrchestrationDeltaPush {
+                    host_id,
+                    seq,
+                    thread_id,
+                    swarm_id,
+                    run_id,
+                    board_head_seq,
+                });
+            }
             ev @ backend::BackendEvent::Host { .. } => {
                 plan.host_events.push(ev);
             }
@@ -455,6 +482,17 @@ pub fn handle_backend_events(ui: Ui, events: Vec<backend::BackendEvent>) {
             &delta.thread_id,
             delta.patch,
             delta.message,
+        );
+    }
+    for delta in plan.orchestration_deltas {
+        chats::orchestration::apply_orchestration_delta(
+            ui,
+            &delta.host_id,
+            delta.seq,
+            &delta.thread_id,
+            delta.swarm_id.as_deref(),
+            delta.run_id.as_deref(),
+            delta.board_head_seq,
         );
     }
     if plan.host_events.is_empty() {
