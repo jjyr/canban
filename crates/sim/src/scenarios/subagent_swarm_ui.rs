@@ -28,13 +28,13 @@ use canban_ui::{
             control_caps_for_run, format_subagent_group_header, format_subagent_steps_label,
             format_thread_orchestration_counter, is_subagent_group_expanded,
             is_subagent_row_expanded, is_swarm_anchor_expanded, open_subagent_inspector,
-            open_swarm_inspector, pin_closed_key, pin_open_key, select_inspector_tab,
+            open_swarm_inspector, pin_closed_key, pin_open_key, select_transcript_worker,
             should_render_orchestration_chrome, should_show_subagent_steps,
-            should_show_transcript_action,
+            should_show_transcript_action, toggle_pinned_expansion,
         },
         state::{AcpRuntimeEntry, AcpRuntimesState, ThreadMessagesState},
     },
-    mobile::{self, MobileRoute, MobileSheet, MobileState},
+    mobile::{self, MobileRoute, MobileState},
     plan_backend_events,
     presenter::Ui,
     rail::{self, ThreadIndicator, resolve_thread_indicator},
@@ -57,6 +57,7 @@ pub const COVERAGE_PROPERTIES: &[&str] = &[
     "subagent_swarm_ui.auto_collapse_and_manual_pin_rules",
     "subagent_swarm_ui.sidebar_and_mobile_badge_parity",
     "subagent_swarm_ui.mobile_swarm_route_and_agent_sheet",
+    "subagent_swarm_ui.hardening_races_lru_and_multihost",
 ];
 
 const NOW_MS: u64 = 1_760_000_200_000;
@@ -1276,61 +1277,20 @@ fn DesktopOrchProbe(props: DesktopOrchProbeProps) -> impl IntoElement {
             ui.chats.expanded_tools.update(|set| {
                 set.insert(pin_open_key("msg-codex-1:subagent:0:run-codex-1"));
             });
+        } else if mode == "narrow_swarm" {
+            ui.narrow.set(true);
         }
     });
 
-    let ui_open_swarm = ui;
-    let ui_tab_board = ui;
-    let ui_tab_roster = ui;
-    let ui_tab_transcript = ui;
     let ui_delta = ui;
-    let ui_open_subagent = ui;
     let ui_open_drawer = ui;
+    let ui_switch_thread = ui;
+    let ui_resolve_snap = ui;
     let ui_steer_codex = ui;
-    let ui_stop_codex = ui;
 
     view()
         .size_full()
         .flex_row()
-        .child(
-            view()
-                .absolute()
-                .label("probe:open-swarm")
-                .on_press(move || {
-                    open_swarm_inspector(
-                        ui_open_swarm,
-                        SWARM_THREAD_ID.to_owned(),
-                        "swarm-1".to_owned(),
-                        "Subagent & Swarm Design".to_owned(),
-                        InspectorTab::Roster,
-                        None,
-                    );
-                }),
-        )
-        .child(
-            view()
-                .absolute()
-                .label("probe:tab-board")
-                .on_press(move || {
-                    select_inspector_tab(ui_tab_board, InspectorTab::Board);
-                }),
-        )
-        .child(
-            view()
-                .absolute()
-                .label("probe:tab-roster")
-                .on_press(move || {
-                    select_inspector_tab(ui_tab_roster, InspectorTab::Roster);
-                }),
-        )
-        .child(
-            view()
-                .absolute()
-                .label("probe:tab-transcript")
-                .on_press(move || {
-                    select_inspector_tab(ui_tab_transcript, InspectorTab::Transcript);
-                }),
-        )
         .child(
             view()
                 .absolute()
@@ -1350,23 +1310,31 @@ fn DesktopOrchProbe(props: DesktopOrchProbeProps) -> impl IntoElement {
         .child(
             view()
                 .absolute()
-                .label("probe:open-subagent")
+                .label("probe:open-drawer")
                 .on_press(move || {
-                    open_subagent_inspector(
-                        ui_open_subagent,
-                        CODEX_THREAD_ID.to_owned(),
-                        "run-codex-1".to_owned(),
-                        "Codebase Explorer".to_owned(),
-                        Some("msg-codex-1".to_owned()),
-                    );
+                    chats::state::open_drawer(ui_open_drawer, chats::state::DrawerTab::General);
                 }),
         )
         .child(
             view()
                 .absolute()
-                .label("probe:open-drawer")
+                .label("probe:switch-thread")
                 .on_press(move || {
-                    chats::state::open_drawer(ui_open_drawer, chats::state::DrawerTab::General);
+                    chats::state::open_thread(ui_switch_thread, CODEX_THREAD_ID.to_owned());
+                }),
+        )
+        .child(
+            view()
+                .absolute()
+                .label("probe:resolve-claude-action")
+                .on_press(move || {
+                    ui_resolve_snap.snapshot.update(|s| {
+                        if let Some(a) =
+                            s.pending_actions.iter_mut().find(|a| a.id == "act-child-1")
+                        {
+                            a.status = canban_types::PendingActionStatus::Resolved;
+                        }
+                    });
                 }),
         )
         .child(
@@ -1381,19 +1349,6 @@ fn DesktopOrchProbe(props: DesktopOrchProbeProps) -> impl IntoElement {
                         canban_types::AgentRunControlAction::Steer {
                             text: "Focus on normalize.rs".to_owned(),
                         },
-                    );
-                }),
-        )
-        .child(
-            view()
-                .absolute()
-                .label("probe:stop-codex")
-                .on_press(move || {
-                    orchestration::send_run_control(
-                        ui_stop_codex,
-                        CODEX_THREAD_ID.to_owned(),
-                        "run-codex-1".to_owned(),
-                        canban_types::AgentRunControlAction::Cancel,
                     );
                 }),
         )
@@ -1449,6 +1404,16 @@ fn MobileOrchProbe(props: MobileOrchProbeProps) -> impl IntoElement {
                 },
             );
             map.insert(
+                CLAUDE_THREAD_ID.to_owned(),
+                ThreadMessagesState {
+                    messages: vec![claude_approval_message()],
+                    loading: false,
+                    initialized: true,
+                    highwater_sequence: 1,
+                    error: String::new(),
+                },
+            );
+            map.insert(
                 PI_THREAD_ID.to_owned(),
                 ThreadMessagesState {
                     messages: vec![pi_plain_tools_message()],
@@ -1465,56 +1430,35 @@ fn MobileOrchProbe(props: MobileOrchProbeProps) -> impl IntoElement {
         state.push_chat(push_tid);
     }
 
-    let state_swarm = state;
-    let state_sheet = state;
-    let state_pop = state;
-    let ui_swarm = ui;
-    let ui_sheet = ui;
+    let state_close_sheet = state;
+    let ui_codex_delta = ui;
 
     view()
         .size_full()
         .child(
             view()
                 .absolute()
-                .label("mprobe:push-swarm")
+                .label("mprobe:close-sheet")
                 .on_press(move || {
-                    open_swarm_inspector(
-                        ui_swarm,
-                        SWARM_THREAD_ID.to_owned(),
-                        "swarm-1".to_owned(),
-                        "Subagent & Swarm Design".to_owned(),
-                        InspectorTab::Roster,
-                        None,
-                    );
-                    state_swarm.push_swarm(
-                        SWARM_THREAD_ID.to_owned(),
-                        "swarm-1".to_owned(),
-                        "Subagent & Swarm Design".to_owned(),
-                    );
+                    state_close_sheet.close_sheet();
                 }),
         )
         .child(
             view()
                 .absolute()
-                .label("mprobe:open-sheet")
+                .label("mprobe:emit-codex-delta")
                 .on_press(move || {
-                    open_subagent_inspector(
-                        ui_sheet,
-                        CODEX_THREAD_ID.to_owned(),
-                        "run-codex-1".to_owned(),
-                        "Codebase Explorer".to_owned(),
-                        Some("msg-codex-1".to_owned()),
+                    apply_orchestration_delta(
+                        ui_codex_delta,
+                        "local",
+                        101,
+                        CODEX_THREAD_ID,
+                        None,
+                        Some("run-codex-1"),
+                        None,
                     );
-                    state_sheet.open_sheet(MobileSheet::AgentRun {
-                        thread_id: CODEX_THREAD_ID.to_owned(),
-                        run_id: "run-codex-1".to_owned(),
-                        role: "Codebase Explorer".to_owned(),
-                    });
                 }),
         )
-        .child(view().absolute().label("mprobe:pop").on_press(move || {
-            state_pop.pop();
-        }))
         .child(mobile::screen(ui, state))
 }
 
@@ -1600,11 +1544,11 @@ fn verify_desktop_full_swarm_and_inspector(trace: &mut EventTrace) -> Result<()>
         "Desktop sidebar active_orchestration mono counters missing: {texts:?}"
     );
 
-    // Open Swarm Inspector via probe action (also validates mutual exclusivity)
-    mounted.press_label(&mut core, &clock, "probe:open-swarm")?;
+    // Open Swarm Inspector via REAL rendered "Inspect ↗" button on SwarmAnchor
+    mounted.press_text_exact(&mut core, &clock, "Inspect ↗")?;
     ensure!(
         log.count("swarm.get") >= 1,
-        "opening Swarm Inspector must call swarm.get"
+        "pressing Inspect ↗ must call swarm.get"
     );
     let roster_texts = mounted.all_texts();
     ensure!(
@@ -1616,11 +1560,11 @@ fn verify_desktop_full_swarm_and_inspector(trace: &mut EventTrace) -> Result<()>
         "Inspector Roster tab must render PLAN progress"
     );
 
-    // Switch to Board tab -> fetches swarm.board.list
-    mounted.press_label(&mut core, &clock, "probe:tab-board")?;
+    // Switch to Board tab via REAL rendered "Board · 7" tab button -> fetches swarm.board.list
+    mounted.press_text_exact(&mut core, &clock, "Board · 7")?;
     ensure!(
         log.count("swarm.board.list") >= 1,
-        "switching to Board tab must call swarm.board.list"
+        "pressing Board tab must call swarm.board.list"
     );
     let board_texts = mounted.all_texts();
     ensure!(
@@ -1634,7 +1578,7 @@ fn verify_desktop_full_swarm_and_inspector(trace: &mut EventTrace) -> Result<()>
         "Board tab with has_more=true must expose upward pagination"
     );
 
-    // Trigger upward pagination
+    // Trigger upward pagination via REAL rendered "↑ Load older" button
     mounted.press_text_contains(&mut core, &clock, "↑ Load older")?;
     let board_calls = log.calls_for("swarm.board.list");
     ensure!(
@@ -1651,8 +1595,8 @@ fn verify_desktop_full_swarm_and_inspector(trace: &mut EventTrace) -> Result<()>
         "older board messages must prepend into view"
     );
 
-    // Switch back to Roster, emit OrchestrationDelta with board_head_seq=9 -> Board · 2 unread badge!
-    mounted.press_label(&mut core, &clock, "probe:tab-roster")?;
+    // Switch back to Roster via REAL rendered "Roster" tab button, emit OrchestrationDelta -> Board · 2!
+    mounted.press_text_exact(&mut core, &clock, "Roster")?;
     let board_calls_before = log.count("swarm.board.list");
     mounted.press_label(&mut core, &clock, "probe:emit-delta")?;
     ensure!(
@@ -1666,8 +1610,8 @@ fn verify_desktop_full_swarm_and_inspector(trace: &mut EventTrace) -> Result<()>
     );
     record_coverage_hit("subagent_swarm_ui.orchestration_delta_narrow_refresh");
 
-    // Switching back to Board tab clears unread count and fetches after_seq=7
-    mounted.press_label(&mut core, &clock, "probe:tab-board")?;
+    // Switching back to Board via REAL rendered "Board · 2" tab button clears unread and fetches after_seq=7
+    mounted.press_text_exact(&mut core, &clock, "Board · 2")?;
     let after_calls = log.calls_for("swarm.board.list");
     ensure!(
         after_calls
@@ -1676,8 +1620,8 @@ fn verify_desktop_full_swarm_and_inspector(trace: &mut EventTrace) -> Result<()>
         "switching to Board tab with unread delta must fetch after_seq=7: {after_calls:?}"
     );
 
-    // Switch to Transcript tab -> calls agent.run.transcript and renders nested child link
-    mounted.press_label(&mut core, &clock, "probe:tab-transcript")?;
+    // Switch to Transcript via REAL rendered "Transcript" tab button -> renders nested child link
+    mounted.press_text_exact(&mut core, &clock, "Transcript")?;
     ensure!(
         log.count("agent.run.transcript") >= 1,
         "Transcript tab must call agent.run.transcript"
@@ -1689,6 +1633,13 @@ fn verify_desktop_full_swarm_and_inspector(trace: &mut EventTrace) -> Result<()>
             .any(|t| t.contains("Nested · Schema Helper")),
         "Swarm Transcript tab must render nested depth>=2 child link: {tx_texts:?}"
     );
+    // Drill into nested depth >= 2 run inside Swarm via REAL rendered button -> breadcrumb renders!
+    mounted.press_text_contains(&mut core, &clock, "Nested · Schema Helper")?;
+    let nested_swarm_texts = mounted.all_texts();
+    ensure!(
+        nested_swarm_texts.iter().any(|t| t == "›"),
+        "drilling into nested depth>=2 run inside Swarm must show ancestry breadcrumb: {nested_swarm_texts:?}"
+    );
 
     // Mutual exclusivity: opening Bot Drawer closes Orchestration Inspector
     mounted.press_label(&mut core, &clock, "probe:open-drawer")?;
@@ -1698,13 +1649,29 @@ fn verify_desktop_full_swarm_and_inspector(trace: &mut EventTrace) -> Result<()>
         "opening Bot Drawer must close Orchestration Inspector"
     );
 
+    // Re-open via REAL rendered "Inspect ↗", then switch thread -> Inspector MUST close!
+    mounted.press_text_exact(&mut core, &clock, "Inspect ↗")?;
+    ensure!(
+        mounted
+            .all_texts()
+            .iter()
+            .any(|t| t.contains("WORKERS (3)")),
+        "re-opening Swarm Inspector via Inspect ↗ must restore Roster"
+    );
+    mounted.press_label(&mut core, &clock, "probe:switch-thread")?;
+    let after_switch = mounted.all_texts();
+    ensure!(
+        !after_switch.iter().any(|t| t.contains("WORKERS (3)")),
+        "switching threads must close Orchestration Inspector cleanly"
+    );
+
     trace.mix_u64(0x5A01_0001);
     record_coverage_hit("subagent_swarm_ui.full_swarm_desktop_inspector");
     Ok(())
 }
 
 fn verify_desktop_codex_claude_coarse_and_pi(trace: &mut EventTrace) -> Result<()> {
-    // 1. Codex rich subagent + control + standalone Subagent Inspector
+    // 1. Codex rich subagent + REAL rendered Stop + REAL rendered Transcript ↗ standalone Inspector
     let codex_log = RecordedRpcLog::default();
     let (mut core, clock, mut mounted) =
         mount_desktop_probe(CODEX_THREAD_ID, "expand_codex", codex_log.clone());
@@ -1732,18 +1699,24 @@ fn verify_desktop_codex_claude_coarse_and_pi(trace: &mut EventTrace) -> Result<(
     );
 
     mounted.press_label(&mut core, &clock, "probe:steer-codex")?;
-    mounted.press_label(&mut core, &clock, "probe:stop-codex")?;
+    // Press REAL rendered "Stop" button on the inline Codex subagent footer
+    mounted.press_text_exact(&mut core, &clock, "Stop")?;
     let ctrl_calls = codex_log.calls_for("agent.run.control");
     ensure!(
         ctrl_calls
             .iter()
             .any(|p| p["action"] == "steer" && p["text"] == "Focus on normalize.rs")
-            && ctrl_calls.iter().any(|p| p["action"] == "cancel"),
-        "Codex control actions must dispatch agent.run.control: {ctrl_calls:?}"
+            && ctrl_calls.iter().any(|p| {
+                p["action"] == "cancel"
+                    && p["client_request_key"]
+                        .as_str()
+                        .is_some_and(|k| !k.is_empty())
+            }),
+        "Codex control actions must dispatch agent.run.control with non-empty client_request_key: {ctrl_calls:?}"
     );
 
-    // Open standalone Subagent Inspector (no Roster/Board tabs!)
-    mounted.press_label(&mut core, &clock, "probe:open-subagent")?;
+    // Open standalone Subagent Inspector via REAL rendered "Transcript ↗" button (no Roster/Board tabs!)
+    mounted.press_text_exact(&mut core, &clock, "Transcript ↗")?;
     ensure!(
         codex_log.count("agent.runs.list") >= 1 && codex_log.count("agent.run.transcript") >= 1,
         "standalone Subagent Inspector must load agent.runs.list(include_nested) and transcript"
@@ -1793,10 +1766,20 @@ fn verify_desktop_codex_claude_coarse_and_pi(trace: &mut EventTrace) -> Result<(
             .any(|t| t == "Steer…" || t == "Interrupt" || t == "Stop"),
         "Claude read-only subagent must omit interactive control bar"
     );
-    mounted.press_text_contains(&mut core, &clock, "Approve")?;
+    mounted.press_text_exact(&mut core, &clock, "Approve")?;
     ensure!(
         claude_log.count("action.resolve") >= 1,
         "clicking inline Approve must call action.resolve"
+    );
+    // Synchronized hide: once ui.snapshot marks PendingAction Resolved, inline Approve/Reject disappears
+    // immediately even BEFORE any ChatDelta updates ChatContentPart::Subagent.status!
+    mounted.press_label(&mut core, &clock, "probe:resolve-claude-action")?;
+    let after_resolve = mounted.all_texts();
+    ensure!(
+        !after_resolve
+            .iter()
+            .any(|t| t == "Approve" || t == "Reject"),
+        "resolved PendingAction must synchronously hide inline Approve/Reject buttons: {after_resolve:?}"
     );
     record_coverage_hit("subagent_swarm_ui.claude_nested_and_inline_approval");
 
@@ -1860,7 +1843,18 @@ fn verify_mobile_orchestration(trace: &mut EventTrace) -> Result<()> {
     );
     record_coverage_hit("subagent_swarm_ui.sidebar_and_mobile_badge_parity");
 
-    // 2. Mobile Swarm chat stream + pushed MobileRoute::Swarm + MobileSheet::AgentRun Large Sheet
+    // 2. Mobile Claude sticky Needs You strip child source tag parity
+    let claude_mob_log = RecordedRpcLog::default();
+    let (_c_core, _c_clock, claude_mob) = mount_mobile_probe(CLAUDE_THREAD_ID, claude_mob_log);
+    let claude_mob_texts = claude_mob.all_texts();
+    ensure!(
+        claude_mob_texts
+            .iter()
+            .any(|t| t.contains("@shell-runner · Run DST suite")),
+        "Mobile sticky Needs You strip must include child source tag: {claude_mob_texts:?}"
+    );
+
+    // 3. Mobile Swarm chat stream -> press REAL rendered "Inspect ›" -> pushed MobileRoute::Swarm
     let mob_log = RecordedRpcLog::default();
     let (mut core, clock, mut mounted) = mount_mobile_probe(SWARM_THREAD_ID, mob_log.clone());
     let _clock = clock.enter();
@@ -1876,11 +1870,10 @@ fn verify_mobile_orchestration(trace: &mut EventTrace) -> Result<()> {
         "Mobile inline SwarmAnchor Inspect › missing"
     );
 
-    // Push MobileRoute::Swarm
-    mounted.press_label(&mut core, &clock, "mprobe:push-swarm")?;
+    mounted.press_text_exact(&mut core, &clock, "Inspect ›")?;
     ensure!(
         mob_log.count("swarm.get") >= 1,
-        "MobileRoute::Swarm must fetch swarm.get"
+        "pressing Mobile Inspect › must push MobileRoute::Swarm and fetch swarm.get"
     );
     let swarm_page_texts = mounted.all_texts();
     ensure!(
@@ -1889,22 +1882,48 @@ fn verify_mobile_orchestration(trace: &mut EventTrace) -> Result<()> {
             && swarm_page_texts.iter().any(|t| t == "Transcript"),
         "MobileRoute::Swarm must render Roster | Board | Transcript segmented control"
     );
-
-    // Pop back to chat and open MobileSheet::AgentRun (Large Sheet)
-    mounted.press_label(&mut core, &clock, "mprobe:pop")?;
-    mounted.press_label(&mut core, &clock, "mprobe:open-sheet")?;
+    // Switch segmented control to Board and Transcript via REAL rendered segment buttons
+    mounted.press_text_exact(&mut core, &clock, "Board")?;
+    ensure!(
+        mob_log.count("swarm.board.list") >= 1,
+        "pressing Mobile Board segment must call swarm.board.list"
+    );
+    mounted.press_text_exact(&mut core, &clock, "Transcript")?;
     ensure!(
         mob_log.count("agent.run.transcript") >= 1,
-        "MobileSheet::AgentRun must fetch agent.run.transcript"
+        "pressing Mobile Transcript segment must call agent.run.transcript"
     );
-    let sheet_texts = mounted.all_texts();
+
+    // 4. Mobile Codex chat stream -> press REAL rendered "Transcript ›" -> Large Sheet + dismissal cleanup!
+    let codex_mob_log = RecordedRpcLog::default();
+    let (mut ccore, cclock, mut cmounted) =
+        mount_mobile_probe(CODEX_THREAD_ID, codex_mob_log.clone());
+    let _cclock_guard = cclock.enter();
+    // Expand Codex subagent row via REAL rendered role header, then press REAL rendered "Transcript ›"
+    cmounted.press_text_contains(&mut ccore, &cclock, "Codebase Explorer")?;
+    cmounted.press_text_exact(&mut ccore, &cclock, "Transcript ›")?;
+    ensure!(
+        codex_mob_log.count("agent.run.transcript") >= 1,
+        "pressing Mobile Transcript › must open MobileSheet::AgentRun and fetch transcript"
+    );
+    let sheet_texts = cmounted.all_texts();
     ensure!(
         sheet_texts
             .iter()
             .any(|t| t.contains("Subagent · Codebase Explorer")),
-        "MobileSheet::AgentRun header missing"
+        "MobileSheet::AgentRun header missing: {sheet_texts:?}"
     );
-    // Sanity check MobileRoute / MobileSheet variants directly
+    // Dismiss Large Sheet -> MUST close orchestration inspector so subsequent deltas fire 0 RPCs!
+    cmounted.press_label(&mut ccore, &cclock, "mprobe:close-sheet")?;
+    let tx_before = codex_mob_log.count("agent.run.transcript");
+    let runs_before = codex_mob_log.count("agent.runs.list");
+    cmounted.press_label(&mut ccore, &cclock, "mprobe:emit-codex-delta")?;
+    ensure!(
+        codex_mob_log.count("agent.run.transcript") == tx_before
+            && codex_mob_log.count("agent.runs.list") == runs_before,
+        "dismissing MobileSheet::AgentRun must close Inspector and ignore subsequent OrchestrationDelta"
+    );
+
     let route = MobileRoute::Swarm {
         thread_id: SWARM_THREAD_ID.into(),
         swarm_id: "swarm-1".into(),
@@ -1917,6 +1936,342 @@ fn verify_mobile_orchestration(trace: &mut EventTrace) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, PartialEq, Props)]
+struct HardeningProbeProps {}
+
+#[component]
+fn HardeningProbe(_props: HardeningProbeProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let ui = Ui::with_clock(|| NOW_MS);
+    let log = current_probe_log();
+    let ids = DeterministicIdGen::arc(900);
+    // Controllable gates for out-of-order stale RPC and double-click control_busy tests.
+    let gate_swarm = Arc::new(Mutex::new(None::<tokio::sync::oneshot::Sender<()>>));
+    let gate_worker_a = Arc::new(Mutex::new(None::<tokio::sync::oneshot::Sender<()>>));
+    let gate_ctrl = Arc::new(Mutex::new(None::<tokio::sync::oneshot::Sender<()>>));
+    let gate_swarm_rpc = Arc::clone(&gate_swarm);
+    let gate_worker_a_rpc = Arc::clone(&gate_worker_a);
+    let gate_ctrl_rpc = Arc::clone(&gate_ctrl);
+    let log_rpc = log.clone();
+
+    ui.set_rpc_dispatcher(ids, move |method, params, _project| {
+        let log = log_rpc.clone();
+        let gate_swarm = Arc::clone(&gate_swarm_rpc);
+        let gate_worker_a = Arc::clone(&gate_worker_a_rpc);
+        let gate_ctrl = Arc::clone(&gate_ctrl_rpc);
+        async move {
+            if method == "swarm.get" && params["swarm_id"] == "swarm-stale" {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                *gate_swarm.lock().unwrap() = Some(tx);
+                let _ = rx.await;
+            } else if method == "agent.run.transcript" && params["run_id"] == "run-arch" {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                *gate_worker_a.lock().unwrap() = Some(tx);
+                let _ = rx.await;
+            } else if method == "agent.run.control" {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                *gate_ctrl.lock().unwrap() = Some(tx);
+                let _ = rx.await;
+            }
+            mock_orchestration_rpc(log, method, params)
+        }
+    });
+
+    let host_a_tid = canban_types::qualify_host_id("host-a", "thread:bot:main");
+    let host_b_tid = canban_types::qualify_host_id("host-b", "thread:bot:main");
+    let mut snap = build_snapshot();
+    // Register remote host-a & host-b threads with colliding bare thread_id ("thread:bot:main")!
+    snap.entity_hosts
+        .insert(host_a_tid.clone(), "host-a".to_owned());
+    snap.entity_hosts.insert(host_b_tid, "host-b".to_owned());
+    ui.snapshot.set(snap);
+
+    let ui_race = ui;
+    let ui_worker_race = ui;
+    let ui_ctrl = ui;
+    let ui_mh = ui;
+    let ui_lru = ui;
+    let ui_status = ui;
+    let gate_swarm_rel = Arc::clone(&gate_swarm);
+    let gate_worker_a_rel = Arc::clone(&gate_worker_a);
+    let gate_ctrl_rel = Arc::clone(&gate_ctrl);
+
+    view()
+        .size_full()
+        .child(
+            view()
+                .absolute()
+                .label("hprobe:race-swarm-to-subagent")
+                .on_press(move || {
+                    // Start Swarm A (held on gate_swarm), then immediately switch to Subagent X!
+                    open_swarm_inspector(
+                        ui_race,
+                        SWARM_THREAD_ID.to_owned(),
+                        "swarm-stale".to_owned(),
+                        "Stale Swarm".to_owned(),
+                        InspectorTab::Roster,
+                        None,
+                    );
+                    open_subagent_inspector(
+                        ui_race,
+                        CODEX_THREAD_ID.to_owned(),
+                        "run-codex-1".to_owned(),
+                        "Codebase Explorer".to_owned(),
+                        Some("msg-codex-1".to_owned()),
+                    );
+                }),
+        )
+        .child(
+            view()
+                .absolute()
+                .label("hprobe:release-stale-swarm")
+                .on_press(move || {
+                    if let Some(tx) = gate_swarm_rel.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                }),
+        )
+        .child(
+            view()
+                .absolute()
+                .label("hprobe:race-worker-a-to-b")
+                .on_press(move || {
+                    open_swarm_inspector(
+                        ui_worker_race,
+                        SWARM_THREAD_ID.to_owned(),
+                        "swarm-1".to_owned(),
+                        "Swarm".to_owned(),
+                        InspectorTab::Transcript,
+                        Some("run-arch".to_owned()),
+                    );
+                    select_transcript_worker(ui_worker_race, "run-codex-1".to_owned());
+                }),
+        )
+        .child(
+            view()
+                .absolute()
+                .label("hprobe:release-worker-a")
+                .on_press(move || {
+                    if let Some(tx) = gate_worker_a_rel.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                }),
+        )
+        .child(
+            view()
+                .absolute()
+                .label("hprobe:double-click-control")
+                .on_press(move || {
+                    orchestration::send_run_control(
+                        ui_ctrl,
+                        CODEX_THREAD_ID.to_owned(),
+                        "run-codex-1".to_owned(),
+                        canban_types::AgentRunControlAction::Cancel,
+                    );
+                    // Immediate second click while control_busy holds run-codex-1 -> MUST be ignored!
+                    orchestration::send_run_control(
+                        ui_ctrl,
+                        CODEX_THREAD_ID.to_owned(),
+                        "run-codex-1".to_owned(),
+                        canban_types::AgentRunControlAction::Cancel,
+                    );
+                }),
+        )
+        .child(
+            view()
+                .absolute()
+                .label("hprobe:release-control")
+                .on_press(move || {
+                    if let Some(tx) = gate_ctrl_rel.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                }),
+        )
+        .child(
+            view()
+                .absolute()
+                .label("hprobe:multihost-delta-isolation")
+                .on_press(move || {
+                    open_swarm_inspector(
+                        ui_mh,
+                        host_a_tid.clone(),
+                        "swarm-mh".to_owned(),
+                        "Host A Swarm".to_owned(),
+                        InspectorTab::Roster,
+                        None,
+                    );
+                    // Delta from host-b with same bare thread_id MUST be ignored!
+                    apply_orchestration_delta(
+                        ui_mh,
+                        "host-b",
+                        1,
+                        "thread:bot:main",
+                        Some("swarm-mh"),
+                        None,
+                        Some(42),
+                    );
+                }),
+        )
+        .child(
+            view()
+                .absolute()
+                .label("hprobe:multihost-delta-host-a")
+                .on_press(move || {
+                    apply_orchestration_delta(
+                        ui_mh,
+                        "host-a",
+                        2,
+                        "thread:bot:main",
+                        Some("swarm-mh"),
+                        None,
+                        Some(43),
+                    );
+                }),
+        )
+        .child(
+            view()
+                .absolute()
+                .label("hprobe:lru-eviction")
+                .on_press(move || {
+                    for i in 0..270 {
+                        toggle_pinned_expansion(ui_lru, &format!("msg:sub:{i}"), false);
+                    }
+                }),
+        )
+        .child(dynamic(move || {
+            let orch = ui_status.chats.orchestration;
+            let sw = orch.swarm_data.get();
+            let td = orch.transcript_data.get();
+            let busy_count = orch.control_busy.with(BTreeSet::len);
+            let delta_ep = orch.delta_epoch.get();
+            let lru_len = ui_status.chats.expanded_tools.with(BTreeSet::len);
+            let has_oldest = ui_status
+                .chats
+                .expanded_tools
+                .with(|s| s.contains(&pin_open_key("msg:sub:0")));
+            let has_newest = ui_status
+                .chats
+                .expanded_tools
+                .with(|s| s.contains(&pin_open_key("msg:sub:269")));
+            let summary = format!(
+                "STATE|swarm_id={}|swarm_head={}|tx_run={}|tx_nested={}|busy={}|delta={}|lru={}|old0={}|new269={}",
+                sw.swarm_id,
+                sw.board_head_seq,
+                td.run.as_ref().map(|r| r.id.as_str()).unwrap_or(""),
+                td.nested_runs
+                    .iter()
+                    .map(|r| r.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                busy_count,
+                delta_ep,
+                lru_len,
+                has_oldest,
+                has_newest,
+            );
+            text(summary)
+        }))
+}
+
+fn verify_hardening_and_concurrency(trace: &mut EventTrace) -> Result<()> {
+    let log = RecordedRpcLog::default();
+    PROBE_LOG.with(|cell| *cell.borrow_mut() = Some(log.clone()));
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(NOW_MS));
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(800.0), px(600.0)));
+    core.set_components(nsh_base::registry());
+    core.mount_root(&Root::new::<HardeningProbe>(|| HardeningProbeProps {}));
+    let mut mounted = Mounted::default();
+    mounted.pump(&mut core, &clock);
+
+    let read_state = |m: &Mounted| -> String {
+        m.all_texts()
+            .into_iter()
+            .find(|t| t.starts_with("STATE|"))
+            .unwrap_or_default()
+    };
+
+    // 1. Stale swarm.get race (BLOCKER #2): Swarm A -> Subagent X, then release Swarm A
+    mounted.press_label(&mut core, &clock, "hprobe:race-swarm-to-subagent")?;
+    mounted.press_label(&mut core, &clock, "hprobe:release-stale-swarm")?;
+    let s1 = read_state(&mounted);
+    ensure!(
+        s1.contains("swarm_id=|") && s1.contains("tx_run=run-codex-1|") && !s1.contains("run-arch"),
+        "stale Swarm A response must NOT overwrite Subagent X state: {s1}"
+    );
+
+    // 2. Stale worker transcript race (BLOCKER #2): Worker A -> Worker B, then release Worker A
+    mounted.press_label(&mut core, &clock, "hprobe:race-worker-a-to-b")?;
+    mounted.press_label(&mut core, &clock, "hprobe:release-worker-a")?;
+    let s2 = read_state(&mounted);
+    ensure!(
+        s2.contains("tx_run=run-codex-1|"),
+        "stale Worker A transcript must NOT overwrite Worker B: {s2}"
+    );
+
+    // 3. Double-click control_busy idempotency (MAJOR #8)
+    let ctrl_before = log.count("agent.run.control");
+    mounted.press_label(&mut core, &clock, "hprobe:double-click-control")?;
+    let s3_busy = read_state(&mounted);
+    ensure!(
+        s3_busy.contains("busy=1|"),
+        "in-flight control request must hold control_busy: state={s3_busy}"
+    );
+    mounted.press_label(&mut core, &clock, "hprobe:release-control")?;
+    let s3_done = read_state(&mounted);
+    ensure!(
+        log.count("agent.run.control") == ctrl_before + 1 && s3_done.contains("busy=0|"),
+        "double-click while control_busy must dispatch exactly 1 RPC and clear busy: calls={} state={s3_done}",
+        log.count("agent.run.control") - ctrl_before
+    );
+
+    // 4. Multi-host OrchestrationDelta isolation (MAJOR #4)
+    mounted.press_label(&mut core, &clock, "hprobe:multihost-delta-isolation")?;
+    let s4_host_b = read_state(&mounted);
+    ensure!(
+        s4_host_b.contains("delta=0|") && !s4_host_b.contains("swarm_head=42"),
+        "OrchestrationDelta from host-b must NOT affect host-a Inspector: {s4_host_b}"
+    );
+    mounted.press_label(&mut core, &clock, "hprobe:multihost-delta-host-a")?;
+    let s4_host_a = read_state(&mounted);
+    ensure!(
+        s4_host_a.contains("delta=1|") && s4_host_a.contains("swarm_head=43"),
+        "OrchestrationDelta from host-a must refresh host-a Inspector: {s4_host_a}"
+    );
+
+    // 5. expanded_tools 256-entry LRU eviction (MAJOR #6)
+    mounted.press_label(&mut core, &clock, "hprobe:lru-eviction")?;
+    let s5 = read_state(&mounted);
+    ensure!(
+        s5.contains("lru=256|") && s5.contains("old0=false|") && s5.contains("new269=true"),
+        "expanded_tools manual pins must enforce 256-entry LRU cap: {s5}"
+    );
+
+    // 6. Narrow viewport full-width Inspector render (MAJOR #7)
+    let narrow_log = RecordedRpcLog::default();
+    PROBE_LOG.with(|cell| *cell.borrow_mut() = Some(narrow_log));
+    let mut ncore = Core::new(ApproxTextEngine, size(px(480.0), px(844.0)));
+    ncore.set_components(nsh_base::registry());
+    ncore.mount_root(&Root::new::<DesktopOrchProbe>(|| DesktopOrchProbeProps {
+        thread_id: SWARM_THREAD_ID.to_owned().into(),
+        mode: "narrow_swarm".to_owned().into(),
+    }));
+    let mut nmounted = Mounted::default();
+    nmounted.pump(&mut ncore, &clock);
+    nmounted.press_text_exact(&mut ncore, &clock, "Inspect ↗")?;
+    ensure!(
+        nmounted
+            .all_texts()
+            .iter()
+            .any(|t| t.contains("WORKERS (3)")),
+        "narrow viewport Inspector must render cleanly"
+    );
+
+    record_coverage_hit("subagent_swarm_ui.hardening_races_lru_and_multihost");
+    trace.mix_u64(0x5A01_0004);
+    Ok(())
+}
+
 pub fn run(seed: u64) -> Result<u64> {
     let mut trace = EventTrace::new(seed, "subagent_swarm_ui");
     record_coverage_hit("sim.scenario.subagent_swarm_ui");
@@ -1924,6 +2279,7 @@ pub fn run(seed: u64) -> Result<u64> {
     verify_desktop_full_swarm_and_inspector(&mut trace)?;
     verify_desktop_codex_claude_coarse_and_pi(&mut trace)?;
     verify_mobile_orchestration(&mut trace)?;
+    verify_hardening_and_concurrency(&mut trace)?;
     trace.mix_u64(seed);
     Ok(trace.digest())
 }

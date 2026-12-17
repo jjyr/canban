@@ -101,6 +101,7 @@ pub(crate) fn close(ui: Ui) {
         return;
     }
     if let Some(right) = panes.pane(Side::Right) {
+        right.chats.orchestration.close();
         right.terminal_selection.set(String::new());
         right.terminal_tabs.set(Vec::new());
         right.navigate("chats");

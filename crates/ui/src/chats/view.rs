@@ -1434,6 +1434,8 @@ pub fn screen(ui: Ui) -> impl IntoElement {
         target.clamp(MIN_INSPECTOR, MAX_INSPECTOR)
     };
 
+    let narrow_inspector_full = computed(move || open.get() && ui.narrow.get());
+
     view()
         .relative()
         .flex_1()
@@ -1460,9 +1462,32 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                 .flex_row()
                 .child(
                     view()
-                        .flex_1()
+                        .flex_grow(move || {
+                            if narrow_inspector_full.get() {
+                                0_f32
+                            } else {
+                                1_f32
+                            }
+                        })
+                        .flex_shrink(1_f32)
+                        .w(move || {
+                            if narrow_inspector_full.get() {
+                                Length::from(px(0.))
+                            } else {
+                                Length::Auto
+                            }
+                        })
                         .min_h(px(0.))
                         .min_w(px(0.))
+                        .overflow_hidden()
+                        .accessibility_elements_hidden(move || narrow_inspector_full.get())
+                        .pointer_events(move || {
+                            if narrow_inspector_full.get() {
+                                PointerEvents::None
+                            } else {
+                                PointerEvents::Auto
+                            }
+                        })
                         .flex_col()
                         .bg(BACKGROUND)
                         .child(needs_you_strip(ui))
@@ -1535,7 +1560,9 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                         if full {
                             pane = pane.flex_1().min_w(px(0.));
                         } else {
-                            pane = pane.w(move || px(inspector_width())).child(resize_handle);
+                            pane = pane
+                                .w(move || px(if open.get() { inspector_width() } else { 0. }))
+                                .child(resize_handle);
                         }
                         pane.child(
                             view()

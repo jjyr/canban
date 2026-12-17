@@ -2451,8 +2451,9 @@ fn open_thread_inner(ui: Ui, thread_id: String, fetch_messages: bool) {
             branch,
         })
     });
+    let switched_thread = prev_tid != selected;
     batch(move || {
-        if !prev_tid.is_empty() && prev_tid != selected {
+        if !prev_tid.is_empty() && switched_thread {
             let mut next_draft = String::new();
             if let Some(mut map) = ui.chats.drafts_by_thread.try_get() {
                 if prev_draft.is_empty() {
@@ -2483,6 +2484,9 @@ fn open_thread_inner(ui: Ui, thread_id: String, fetch_messages: bool) {
         }
         #[cfg(target_arch = "wasm32")]
         let _ = scoped_project;
+        if switched_thread {
+            ui.chats.orchestration.close();
+        }
         let _ = ui.chats.selected_thread.try_set(selected);
         let _ = ui.chats.pending_send_key.try_set(None);
         let _ = ui.chats.acp_picker_open.try_set(false);
@@ -5405,6 +5409,43 @@ pub fn toggle_tool_expanded(ui: Ui, key: String) {
     });
 }
 
+pub fn set_tool_pin_expanded(
+    ui: Ui,
+    open_key: String,
+    closed_key: String,
+    legacy_key: String,
+    currently_expanded: bool,
+) {
+    let inserted = if currently_expanded {
+        closed_key.clone()
+    } else {
+        open_key.clone()
+    };
+    let removed = if currently_expanded {
+        open_key
+    } else {
+        closed_key
+    };
+    ui.chats.expanded_tools.update(|set| {
+        set.remove(&legacy_key);
+        set.remove(&removed);
+        set.insert(inserted.clone());
+        let _ = ui.chats.expanded_tools_lru.try_with(|lru| {
+            lru.retain(|k| k != &legacy_key && k != &removed && k != &inserted);
+            lru.push_back(inserted);
+            while set.len() > DESKTOP_CHAT_EXPANDED_UI_MAX_ENTRIES {
+                if let Some(oldest) = lru.pop_front() {
+                    set.remove(&oldest);
+                } else if let Some(first) = set.iter().next().cloned() {
+                    set.remove(&first);
+                } else {
+                    break;
+                }
+            }
+        });
+    });
+}
+
 pub fn toggle_thinking_expanded(ui: Ui, key: String) {
     ui.chats.expanded_thinking.update(|set| {
         if set.remove(&key) {
@@ -5911,6 +5952,7 @@ fn create_bot_from_draft(ui: Ui, draft: BotSettingsDraft) {
                     s.error.clear();
                     let _ = ui.chats.bot_settings.try_set(s);
                 }
+                ui.chats.orchestration.close();
                 let _ = ui.chats.drawer_tab.try_set(DrawerTab::Channels);
                 let _ = ui.chats.drawer_open.try_set(true);
                 if !thread_id.is_empty() {

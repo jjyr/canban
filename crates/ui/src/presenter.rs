@@ -690,6 +690,9 @@ impl Ui {
             if dest != "review" {
                 self.review_state.repository_picker.set(false);
             }
+            if dest != "chats" {
+                self.chats.orchestration.close();
+            }
             self.clear_output();
             self.review_request
                 .set(self.review_request.get_untracked() + 1);

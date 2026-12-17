@@ -21,7 +21,8 @@ use crate::chats::{
         format_mobile_swarm_counts, format_subagent_group_header, format_subagent_steps_label,
         format_swarm_collapsed_summary, is_subagent_group_expanded, is_subagent_row_expanded,
         is_swarm_anchor_expanded, load_older_board_messages, load_older_transcript_items,
-        open_subagent_inspector, open_swarm_inspector, run_display_label,
+        lookup_inline_pending_action, open_subagent_inspector, open_swarm_inspector,
+        pending_action_matches_thread, qualify_thread_id_for_parent, run_display_label,
         runtime_orchestration_caps_for_thread, select_inspector_tab, select_transcript_worker,
         send_run_control, should_show_subagent_steps, should_show_transcript_action,
         swarm_rail_color, swarm_status_label, toggle_pinned_expansion_in_set, truncate_inline,
@@ -30,8 +31,9 @@ use crate::chats::{
 };
 use crate::presenter::Ui;
 use canban_types::{
-    ActionCardOption, AgentRunControlAction, AgentRunRecord, ChatContentPart, ChildTranscriptItem,
-    PendingAction, SwarmBoardPreview, SwarmPlanProgress, SwarmStatus, SwarmWorkerSummary,
+    ActionCardOption, AgentRunControlAction, AgentRunRecord, AgentRunStatus, ChatContentPart,
+    ChildTranscriptItem, PendingAction, SwarmBoardPreview, SwarmPlanProgress, SwarmStatus,
+    SwarmWorkerSummary,
 };
 use canban_ui_kit::{tokens::*, *};
 use nsh_base::nav_page;
@@ -188,14 +190,12 @@ fn render_mobile_inline_approval(
             .gap_2()
             .child(
                 mobile_inline_button("Approve", Variant::Primary, move |_| {
-                    trigger_haptic(Haptic::Selection);
                     resolve_mobile_pending_action(ui, pa_approve.as_ref(), &aid_approve, true);
                 })
                 .disabled(move || busy.get()),
             )
             .child(
                 mobile_inline_button("Reject", Variant::Secondary, move |_| {
-                    trigger_haptic(Haptic::Selection);
                     resolve_mobile_pending_action(ui, pa_reject.as_ref(), &aid_reject, false);
                 })
                 .disabled(move || busy.get()),
@@ -521,7 +521,7 @@ pub(crate) fn render_mobile_single_subagent(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let open_tid = tid.to_owned();
+        let open_tid = qualify_thread_id_for_parent(ui, thread_id, tid);
         header_row = header_row.child(
             press_target()
                 .min_h(px(44.))
@@ -576,14 +576,18 @@ pub(crate) fn render_mobile_single_subagent(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let matched_pending = pending_action_id_owned
-        .as_deref()
-        .and_then(|aid| {
-            pending_actions
-                .iter()
-                .find(|a| a.id == aid && a.status.is_open())
+    let _ = pending_actions;
+    let inline_approval_state: Memo<Option<Option<PendingAction>>> = {
+        let aid_check = pending_action_id_owned.clone();
+        computed(move || {
+            if visual != AgentRunVisualState::WaitingPermission {
+                return None;
+            }
+            let aid = aid_check.as_deref()?;
+            ui.snapshot
+                .with(|s| lookup_inline_pending_action(&s.pending_actions, aid))
         })
-        .cloned();
+    };
 
     view()
         .w_full()
@@ -601,14 +605,14 @@ pub(crate) fn render_mobile_single_subagent(
                 if !task_owned.is_empty() {
                     detail = detail.child(mobile_footnote(task_owned.clone()));
                 }
-                if visual == AgentRunVisualState::WaitingPermission
-                    && let Some(ref aid) = pending_action_id_owned
-                {
-                    detail = detail.child(render_mobile_inline_approval(
-                        ui,
-                        aid.clone(),
-                        matched_pending.clone(),
-                    ));
+                if let Some(ref aid) = pending_action_id_owned {
+                    let aid_render = aid.clone();
+                    detail = detail.child(dynamic(move || match inline_approval_state.get() {
+                        Some(pa) => {
+                            render_mobile_inline_approval(ui, aid_render.clone(), pa).into_element()
+                        }
+                        None => view().into_element(),
+                    }));
                 }
                 if show_steps {
                     let toggle_steps = toggle_steps_key.clone();
@@ -1066,8 +1070,8 @@ pub fn swarm_pushed_page(
             move || {
                 press_target()
                     .self_start()
-                    .min_h(px(32.))
-                    .px_2()
+                    .min_h(px(44.))
+                    .px_2p5()
                     .rounded(px(6.))
                     .bg(INSET)
                     .flex_row()
@@ -1109,7 +1113,7 @@ pub fn swarm_pushed_page(
                         }
                         InspectorTab::Board => render_mobile_swarm_board(ui).into_element(),
                         InspectorTab::Transcript => {
-                            render_mobile_transcript_view(ui, &tid_body, true).into_element()
+                            render_mobile_transcript_view(ui, state, &tid_body, true).into_element()
                         }
                     })),
             ),
@@ -1119,19 +1123,22 @@ pub fn swarm_pushed_page(
 fn render_mobile_swarm_roster(ui: Ui, thread_id: &str) -> impl IntoElement {
     let orch = ui.chats.orchestration;
     let tid = thread_id.to_owned();
+    let thread_actions: Memo<Vec<PendingAction>> = computed(move || {
+        ui.snapshot.with(|s| {
+            s.pending_actions
+                .iter()
+                .filter(|a| pending_action_matches_thread(&a.thread_id, &tid))
+                .cloned()
+                .collect()
+        })
+    });
     scroll()
         .flex_1()
         .min_h(px(0.))
         .w_full()
         .child(dynamic(move || {
             let data = orch.swarm_data.get();
-            let pending_actions = ui.snapshot.with(|s| {
-                s.pending_actions
-                    .iter()
-                    .filter(|a| a.status.is_open() && a.thread_id == tid)
-                    .cloned()
-                    .collect::<Vec<_>>()
-            });
+            let pending_actions = thread_actions.get();
             let mut col = view().w_full().min_w(px(0.)).px_4().py_3().gap_2();
 
             if data.loading && data.swarm.is_none() {
@@ -1285,8 +1292,8 @@ fn render_mobile_swarm_roster(ui: Ui, thread_id: &str) -> impl IntoElement {
 
                 if st == AgentRunVisualState::WaitingPermission
                     && let Some(ref aid) = worker.pending_action_id
+                    && let Some(pa) = lookup_inline_pending_action(&pending_actions, aid)
                 {
-                    let pa = pending_actions.iter().find(|a| a.id == *aid).cloned();
                     w_col = w_col.child(render_mobile_inline_approval(ui, aid.clone(), pa));
                 }
                 col = col.child(w_col);
@@ -1369,7 +1376,6 @@ fn render_mobile_swarm_board(ui: Ui) -> impl IntoElement {
                 col = col
                     .child(
                         mobile_inline_button(label_text, Variant::Quiet, move |_| {
-                            trigger_haptic(Haptic::Selection);
                             load_older_board_messages(ui);
                         })
                         .disabled(data.loading_older),
@@ -1441,8 +1447,14 @@ fn render_mobile_swarm_board(ui: Ui) -> impl IntoElement {
         }))
 }
 
-fn render_mobile_transcript_view(ui: Ui, thread_id: &str, is_swarm: bool) -> View {
+fn render_mobile_transcript_view(
+    ui: Ui,
+    state: MobileState,
+    thread_id: &str,
+    is_swarm: bool,
+) -> View {
     let orch = ui.chats.orchestration;
+    let tid_body = thread_id.to_owned();
     let tid_footer = thread_id.to_owned();
 
     let selector = view()
@@ -1470,8 +1482,8 @@ fn render_mobile_transcript_view(ui: Ui, thread_id: &str, is_swarm: bool) -> Vie
                     let (glyph, color) = agent_run_glyph(classify_agent_run_enum(w.status));
                     pills = pills.child(
                         press_target()
-                            .min_h(px(36.))
-                            .px_2()
+                            .min_h(px(44.))
+                            .px_2p5()
                             .rounded(px(8.))
                             .bg(if selected { SELECTED } else { INSET })
                             .active(|s| s.opacity(0.72))
@@ -1496,8 +1508,17 @@ fn render_mobile_transcript_view(ui: Ui, thread_id: &str, is_swarm: bool) -> Vie
                     );
                 }
                 col = col.child(pills);
-            } else if td.nested_runs.len() > 1 {
-                let trail = build_nested_run_trail(&td.nested_runs, &td.selected_run_id);
+            }
+
+            let trail = build_nested_run_trail(&td.nested_runs, &td.selected_run_id);
+            let children: Vec<&AgentRunRecord> = td
+                .nested_runs
+                .iter()
+                .filter(|r| r.parent_run_id.as_deref() == Some(td.selected_run_id.as_str()))
+                .collect();
+            let show_nested_bar =
+                (!is_swarm && td.nested_runs.len() > 1) || trail.len() > 1 || !children.is_empty();
+            if show_nested_bar {
                 let mut crumb = view()
                     .w_full()
                     .flex_row()
@@ -1512,8 +1533,8 @@ fn render_mobile_transcript_view(ui: Ui, thread_id: &str, is_swarm: bool) -> Vie
                     let active = r.id == td.selected_run_id;
                     crumb = crumb.child(
                         press_target()
-                            .min_h(px(36.))
-                            .px_2()
+                            .min_h(px(44.))
+                            .px_2p5()
                             .rounded(px(6.))
                             .bg(if active { SELECTED } else { INSET })
                             .items_center()
@@ -1537,11 +1558,6 @@ fn render_mobile_transcript_view(ui: Ui, thread_id: &str, is_swarm: bool) -> Vie
                 }
                 col = col.child(crumb);
 
-                let children: Vec<&AgentRunRecord> = td
-                    .nested_runs
-                    .iter()
-                    .filter(|r| r.parent_run_id.as_deref() == Some(td.selected_run_id.as_str()))
-                    .collect();
                 if !children.is_empty() {
                     let mut row = view()
                         .w_full()
@@ -1554,8 +1570,8 @@ fn render_mobile_transcript_view(ui: Ui, thread_id: &str, is_swarm: bool) -> Vie
                         let (glyph, color) = agent_run_glyph(classify_agent_run_enum(ch.status));
                         row = row.child(
                             press_target()
-                                .min_h(px(36.))
-                                .px_2()
+                                .min_h(px(44.))
+                                .px_2p5()
                                 .rounded(px(6.))
                                 .bg(INSET)
                                 .flex_row()
@@ -1614,6 +1630,18 @@ fn render_mobile_transcript_view(ui: Ui, thread_id: &str, is_swarm: bool) -> Vie
                         .text_color(ATTENTION),
                 );
             }
+            if let Some(ref target_tid) = data.target_thread_id {
+                let open_tid = qualify_thread_id_for_parent(ui, &tid_body, target_tid);
+                col = col.child(mobile_inline_button(
+                    "Open Bot Thread →",
+                    Variant::Secondary,
+                    move |_| {
+                        orchestration::close_inspector(ui);
+                        state.close_sheet();
+                        state.push_chat(open_tid.clone());
+                    },
+                ));
+            }
             if data.has_more {
                 let label_text = if data.loading_older {
                     "Loading…"
@@ -1623,7 +1651,6 @@ fn render_mobile_transcript_view(ui: Ui, thread_id: &str, is_swarm: bool) -> Vie
                 col = col
                     .child(
                         mobile_inline_button(label_text, Variant::Quiet, move |_| {
-                            trigger_haptic(Haptic::Selection);
                             load_older_transcript_items(ui);
                         })
                         .disabled(data.loading_older),
@@ -1633,28 +1660,68 @@ fn render_mobile_transcript_view(ui: Ui, thread_id: &str, is_swarm: bool) -> Vie
             for item in &data.items {
                 col = col.child(render_mobile_transcript_item(item));
             }
+            if is_swarm {
+                let children: Vec<&AgentRunRecord> = data
+                    .nested_runs
+                    .iter()
+                    .filter(|r| r.parent_run_id.as_deref() == Some(data.selected_run_id.as_str()))
+                    .collect();
+                for ch in children {
+                    let cid = ch.id.clone();
+                    let (glyph, color) = agent_run_glyph(classify_agent_run_enum(ch.status));
+                    col = col.child(
+                        press_target()
+                            .self_start()
+                            .min_h(px(44.))
+                            .px_2p5()
+                            .rounded(px(6.))
+                            .bg(INSET)
+                            .active(|s| s.opacity(0.72))
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .on_press(move |_: &()| {
+                                trigger_haptic(Haptic::Selection);
+                                select_transcript_worker(ui, cid.clone());
+                            })
+                            .child(mobile_footnote("└─"))
+                            .child(text(glyph).text_size(px(11.)).text_color(color))
+                            .child(
+                                text(format!("Nested · {}", run_display_label(ch)))
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(TEXT),
+                            ),
+                    );
+                }
+            }
             col.into_element()
         }));
 
+    let footer_key: Memo<Option<(String, AgentRunStatus, bool)>> = computed(move || {
+        orch.transcript_data.with(|td| {
+            td.run.as_ref().map(|run| {
+                (
+                    run.id.clone(),
+                    run.status,
+                    run.provider_session_id
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty()),
+                )
+            })
+        })
+    });
     let footer = dynamic(move || {
-        let td = orch.transcript_data.get();
-        let Some(ref run) = td.run else {
+        let Some((run_id, run_status, has_child_session)) = footer_key.get() else {
             return view().into_element();
         };
         let runtime_caps = runtime_orchestration_caps_for_thread(ui, &tid_footer);
-        let caps = control_caps_for_run(
-            runtime_caps,
-            run.status,
-            run.provider_session_id
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty()),
-        );
+        let caps = control_caps_for_run(runtime_caps, run_status, has_child_session);
         if !caps.any() {
             return view().into_element();
         }
-        let rid_busy = run.id.clone();
+        let rid_busy = run_id.clone();
         let busy = computed(move || orch.control_busy.with(|s| s.contains(&rid_busy)));
-        let err_msg = orch.control_error.get();
 
         let mut bar = view()
             .w_full()
@@ -1663,13 +1730,18 @@ fn render_mobile_transcript_view(ui: Ui, thread_id: &str, is_swarm: bool) -> Vie
             .border_t_1()
             .border_color(BORDER)
             .gap_2()
-            .flex_shrink_0();
-        if !err_msg.is_empty() {
-            bar = bar.child(text(err_msg).text_size(px(12.)).text_color(ATTENTION));
-        }
+            .flex_shrink_0()
+            .child(when(
+                move || !orch.control_error.with(String::is_empty),
+                move || {
+                    text(move || orch.control_error.get())
+                        .text_size(px(12.))
+                        .text_color(ATTENTION)
+                },
+            ));
         if caps.steer {
             let tid_s = tid_footer.clone();
-            let rid_s = run.id.clone();
+            let rid_s = run_id.clone();
             bar = bar.child(
                 view()
                     .w_full()
@@ -1692,7 +1764,6 @@ fn render_mobile_transcript_view(ui: Ui, thread_id: &str, is_swarm: bool) -> Vie
                     )
                     .child(
                         mobile_inline_button("Send", Variant::Primary, move |_| {
-                            trigger_haptic(Haptic::Selection);
                             let text = orch.steer_draft.get_untracked();
                             if !text.trim().is_empty() {
                                 send_run_control(
@@ -1712,10 +1783,9 @@ fn render_mobile_transcript_view(ui: Ui, thread_id: &str, is_swarm: bool) -> Vie
         let mut ctrl_row = view().w_full().flex_row().items_center().gap_2();
         if caps.interrupt {
             let tid_i = tid_footer.clone();
-            let rid_i = run.id.clone();
+            let rid_i = run_id.clone();
             ctrl_row = ctrl_row.child(
                 mobile_inline_button("Interrupt", Variant::Secondary, move |_| {
-                    trigger_haptic(Haptic::Selection);
                     send_run_control(
                         ui,
                         tid_i.clone(),
@@ -1728,10 +1798,9 @@ fn render_mobile_transcript_view(ui: Ui, thread_id: &str, is_swarm: bool) -> Vie
         }
         if caps.kill {
             let tid_k = tid_footer.clone();
-            let rid_k = run.id.clone();
+            let rid_k = run_id.clone();
             ctrl_row = ctrl_row.child(
                 mobile_inline_button("Stop", Variant::Secondary, move |_| {
-                    trigger_haptic(Haptic::Selection);
                     send_run_control(
                         ui,
                         tid_k.clone(),
@@ -1744,10 +1813,9 @@ fn render_mobile_transcript_view(ui: Ui, thread_id: &str, is_swarm: bool) -> Vie
         }
         if caps.resume {
             let tid_r = tid_footer.clone();
-            let rid_r = run.id.clone();
+            let rid_r = run_id.clone();
             ctrl_row = ctrl_row.child(
                 mobile_inline_button("Resume", Variant::Secondary, move |_| {
-                    trigger_haptic(Haptic::Selection);
                     send_run_control(
                         ui,
                         tid_r.clone(),
@@ -1856,7 +1924,7 @@ fn render_mobile_transcript_item(item: &ChildTranscriptItem) -> View {
 
 pub fn agent_run_sheet_body(
     ui: Ui,
-    _state: MobileState,
+    state: MobileState,
     thread_id: String,
     run_id: String,
     role: String,
@@ -1880,5 +1948,5 @@ pub fn agent_run_sheet_body(
         .h(px(520.))
         .min_w(px(0.))
         .flex_col()
-        .child(render_mobile_transcript_view(ui, &thread_id, false))
+        .child(render_mobile_transcript_view(ui, state, &thread_id, false))
 }

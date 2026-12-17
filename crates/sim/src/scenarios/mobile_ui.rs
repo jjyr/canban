@@ -372,26 +372,56 @@ impl Mounted {
         self.press(core, clock, label)
     }
 
+    pub(super) fn press_text_exact(
+        &mut self,
+        core: &mut Core<ApproxTextEngine>,
+        clock: &Clock,
+        expected: &str,
+    ) -> Result<()> {
+        let candidates: Vec<NodeId> = self
+            .texts
+            .iter()
+            .filter_map(|(&id, txt)| (txt == expected).then_some(id))
+            .collect();
+        ensure!(!candidates.is_empty(), "missing exact text '{expected}'");
+        for start in candidates {
+            let mut cur = Some(start);
+            while let Some(node) = cur {
+                if core.listens(node, EventKind::Press)
+                    && core.component_event(node, EventKind::Press, &EventPayload::None)
+                {
+                    self.pump(core, clock);
+                    return Ok(());
+                }
+                cur = self.parent.get(&node).copied();
+            }
+        }
+        anyhow::bail!("no press handler on or above exact text '{expected}'")
+    }
+
     pub(super) fn press_text_contains(
         &mut self,
         core: &mut Core<ApproxTextEngine>,
         clock: &Clock,
         needle: &str,
     ) -> Result<()> {
-        let start = self
+        let candidates: Vec<NodeId> = self
             .texts
             .iter()
-            .find_map(|(&id, txt)| txt.contains(needle).then_some(id))
-            .with_context(|| format!("missing text containing '{needle}'"))?;
-        let mut cur = Some(start);
-        while let Some(node) = cur {
-            if core.listens(node, EventKind::Press)
-                && core.component_event(node, EventKind::Press, &EventPayload::None)
-            {
-                self.pump(core, clock);
-                return Ok(());
+            .filter_map(|(&id, txt)| txt.contains(needle).then_some(id))
+            .collect();
+        ensure!(!candidates.is_empty(), "missing text containing '{needle}'");
+        for start in candidates {
+            let mut cur = Some(start);
+            while let Some(node) = cur {
+                if core.listens(node, EventKind::Press)
+                    && core.component_event(node, EventKind::Press, &EventPayload::None)
+                {
+                    self.pump(core, clock);
+                    return Ok(());
+                }
+                cur = self.parent.get(&node).copied();
             }
-            cur = self.parent.get(&node).copied();
         }
         anyhow::bail!("no press handler on or above text '{needle}'")
     }

@@ -494,6 +494,18 @@ pub fn handle_backend_events(ui: Ui, events: Vec<backend::BackendEvent>) {
             delta.run_id.as_deref(),
             delta.board_head_seq,
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(other) = ui.other_visible_pane() {
+            chats::orchestration::apply_orchestration_delta(
+                other,
+                &delta.host_id,
+                delta.seq,
+                &delta.thread_id,
+                delta.swarm_id.as_deref(),
+                delta.run_id.as_deref(),
+                delta.board_head_seq,
+            );
+        }
     }
     if plan.host_events.is_empty() {
         return;

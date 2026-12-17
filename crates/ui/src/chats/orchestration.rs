@@ -123,7 +123,6 @@ pub struct BoardInspectorData {
     pub head_seq: u64,
     pub has_more: bool,
     pub last_seen_seq: u64,
-    pub follow: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -140,7 +139,6 @@ pub struct TranscriptInspectorData {
     pub has_more: bool,
     pub source: String,
     pub target_thread_id: Option<String>,
-    pub follow: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -151,13 +149,18 @@ pub struct OrchestrationInspectorState {
     pub swarm_data: Signal<SwarmInspectorData>,
     pub board_data: Signal<BoardInspectorData>,
     pub transcript_data: Signal<TranscriptInspectorData>,
+    pub board_follow: Stored<bool>,
+    pub transcript_follow: Stored<bool>,
     pub steer_draft: Signal<String>,
     pub control_busy: Signal<BTreeSet<String>>,
     pub control_error: Signal<String>,
     pub inline_steer_open: Signal<Option<String>>,
     pub inline_steer_draft: Signal<String>,
     pub delta_epoch: Signal<u64>,
-    request_gen: Stored<u64>,
+    swarm_gen: Stored<u64>,
+    board_gen: Stored<u64>,
+    nested_gen: Stored<u64>,
+    transcript_gen: Stored<u64>,
 }
 
 impl Default for OrchestrationInspectorState {
@@ -173,46 +176,25 @@ impl OrchestrationInspectorState {
             tab: signal(InspectorTab::Roster),
             pane_width: signal(DEFAULT_INSPECTOR_LEFT_WIDTH),
             swarm_data: signal(SwarmInspectorData::default()),
-            board_data: signal(BoardInspectorData {
-                follow: true,
-                ..Default::default()
-            }),
-            transcript_data: signal(TranscriptInspectorData {
-                follow: true,
-                ..Default::default()
-            }),
+            board_data: signal(BoardInspectorData::default()),
+            transcript_data: signal(TranscriptInspectorData::default()),
+            board_follow: stored(true),
+            transcript_follow: stored(true),
             steer_draft: signal(String::new()),
             control_busy: signal(BTreeSet::new()),
             control_error: signal(String::new()),
             inline_steer_open: signal(None),
             inline_steer_draft: signal(String::new()),
             delta_epoch: signal(0),
-            request_gen: stored(0),
+            swarm_gen: stored(0),
+            board_gen: stored(0),
+            nested_gen: stored(0),
+            transcript_gen: stored(0),
         }
     }
 
     pub fn for_pane(self) -> Self {
-        Self {
-            target: signal(None),
-            tab: signal(InspectorTab::Roster),
-            pane_width: signal(DEFAULT_INSPECTOR_LEFT_WIDTH),
-            swarm_data: signal(SwarmInspectorData::default()),
-            board_data: signal(BoardInspectorData {
-                follow: true,
-                ..Default::default()
-            }),
-            transcript_data: signal(TranscriptInspectorData {
-                follow: true,
-                ..Default::default()
-            }),
-            steer_draft: signal(String::new()),
-            control_busy: signal(BTreeSet::new()),
-            control_error: signal(String::new()),
-            inline_steer_open: signal(None),
-            inline_steer_draft: signal(String::new()),
-            delta_epoch: signal(0),
-            request_gen: stored(0),
-        }
+        Self::new()
     }
 
     pub fn is_open(self) -> bool {
@@ -224,14 +206,50 @@ impl OrchestrationInspectorState {
     }
 
     pub fn close(self) {
-        self.target.set(None);
-        self.control_error.set(String::new());
+        self.bump_all_gens();
+        batch(move || {
+            let _ = self.target.try_set(None);
+            let _ = self.control_error.try_set(String::new());
+            let _ = self.inline_steer_open.try_set(None);
+            let _ = self.swarm_data.try_set(SwarmInspectorData::default());
+            let _ = self.board_data.try_set(BoardInspectorData::default());
+            let _ = self
+                .transcript_data
+                .try_set(TranscriptInspectorData::default());
+        });
+        self.board_follow.replace(true);
+        self.transcript_follow.replace(true);
     }
 
-    fn next_gen(self) -> u64 {
-        let next = self.request_gen.with(|g| g.wrapping_add(1));
-        self.request_gen.replace(next);
+    fn bump_swarm_gen(self) -> u64 {
+        let next = self.swarm_gen.with(|g| g.wrapping_add(1));
+        self.swarm_gen.replace(next);
         next
+    }
+
+    fn bump_board_gen(self) -> u64 {
+        let next = self.board_gen.with(|g| g.wrapping_add(1));
+        self.board_gen.replace(next);
+        next
+    }
+
+    fn bump_nested_gen(self) -> u64 {
+        let next = self.nested_gen.with(|g| g.wrapping_add(1));
+        self.nested_gen.replace(next);
+        next
+    }
+
+    fn bump_transcript_gen(self) -> u64 {
+        let next = self.transcript_gen.with(|g| g.wrapping_add(1));
+        self.transcript_gen.replace(next);
+        next
+    }
+
+    fn bump_all_gens(self) {
+        let _ = self.bump_swarm_gen();
+        let _ = self.bump_board_gen();
+        let _ = self.bump_nested_gen();
+        let _ = self.bump_transcript_gen();
     }
 }
 
@@ -373,19 +391,13 @@ pub fn is_subagent_row_expanded(
 }
 
 pub fn toggle_pinned_expansion(ui: Ui, base_key: &str, currently_expanded: bool) {
-    let open_k = pin_open_key(base_key);
-    let closed_k = pin_closed_key(base_key);
-    let legacy_k = base_key.to_owned();
-    ui.chats.expanded_tools.update(|set| {
-        set.remove(&legacy_k);
-        if currently_expanded {
-            set.remove(&open_k);
-            set.insert(closed_k.clone());
-        } else {
-            set.remove(&closed_k);
-            set.insert(open_k.clone());
-        }
-    });
+    state::set_tool_pin_expanded(
+        ui,
+        pin_open_key(base_key),
+        pin_closed_key(base_key),
+        base_key.to_owned(),
+        currently_expanded,
+    );
 }
 
 pub fn toggle_pinned_expansion_in_set(
@@ -404,6 +416,13 @@ pub fn toggle_pinned_expansion_in_set(
         } else {
             set.remove(&closed_k);
             set.insert(open_k.clone());
+        }
+        while set.len() > 256 {
+            if let Some(first) = set.iter().next().cloned() {
+                set.remove(&first);
+            } else {
+                break;
+            }
         }
     });
 }
@@ -797,8 +816,70 @@ pub fn run_display_label(run: &AgentRunRecord) -> String {
     }
 }
 
-fn thread_ids_match(a: &str, b: &str) -> bool {
-    a == b || state::strip_host_prefix(a) == state::strip_host_prefix(b)
+/// Qualifies a raw `target_thread_id` (from a delegated Bot or Subagent run) with the host prefix
+/// of `parent_thread_id` when running against a remote host.
+pub(crate) fn qualify_thread_id_for_parent(
+    ui: Ui,
+    parent_thread_id: &str,
+    raw_target_thread_id: &str,
+) -> String {
+    let raw_tid = raw_target_thread_id.trim();
+    if raw_tid.is_empty() {
+        return String::new();
+    }
+    if canban_types::split_qualified_host_id(raw_tid).is_some() {
+        return raw_tid.to_owned();
+    }
+    let parent_host = ui.snapshot.with_untracked(|s| {
+        canban_types::split_qualified_host_id(parent_thread_id)
+            .map(|(h, _)| h.to_owned())
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| s.host_of(parent_thread_id).to_owned())
+    });
+    if !parent_host.is_empty() && parent_host != "local" {
+        canban_types::qualify_host_id(&parent_host, raw_tid)
+    } else {
+        raw_tid.to_owned()
+    }
+}
+
+/// Exact host-aware thread matching for `PendingAction.thread_id` vs `InspectorTarget.thread_id()`.
+/// Both IDs carry their host prefix in multi-host snapshots; never matches across different hosts.
+pub(crate) fn pending_action_matches_thread(
+    action_thread_id: &str,
+    target_thread_id: &str,
+) -> bool {
+    let a = action_thread_id.trim();
+    let b = target_thread_id.trim();
+    if a == b {
+        return true;
+    }
+    let a_host = canban_types::split_qualified_host_id(a).map(|(h, _)| h);
+    let b_host = canban_types::split_qualified_host_id(b).map(|(h, _)| h);
+    match (a_host, b_host) {
+        (Some(ha), Some(hb)) => {
+            ha == hb && state::strip_host_prefix(a) == state::strip_host_prefix(b)
+        }
+        (None, None) => a == b,
+        // Never allow an unqualified local thread to collide with a remote host's thread.
+        _ => false,
+    }
+}
+
+/// Resolves whether an inline approval block should be displayed for `action_id`.
+/// - `Some(Some(pa))` -> action is present and Open in snapshot (render real options).
+/// - `Some(None)` -> action not yet hydrated in snapshot (render fallback Approve/Reject).
+/// - `None` -> action exists in snapshot with non-Open status (`Resolved` / `Dismissed` / `Expired`),
+///   so the inline approval block MUST hide immediately in sync with the `Needs You` strip.
+pub(crate) fn lookup_inline_pending_action(
+    snapshot_actions: &[PendingAction],
+    action_id: &str,
+) -> Option<Option<PendingAction>> {
+    match snapshot_actions.iter().find(|a| a.id == action_id) {
+        Some(a) if a.status.is_open() => Some(Some(a.clone())),
+        Some(_) => None,
+        None => Some(None),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -824,6 +905,7 @@ pub fn open_swarm_inspector(
         title.trim().to_owned()
     };
     let initial_worker_for_batch = initial_worker_run_id.clone();
+    orch.bump_all_gens();
     batch(move || {
         // Mutual exclusion with Bot Settings drawer and Right Workbench.
         ui.chats.drawer_open.set(false);
@@ -842,7 +924,7 @@ pub fn open_swarm_inspector(
         orch.tab.set(initial_tab);
         orch.control_error.set(String::new());
         orch.swarm_data.update(|d| {
-            if d.swarm_id != swarm_id {
+            if d.swarm_id != swarm_id || d.thread_id != thread_id {
                 *d = SwarmInspectorData {
                     thread_id: thread_id.clone(),
                     swarm_id: swarm_id.clone(),
@@ -859,24 +941,34 @@ pub fn open_swarm_inspector(
                 *b = BoardInspectorData {
                     swarm_id: swarm_id.clone(),
                     loading: initial_tab == InspectorTab::Board,
-                    follow: true,
                     ..Default::default()
                 };
+                orch.board_follow.replace(true);
             } else if initial_tab == InspectorTab::Board {
                 b.last_seen_seq = b.head_seq.max(b.last_seen_seq);
             }
         });
         if let Some(ref wid) = initial_worker_for_batch {
             orch.transcript_data.update(|t| {
-                if t.selected_run_id != *wid {
+                if t.selected_run_id != *wid || t.thread_id != thread_id {
                     *t = TranscriptInspectorData {
                         thread_id: thread_id.clone(),
                         root_run_id: wid.clone(),
                         selected_run_id: wid.clone(),
                         loading: true,
-                        follow: true,
                         ..Default::default()
                     };
+                    orch.transcript_follow.replace(true);
+                }
+            });
+        } else {
+            orch.transcript_data.update(|t| {
+                if t.thread_id != thread_id {
+                    *t = TranscriptInspectorData {
+                        thread_id: thread_id.clone(),
+                        ..Default::default()
+                    };
+                    orch.transcript_follow.replace(true);
                 }
             });
         }
@@ -916,6 +1008,7 @@ pub fn open_subagent_inspector(
     } else {
         role.trim().to_owned()
     };
+    orch.bump_all_gens();
     batch(move || {
         // Mutual exclusion with Bot Settings drawer and Right Workbench.
         ui.chats.drawer_open.set(false);
@@ -934,14 +1027,17 @@ pub fn open_subagent_inspector(
         }));
         orch.tab.set(InspectorTab::Transcript);
         orch.control_error.set(String::new());
+        orch.swarm_data.set(SwarmInspectorData::default());
+        orch.board_data.set(BoardInspectorData::default());
         orch.transcript_data.set(TranscriptInspectorData {
             thread_id: thread_id.clone(),
             root_run_id: run_id.clone(),
             selected_run_id: run_id.clone(),
             loading: true,
-            follow: true,
             ..Default::default()
         });
+        orch.board_follow.replace(true);
+        orch.transcript_follow.replace(true);
     });
 
     let (tid, rid, mid) = orch.target.with_untracked(|t| match t {
@@ -1046,13 +1142,14 @@ pub fn select_transcript_worker(ui: Ui, run_id: String) {
             t.root_run_id.clone()
         }
     });
+    let _ = orch.bump_transcript_gen();
+    orch.transcript_follow.replace(follow);
     orch.transcript_data.set(TranscriptInspectorData {
         thread_id: thread_id.clone(),
         root_run_id: root_id,
         selected_run_id: run_id.clone(),
         loading: true,
         nested_runs: preserved_nested,
-        follow,
         ..Default::default()
     });
     if target.is_swarm() {
@@ -1109,7 +1206,7 @@ pub fn load_older_transcript_items(ui: Ui) {
 /// `ui.chats.epoch` bump or `app.state` snapshot reload!
 pub fn apply_orchestration_delta(
     ui: Ui,
-    _host_id: &str,
+    host_id: &str,
     _seq: u64,
     thread_id: &str,
     swarm_id: Option<&str>,
@@ -1120,7 +1217,18 @@ pub fn apply_orchestration_delta(
     let Some(target) = orch.target.get_untracked() else {
         return;
     };
-    if !thread_ids_match(target.thread_id(), thread_id) {
+    let qualified_tid = ui.snapshot.with_untracked(|snap| {
+        ui.chats.threads.with_untracked(|cached| {
+            state::resolve_chat_delta_thread_key(
+                snap,
+                cached,
+                target.thread_id(),
+                host_id,
+                thread_id,
+            )
+        })
+    });
+    if target.thread_id() != qualified_tid {
         return;
     }
     orch.delta_epoch.update(|e| *e = e.wrapping_add(1));
@@ -1197,7 +1305,7 @@ pub fn fetch_swarm_get(ui: Ui, thread_id: String, swarm_id: String) {
         return;
     }
     let orch = ui.chats.orchestration;
-    let req_gen = orch.next_gen();
+    let req_gen = orch.bump_swarm_gen();
     orch.swarm_data.update(|d| {
         d.thread_id = thread_id.clone();
         d.swarm_id = swarm_id.clone();
@@ -1210,10 +1318,18 @@ pub fn fetch_swarm_get(ui: Ui, thread_id: String, swarm_id: String) {
         let res = ui
             .call_pane_rpc("swarm.get", swarm_get_params(&thread_id, &swarm_id))
             .await;
-        if orch.swarm_data.with_untracked(|d| d.swarm_id != swarm_id) {
+        let still_current = orch.swarm_gen.with(|g| *g) == req_gen
+            && matches!(
+                orch.target.get_untracked(),
+                Some(InspectorTarget::Swarm {
+                    thread_id: ref cur_tid,
+                    swarm_id: ref cur_sid,
+                    ..
+                }) if cur_tid == &thread_id && cur_sid == &swarm_id
+            );
+        if !still_current {
             return;
         }
-        let _ = req_gen;
         match res.and_then(|v| Ok(serde_json::from_value::<SwarmGetResponse>(v)?)) {
             Ok(resp) => {
                 let head = resp.board_head_seq;
@@ -1229,6 +1345,7 @@ pub fn fetch_swarm_get(ui: Ui, thread_id: String, swarm_id: String) {
                         d.board_head_seq = d.board_head_seq.max(head);
                     });
                     orch.transcript_data.update(|t| {
+                        t.thread_id = thread_id;
                         t.nested_runs = nested_copy;
                         if t.selected_run_id.is_empty()
                             && let Some(wid) = default_worker
@@ -1259,6 +1376,7 @@ pub fn fetch_swarm_board_page(
         return;
     }
     let orch = ui.chats.orchestration;
+    let req_gen = orch.bump_board_gen();
     orch.board_data.update(|b| {
         b.swarm_id = swarm_id.clone();
         if before_seq.is_some() {
@@ -1281,7 +1399,16 @@ pub fn fetch_swarm_board_page(
                 ),
             )
             .await;
-        if orch.board_data.with_untracked(|b| b.swarm_id != swarm_id) {
+        let still_current = orch.board_gen.with(|g| *g) == req_gen
+            && matches!(
+                orch.target.get_untracked(),
+                Some(InspectorTarget::Swarm {
+                    thread_id: ref cur_tid,
+                    swarm_id: ref cur_sid,
+                    ..
+                }) if cur_tid == &thread_id && cur_sid == &swarm_id
+            );
+        if !still_current {
             return;
         }
         match res.and_then(|v| Ok(serde_json::from_value::<SwarmBoardListResponse>(v)?)) {
@@ -1329,6 +1456,8 @@ pub fn fetch_nested_runs(
         return;
     }
     let orch = ui.chats.orchestration;
+    let req_gen = orch.bump_nested_gen();
+    let expected_target = orch.target.get_untracked();
     ui.spawn(async move {
         let res = ui
             .call_pane_rpc(
@@ -1341,9 +1470,15 @@ pub fn fetch_nested_runs(
                 ),
             )
             .await;
+        let still_current = orch.nested_gen.with(|g| *g) == req_gen
+            && orch.target.get_untracked() == expected_target
+            && expected_target.is_some();
+        if !still_current {
+            return;
+        }
         if let Ok(Ok(resp)) = res.map(serde_json::from_value::<AgentRunsListResponse>) {
             orch.transcript_data.update(|t| {
-                if thread_ids_match(&t.thread_id, &thread_id) {
+                if t.thread_id == thread_id {
                     t.nested_runs = resp.runs;
                 }
             });
@@ -1362,6 +1497,7 @@ pub fn fetch_run_transcript_page(
         return;
     }
     let orch = ui.chats.orchestration;
+    let req_gen = orch.bump_transcript_gen();
     orch.transcript_data.update(|t| {
         t.thread_id = thread_id.clone();
         t.selected_run_id = run_id.clone();
@@ -1385,10 +1521,14 @@ pub fn fetch_run_transcript_page(
                 ),
             )
             .await;
-        if orch
-            .transcript_data
-            .with_untracked(|t| t.selected_run_id != run_id)
-        {
+        let still_current = orch.transcript_gen.with(|g| *g) == req_gen
+            && orch
+                .target
+                .with_untracked(|t| t.as_ref().is_some_and(|x| x.thread_id() == thread_id))
+            && orch
+                .transcript_data
+                .with_untracked(|t| t.selected_run_id == run_id && t.thread_id == thread_id);
+        if !still_current {
             return;
         }
         match res.and_then(|v| Ok(serde_json::from_value::<AgentRunTranscriptResponse>(v)?)) {
@@ -1770,7 +1910,7 @@ pub(crate) fn render_subagent_group(
         .hover(|s| s.bg(INSET))
         .on_press(move || {
             let cur = expanded.get_untracked();
-            toggle_pinned_expansion_in_set(expanded_keys, &group_key_toggle, cur);
+            toggle_pinned_expansion(ui, &group_key_toggle, cur);
         })
         .child(desktop_status_indicator(group_state))
         .child(
@@ -1930,7 +2070,7 @@ pub(crate) fn render_single_subagent_row(
         .hover(|s| s.bg(INSET))
         .on_press(move || {
             let cur = expanded.get_untracked();
-            toggle_pinned_expansion_in_set(expanded_keys, &row_key_toggle, cur);
+            toggle_pinned_expansion(ui, &row_key_toggle, cur);
         })
         .child(desktop_status_indicator(visual_state))
         .child(
@@ -2013,7 +2153,7 @@ pub(crate) fn render_single_subagent_row(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let open_tid = tid.to_owned();
+        let open_tid = qualify_thread_id_for_parent(ui, thread_id, tid);
         header_row = header_row.child(compact_action("Open →", Variant::Quiet, move |_| {
             state::open_thread(ui, open_tid.clone());
         }));
@@ -2039,14 +2179,18 @@ pub(crate) fn render_single_subagent_row(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let matched_pending_action = pending_action_id_owned
-        .as_deref()
-        .and_then(|aid| {
-            pending_actions
-                .iter()
-                .find(|a| a.id == aid && a.status.is_open())
+    let _ = pending_actions;
+    let inline_approval_state: Memo<Option<Option<PendingAction>>> = {
+        let aid_check = pending_action_id_owned.clone();
+        computed(move || {
+            if visual_state != AgentRunVisualState::WaitingPermission {
+                return None;
+            }
+            let aid = aid_check.as_deref()?;
+            ui.snapshot
+                .with(|s| lookup_inline_pending_action(&s.pending_actions, aid))
         })
-        .cloned();
+    };
 
     let runtime_caps = runtime_orchestration_caps_for_thread(ui, thread_id);
     let ctrl_caps = control_caps_for_run(
@@ -2111,14 +2255,14 @@ pub(crate) fn render_single_subagent_row(
                     detail =
                         detail.child(muted(task_owned.clone()).text_size(px(12.)).select_text());
                 }
-                if visual_state == AgentRunVisualState::WaitingPermission
-                    && let Some(ref aid) = pending_action_id_owned
-                {
-                    detail = detail.child(render_inline_approval_block(
-                        ui,
-                        aid.clone(),
-                        matched_pending_action.clone(),
-                    ));
+                if let Some(ref aid) = pending_action_id_owned {
+                    let aid_render = aid.clone();
+                    detail = detail.child(dynamic(move || match inline_approval_state.get() {
+                        Some(pa) => {
+                            render_inline_approval_block(ui, aid_render.clone(), pa).into_element()
+                        }
+                        None => view().into_element(),
+                    }));
                 }
                 if show_steps {
                     let toggle_steps = toggle_steps_key.clone();
@@ -2136,11 +2280,7 @@ pub(crate) fn render_single_subagent_row(
                                 .rounded(px(4.))
                                 .hover(|s| s.bg(INSET))
                                 .on_press(move || {
-                                    expanded_keys.update(|set| {
-                                        if !set.remove(&toggle_steps) {
-                                            set.insert(toggle_steps.clone());
-                                        }
-                                    });
+                                    state::toggle_tool_expanded(ui, toggle_steps.clone());
                                 })
                                 .child(
                                     muted(label_copy)
@@ -2443,7 +2583,7 @@ pub(crate) fn render_swarm_anchor(
         .hover(|s| s.bg(INSET))
         .on_press(move || {
             let cur = expanded.get_untracked();
-            toggle_pinned_expansion_in_set(expanded_keys, &anchor_key_toggle, cur);
+            toggle_pinned_expansion(ui, &anchor_key_toggle, cur);
         })
         .child(desktop_status_indicator(indicator_state))
         .child(
@@ -2902,19 +3042,22 @@ fn render_subagent_inspector(ui: Ui, thread_id: String, _run_id: String, role: S
 fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoElement {
     let orch = ui.chats.orchestration;
     let tid = thread_id.to_owned();
+    let thread_actions: Memo<Vec<PendingAction>> = computed(move || {
+        ui.snapshot.with(|s| {
+            s.pending_actions
+                .iter()
+                .filter(|a| pending_action_matches_thread(&a.thread_id, &tid))
+                .cloned()
+                .collect()
+        })
+    });
     scroll()
         .flex_1()
         .min_h(px(0.))
         .w_full()
         .child(dynamic(move || {
             let data = orch.swarm_data.get();
-            let pending_actions = ui.snapshot.with(|s| {
-                s.pending_actions
-                    .iter()
-                    .filter(|a| a.status.is_open() && thread_ids_match(&a.thread_id, &tid))
-                    .cloned()
-                    .collect::<Vec<_>>()
-            });
+            let pending_actions = thread_actions.get();
             let mut col = view().w_full().min_w(px(0.)).px_3().py_2().gap_2();
 
             if data.loading && data.swarm.is_none() {
@@ -3063,8 +3206,8 @@ fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoElement {
 
                 if st == AgentRunVisualState::WaitingPermission
                     && let Some(ref aid) = worker.pending_action_id
+                    && let Some(pa) = lookup_inline_pending_action(&pending_actions, aid)
                 {
-                    let pa = pending_actions.iter().find(|a| a.id == *aid).cloned();
                     worker_col =
                         worker_col.child(render_inline_approval_block(ui, aid.clone(), pa));
                 }
@@ -3129,10 +3272,15 @@ fn render_inspector_board_tab(ui: Ui) -> View {
         .w_full()
         .on_scroll(move |ev: &ScrollEvent| {
             let dist = ev.content_size.height.0 - ev.offset.y.0 - ev.size.height.0;
-            let cur_follow = orch.board_data.with_untracked(|b| b.follow);
+            let cur_follow = orch.board_follow.with(|f| *f);
             let near_bottom = canban_types::next_chat_follow_state(cur_follow, dist, 48.0);
-            orch.board_data.update(|b| b.follow = near_bottom);
-            show_latest.set(!near_bottom && ev.content_size.height.0 > ev.size.height.0 + 48.0);
+            if near_bottom != cur_follow {
+                orch.board_follow.replace(near_bottom);
+            }
+            let want_pill = !near_bottom && ev.content_size.height.0 > ev.size.height.0 + 48.0;
+            if show_latest.get_untracked() != want_pill {
+                show_latest.set(want_pill);
+            }
         })
         .child(
             view()
@@ -3142,7 +3290,7 @@ fn render_inspector_board_tab(ui: Ui) -> View {
                     let prev_h = last_layout_height.with(|h| *h);
                     if (next_h - prev_h).abs() > 0.5 {
                         last_layout_height.replace(next_h);
-                        if orch.board_data.with_untracked(|b| b.follow) {
+                        if orch.board_follow.with(|f| *f) {
                             scroll_ref.scroll_to_end(false);
                         }
                     }
@@ -3266,7 +3414,7 @@ fn render_inspector_board_tab(ui: Ui) -> View {
                         Variant::Secondary,
                         move |_| {
                             show_latest.set(false);
-                            orch.board_data.update(|b| b.follow = true);
+                            orch.board_follow.replace(true);
                             scroll_ref.scroll_to_end(false);
                         },
                     ))
@@ -3335,10 +3483,16 @@ fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm: bool) -> V
                 col = col.child(pills);
             }
 
-            // Nested depth >= 2 breadcrumb + switcher when nested runs exist.
-            let nested_count = td.nested_runs.len();
-            if nested_count > 1 && !is_swarm {
-                let trail = build_nested_run_trail(&td.nested_runs, &td.selected_run_id);
+            // Nested depth >= 2 breadcrumb + switcher when nested runs exist (standalone AND Swarm).
+            let trail = build_nested_run_trail(&td.nested_runs, &td.selected_run_id);
+            let children: Vec<&AgentRunRecord> = td
+                .nested_runs
+                .iter()
+                .filter(|r| r.parent_run_id.as_deref() == Some(td.selected_run_id.as_str()))
+                .collect();
+            let show_nested_bar =
+                (!is_swarm && td.nested_runs.len() > 1) || trail.len() > 1 || !children.is_empty();
+            if show_nested_bar {
                 let mut crumb = view()
                     .w_full()
                     .flex_row()
@@ -3373,12 +3527,6 @@ fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm: bool) -> V
                 }
                 col = col.child(crumb);
 
-                // Direct children of selected run.
-                let children: Vec<&AgentRunRecord> = td
-                    .nested_runs
-                    .iter()
-                    .filter(|r| r.parent_run_id.as_deref() == Some(td.selected_run_id.as_str()))
-                    .collect();
                 if !children.is_empty() {
                     let mut child_bar = view()
                         .w_full()
@@ -3439,10 +3587,15 @@ fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm: bool) -> V
         .w_full()
         .on_scroll(move |ev: &ScrollEvent| {
             let dist = ev.content_size.height.0 - ev.offset.y.0 - ev.size.height.0;
-            let cur_follow = orch.transcript_data.with_untracked(|t| t.follow);
+            let cur_follow = orch.transcript_follow.with(|f| *f);
             let near_bottom = canban_types::next_chat_follow_state(cur_follow, dist, 48.0);
-            orch.transcript_data.update(|t| t.follow = near_bottom);
-            show_latest.set(!near_bottom && ev.content_size.height.0 > ev.size.height.0 + 48.0);
+            if near_bottom != cur_follow {
+                orch.transcript_follow.replace(near_bottom);
+            }
+            let want_pill = !near_bottom && ev.content_size.height.0 > ev.size.height.0 + 48.0;
+            if show_latest.get_untracked() != want_pill {
+                show_latest.set(want_pill);
+            }
         })
         .child(
             view()
@@ -3452,7 +3605,7 @@ fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm: bool) -> V
                     let prev_h = last_layout_height.with(|h| *h);
                     if (next_h - prev_h).abs() > 0.5 {
                         last_layout_height.replace(next_h);
-                        if orch.transcript_data.with_untracked(|t| t.follow) {
+                        if orch.transcript_follow.with(|f| *f) {
                             scroll_ref.scroll_to_end(false);
                         }
                     }
@@ -3474,7 +3627,7 @@ fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm: bool) -> V
                         );
                     }
                     if let Some(ref target_tid) = data.target_thread_id {
-                        let open_tid = target_tid.clone();
+                        let open_tid = qualify_thread_id_for_parent(ui, &tid, target_tid);
                         col = col.child(compact_action(
                             "Open Bot Thread →",
                             Variant::Secondary,
@@ -3544,42 +3697,53 @@ fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm: bool) -> V
                 })),
         );
 
-    // Capability-gated Steer / Interrupt / Stop footer
+    // Capability-gated Steer / Interrupt / Stop footer gated on narrow Memo so scroll & delta
+    // updates NEVER remount the Steer input or drop keyboard focus.
+    let footer_key: Memo<Option<(String, AgentRunStatus, bool)>> = computed(move || {
+        orch.transcript_data.with(|td| {
+            td.run.as_ref().map(|run| {
+                (
+                    run.id.clone(),
+                    run.status,
+                    run.provider_session_id
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty()),
+                )
+            })
+        })
+    });
     let control_footer = dynamic(move || {
-        let td = orch.transcript_data.get();
-        let Some(ref run) = td.run else {
+        let Some((run_id, run_status, has_child_session)) = footer_key.get() else {
             return view().into_element();
         };
         let runtime_caps = runtime_orchestration_caps_for_thread(ui, &tid_footer);
-        let caps = control_caps_for_run(
-            runtime_caps,
-            run.status,
-            run.provider_session_id
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty()),
-        );
+        let caps = control_caps_for_run(runtime_caps, run_status, has_child_session);
         if !caps.any() {
             return view().into_element();
         }
-        let rid_busy = run.id.clone();
+        let rid_busy = run_id.clone();
         let busy = computed(move || orch.control_busy.with(|s| s.contains(&rid_busy)));
-        let err_msg = orch.control_error.get();
 
-        let mut footer = view()
+        let footer = view()
             .w_full()
             .px_3()
             .py_2()
             .border_t_1()
             .border_color(BORDER)
             .gap_1p5()
-            .flex_shrink_0();
-        if !err_msg.is_empty() {
-            footer = footer.child(label(err_msg).text_size(px(11.5)).text_color(ATTENTION));
-        }
+            .flex_shrink_0()
+            .child(when(
+                move || !orch.control_error.with(String::is_empty),
+                move || {
+                    label(move || orch.control_error.get())
+                        .text_size(px(11.5))
+                        .text_color(ATTENTION)
+                },
+            ));
         let mut row = view().w_full().flex_row().items_center().gap_1p5();
         if caps.steer {
             let tid_s = tid_footer.clone();
-            let rid_s = run.id.clone();
+            let rid_s = run_id.clone();
             row = row
                 .child(
                     nsh_base::input()
@@ -3614,7 +3778,7 @@ fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm: bool) -> V
         }
         if caps.interrupt {
             let tid_i = tid_footer.clone();
-            let rid_i = run.id.clone();
+            let rid_i = run_id.clone();
             row = row.child(
                 compact_action("Interrupt", Variant::Quiet, move |_| {
                     send_run_control(
@@ -3629,7 +3793,7 @@ fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm: bool) -> V
         }
         if caps.kill {
             let tid_k = tid_footer.clone();
-            let rid_k = run.id.clone();
+            let rid_k = run_id.clone();
             row = row.child(
                 compact_action("Stop", Variant::Quiet, move |_| {
                     send_run_control(
@@ -3644,7 +3808,7 @@ fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm: bool) -> V
         }
         if caps.resume {
             let tid_r = tid_footer.clone();
-            let rid_r = run.id.clone();
+            let rid_r = run_id.clone();
             row = row.child(
                 compact_action("Resume", Variant::Secondary, move |_| {
                     send_run_control(
@@ -3680,7 +3844,7 @@ fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm: bool) -> V
                         Variant::Secondary,
                         move |_| {
                             show_latest.set(false);
-                            orch.transcript_data.update(|t| t.follow = true);
+                            orch.transcript_follow.replace(true);
                             scroll_ref.scroll_to_end(false);
                         },
                     ))

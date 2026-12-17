@@ -5412,6 +5412,10 @@ fn render_sticky_needs_you_row(ui: Ui, act: &PendingAction) -> View {
     }
 
     let is_channel_pairing = act.kind == "channel_pairing";
+    let display_title = match crate::chats::orchestration::pending_action_source_tag(act) {
+        Some(src) => format!("{src} · {}", act.title),
+        None => act.title.clone(),
+    };
     view()
         .w_full()
         .min_w(px(0.))
@@ -5450,7 +5454,7 @@ fn render_sticky_needs_you_row(ui: Ui, act: &PendingAction) -> View {
                                 )
                         }))
                         .child(
-                            text(act.title.clone())
+                            text(display_title)
                                 .text_size(px(13.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(TEXT)

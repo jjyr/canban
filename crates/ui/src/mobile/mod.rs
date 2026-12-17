@@ -597,7 +597,13 @@ fn root_back_title(tab: MobileTab) -> &'static str {
 
 fn render_sheet_modal(ui: Ui, state: MobileState, active: MobileSheet) -> AnyElement {
     let medium_default = active.is_medium_default();
-    let close_cb: Rc<dyn Fn()> = Rc::new(move || state.close_sheet());
+    let is_agent_run_sheet = matches!(active, MobileSheet::AgentRun { .. });
+    let close_cb: Rc<dyn Fn()> = Rc::new(move || {
+        if is_agent_run_sheet {
+            crate::chats::orchestration::close_inspector(ui);
+        }
+        state.close_sheet();
+    });
     let (title, body): (String, AnyElement) = match active {
         #[cfg(not(target_arch = "wasm32"))]
         MobileSheet::Pairing(_) => (
@@ -1018,6 +1024,20 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
     });
     let has_pushed_routes = computed(move || state.stack.with(|r| !r.is_empty()));
     let root_nav_model = computed(move || build_root_nav_model(ui, state));
+
+    effect(move || {
+        let has_agent_sheet = state
+            .sheet
+            .with(|s| matches!(s, Some(MobileSheet::AgentRun { .. })));
+        let has_swarm_route = state.stack.with(|routes| {
+            routes
+                .iter()
+                .any(|r| matches!(r, MobileRoute::Swarm { .. }))
+        });
+        if !has_agent_sheet && !has_swarm_route && ui.chats.orchestration.is_open_untracked() {
+            crate::chats::orchestration::close_inspector(ui);
+        }
+    });
 
     let tab_bar_el = chrome::mobile_tab_bar(
         state.tab,

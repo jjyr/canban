@@ -845,6 +845,7 @@ const SUBAGENT_SWARM_UI_REQUIRED_COVERAGE: &[&str] = &[
     "subagent_swarm_ui.pi_zero_orchestration_chrome",
     "subagent_swarm_ui.sidebar_and_mobile_badge_parity",
     "subagent_swarm_ui.mobile_swarm_route_and_agent_sheet",
+    "subagent_swarm_ui.hardening_races_lru_and_multihost",
 ];
 
 const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
@@ -859,6 +860,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "subagent_swarm_ui.pi_zero_orchestration_chrome",
     "subagent_swarm_ui.sidebar_and_mobile_badge_parity",
     "subagent_swarm_ui.mobile_swarm_route_and_agent_sheet",
+    "subagent_swarm_ui.hardening_races_lru_and_multihost",
     "oracle.post_bounce_recovery_checked",
     "oracle.outbox_file_scanned",
     "oracle.committed_durability_checked",

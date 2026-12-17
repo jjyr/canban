@@ -346,6 +346,7 @@ pub fn create_bot(
                     s.error.clear();
                     let _ = ui.chats.bot_settings.try_set(s);
                 }
+                ui.chats.orchestration.close();
                 let _ = ui
                     .chats
                     .drawer_tab
