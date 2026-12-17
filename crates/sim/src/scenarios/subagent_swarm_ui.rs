@@ -1040,6 +1040,17 @@ fn verify_pure_rules(trace: &mut EventTrace) -> Result<()> {
         is_subagent_group_expanded("g1", &done_parts, false, &group_pinned),
         "manually pinned group must not auto-collapse"
     );
+    let mut child_pinned = BTreeSet::new();
+    child_pinned.insert(pin_open_key("m1:subagent:3:b"));
+    ensure!(
+        is_subagent_group_expanded("m1:subagent-group:2", &done_parts, false, &child_pinned),
+        "group with an explicitly pinned-open child row must remain expanded"
+    );
+    child_pinned.insert(pin_closed_key("m1:subagent-group:2"));
+    ensure!(
+        !is_subagent_group_expanded("m1:subagent-group:2", &done_parts, false, &child_pinned),
+        "explicit group pin-closed must still collapse even when a child is pinned open"
+    );
 
     ensure!(
         is_swarm_anchor_expanded("sw1", "active", 0, &empty_pins),

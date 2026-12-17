@@ -428,7 +428,9 @@ pub fn toggle_pinned_expansion_in_set(
 }
 
 /// Parallel subagent group (`N >= 2`) expansion:
-/// - Manual pin always wins.
+/// - Manual group pin always wins.
+/// - If any child row in this group is explicitly pinned open (and the group was not pinned closed),
+///   keep the group expanded so the user's pinned child never vanishes on completion.
 /// - Active (`Running`/`Waiting`/`WaitingPermission`), `Failed`, or while parent message is still streaming -> expanded.
 /// - Clean completion after parent message finishes streaming -> auto-collapsed.
 pub fn is_subagent_group_expanded(
@@ -442,6 +444,25 @@ pub fn is_subagent_group_expanded(
     }
     if expanded_keys.contains(&pin_closed_key(group_key)) || expanded_keys.contains(group_key) {
         return false;
+    }
+    if let Some((msg_prefix, start_str)) = group_key.rsplit_once(":subagent-group:")
+        && let Ok(start_idx) = start_str.parse::<usize>()
+    {
+        for (offset, part) in parts.iter().enumerate() {
+            if let ChatContentPart::Subagent { id, .. } = part {
+                let idx = start_idx + offset;
+                let row_key = if id.is_empty() {
+                    format!("{msg_prefix}:subagent:{idx}")
+                } else {
+                    format!("{msg_prefix}:subagent:{idx}:{id}")
+                };
+                if expanded_keys.contains(&pin_open_key(&row_key))
+                    || expanded_keys.contains(&row_key)
+                {
+                    return true;
+                }
+            }
+        }
     }
     if parent_msg_streaming {
         return true;
