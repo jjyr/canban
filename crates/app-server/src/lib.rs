@@ -1035,8 +1035,7 @@ impl AppServer {
             .unwrap_or_else(|| Arc::new(canban_acp::AcpProcessTransport::new(exec_runner.clone())));
         let acp_runtime = acp_runtime::AcpRuntime::new(acp_transport);
         let swarm_observation_source: Arc<dyn canban_runtimes::SwarmObservationSource> =
-            swarm_observation_source
-                .unwrap_or_else(|| Arc::new(canban_runtimes::NoopSwarmObservationSource));
+            swarm_observation_source.unwrap_or_else(runtime::default_swarm_observation_source);
         let channel_transport_factory: Arc<dyn channels::ChannelTransportFactory> =
             channel_transport_factory
                 .unwrap_or_else(|| Arc::new(channels::ProductionChannelTransportFactory));

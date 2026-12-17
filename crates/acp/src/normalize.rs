@@ -5,7 +5,7 @@
 //! these entrypoints without leaking vendor-specific JSON layouts upward into `app-server`
 //! or `ui`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -127,6 +127,9 @@ pub struct NormalizeContext {
     /// or uses a structured `subagent_update` / ACP v2 event.
     pub allow_tool_name_heuristics: bool,
     pub default_visibility_tier: SubagentVisibilityTier,
+    /// Previously folded coordinator tool calls (`toolCallId -> canonical tool name`) so
+    /// follow-up `tool_call_update` frames that omit `title`/`name` keep folding cleanly.
+    pub folded_tool_names: BTreeMap<String, String>,
 }
 
 impl NormalizeContext {
@@ -136,18 +139,26 @@ impl NormalizeContext {
                 backend,
                 allow_tool_name_heuristics: false,
                 default_visibility_tier: SubagentVisibilityTier::Opaque,
+                folded_tool_names: BTreeMap::new(),
             },
             AcpBackendKind::Codex => Self {
                 backend,
                 allow_tool_name_heuristics: true,
                 default_visibility_tier: SubagentVisibilityTier::FullTranscript,
+                folded_tool_names: BTreeMap::new(),
             },
             AcpBackendKind::Agy => Self {
                 backend,
                 allow_tool_name_heuristics: true,
                 default_visibility_tier: SubagentVisibilityTier::Coarse,
+                folded_tool_names: BTreeMap::new(),
             },
         }
+    }
+
+    pub fn with_folded_tool_names(mut self, folded_tool_names: BTreeMap<String, String>) -> Self {
+        self.folded_tool_names = folded_tool_names;
+        self
     }
 }
 
@@ -329,102 +340,12 @@ pub fn normalize_session_update(
 
     match kind {
         "subagent_update" | "subagent_started" | "subagent_delta" | "subagent_completed" => {
-            let key = extract_str(
-                update,
-                &[
-                    "childSessionId",
-                    "child_session_id",
-                    "agentThreadId",
-                    "agent_thread_id",
-                    "subagentId",
-                    "subagent_id",
-                    "toolCallId",
-                    "tool_call_id",
-                    "id",
-                ],
+            crate::normalize_agy::normalize_acp_v2_subagent_update(
+                ctx,
+                params,
+                known_run_keys,
+                kind,
             )
-            .unwrap_or("subagent")
-            .to_owned();
-            let default_status = if kind == "subagent_completed" {
-                AgentRunStatus::Completed
-            } else {
-                AgentRunStatus::Running
-            };
-            let status = extract_str(update, &["status"])
-                .map(AgentRunStatus::from_str_lossy)
-                .unwrap_or(default_status);
-            let child_session_id = extract_str(
-                update,
-                &[
-                    "childSessionId",
-                    "child_session_id",
-                    "agentThreadId",
-                    "agent_thread_id",
-                    "sessionID",
-                ],
-            )
-            .map(str::to_owned);
-            let origin = if update
-                .get("childSessionId")
-                .or_else(|| update.get("child_session_id"))
-                .is_some()
-            {
-                AgentRunOrigin::AcpV2Subagent
-            } else if update
-                .get("agentThreadId")
-                .or_else(|| update.get("agent_thread_id"))
-                .is_some()
-            {
-                AgentRunOrigin::ChildSession
-            } else if update
-                .get("swarmId")
-                .or_else(|| update.get("swarm_id"))
-                .is_some()
-            {
-                AgentRunOrigin::SwarmWorker
-            } else {
-                AgentRunOrigin::SubagentTool
-            };
-            let visibility_tier = extract_str(update, &["visibilityTier", "visibility_tier"])
-                .map(SubagentVisibilityTier::from_str_lossy)
-                .unwrap_or(if child_session_id.is_some() {
-                    SubagentVisibilityTier::FullTranscript
-                } else {
-                    ctx.default_visibility_tier
-                });
-
-            vec![AcpNormalizedEvent::AgentRunUpsert {
-                key,
-                parent_key: extract_parent_correlation(update, meta),
-                swarm_ref: extract_str(update, &["swarmId", "swarm_id", "swarmRef", "swarm_ref"])
-                    .map(str::to_owned),
-                origin,
-                role: extract_str(update, &["role", "agentRole", "agent"]).map(str::to_owned),
-                roster_name: extract_str(update, &["rosterName", "roster_name", "nickname"])
-                    .map(str::to_owned),
-                model: extract_str(update, &["model"]).map(str::to_owned),
-                status,
-                task: extract_str(update, &["task", "prompt", "description"]).map(str::to_owned),
-                latest_activity: extract_str(
-                    update,
-                    &["latestActivity", "latest_activity", "activity"],
-                )
-                .map(str::to_owned),
-                summary: update
-                    .get("summary")
-                    .or_else(|| update.get("rawOutput"))
-                    .or_else(|| update.get("output"))
-                    .and_then(extract_summary),
-                error: update.get("error").and_then(extract_summary),
-                child_session_id,
-                target_thread_id: extract_str(update, &["targetThreadId", "target_thread_id"])
-                    .map(str::to_owned),
-                depth: update
-                    .get("depth")
-                    .and_then(Value::as_u64)
-                    .and_then(|d| u8::try_from(d).ok()),
-                visibility_tier,
-            }]
         }
         "swarm_update" => {
             let swarm_ref = extract_str(update, &["swarmId", "swarm_id", "swarmRef", "swarm_ref"])
@@ -442,55 +363,38 @@ pub fn normalize_session_update(
                 plan_steps,
             }]
         }
-        "swarm_board_message" | "session_message" => {
-            let swarm_ref = extract_str(update, &["swarmId", "swarm_id", "swarmRef", "swarm_ref"])
-                .unwrap_or("swarm")
-                .to_owned();
-            let seq = update
-                .get("seq")
-                .or_else(|| update.get("sequence"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let sender = extract_str(update, &["sender", "agent", "from", "fromSessionId"])
-                .unwrap_or("agent")
-                .to_owned();
-            let msg_kind = extract_str(update, &["kind", "messageKind"])
-                .unwrap_or("post")
-                .to_owned();
-            let mentions = update
-                .get("mentions")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let text = update
-                .get("text")
-                .or_else(|| update.get("content"))
-                .and_then(extract_summary)
-                .unwrap_or_default();
-            let timestamp_ms = update
-                .get("timestampMs")
-                .or_else(|| update.get("timestamp_ms"))
-                .or_else(|| update.get("createdAt"))
-                .and_then(Value::as_u64)
-                .unwrap_or(now_ms);
-            if text.is_empty() || seq == 0 {
+        "swarm_board_message" | "session_message" | "session_message_chunk" => {
+            crate::normalize_agy::normalize_acp_v2_session_message(
+                params,
+                known_run_keys,
+                kind,
+                now_ms,
+            )
+        }
+        "agent_message_chunk" | "agent_thought_chunk" => {
+            let sid = params.session_id.trim();
+            if sid.is_empty() || !known_run_keys.contains(sid) {
                 return Vec::new();
             }
-            vec![AcpNormalizedEvent::SwarmBoardPost {
-                swarm_ref,
-                seq,
-                sender,
-                kind: msg_kind,
-                mentions,
-                text,
-                timestamp_ms,
+            let detail = update
+                .get("content")
+                .or_else(|| update.get("text"))
+                .and_then(extract_summary);
+            let Some(detail) = detail else {
+                return Vec::new();
+            };
+            vec![AcpNormalizedEvent::AgentRunStep {
+                run_key: sid.to_owned(),
+                step_id: format!("{kind}-{sid}-{now_ms}"),
+                kind: kind.to_owned(),
+                name: if kind == "agent_thought_chunk" {
+                    "thought".to_owned()
+                } else {
+                    "message".to_owned()
+                },
+                status: "streaming".to_owned(),
+                detail: Some(detail),
+                raw_payload: update.clone(),
             }]
         }
         "tool_call" | "tool_call_update" => {
@@ -512,6 +416,23 @@ pub fn normalize_session_update(
                 .cloned();
             let error = update.get("error").and_then(extract_summary);
 
+            // 0. Fold `agy` coordinator swarm tools (`swarm`, `post_message`, `read_board`,
+            //    `swarm_wait`) into canonical `SwarmUpsert` / `AgentRunUpsert` / `SwarmBoardPost`.
+            let agy_swarm_events = crate::normalize_agy::normalize_agy_swarm_tool_call(
+                ctx,
+                params,
+                &call_id,
+                raw_name,
+                &status_str,
+                &arguments,
+                output.as_ref(),
+                error.as_deref(),
+                now_ms,
+            );
+            if !agy_swarm_events.is_empty() {
+                return agy_swarm_events;
+            }
+
             // 1. Check whether this tool call itself spawns/updates a subagent.
             let is_subagent_kind = update
                 .get("kind")
@@ -522,7 +443,11 @@ pub fn normalize_session_update(
                 || is_subagent_kind
                 || (ctx.allow_tool_name_heuristics && raw_name.is_some_and(is_subagent_tool_name));
 
-            let parent_key = extract_parent_correlation(update, meta);
+            let parent_key = extract_parent_correlation(update, meta).or_else(|| {
+                let sid = params.session_id.trim();
+                (!sid.is_empty() && sid != call_id && known_run_keys.contains(sid))
+                    .then(|| sid.to_owned())
+            });
 
             if is_subagent_call {
                 let role = extract_str(

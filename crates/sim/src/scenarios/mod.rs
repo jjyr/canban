@@ -1,4 +1,5 @@
 pub mod acp_lifecycle_recovery;
+pub mod agy_swarm;
 pub mod bot_kanban_decoupling;
 pub mod bot_redesign_lifecycle;
 pub mod card_automation;
@@ -76,6 +77,7 @@ pub enum Scenario {
     UiHoverStability,
     UiPerfAsync,
     AcpLifecycleRecovery,
+    AgySwarm,
     McpPermissionAndSecurity,
     BotKanbanDecoupling,
     BotRedesignLifecycle,
@@ -114,6 +116,7 @@ impl Scenario {
         Scenario::UiHoverStability,
         Scenario::UiPerfAsync,
         Scenario::AcpLifecycleRecovery,
+        Scenario::AgySwarm,
         Scenario::McpPermissionAndSecurity,
         Scenario::BotKanbanDecoupling,
         Scenario::BotRedesignLifecycle,
@@ -152,6 +155,7 @@ impl Scenario {
             Scenario::UiHoverStability => "ui_hover_stability",
             Scenario::UiPerfAsync => "ui_perf_async",
             Scenario::AcpLifecycleRecovery => "acp_lifecycle_recovery",
+            Scenario::AgySwarm => "agy_swarm",
             Scenario::McpPermissionAndSecurity => "mcp_permission_and_security",
             Scenario::BotKanbanDecoupling => "bot_kanban_decoupling",
             Scenario::BotRedesignLifecycle => "bot_redesign_lifecycle",
@@ -198,6 +202,7 @@ impl Scenario {
             "acp_lifecycle_recovery" | "acp_lifecycle" | "acp" => {
                 Ok(Scenario::AcpLifecycleRecovery)
             }
+            "agy_swarm" | "agy" => Ok(Scenario::AgySwarm),
             "mcp_permission_and_security" | "mcp_security" | "mcp" => {
                 Ok(Scenario::McpPermissionAndSecurity)
             }
@@ -264,6 +269,7 @@ pub fn run_scenario(scenario: Scenario, seed: u64, ops: usize) -> Result<u64> {
         Scenario::UiHoverStability => ui_hover_stability::run(seed),
         Scenario::UiPerfAsync => ui_perf_async::run(seed),
         Scenario::AcpLifecycleRecovery => acp_lifecycle_recovery::run(seed),
+        Scenario::AgySwarm => agy_swarm::run(seed),
         Scenario::McpPermissionAndSecurity => mcp_permission_and_security::run(seed),
         Scenario::BotKanbanDecoupling => bot_kanban_decoupling::run(seed),
         Scenario::BotRedesignLifecycle => bot_redesign_lifecycle::run(seed),

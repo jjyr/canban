@@ -1326,6 +1326,19 @@ const CHANNEL_MULTIPLATFORM_AND_ACP_MODE_REQUIRED_COVERAGE: &[&str] = &[
     "acp.mode_and_reasoning_effort_verified",
 ];
 
+const AGY_SWARM_REQUIRED_COVERAGE: &[&str] = &[
+    "agy_swarm.pure_parsers_and_traversal_guards_verified",
+    "agy_swarm.wire_folding_and_coarse_invoke_verified",
+    "agy_swarm.roster_and_bounded_anchor_verified",
+    "agy_swarm.board_and_transcript_pagination_verified",
+    "agy_swarm.sidecar_torn_read_recovered",
+    "agy_swarm.crash_mid_swarm_and_board_catchup_verified",
+    "agy_swarm.acp_v2_forward_compat_verified",
+    "oracle.orchestration_inline_checked",
+    "oracle.orchestration_db_checked",
+    "oracle.post_bounce_recovery_checked",
+];
+
 fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
     match sc {
         Scenario::SchedulerCrossContention => SCHEDULER_CONTENTION_REQUIRED_COVERAGE,
@@ -1336,6 +1349,7 @@ fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
         ],
         Scenario::UiPerfAsync => UI_PERF_ASYNC_REQUIRED_COVERAGE,
         Scenario::AcpLifecycleRecovery => ACP_LIFECYCLE_REQUIRED_COVERAGE,
+        Scenario::AgySwarm => AGY_SWARM_REQUIRED_COVERAGE,
         Scenario::McpPermissionAndSecurity => MCP_SECURITY_REQUIRED_COVERAGE,
         Scenario::BotKanbanDecoupling => BOT_DECOUPLING_REQUIRED_COVERAGE,
         Scenario::BotRedesignLifecycle => BOT_REDESIGN_LIFECYCLE_REQUIRED_COVERAGE,

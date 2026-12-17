@@ -1,0 +1,1051 @@
+//! Named DST scenario: `agy_swarm`.
+//!
+//! Exercises the end-to-end Antigravity (`agy`) Swarm & ACP v2 protocol stack deterministically
+//! with zero host filesystem dependency:
+//! 1. Path-traversal rejection and pure real-format `agy` JSON/JSONL parsers (`swarm.json`,
+//!    `members.json`, `board.jsonl`, `plan.json`, `transcript.jsonl` + secret redaction).
+//! 2. Full `agy /swarm` lifecycle: coordinator wire tool folding (`swarm(title/add/kill/model)`,
+//!    `post_message`, `read_board`, `swarm_wait` + follow-up `tool_call_update` without `title`),
+//!    coarse `invoke_subagent` tier, `SimSwarmSource` 35-worker roster (`working`/`waiting`/
+//!    `stopped`/`killed`), `SwarmAnchor` bounded projection (`roster <= 32`,
+//!    `latest_board_preview <= 120`), incremental `swarm.board.list` pagination, and on-demand
+//!    `agent.run.transcript` pagination with redaction.
+//! 3. `acp.swarm.sidecar_torn_read`: torn trailing JSONL line skipped cleanly without advancing
+//!    `head_seq` and recovered on the next poll with zero duplicates and zero lost seqs.
+//! 4. `acp.swarm.crash_mid_swarm`: daemon bounce mid-swarm reconciles active runs/swarm cleanly
+//!    plus post-restart idempotent board catch-up by `seq` without resurrecting dead workers.
+//! 5. ACP v2 forward-compatibility: `subagent_update` (`childSessionId`, nested `parentRunId`,
+//!    nested child step) + `session_message` / `session_message_chunk` (both inter-session child
+//!    transcript items and swarm-scoped board posts).
+
+use std::{collections::BTreeMap, time::Duration};
+
+use anyhow::{Context, Result, ensure};
+use canban_bots::{
+    AgentRunOrigin, AgentRunRecord, AgentRunStatus, ChatContentPart, ChatMessage,
+    ChatMessageStatus, ChildTranscriptItem, MAX_INLINE_SWARM_ROSTER, MAX_SWARM_PREVIEW_CHARS,
+    SubagentVisibilityTier, SwarmBoardMessageRecord, SwarmStatus,
+};
+use canban_runtimes::{
+    AgySwarmObservationSource, SwarmObservationSource, parse_agy_board_jsonl, parse_agy_members,
+    parse_agy_plan_json, parse_agy_swarm_meta, parse_agy_transcript_jsonl,
+    validate_safe_session_id,
+};
+use canban_types::FailpointAction;
+use serde_json::{Value, json};
+
+use crate::{
+    acp_fake::SimAcpScriptedTurn,
+    oracle::InvariantOracle,
+    scenarios::finalize_digest,
+    swarm_fake::{FP_ACP_SWARM_CRASH_MID_SWARM, FP_ACP_SWARM_SIDECAR_TORN_READ},
+    world::{SimWorldConfig, run_with_world},
+};
+
+fn build_members_json(title: &str, all_terminal: bool) -> String {
+    let mut members = serde_json::Map::new();
+    members.insert(
+        "coordinator".to_owned(),
+        json!({
+            "conversation_id": "coord-conv-001",
+            "role": "coordinator",
+            "desired_state": if all_terminal { "STOPPED" } else { "RUNNING" },
+            "applied_model": "gemini-4-neon-high",
+            "model": "gemini-4-neon-high",
+            "workspace_mode": "inherit",
+            "phase": if all_terminal { "STOPPED" } else { "RUNNING" },
+            "wake_mode": "working",
+            "last_read_seq": 7,
+            "killed": false
+        }),
+    );
+    members.insert(
+        "worker-alpha".to_owned(),
+        json!({
+            "conversation_id": "worker-conv-alpha",
+            "role": "worker",
+            "desired_state": if all_terminal { "KILLED" } else { "RUNNING" },
+            "applied_model": "gemini-4-neon-high",
+            "model": "gemini-4-neon-high",
+            "workspace_mode": "share",
+            "phase": if all_terminal { "COMPLETED" } else { "RUNNING" },
+            "wake_mode": "working",
+            "last_read_seq": 5,
+            "killed": false
+        }),
+    );
+    members.insert(
+        "worker-beta".to_owned(),
+        json!({
+            "conversation_id": "worker-conv-beta",
+            "role": "worker",
+            "desired_state": if all_terminal { "STOPPED" } else { "RUNNING" },
+            "model": "gemini-4-hydrogen",
+            "workspace_mode": "branch",
+            "phase": if all_terminal { "STOPPED" } else { "RUNNING" },
+            "wake_mode": "mentions",
+            "last_read_seq": 4,
+            "killed": false
+        }),
+    );
+    members.insert(
+        "worker-gamma".to_owned(),
+        json!({
+            "conversation_id": "worker-conv-gamma",
+            "role": "worker",
+            "desired_state": "STOPPED",
+            "applied_model": "gemini-4-hydrogen",
+            "workspace_mode": "inherit",
+            "phase": "STOPPED",
+            "wake_mode": "all",
+            "last_read_seq": 3,
+            "killed": false
+        }),
+    );
+    members.insert(
+        "worker-delta".to_owned(),
+        json!({
+            "conversation_id": "worker-conv-delta",
+            "role": "worker",
+            "desired_state": "KILLED",
+            "applied_model": "gemini-4-neon-high",
+            "workspace_mode": "inherit",
+            "phase": "KILLED",
+            "wake_mode": "working",
+            "last_read_seq": 2,
+            "killed": true
+        }),
+    );
+    // Add 31 extra workers so total roster = 36 > MAX_INLINE_SWARM_ROSTER (32).
+    for idx in 1..=31 {
+        let name = format!("worker-extra-{idx:02}");
+        let conv = format!("worker-conv-extra-{idx:02}");
+        members.insert(
+            name,
+            json!({
+                "conversation_id": conv,
+                "role": "worker",
+                "desired_state": if all_terminal { "KILLED" } else { "RUNNING" },
+                "applied_model": "gemini-4-hydrogen",
+                "workspace_mode": "inherit",
+                "phase": if all_terminal { "KILLED" } else { "RUNNING" },
+                "wake_mode": "all",
+                "last_read_seq": 1,
+                "killed": all_terminal
+            }),
+        );
+    }
+    json!({
+        "title": title,
+        "members": Value::Object(members),
+    })
+    .to_string()
+}
+
+fn build_plan_json() -> String {
+    json!({
+        "goal": {
+            "title": "Ship agy swarm & ACP v2 pipeline",
+            "line": "Coordinate protocol workers and verify bounded projections."
+        },
+        "tasks": {
+            "worker-alpha": "Implement read-only agy swarm observation source",
+            "worker-beta": "Implement wire folding and ACP v2 normalization",
+            "worker-gamma": "Verify torn JSONL recovery",
+            "worker-delta": "Audit crash recovery invariants"
+        },
+        "threads": [
+            {
+                "id": "t-observer",
+                "title": "Read-only observer",
+                "goal": "Parse swarm.json, members.json, board.jsonl, plan.json",
+                "tasks": ["worker-alpha"]
+            },
+            {
+                "id": "t-wire",
+                "title": "Wire folding & ACP v2",
+                "goal": "Fold swarm tools and normalize ACP v2 frames",
+                "tasks": ["worker-beta"]
+            },
+            {
+                "id": "t-dst",
+                "title": "DST resilience",
+                "goal": "Torn read and mid-swarm crash verification",
+                "tasks": ["worker-gamma", "worker-delta"]
+            }
+        ]
+    })
+    .to_string()
+}
+
+fn build_initial_board_jsonl() -> String {
+    let long_seq5 = format!(
+        "@coordinator [done] Completed full protocol pass with detailed telemetry: {}",
+        "verified-bounded-preview-segment-".repeat(6)
+    );
+    let lines = [
+        json!({"seq":1,"agent":"coordinator","text":"@worker-alpha @worker-beta Kick off swarm","time":"2026-12-17 19:32:21","kind":"brief"}).to_string(),
+        json!({"seq":2,"agent":"worker-alpha","text":"Started reading swarm sidecar layout","time":"2026-12-17 19:33:05","kind":"post"}).to_string(),
+        json!({"seq":3,"agent":"worker-beta","text":"@worker-alpha Wire folding ready","time":"2026-12-17 19:34:10","kind":"post"}).to_string(),
+        json!({"seq":4,"agent":"worker-gamma","text":"Parked awaiting board update","time":"2026-12-17 19:35:00","kind":"post"}).to_string(),
+        json!({"seq":5,"agent":"worker-alpha","text":long_seq5,"time":"2026-12-17 19:36:12","kind":"post"}).to_string(),
+    ];
+    format!("{}\n", lines.join("\n"))
+}
+
+fn build_worker_transcript_jsonl() -> String {
+    let lines = [
+        json!({"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-17T11:32:21Z","content":"Assignment delivered for worker-alpha."}).to_string(),
+        json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-17T11:32:25Z","model":"gemini-4-neon-high","thinking":"Inspecting agy swarm layout","tool_calls":[{"name":"read_file","args":{"Path":"crates/runtimes/src/orchestration.rs"}},{"name":"read_board","args":{"since":1}}]}).to_string(),
+        json!({"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-17T11:32:30Z","exit_code":0,"content":"Checked auth header Bearer super_secret_token_99999999 and ghp_abcdefghijklmnopqrstuvwxyz123456 safely."}).to_string(),
+        json!({"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-17T11:32:35Z","exit_code":0,"content":"Implemented parse_agy_board_jsonl."}).to_string(),
+        json!({"step_index":4,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-17T11:32:40Z","exit_code":0,"content":"Verified pagination cursor bounds."}).to_string(),
+        json!({"step_index":5,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-17T11:32:45Z","exit_code":0,"content":"Posted completion summary to board."}).to_string(),
+        // Trailing torn line must be silently skipped by parse_agy_transcript_jsonl.
+        "{\"step_index\":6,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"content\":\"half-written".to_owned(),
+    ];
+    lines.join("\n")
+}
+
+fn verify_pure_agy_parsers_and_guards() -> Result<()> {
+    // 1. Path traversal validation rejects unsafe IDs.
+    for bad in [
+        "",
+        ".",
+        "..",
+        "../etc/passwd",
+        "foo/bar",
+        "foo\\bar",
+        "abc..def",
+        " leading",
+        "trailing ",
+        "bad:drive",
+        "null\0byte",
+    ] {
+        ensure!(
+            validate_safe_session_id(bad).is_err(),
+            "validate_safe_session_id must reject unsafe id: {bad:?}"
+        );
+    }
+    ensure!(validate_safe_session_id("b587eb16-46ad-4c45-b9e1-8afe6a89863d").is_ok());
+
+    // 2. Non-agy backend returns Ok(None) without touching filesystem; traversal returns Err.
+    let fs_source = AgySwarmObservationSource::with_app_data_root(std::path::PathBuf::from(
+        "/nonexistent-canban-dst-agy-root",
+    ));
+    ensure!(
+        fs_source
+            .observe_swarm("codex", "any-session", 0, 1_000)?
+            .is_none(),
+        "AgySwarmObservationSource must ignore non-agy backends"
+    );
+    ensure!(
+        fs_source
+            .observe_swarm("agy", "../escape", 0, 1_000)
+            .is_err(),
+        "AgySwarmObservationSource must reject path traversal in provider_session_id"
+    );
+    ensure!(
+        fs_source
+            .read_worker_transcript(
+                "agy",
+                "valid-session",
+                "../../secret",
+                None,
+                None,
+                10,
+                1_000
+            )
+            .is_err(),
+        "AgySwarmObservationSource must reject path traversal in worker_conversation_id"
+    );
+
+    // 3. Pure JSON/JSONL parsers on real-format fixtures.
+    let meta = parse_agy_swarm_meta(
+        r#"{"version":1,"backend":"local","swarm_id":"sw-pure-1","created_at":"2026-12-17T11:32:21Z"}"#,
+    )?;
+    ensure!(meta.swarm_id == "sw-pure-1" && meta.backend.as_deref() == Some("local"));
+
+    let members = parse_agy_members(&build_members_json("Pure Parser Check", false))?;
+    let by_name: BTreeMap<&str, AgentRunStatus> = members
+        .members
+        .iter()
+        .map(|m| (m.name.as_str(), m.status))
+        .collect();
+    ensure!(by_name.get("worker-alpha") == Some(&AgentRunStatus::Running));
+    ensure!(by_name.get("worker-beta") == Some(&AgentRunStatus::Waiting));
+    ensure!(by_name.get("worker-gamma") == Some(&AgentRunStatus::Stopped));
+    ensure!(by_name.get("worker-delta") == Some(&AgentRunStatus::Cancelled));
+
+    let plan = parse_agy_plan_json(&build_plan_json(), None)?;
+    ensure!(plan.goal_title.as_deref() == Some("Ship agy swarm & ACP v2 pipeline"));
+    ensure!(plan.steps.len() == 3);
+
+    let torn_board = format!(
+        "{}{{\"seq\":6,\"agent\":\"worker-alpha\",\"text\":\"half",
+        build_initial_board_jsonl()
+    );
+    let board_res = parse_agy_board_jsonl(&torn_board, 2, 10_000);
+    ensure!(board_res.torn_lines_skipped == 1);
+    ensure!(board_res.head_seq == 5);
+    let seqs: Vec<u64> = board_res.messages.iter().map(|m| m.seq).collect();
+    ensure!(
+        seqs == vec![3, 4, 5],
+        "unexpected incremental seqs: {seqs:?}"
+    );
+
+    let tx_page = parse_agy_transcript_jsonl(
+        "worker-conv-alpha",
+        &build_worker_transcript_jsonl(),
+        None,
+        None,
+        10,
+        10_000,
+    );
+    ensure!(tx_page.items.len() == 6 && !tx_page.has_more);
+    let redacted_text = tx_page.items[2].text.as_deref().unwrap_or("");
+    ensure!(
+        !redacted_text.contains("super_secret_token_99999999")
+            && !redacted_text.contains("ghp_abcdefghijklmnopqrstuvwxyz123456")
+            && redacted_text.contains("[REDACTED]"),
+        "expected secrets redacted in worker transcript, got: {redacted_text}"
+    );
+    Ok(())
+}
+
+pub fn run(seed: u64) -> Result<u64> {
+    verify_pure_agy_parsers_and_guards()?;
+
+    let mut cfg = SimWorldConfig::desktop_default(seed, "agy_swarm");
+    cfg.remote_hosts = vec![];
+
+    run_with_world(cfg, |world| {
+        let mut oracle = InvariantOracle::default();
+        let acp = world
+            .acp("local-server")
+            .context("local-server SimAcpTransport missing")?;
+        let swarm_source = world
+            .swarm_source("local-server")
+            .context("local-server SimSwarmSource missing")?;
+
+        world.hit("agy_swarm.pure_parsers_and_traversal_guards_verified");
+
+        // Create an explicit `agy` conversation thread so backend_kind == AcpBackendKind::Agy.
+        let conv = world.server_call(
+            "local-server",
+            "chat.thread.create",
+            json!({
+                "title": "Agy Swarm Coordinator",
+                "acp_agent": "agy",
+            }),
+        )?;
+        let thread_id = conv["thread"]["id"]
+            .as_str()
+            .context("chat.thread.create must return thread.id")?
+            .to_owned();
+
+        // ------------------------------------------------------------------
+        // Phase 1: Wire folding (`swarm`, `post_message`, `read_board`, `swarm_wait`)
+        //          + coarse `invoke_subagent` + real-format `SimSwarmSource` roster & pagination.
+        // ------------------------------------------------------------------
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-swarm-title",
+                    "title": "default_api:swarm",
+                    "status": "running",
+                    "rawInput": {
+                        "action": "title",
+                        "title": "Release Pipeline Swarm"
+                    }
+                }),
+                // Follow-up tool_call_update omitting `title` must still fold (no raw `"tool"` card).
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-swarm-title",
+                    "status": "completed",
+                    "rawOutput": { "ok": true }
+                }),
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-swarm-add",
+                    "title": "swarm",
+                    "status": "completed",
+                    "rawInput": {
+                        "action": "add",
+                        "name": "worker-alpha",
+                        "model": "gemini-4-neon-high",
+                        "workspace": "share",
+                        "brief": "Implement read-only agy swarm observation source"
+                    },
+                    "rawOutput": {
+                        "conversation_id": "worker-conv-alpha",
+                        "seq": 1
+                    }
+                }),
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-swarm-post",
+                    "title": "post_message",
+                    "status": "completed",
+                    "rawInput": {
+                        "text": "@worker-alpha Coordinate with @worker-beta"
+                    },
+                    "rawOutput": { "seq": 1 }
+                }),
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-swarm-read",
+                    "title": "read_board",
+                    "status": "completed",
+                    "rawInput": { "since": 0 },
+                    "rawOutput": {
+                        "messages": [
+                            { "seq": 1, "agent": "coordinator", "text": "@worker-alpha @worker-beta Kick off swarm", "kind": "brief" }
+                        ],
+                        "head": 1
+                    }
+                }),
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-swarm-wait",
+                    "title": "swarm_wait",
+                    "status": "running",
+                    "rawInput": { "since": 1 }
+                }),
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-swarm-wait",
+                    "status": "completed"
+                }),
+                // Standalone `invoke_subagent` on ACP v1 (no childSessionId) -> Coarse tier.
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-invoke-coarse",
+                    "title": "invoke_subagent",
+                    "status": "running",
+                    "rawInput": {
+                        "role": "verifier",
+                        "task": "Check release checklist"
+                    }
+                }),
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-invoke-coarse",
+                    "status": "completed",
+                    "rawOutput": { "summary": "Checklist verified" }
+                }),
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Swarm coordinator launched and synced." }
+                }),
+            ],
+            ..SimAcpScriptedTurn::default()
+        });
+
+        let send1 = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": thread_id,
+                "client_request_key": format!("agy-swarm-turn-1-{seed}"),
+                "text": "/swarm coordinate release pipeline",
+            }),
+        )?;
+        let aid1 = send1["assistant_message_id"]
+            .as_str()
+            .context("expected assistant_message_id for turn 1")?
+            .to_owned();
+
+        world.wait_until(10_000, |w| {
+            let srv = w.server("local-server").unwrap();
+            let list = srv.call(
+                "chat.messages.list",
+                json!({ "thread_id": thread_id, "limit": 50 }),
+            )?;
+            let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == aid1 && m.status == ChatMessageStatus::Completed))
+        })?;
+
+        let provider_sid_1 = {
+            let snap = world.server("local-server").unwrap().snapshot()?;
+            snap.acp_sessions
+                .iter()
+                .find(|s| s.thread_id == thread_id)
+                .and_then(|s| s.provider_session_id.clone())
+                .context("expected provider_session_id for agy thread")?
+        };
+
+        // Verify coordinator chat folded ALL swarm tools into 1 SwarmAnchor and 0 raw ToolCalls,
+        // and kept `invoke_subagent` at SubagentVisibilityTier::Coarse.
+        let msgs1: Vec<ChatMessage> = serde_json::from_value(
+            world.server_call(
+                "local-server",
+                "chat.messages.list",
+                json!({ "thread_id": thread_id, "limit": 50 }),
+            )?["messages"]
+                .clone(),
+        )?;
+        let assistant1 = msgs1
+            .iter()
+            .find(|m| m.id == aid1)
+            .context("assistant1 message missing")?;
+        let raw_tool_calls: Vec<&ChatContentPart> = assistant1
+            .parts
+            .iter()
+            .filter(|p| matches!(p, ChatContentPart::ToolCall { .. }))
+            .collect();
+        ensure!(
+            raw_tool_calls.is_empty(),
+            "agy swarm coordinator tools must fold cleanly without raw ToolCall parts, got: {raw_tool_calls:?}"
+        );
+        let swarm_anchors: Vec<&str> = assistant1
+            .parts
+            .iter()
+            .filter_map(|p| match p {
+                ChatContentPart::SwarmAnchor { swarm_id, .. } => Some(swarm_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        ensure!(
+            swarm_anchors.len() == 1,
+            "expected exactly 1 SwarmAnchor on coordinator message, got: {swarm_anchors:?}"
+        );
+        let swarm_id = swarm_anchors[0].to_owned();
+
+        let coarse_subagent = assistant1.parts.iter().find_map(|p| match p {
+            ChatContentPart::Subagent {
+                id,
+                visibility_tier,
+                status,
+                ..
+            } if id == "tc-invoke-coarse" => Some((*visibility_tier, status.clone())),
+            _ => None,
+        });
+        ensure!(
+            coarse_subagent == Some((SubagentVisibilityTier::Coarse, "completed".to_owned())),
+            "invoke_subagent on ACP v1 must stay Coarse/completed, got: {coarse_subagent:?}"
+        );
+        world.hit("agy_swarm.wire_folding_and_coarse_invoke_verified");
+
+        // Now populate real-format `agy` swarm JSON/JSONL files in `SimSwarmSource` (36 members > 32 cap).
+        let swarm_json = json!({
+            "version": 1,
+            "backend": "local",
+            "swarm_id": provider_sid_1,
+            "created_at": "2026-12-17T11:32:21Z"
+        })
+        .to_string();
+        swarm_source.set_agy_raw_files(
+            &provider_sid_1,
+            Some(swarm_json),
+            Some(build_members_json("Release Pipeline Swarm", false)),
+            Some(build_initial_board_jsonl()),
+            Some(build_plan_json()),
+        );
+        swarm_source.set_agy_raw_worker_transcript(
+            &provider_sid_1,
+            "worker-conv-alpha",
+            build_worker_transcript_jsonl(),
+        );
+
+        // `swarm.get` triggers `poll_swarm_observations` automatically and returns the live roster.
+        let swarm_get_1 = world.server_call(
+            "local-server",
+            "swarm.get",
+            json!({
+                "thread_id": thread_id,
+                "swarm_id": swarm_id,
+            }),
+        )?;
+        let roster_1: Vec<AgentRunRecord> = serde_json::from_value(swarm_get_1["roster"].clone())?;
+        ensure!(
+            roster_1.len() == 36,
+            "expected full 36-member roster in swarm.get, got {}",
+            roster_1.len()
+        );
+        ensure!(
+            swarm_get_1["board_head_seq"].as_u64() == Some(5),
+            "expected board_head_seq == 5 after sidecar poll, got: {swarm_get_1}"
+        );
+        let status_by_name: BTreeMap<&str, AgentRunStatus> = roster_1
+            .iter()
+            .filter_map(|r| r.roster_name.as_deref().map(|n| (n, r.status)))
+            .collect();
+        ensure!(status_by_name.get("worker-alpha") == Some(&AgentRunStatus::Running));
+        ensure!(status_by_name.get("worker-beta") == Some(&AgentRunStatus::Waiting));
+        ensure!(status_by_name.get("worker-gamma") == Some(&AgentRunStatus::Stopped));
+        ensure!(status_by_name.get("worker-delta") == Some(&AgentRunStatus::Cancelled));
+
+        let alpha_run_id = roster_1
+            .iter()
+            .find(|r| r.roster_name.as_deref() == Some("worker-alpha"))
+            .context("worker-alpha missing from roster")?
+            .id
+            .clone();
+
+        // Verify bounded `SwarmAnchor` inline projection (`roster <= 32`, `latest_board_preview <= 120`).
+        let msgs_after_poll: Vec<ChatMessage> = serde_json::from_value(
+            world.server_call(
+                "local-server",
+                "chat.messages.list",
+                json!({ "thread_id": thread_id, "limit": 50 }),
+            )?["messages"]
+                .clone(),
+        )?;
+        let anchor_msg = msgs_after_poll
+            .iter()
+            .find(|m| m.id == aid1)
+            .context("assistant1 missing after sidecar poll")?;
+        let anchor_checked = anchor_msg.parts.iter().find_map(|p| match p {
+            ChatContentPart::SwarmAnchor {
+                roster,
+                board_message_count,
+                latest_board_preview,
+                plan_progress,
+                ..
+            } => Some((
+                roster.len(),
+                *board_message_count,
+                latest_board_preview.clone(),
+                *plan_progress,
+            )),
+            _ => None,
+        });
+        let (roster_len, board_count, preview_opt, plan_progress) =
+            anchor_checked.context("SwarmAnchor missing on assistant1")?;
+        ensure!(
+            roster_len == MAX_INLINE_SWARM_ROSTER,
+            "SwarmAnchor inline roster must cap at {MAX_INLINE_SWARM_ROSTER}, got {roster_len}"
+        );
+        ensure!(
+            board_count == 5,
+            "expected board_message_count == 5, got {board_count}"
+        );
+        let preview = preview_opt.context("expected latest_board_preview on SwarmAnchor")?;
+        ensure!(
+            preview.seq == 5 && preview.text.chars().count() <= MAX_SWARM_PREVIEW_CHARS,
+            "latest_board_preview must be seq 5 and <= {MAX_SWARM_PREVIEW_CHARS} chars, got: {preview:?}"
+        );
+        ensure!(
+            plan_progress.is_some_and(|pp| pp.total == 3),
+            "expected plan_progress with 3 steps, got: {plan_progress:?}"
+        );
+        world.hit("agy_swarm.roster_and_bounded_anchor_verified");
+
+        // Incremental `swarm.board.list` pagination.
+        let board_p1 = world.server_call(
+            "local-server",
+            "swarm.board.list",
+            json!({
+                "thread_id": thread_id,
+                "swarm_id": swarm_id,
+                "after_seq": 1,
+                "limit": 2,
+            }),
+        )?;
+        let p1_msgs: Vec<SwarmBoardMessageRecord> =
+            serde_json::from_value(board_p1["messages"].clone())?;
+        let p1_seqs: Vec<u64> = p1_msgs.iter().map(|m| m.seq).collect();
+        ensure!(
+            p1_seqs == vec![2, 3] && board_p1["has_more"].as_bool() == Some(true),
+            "expected board page 1 seqs [2, 3] with has_more=true, got: {board_p1}"
+        );
+        let board_p2 = world.server_call(
+            "local-server",
+            "swarm.board.list",
+            json!({
+                "thread_id": thread_id,
+                "swarm_id": swarm_id,
+                "after_seq": 3,
+                "limit": 2,
+            }),
+        )?;
+        let p2_msgs: Vec<SwarmBoardMessageRecord> =
+            serde_json::from_value(board_p2["messages"].clone())?;
+        let p2_seqs: Vec<u64> = p2_msgs.iter().map(|m| m.seq).collect();
+        ensure!(
+            p2_seqs == vec![4, 5] && board_p2["has_more"].as_bool() == Some(false),
+            "expected board page 2 seqs [4, 5] with has_more=false, got: {board_p2}"
+        );
+
+        // On-demand worker transcript pagination (`agent.run.transcript`) + redaction.
+        let tx_p1 = world.server_call(
+            "local-server",
+            "agent.run.transcript",
+            json!({
+                "thread_id": thread_id,
+                "run_id": alpha_run_id,
+                "after_sequence": 0,
+                "limit": 3,
+            }),
+        )?;
+        let tx_items_1: Vec<ChildTranscriptItem> = serde_json::from_value(tx_p1["items"].clone())?;
+        ensure!(
+            tx_p1["source"].as_str() == Some("provider_live")
+                && tx_items_1.len() == 3
+                && tx_p1["has_more"].as_bool() == Some(true),
+            "expected provider_live transcript page 1 of 3 with has_more=true, got: {tx_p1}"
+        );
+        let step3_text = tx_items_1[2].text.as_deref().unwrap_or("");
+        ensure!(
+            !step3_text.contains("super_secret_token_99999999")
+                && step3_text.contains("[REDACTED]"),
+            "worker transcript RPC must redact secrets, got: {step3_text}"
+        );
+        let tx_p2 = world.server_call(
+            "local-server",
+            "agent.run.transcript",
+            json!({
+                "thread_id": thread_id,
+                "run_id": alpha_run_id,
+                "after_sequence": 3,
+                "limit": 10,
+            }),
+        )?;
+        let tx_items_2: Vec<ChildTranscriptItem> = serde_json::from_value(tx_p2["items"].clone())?;
+        ensure!(
+            tx_items_2.len() == 3 && tx_p2["has_more"].as_bool() == Some(false),
+            "expected transcript page 2 of 3 with has_more=false, got: {tx_p2}"
+        );
+        world.hit("agy_swarm.board_and_transcript_pagination_verified");
+        oracle.check_step_invariants(world)?;
+
+        // ------------------------------------------------------------------
+        // Phase 2: `acp.swarm.sidecar_torn_read` — torn trailing JSONL line
+        //          skipped on first poll and recovered on next poll with 0 duplicates / 0 lost seqs.
+        // ------------------------------------------------------------------
+        swarm_source.append_agy_raw_board_line(
+            &provider_sid_1,
+            &json!({"seq":6,"agent":"worker-beta","text":"Completed wire folding tests","time":"2026-12-17 19:37:00","kind":"post"}).to_string(),
+        );
+        swarm_source.append_agy_raw_board_line(
+            &provider_sid_1,
+            &json!({"seq":7,"agent":"worker-alpha","text":"Ready for final merge check","time":"2026-12-17 19:37:15","kind":"post"}).to_string(),
+        );
+
+        world.failpoints("local-server").arm(
+            FP_ACP_SWARM_SIDECAR_TORN_READ,
+            FailpointAction::FailOnce("tear trailing board.jsonl line 7 mid-JSON".into()),
+        );
+        let torn_page = world.server_call(
+            "local-server",
+            "swarm.board.list",
+            json!({
+                "thread_id": thread_id,
+                "swarm_id": swarm_id,
+                "after_seq": 5,
+                "limit": 20,
+            }),
+        )?;
+        let torn_msgs: Vec<SwarmBoardMessageRecord> =
+            serde_json::from_value(torn_page["messages"].clone())?;
+        let torn_seqs: Vec<u64> = torn_msgs.iter().map(|m| m.seq).collect();
+        ensure!(
+            torn_seqs == vec![6] && torn_page["head_seq"].as_u64() == Some(6),
+            "torn read must deliver complete line 6 and NOT advance past torn line 7, got: {torn_page}"
+        );
+
+        // Next poll after writer finishes flushing line 7 must recover seq 7 cleanly.
+        let recovered_page = world.server_call(
+            "local-server",
+            "swarm.board.list",
+            json!({
+                "thread_id": thread_id,
+                "swarm_id": swarm_id,
+                "after_seq": 6,
+                "limit": 20,
+            }),
+        )?;
+        let rec_msgs: Vec<SwarmBoardMessageRecord> =
+            serde_json::from_value(recovered_page["messages"].clone())?;
+        let rec_seqs: Vec<u64> = rec_msgs.iter().map(|m| m.seq).collect();
+        ensure!(
+            rec_seqs == vec![7] && recovered_page["head_seq"].as_u64() == Some(7),
+            "next poll after torn read must recover seq 7, got: {recovered_page}"
+        );
+
+        let full_board_7 = world.server_call(
+            "local-server",
+            "swarm.board.list",
+            json!({
+                "thread_id": thread_id,
+                "swarm_id": swarm_id,
+                "limit": 50,
+            }),
+        )?;
+        let full_7: Vec<SwarmBoardMessageRecord> =
+            serde_json::from_value(full_board_7["messages"].clone())?;
+        let full_7_seqs: Vec<u64> = full_7.iter().map(|m| m.seq).collect();
+        ensure!(
+            full_7_seqs == vec![1, 2, 3, 4, 5, 6, 7],
+            "expected contiguous board seqs 1..=7 with zero duplicates/gaps, got: {full_7_seqs:?}"
+        );
+        world.hit("agy_swarm.sidecar_torn_read_recovered");
+        oracle.check_step_invariants(world)?;
+
+        // ------------------------------------------------------------------
+        // Phase 3: `acp.swarm.crash_mid_swarm` — daemon bounce mid-swarm reconciles
+        //          active runs/swarm cleanly + post-restart idempotent board catch-up by seq.
+        // ------------------------------------------------------------------
+        world.failpoints("local-server").arm(
+            FP_ACP_SWARM_CRASH_MID_SWARM,
+            FailpointAction::FailOnce("simulate abrupt crash mid-swarm observation".into()),
+        );
+        let crash_poll_res = world
+            .server("local-server")
+            .unwrap()
+            .poll_swarm_observations(&thread_id);
+        ensure!(
+            crash_poll_res.is_err(),
+            "FP_ACP_SWARM_CRASH_MID_SWARM must fire during mid-swarm poll"
+        );
+
+        world.crash_server("local-server")?;
+        world.advance(Duration::from_millis(150))?;
+        world.bounce_server("local-server")?;
+
+        // Append seq 8 & 9 flushed across restart while members.json still has stale RUNNING entries.
+        swarm_source.append_agy_raw_board_line(
+            &provider_sid_1,
+            &json!({"seq":8,"agent":"worker-beta","text":"Flushed final diff before restart","time":"2026-12-17 19:38:00","kind":"post"}).to_string(),
+        );
+        swarm_source.append_agy_raw_board_line(
+            &provider_sid_1,
+            &json!({"seq":9,"agent":"coordinator","text":"Restart catch-up marker","time":"2026-12-17 19:38:10","kind":"post"}).to_string(),
+        );
+
+        // Post-restart board catch-up must ingest 8 & 9 idempotently AND NOT resurrect dead workers.
+        let post_crash_board = world.server_call(
+            "local-server",
+            "swarm.board.list",
+            json!({
+                "thread_id": thread_id,
+                "swarm_id": swarm_id,
+                "after_seq": 7,
+                "limit": 20,
+            }),
+        )?;
+        let pc_msgs: Vec<SwarmBoardMessageRecord> =
+            serde_json::from_value(post_crash_board["messages"].clone())?;
+        let pc_seqs: Vec<u64> = pc_msgs.iter().map(|m| m.seq).collect();
+        ensure!(
+            pc_seqs == vec![8, 9] && post_crash_board["head_seq"].as_u64() == Some(9),
+            "post-restart catch-up must deliver seqs [8, 9], got: {post_crash_board}"
+        );
+        // Re-reading the whole board must be 100% idempotent (0 duplicates).
+        let post_crash_all = world.server_call(
+            "local-server",
+            "swarm.board.list",
+            json!({
+                "thread_id": thread_id,
+                "swarm_id": swarm_id,
+                "limit": 50,
+            }),
+        )?;
+        let pc_all: Vec<SwarmBoardMessageRecord> =
+            serde_json::from_value(post_crash_all["messages"].clone())?;
+        let pc_all_seqs: Vec<u64> = pc_all.iter().map(|m| m.seq).collect();
+        ensure!(
+            pc_all_seqs == vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
+            "post-restart board must have exact seqs 1..=9 with zero duplicates, got: {pc_all_seqs:?}"
+        );
+
+        let post_crash_swarm = world.server_call(
+            "local-server",
+            "swarm.get",
+            json!({
+                "thread_id": thread_id,
+                "swarm_id": swarm_id,
+            }),
+        )?;
+        let pc_roster: Vec<AgentRunRecord> =
+            serde_json::from_value(post_crash_swarm["roster"].clone())?;
+        ensure!(
+            pc_roster.iter().all(|r| !r.status.is_active()),
+            "no swarm worker may remain active on a dead session after crash reconciliation"
+        );
+        let pc_swarm_status: SwarmStatus =
+            serde_json::from_value(post_crash_swarm["swarm"]["status"].clone())?;
+        ensure!(
+            pc_swarm_status == SwarmStatus::Cancelled,
+            "swarm status must reconcile to Cancelled on crash, got: {pc_swarm_status:?}"
+        );
+        world.hit("agy_swarm.crash_mid_swarm_and_board_catchup_verified");
+        oracle.check_step_invariants(world)?;
+
+        // ------------------------------------------------------------------
+        // Phase 4: ACP v2 `subagent_update` + `session_message` / `session_message_chunk`
+        //          forward-compatibility path + clean terminal settlement.
+        // ------------------------------------------------------------------
+        swarm_source.set_agy_raw_members(
+            &provider_sid_1,
+            build_members_json("Release Pipeline Swarm", true),
+        );
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![
+                // Coarse `invoke_subagent` parent run at depth 1.
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-v2-parent",
+                    "title": "invoke_subagent",
+                    "status": "running",
+                    "rawInput": {
+                        "role": "lead-reviewer",
+                        "task": "Coordinate ACP v2 review"
+                    }
+                }),
+                // ACP v2 `subagent_update` nested under `tc-v2-parent` with `childSessionId` + nested step.
+                json!({
+                    "sessionUpdate": "subagent_update",
+                    "childSessionId": "v2-child-session-1",
+                    "parentRunId": "tc-v2-parent",
+                    "role": "security-auditor",
+                    "model": "gemini-4-neon-high",
+                    "status": "running",
+                    "task": "Inspect ACP v2 frame normalization",
+                    "update": {
+                        "toolCallId": "v2-step-read-1",
+                        "kind": "read",
+                        "title": "read_file",
+                        "status": "completed",
+                        "detail": "crates/acp/src/normalize_agy.rs"
+                    }
+                }),
+                // ACP v2 `session_message_chunk` and `session_message` routed to child transcript.
+                json!({
+                    "sessionUpdate": "session_message_chunk",
+                    "messageId": "v2-msg-chunk-1",
+                    "fromSessionId": "v2-child-session-1",
+                    "content": { "type": "text", "text": "Auditing ACP v2 session messages..." }
+                }),
+                json!({
+                    "sessionUpdate": "session_message",
+                    "messageId": "v2-msg-final-1",
+                    "fromSessionId": "v2-child-session-1",
+                    "content": "ACP v2 child transcript audit complete."
+                }),
+                // ACP v2 `session_message` scoped to swarm -> board seq 10.
+                json!({
+                    "sessionUpdate": "session_message",
+                    "swarmId": provider_sid_1,
+                    "seq": 10,
+                    "fromSessionId": "v2-child-session-1",
+                    "content": "@coordinator ACP v2 session_message landed on swarm board."
+                }),
+                // Complete child and parent cleanly.
+                json!({
+                    "sessionUpdate": "subagent_update",
+                    "childSessionId": "v2-child-session-1",
+                    "parentRunId": "tc-v2-parent",
+                    "status": "completed",
+                    "summary": "ACP v2 audit passed"
+                }),
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-v2-parent",
+                    "status": "completed",
+                    "rawOutput": { "summary": "Lead review complete" }
+                }),
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "ACP v2 verification complete." }
+                }),
+            ],
+            ..SimAcpScriptedTurn::default()
+        });
+
+        let send2 = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": thread_id,
+                "client_request_key": format!("agy-swarm-turn-2-v2-{seed}"),
+                "text": "Run ACP v2 forward-compat subagent check",
+            }),
+        )?;
+        let aid2 = send2["assistant_message_id"]
+            .as_str()
+            .context("expected assistant_message_id for turn 2")?
+            .to_owned();
+
+        world.wait_until(10_000, |w| {
+            let srv = w.server("local-server").unwrap();
+            let list = srv.call(
+                "chat.messages.list",
+                json!({ "thread_id": thread_id, "limit": 50 }),
+            )?;
+            let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == aid2 && m.status == ChatMessageStatus::Completed))
+        })?;
+
+        let runs_v2_val = world.server_call(
+            "local-server",
+            "agent.runs.list",
+            json!({
+                "thread_id": thread_id,
+                "message_id": aid2,
+                "include_nested": true,
+            }),
+        )?;
+        let runs_v2: Vec<AgentRunRecord> = serde_json::from_value(runs_v2_val["runs"].clone())?;
+        let child_v2 = runs_v2
+            .iter()
+            .find(|r| r.provider_session_id.as_deref() == Some("v2-child-session-1"))
+            .context("ACP v2 child run missing from agent.runs.list")?;
+        ensure!(
+            child_v2.origin == AgentRunOrigin::AcpV2Subagent
+                && child_v2.visibility_tier == SubagentVisibilityTier::FullTranscript
+                && child_v2.depth == 2
+                && child_v2.status == AgentRunStatus::Completed,
+            "unexpected ACP v2 child run state: {child_v2:?}"
+        );
+
+        let child_v2_tx = world.server_call(
+            "local-server",
+            "agent.run.transcript",
+            json!({
+                "thread_id": thread_id,
+                "run_id": child_v2.id,
+                "limit": 20,
+            }),
+        )?;
+        let child_v2_items: Vec<ChildTranscriptItem> =
+            serde_json::from_value(child_v2_tx["items"].clone())?;
+        ensure!(
+            child_v2_items.len() >= 3
+                && child_v2_items
+                    .iter()
+                    .any(|i| i.kind == "session_message_chunk")
+                && child_v2_items.iter().any(|i| i.kind == "session_message"),
+            "expected nested step + session_message_chunk + session_message in v2 transcript, got: {child_v2_items:?}"
+        );
+
+        let board_v2 = world.server_call(
+            "local-server",
+            "swarm.board.list",
+            json!({
+                "thread_id": thread_id,
+                "swarm_id": swarm_id,
+                "after_seq": 9,
+                "limit": 10,
+            }),
+        )?;
+        let v2_board_msgs: Vec<SwarmBoardMessageRecord> =
+            serde_json::from_value(board_v2["messages"].clone())?;
+        ensure!(
+            v2_board_msgs.len() == 1 && v2_board_msgs[0].seq == 10,
+            "expected ACP v2 session_message board post seq 10, got: {board_v2}"
+        );
+        world.hit("agy_swarm.acp_v2_forward_compat_verified");
+
+        oracle.check_step_invariants(world)?;
+        oracle.check_quiescent_invariants(world)?;
+        Ok(finalize_digest(world))
+    })
+}

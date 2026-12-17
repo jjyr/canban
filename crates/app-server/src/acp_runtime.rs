@@ -424,6 +424,7 @@ pub struct AcpRuntime {
     workflow_hooks: Mutex<BTreeMap<String, WorkflowTurnHook>>,
     merge_batch_hooks: Mutex<BTreeMap<String, MergeBatchTurnHook>>,
     active_turns: Mutex<BTreeMap<String, ActiveTurnContext>>,
+    folded_swarm_tool_calls: Mutex<BTreeMap<String, BTreeMap<String, String>>>,
 }
 
 impl AcpRuntime {
@@ -444,6 +445,7 @@ impl AcpRuntime {
             workflow_hooks: Mutex::new(BTreeMap::new()),
             merge_batch_hooks: Mutex::new(BTreeMap::new()),
             active_turns: Mutex::new(BTreeMap::new()),
+            folded_swarm_tool_calls: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -3686,6 +3688,9 @@ impl AppServer {
                     _ => (ChatMessageStatus::Completed, AcpSessionState::Idle),
                 };
                 if msg_status == ChatMessageStatus::Completed {
+                    if backend_kind == AcpBackendKind::Agy {
+                        let _ = self.poll_swarm_observations(&thread.id);
+                    }
                     self.attach_observed_git_changes_to_message(
                         &thread.id,
                         &assistant_msg_id,
@@ -3778,7 +3783,32 @@ impl AppServer {
         update_params: &canban_acp::AcpSessionUpdateParams,
     ) {
         let now_ms = self.now_ms();
-        let norm_ctx = canban_acp::NormalizeContext::for_backend(backend_kind);
+        let folded_map = if backend_kind == AcpBackendKind::Agy {
+            let mut guard = self.acp_runtime.folded_swarm_tool_calls.lock().unwrap();
+            let entry = guard.entry(msg_id.to_owned()).or_default();
+            if let Some(call_id) = update_params
+                .update
+                .get("toolCallId")
+                .or_else(|| update_params.update.get("tool_call_id"))
+                .or_else(|| update_params.update.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && let Some(raw_name) = update_params
+                    .update
+                    .get("title")
+                    .or_else(|| update_params.update.get("name"))
+                    .and_then(Value::as_str)
+                && let Some(canon) = canban_acp::canonical_agy_swarm_tool_name(raw_name)
+            {
+                entry.insert(call_id.to_owned(), canon.to_owned());
+            }
+            entry.clone()
+        } else {
+            BTreeMap::new()
+        };
+        let norm_ctx = canban_acp::NormalizeContext::for_backend(backend_kind)
+            .with_folded_tool_names(folded_map);
         let mut next_id = || self.next_id();
 
         let (patch_opt, full_msg_opt, orch_res) = {
@@ -3851,6 +3881,7 @@ impl AppServer {
         if let Some(res) = orch_res
             && (res.touched_swarm_id.is_some() || res.touched_run_id.is_some())
         {
+            let touched_swarm = res.touched_swarm_id.is_some();
             self.emit_orchestration_delta(
                 thread_id,
                 res.touched_swarm_id,
@@ -3858,6 +3889,9 @@ impl AppServer {
                 res.board_head_seq,
             );
             self.emit("chat", None);
+            if touched_swarm {
+                let _ = self.poll_swarm_observations(thread_id);
+            }
         }
     }
 
@@ -4268,6 +4302,11 @@ impl AppServer {
         last_error: Option<String>,
     ) {
         let now_ms = self.now_ms();
+        self.acp_runtime
+            .folded_swarm_tool_calls
+            .lock()
+            .unwrap()
+            .remove(msg_id);
         let last_error_for_hook = last_error.clone();
         let (final_msg, orch_reconciled, orch_updated_msgs) = {
             let mut store = self.store.lock().unwrap();

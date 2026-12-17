@@ -4,6 +4,14 @@ pub use acp::{
     AcpBackendKind, AcpRuntimeConfig, acp_args_for_backend, acp_backend_for_catalog_id,
     acp_backend_for_runtime, acp_binary_for_backend, resolve_acp_runtime_config,
 };
+pub mod agy_swarm;
+pub use agy_swarm::{
+    AgyBoardParseResult, AgyMemberRaw, AgyMembersParseResult, AgyPlanParseResult, AgySwarmMeta,
+    AgySwarmObservationSource, is_agy_backend, map_agy_member_status, parse_agy_board_jsonl,
+    parse_agy_members, parse_agy_plan_json, parse_agy_swarm_meta,
+    parse_agy_swarm_snapshot_from_files, parse_agy_transcript_jsonl, redact_transcript_text,
+    validate_safe_session_id,
+};
 pub mod orchestration;
 pub use orchestration::{
     InteractiveControlCaps, NoopSwarmObservationSource, ObservedSwarmBoardMessage,

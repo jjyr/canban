@@ -12,6 +12,14 @@ pub(super) fn uuid_session_id() -> String {
     canban_types::uuid_v4()
 }
 
+/// Returns the production default read-only [`canban_runtimes::SwarmObservationSource`]
+/// (`AgySwarmObservationSource`). DST (`crates/sim`) injects `SimSwarmSource` via
+/// `ServerRuntimeEnv::swarm_observation_source` so simulations have zero host filesystem access.
+pub(crate) fn default_swarm_observation_source() -> Arc<dyn canban_runtimes::SwarmObservationSource>
+{
+    Arc::new(canban_runtimes::AgySwarmObservationSource::new())
+}
+
 impl AppServer {
     pub fn start(self: &Arc<Self>) -> Result<Running> {
         self.start_with_listen(None)
@@ -1994,6 +2002,7 @@ impl AppServer {
         })?;
         let _ = self.pump_workflow_bot_outputs();
         let _ = self.pump_pending_action_timeouts();
+        let _ = self.poll_active_swarm_observations();
         if events_changed || self.delivery_wake.lock().unwrap().is_none() {
             self.request_deliveries();
             self.request_scripts();

@@ -1134,7 +1134,9 @@ impl SimWorld {
                 Arc::clone(&failpoints),
             ));
             let channel_transport = Arc::new(SimChannelTransport::new());
-            let swarm_source = Arc::new(crate::swarm_fake::SimSwarmSource::new());
+            let swarm_source = Arc::new(crate::swarm_fake::SimSwarmSource::with_failpoints(
+                Arc::clone(&failpoints),
+            ));
             let web_push = Arc::new(SimWebPushTransport::new());
             let h_herdr = herdr.clone();
             let h_acp = Arc::clone(&acp);
@@ -1970,6 +1972,11 @@ impl SimWorld {
     pub fn acp(&self, name: &str) -> Option<Arc<SimAcpTransport>> {
         let key = self.resolve_server_name(name);
         self.servers.get(key).map(|s| Arc::clone(&s.acp))
+    }
+
+    pub fn swarm_source(&self, name: &str) -> Option<Arc<crate::swarm_fake::SimSwarmSource>> {
+        let key = self.resolve_server_name(name);
+        self.servers.get(key).map(|s| Arc::clone(&s.swarm_source))
     }
 
     pub fn channel_transport(&self, name: &str) -> Option<Arc<SimChannelTransport>> {

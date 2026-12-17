@@ -438,11 +438,23 @@ pub(crate) fn apply_normalized_events_in_tx(
                     None
                 };
 
-                let existing = db.get_agent_run_by_message_key(&msg.id, &key)?.or_else(|| {
-                    db.find_agent_run_by_correlation(thread_id, Some(&msg.id), &key)
+                let existing = if let Some(ref sw) = swarm {
+                    db.find_agent_run_by_correlation(thread_id, None, &key)
                         .ok()
                         .flatten()
-                });
+                        .filter(|r| r.swarm_id.as_deref() == Some(sw.id.as_str()))
+                        .or_else(|| {
+                            db.get_agent_run_by_message_key(&msg.id, &key)
+                                .ok()
+                                .flatten()
+                        })
+                } else {
+                    db.get_agent_run_by_message_key(&msg.id, &key)?.or_else(|| {
+                        db.find_agent_run_by_correlation(thread_id, Some(&msg.id), &key)
+                            .ok()
+                            .flatten()
+                    })
+                };
 
                 let candidate_run_id = existing.as_ref().map(|ex| ex.id.as_str()).unwrap_or("");
                 let (validated_parent_id, computed_depth) = if let Some(ref parent) = parent_run {
@@ -766,6 +778,42 @@ pub(crate) fn clear_permission_from_agent_run_in_tx(
 }
 
 impl AppServer {
+    /// Polls all threads with active ACP sessions or active swarm groups on server ticks.
+    pub(crate) fn poll_active_swarm_observations(&self) -> Result<usize> {
+        let thread_ids: std::collections::BTreeSet<String> = {
+            let store = self.store.lock().unwrap();
+            let db = store.db();
+            let mut tids = std::collections::BTreeSet::new();
+            for sess in db.list_acp_sessions(200)? {
+                if sess.state.is_active()
+                    && sess
+                        .provider_session_id
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                {
+                    tids.insert(sess.thread_id);
+                }
+            }
+            for thread in db.list_chat_threads(false)? {
+                if db
+                    .list_swarm_groups_for_thread(&thread.id)?
+                    .iter()
+                    .any(|g| g.status.is_active())
+                {
+                    tids.insert(thread.id);
+                }
+            }
+            tids
+        };
+        let mut total = 0usize;
+        for tid in thread_ids {
+            if let Ok(n) = self.poll_swarm_observations(&tid) {
+                total = total.saturating_add(n);
+            }
+        }
+        Ok(total)
+    }
+
     /// Polls the configured read-only [`canban_runtimes::SwarmObservationSource`] for `thread_id`,
     /// reconciling swarm roster, plan steps, and incremental board messages into SQLite and
     /// refreshing the inline `ChatContentPart::SwarmAnchor`.
@@ -806,15 +854,33 @@ impl AppServer {
             return Ok(0);
         };
 
+        let has_live_session = self.acp_runtime.live_session_handle(thread_id).is_some();
+        let session_dead = matches!(
+            sess.state,
+            canban_bots::AcpSessionState::Interrupted
+                | canban_bots::AcpSessionState::Failed
+                | canban_bots::AcpSessionState::Closed
+        ) || (!sess.state.is_active() && !has_live_session);
+        let effective_swarm_status = if session_dead && observed.status.is_active() {
+            SwarmStatus::Cancelled
+        } else {
+            observed.status
+        };
+
         let mut events = Vec::new();
         events.push(AcpNormalizedEvent::SwarmUpsert {
             swarm_ref: observed.swarm_ref.clone(),
             title: (!observed.title.trim().is_empty()).then(|| observed.title.clone()),
-            status: observed.status,
+            status: effective_swarm_status,
             plan_steps: observed.plan_steps.clone(),
         });
         for member in &observed.members {
             let key = format!("{}:{}", observed.swarm_ref, member.name);
+            let effective_member_status = if session_dead && member.status.is_active() {
+                AgentRunStatus::Stopped
+            } else {
+                member.status
+            };
             events.push(AcpNormalizedEvent::AgentRunUpsert {
                 key,
                 parent_key: None,
@@ -823,7 +889,7 @@ impl AppServer {
                 role: member.role.clone().or_else(|| Some(member.name.clone())),
                 roster_name: Some(member.name.clone()),
                 model: member.model.clone(),
-                status: member.status,
+                status: effective_member_status,
                 task: member.task.clone(),
                 latest_activity: member.latest_activity.clone(),
                 summary: None,
@@ -851,15 +917,24 @@ impl AppServer {
         }
 
         let count = events.len();
+        let observed_swarm_ref = observed.swarm_ref.clone();
         let mut next_id = || self.next_id();
         let (updated_msg, apply_res) = self.store.lock().unwrap().write_topic("chat", |db| {
-            let recent = db.list_recent_chat_messages(thread_id, 20)?;
-            let Some(mut target_msg) = recent
-                .into_iter()
-                .rev()
-                .find(|m| m.sender_kind != canban_bots::ChatSenderKind::User)
-            else {
-                return Ok((None, OrchestrationApplyResult::default()));
+            let existing_anchor_msg = db
+                .get_swarm_group_by_ref(thread_id, &observed_swarm_ref)?
+                .and_then(|sw| db.get_chat_message(&sw.message_id).ok().flatten());
+            let mut target_msg = if let Some(anchor_msg) = existing_anchor_msg {
+                anchor_msg
+            } else {
+                let recent = db.list_recent_chat_messages(thread_id, 20)?;
+                let Some(m) = recent
+                    .into_iter()
+                    .rev()
+                    .find(|m| m.sender_kind != canban_bots::ChatSenderKind::User)
+                else {
+                    return Ok((None, OrchestrationApplyResult::default()));
+                };
+                m
             };
             let res = apply_normalized_events_in_tx(
                 db,
@@ -1070,6 +1145,9 @@ impl AppServer {
             .filter(|s| !s.is_empty())
             .context("swarm_id is required")?;
 
+        // Refresh sidecar swarm roster/plan/board on demand (ignoring transient torn reads).
+        let _ = self.poll_swarm_observations(thread_id);
+
         let (swarm, roster) = {
             let store = self.store.lock().unwrap();
             let db = store.db();
@@ -1112,6 +1190,9 @@ impl AppServer {
             .map(|n| n as usize)
             .unwrap_or(50)
             .clamp(1, 200);
+
+        // Refresh incremental board tail from sidecar on demand (ignoring transient torn reads).
+        let _ = self.poll_swarm_observations(thread_id);
 
         let (messages, head_seq, has_more) = {
             let store = self.store.lock().unwrap();

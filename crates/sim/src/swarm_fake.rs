@@ -1,13 +1,14 @@
 //! Deterministic in-memory [`SwarmObservationSource`] for DST (`SimSwarmSource`).
 //!
 //! Zero OS filesystem I/O, zero wall-clock reads (strictly honors `now_ms`), with
-//! deterministic fault controls (delayed visibility, torn JSONL read simulation, and
-//! out-of-order board delivery) ready for Stage 2 & Stage 3 DST scenarios.
+//! deterministic fault controls (scoped failpoints `acp.swarm.sidecar_torn_read` and
+//! `acp.swarm.crash_mid_swarm`, delayed visibility, and real-format `agy` JSON/JSONL fixture
+//! parsing through `canban_runtimes::agy_swarm`).
 
 use std::{
     collections::BTreeMap,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -15,30 +16,90 @@ use std::{
 use anyhow::{Result, bail};
 use canban_runtimes::{
     ObservedSwarmBoardMessage, ObservedSwarmMember, ObservedSwarmSnapshot,
-    ObservedWorkerTranscriptPage, SwarmObservationSource,
+    ObservedWorkerTranscriptPage, SwarmObservationSource, is_agy_backend,
+    parse_agy_swarm_snapshot_from_files, parse_agy_transcript_jsonl,
 };
-use canban_types::{ChildTranscriptItem, SwarmPlanStep, SwarmStatus};
+use canban_types::{ChildTranscriptItem, Failpoints, SwarmPlanStep, SwarmStatus};
+
+/// Scoped failpoint: simulate a torn trailing JSONL line on swarm sidecar reads.
+///
+/// When raw `agy` files are configured, truncates the final line of `board.jsonl` mid-JSON before
+/// feeding it to the production `parse_agy_board_jsonl` parser so recovery on the next poll is
+/// verified end-to-end with zero duplicates and zero lost sequences.
+pub const FP_ACP_SWARM_SIDECAR_TORN_READ: &str = "acp.swarm.sidecar_torn_read";
+
+/// Scoped failpoint: inject a mid-swarm observation failure simulating daemon/sidecar crash.
+pub const FP_ACP_SWARM_CRASH_MID_SWARM: &str = "acp.swarm.crash_mid_swarm";
+
+#[derive(Clone, Debug, Default)]
+struct AgyRawSwarmFixture {
+    swarm_json: Option<String>,
+    members_json: Option<String>,
+    board_jsonl: Option<String>,
+    plan_json: Option<String>,
+    raw_worker_transcripts: BTreeMap<String, String>,
+}
 
 #[derive(Clone, Debug, Default)]
 struct SimSwarmRecord {
     snapshot: ObservedSwarmSnapshot,
     worker_transcripts: BTreeMap<String, Vec<ChildTranscriptItem>>,
+    agy_raw: Option<AgyRawSwarmFixture>,
     visible_after_ms: u64,
     torn_read_remaining: u32,
 }
 
+fn tear_last_non_empty_jsonl_line(raw: &str) -> String {
+    let lines: Vec<&str> = raw.lines().collect();
+    let Some(last_idx) = lines.iter().rposition(|l| !l.trim().is_empty()) else {
+        return raw.to_owned();
+    };
+    let mut out = String::with_capacity(raw.len());
+    for (idx, line) in lines.iter().enumerate() {
+        if idx == last_idx {
+            // Truncate halfway through the JSON object so it is guaranteed incomplete JSON.
+            let half = (line.len() / 2).clamp(1, line.len().saturating_sub(1));
+            let mut cut = half;
+            while cut > 0 && !line.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.push_str(&line[..cut]);
+            break;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 /// Deterministic, thread-safe in-memory [`SwarmObservationSource`] injected into simulated
 /// [`canban_app_server::AppServer`] hosts.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SimSwarmSource {
     swarms: Mutex<BTreeMap<(String, String), SimSwarmRecord>>,
+    failpoints: Arc<Failpoints>,
     observe_calls: AtomicU64,
     transcript_calls: AtomicU64,
 }
 
+impl Default for SimSwarmSource {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SimSwarmSource {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_failpoints(Failpoints::shared())
+    }
+
+    pub fn with_failpoints(failpoints: Arc<Failpoints>) -> Self {
+        Self {
+            swarms: Mutex::new(BTreeMap::new()),
+            failpoints,
+            observe_calls: AtomicU64::new(0),
+            transcript_calls: AtomicU64::new(0),
+        }
     }
 
     pub fn observe_call_count(&self) -> u64 {
@@ -47,6 +108,76 @@ impl SimSwarmSource {
 
     pub fn transcript_call_count(&self) -> u64 {
         self.transcript_calls.load(Ordering::SeqCst)
+    }
+
+    /// Seeds or replaces real-format `agy` swarm JSON/JSONL buffers (`swarm.json`, `members.json`,
+    /// `board.jsonl`, `plan.json`) parsed via `canban_runtimes::agy_swarm` on every poll.
+    pub fn set_agy_raw_files(
+        &self,
+        provider_session_id: &str,
+        swarm_json: Option<String>,
+        members_json: Option<String>,
+        board_jsonl: Option<String>,
+        plan_json: Option<String>,
+    ) {
+        let mut map = self.swarms.lock().unwrap();
+        let entry = map
+            .entry(("agy".to_owned(), provider_session_id.to_owned()))
+            .or_default();
+        let raw = entry
+            .agy_raw
+            .get_or_insert_with(AgyRawSwarmFixture::default);
+        raw.swarm_json = swarm_json;
+        raw.members_json = members_json;
+        raw.board_jsonl = board_jsonl;
+        raw.plan_json = plan_json;
+    }
+
+    /// Updates only `members.json` inside an existing raw `agy` fixture.
+    pub fn set_agy_raw_members(&self, provider_session_id: &str, members_json: String) {
+        let mut map = self.swarms.lock().unwrap();
+        let entry = map
+            .entry(("agy".to_owned(), provider_session_id.to_owned()))
+            .or_default();
+        let raw = entry
+            .agy_raw
+            .get_or_insert_with(AgyRawSwarmFixture::default);
+        raw.members_json = Some(members_json);
+    }
+
+    /// Appends a single JSONL line to `board.jsonl` inside a raw `agy` fixture.
+    pub fn append_agy_raw_board_line(&self, provider_session_id: &str, line: &str) {
+        let mut map = self.swarms.lock().unwrap();
+        let entry = map
+            .entry(("agy".to_owned(), provider_session_id.to_owned()))
+            .or_default();
+        let raw = entry
+            .agy_raw
+            .get_or_insert_with(AgyRawSwarmFixture::default);
+        let buf = raw.board_jsonl.get_or_insert_with(String::new);
+        if !buf.is_empty() && !buf.ends_with('\n') {
+            buf.push('\n');
+        }
+        buf.push_str(line);
+        buf.push('\n');
+    }
+
+    /// Sets raw real-format `agy` worker `transcript.jsonl` content for `child_session_id`.
+    pub fn set_agy_raw_worker_transcript(
+        &self,
+        provider_session_id: &str,
+        child_session_id: &str,
+        transcript_jsonl: String,
+    ) {
+        let mut map = self.swarms.lock().unwrap();
+        let entry = map
+            .entry(("agy".to_owned(), provider_session_id.to_owned()))
+            .or_default();
+        let raw = entry
+            .agy_raw
+            .get_or_insert_with(AgyRawSwarmFixture::default);
+        raw.raw_worker_transcripts
+            .insert(child_session_id.to_owned(), transcript_jsonl);
     }
 
     /// Seeds or replaces the observed swarm metadata for `(backend_kind, provider_session_id)`.
@@ -168,9 +299,18 @@ impl SwarmObservationSource for SimSwarmSource {
         now_ms: u64,
     ) -> Result<Option<ObservedSwarmSnapshot>> {
         self.observe_calls.fetch_add(1, Ordering::SeqCst);
+
+        if let Err(reason) = self.failpoints.check(FP_ACP_SWARM_CRASH_MID_SWARM) {
+            bail!("failpoint {FP_ACP_SWARM_CRASH_MID_SWARM}: {reason}");
+        }
+
         let mut map = self.swarms.lock().unwrap();
-        let Some(entry) = map.get_mut(&(backend_kind.to_owned(), provider_session_id.to_owned()))
-        else {
+        let key = if is_agy_backend(backend_kind) {
+            ("agy".to_owned(), provider_session_id.to_owned())
+        } else {
+            (backend_kind.to_owned(), provider_session_id.to_owned())
+        };
+        let Some(entry) = map.get_mut(&key) else {
             return Ok(None);
         };
         if now_ms < entry.visible_after_ms {
@@ -180,10 +320,45 @@ impl SwarmObservationSource for SimSwarmSource {
             entry.torn_read_remaining -= 1;
             bail!("simulated torn JSONL read on swarm sidecar");
         }
+
+        let tear_trailing = self
+            .failpoints
+            .check(FP_ACP_SWARM_SIDECAR_TORN_READ)
+            .is_err();
+
+        // Real-format `agy` JSON/JSONL fixture path: runs the exact production parser.
+        if let Some(ref raw) = entry.agy_raw {
+            let torn_board = if tear_trailing {
+                raw.board_jsonl
+                    .as_deref()
+                    .map(tear_last_non_empty_jsonl_line)
+            } else {
+                None
+            };
+            let board_ref = torn_board.as_deref().or(raw.board_jsonl.as_deref());
+            return parse_agy_swarm_snapshot_from_files(
+                provider_session_id,
+                raw.swarm_json.as_deref(),
+                raw.members_json.as_deref(),
+                board_ref,
+                raw.plan_json.as_deref(),
+                after_board_seq,
+                now_ms,
+            );
+        }
+
         if entry.snapshot.swarm_ref.is_empty() {
             return Ok(None);
         }
         let mut snap = entry.snapshot.clone();
+        if tear_trailing && !snap.board_messages.is_empty() {
+            snap.board_messages.pop();
+            snap.board_head_seq = snap
+                .board_messages
+                .last()
+                .map(|m| m.seq)
+                .unwrap_or(after_board_seq);
+        }
         snap.board_messages.retain(|m| m.seq > after_board_seq);
         Ok(Some(snap))
     }
@@ -200,12 +375,28 @@ impl SwarmObservationSource for SimSwarmSource {
     ) -> Result<Option<ObservedWorkerTranscriptPage>> {
         self.transcript_calls.fetch_add(1, Ordering::SeqCst);
         let map = self.swarms.lock().unwrap();
-        let Some(entry) = map.get(&(backend_kind.to_owned(), provider_session_id.to_owned()))
-        else {
+        let key = if is_agy_backend(backend_kind) {
+            ("agy".to_owned(), provider_session_id.to_owned())
+        } else {
+            (backend_kind.to_owned(), provider_session_id.to_owned())
+        };
+        let Some(entry) = map.get(&key) else {
             return Ok(None);
         };
         if now_ms < entry.visible_after_ms {
             return Ok(None);
+        }
+        if let Some(ref raw) = entry.agy_raw
+            && let Some(raw_jsonl) = raw.raw_worker_transcripts.get(child_session_id)
+        {
+            return Ok(Some(parse_agy_transcript_jsonl(
+                child_session_id,
+                raw_jsonl,
+                after_sequence,
+                before_sequence,
+                limit,
+                now_ms,
+            )));
         }
         let Some(all) = entry.worker_transcripts.get(child_session_id) else {
             return Ok(None);
