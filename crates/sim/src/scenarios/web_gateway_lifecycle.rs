@@ -20,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, UNIX_EPOCH},
 };
@@ -33,9 +33,14 @@ use axum::{
 };
 use canban_app_server::{WebGatewayController as _, WebPushSendOutcome};
 use canban_exec::{CommandRunner, CommandSpec, ExecOutput, ShellEnvSnapshot};
-use canban_types::{GLOBAL_PROJECT_ID, WebPushMessage, WebServerStartConfig};
+use canban_types::{
+    CloudflareTunnelState, GLOBAL_PROJECT_ID, WebPushMessage, WebServerStartConfig, WebServerStatus,
+};
 use canban_web::{
     GatewayBackend, LiveWebGatewayController, SESSION_COOKIE_NAME,
+    cloudflare::{
+        CloudflareExitStatus, CloudflareTunnelFactory, CloudflareTunnelHandle, normalize_public_url,
+    },
     controller::load_persisted_config,
 };
 use flate2::read::GzDecoder;
@@ -593,6 +598,15 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // 9. LiveWebGatewayController persistence & Tailscale Serve auto-start/restart lifecycle.
         verify_web_controller_autostart_and_tailscale_persistence(world)?;
+
+        // 10. Phase 1 Cloudflare Named Tunnel lifecycle, Vault token isolation, Clock-driven
+        //     exponential backoff, fatal auth halt, Drop cleanup, and restart auto-recovery.
+        verify_web_cloudflare_tunnel_lifecycle(world)?;
+
+        // 11. Public Internet security hardening: CF-Visitor HTTPS + Secure cookies, non-loopback
+        //     spoof rejection, per-IP CF-Connecting-IP pairing rate limiting, session host_name
+        //     redaction, /api/rpc token RPC blocking, and diagnostics.status cloudflared probing.
+        verify_web_public_internet_security_hardening(world)?;
 
         world.heal_and_quiesce(15_000)?;
         InvariantOracle::check_sqlite_integrity(world)?;
@@ -1371,81 +1385,86 @@ fn verify_web_hashed_assets_and_chat_rpc(
     Ok(())
 }
 
-fn verify_web_controller_autostart_and_tailscale_persistence(
-    world: &mut crate::world::SimWorld,
-) -> Result<()> {
-    struct FakeTailscaleRunner {
-        fail_serve: AtomicBool,
-        invocations: Mutex<Vec<Vec<String>>>,
-    }
+struct FakeTailscaleRunner {
+    fail_serve: AtomicBool,
+    invocations: Mutex<Vec<Vec<String>>>,
+}
 
-    impl FakeTailscaleRunner {
-        fn new(fail_serve: bool) -> Self {
-            Self {
-                fail_serve: AtomicBool::new(fail_serve),
-                invocations: Mutex::new(Vec::new()),
-            }
-        }
-
-        fn disable_serve_count(&self) -> usize {
-            self.invocations
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|args| args.as_slice() == ["serve", "--https=443", "off"])
-                .count()
+impl FakeTailscaleRunner {
+    fn new(fail_serve: bool) -> Self {
+        Self {
+            fail_serve: AtomicBool::new(fail_serve),
+            invocations: Mutex::new(Vec::new()),
         }
     }
 
-    impl CommandRunner for FakeTailscaleRunner {
-        fn run(&self, spec: &CommandSpec) -> Result<ExecOutput> {
-            self.invocations.lock().unwrap().push(spec.args.clone());
-            match spec.args.as_slice() {
-                [s, bg, _target] if s == "serve" && bg == "--bg" => {
-                    if self.fail_serve.load(Ordering::SeqCst) {
-                        Ok(ExecOutput {
-                            status_code: 1,
-                            stdout: Vec::new(),
-                            stderr: b"tailscale backend temporarily unavailable".to_vec(),
-                        })
-                    } else {
-                        Ok(ExecOutput {
-                            status_code: 0,
-                            stdout: Vec::new(),
-                            stderr: Vec::new(),
-                        })
-                    }
-                }
-                [st, json_flag] if st == "status" && json_flag == "--json" => Ok(ExecOutput {
-                    status_code: 0,
-                    stdout: br#"{"BackendState":"Running","Self":{"DNSName":"canban-sim.tailnet.ts.net."}}"#
-                        .to_vec(),
-                    stderr: Vec::new(),
-                }),
-                [s, https, off] if s == "serve" && https == "--https=443" && off == "off" => {
+    fn disable_serve_count(&self) -> usize {
+        self.invocations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|args| args.as_slice() == ["serve", "--https=443", "off"])
+            .count()
+    }
+}
+
+impl CommandRunner for FakeTailscaleRunner {
+    fn run(&self, spec: &CommandSpec) -> Result<ExecOutput> {
+        self.invocations.lock().unwrap().push(spec.args.clone());
+        match spec.args.as_slice() {
+            [s, bg, _target] if s == "serve" && bg == "--bg" => {
+                if self.fail_serve.load(Ordering::SeqCst) {
+                    Ok(ExecOutput {
+                        status_code: 1,
+                        stdout: Vec::new(),
+                        stderr: b"tailscale backend temporarily unavailable".to_vec(),
+                    })
+                } else {
                     Ok(ExecOutput {
                         status_code: 0,
                         stdout: Vec::new(),
                         stderr: Vec::new(),
                     })
                 }
-                _ => anyhow::bail!("unexpected command in FakeTailscaleRunner: {} {:?}", spec.program, spec.args),
             }
-        }
-
-        fn find_executable(&self, _name: &str) -> Option<PathBuf> {
-            None
-        }
-
-        fn shell_env(&self) -> ShellEnvSnapshot {
-            ShellEnvSnapshot::default()
-        }
-
-        fn hostname(&self) -> String {
-            "canban-sim".to_owned()
+            [st, json_flag] if st == "status" && json_flag == "--json" => Ok(ExecOutput {
+                status_code: 0,
+                stdout:
+                    br#"{"BackendState":"Running","Self":{"DNSName":"canban-sim.tailnet.ts.net."}}"#
+                        .to_vec(),
+                stderr: Vec::new(),
+            }),
+            [s, https, off] if s == "serve" && https == "--https=443" && off == "off" => {
+                Ok(ExecOutput {
+                    status_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
+            }
+            _ => anyhow::bail!(
+                "unexpected command in FakeTailscaleRunner: {} {:?}",
+                spec.program,
+                spec.args
+            ),
         }
     }
 
+    fn find_executable(&self, _name: &str) -> Option<PathBuf> {
+        None
+    }
+
+    fn shell_env(&self) -> ShellEnvSnapshot {
+        ShellEnvSnapshot::default()
+    }
+
+    fn hostname(&self) -> String {
+        "canban-sim".to_owned()
+    }
+}
+
+fn verify_web_controller_autostart_and_tailscale_persistence(
+    world: &mut crate::world::SimWorld,
+) -> Result<()> {
     let srv = world
         .server(HOST)
         .context("server missing for LiveWebGatewayController lifecycle verification")?;
@@ -1572,6 +1591,1251 @@ fn verify_web_controller_autostart_and_tailscale_persistence(
     rt.shutdown_timeout(Duration::from_secs(1));
 
     world.hit("web_gateway.controller_autostart_and_tailscale_persistence");
+    Ok(())
+}
+
+struct FakeCloudflareHandleState {
+    connected: AtomicBool,
+    exit_status: Mutex<Option<CloudflareExitStatus>>,
+    last_error: Mutex<Option<String>>,
+    terminated: AtomicBool,
+    terminate_count: AtomicUsize,
+}
+
+impl FakeCloudflareHandleState {
+    fn new() -> Self {
+        Self {
+            connected: AtomicBool::new(false),
+            exit_status: Mutex::new(None),
+            last_error: Mutex::new(None),
+            terminated: AtomicBool::new(false),
+            terminate_count: AtomicUsize::new(0),
+        }
+    }
+
+    fn set_connected(&self, connected: bool) {
+        self.connected.store(connected, Ordering::SeqCst);
+    }
+
+    fn inject_exit(&self, status: CloudflareExitStatus) {
+        if let Some(ref msg) = status.message {
+            *self.last_error.lock().unwrap() = Some(msg.clone());
+        }
+        *self.exit_status.lock().unwrap() = Some(status);
+    }
+
+    fn is_terminated(&self) -> bool {
+        self.terminated.load(Ordering::SeqCst)
+    }
+}
+
+struct FakeCloudflareTunnelHandle {
+    state: Arc<FakeCloudflareHandleState>,
+}
+
+impl CloudflareTunnelHandle for FakeCloudflareTunnelHandle {
+    fn try_wait(&self) -> Option<CloudflareExitStatus> {
+        self.state.exit_status.lock().unwrap().clone()
+    }
+
+    fn poll_connected(&self) -> bool {
+        self.state.connected.load(Ordering::SeqCst)
+    }
+
+    fn last_error(&self) -> Option<String> {
+        self.state.last_error.lock().unwrap().clone()
+    }
+
+    fn terminate(&self) {
+        self.state.terminated.store(true, Ordering::SeqCst);
+        self.state.terminate_count.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+struct FakeCloudflareSpawnRecord {
+    token: String,
+    handle: Arc<FakeCloudflareHandleState>,
+}
+
+struct FakeCloudflareTunnelFactory {
+    available: AtomicBool,
+    spawns: Mutex<Vec<FakeCloudflareSpawnRecord>>,
+}
+
+impl FakeCloudflareTunnelFactory {
+    fn new(available: bool) -> Self {
+        Self {
+            available: AtomicBool::new(available),
+            spawns: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn set_available(&self, available: bool) {
+        self.available.store(available, Ordering::SeqCst);
+    }
+
+    fn spawn_count(&self) -> usize {
+        self.spawns.lock().unwrap().len()
+    }
+
+    fn spawn_at(&self, idx: usize) -> (String, Arc<FakeCloudflareHandleState>) {
+        let guard = self.spawns.lock().unwrap();
+        let rec = &guard[idx];
+        (rec.token.clone(), rec.handle.clone())
+    }
+}
+
+impl CloudflareTunnelFactory for FakeCloudflareTunnelFactory {
+    fn is_available(&self) -> bool {
+        self.available.load(Ordering::SeqCst)
+    }
+
+    fn spawn_named(&self, token: &str) -> Result<Box<dyn CloudflareTunnelHandle>> {
+        let handle = Arc::new(FakeCloudflareHandleState::new());
+        self.spawns.lock().unwrap().push(FakeCloudflareSpawnRecord {
+            token: token.to_owned(),
+            handle: handle.clone(),
+        });
+        Ok(Box::new(FakeCloudflareTunnelHandle { state: handle }))
+    }
+}
+
+struct DetachedWebGatewayController;
+
+impl canban_app_server::WebGatewayController for DetachedWebGatewayController {
+    fn status(&self) -> WebServerStatus {
+        WebServerStatus::default()
+    }
+
+    fn start(&self, _cfg: WebServerStartConfig) -> Result<WebServerStatus> {
+        anyhow::bail!("detached test controller")
+    }
+
+    fn stop(&self) -> Result<WebServerStatus> {
+        Ok(WebServerStatus::default())
+    }
+}
+
+fn wait_for_condition(
+    rt: &tokio::runtime::Runtime,
+    max_iters: usize,
+    mut pred: impl FnMut() -> bool,
+    desc: &str,
+) -> Result<()> {
+    for _ in 0..max_iters {
+        if pred() {
+            return Ok(());
+        }
+        rt.block_on(async {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        });
+    }
+    ensure!(pred(), "timed out waiting for condition: {desc}");
+    Ok(())
+}
+
+fn pump_supervisor_ticks(rt: &tokio::runtime::Runtime, ticks: usize) {
+    rt.block_on(async {
+        for _ in 0..ticks {
+            tokio::time::sleep(Duration::from_millis(6)).await;
+        }
+    });
+}
+
+fn assert_no_secret_in_disk_or_status(
+    data_dir: &Path,
+    status_json: &Value,
+    secrets: &[&str],
+    context_label: &str,
+) -> Result<()> {
+    let status_str = serde_json::to_string(status_json)?;
+    let disk_path = data_dir.join("web_server.json");
+    let disk_str = std::fs::read_to_string(&disk_path).unwrap_or_default();
+    for secret in secrets {
+        ensure!(
+            !status_str.contains(secret),
+            "{context_label}: secret token leaked into web.server.status JSON!"
+        );
+        ensure!(
+            !disk_str.contains(secret),
+            "{context_label}: secret token leaked into web_server.json!"
+        );
+    }
+    Ok(())
+}
+
+fn verify_web_cloudflare_tunnel_lifecycle(world: &mut crate::world::SimWorld) -> Result<()> {
+    let srv = world
+        .server(HOST)
+        .context("server missing for Cloudflare Named Tunnel DST verification")?;
+    let data_dir =
+        tempfile::tempdir().context("create temp data_dir for Cloudflare Tunnel controller")?;
+    let probe = std::net::TcpListener::bind("127.0.0.1:0")
+        .context("allocate ephemeral port for Cloudflare Tunnel controller")?;
+    let port = probe.local_addr()?.port();
+    drop(probe);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .context("build tokio runtime for Cloudflare Tunnel DST check")?;
+    let rt_handle = rt.handle().clone();
+
+    let runner = Arc::new(FakeTailscaleRunner::new(false));
+    let factory = Arc::new(FakeCloudflareTunnelFactory::new(false));
+
+    let secret_token_1 =
+        "eyJhIjoiY2FuYmFuLXNpbS10b2tlbi12MSIsInQiOiJ0dW5uZWwtMSIsInMiOiJzZWNyZXQtdjEifQ==";
+    let secret_token_2 =
+        "eyJhIjoiY2FuYmFuLXNpbS10b2tlbi12MiIsInQiOiJ0dW5uZWwtMiIsInMiOiJzZWNyZXQtdjIifQ==";
+    let secret_token_3 =
+        "eyJhIjoiY2FuYmFuLXNpbS10b2tlbi12MyIsInQiOiJ0dW5uZWwtMyIsInMiOiJzZWNyZXQtdjMifQ==";
+    let secret_token_4 =
+        "eyJhIjoiY2FuYmFuLXNpbS10b2tlbi12NCIsInQiOiJ0dW5uZWwtNCIsInMiOiJzZWNyZXQtdjQifQ==";
+    let all_secrets = [
+        secret_token_1,
+        secret_token_2,
+        secret_token_3,
+        secret_token_4,
+    ];
+
+    // 1. Direct URL validation invariants (`http://`, path, query, fragment, credentials, empty).
+    for bad_url in [
+        "",
+        "   ",
+        "http://canban.example.com",
+        "https://canban.example.com/subpath",
+        "https://canban.example.com?foo=bar",
+        "https://canban.example.com#section",
+        "https://user:pass@canban.example.com",
+        "https://",
+        "https://canban.example.com:0",
+    ] {
+        ensure!(
+            normalize_public_url(bad_url).is_err(),
+            "normalize_public_url must reject invalid URL '{bad_url}'"
+        );
+    }
+    ensure!(
+        normalize_public_url("https://Canban.Example.COM:443/")? == "https://canban.example.com",
+        "normalize_public_url must canonicalize host case, default port, and trailing slash"
+    );
+
+    let controller = Arc::new(LiveWebGatewayController::with_cloudflare_factory(
+        srv.clone(),
+        runner.clone(),
+        data_dir.path().to_path_buf(),
+        Some(rt_handle.clone()),
+        factory.clone(),
+    ));
+    srv.set_web_gateway_controller(controller.clone());
+
+    // 2. Availability toggle (`cloudflared_available: false`): gateway still starts,
+    //    `cloudflare_state: Error`, `cloudflare_error` mentions `cloudflared`, 0 spawns.
+    let status_no_bin = controller.start(WebServerStartConfig {
+        port: Some(port),
+        tailscale_serve: false,
+        cloudflare_tunnel: Some(true),
+        cloudflare_url: Some("https://Canban.Example.COM/".to_owned()),
+    })?;
+    ensure!(
+        status_no_bin.running
+            && status_no_bin.port == port
+            && !status_no_bin.cloudflared_available
+            && status_no_bin.cloudflare_tunnel
+            && status_no_bin.cloudflare_state == CloudflareTunnelState::Error
+            && status_no_bin.cloudflare_url.as_deref() == Some("https://canban.example.com")
+            && status_no_bin
+                .cloudflare_error
+                .as_deref()
+                .is_some_and(|e| e.to_ascii_lowercase().contains("cloudflared")),
+        "expected gateway running with cloudflared unavailable error: {status_no_bin:?}"
+    );
+    ensure!(
+        factory.spawn_count() == 0,
+        "must not spawn cloudflared when unavailable"
+    );
+
+    // 3. Invalid URLs passed to `start()` are rejected cleanly without mutating persisted state.
+    for bad_url in [
+        "http://canban.example.com",
+        "https://canban.example.com/path",
+        "https://canban.example.com?q=1",
+    ] {
+        ensure!(
+            controller
+                .start(WebServerStartConfig {
+                    port: Some(port),
+                    tailscale_serve: false,
+                    cloudflare_tunnel: Some(true),
+                    cloudflare_url: Some(bad_url.to_owned()),
+                })
+                .is_err(),
+            "controller.start must reject invalid Cloudflare URL '{bad_url}'"
+        );
+    }
+    ensure!(
+        load_persisted_config(data_dir.path())
+            .cloudflare_url
+            .as_deref()
+            == Some("https://canban.example.com"),
+        "rejected invalid URL must not corrupt persisted web_server.json"
+    );
+
+    // Enable `cloudflared` binary availability; empty URL should produce clean Error state with 0 spawns.
+    factory.set_available(true);
+    let status_empty_url = controller.start(WebServerStartConfig {
+        port: Some(port),
+        tailscale_serve: false,
+        cloudflare_tunnel: Some(true),
+        cloudflare_url: Some("".to_owned()),
+    })?;
+    ensure!(
+        status_empty_url.running
+            && status_empty_url.cloudflared_available
+            && status_empty_url.cloudflare_state == CloudflareTunnelState::Error
+            && status_empty_url.cloudflare_url.is_none()
+            && status_empty_url.cloudflare_error.is_some(),
+        "empty Cloudflare URL with tunnel enabled must enter Error cleanly: {status_empty_url:?}"
+    );
+    ensure!(
+        factory.spawn_count() == 0,
+        "must not spawn cloudflared when URL or token is missing"
+    );
+
+    // 4. Vault token storage (`web.cloudflare.token.set` / `clear`) + never leaked to disk/status.
+    let status_before_token = world.server_call(HOST, "web.server.status", json!({}))?;
+    ensure!(
+        status_before_token["cloudflare_token_configured"].as_bool() == Some(false),
+        "expected cloudflare_token_configured=false initially: {status_before_token}"
+    );
+    ensure!(
+        world
+            .server_call(HOST, "web.cloudflare.token.set", json!({ "token": "   " }))
+            .is_err(),
+        "empty Cloudflare token must be rejected"
+    );
+    ensure!(
+        world
+            .server_call(
+                HOST,
+                "web.cloudflare.token.set",
+                json!({ "token": "bad token with space" }),
+            )
+            .is_err(),
+        "Cloudflare token with whitespace must be rejected"
+    );
+
+    let set_resp = world.server_call(
+        HOST,
+        "web.cloudflare.token.set",
+        json!({ "token": secret_token_1 }),
+    )?;
+    ensure!(
+        set_resp["configured"].as_bool() == Some(true),
+        "web.cloudflare.token.set must return configured=true: {set_resp}"
+    );
+    let status_after_set = world.server_call(HOST, "web.server.status", json!({}))?;
+    ensure!(
+        status_after_set["cloudflare_token_configured"].as_bool() == Some(true),
+        "expected cloudflare_token_configured=true after set: {status_after_set}"
+    );
+    assert_no_secret_in_disk_or_status(
+        data_dir.path(),
+        &status_after_set,
+        &all_secrets,
+        "after token.set",
+    )?;
+
+    // 5. `Starting` -> `Connected` transition + orthogonal coexistence with `Tailscale Serve`.
+    let status_both = controller.start(WebServerStartConfig {
+        port: Some(port),
+        tailscale_serve: true,
+        cloudflare_tunnel: Some(true),
+        cloudflare_url: Some("https://canban.example.com".to_owned()),
+    })?;
+    ensure!(
+        status_both.running
+            && status_both.tailscale_serve
+            && status_both.tailscale_url.as_deref() == Some("https://canban-sim.tailnet.ts.net")
+            && status_both.cloudflare_tunnel
+            && status_both.cloudflare_state == CloudflareTunnelState::Starting
+            && status_both.cloudflare_url.as_deref() == Some("https://canban.example.com")
+            && status_both.cloudflare_token_configured
+            && status_both.cloudflared_available,
+        "expected both Tailscale Serve and Cloudflare Tunnel Starting: {status_both:?}"
+    );
+    wait_for_condition(
+        &rt,
+        1500,
+        || factory.spawn_count() == 1,
+        "initial cloudflared spawn_named",
+    )?;
+    let (tok_1, handle_1) = factory.spawn_at(0);
+    ensure!(
+        tok_1 == secret_token_1,
+        "spawn_named must receive the Vault token"
+    );
+    ensure!(
+        controller.status().cloudflare_state == CloudflareTunnelState::Starting,
+        "tunnel must remain Starting until handle reports connected"
+    );
+
+    handle_1.set_connected(true);
+    wait_for_condition(
+        &rt,
+        1500,
+        || controller.status().cloudflare_state == CloudflareTunnelState::Connected,
+        "cloudflared Starting -> Connected",
+    )?;
+    let status_connected = world.server_call(HOST, "web.server.status", json!({}))?;
+    ensure!(
+        status_connected["cloudflare_state"].as_str() == Some("connected")
+            && status_connected["cloudflare_error"].is_null(),
+        "expected connected status without error: {status_connected}"
+    );
+    assert_no_secret_in_disk_or_status(
+        data_dir.path(),
+        &status_connected,
+        &all_secrets,
+        "after Connected",
+    )?;
+
+    // Toggle Tailscale Serve OFF without killing Cloudflare Tunnel.
+    let status_ts_off = controller.start(WebServerStartConfig {
+        port: Some(port),
+        tailscale_serve: false,
+        cloudflare_tunnel: Some(true),
+        cloudflare_url: None,
+    })?;
+    ensure!(
+        !status_ts_off.tailscale_serve
+            && status_ts_off.tailscale_url.is_none()
+            && status_ts_off.cloudflare_tunnel
+            && status_ts_off.cloudflare_state == CloudflareTunnelState::Connected
+            && !handle_1.is_terminated()
+            && factory.spawn_count() == 1
+            && runner.disable_serve_count() == 1,
+        "disabling Tailscale Serve must not kill or respawn Cloudflare Tunnel: {status_ts_off:?}"
+    );
+
+    // Re-enable Tailscale Serve, then toggle Cloudflare Tunnel OFF without disabling Tailscale Serve.
+    let status_ts_back = controller.start(WebServerStartConfig {
+        port: Some(port),
+        tailscale_serve: true,
+        cloudflare_tunnel: Some(true),
+        cloudflare_url: None,
+    })?;
+    ensure!(
+        status_ts_back.tailscale_serve
+            && status_ts_back.cloudflare_tunnel
+            && status_ts_back.cloudflare_state == CloudflareTunnelState::Connected
+            && !handle_1.is_terminated()
+            && factory.spawn_count() == 1,
+        "re-enabling Tailscale Serve must preserve active Cloudflare Tunnel: {status_ts_back:?}"
+    );
+
+    let status_cf_off = controller.start(WebServerStartConfig {
+        port: Some(port),
+        tailscale_serve: true,
+        cloudflare_tunnel: Some(false),
+        cloudflare_url: None,
+    })?;
+    ensure!(
+        status_cf_off.tailscale_serve
+            && status_cf_off.tailscale_url.as_deref() == Some("https://canban-sim.tailnet.ts.net")
+            && !status_cf_off.cloudflare_tunnel
+            && status_cf_off.cloudflare_state == CloudflareTunnelState::Stopped
+            && status_cf_off.cloudflare_error.is_none()
+            && handle_1.is_terminated()
+            && runner.disable_serve_count() == 1,
+        "disabling Cloudflare Tunnel must terminate handle_1 without disabling Tailscale Serve: {status_cf_off:?}"
+    );
+
+    // Re-enable Cloudflare Tunnel alongside Tailscale Serve for crash/backoff/fatal/token tests.
+    let _ = controller.start(WebServerStartConfig {
+        port: Some(port),
+        tailscale_serve: true,
+        cloudflare_tunnel: Some(true),
+        cloudflare_url: None,
+    })?;
+    wait_for_condition(
+        &rt,
+        1500,
+        || factory.spawn_count() == 2,
+        "re-enabled cloudflared spawn #2",
+    )?;
+    let (_, handle_2) = factory.spawn_at(1);
+    handle_2.set_connected(true);
+    wait_for_condition(
+        &rt,
+        1500,
+        || controller.status().cloudflare_state == CloudflareTunnelState::Connected,
+        "re-enabled cloudflared Connected",
+    )?;
+
+    // 6. Unexpected child exit (transient crash): `Reconnecting` + Clock-driven exponential backoff
+    //    (`2s`, `4s`) + recovery to `Connected` once fault clears.
+    handle_2.inject_exit(CloudflareExitStatus {
+        code: Some(1),
+        fatal_auth_error: false,
+        message: Some("edge quic connection lost".to_owned()),
+    });
+    wait_for_condition(
+        &rt,
+        1500,
+        || {
+            let st = controller.status();
+            st.cloudflare_state == CloudflareTunnelState::Reconnecting
+                && st
+                    .cloudflare_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("edge quic connection lost"))
+        },
+        "transient exit #1 -> Reconnecting",
+    )?;
+    // Let supervisor capture deadline_ms = clock.now_ms() + 2000 before advancing SimClock.
+    pump_supervisor_ticks(&rt, 3);
+
+    // Advance 1900ms (< 2000ms backoff): MUST NOT respawn early.
+    world.advance(Duration::from_millis(1_900))?;
+    pump_supervisor_ticks(&rt, 5);
+    ensure!(
+        factory.spawn_count() == 2,
+        "supervisor must respect 2s Clock backoff and not respawn at 1900ms (spawns={})",
+        factory.spawn_count()
+    );
+
+    // Advance remaining 100ms (total 2000ms): MUST respawn now.
+    world.advance(Duration::from_millis(100))?;
+    wait_for_condition(
+        &rt,
+        1500,
+        || factory.spawn_count() == 3,
+        "respawn after 2s Clock backoff",
+    )?;
+
+    // Second consecutive transient exit before connecting -> backoff escalates to 4s (`4000ms`).
+    let (_, handle_3) = factory.spawn_at(2);
+    handle_3.inject_exit(CloudflareExitStatus {
+        code: Some(1),
+        fatal_auth_error: false,
+        message: Some("upstream handshake timeout".to_owned()),
+    });
+    wait_for_condition(
+        &rt,
+        1500,
+        || {
+            let st = controller.status();
+            st.cloudflare_state == CloudflareTunnelState::Reconnecting
+                && st
+                    .cloudflare_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("upstream handshake timeout"))
+        },
+        "transient exit #2 -> Reconnecting",
+    )?;
+    pump_supervisor_ticks(&rt, 3);
+
+    // Advance 3900ms (< 4000ms second backoff): MUST NOT respawn early.
+    world.advance(Duration::from_millis(3_900))?;
+    pump_supervisor_ticks(&rt, 5);
+    ensure!(
+        factory.spawn_count() == 3,
+        "supervisor must respect 4s Clock backoff and not respawn at 3900ms (spawns={})",
+        factory.spawn_count()
+    );
+
+    // Advance remaining 100ms (total 4000ms): MUST respawn and recover to Connected.
+    world.advance(Duration::from_millis(100))?;
+    wait_for_condition(
+        &rt,
+        1500,
+        || factory.spawn_count() == 4,
+        "respawn after 4s Clock backoff",
+    )?;
+    let (_, handle_4) = factory.spawn_at(3);
+    handle_4.set_connected(true);
+    wait_for_condition(
+        &rt,
+        1500,
+        || {
+            let st = controller.status();
+            st.cloudflare_state == CloudflareTunnelState::Connected && st.cloudflare_error.is_none()
+        },
+        "recovery to Connected after transient backoff",
+    )?;
+
+    // 7. Fatal auth/token error exit: transitions to `Error` and halts retries permanently.
+    handle_4.inject_exit(CloudflareExitStatus {
+        code: Some(1),
+        fatal_auth_error: true,
+        message: Some("Provided Tunnel token is not valid.".to_owned()),
+    });
+    wait_for_condition(
+        &rt,
+        1500,
+        || {
+            let st = controller.status();
+            st.cloudflare_state == CloudflareTunnelState::Error
+                && st
+                    .cloudflare_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Provided Tunnel token is not valid."))
+        },
+        "fatal auth error -> Error state",
+    )?;
+    let status_fatal = world.server_call(HOST, "web.server.status", json!({}))?;
+    assert_no_secret_in_disk_or_status(
+        data_dir.path(),
+        &status_fatal,
+        &all_secrets,
+        "after fatal auth error",
+    )?;
+
+    // Advance SimClock 60s (past max 30s backoff): MUST NOT spin/retry after fatal auth error.
+    world.advance(Duration::from_secs(60))?;
+    pump_supervisor_ticks(&rt, 5);
+    ensure!(
+        factory.spawn_count() == 4
+            && controller.status().cloudflare_state == CloudflareTunnelState::Error,
+        "fatal auth error must halt retries with zero extra spawns (spawns={})",
+        factory.spawn_count()
+    );
+    world.hit("web_gateway.cloudflare_tunnel_lifecycle_and_recovery");
+
+    // 8. Token update while running (`web.cloudflare.token.set` -> `on_cloudflare_token_changed`
+    //    reconnects with new token; `web.cloudflare.token.clear` stops tunnel cleanly).
+    let _ = world.server_call(
+        HOST,
+        "web.cloudflare.token.set",
+        json!({ "token": secret_token_2 }),
+    )?;
+    wait_for_condition(
+        &rt,
+        1500,
+        || factory.spawn_count() == 5,
+        "spawn #5 after token update from Error state",
+    )?;
+    let (tok_5, handle_5) = factory.spawn_at(4);
+    ensure!(
+        tok_5 == secret_token_2,
+        "token update must spawn cloudflared with new token_2"
+    );
+    handle_5.set_connected(true);
+    wait_for_condition(
+        &rt,
+        1500,
+        || controller.status().cloudflare_state == CloudflareTunnelState::Connected,
+        "connected with token_2",
+    )?;
+
+    // Rotate token while actively Connected -> terminates handle_5 and spawns handle_6 with token_3.
+    let _ = world.server_call(
+        HOST,
+        "web.cloudflare.token.set",
+        json!({ "token": secret_token_3 }),
+    )?;
+    ensure!(
+        handle_5.is_terminated(),
+        "rotating token while running must terminate previous cloudflared handle"
+    );
+    wait_for_condition(
+        &rt,
+        1500,
+        || factory.spawn_count() == 6,
+        "spawn #6 after live token rotation",
+    )?;
+    let (tok_6, handle_6) = factory.spawn_at(5);
+    ensure!(
+        tok_6 == secret_token_3,
+        "live token rotation must spawn cloudflared with new token_3"
+    );
+    handle_6.set_connected(true);
+    wait_for_condition(
+        &rt,
+        1500,
+        || controller.status().cloudflare_state == CloudflareTunnelState::Connected,
+        "connected with token_3",
+    )?;
+
+    // Clearing token while running terminates handle_6 and stops tunnel cleanly (0 new spawns).
+    let clear_resp = world.server_call(HOST, "web.cloudflare.token.clear", json!({}))?;
+    ensure!(
+        clear_resp["configured"].as_bool() == Some(false),
+        "web.cloudflare.token.clear must return configured=false: {clear_resp}"
+    );
+    ensure!(
+        handle_6.is_terminated(),
+        "web.cloudflare.token.clear while running must terminate active cloudflared handle"
+    );
+    ensure!(
+        factory.spawn_count() == 6,
+        "web.cloudflare.token.clear must not spawn a replacement cloudflared process"
+    );
+    let status_cleared = world.server_call(HOST, "web.server.status", json!({}))?;
+    ensure!(
+        status_cleared["cloudflare_token_configured"].as_bool() == Some(false)
+            && status_cleared["cloudflare_state"].as_str() == Some("error"),
+        "expected cloudflare_token_configured=false & state=error after token.clear: {status_cleared}"
+    );
+    assert_no_secret_in_disk_or_status(
+        data_dir.path(),
+        &status_cleared,
+        &all_secrets,
+        "after token.clear",
+    )?;
+
+    // Re-set token_4 so tunnel reconnects before simulating daemon restart.
+    let _ = world.server_call(
+        HOST,
+        "web.cloudflare.token.set",
+        json!({ "token": secret_token_4 }),
+    )?;
+    wait_for_condition(
+        &rt,
+        1500,
+        || factory.spawn_count() == 7,
+        "spawn #7 after re-setting token_4",
+    )?;
+    let (tok_7, handle_7) = factory.spawn_at(6);
+    ensure!(
+        tok_7 == secret_token_4,
+        "re-set token must pass token_4 to spawn_named"
+    );
+    handle_7.set_connected(true);
+    wait_for_condition(
+        &rt,
+        1500,
+        || controller.status().cloudflare_state == CloudflareTunnelState::Connected,
+        "connected with token_4 before simulated restart",
+    )?;
+
+    // 9. Simulated daemon restart (`drop(controller)` without `stop()`):
+    //    MUST terminate cloudflared handle on Drop (zero orphan process), leave Tailscale Serve
+    //    intact, and `auto_start_if_enabled()` restores HTTP + Tailscale + Cloudflare via Vault!
+    let disable_count_before_restart = runner.disable_serve_count();
+    srv.set_web_gateway_controller(Arc::new(DetachedWebGatewayController));
+    let owned_controller = Arc::try_unwrap(controller)
+        .ok()
+        .context("expected exclusive ownership of LiveWebGatewayController before drop")?;
+    drop(owned_controller);
+
+    ensure!(
+        handle_7.is_terminated(),
+        "dropping LiveWebGatewayController without stop() MUST terminate cloudflared child handle (zero orphan)"
+    );
+    ensure!(
+        runner.disable_serve_count() == disable_count_before_restart,
+        "dropping controller on daemon restart must leave Tailscale Serve intact"
+    );
+    let persisted_restart = load_persisted_config(data_dir.path());
+    ensure!(
+        persisted_restart.enabled
+            && persisted_restart.port == port
+            && persisted_restart.tailscale_serve
+            && persisted_restart.cloudflare_tunnel
+            && persisted_restart.cloudflare_url.as_deref() == Some("https://canban.example.com"),
+        "web_server.json must retain full config across daemon restart: {persisted_restart:?}"
+    );
+
+    let controller_restarted = Arc::new(LiveWebGatewayController::with_cloudflare_factory(
+        srv.clone(),
+        runner.clone(),
+        data_dir.path().to_path_buf(),
+        Some(rt_handle),
+        factory.clone(),
+    ));
+    srv.set_web_gateway_controller(controller_restarted.clone());
+    let restored = controller_restarted
+        .auto_start_if_enabled()?
+        .context("expected auto_start_if_enabled() to restore HTTP + Tailscale + Cloudflare")?;
+    ensure!(
+        restored.running
+            && restored.port == port
+            && restored.tailscale_serve
+            && restored.tailscale_url.as_deref() == Some("https://canban-sim.tailnet.ts.net")
+            && restored.cloudflare_tunnel
+            && restored.cloudflare_url.as_deref() == Some("https://canban.example.com")
+            && restored.cloudflare_token_configured
+            && restored.cloudflared_available,
+        "auto_start_if_enabled() failed to restore full gateway state: {restored:?}"
+    );
+    wait_for_condition(
+        &rt,
+        1500,
+        || factory.spawn_count() == 8,
+        "spawn #8 after restart auto_start_if_enabled",
+    )?;
+    let (tok_8, handle_8) = factory.spawn_at(7);
+    ensure!(
+        tok_8 == secret_token_4,
+        "restarted controller must load Vault token_4 automatically"
+    );
+    handle_8.set_connected(true);
+    wait_for_condition(
+        &rt,
+        1500,
+        || controller_restarted.status().cloudflare_state == CloudflareTunnelState::Connected,
+        "restarted controller Cloudflare Connected",
+    )?;
+    let status_restored = world.server_call(HOST, "web.server.status", json!({}))?;
+    assert_no_secret_in_disk_or_status(
+        data_dir.path(),
+        &status_restored,
+        &all_secrets,
+        "after restart auto_start_if_enabled",
+    )?;
+
+    // 10. Explicit `stop()` terminates cloudflared child handle cleanly and persists `enabled: false`.
+    let stopped = controller_restarted.stop()?;
+    ensure!(
+        !stopped.running
+            && stopped.cloudflare_state == CloudflareTunnelState::Stopped
+            && stopped.cloudflare_error.is_none()
+            && handle_8.is_terminated(),
+        "explicit stop() must terminate cloudflared handle and report Stopped: {stopped:?}"
+    );
+    ensure!(
+        runner.disable_serve_count() == disable_count_before_restart + 1,
+        "explicit stop() must disable Tailscale Serve"
+    );
+    let persisted_stopped = load_persisted_config(data_dir.path());
+    ensure!(
+        !persisted_stopped.enabled
+            && persisted_stopped.cloudflare_tunnel
+            && persisted_stopped.cloudflare_url.as_deref() == Some("https://canban.example.com"),
+        "explicit stop() must persist enabled=false while keeping saved tunnel settings: {persisted_stopped:?}"
+    );
+
+    srv.set_web_gateway_controller(Arc::new(DetachedWebGatewayController));
+    let owned_restarted = Arc::try_unwrap(controller_restarted)
+        .ok()
+        .context("expected exclusive ownership of restarted controller before drop")?;
+    drop(owned_restarted);
+
+    let controller_after_stop = LiveWebGatewayController::with_cloudflare_factory(
+        srv,
+        runner,
+        data_dir.path().to_path_buf(),
+        Some(rt.handle().clone()),
+        factory,
+    );
+    ensure!(
+        controller_after_stop.auto_start_if_enabled()?.is_none(),
+        "auto_start_if_enabled() must return Ok(None) after explicit stop()"
+    );
+    drop(controller_after_stop);
+    rt.shutdown_timeout(Duration::from_secs(1));
+
+    world.hit("web_gateway.cloudflare_tunnel_vault_and_restart");
+    Ok(())
+}
+
+fn extract_cookie_token(set_cookie: &str) -> Option<String> {
+    let prefix = format!("{SESSION_COOKIE_NAME}=");
+    let rest = set_cookie.strip_prefix(&prefix)?;
+    let token = rest.split(';').next()?.trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_owned())
+    }
+}
+
+fn verify_web_public_internet_security_hardening(world: &mut crate::world::SimWorld) -> Result<()> {
+    let srv = world
+        .server(HOST)
+        .context("server missing for public internet security hardening verification")?;
+    let app = canban_web::router(GatewayBackend::InProcess(srv.clone()), None);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("build tokio runtime for public internet security hardening verification")?;
+
+    let loopback_peer = SocketAddr::from(([127, 0, 0, 1], 45_678));
+    let non_loopback_peer_a = SocketAddr::from(([203, 0, 113, 50], 45_678));
+    let non_loopback_peer_b = SocketAddr::from(([203, 0, 113, 51], 45_678));
+
+    // Helper to build a POST /api/auth/pair request with explicit peer + headers.
+    let send_pair = |peer: SocketAddr,
+                     origin: &str,
+                     host: &str,
+                     cf_visitor: Option<&str>,
+                     x_fwd_proto: Option<&str>,
+                     cf_connecting_ip: Option<&str>,
+                     code: &str,
+                     label: &str| {
+        let app = app.clone();
+        let origin = origin.to_owned();
+        let host = host.to_owned();
+        let cf_visitor = cf_visitor.map(str::to_owned);
+        let x_fwd_proto = x_fwd_proto.map(str::to_owned);
+        let cf_connecting_ip = cf_connecting_ip.map(str::to_owned);
+        let body_bytes = serde_json::to_vec(&json!({
+            "code": code,
+            "device_label": label,
+        }))
+        .unwrap();
+        async move {
+            let mut builder = Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/pair")
+                .header(header::HOST, host)
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some(v) = cf_visitor {
+                builder = builder.header("cf-visitor", v);
+            }
+            if let Some(v) = x_fwd_proto {
+                builder = builder.header("x-forwarded-proto", v);
+            }
+            if let Some(v) = cf_connecting_ip {
+                builder = builder.header("cf-connecting-ip", v);
+            }
+            let mut req = builder.body(Body::from(body_bytes))?;
+            req.extensions_mut().insert(ConnectInfo(peer));
+            let resp = app.oneshot(req).await?;
+            let status = resp.status();
+            let set_cookie = resp
+                .headers()
+                .get(header::SET_COOKIE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let raw = to_bytes(resp.into_body(), 1024 * 1024).await?;
+            let json: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+            Ok::<(StatusCode, Option<String>, Value), anyhow::Error>((status, set_cookie, json))
+        }
+    };
+
+    // 1. When NO active pairing code exists (`entries.is_empty()`), 10 failed POST /api/auth/pair
+    //    requests return 401 (NOT 429) and do NOT lock out a subsequent legitimate pairing code!
+    rt.block_on(async {
+        for attempt in 1..=10u32 {
+            let (status, _, _) = send_pair(
+                loopback_peer,
+                "https://canban.example.com",
+                "canban.example.com",
+                Some(r#"{"scheme":"https"}"#),
+                None,
+                Some("203.0.113.9"),
+                &format!("SCAN{attempt:04}"),
+                "Internet Scanner",
+            )
+            .await?;
+            ensure!(
+                status == StatusCode::UNAUTHORIZED,
+                "attempt {attempt} with no active pairing code must return 401 (not 429), got {status}"
+            );
+        }
+        Ok::<(), anyhow::Error>(())
+    })?;
+
+    // Immediately create a legitimate pairing code and pair via loopback + CF-Visitor: {"scheme":"https"}
+    // from the same IP (`203.0.113.9`): proves 0 lockout AND verifies CF-Visitor HTTPS + `; Secure` cookie!
+    let code_after_scan =
+        world.server_call(HOST, "web.pair.create", json!({ "ttl_secs": 300 }))?["code"]
+            .as_str()
+            .context("web.pair.create missing code")?
+            .to_owned();
+    let paired_cookie_token = rt.block_on(async {
+        let (status, set_cookie, body) = send_pair(
+            loopback_peer,
+            "https://canban.example.com",
+            "canban.example.com",
+            Some(r#"{"scheme":"https"}"#),
+            None,
+            Some("203.0.113.9"),
+            &code_after_scan,
+            "Cloudflare Loopback Phone",
+        )
+        .await?;
+        ensure!(
+            status == StatusCode::OK && body["authenticated"].as_bool() == Some(true),
+            "legitimate pairing right after empty-queue scanner probes must succeed (200 OK), got {status}: {body}"
+        );
+        let cookie_hdr = set_cookie.context("missing Set-Cookie header on successful pair")?;
+        ensure!(
+            cookie_hdr.contains("; Secure"),
+            "Set-Cookie under loopback CF-Visitor https must carry `; Secure`, got: {cookie_hdr}"
+        );
+        extract_cookie_token(&cookie_hdr)
+            .context("failed to extract session token from Set-Cookie")
+    })?;
+
+    // 2. Unauthenticated GET /api/auth/session MUST NOT include `host_name`;
+    //    authenticated GET /api/auth/session DOES include `host_name`.
+    rt.block_on(async {
+        for cookie_opt in [
+            None,
+            Some(format!("{SESSION_COOKIE_NAME}=bogus-invalid-tok")),
+        ] {
+            let mut builder = Request::builder().uri("/api/auth/session");
+            if let Some(c) = cookie_opt {
+                builder = builder.header(header::COOKIE, c);
+            }
+            let resp = app.clone().oneshot(builder.body(Body::empty())?).await?;
+            ensure!(
+                resp.status() == StatusCode::OK,
+                "unauthenticated GET /api/auth/session expected 200 OK, got {}",
+                resp.status()
+            );
+            let body: Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await?)?;
+            ensure!(
+                body["authenticated"].as_bool() == Some(false),
+                "expected authenticated=false: {body}"
+            );
+            ensure!(
+                body.get("host_name").is_none(),
+                "unauthenticated GET /api/auth/session must NOT leak host_name: {body}"
+            );
+        }
+
+        let auth_req = Request::builder()
+            .uri("/api/auth/session")
+            .header(
+                header::COOKIE,
+                format!("{SESSION_COOKIE_NAME}={paired_cookie_token}"),
+            )
+            .body(Body::empty())?;
+        let auth_resp = app.clone().oneshot(auth_req).await?;
+        ensure!(
+            auth_resp.status() == StatusCode::OK,
+            "authenticated GET /api/auth/session expected 200 OK, got {}",
+            auth_resp.status()
+        );
+        let auth_body: Value =
+            serde_json::from_slice(&to_bytes(auth_resp.into_body(), 1024 * 1024).await?)?;
+        ensure!(
+            auth_body["authenticated"].as_bool() == Some(true)
+                && auth_body["host_name"]
+                    .as_str()
+                    .is_some_and(|h| !h.trim().is_empty()),
+            "authenticated GET /api/auth/session must include non-empty host_name: {auth_body}"
+        );
+        Ok::<(), anyhow::Error>(())
+    })?;
+
+    // 3. Active pairing code:
+    //    - Non-loopback forged CF-Visitor / X-Forwarded-Proto / CF-Connecting-IP is NOT trusted (`403` on HTTPS Origin,
+    //      and rotating forged CF-Connecting-IP over HTTP still rate-limits by real peer IP).
+    //    - Attacker `CF-Connecting-IP: 203.0.113.9` locks out after 5 failures (`429`), while
+    //      legitimate user `CF-Connecting-IP: 198.51.100.7` still pairs successfully (`200`).
+    let active_code =
+        world.server_call(HOST, "web.pair.create", json!({ "ttl_secs": 300 }))?["code"]
+            .as_str()
+            .context("web.pair.create missing active code")?
+            .to_owned();
+
+    let legit_session_token = rt.block_on(async {
+        // Non-loopback peer forging CF-Visitor + X-Forwarded-Proto + CF-Connecting-IP -> 403 Forbidden.
+        let (forged_status, _, _) = send_pair(
+            non_loopback_peer_a,
+            "https://canban.example.com",
+            "canban.example.com",
+            Some(r#"{"scheme":"https"}"#),
+            Some("https"),
+            Some("198.51.100.99"),
+            &active_code,
+            "Spoofed Proxy Attacker",
+        )
+        .await?;
+        ensure!(
+            forged_status == StatusCode::FORBIDDEN,
+            "non-loopback peer with forged CF-Visitor/X-Forwarded-Proto must fail Origin check with 403, got {forged_status}"
+        );
+
+        // Non-loopback peer rotating forged CF-Connecting-IP over HTTP still hits per-peer-IP lockout on attempt 5.
+        for attempt in 1..=5u32 {
+            let spoofed_ip = format!("198.51.100.{}", 20 + attempt);
+            let (status, _, _) = send_pair(
+                non_loopback_peer_b,
+                "http://canban.example.com",
+                "canban.example.com",
+                None,
+                None,
+                Some(&spoofed_ip),
+                &format!("NONL{attempt:04}"),
+                "Spoofed IP Attacker",
+            )
+            .await?;
+            let expected = if attempt < 5 {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::TOO_MANY_REQUESTS
+            };
+            ensure!(
+                status == expected,
+                "non-loopback rotating CF-Connecting-IP attempt {attempt}: expected {expected}, got {status}"
+            );
+        }
+
+        // Loopback Cloudflare proxy: attacker 203.0.113.9 fails 5 times -> 429 lockout for 203.0.113.9.
+        for attempt in 1..=5u32 {
+            let (status, _, _) = send_pair(
+                loopback_peer,
+                "https://canban.example.com",
+                "canban.example.com",
+                Some(r#"{"scheme":"https"}"#),
+                None,
+                Some("203.0.113.9"),
+                &format!("ATTK{attempt:04}"),
+                "CF Attacker",
+            )
+            .await?;
+            let expected = if attempt < 5 {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::TOO_MANY_REQUESTS
+            };
+            ensure!(
+                status == expected,
+                "attacker 203.0.113.9 attempt {attempt}: expected {expected}, got {status}"
+            );
+        }
+
+        // Locked-out attacker 203.0.113.9 is rejected with 429 even with the valid code.
+        let (attacker_valid_status, _, _) = send_pair(
+            loopback_peer,
+            "https://canban.example.com",
+            "canban.example.com",
+            Some(r#"{"scheme":"https"}"#),
+            None,
+            Some("203.0.113.9"),
+            &active_code,
+            "CF Attacker Locked",
+        )
+        .await?;
+        ensure!(
+            attacker_valid_status == StatusCode::TOO_MANY_REQUESTS,
+            "locked-out attacker 203.0.113.9 must receive 429 even with valid code, got {attacker_valid_status}"
+        );
+
+        // Legitimate user 198.51.100.7 STILL pairs successfully with the valid code (200 OK + `; Secure`).
+        let (legit_status, legit_cookie, legit_body) = send_pair(
+            loopback_peer,
+            "https://canban.example.com",
+            "canban.example.com",
+            Some(r#"{"scheme":"https"}"#),
+            None,
+            Some("198.51.100.7"),
+            &active_code,
+            "Legitimate iPhone",
+        )
+        .await?;
+        ensure!(
+            legit_status == StatusCode::OK && legit_body["authenticated"].as_bool() == Some(true),
+            "legitimate user 198.51.100.7 must still pair while 203.0.113.9 is locked out, got {legit_status}: {legit_body}"
+        );
+        let cookie_hdr = legit_cookie.context("missing Set-Cookie for legitimate CF user")?;
+        ensure!(
+            cookie_hdr.contains("; Secure"),
+            "legitimate CF user cookie must carry `; Secure`, got: {cookie_hdr}"
+        );
+        extract_cookie_token(&cookie_hdr)
+            .context("failed to extract legitimate CF user session token")
+    })?;
+
+    // 4. POST /api/rpc MUST block `web.cloudflare.token.set` and `web.cloudflare.token.clear` (403 Forbidden),
+    //    while allowing normal authenticated RPCs over CF-Visitor https.
+    let had_token_before = srv.has_cloudflare_tunnel_token();
+    rt.block_on(async {
+        let allowed_body = serde_json::to_vec(&json!({
+            "method": "app.state",
+            "params": {},
+        }))?;
+        let mut allowed_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/rpc")
+            .header(header::HOST, "canban.example.com")
+            .header(header::ORIGIN, "https://canban.example.com")
+            .header("cf-visitor", r#"{"scheme":"https"}"#)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(
+                header::COOKIE,
+                format!("{SESSION_COOKIE_NAME}={legit_session_token}"),
+            )
+            .body(Body::from(allowed_body))?;
+        allowed_req
+            .extensions_mut()
+            .insert(ConnectInfo(loopback_peer));
+        let allowed_resp = app.clone().oneshot(allowed_req).await?;
+        ensure!(
+            allowed_resp.status() == StatusCode::OK,
+            "allowed RPC over loopback CF-Visitor https expected 200 OK, got {}",
+            allowed_resp.status()
+        );
+
+        for (method, params) in [
+            (
+                "web.cloudflare.token.set",
+                json!({ "token": "should-never-be-accepted-via-webui" }),
+            ),
+            ("web.cloudflare.token.clear", json!({})),
+        ] {
+            let body_bytes = serde_json::to_vec(&json!({
+                "method": method,
+                "params": params,
+            }))?;
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/rpc")
+                .header(header::HOST, "canban.example.com")
+                .header(header::ORIGIN, "https://canban.example.com")
+                .header("cf-visitor", r#"{"scheme":"https"}"#)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::COOKIE,
+                    format!("{SESSION_COOKIE_NAME}={legit_session_token}"),
+                )
+                .body(Body::from(body_bytes))?;
+            req.extensions_mut().insert(ConnectInfo(loopback_peer));
+            let resp = app.clone().oneshot(req).await?;
+            ensure!(
+                resp.status() == StatusCode::FORBIDDEN,
+                "POST /api/rpc {method} MUST be blocked with 403 Forbidden, got {}",
+                resp.status()
+            );
+        }
+        Ok::<(), anyhow::Error>(())
+    })?;
+    ensure!(
+        srv.has_cloudflare_tunnel_token() == had_token_before,
+        "blocked POST /api/rpc cloudflare token RPCs must not mutate Vault state"
+    );
+
+    // 5. `diagnostics.status` reports `toolchain.cloudflared` cleanly (both absent & present).
+    let diag_missing = world.server_call(HOST, "diagnostics.status", json!({}))?;
+    let cf_diag_missing = &diag_missing["toolchain"]["cloudflared"];
+    ensure!(
+        cf_diag_missing["available"].as_bool() == Some(false)
+            && cf_diag_missing["path"].is_null()
+            && cf_diag_missing["version"].is_null()
+            && cf_diag_missing["error"]
+                .as_str()
+                .is_some_and(|e| e.to_ascii_lowercase().contains("cloudflared")),
+        "diagnostics.status toolchain.cloudflared missing-binary shape mismatch: {cf_diag_missing}"
+    );
+
+    let sim_exec = world
+        .exec_runner(HOST)
+        .context("SimExec missing on local-server")?;
+    sim_exec.register_executable("cloudflared", "/sim/bin/cloudflared");
+    let diag_present = world.server_call(HOST, "diagnostics.status", json!({}))?;
+    let cf_diag_present = &diag_present["toolchain"]["cloudflared"];
+    ensure!(
+        cf_diag_present["available"].as_bool() == Some(true)
+            && cf_diag_present["path"].as_str() == Some("/sim/bin/cloudflared")
+            && cf_diag_present["version"]
+                .as_str()
+                .is_some_and(|v| v.contains("cloudflared"))
+            && cf_diag_present["error"].is_null(),
+        "diagnostics.status toolchain.cloudflared available-binary shape mismatch: {cf_diag_present}"
+    );
+
+    world.hit("web_gateway.public_internet_security_hardening");
     Ok(())
 }
 

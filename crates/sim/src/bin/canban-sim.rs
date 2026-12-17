@@ -1038,6 +1038,9 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "web_gateway.push_foreground_suppression",
     "web_gateway.push_gone_and_failure_pruning",
     "web_gateway.bounce_recovery",
+    "web_gateway.cloudflare_tunnel_lifecycle_and_recovery",
+    "web_gateway.cloudflare_tunnel_vault_and_restart",
+    "web_gateway.public_internet_security_hardening",
     "web.wasm_brotli_and_etag_verified",
     "multi_host_web_payload.mobile_strip_verified",
     "multi_host_web_payload.if_none_match_verified",
@@ -1247,6 +1250,9 @@ const WEB_GATEWAY_LIFECYCLE_REQUIRED_COVERAGE: &[&str] = &[
     "web_gateway.push_foreground_suppression",
     "web_gateway.push_gone_and_failure_pruning",
     "web_gateway.bounce_recovery",
+    "web_gateway.cloudflare_tunnel_lifecycle_and_recovery",
+    "web_gateway.cloudflare_tunnel_vault_and_restart",
+    "web_gateway.public_internet_security_hardening",
     "web.wasm_brotli_and_etag_verified",
 ];
 
@@ -2850,8 +2856,8 @@ mod tests {
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(
             all.len(),
-            271,
-            "full suite coverage gate must require 271 properties"
+            274,
+            "full suite coverage gate must require 274 properties"
         );
         assert_eq!(
             unique.len(),

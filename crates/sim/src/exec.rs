@@ -3205,6 +3205,23 @@ impl CommandRunner for SimExec {
                     Ok(ok_out(&format!("{}\n", spec.args.join(" "))))
                 }
             }
+            "cloudflared" => {
+                if spec.args.first().map(String::as_str) == Some("--version") {
+                    Ok(ok_out(
+                        "cloudflared version 2025.4.0 (built 2025-04-01-0000 UTC)\n",
+                    ))
+                } else {
+                    st.blocked.push(spec.clone());
+                    let host = st.host_name.clone();
+                    drop(st);
+                    crate::trace::record_coverage_hit("exec.blocked_command");
+                    bail!(
+                        "SimExec({host}) blocked unexpected cloudflared command: {} {:?}",
+                        spec.program,
+                        spec.args
+                    );
+                }
+            }
             "git" => Ok(Self::run_git(&mut st, spec)),
             "sh" | "bash" | "zsh" => {
                 if let Some(res) = Self::run_shell(&mut st, spec) {
