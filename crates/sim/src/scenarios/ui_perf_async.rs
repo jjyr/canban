@@ -6573,7 +6573,316 @@ pub fn run(seed: u64) -> Result<u64> {
         desktop_workbench_tasks_ux_regressions(world, now_ms, seed)?;
         conversation_create_multihost_feedback_and_concurrency(world, now_ms, seed)?;
         mobile_conversation_create_feedback_and_concurrency(world, now_ms, seed)?;
+        transient_refresh_and_mutation_decoupling_regressions(world, now_ms, seed)?;
         InvariantOracle::default().check_quiescent_invariants(world)?;
         Ok(super::finalize_digest(world))
     })
+}
+
+fn transient_refresh_and_mutation_decoupling_regressions(
+    world: &mut SimWorld,
+    now_ms: u64,
+    seed: u64,
+) -> Result<()> {
+    use canban_ui::{
+        mobile::chrome::{host_connection_status_for_target, offline_banner_hosts},
+        presenter::{self, is_transient_connectivity_error},
+    };
+    use canban_ui_kit::Tone;
+
+    // 1a. Verify `is_transient_connectivity_error` classification across transient vs permanent errors.
+    for msg in [
+        "Network request failed: fetch error",
+        "HTTP 500: internal server error",
+        "HTTP 502 Bad Gateway",
+        "HTTP 502: upstream not found",
+        "HTTP 503 Service Unavailable",
+        "Could not refresh: HTTP 503: route not found",
+        "HTTP 504 Gateway Timeout",
+        "HTTP 504: upstream conflict",
+        "HTTP 408 Request Timeout",
+        "HTTP 429 Too Many Requests",
+        "Could not refresh: request timed out",
+        "Host is offline",
+        "WebSocket disconnected",
+    ] {
+        ensure!(
+            is_transient_connectivity_error(msg),
+            "expected transient connectivity classification for {msg:?}"
+        );
+    }
+    for msg in [
+        "",
+        "HTTP 400 Bad Request: invalid stage",
+        "HTTP 401 Unauthorized",
+        "HTTP 403 Forbidden",
+        "HTTP 404 Not Found",
+        "HTTP 404: card not found",
+        "HTTP 409 Conflict: revision conflict",
+        "Session expired",
+        "Card revision conflict (expected 3, got 2)",
+    ] {
+        ensure!(
+            !is_transient_connectivity_error(msg),
+            "expected permanent/domain classification for {msg:?}"
+        );
+    }
+
+    // 1b. Mount headless presenter with deterministic snapshot_fetcher + rpc_dispatcher.
+    let snap = build_fixture(1, now_ms);
+    let mut s = PerfSession::new(now_ms, seed ^ 0x51A0_0001, snap.clone(), "board", true)?;
+    let _ = s.requests();
+
+    let snap_queue: Arc<Mutex<VecDeque<Result<Option<Snapshot>>>>> =
+        Arc::new(Mutex::new(VecDeque::new()));
+    let fetcher_q = snap_queue.clone();
+    s.act(move |ui| {
+        ui.set_snapshot_fetcher(move || {
+            let next = fetcher_q
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Ok(None));
+            async move { next }
+        });
+    })?;
+
+    // Transient refresh error must keep `ui.operation_error` empty and leave `reconnect_epoch` at 0.
+    snap_queue
+        .lock()
+        .unwrap()
+        .push_back(Err(anyhow!("Network request failed: connection reset")));
+    s.act(presenter::refresh)?;
+    let (err_after_transient, transient_flag, epoch_after_transient) = s.read(|ui| {
+        (
+            ui.operation_error.get_untracked(),
+            ui.operation_error_transient.get_untracked(),
+            ui.reconnect_epoch.get_untracked(),
+        )
+    })?;
+    ensure!(
+        err_after_transient.is_empty() && !transient_flag && epoch_after_transient == 0,
+        "transient refresh error must stay quiet: err={err_after_transient:?} transient={transient_flag} epoch={epoch_after_transient}"
+    );
+
+    // Subsequent successful refresh recovers and bumps `reconnect_epoch`.
+    snap_queue.lock().unwrap().push_back(Ok(None));
+    s.act(presenter::refresh)?;
+    let epoch_after_recover = s.read(|ui| ui.reconnect_epoch.get_untracked())?;
+    ensure!(
+        epoch_after_recover == 1,
+        "successful refresh after transient failure must bump reconnect_epoch to 1, got {epoch_after_recover}"
+    );
+
+    // Pre-existing transient `operation_error` is auto-cleared on successful refresh + bumps epoch.
+    s.act(|ui| ui.set_operation_error("HTTP 503 Service Unavailable"))?;
+    let (pre_err, pre_transient) = s.read(|ui| {
+        (
+            ui.operation_error.get_untracked(),
+            ui.operation_error_transient.get_untracked(),
+        )
+    })?;
+    ensure!(
+        pre_err.contains("503") && pre_transient,
+        "expected transient flag true for 503 error: err={pre_err:?} transient={pre_transient}"
+    );
+    snap_queue.lock().unwrap().push_back(Ok(Some(snap.clone())));
+    s.act(presenter::refresh)?;
+    let (cleared_err, cleared_transient, epoch_after_clear) = s.read(|ui| {
+        (
+            ui.operation_error.get_untracked(),
+            ui.operation_error_transient.get_untracked(),
+            ui.reconnect_epoch.get_untracked(),
+        )
+    })?;
+    ensure!(
+        cleared_err.is_empty() && !cleared_transient && epoch_after_clear == 2,
+        "successful refresh must auto-clear transient error and bump reconnect_epoch: err={cleared_err:?} transient={cleared_transient} epoch={epoch_after_clear}"
+    );
+
+    // Permanent domain refresh error populates `ui.operation_error` with transient=false,
+    // and is NOT auto-cleared by a subsequent successful refresh.
+    snap_queue
+        .lock()
+        .unwrap()
+        .push_back(Err(anyhow!("HTTP 403 Forbidden: token revoked")));
+    s.act(presenter::refresh)?;
+    let (dom_err, dom_transient) = s.read(|ui| {
+        (
+            ui.operation_error.get_untracked(),
+            ui.operation_error_transient.get_untracked(),
+        )
+    })?;
+    ensure!(
+        dom_err.contains("403") && !dom_transient,
+        "domain refresh error must populate operation_error with transient=false: err={dom_err:?} transient={dom_transient}"
+    );
+    snap_queue.lock().unwrap().push_back(Ok(None));
+    s.act(presenter::refresh)?;
+    let (dom_err_still, epoch_unchanged) = s.read(|ui| {
+        (
+            ui.operation_error.get_untracked(),
+            ui.reconnect_epoch.get_untracked(),
+        )
+    })?;
+    ensure!(
+        dom_err_still.contains("403") && epoch_unchanged == 2,
+        "successful refresh must not auto-clear permanent domain error or spuriously bump epoch: err={dom_err_still:?} epoch={epoch_unchanged}"
+    );
+    s.act(|ui| ui.clear_operation_error())?;
+
+    // 2a. `card.move` succeeds on server while follow-up `app.state` fails transiently ->
+    //     mutation stays committed (no rollback, no red failure banner).
+    let mut moved_card = snap
+        .cards
+        .iter()
+        .find(|c| c.id == "card-000")
+        .context("fixture missing card-000")?
+        .clone();
+    moved_card.stage = "in_progress".into();
+    moved_card.revision += 1;
+
+    snap_queue
+        .lock()
+        .unwrap()
+        .push_back(Err(anyhow!("HTTP 503 Service Unavailable")));
+    s.act(|ui| presenter::move_card(ui, "card-000", "in_progress"))?;
+    let move_req = s.request("card.move")?;
+    s.respond(move_req, Ok(json!(moved_card)))?;
+    let (card_stage, op_err_move, in_flight_move) = s.read(|ui| {
+        let stage = ui.snapshot.with_untracked(|sn| {
+            sn.cards
+                .iter()
+                .find(|c| c.id == "card-000")
+                .map(|c| c.stage.clone())
+                .unwrap_or_default()
+        });
+        (
+            stage,
+            ui.operation_error.get_untracked(),
+            ui.in_flight_mutation_count(),
+        )
+    })?;
+    ensure!(
+        card_stage == "in_progress" && op_err_move.is_empty() && in_flight_move == 0,
+        "card.move must stay committed when follow-up app.state fails transiently: stage={card_stage:?} err={op_err_move:?} in_flight={in_flight_move}"
+    );
+    ensure!(
+        snap_queue.lock().unwrap().is_empty(),
+        "follow-up refresh must have consumed the queued transient snapshot failure"
+    );
+
+    // 2b. Non-immediate mutation (`tag.create`) succeeds while inline post-mutation snapshot
+    //     fetch fails transiently -> callback receives Ok, operation_error stays empty, and
+    //     follow-up refresh runs and bumps reconnect_epoch.
+    snap_queue
+        .lock()
+        .unwrap()
+        .push_back(Err(anyhow!("HTTP 502 Bad Gateway")));
+    snap_queue.lock().unwrap().push_back(Ok(None));
+    let non_imm_outcome: Arc<Mutex<Option<Result<Value, String>>>> = Arc::new(Mutex::new(None));
+    let non_imm_slot = non_imm_outcome.clone();
+    s.act(move |ui| {
+        presenter::dispatch_complete(
+            ui,
+            "tag.create",
+            json!({ "name": "resilient" }),
+            move |res| {
+                non_imm_slot.lock().unwrap().replace(res);
+            },
+        );
+    })?;
+    let tag_req = s.request("tag.create")?;
+    s.respond(tag_req, Ok(json!({ "name": "resilient" })))?;
+    ensure!(
+        matches!(non_imm_outcome.lock().unwrap().as_ref(), Some(Ok(_))),
+        "non-immediate mutation must succeed even if inline post-mutation app.state fails transiently"
+    );
+    let (op_err_tag, epoch_after_tag) = s.read(|ui| {
+        (
+            ui.operation_error.get_untracked(),
+            ui.reconnect_epoch.get_untracked(),
+        )
+    })?;
+    ensure!(
+        op_err_tag.is_empty() && epoch_after_tag == 3,
+        "decoupled post-mutation refresh must keep operation_error empty and recover cleanly: err={op_err_tag:?} epoch={epoch_after_tag}"
+    );
+    ensure!(
+        snap_queue.lock().unwrap().is_empty(),
+        "follow-up refresh after transient inline snapshot failure must have drained queue"
+    );
+
+    // 3. `host_connection_status_for_target` & `offline_banner_hosts` checks (WebUI vs native).
+    let local_base = snap
+        .host_summaries
+        .get("local")
+        .cloned()
+        .context("fixture missing local host")?;
+    let mut local_offline = local_base.clone();
+    local_offline.connection = HostConnectionState::Offline {
+        error: "ws closed".into(),
+        cached_at: Some(now_ms),
+    };
+    let mut local_reconnecting = local_base.clone();
+    local_reconnecting.connection = HostConnectionState::Reconnecting {
+        attempt: 2,
+        error: "ws closed".into(),
+    };
+    let mut remote_offline = local_offline.clone();
+    remote_offline.id = "devpc".into();
+    remote_offline.name = "devpc".into();
+    remote_offline.is_local = false;
+
+    ensure!(
+        host_connection_status_for_target(&local_offline, true)
+            == ("Offline · Cached".to_owned(), Tone::Attention),
+        "wasm32 local host when offline (cached) must report Offline · Cached/Attention, not Connected"
+    );
+    let mut local_offline_uncached = local_offline.clone();
+    local_offline_uncached.connection = HostConnectionState::Offline {
+        error: "ws closed".into(),
+        cached_at: None,
+    };
+    ensure!(
+        host_connection_status_for_target(&local_offline_uncached, true)
+            == ("Offline".to_owned(), Tone::Attention),
+        "wasm32 local host when offline (uncached) must report Offline/Attention, not Connected"
+    );
+    ensure!(
+        host_connection_status_for_target(&local_reconnecting, true)
+            == ("Reconnecting (#2)…".to_owned(), Tone::Info),
+        "wasm32 local host when reconnecting must report Reconnecting (#2)…/Info"
+    );
+    let (conn_label, conn_tone) = host_connection_status_for_target(&local_base, true);
+    ensure!(
+        conn_label.starts_with("Connected") && conn_tone == Tone::Success,
+        "wasm32 local host when connected must report Connected/Success, got ({conn_label:?}, {conn_tone:?})"
+    );
+    ensure!(
+        host_connection_status_for_target(&local_offline, false)
+            == ("Connected".to_owned(), Tone::Success),
+        "native local host keeps Connected/Success"
+    );
+
+    ensure!(
+        offline_banner_hosts(std::slice::from_ref(&local_offline), true).is_empty(),
+        "wasm32 offline_sync_banner must omit local host so only ws_reconnect_banner displays"
+    );
+    let mixed_hosts = [local_offline, remote_offline];
+    let web_mixed = offline_banner_hosts(&mixed_hosts, true);
+    ensure!(
+        web_mixed.len() == 1 && web_mixed[0].id == "devpc",
+        "wasm32 offline_sync_banner must still display offline remote hosts, got {:?}",
+        web_mixed.iter().map(|h| &h.id).collect::<Vec<_>>()
+    );
+    let native_mixed = offline_banner_hosts(&mixed_hosts, false);
+    ensure!(
+        native_mixed.len() == 1 && native_mixed[0].id == "devpc",
+        "native offline_sync_banner must retain offline remote hosts, got {:?}",
+        native_mixed.iter().map(|h| &h.id).collect::<Vec<_>>()
+    );
+
+    world.hit("ui_perf_async.transient_refresh_and_mutation_decoupled");
+    Ok(())
 }

@@ -8,8 +8,8 @@ use std::collections::BTreeSet;
 pub const CHAT_OUTBOX_INITIAL_BACKOFF_MS: u64 = 1_000;
 /// Maximum backoff delay (milliseconds) for transient chat send retries.
 pub const CHAT_OUTBOX_MAX_BACKOFF_MS: u64 = 15_000;
-/// Maximum consecutive transient failures before removing a stuck item so it cannot
-/// head-of-line block a thread indefinitely.
+/// Maximum consecutive transient failures before pausing automatic retries on an item
+/// (keeping it preserved in the outbox as retryable until reconnect or manual retry).
 pub const CHAT_OUTBOX_MAX_TRANSIENT_ATTEMPTS: u32 = 8;
 /// Default grace window (milliseconds) before surfacing a disconnect banner.
 pub const DEFAULT_RECONNECT_BANNER_GRACE_MS: u64 = 1_500;
@@ -34,19 +34,40 @@ pub struct QueuedChatSend {
     pub last_error: Option<String>,
 }
 
+impl QueuedChatSend {
+    /// Returns `true` when this item has reached the transient retry cap and is paused
+    /// awaiting reconnection or an explicit manual retry (never silently deleted).
+    pub fn is_paused_retryable(&self) -> bool {
+        self.next_retry_at_ms == u64::MAX || self.attempts >= CHAT_OUTBOX_MAX_TRANSIENT_ATTEMPTS
+    }
+}
+
 /// Deterministic FIFO outbound chat queue with per-thread ordering, exponential backoff,
-/// and JSON persistence.
+/// offline pause support, and JSON persistence.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChatOutboxQueue {
     #[serde(default)]
     items: Vec<QueuedChatSend>,
     #[serde(skip)]
     in_flight: BTreeSet<String>,
+    #[serde(skip)]
+    offline_paused: bool,
 }
 
 impl ChatOutboxQueue {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Pause or resume automatic retry dispatching while the client knows it is offline.
+    /// While offline, queued items stay preserved in FIFO order without burning retry attempts.
+    pub fn set_offline(&mut self, offline: bool) {
+        self.offline_paused = offline;
+    }
+
+    /// Returns `true` while outbox retries are paused due to offline state.
+    pub fn is_offline(&self) -> bool {
+        self.offline_paused
     }
 
     /// Enqueue a chat send in FIFO order. Duplicate `client_request_key` entries are ignored.
@@ -63,15 +84,21 @@ impl ChatOutboxQueue {
     }
 
     /// Returns the earliest FIFO item whose thread has no earlier pending item ahead of it,
-    /// is not currently in-flight, and whose `next_retry_at_ms <= now_ms`.
+    /// is not currently in-flight, is not paused awaiting reconnect/manual retry, and whose
+    /// `next_retry_at_ms <= now_ms`. Returns `None` while offline-paused.
     pub fn peek_ready(&self, now_ms: u64) -> Option<&QueuedChatSend> {
+        if self.offline_paused {
+            return None;
+        }
         let mut blocked_threads = BTreeSet::new();
         for item in &self.items {
             if !blocked_threads.insert(item.thread_id.as_str()) {
                 // Earlier item for this thread is still queued; preserve strict per-thread FIFO.
                 continue;
             }
-            if !self.in_flight.contains(&item.client_request_key) && item.next_retry_at_ms <= now_ms
+            if !self.in_flight.contains(&item.client_request_key)
+                && !item.is_paused_retryable()
+                && item.next_retry_at_ms <= now_ms
             {
                 return Some(item);
             }
@@ -79,16 +106,19 @@ impl ChatOutboxQueue {
         None
     }
 
-    /// Returns the earliest `next_retry_at_ms` among non-in-flight thread head items,
-    /// suitable for scheduling the next deterministic retry timer.
+    /// Returns the earliest `next_retry_at_ms` among non-in-flight, non-paused thread head items,
+    /// suitable for scheduling the next deterministic retry timer. Returns `None` while offline.
     pub fn next_wakeup_ms(&self) -> Option<u64> {
+        if self.offline_paused {
+            return None;
+        }
         let mut seen_threads = BTreeSet::new();
         let mut earliest: Option<u64> = None;
         for item in &self.items {
             if !seen_threads.insert(item.thread_id.as_str()) {
                 continue;
             }
-            if self.in_flight.contains(&item.client_request_key) {
+            if self.in_flight.contains(&item.client_request_key) || item.is_paused_retryable() {
                 continue;
             }
             earliest = Some(match earliest {
@@ -114,6 +144,12 @@ impl ChatOutboxQueue {
         self.in_flight.contains(key)
     }
 
+    /// Clears the in-flight mark for `key` without modifying attempts or removing the item
+    /// (used by cancellation RAII guards when an async send future is dropped mid-flight).
+    pub fn clear_in_flight(&mut self, key: &str) {
+        self.in_flight.remove(key);
+    }
+
     /// Acknowledges a successfully sent item and removes it from the queue.
     pub fn ack_sent(&mut self, key: &str) -> Option<QueuedChatSend> {
         self.in_flight.remove(key);
@@ -126,8 +162,12 @@ impl ChatOutboxQueue {
 
     /// Records a transient failure for `key`, clearing its in-flight mark, incrementing
     /// `attempts`, and scheduling exponential backoff (`1000ms * 2^(attempts - 1)`,
-    /// capped at `15_000ms`). Once `attempts >= CHAT_OUTBOX_MAX_TRANSIENT_ATTEMPTS`,
-    /// removes the item via [`Self::mark_permanent_failure`] and returns `None`.
+    /// capped at `15_000ms`).
+    ///
+    /// Never silently deletes the user's message: once `attempts >= CHAT_OUTBOX_MAX_TRANSIENT_ATTEMPTS`,
+    /// the item stays preserved in the queue as paused/retryable (`next_retry_at_ms = u64::MAX`)
+    /// until `on_reconnect(now_ms)` or `retry_paused(now_ms)` resumes it, returning `None`.
+    /// While `offline_paused` is active, transient failures do not burn retry attempts.
     pub fn mark_transient_failure(
         &mut self,
         key: &str,
@@ -136,32 +176,30 @@ impl ChatOutboxQueue {
     ) -> Option<u64> {
         self.in_flight.remove(key);
         let err_str = err.into();
-        let exceeded = {
-            let item = self
-                .items
-                .iter_mut()
-                .find(|i| i.client_request_key == key)?;
-            item.attempts = item.attempts.saturating_add(1);
-            item.attempts >= CHAT_OUTBOX_MAX_TRANSIENT_ATTEMPTS
-        };
-        if exceeded {
-            self.mark_permanent_failure(key, err_str);
-            return None;
-        }
         let item = self
             .items
             .iter_mut()
             .find(|i| i.client_request_key == key)?;
+        item.last_error = Some(err_str);
+        if self.offline_paused {
+            item.next_retry_at_ms = now_ms;
+            return None;
+        }
+        item.attempts = item.attempts.saturating_add(1);
+        if item.attempts >= CHAT_OUTBOX_MAX_TRANSIENT_ATTEMPTS {
+            item.next_retry_at_ms = u64::MAX;
+            return None;
+        }
         let shift = item.attempts.saturating_sub(1).min(16);
         let backoff_ms = CHAT_OUTBOX_INITIAL_BACKOFF_MS
             .saturating_mul(1u64 << shift)
             .min(CHAT_OUTBOX_MAX_BACKOFF_MS);
         item.next_retry_at_ms = now_ms.saturating_add(backoff_ms);
-        item.last_error = Some(err_str);
         Some(item.next_retry_at_ms)
     }
 
-    /// Removes a permanently failed item so it does not poison subsequent FIFO sends.
+    /// Removes a permanently failed item (e.g. HTTP 400/403/404 or domain validation error)
+    /// so it does not poison subsequent FIFO sends.
     pub fn mark_permanent_failure(
         &mut self,
         key: &str,
@@ -177,11 +215,35 @@ impl ChatOutboxQueue {
         Some(item)
     }
 
-    /// Resets `next_retry_at_ms = now_ms` for all pending (non-in-flight) items so they
-    /// flush immediately upon reconnect.
+    /// Resumes any paused/retryable items (resetting their attempt counter and scheduling
+    /// them immediately at `now_ms`). Returns the number of resumed items.
+    pub fn retry_paused(&mut self, now_ms: u64) -> usize {
+        let mut resumed = 0;
+        for item in &mut self.items {
+            if !self.in_flight.contains(&item.client_request_key) && item.is_paused_retryable() {
+                item.attempts = 0;
+                item.next_retry_at_ms = now_ms;
+                resumed += 1;
+            }
+        }
+        resumed
+    }
+
+    /// Returns `true` if any queued item is currently paused/retryable.
+    pub fn has_paused_retryable(&self) -> bool {
+        self.items.iter().any(QueuedChatSend::is_paused_retryable)
+    }
+
+    /// Clears offline pause, resumes any paused/retryable items, and resets
+    /// `next_retry_at_ms = now_ms` for all pending (non-in-flight) items so they
+    /// flush immediately in FIFO order upon reconnect.
     pub fn on_reconnect(&mut self, now_ms: u64) {
+        self.offline_paused = false;
         for item in &mut self.items {
             if !self.in_flight.contains(&item.client_request_key) {
+                if item.is_paused_retryable() {
+                    item.attempts = 0;
+                }
                 item.next_retry_at_ms = now_ms;
             }
         }

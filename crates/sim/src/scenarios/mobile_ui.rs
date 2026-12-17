@@ -517,7 +517,9 @@ pub(super) fn verify(world: &mut SimWorld, card_id: &str, project_id: &str) -> R
     verify_chats_badge_and_machine_hierarchy(now_ms, template_project)?;
     verify_mobile_chats_hierarchy_layout(now_ms, template_project)?;
     verify_mobile_new_conversation_flow(now_ms, &frames[0])?;
+    verify_mobile_create_card_flow(now_ms, &frames[0])?;
     verify_mobile_settings_layout_and_push_status(now_ms, &frames[0])?;
+    verify_mobile_web_layout_and_safe_areas(now_ms, card_id, &frames[0])?;
     world.hit("client_pages.mobile_chat_embed_and_refresh_checked");
     verify_mobile_keyboard_sink()?;
     let mut output = super::terminal_reading::TerminalReading::new();
@@ -3183,5 +3185,1304 @@ fn verify_mobile_settings_layout_and_push_status(
         );
     }
 
+    Ok(())
+}
+
+fn verify_mobile_create_card_flow(now_ms: u64, base_snapshot: &Snapshot) -> Result<()> {
+    use canban_ui::mobile::{DeepLinkTarget, MobileSheet};
+    use nsh_core::element::{JsHost, JsIn, JsOwned, JsValue, Local, PropError, TsTypes};
+
+    type CreateRpcReq = (&'static str, Value, String, oneshot::Sender<Result<Value>>);
+    type BoardAction = Box<dyn FnOnce(Ui, MobileState) + Send>;
+
+    #[derive(Clone, Default)]
+    struct BoardCreateDriver {
+        next: Arc<Mutex<Option<BoardAction>>>,
+        requests: Arc<Mutex<VecDeque<CreateRpcReq>>>,
+    }
+    impl PartialEq for BoardCreateDriver {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.next, &other.next)
+        }
+    }
+    impl Local for BoardCreateDriver {}
+    impl JsValue for BoardCreateDriver {
+        fn ts_type(_: &mut TsTypes) -> String {
+            "never".into()
+        }
+        fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
+            Err(PropError("Rust-only mobile board create probe".into()))
+        }
+        fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
+            Err(PropError("Rust-only mobile board create probe".into()))
+        }
+    }
+
+    #[derive(Clone, PartialEq, Props)]
+    struct MobileBoardCreateProbeProps {
+        #[prop(default)]
+        snapshot: Prop<Value>,
+        #[prop(default)]
+        now_ms: Prop<u64>,
+        #[prop(default)]
+        project_id: Prop<String>,
+        #[prop(default)]
+        driver: Prop<BoardCreateDriver>,
+    }
+
+    #[component]
+    fn MobileBoardCreateProbe(props: MobileBoardCreateProbeProps) -> impl IntoElement {
+        canban_ui_kit::tokens::install_theme();
+        let now_ms = props.now_ms.get_untracked();
+        let driver = props.driver.get_untracked();
+        let ui = Ui::with_clock(move || now_ms);
+        let state = MobileState::new();
+        let requests = driver.requests.clone();
+        ui.set_rpc_dispatcher(
+            canban_types::deterministic_id_gen(2026),
+            move |method, params, project| {
+                let (tx, rx) = oneshot::channel();
+                requests
+                    .lock()
+                    .unwrap()
+                    .push_back((method, params, project, tx));
+                async move { rx.await? }
+            },
+        );
+        let snapshot: Snapshot =
+            serde_json::from_value(props.snapshot.get_untracked()).expect("board create snapshot");
+        let hosts = snapshot.host_summaries.values().cloned().collect();
+        let pid = props.project_id.get_untracked();
+        batch(move || {
+            ui.runtime_clock.set(now_ms);
+            ui.apply_hosts(hosts);
+            ui.project.set(pid);
+            ui.snapshot.set(snapshot);
+            ui.snapshot_ready.set(true);
+            state.board_stage.set("develop".into());
+            state.select_tab(MobileTab::Board);
+        });
+
+        view()
+            .size_full()
+            .child(
+                view()
+                    .absolute()
+                    .label("__board_create_act")
+                    .on_press(move |_: &()| {
+                        let action = driver
+                            .next
+                            .lock()
+                            .unwrap()
+                            .take()
+                            .expect("queued mobile board action");
+                        action(ui, state);
+                    }),
+            )
+            .child(mobile::screen(ui, state))
+    }
+
+    // Build a deterministic 2-project snapshot with standard stages including "develop" and "review".
+    let mut snap = base_snapshot.clone();
+    let base_proj = snap
+        .projects
+        .first()
+        .context("mobile create card flow requires a project")?
+        .clone();
+    let mut proj_a = base_proj.clone();
+    proj_a.id = "mob-create-proj-a".into();
+    proj_a.name = "Mobile Alpha".into();
+    proj_a.workflow = canban_types::Workflow::default();
+    let mut proj_b = base_proj;
+    proj_b.id = "mob-create-proj-b".into();
+    proj_b.name = "Mobile Beta".into();
+    proj_b.workflow = canban_types::Workflow::default();
+    snap.projects = vec![proj_a.clone(), proj_b.clone()];
+    snap.cards.clear();
+    let host_id = snap
+        .host_summaries
+        .keys()
+        .next()
+        .cloned()
+        .unwrap_or_else(|| "local".into());
+    snap.entity_hosts.insert(proj_a.id.clone(), host_id.clone());
+    snap.entity_hosts.insert(proj_b.id.clone(), host_id);
+
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+    let _time = clock.enter();
+    let _rt = runtime.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(412.), px(915.)));
+    core.set_components(nsh_base::registry());
+    let driver = BoardCreateDriver::default();
+    let cap = driver.clone();
+    let snap_val = json!(snap);
+    let pid_a = proj_a.id.clone();
+    let pid_a_prop = pid_a.clone();
+    core.mount_root(&Root::new::<MobileBoardCreateProbe>(move || {
+        MobileBoardCreateProbeProps {
+            snapshot: snap_val.clone().into(),
+            now_ms: now_ms.into(),
+            project_id: pid_a_prop.clone().into(),
+            driver: cap.clone().into(),
+        }
+    }));
+    let mut mounted = Mounted::default();
+    mounted.pump(&mut core, &clock);
+
+    let act =
+        |core: &mut Core<ApproxTextEngine>, mounted: &mut Mounted, f: BoardAction| -> Result<()> {
+            driver.next.lock().unwrap().replace(f);
+            mounted.press(core, &clock, "__board_create_act")
+        };
+    type ObservedBoardState = (
+        bool,
+        Option<MobileSheet>,
+        Vec<MobileRoute>,
+        MobileTab,
+        String,
+        String,
+        String,
+        String,
+    );
+    let read_state =
+        |core: &mut Core<ApproxTextEngine>, mounted: &mut Mounted| -> Result<ObservedBoardState> {
+            let out = Arc::new(Mutex::new(None));
+            let slot = out.clone();
+            act(
+                core,
+                mounted,
+                Box::new(move |ui, st| {
+                    slot.lock().unwrap().replace((
+                        ui.is_mobile_shell(),
+                        st.sheet.get_untracked(),
+                        st.stack.get_untracked(),
+                        st.tab.get_untracked(),
+                        st.board_stage.get_untracked(),
+                        ui.project.get_untracked(),
+                        ui.card.get_untracked(),
+                        ui.toast.get_untracked(),
+                    ));
+                }),
+            )?;
+            let res = out
+                .lock()
+                .unwrap()
+                .take()
+                .context("missing observed state")?;
+            Ok(res)
+        };
+    let press_text_ancestor =
+        |core: &mut Core<ApproxTextEngine>, mounted: &mut Mounted, label: &str| -> Result<()> {
+            let text_id = mounted
+                .text_node(label)
+                .with_context(|| format!("missing text node {label:?}"))?;
+            let mut cur = Some(text_id);
+            let mut target = None;
+            while let Some(id) = cur {
+                if mounted
+                    .events
+                    .get(&id)
+                    .is_some_and(|mask| mask.contains(EventKind::Press))
+                {
+                    target = Some(id);
+                    break;
+                }
+                cur = mounted.parent.get(&id).copied();
+            }
+            let press_id =
+                target.with_context(|| format!("no press ancestor for text {label:?}"))?;
+            ensure!(
+                core.component_event(press_id, EventKind::Press, &EventPayload::None),
+                "press failed on {label:?}"
+            );
+            mounted.pump(core, &clock);
+            Ok(())
+        };
+
+    // 1. Viewing "develop" stage -> tap "New Card" -> initial stage defaults to "develop".
+    mounted.press(&mut core, &clock, "New Card")?;
+    let title_input = mounted
+        .input_configs
+        .iter()
+        .find_map(|(&id, cfg)| (cfg.placeholder == "Card title").then_some(id))
+        .context("missing Card title input in CreateCard sheet")?;
+    ensure!(
+        core.component_event(
+            title_input,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: "Ship Mobile Board Fix".into(),
+                count: 1,
+            },
+        ),
+        "Card title input rejected text"
+    );
+    mounted.pump(&mut core, &clock);
+
+    // 2. Submit -> dispatches `card.create` with `stage: "develop"`, button shows "Creating…".
+    press_text_ancestor(&mut core, &mut mounted, "Create Card")?;
+    ensure!(
+        mounted.has_text("Creating…"),
+        "Create Card button must switch to 'Creating…' while RPC is in flight"
+    );
+    let create_req = {
+        let mut q = driver.requests.lock().unwrap();
+        ensure!(
+            q.len() == 1,
+            "expected exactly 1 RPC on Create Card submit, got {}",
+            q.len()
+        );
+        q.pop_front().unwrap()
+    };
+    ensure!(
+        create_req.0 == "card.create"
+            && create_req.1["stage"] == "develop"
+            && create_req.1["title"] == "Ship Mobile Board Fix"
+            && create_req.1["project_id"] == pid_a,
+        "unexpected card.create payload: {} {}",
+        create_req.0,
+        create_req.1
+    );
+
+    // 3. Resolve with Card JSON -> stays on Board, no desktop leak, zero timeline.list RPCs,
+    //    card #42 visible on Board, toast "Created Card #42".
+    let created_card_id = "card-mobile-created-42".to_owned();
+    let created_card_json = json!({
+        "id": created_card_id,
+        "project_id": pid_a,
+        "number": 42,
+        "title": "Ship Mobile Board Fix",
+        "body": "Stay on board after create",
+        "stage": "develop",
+        "revision": 1,
+        "created_at": now_ms,
+    });
+    let _ = create_req.3.send(Ok(created_card_json));
+    mounted.pump(&mut core, &clock);
+
+    let stray_rpcs: Vec<&'static str> = driver
+        .requests
+        .lock()
+        .unwrap()
+        .drain(..)
+        .map(|r| r.0)
+        .collect();
+    ensure!(
+        !stray_rpcs.contains(&"timeline.list"),
+        "Mobile card.create leaked desktop open_card and dispatched timeline.list: {stray_rpcs:?}"
+    );
+    let (is_mobile, sheet, stack, tab, board_stage, project, ui_card, toast) =
+        read_state(&mut core, &mut mounted)?;
+    ensure!(
+        is_mobile
+            && sheet.is_none()
+            && stack.is_empty()
+            && tab == MobileTab::Board
+            && board_stage == "develop"
+            && ui_card.is_empty()
+            && toast == "Created Card #42",
+        "unexpected post-create state: mobile={is_mobile} sheet={sheet:?} stack={stack:?} tab={tab:?} stage={board_stage:?} proj={project:?} ui_card={ui_card:?} toast={toast:?}"
+    );
+    ensure!(
+        mounted.has_text("#42") && mounted.has_text("Ship Mobile Board Fix"),
+        "created Card #42 must render immediately on the Board"
+    );
+
+    // 4. Mid-RPC sheet dismiss + tab switch -> must not close unrelated sheet or push onto wrong tab.
+    mounted.press(&mut core, &clock, "New Card")?;
+    let title_input_2 = mounted
+        .input_configs
+        .iter()
+        .find_map(|(&id, cfg)| (cfg.placeholder == "Card title").then_some(id))
+        .context("missing Card title input on second CreateCard sheet")?;
+    ensure!(
+        core.component_event(
+            title_input_2,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: "Mid-RPC Race Card".into(),
+                count: 1,
+            },
+        ),
+        "second Card title input rejected text"
+    );
+    mounted.pump(&mut core, &clock);
+    press_text_ancestor(&mut core, &mut mounted, "Create Card")?;
+    let create_req_2 = driver
+        .requests
+        .lock()
+        .unwrap()
+        .pop_front()
+        .context("expected second card.create RPC")?;
+    ensure!(create_req_2.0 == "card.create");
+
+    // Dismiss CreateCard, switch to Settings, and open unrelated ThemePicker sheet while RPC is in flight.
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(|_, st| {
+            st.close_sheet();
+            st.select_tab(MobileTab::Settings);
+            st.open_sheet(MobileSheet::ThemePicker);
+        }),
+    )?;
+    let _ = create_req_2.3.send(Ok(json!({
+        "id": "card-mobile-created-43",
+        "project_id": pid_a,
+        "number": 43,
+        "title": "Mid-RPC Race Card",
+        "body": "",
+        "stage": "develop",
+        "revision": 1,
+        "created_at": now_ms,
+    })));
+    mounted.pump(&mut core, &clock);
+    let (_, sheet_race, stack_race, tab_race, _, _, ui_card_race, _) =
+        read_state(&mut core, &mut mounted)?;
+    ensure!(
+        sheet_race == Some(MobileSheet::ThemePicker)
+            && tab_race == MobileTab::Settings
+            && stack_race.is_empty()
+            && ui_card_race.is_empty(),
+        "mid-RPC completion must not clobber unrelated sheet/tab/stack: sheet={sheet_race:?} tab={tab_race:?} stack={stack_race:?} ui_card={ui_card_race:?}"
+    );
+
+    // 5. Long-press on Board card row opens `MobileSheet::MoveCard` directly on the press_target node,
+    //    and moving keeps `board_stage` unchanged with toast "Moved #42 to Review".
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(|_, st| {
+            st.close_sheet();
+            st.select_tab(MobileTab::Board);
+            st.board_stage.set("develop".into());
+        }),
+    )?;
+    let card_title_node = mounted
+        .text_node("Ship Mobile Board Fix")
+        .context("missing Card #42 title node on Board")?;
+    let mut cur = Some(card_title_node);
+    let mut card_press_node = None;
+    while let Some(id) = cur {
+        if mounted
+            .events
+            .get(&id)
+            .is_some_and(|mask| mask.contains(EventKind::Press))
+        {
+            card_press_node = Some(id);
+            break;
+        }
+        cur = mounted.parent.get(&id).copied();
+    }
+    let card_surface_id =
+        card_press_node.context("missing press_target ancestor for Board card row")?;
+    ensure!(
+        mounted
+            .events
+            .get(&card_surface_id)
+            .is_some_and(|mask| mask.contains(EventKind::LongPress)),
+        "Board card row must attach on_long_press directly onto card_surface (same node as on_press)"
+    );
+    ensure!(
+        core.component_event(card_surface_id, EventKind::LongPress, &EventPayload::None),
+        "LongPress event failed on Board card row"
+    );
+    mounted.pump(&mut core, &clock);
+    let (_, sheet_lp, _, _, _, _, _, _) = read_state(&mut core, &mut mounted)?;
+    ensure!(
+        sheet_lp == Some(MobileSheet::MoveCard(created_card_id.clone())),
+        "LongPress on Board card row must open MobileSheet::MoveCard, got {sheet_lp:?}"
+    );
+
+    // Move card #42 to "Review" from MoveCard sheet -> stays on "develop" stage + toast "Moved #42 to Review".
+    let _ = driver.requests.lock().unwrap().drain(..);
+    let review_text_id = mounted
+        .texts
+        .iter()
+        .filter_map(|(&id, t)| (t == "Review").then_some(id))
+        .max()
+        .context("missing Review option in MoveCard sheet")?;
+    let mut cur = Some(review_text_id);
+    let mut review_press_id = None;
+    while let Some(id) = cur {
+        if mounted
+            .events
+            .get(&id)
+            .is_some_and(|mask| mask.contains(EventKind::Press))
+        {
+            review_press_id = Some(id);
+            break;
+        }
+        cur = mounted.parent.get(&id).copied();
+    }
+    let review_btn = review_press_id.context("missing press target for Review stage row")?;
+    ensure!(
+        core.component_event(review_btn, EventKind::Press, &EventPayload::None),
+        "failed to press Review stage in MoveCard sheet"
+    );
+    mounted.pump(&mut core, &clock);
+    let move_req = driver
+        .requests
+        .lock()
+        .unwrap()
+        .pop_front()
+        .context("expected card.move RPC from MoveCard sheet")?;
+    ensure!(
+        move_req.0 == "card.move" && move_req.1["stage"] == "review",
+        "unexpected card.move RPC: {} {}",
+        move_req.0,
+        move_req.1
+    );
+    let _ = move_req.3.send(Ok(json!({
+        "id": created_card_id,
+        "project_id": pid_a,
+        "number": 42,
+        "title": "Ship Mobile Board Fix",
+        "body": "Stay on board after create",
+        "stage": "review",
+        "revision": 2,
+        "created_at": now_ms,
+    })));
+    mounted.pump(&mut core, &clock);
+    let (_, sheet_after_move, _, _, stage_after_move, _, _, toast_after_move) =
+        read_state(&mut core, &mut mounted)?;
+    ensure!(
+        sheet_after_move.is_none()
+            && stage_after_move == "develop"
+            && toast_after_move == "Moved #42 to Review",
+        "Board move must keep current board_stage and show toast: sheet={sheet_after_move:?} stage={stage_after_move:?} toast={toast_after_move:?}"
+    );
+
+    // 6. Cold-launch `?card=` deep link selects card.project_id + card.stage properly.
+    let target = DeepLinkTarget::parse_url("/?card=card-mobile-created-42")
+        .context("valid ?card= deep link")?;
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, st| {
+            ui.project.set("mob-create-proj-b".into());
+            st.board_stage.set("backlog".into());
+            st.select_tab(MobileTab::Chats);
+            st.navigate_deep_link(ui, target);
+        }),
+    )?;
+    let (_, _, stack_dl, tab_dl, stage_dl, proj_dl, _, _) = read_state(&mut core, &mut mounted)?;
+    ensure!(
+        proj_dl == pid_a
+            && stage_dl == "review"
+            && tab_dl == MobileTab::Board
+            && matches!(
+                stack_dl.last(),
+                Some(MobileRoute::Card { card_id, .. }) if card_id == &created_card_id
+            ),
+        "cold-launch ?card= deep link must select card project_id & stage: proj={proj_dl:?} stage={stage_dl:?} tab={tab_dl:?} stack={stack_dl:?}"
+    );
+
+    record_coverage_hit("mobile_ui.create_card_stays_on_board_verified");
+    Ok(())
+}
+
+fn verify_mobile_web_layout_and_safe_areas(
+    now_ms: u64,
+    _base_card_id: &str,
+    base_snapshot: &Snapshot,
+) -> Result<()> {
+    use canban_types::WorkflowRun;
+    use canban_ui::mobile::{CardSegment, MobileSheet, chrome::web_tab_bar_height};
+    use nsh_core::{
+        EdgeInsets,
+        element::{JsHost, JsIn, JsOwned, JsValue, Local, PropError, TsTypes},
+        platform::Idiom,
+    };
+
+    // 1. Pure tab bar height contract across Face ID iPhone, Android, and keyboard-open states.
+    ensure!(
+        (web_tab_bar_height(34.0, 0.0) - 71.0).abs() < 0.01,
+        "web_tab_bar_height(34., 0.) must be 71.0, got {}",
+        web_tab_bar_height(34.0, 0.0)
+    );
+    ensure!(
+        (web_tab_bar_height(0.0, 0.0) - 51.0).abs() < 0.01,
+        "web_tab_bar_height(0., 0.) must be 51.0, got {}",
+        web_tab_bar_height(0.0, 0.0)
+    );
+    ensure!(
+        (web_tab_bar_height(34.0, 336.0) - 51.0).abs() < 0.01,
+        "web_tab_bar_height(34., 336.) must collapse safe-area spacer when keyboard is open, got {}",
+        web_tab_bar_height(34.0, 336.0)
+    );
+
+    type WebRpcReq = (&'static str, Value, String, oneshot::Sender<Result<Value>>);
+    type WebAction = Box<dyn FnOnce(Ui, MobileState) + Send>;
+
+    #[derive(Clone, Default)]
+    struct MobileWebDriver {
+        next: Arc<Mutex<Option<WebAction>>>,
+        requests: Arc<Mutex<VecDeque<WebRpcReq>>>,
+    }
+    impl PartialEq for MobileWebDriver {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.next, &other.next)
+        }
+    }
+    impl Local for MobileWebDriver {}
+    impl JsValue for MobileWebDriver {
+        fn ts_type(_: &mut TsTypes) -> String {
+            "never".into()
+        }
+        fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
+            Err(PropError("Rust-only mobile web layout probe".into()))
+        }
+        fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
+            Err(PropError("Rust-only mobile web layout probe".into()))
+        }
+    }
+
+    #[derive(Clone, PartialEq, Props)]
+    struct MobileWebProbeProps {
+        #[prop(default)]
+        snapshot: Prop<Value>,
+        #[prop(default)]
+        now_ms: Prop<u64>,
+        #[prop(default)]
+        project_id: Prop<String>,
+        #[prop(default)]
+        driver: Prop<MobileWebDriver>,
+    }
+
+    #[component]
+    fn MobileWebProbe(props: MobileWebProbeProps) -> impl IntoElement {
+        canban_ui_kit::tokens::install_theme();
+        let now_ms = props.now_ms.get_untracked();
+        let driver = props.driver.get_untracked();
+        let ui = Ui::with_clock(move || now_ms);
+        let state = MobileState::new();
+        state.set_web_layout_preview(true);
+        let requests = driver.requests.clone();
+        ui.set_rpc_dispatcher(
+            canban_types::deterministic_id_gen(2026),
+            move |method, params, project| {
+                let (tx, rx) = oneshot::channel();
+                requests
+                    .lock()
+                    .unwrap()
+                    .push_back((method, params, project, tx));
+                async move { rx.await? }
+            },
+        );
+        let snapshot: Snapshot =
+            serde_json::from_value(props.snapshot.get_untracked()).expect("mobile web snapshot");
+        let hosts = snapshot.host_summaries.values().cloned().collect();
+        let pid = props.project_id.get_untracked();
+        let mut runtimes = AcpRuntimesState::fallback_preview();
+        runtimes.loaded = true;
+        batch(move || {
+            ui.runtime_clock.set(now_ms);
+            ui.apply_hosts(hosts);
+            ui.chats.acp_runtimes.set(runtimes);
+            ui.project.set(pid);
+            ui.snapshot.set(snapshot);
+            ui.snapshot_ready.set(true);
+        });
+
+        view()
+            .size_full()
+            .child(
+                view()
+                    .absolute()
+                    .label("__web_act")
+                    .on_press(move |_: &()| {
+                        let action = driver
+                            .next
+                            .lock()
+                            .unwrap()
+                            .take()
+                            .expect("queued mobile web action");
+                        action(ui, state);
+                    }),
+            )
+            .child(mobile::screen(ui, state))
+    }
+
+    let is_visible_node = |mounted: &Mounted, id: NodeId| -> bool {
+        let Some(frame) = mounted.frames.get(&id) else {
+            return false;
+        };
+        if frame.size.width.0 <= 0.5 || frame.size.height.0 <= 0.5 {
+            return false;
+        }
+        let mut cur = mounted.parent.get(&id).copied();
+        while let Some(pid) = cur {
+            if let Some(pf) = mounted.frames.get(&pid)
+                && (pf.size.width.0 <= 0.5 || pf.size.height.0 <= 0.5)
+            {
+                return false;
+            }
+            cur = mounted.parent.get(&pid).copied();
+        }
+        true
+    };
+
+    let assert_visible_targets_and_bounds = |mounted: &Mounted,
+                                             device: &str,
+                                             screen_name: &str,
+                                             viewport_w: f32|
+     -> Result<()> {
+        for (&id, &mask) in &mounted.events {
+            if !mask.contains(EventKind::Press) {
+                continue;
+            }
+            if mounted.labels.get(&id).map(String::as_str) == Some("__web_act") {
+                continue;
+            }
+            if !is_visible_node(mounted, id) {
+                continue;
+            }
+            let Some(rect) = mounted.abs_rect(id) else {
+                continue;
+            };
+            let lbl = mounted
+                .labels
+                .get(&id)
+                .map(String::as_str)
+                .unwrap_or("<pressable>");
+            ensure!(
+                rect.2 >= 43.5 && rect.3 >= 43.5,
+                "[{device} · {screen_name}] interactive target {lbl:?} ({id:?}) below 44x44 minimum: {rect:?}"
+            );
+            ensure!(
+                rect.0 >= -0.5 && rect.0 + rect.2 <= viewport_w + 0.5,
+                "[{device} · {screen_name}] interactive target {lbl:?} ({id:?}) overflowed {viewport_w}px width: {rect:?}"
+            );
+        }
+        Ok(())
+    };
+
+    let press_ancestor_rect = |mounted: &Mounted, label: &str| -> Result<(f32, f32, f32, f32)> {
+        let text_id = mounted
+            .text_node(label)
+            .with_context(|| format!("missing text node {label:?}"))?;
+        let mut cur = Some(text_id);
+        while let Some(id) = cur {
+            if mounted
+                .events
+                .get(&id)
+                .is_some_and(|mask| mask.contains(EventKind::Press))
+            {
+                return mounted
+                    .abs_rect(id)
+                    .with_context(|| format!("missing rect for press ancestor of {label:?}"));
+            }
+            cur = mounted.parent.get(&id).copied();
+        }
+        anyhow::bail!("no press ancestor found for {label:?}")
+    };
+
+    // Build a deterministic snapshot with a project, a workspace card ready for rework & deliver,
+    // and an active chat thread.
+    let mut snap = base_snapshot.clone();
+    let proj = snap
+        .projects
+        .first()
+        .cloned()
+        .context("mobile web layout probe requires a project")?;
+    let pid = proj.id.clone();
+    let host_id = snap
+        .host_summaries
+        .keys()
+        .next()
+        .cloned()
+        .unwrap_or_else(|| "local".into());
+    let diff_card_id = "card-mobile-web-diff".to_owned();
+    let mut diff_card = snap
+        .cards
+        .first()
+        .cloned()
+        .context("mobile web layout probe requires a card")?;
+    diff_card.id = diff_card_id.clone();
+    diff_card.project_id = pid.clone();
+    diff_card.number = 88;
+    diff_card.title = "Mobile Web Safe Area & Diff Card".into();
+    diff_card.stage = "review".into();
+    diff_card.worktree = Some("/tmp/mobile-web-wt".into());
+    diff_card.branch = Some("feat/mobile-web-layout".into());
+    diff_card.delivery = None;
+    diff_card.revision = 3;
+    snap.cards.push(diff_card);
+    snap.entity_hosts
+        .insert(diff_card_id.clone(), host_id.clone());
+
+    let wf_run = WorkflowRun {
+        id: "run-mobile-web-rework".into(),
+        project_id: pid.clone(),
+        card_id: Some(diff_card_id.clone()),
+        workflow_id: "default".into(),
+        definition_revision: 1,
+        definition: canban_types::WorkflowDefinition {
+            id: "default".into(),
+            name: "Default".into(),
+            scope: Default::default(),
+            columns: Vec::new(),
+            entries: std::collections::BTreeMap::new(),
+            steps: std::collections::BTreeMap::new(),
+            env: std::collections::BTreeMap::new(),
+            workspace: Default::default(),
+            max_steps: 100,
+        },
+        state: "waiting_approval".into(),
+        step: Some("review".into()),
+        visit: 1,
+        terminal_id: None,
+        trigger_event_id: None,
+        input_digest: String::new(),
+        inputs: json!({}),
+        outputs: std::collections::BTreeMap::new(),
+        history: Vec::new(),
+        error: None,
+        created_at: now_ms,
+        updated_at: now_ms,
+    };
+    snap.workflow_runs.push(wf_run);
+
+    let chat_tid = "thread:conv-mobile-web-layout".to_owned();
+    snap.chat_threads.push(ChatThreadSummary {
+        id: chat_tid.clone(),
+        owner: ThreadOwner::conversation("conv-mobile-web-layout", pid.clone()),
+        scope_id: Some(pid.clone()),
+        bot_id: Some(MAIN_BOT_ID.to_owned()),
+        title: "Mobile Web Layout Thread With Long Title To Verify Truncation".into(),
+        acp_agent: Some("agy".into()),
+        acp_model: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        pinned: false,
+        last_message_at: now_ms,
+        last_sequence: 1,
+        last_read_sequence: 0,
+        unread_count: 0,
+        last_preview: Some("Ready".into()),
+        active_acp_state: None,
+        active_orchestration: None,
+        last_error: None,
+        has_unread_error: false,
+        archived: false,
+        external_channel: None,
+        created_at: now_ms,
+    });
+    snap.entity_hosts.insert(chat_tid.clone(), host_id);
+
+    let diff_response = json!({
+        "total_additions": 3,
+        "total_deletions": 1,
+        "truncated": false,
+        "files": [{
+            "filename": "src/mobile_layout_diff.rs",
+            "status": "modified",
+            "additions": 3,
+            "deletions": 1,
+            "patch": "@@ -1,3 +1,5 @@\n fn safe_bottom() -> f32 {\n-    58.0\n+    let very_long_mobile_web_diff_line_for_horizontal_scroll_background_verification_0123456789_abcdef_ghijkl = 71.0;\n+    very_long_mobile_web_diff_line_for_horizontal_scroll_background_verification_0123456789_abcdef_ghijkl\n }\n"
+        }]
+    });
+    let chat_msg = ChatMessage {
+        id: "msg-mobile-web-1".into(),
+        thread_id: chat_tid.clone(),
+        sequence: 1,
+        client_request_key: None,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: MAIN_BOT_ID.into(),
+        profile_id: None,
+        parts: vec![ChatContentPart::Text {
+            text: "Safe-area check:\n```rust\nlet long_code_line_that_must_scroll_horizontally_on_mobile_without_clipping_0123456789 = true;\n```".into(),
+        }],
+        status: ChatMessageStatus::Completed,
+        external_sender: None,
+        created_at: now_ms,
+        updated_at: now_ms,
+    };
+
+    let drain_default_rpcs = |driver: &MobileWebDriver, diff_payload: &Value, msg: &ChatMessage| {
+        let mut q = driver.requests.lock().unwrap();
+        while let Some((method, _, _, tx)) = q.pop_front() {
+            match method {
+                "git.compare" => {
+                    let _ = tx.send(Ok(diff_payload.clone()));
+                }
+                "chat.messages.list" => {
+                    let _ = tx.send(Ok(json!({ "messages": [msg] })));
+                }
+                "acp.commands.list" => {
+                    let _ = tx.send(Ok(json!({ "commands": [] })));
+                }
+                "chat.mark_read" => {
+                    let _ = tx.send(Ok(json!({ "ok": true })));
+                }
+                _ => {
+                    let _ = tx.send(Ok(json!({})));
+                }
+            }
+        }
+    };
+
+    // 2. Multi-device geometry & safe-area verification across 3 phone viewports.
+    let devices: [(&str, f32, f32, f32, f32, f32); 3] = [
+        ("iPhone Face ID", 390.0, 844.0, 59.0, 34.0, 336.0),
+        ("iPhone SE", 375.0, 667.0, 0.0, 0.0, 260.0),
+        ("Android", 412.0, 915.0, 0.0, 0.0, 300.0),
+    ];
+
+    for (device, w, h, safe_top, safe_bottom, kb_h) in devices {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        let mut core = Core::new(ApproxTextEngine, size(px(w), px(h)));
+        core.set_header_heights(nsh_core::NO_NATIVE_HEADER.0, nsh_core::NO_NATIVE_HEADER.1);
+        core.set_components(nsh_base::registry());
+        let env_closed = Environment {
+            window: size(px(w), px(h)),
+            safe_area: EdgeInsets {
+                top: px(safe_top),
+                right: px(0.0),
+                bottom: px(safe_bottom),
+                left: px(0.0),
+            },
+            keyboard_height: px(0.0),
+            idiom: Idiom::Phone,
+            ..Default::default()
+        };
+        core.set_environment(env_closed);
+        let driver = MobileWebDriver::default();
+        let cap = driver.clone();
+        let snap_val = json!(snap);
+        let pid_prop = pid.clone();
+        core.mount_root(&Root::new::<MobileWebProbe>(move || MobileWebProbeProps {
+            snapshot: snap_val.clone().into(),
+            now_ms: now_ms.into(),
+            project_id: pid_prop.clone().into(),
+            driver: cap.clone().into(),
+        }));
+        let mut mounted = Mounted::default();
+        mounted.pump(&mut core, &clock);
+
+        let act = |core: &mut Core<ApproxTextEngine>,
+                   mounted: &mut Mounted,
+                   f: WebAction|
+         -> Result<()> {
+            driver.next.lock().unwrap().replace(f);
+            mounted.press(core, &clock, "__web_act")
+        };
+
+        // 2a. Root Chats tab with keyboard closed: tab bar height & zero overlap / zero dead gap with retained_web_tab_layer.
+        let expected_tab_h = web_tab_bar_height(safe_bottom, 0.0);
+        let tab_bar_id = mounted
+            .node("Mobile tab bar")
+            .with_context(|| format!("[{device}] missing Mobile tab bar"))?;
+        let tab_bar_rect = mounted
+            .abs_rect(tab_bar_id)
+            .with_context(|| format!("[{device}] missing Mobile tab bar rect"))?;
+        ensure!(
+            (tab_bar_rect.3 - expected_tab_h).abs() <= 1.0,
+            "[{device}] Mobile tab bar height must equal {expected_tab_h}, got {tab_bar_rect:?}"
+        );
+        ensure!(
+            ((tab_bar_rect.1 + tab_bar_rect.3) - h).abs() <= 1.0,
+            "[{device}] Mobile tab bar must sit flush at bottom {h}, got {tab_bar_rect:?}"
+        );
+        let chats_scroll_id = mounted
+            .kinds
+            .iter()
+            .find_map(|(&id, &kind)| {
+                (kind == ViewKind::Scroll && is_visible_node(&mounted, id)).then_some(id)
+            })
+            .with_context(|| format!("[{device}] missing visible Chats tab scroll"))?;
+        let chats_scroll_rect = mounted
+            .abs_rect(chats_scroll_id)
+            .with_context(|| format!("[{device}] missing Chats tab scroll rect"))?;
+        let layer_bottom = chats_scroll_rect.1 + chats_scroll_rect.3;
+        ensure!(
+            (layer_bottom - tab_bar_rect.1).abs() <= 1.0,
+            "[{device}] retained_web_tab_layer bottom ({layer_bottom}) and Mobile tab bar top ({}) must meet with <= 1px gap/overlap",
+            tab_bar_rect.1
+        );
+        assert_visible_targets_and_bounds(&mounted, device, "root-tabs", w)?;
+
+        // 2b. Keyboard opens: #app shrinks to (h - kb_h), tab bar hides cleanly, tab layer expands to full height.
+        let app_kb_h = h - kb_h;
+        core.set_viewport(size(px(w), px(app_kb_h)));
+        core.set_environment(Environment {
+            window: size(px(w), px(app_kb_h)),
+            safe_area: EdgeInsets {
+                top: px(safe_top),
+                right: px(0.0),
+                bottom: px(safe_bottom),
+                left: px(0.0),
+            },
+            keyboard_height: px(kb_h),
+            idiom: Idiom::Phone,
+            ..Default::default()
+        });
+        mounted.pump(&mut core, &clock);
+        let tab_bar_hidden = mounted
+            .node("Mobile tab bar")
+            .is_none_or(|id| !is_visible_node(&mounted, id));
+        ensure!(
+            tab_bar_hidden,
+            "[{device}] Mobile tab bar must be hidden when keyboard is open"
+        );
+        let chats_scroll_kb_rect = mounted
+            .abs_rect(chats_scroll_id)
+            .with_context(|| format!("[{device}] missing Chats scroll rect under keyboard"))?;
+        ensure!(
+            ((chats_scroll_kb_rect.1 + chats_scroll_kb_rect.3) - app_kb_h).abs() <= 1.0,
+            "[{device}] retained_web_tab_layer must collapse bottom inset to 0 under keyboard: rect={chats_scroll_kb_rect:?} app_kb_h={app_kb_h}"
+        );
+
+        // 2c. Bottom sheet stays within #app bounds when keyboard is open.
+        let pid_sheet = pid.clone();
+        act(
+            &mut core,
+            &mut mounted,
+            Box::new(move |_, st| st.open_sheet(MobileSheet::CreateCard(pid_sheet))),
+        )?;
+        let sheet_id = mounted
+            .node("Mobile sheet")
+            .with_context(|| format!("[{device}] missing Mobile sheet under keyboard"))?;
+        let sheet_rect = mounted
+            .abs_rect(sheet_id)
+            .with_context(|| format!("[{device}] missing Mobile sheet rect"))?;
+        ensure!(
+            sheet_rect.1 >= -0.5
+                && sheet_rect.1 + sheet_rect.3 <= app_kb_h + 0.5
+                && sheet_rect.0 >= -0.5
+                && sheet_rect.0 + sheet_rect.2 <= w + 0.5,
+            "[{device}] Mobile sheet escaped #app bounds ({w}x{app_kb_h}) when keyboard opened: {sheet_rect:?}"
+        );
+        act(&mut core, &mut mounted, Box::new(|_, st| st.close_sheet()))?;
+
+        // Restore keyboard closed for pushed Chat thread verification.
+        core.set_viewport(size(px(w), px(h)));
+        core.set_environment(env_closed);
+        mounted.pump(&mut core, &clock);
+
+        // 2d. Pushed Chat thread: safe-area composer padding, SubmitBehavior::Newline, balanced header, keyboard clearance.
+        let tid_push = chat_tid.clone();
+        act(
+            &mut core,
+            &mut mounted,
+            Box::new(move |_, st| st.push_chat(tid_push)),
+        )?;
+        drain_default_rpcs(&driver, &diff_response, &chat_msg);
+        mounted.pump(&mut core, &clock);
+
+        let composer_input = mounted
+            .input_configs
+            .iter()
+            .find_map(|(&id, cfg)| {
+                (cfg.placeholder == "Message #Task, #file, or /command…").then_some(id)
+            })
+            .with_context(|| format!("[{device}] missing mobile chat composer input"))?;
+        ensure!(
+            mounted.input_configs[&composer_input].submit() == SubmitBehavior::Newline,
+            "[{device}] mobile chat composer must use SubmitBehavior::Newline"
+        );
+        let send_id = mounted
+            .node("Send")
+            .with_context(|| format!("[{device}] missing Chat Send button"))?;
+        let send_rect = mounted
+            .abs_rect(send_id)
+            .with_context(|| format!("[{device}] missing Chat Send rect"))?;
+        ensure!(
+            send_rect.1 + send_rect.3 <= h - safe_bottom + 0.5,
+            "[{device}] Chat Send button ({send_rect:?}) overlapped bottom safe area (limit={})",
+            h - safe_bottom
+        );
+        let composer_id = mounted
+            .node("Chat composer")
+            .with_context(|| format!("[{device}] missing Chat composer container"))?;
+        let composer_rect = mounted
+            .abs_rect(composer_id)
+            .with_context(|| format!("[{device}] missing Chat composer rect"))?;
+        ensure!(
+            composer_rect.1 + composer_rect.3 <= h + 0.5
+                && send_rect.1 + send_rect.3
+                    <= composer_rect.1 + composer_rect.3 - safe_bottom.max(10.0) + 1.0,
+            "[{device}] Chat composer ({composer_rect:?}) did not apply reactive bottom safe padding for Send ({send_rect:?})"
+        );
+        assert_visible_targets_and_bounds(&mounted, device, "chat-thread-kb-closed", w)?;
+
+        // Open keyboard on pushed Chat thread: Send clears keyboard cleanly (without extra safe_bottom gap).
+        core.set_viewport(size(px(w), px(app_kb_h)));
+        core.set_environment(Environment {
+            window: size(px(w), px(app_kb_h)),
+            safe_area: EdgeInsets {
+                top: px(safe_top),
+                right: px(0.0),
+                bottom: px(safe_bottom),
+                left: px(0.0),
+            },
+            keyboard_height: px(kb_h),
+            idiom: Idiom::Phone,
+            ..Default::default()
+        });
+        mounted.pump(&mut core, &clock);
+        let send_kb_rect = mounted
+            .abs_rect(send_id)
+            .with_context(|| format!("[{device}] missing Chat Send rect under keyboard"))?;
+        let send_kb_bottom = send_kb_rect.1 + send_kb_rect.3;
+        ensure!(
+            send_kb_bottom <= app_kb_h - 10.0 + 0.5 && send_kb_bottom >= app_kb_h - 10.0 - 1.5,
+            "[{device}] Chat Send button ({send_kb_rect:?}) must sit 10px above keyboard top ({app_kb_h}) without wasted safe-area gap"
+        );
+        assert_visible_targets_and_bounds(&mounted, device, "chat-thread-kb-open", w)?;
+
+        // Restore keyboard closed and switch to Card Diff segment.
+        core.set_viewport(size(px(w), px(h)));
+        core.set_environment(env_closed);
+        let diff_cid_push = diff_card_id.clone();
+        act(
+            &mut core,
+            &mut mounted,
+            Box::new(move |_, st| {
+                st.pop();
+                st.push_card(diff_cid_push, CardSegment::Diff);
+            }),
+        )?;
+        drain_default_rpcs(&driver, &diff_response, &chat_msg);
+        mounted.pump(&mut core, &clock);
+
+        // 2e. Diff sticky bottom bar clears safe_area.bottom and copy button is >= 44x44.
+        let deliver_rect = press_ancestor_rect(&mounted, "Deliver…")?;
+        let rework_rect = press_ancestor_rect(&mounted, "Return for Rework")?;
+        ensure!(
+            deliver_rect.1 + deliver_rect.3 <= h - safe_bottom + 0.5
+                && rework_rect.1 + rework_rect.3 <= h - safe_bottom + 0.5,
+            "[{device}] Diff sticky bar buttons overlapped safe_area.bottom (limit={}): deliver={deliver_rect:?} rework={rework_rect:?}",
+            h - safe_bottom
+        );
+        let copy_path_id = mounted
+            .node("Copy file path src/mobile_layout_diff.rs")
+            .with_context(|| format!("[{device}] missing Diff file-path copy button"))?;
+        let copy_path_rect = mounted
+            .abs_rect(copy_path_id)
+            .with_context(|| format!("[{device}] missing Diff file-path copy rect"))?;
+        ensure!(
+            copy_path_rect.2 >= 43.5 && copy_path_rect.3 >= 43.5,
+            "[{device}] Diff file-path copy button must be >= 44x44, got {copy_path_rect:?}"
+        );
+        ensure!(
+            copy_path_rect.0 + copy_path_rect.2 <= w + 0.5,
+            "[{device}] Diff file-path copy button overflowed viewport width {w}: {copy_path_rect:?}"
+        );
+        assert_visible_targets_and_bounds(&mounted, device, "card-diff", w)?;
+    }
+
+    // 3. Chat thread transient `chat.messages.list` failure -> `ui.bump_reconnect_epoch()` auto-recovery
+    //    with ZERO manual Retry clicks (both empty-thread error recovery and cached-messages suppression).
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        let mut core = Core::new(ApproxTextEngine, size(px(390.), px(844.)));
+        core.set_header_heights(nsh_core::NO_NATIVE_HEADER.0, nsh_core::NO_NATIVE_HEADER.1);
+        core.set_components(nsh_base::registry());
+        let driver = MobileWebDriver::default();
+        let cap = driver.clone();
+        let snap_val = json!(snap);
+        let pid_prop = pid.clone();
+        core.mount_root(&Root::new::<MobileWebProbe>(move || MobileWebProbeProps {
+            snapshot: snap_val.clone().into(),
+            now_ms: now_ms.into(),
+            project_id: pid_prop.clone().into(),
+            driver: cap.clone().into(),
+        }));
+        let mut mounted = Mounted::default();
+        mounted.pump(&mut core, &clock);
+
+        let act = |core: &mut Core<ApproxTextEngine>,
+                   mounted: &mut Mounted,
+                   f: WebAction|
+         -> Result<()> {
+            driver.next.lock().unwrap().replace(f);
+            mounted.press(core, &clock, "__web_act")
+        };
+
+        let tid_push = chat_tid.clone();
+        act(
+            &mut core,
+            &mut mounted,
+            Box::new(move |_, st| st.push_chat(tid_push)),
+        )?;
+
+        // Fail initial `chat.messages.list` transiently.
+        let mut failed_initial = false;
+        {
+            let mut q = driver.requests.lock().unwrap();
+            while let Some((method, _, _, tx)) = q.pop_front() {
+                if method == "chat.messages.list" {
+                    let _ = tx.send(Err(anyhow::anyhow!("transient gateway drop")));
+                    failed_initial = true;
+                } else {
+                    let _ = tx.send(Ok(json!({ "commands": [] })));
+                }
+            }
+        }
+        ensure!(
+            failed_initial,
+            "expected initial chat.messages.list RPC on pushed Chat thread"
+        );
+        mounted.pump(&mut core, &clock);
+        ensure!(
+            mounted.contains_text("transient gateway drop") && mounted.has_text("Retry"),
+            "empty Chat thread must display load_error banner on initial failure"
+        );
+
+        // Bump `ui.reconnect_epoch` WITHOUT clicking Retry -> auto-retries, clears load_error, renders server messages.
+        act(
+            &mut core,
+            &mut mounted,
+            Box::new(|ui, _| ui.bump_reconnect_epoch()),
+        )?;
+        let recovered_msg = ChatMessage {
+            id: "msg-recovered-1".into(),
+            thread_id: chat_tid.clone(),
+            sequence: 2,
+            client_request_key: None,
+            sender_kind: ChatSenderKind::Bot,
+            sender_id: MAIN_BOT_ID.into(),
+            profile_id: None,
+            parts: vec![ChatContentPart::Text {
+                text: "Recovered automatically on reconnect epoch bump".into(),
+            }],
+            status: ChatMessageStatus::Completed,
+            external_sender: None,
+            created_at: now_ms + 1000,
+            updated_at: now_ms + 1000,
+        };
+        let mut retried_list = false;
+        {
+            let mut q = driver.requests.lock().unwrap();
+            while let Some((method, _, _, tx)) = q.pop_front() {
+                if method == "chat.messages.list" {
+                    let _ = tx.send(Ok(json!({ "messages": [recovered_msg.clone()] })));
+                    retried_list = true;
+                } else {
+                    let _ = tx.send(Ok(json!({ "ok": true })));
+                }
+            }
+        }
+        ensure!(
+            retried_list,
+            "bumping ui.reconnect_epoch must automatically re-dispatch chat.messages.list without manual Retry"
+        );
+        mounted.pump(&mut core, &clock);
+        ensure!(
+            !mounted.contains_text("transient gateway drop"),
+            "load_error banner must clear after reconnect_epoch recovery"
+        );
+        ensure!(
+            mounted.contains_text("Recovered automatically on reconnect epoch bump"),
+            "server messages must render after reconnect_epoch auto-recovery"
+        );
+
+        // Cached messages suppression: a subsequent transient failure must NOT show a red error banner.
+        act(
+            &mut core,
+            &mut mounted,
+            Box::new(|ui, _| ui.bump_reconnect_epoch()),
+        )?;
+        let mut retried_cached_list = false;
+        {
+            let mut q = driver.requests.lock().unwrap();
+            while let Some((method, _, _, tx)) = q.pop_front() {
+                if method == "chat.messages.list" {
+                    let _ = tx.send(Err(anyhow::anyhow!("transient cached refresh drop")));
+                    retried_cached_list = true;
+                } else {
+                    let _ = tx.send(Ok(json!({ "ok": true })));
+                }
+            }
+        }
+        ensure!(
+            retried_cached_list,
+            "second ui.bump_reconnect_epoch() must re-dispatch chat.messages.list even with cached messages"
+        );
+        mounted.pump(&mut core, &clock);
+        ensure!(
+            !mounted.contains_text("transient cached refresh drop"),
+            "transient chat.messages.list failure must NOT show red error banner when cached messages exist"
+        );
+        ensure!(
+            mounted.contains_text("Recovered automatically on reconnect epoch bump"),
+            "cached messages must remain visible during transient refresh failure"
+        );
+
+        // Diff segment transient `git.compare` failure -> `ui.bump_reconnect_epoch()` auto-recovery
+        // with ZERO manual Retry clicks.
+        let diff_cid_recover = diff_card_id.clone();
+        act(
+            &mut core,
+            &mut mounted,
+            Box::new(move |_, st| {
+                st.pop();
+                st.push_card(diff_cid_recover, CardSegment::Diff);
+            }),
+        )?;
+        let mut failed_diff = false;
+        {
+            let mut q = driver.requests.lock().unwrap();
+            while let Some((method, _, _, tx)) = q.pop_front() {
+                if method == "git.compare" {
+                    let _ = tx.send(Err(anyhow::anyhow!("transient diff gateway drop")));
+                    failed_diff = true;
+                } else {
+                    let _ = tx.send(Ok(json!({ "ok": true })));
+                }
+            }
+        }
+        ensure!(
+            failed_diff,
+            "expected initial git.compare RPC on pushed Card Diff segment"
+        );
+        mounted.pump(&mut core, &clock);
+        ensure!(
+            mounted.contains_text("transient diff gateway drop") && mounted.has_text("Retry"),
+            "Diff segment must display error banner with inline Retry on transient git.compare failure"
+        );
+
+        act(
+            &mut core,
+            &mut mounted,
+            Box::new(|ui, _| ui.bump_reconnect_epoch()),
+        )?;
+        let mut retried_diff = false;
+        {
+            let mut q = driver.requests.lock().unwrap();
+            while let Some((method, _, _, tx)) = q.pop_front() {
+                if method == "git.compare" {
+                    let _ = tx.send(Ok(diff_response.clone()));
+                    retried_diff = true;
+                } else {
+                    let _ = tx.send(Ok(json!({ "ok": true })));
+                }
+            }
+        }
+        ensure!(
+            retried_diff,
+            "bumping ui.reconnect_epoch must automatically re-dispatch git.compare without manual Retry"
+        );
+        mounted.pump(&mut core, &clock);
+        ensure!(
+            !mounted.contains_text("transient diff gateway drop"),
+            "Diff error banner must clear after reconnect_epoch recovery"
+        );
+        ensure!(
+            mounted.contains_text("src/mobile_layout_diff.rs"),
+            "Diff viewer must render recovered file diff after reconnect_epoch bump"
+        );
+    }
+
+    record_coverage_hit("mobile_ui.web_safe_area_and_reconnect_recovery_verified");
     Ok(())
 }

@@ -525,7 +525,7 @@ fn screen_with_create(ui: Ui, state: MobileState, create_open: Signal<bool>) -> 
             view()
                 .w_full()
                 .pt_2()
-                .pb(px(40.))
+                .pb(move || px(safe_area().bottom.0.max(40.)))
                 .gap_5()
                 .child(dynamic(move || {
                     let m = model.get();

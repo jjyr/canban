@@ -35,6 +35,18 @@ impl PendingRemoteRestore {
         })
     }
 
+    pub fn from_bootstrap_with_hosts(
+        projects: &[Project],
+        saved: Option<&str>,
+        restored: Option<&str>,
+        hosts: &[HostSummary],
+    ) -> Option<Self> {
+        let mut slot = Self::from_bootstrap(projects, saved, restored);
+        let current = restored.unwrap_or_default();
+        let _ = Self::resolve(&mut slot, current, projects, hosts);
+        slot
+    }
+
     pub fn resolve(
         slot: &mut Option<Self>,
         current_project: &str,
@@ -71,24 +83,28 @@ impl PendingRemoteRestore {
 }
 
 pub fn remember(ui: Ui) {
-    let Some(backend) = crate::backend::get() else {
-        return;
-    };
     let pending = signal(None::<String>);
     let saving = signal(false);
     let queued = stored(ui.project.get_untracked());
     effect(move || {
         let _ = ui.update.get();
+        let _ = ui.reconnect_epoch.get();
+        let id = ui.project.get();
+        if id.is_empty() {
+            queued.replace(String::new());
+            return;
+        }
+        if !ui.snapshot_ready.get() || !ui.has_rpc_dispatcher() {
+            return;
+        }
         #[cfg(feature = "local-host")]
         if crate::backend::local_home().is_some_and(|home| canban_updater::handoff::active(&home)) {
             return;
         }
-        let id = ui.project.get();
         let is_pending_fallback = ui
             .pending_remote_project
             .with(|slot| slot.as_ref().is_some_and(|p| p.fallback == id));
-        if !id.is_empty()
-            && !is_pending_fallback
+        if !is_pending_fallback
             && ui.snapshot.with(|s| s.projects.iter().any(|p| p.id == id))
             && queued.get() != id
         {
@@ -105,27 +121,33 @@ pub fn remember(ui: Ui) {
         let Some(id) = pending.get() else {
             return;
         };
+        if !ui.has_rpc_dispatcher() {
+            return;
+        }
         saving.set(true);
         pending.set(None);
-        let backend = backend.clone();
         let target = id.clone();
         ui.spawn(async move {
-            let result = blocking(move || {
-                backend.call_local("utilities.configure", json!({"last_project":id}))
-            })
-            .await;
-            let error = match result {
-                Ok(Ok(_)) => None,
-                Ok(Err(e)) => Some(format!("{e:#}")),
-                Err(e) => Some(e.to_string()),
-            };
-            if ui.project.try_get().as_ref() == Some(&target)
-                && let Some(error) = error
-            {
-                ui.operation_error
-                    .try_set(format!("Could not save the last opened Project: {error}"));
+            let result = ui
+                .call_local_in_window("utilities.configure", json!({"last_project": id}))
+                .await;
+            if let Err(err) = result {
+                let error = format!("{err:#}");
+                if ui.project.try_get().as_ref() == Some(&target) {
+                    if crate::presenter::is_transient_connectivity_error(&error) {
+                        let _ = queued.try_with(|q| {
+                            if *q == target {
+                                q.clear();
+                            }
+                        });
+                    } else {
+                        ui.set_operation_error(format!(
+                            "Could not save the last opened Project: {error}"
+                        ));
+                    }
+                }
             }
-            saving.try_set(false);
+            let _ = saving.try_set(false);
         });
     });
 }

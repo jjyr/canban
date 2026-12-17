@@ -42,14 +42,6 @@
     left: var(--sal);
     overflow: hidden;
   }
-  #app [aria-label="Chat composer"],
-  #app .canban-mobile-bottom-safe {
-    padding-bottom: calc(10px + var(--sab)) !important;
-  }
-  body.kb-open #app [aria-label="Chat composer"],
-  body.kb-open #app .canban-mobile-bottom-safe {
-    padding-bottom: 10px !important;
-  }
   #app.kb-transition {
     transition: bottom 180ms cubic-bezier(.2, .8, .2, 1);
   }
@@ -140,6 +132,18 @@
     -webkit-user-select: text;
   }
 </style>
+<script>
+  (function () {
+    try {
+      const savedBg = window.localStorage.getItem("canban_web_theme_bg_v1");
+      if (savedBg && /^#[0-9a-fA-F]{3,8}$/.test(savedBg)) {
+        document.documentElement.style.background = savedBg;
+        const meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute("content", savedBg);
+      }
+    } catch {}
+  })();
+</script>
 </head>
 <body>
 <div id="app"></div>
@@ -156,7 +160,15 @@
 <script type="module">
   let activePlayer = null;
   let activeSocket = null;
+  let socketGen = 0;
+  let wsHandshakeTimer = 0;
   let pendingNavigateUrl = null;
+  const THEME_BG_CACHE_KEY = "canban_web_theme_bg_v1";
+  const WS_HANDSHAKE_TIMEOUT_MS = 10000;
+  const BOOT_MAX_RETRIES = 4;
+  const BOOT_STALL_TIMEOUT_MS = 20000;
+  const STALE_HASH_RELOAD_KEY = "canban_stale_hash_reload";
+  const ASSET_HASH = "{{ASSET_HASH}}";
   const bootStartMs = performance.now();
   const bootLogs = [];
   let currentStage = "init";
@@ -245,13 +257,23 @@
   }
 
   let lastKbOpen = false;
+  let lastKbHeight = 0;
   let kbTransitionTimer = 0;
+  function notifyKeyboardState(open, height) {
+    if (activePlayer) {
+      activePlayer.hostEvent("canban:viewport:keyboard", {
+        open: Boolean(open),
+        height: open ? height : 0,
+      });
+    }
+  }
   function syncVisualViewport() {
     const vv = window.visualViewport;
     if (!vv || !appEl) return;
     const notZoomed = vv.scale <= 1.01;
     const kbHeight = Math.max(0, Math.round(window.innerHeight - (vv.offsetTop + vv.height)));
     const kbOpen = kbHeight > 60 && notZoomed;
+    const effectiveKbHeight = kbOpen ? kbHeight : 0;
     if (kbOpen !== lastKbOpen) {
       lastKbOpen = kbOpen;
       document.body.classList.toggle("kb-open", kbOpen);
@@ -261,6 +283,10 @@
         appEl.classList.remove("kb-transition");
         kbTransitionTimer = 0;
       }, 220);
+    }
+    if (effectiveKbHeight !== lastKbHeight) {
+      lastKbHeight = effectiveKbHeight;
+      notifyKeyboardState(kbOpen, effectiveKbHeight);
     }
     const rightOffset = notZoomed
       ? Math.max(0, Math.round(window.innerWidth - (vv.offsetLeft + vv.width)))
@@ -280,12 +306,41 @@
     syncVisualViewport();
   }
 
-  function closeSocket() {
+  function applyThemeBg(bg, dark) {
+    if (typeof bg !== "string" || !/^#[0-9a-fA-F]{3,8}$/.test(bg)) return;
+    document.documentElement.style.background = bg;
+    if (document.body) {
+      document.body.style.background = bg;
+    }
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute("content", bg);
+    try {
+      window.localStorage.setItem(THEME_BG_CACHE_KEY, bg);
+    } catch {}
+    if (typeof dark === "boolean") {
+      options.dark = dark;
+    }
+  }
+
+  function detachActiveSocket() {
+    if (wsHandshakeTimer) {
+      clearTimeout(wsHandshakeTimer);
+      wsHandshakeTimer = 0;
+    }
     if (activeSocket) {
       const s = activeSocket;
       activeSocket = null;
+      s.onopen = null;
+      s.onmessage = null;
+      s.onclose = null;
+      s.onerror = null;
       try { s.close(); } catch {}
     }
+  }
+
+  function closeSocket() {
+    detachActiveSocket();
+    socketGen += 1;
   }
 
   function isStandalone() {
@@ -404,6 +459,25 @@
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible" && activePlayer) {
       queryPushStatus();
+    }
+  });
+  window.addEventListener("online", () => {
+    if (activePlayer) {
+      activePlayer.hostEvent("canban:net:state", { online: true });
+    }
+  });
+  window.addEventListener("offline", () => {
+    if (activePlayer) {
+      activePlayer.hostEvent("canban:net:state", { online: false });
+    }
+  });
+  window.addEventListener("pageshow", (event) => {
+    if (activePlayer) {
+      activePlayer.hostEvent("canban:net:state", {
+        online: navigator.onLine !== false,
+        pageshow: true,
+        persisted: Boolean(event.persisted),
+      });
     }
   });
 
@@ -549,45 +623,96 @@
 
   function post(name, args) {
     if (name === "canban:ws:connect") {
-      closeSocket();
+      detachActiveSocket();
+      const gen = (args && typeof args.gen === "number") ? args.gen : socketGen + 1;
+      socketGen = gen;
       const proto = location.protocol === "https:" ? "wss://" : "ws://";
       const path = (args && typeof args.path === "string" && args.path) ? args.path : "/api/events";
       const ws = new WebSocket(proto + location.host + path);
       activeSocket = ws;
+      wsHandshakeTimer = setTimeout(() => {
+        wsHandshakeTimer = 0;
+        if (activeSocket === ws && gen === socketGen && ws.readyState === WebSocket.CONNECTING) {
+          activeSocket = null;
+          ws.onopen = null;
+          ws.onmessage = null;
+          ws.onclose = null;
+          ws.onerror = null;
+          try { ws.close(); } catch {}
+          if (activePlayer) {
+            activePlayer.hostEvent("canban:ws:state", {
+              state: "closed",
+              code: 1006,
+              gen,
+              reason: "handshake_timeout",
+            });
+          }
+        }
+      }, WS_HANDSHAKE_TIMEOUT_MS);
       ws.onopen = () => {
-        if (activeSocket === ws && activePlayer) {
-          activePlayer.hostEvent("canban:ws:state", { state: "open" });
+        if (activeSocket !== ws || gen !== socketGen) return;
+        if (wsHandshakeTimer) {
+          clearTimeout(wsHandshakeTimer);
+          wsHandshakeTimer = 0;
+        }
+        if (activePlayer) {
+          activePlayer.hostEvent("canban:ws:state", { state: "open", gen });
         }
       };
       ws.onmessage = (e) => {
-        if (activeSocket === ws && activePlayer) {
+        if (activeSocket !== ws || gen !== socketGen) return;
+        if (activePlayer) {
           try {
-            activePlayer.hostEvent("canban:ws:event", JSON.parse(e.data));
+            const parsed = JSON.parse(e.data);
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              parsed.gen = gen;
+            }
+            activePlayer.hostEvent("canban:ws:event", parsed);
           } catch {}
         }
       };
       ws.onclose = (e) => {
-        if (activeSocket === ws) activeSocket = null;
+        if (activeSocket !== ws || gen !== socketGen) return;
+        if (wsHandshakeTimer) {
+          clearTimeout(wsHandshakeTimer);
+          wsHandshakeTimer = 0;
+        }
+        activeSocket = null;
         if (activePlayer) {
-          activePlayer.hostEvent("canban:ws:state", { state: "closed", code: e.code });
+          activePlayer.hostEvent("canban:ws:state", { state: "closed", code: e.code, gen });
         }
       };
       ws.onerror = () => {
+        if (activeSocket !== ws || gen !== socketGen) return;
         if (activePlayer) {
-          activePlayer.hostEvent("canban:ws:state", { state: "error" });
+          activePlayer.hostEvent("canban:ws:state", { state: "error", gen });
         }
       };
-      return { ok: true };
+      return { ok: true, gen };
     }
     if (name === "canban:ws:send") {
+      const hasEnvelope = args && typeof args === "object" && "payload" in args;
+      if (hasEnvelope && typeof args.gen === "number" && args.gen !== socketGen) {
+        return { ok: false };
+      }
+      const payload = hasEnvelope ? args.payload : (args ?? {});
       if (activeSocket && activeSocket.readyState === WebSocket.OPEN) {
-        activeSocket.send(JSON.stringify(args ?? {}));
+        activeSocket.send(JSON.stringify(payload ?? {}));
         return { ok: true };
       }
       return { ok: false };
     }
     if (name === "canban:ws:close") {
+      if (args && typeof args.gen === "number" && args.gen !== socketGen) {
+        return { ok: true };
+      }
       closeSocket();
+      return { ok: true };
+    }
+    if (name === "canban:theme:sync") {
+      if (args && typeof args.bg === "string") {
+        applyThemeBg(args.bg, typeof args.dark === "boolean" ? args.dark : true);
+      }
       return { ok: true };
     }
     if (name === "canban:location:clear_pair") {
@@ -619,33 +744,65 @@
     }
     if (name === "canban:storage:set") {
       const key = args && typeof args.key === "string" ? args.key : "";
-      if (!key) return { ok: false };
+      if (!key) return { ok: false, quota_exceeded: false };
       try {
         if (args.value === null || args.value === undefined) {
           window.localStorage.removeItem(key);
         } else {
           window.localStorage.setItem(key, String(args.value));
         }
-        return { ok: true };
-      } catch {
-        return { ok: false };
+        return { ok: true, quota_exceeded: false };
+      } catch (err) {
+        const isQuota = Boolean(
+          err && (
+            err.name === "QuotaExceededError" ||
+            err.name === "NS_ERROR_DOM_QUOTA_REACHED" ||
+            err.code === 22 ||
+            err.code === 1014
+          )
+        );
+        return { ok: false, quota_exceeded: isQuota };
       }
     }
     return null;
   }
 
   const options = {
-    dialogs: "viewport",
+    dialogs: "container",
     host: { post, call: post },
   };
+  try {
+    const savedBg = window.localStorage.getItem(THEME_BG_CACHE_KEY);
+    if (savedBg && /^#[0-9a-fA-F]{3,8}$/.test(savedBg)) {
+      applyThemeBg(savedBg, true);
+    }
+  } catch {}
   const theme = params.get("theme");
   if (theme === "dark" || theme === "light") {
     options.dark = theme === "dark";
-    document.documentElement.style.background = options.dark ? "#101318" : "#fff";
+    applyThemeBg(options.dark ? "#101318" : "#ffffff", options.dark);
   }
   const idiom = params.get("idiom");
   if (idiom === "desktop" || idiom === "phone" || idiom === "pad") {
     options.idiom = idiom;
+  }
+
+  function tryReloadOnStaleHash(err) {
+    const status = err && typeof err.httpStatus === "number" ? err.httpStatus : 0;
+    const msg = String(err?.message ?? err);
+    const is404 = status === 404 || /\b404\b/.test(msg);
+    if (!is404) return false;
+    try {
+      if (window.sessionStorage.getItem(STALE_HASH_RELOAD_KEY) === ASSET_HASH) {
+        return false;
+      }
+      window.sessionStorage.setItem(STALE_HASH_RELOAD_KEY, ASSET_HASH);
+      logBoot("stale asset hash 404 detected; reloading once");
+      location.reload();
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async function fetchWasmWithProgress() {
@@ -653,7 +810,29 @@
     const t0 = performance.now();
     logBoot(`fetch ${url} (${location.host})`);
     setProgress("Downloading app…", "Connecting…", 5);
-    const resp = await fetch(url);
+    const abortCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    let stallTimer = 0;
+    const armStallTimer = () => {
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => {
+        logBoot(`download stalled for ${BOOT_STALL_TIMEOUT_MS / 1000}s; aborting`);
+        if (abortCtrl) abortCtrl.abort();
+      }, BOOT_STALL_TIMEOUT_MS);
+    };
+    const clearStallTimer = () => {
+      if (stallTimer) {
+        clearTimeout(stallTimer);
+        stallTimer = 0;
+      }
+    };
+    armStallTimer();
+    let resp;
+    try {
+      resp = await fetch(url, abortCtrl ? { signal: abortCtrl.signal } : undefined);
+    } catch (err) {
+      clearStallTimer();
+      throw err;
+    }
     logBoot(
       `response ${resp.status} ${resp.headers.get("content-type") || ""} ` +
       `enc=${resp.headers.get("content-encoding") || "none"} ` +
@@ -661,12 +840,16 @@
       `raw=${resp.headers.get("x-canban-raw-size") || "?"}`
     );
     if (!resp.ok) {
-      throw new Error(`HTTP ${resp.status} fetching ${url}`);
+      clearStallTimer();
+      const err = new Error(`HTTP ${resp.status} fetching ${url}`);
+      err.httpStatus = resp.status;
+      throw err;
     }
     const rawTotal = Number(resp.headers.get("x-canban-raw-size") || 0);
     const wireTotal = Number(resp.headers.get("content-length") || 0);
     const total = rawTotal > 0 ? rawTotal : wireTotal;
     if (!resp.body || typeof ReadableStream === "undefined") {
+      clearStallTimer();
       setProgress("Compiling WebAssembly…", "", 90);
       return resp;
     }
@@ -676,8 +859,10 @@
     const stream = new ReadableStream({
       async pull(controller) {
         try {
+          armStallTimer();
           const { done, value } = await reader.read();
           if (done) {
+            clearStallTimer();
             const dt = ((performance.now() - t0) / 1000).toFixed(1);
             logBoot(`downloaded ${fmtBytes(loaded)} in ${dt}s`);
             setProgress("Compiling WebAssembly…", `${fmtBytes(loaded)} · ${dt}s`, 95);
@@ -704,12 +889,14 @@
           }
           controller.enqueue(value);
         } catch (err) {
+          clearStallTimer();
           const dt = ((performance.now() - t0) / 1000).toFixed(1);
           logBoot(`stream error after ${fmtBytes(loaded)} (${dt}s): ${err?.message ?? err}`);
           controller.error(err);
         }
       },
       cancel() {
+        clearStallTimer();
         reader.cancel().catch(() => {});
       },
     });
@@ -718,19 +905,57 @@
     return new Response(stream, { status: resp.status, headers: outHeaders });
   }
 
+  async function importRuntimeWithRetry() {
+    const url = "{{ASSET_BASE}}/nsh.js";
+    let delayMs = 500;
+    for (let attempt = 0; attempt <= BOOT_MAX_RETRIES; attempt++) {
+      try {
+        setProgress("Loading runtime…", attempt === 0 ? url : `Retrying (${attempt}/${BOOT_MAX_RETRIES})…`, 2);
+        return await withTimeout(import(url), BOOT_STALL_TIMEOUT_MS, `Timed out loading ${url}`);
+      } catch (err) {
+        if (tryReloadOnStaleHash(err)) {
+          await new Promise(() => {});
+        }
+        if (attempt >= BOOT_MAX_RETRIES) throw err;
+        logBoot(`nsh.js attempt ${attempt + 1} failed (${err?.message ?? err}); retrying in ${delayMs}ms`);
+        await new Promise((r) => setTimeout(r, delayMs));
+        delayMs = Math.min(delayMs * 2, 4000);
+      }
+    }
+  }
+
+  async function createPlayerWithRetry(createPlayer) {
+    let delayMs = 500;
+    for (let attempt = 0; attempt <= BOOT_MAX_RETRIES; attempt++) {
+      try {
+        options.wasm = await fetchWasmWithProgress();
+        return await createPlayer(appEl, options);
+      } catch (err) {
+        if (tryReloadOnStaleHash(err)) {
+          await new Promise(() => {});
+        }
+        if (attempt >= BOOT_MAX_RETRIES) throw err;
+        logBoot(`wasm boot attempt ${attempt + 1} failed (${err?.message ?? err}); retrying in ${delayMs}ms`);
+        setProgress("Reconnecting…", `Retrying (${attempt + 1}/${BOOT_MAX_RETRIES})…`, 5);
+        await new Promise((r) => setTimeout(r, delayMs));
+        delayMs = Math.min(delayMs * 2, 4000);
+      }
+    }
+  }
+
   async function boot() {
     logBoot(`boot ${location.origin}${location.pathname}`);
-    setProgress("Loading runtime…", "{{ASSET_BASE}}/nsh.js", 2);
-    const { createPlayer } = await import("{{ASSET_BASE}}/nsh.js");
+    const { createPlayer } = await importRuntimeWithRetry();
     logBoot("nsh.js loaded");
-    options.wasm = await fetchWasmWithProgress();
-    const player = await createPlayer(appEl, options);
+    const player = await createPlayerWithRetry(createPlayer);
     logBoot("wasm instantiated");
+    try { window.sessionStorage.removeItem(STALE_HASH_RELOAD_KEY); } catch {}
     setProgress("Starting…", "", 100);
     activePlayer = player;
     window.player = player;
     status.style.display = "none";
     player.runRust();
+    notifyKeyboardState(lastKbOpen, lastKbHeight);
     queryPushStatus();
     if (pendingNavigateUrl) {
       const url = pendingNavigateUrl;

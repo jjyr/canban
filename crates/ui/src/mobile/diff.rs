@@ -3,7 +3,8 @@
 use super::{
     MobileSheet, MobileState,
     chrome::{
-        MOBILE_CODE, is_mobile_os, mobile_button, mobile_footnote, mobile_subhead, trigger_haptic,
+        MOBILE_CODE, effective_keyboard_height, is_mobile_os, mobile_button, mobile_footnote,
+        mobile_subhead, trigger_haptic,
     },
 };
 use crate::{
@@ -103,21 +104,36 @@ fn render_diff_line(line: DiffLine, wrap: bool) -> AnyElement {
         .into_element()
 }
 
+fn is_web_offline() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::backend_web::ws_connection_state()
+            != crate::backend_web::WsConnectionState::Connected
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
 pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl IntoElement {
     let loaded_data = signal(Option::<Value>::None);
     let loading = signal(false);
     let error = signal(String::new());
     let selected_file = signal(String::new());
     let wrap_lines = signal(false);
+    let retry_tick = signal(0u64);
+    let fetch_epoch = stored(0u64);
 
     let query = computed({
         let cid = card_id.clone();
         move || {
+            let web_offline = is_web_offline();
             ui.snapshot.with(|s| {
                 let card = s.cards.iter().find(|c| c.id == cid)?.clone();
                 let project = s.projects.iter().find(|p| p.id == card.project_id);
                 let host = s.card_host(&card.id).to_owned();
-                let offline = s.is_host_offline(&host);
+                let offline = s.is_host_offline(&host) || web_offline;
                 let has_workspace = card.worktree.is_some()
                     || card.branch.is_some()
                     || card.is_github_pr()
@@ -148,36 +164,39 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
         }
     });
 
-    effect({
-        let cid = card_id.clone();
-        move || {
-            let Some((pid, _, offline, has_workspace, params, _, _)) = query.get() else {
-                return;
-            };
-            if !crate::backend::is_connected() {
-                loaded_data.set(Some(ui.review_state.compare_data.get()));
-                return;
-            }
-            if !has_workspace || offline || loading.get_untracked() {
-                return;
-            }
-            loading.set(true);
-            error.set(String::new());
-            let expected_cid = cid.clone();
-            ui.spawn(async move {
-                let res = crate::review::cached_read(ui, "git.compare", params, pid).await;
-                let _ = expected_cid;
-                loading.try_set(false);
-                match res {
-                    Ok(cached) => {
-                        loaded_data.try_set(Some(cached.data.clone()));
-                    }
-                    Err(e) => {
-                        error.try_set(e);
-                    }
-                }
-            });
+    effect(move || {
+        let _r_epoch = ui.reconnect_epoch.get();
+        let _r_tick = retry_tick.get();
+        let Some((pid, _, offline, has_workspace, params, _, _)) = query.get() else {
+            return;
+        };
+        if !ui.has_rpc_dispatcher() {
+            loaded_data.set(Some(ui.review_state.compare_data.get()));
+            return;
         }
+        if !has_workspace || offline {
+            return;
+        }
+        let ticket = fetch_epoch.get().wrapping_add(1);
+        fetch_epoch.replace(ticket);
+        loading.set(true);
+        error.set(String::new());
+        ui.spawn(async move {
+            let res = crate::review::cached_read(ui, "git.compare", params, pid).await;
+            if fetch_epoch.try_with(|v| *v) != Some(ticket) {
+                return;
+            }
+            let _ = loading.try_set(false);
+            match res {
+                Ok(cached) => {
+                    let _ = loaded_data.try_set(Some(cached.data.clone()));
+                    let _ = error.try_set(String::new());
+                }
+                Err(e) => {
+                    let _ = error.try_set(e);
+                }
+            }
+        });
     });
 
     let model = computed(move || {
@@ -261,7 +280,55 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                                 return loading_panel("Loading diff…", "").into_element();
                             }
                             if !m.error.is_empty() && m.files.is_empty() {
-                                return notice(m.error, Tone::Danger).into_element();
+                                let tone = if m.offline || is_web_offline() {
+                                    Tone::Attention
+                                } else {
+                                    Tone::Danger
+                                };
+                                let (bg, fg) = tone_colors(tone);
+                                return view()
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .px_3p5()
+                                    .py_2p5()
+                                    .rounded(px(10.))
+                                    .bg(bg)
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        text(m.error)
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .text_size(px(13.5))
+                                            .line_height(px(18.))
+                                            .text_color(fg),
+                                    )
+                                    .child(
+                                        press_target()
+                                            .min_h(px(44.))
+                                            .min_w(px(44.))
+                                            .px_3()
+                                            .rounded(px(8.))
+                                            .bg(SURFACE)
+                                            .items_center()
+                                            .justify_center()
+                                            .active(|s| s.opacity(0.72))
+                                            .child(
+                                                text("Retry")
+                                                    .text_size(px(13.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(fg),
+                                            )
+                                            .on_press(move |_: &()| {
+                                                trigger_haptic(Haptic::Selection);
+                                                error.set(String::new());
+                                                retry_tick.update(|n| *n = n.wrapping_add(1));
+                                            }),
+                                    )
+                                    .into_element();
                             }
                             if m.files.is_empty() {
                                 return super::chrome::empty_state(
@@ -433,8 +500,8 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                                                     copy_icon_button(
                                                         format!("Copy file path {}", file.filename),
                                                         "Copy file path",
-                                                        28.,
-                                                        14.,
+                                                        44.,
+                                                        16.,
                                                         CARD_HOVER,
                                                         Placement::Bottom,
                                                         move || copy_text(ui, copy_path.clone()),
@@ -449,7 +516,11 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                                             "Binary or summary-only diff (no patch lines).",
                                         )));
                                 } else {
-                                    let mut hunks_col = view().w_full();
+                                    let mut hunks_col = if wrap {
+                                        view().w_full()
+                                    } else {
+                                        view().min_w(Percentage(1.0))
+                                    };
                                     for hunk in hunks {
                                         hunks_col = hunks_col.child(
                                             view().w_full().px_2p5().py_1p5().bg(SELECTED).child(
@@ -496,8 +567,10 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                 .pb(move || {
                     if is_mobile_os() {
                         px(safe_area().bottom.0.max(12.))
-                    } else {
+                    } else if effective_keyboard_height() > 0.0 {
                         px(12.)
+                    } else {
+                        px(safe_area().bottom.0.max(12.))
                     }
                 })
                 .border_t_1()

@@ -25,7 +25,7 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use axum::{
     body::{Body, to_bytes},
     extract::ConnectInfo,
@@ -34,7 +34,12 @@ use axum::{
 use canban_app_server::{WebGatewayController as _, WebPushSendOutcome};
 use canban_exec::{CommandRunner, CommandSpec, ExecOutput, ShellEnvSnapshot};
 use canban_types::{
-    CloudflareTunnelState, GLOBAL_PROJECT_ID, WebPushMessage, WebServerStartConfig, WebServerStatus,
+    CloudflareTunnelState, FailpointAction, GLOBAL_PROJECT_ID, WebPushMessage,
+    WebServerStartConfig, WebServerStatus,
+};
+use canban_ui::web_engine::{
+    WEB_CHAT_CACHE_STORAGE_KEY, WEB_CHAT_OUTBOX_STORAGE_KEY, WEB_DEVICE_PREFS_STORAGE_KEY,
+    WEB_SESSION_PREFS_STORAGE_KEY, WS_CLOSE_SESSION_REVOKED, WebClientEngine, WebRpcError,
 };
 use canban_web::{
     GatewayBackend, LiveWebGatewayController, SESSION_COOKIE_NAME,
@@ -51,6 +56,7 @@ use crate::{
     oracle::InvariantOracle,
     scenarios::finalize_digest,
     web_push_fake::{TEST_AUTH_B64, TEST_P256DH_B64},
+    web_sim::{SimWebHost, SimWebStorage, SimWsClient, SimWsFrame},
     world::{SimWorldConfig, run_with_world},
 };
 
@@ -607,6 +613,14 @@ pub fn run(seed: u64) -> Result<u64> {
         //     spoof rejection, per-IP CF-Connecting-IP pairing rate limiting, session host_name
         //     redaction, /api/rpc token RPC blocking, and diagnostics.status cloudflared probing.
         verify_web_public_internet_security_hardening(world)?;
+
+        // 12. Device-local WebUI preferences (`theme` vs `last_project` session isolation,
+        //     `utilities.configure` 403 block keeping host `desktop.json` untouched, 401/4401 cleanup).
+        verify_web_device_local_preferences_and_session_isolation(world, seed)?;
+
+        // 13. Gateway WS keepalive transient-fault survival, explicit `4401` close on revocation,
+        //     `{"type":"ping"}` -> `{"type":"pong"}`, and HTTP `503` on transient auth backend faults.
+        verify_web_ws_keepalive_revocation_and_503(world)?;
 
         world.heal_and_quiesce(15_000)?;
         InvariantOracle::check_sqlite_integrity(world)?;
@@ -1274,7 +1288,9 @@ fn verify_web_hashed_assets_and_chat_rpc(
 
         ensure!(
             index_html.contains("min-height: 100dvh")
-                && index_html.contains("canban-mobile-bottom-safe")
+                && index_html.contains("canban:viewport:keyboard")
+                && index_html.contains("dialogs: \"container\"")
+                && !index_html.contains("canban-mobile-bottom-safe")
                 && index_html.contains("isWebPushSupported")
                 && index_html.contains("getReadyServiceWorker")
                 && index_html.contains("secure_context: Boolean(window.isSecureContext)")
@@ -2836,6 +2852,520 @@ fn verify_web_public_internet_security_hardening(world: &mut crate::world::SimWo
     );
 
     world.hit("web_gateway.public_internet_security_hardening");
+    Ok(())
+}
+
+fn verify_web_device_local_preferences_and_session_isolation(
+    world: &mut crate::world::SimWorld,
+    seed: u64,
+) -> Result<()> {
+    let srv = world.server(HOST).context("server missing")?;
+    let host_utilities_before = world.server_call(HOST, "utilities.state", json!({}))?;
+    let desktop_json_path = world.servers[HOST].home.join("config/desktop.json");
+    let desktop_json_before = std::fs::read(&desktop_json_path).ok();
+
+    let dir = world.project_dir("web-prefs-proj")?;
+    let proj = world.server_call(
+        HOST,
+        "project.create",
+        json!({ "name": "Web Prefs Project", "directory": dir }),
+    )?;
+    let pid = proj["id"].as_str().context("pid")?.to_owned();
+
+    let pair_code_1 =
+        world.server_call(HOST, "web.pair.create", json!({ "ttl_secs": 300 }))?["code"]
+            .as_str()
+            .context("pair_code_1")?
+            .to_owned();
+    let pair_code_2 =
+        world.server_call(HOST, "web.pair.create", json!({ "ttl_secs": 300 }))?["code"]
+            .as_str()
+            .context("pair_code_2")?
+            .to_owned();
+    let pair_code_3 =
+        world.server_call(HOST, "web.pair.create", json!({ "ttl_secs": 300 }))?["code"]
+            .as_str()
+            .context("pair_code_3")?
+            .to_owned();
+
+    let srv_for_http_401 = srv.clone();
+    let router = canban_web::router(GatewayBackend::InProcess(srv), None);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("build tokio runtime for web preferences isolation")?;
+    let local = tokio::task::LocalSet::new();
+
+    let storage = SimWebStorage::new();
+    let host = SimWebHost::new(router.clone(), storage.clone(), world.now_ms());
+    let engine = WebClientEngine::new(host.clone());
+    engine.set_chat_send_trigger_turn(Some(false));
+
+    local.block_on(&rt, async {
+        let s1 = engine
+            .auth_pair(&pair_code_1, "Phone Session 1")
+            .await
+            .map_err(|e| anyhow::anyhow!("pair s1: {e}"))?;
+        ensure!(s1.authenticated && s1.session_id.is_some());
+        let cookie_1 = host.cookie_token().context("missing session 1 cookie")?;
+
+        // Direct HTTP POST /api/rpc for `utilities.configure` MUST remain 403 Forbidden,
+        // while `usage.status` is allowed.
+        let loopback = SocketAddr::from(([127, 0, 0, 1], 45_678));
+        let mut blocked_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/rpc")
+            .header(header::HOST, "127.0.0.1:7421")
+            .header(header::ORIGIN, "http://127.0.0.1:7421")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::COOKIE, format!("{SESSION_COOKIE_NAME}={cookie_1}"))
+            .body(Body::from(serde_json::to_vec(&json!({
+                "method": "utilities.configure",
+                "params": { "theme": "dracula", "last_project": pid },
+            }))?))?;
+        blocked_req.extensions_mut().insert(ConnectInfo(loopback));
+        let blocked_resp = router.clone().oneshot(blocked_req).await?;
+        ensure!(
+            blocked_resp.status() == StatusCode::FORBIDDEN,
+            "POST /api/rpc utilities.configure must remain 403 Forbidden, got {}",
+            blocked_resp.status()
+        );
+
+        let mut usage_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/rpc")
+            .header(header::HOST, "127.0.0.1:7421")
+            .header(header::ORIGIN, "http://127.0.0.1:7421")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::COOKIE, format!("{SESSION_COOKIE_NAME}={cookie_1}"))
+            .body(Body::from(serde_json::to_vec(&json!({
+                "method": "usage.status",
+                "params": {},
+            }))?))?;
+        usage_req.extensions_mut().insert(ConnectInfo(loopback));
+        let usage_resp = router.clone().oneshot(usage_req).await?;
+        ensure!(
+            usage_resp.status() == StatusCode::OK,
+            "POST /api/rpc usage.status must be allowed (200 OK), got {}",
+            usage_resp.status()
+        );
+
+        // Local `WebClientEngine` configures device `theme` + session `last_project` (unqualified + qualified).
+        let configured = engine
+            .call_routed(
+                "utilities.configure",
+                json!({ "theme": "dracula", "last_project": pid }),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("local configure unqualified: {e}"))?;
+        ensure!(
+            configured["preferences"]["theme"].as_str() == Some("dracula")
+                && configured["preferences"]["last_project"].as_str() == Some(pid.as_str()),
+            "unexpected local preferences state: {configured}"
+        );
+
+        let qualified_remote = "host::remote-alpha::proj-42";
+        let configured_remote = engine
+            .call_routed(
+                "utilities.configure",
+                json!({ "last_project": qualified_remote }),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("local configure qualified: {e}"))?;
+        ensure!(
+            configured_remote["preferences"]["last_project"].as_str() == Some(qualified_remote),
+            "qualified remote last_project must be accepted: {configured_remote}"
+        );
+
+        // Invalid `last_project` values and unknown themes must be rejected without corrupting storage.
+        let stored_before_invalid = storage.get_raw(WEB_SESSION_PREFS_STORAGE_KEY);
+        for invalid in [
+            json!(""),
+            json!("bad\nproject"),
+            json!("host::local::proj-1"),
+            json!("host::remote-a::host::nested::proj-1"),
+            json!("x".repeat(600)),
+            json!(12345),
+        ] {
+            let err = engine
+                .call_routed("utilities.configure", json!({ "last_project": invalid }))
+                .await;
+            ensure!(
+                err.is_err(),
+                "invalid last_project {invalid:?} must be rejected"
+            );
+        }
+        ensure!(
+            engine
+                .call_routed("utilities.configure", json!({ "theme": "unknown-theme" }))
+                .await
+                .is_err(),
+            "unknown theme must be rejected"
+        );
+        ensure!(
+            storage.get_raw(WEB_SESSION_PREFS_STORAGE_KEY) == stored_before_invalid,
+            "rejected preferences mutated stored JSON!"
+        );
+
+        // Populate session outbox + chat_cache before triggering session switch & WS 4401.
+        host.set_online(false);
+        let _ = engine
+            .enqueue_chat_send(
+                canban_bots::MAIN_THREAD_ID.to_owned(),
+                format!("Session 1 offline msg (seed={seed})"),
+                false,
+            )
+            .await;
+        host.set_online(true);
+        let snap1 = engine
+            .merged_snapshot_if_changed()
+            .await
+            .map_err(|e| anyhow::anyhow!("snap1: {e}"))?
+            .context("snap1")?;
+        let seq1 = snap1
+            .chat_threads
+            .iter()
+            .find(|t| t.id == canban_bots::MAIN_THREAD_ID)
+            .map(|t| t.last_sequence)
+            .unwrap_or(0);
+        let _ = engine
+            .sync_chat_thread(canban_bots::MAIN_THREAD_ID, seq1, false, false)
+            .await;
+        ensure!(
+            storage.get_raw(WEB_CHAT_OUTBOX_STORAGE_KEY).is_some()
+                && storage.get_raw(WEB_SESSION_PREFS_STORAGE_KEY).is_some()
+                && storage.get_raw(WEB_DEVICE_PREFS_STORAGE_KEY).is_some(),
+            "expected all web storage keys populated before session switch"
+        );
+
+        // Switch to Session 2 -> clears chat_cache, outbox, and last_project, while KEEPING theme!
+        let s2 = engine
+            .auth_pair(&pair_code_2, "Phone Session 2")
+            .await
+            .map_err(|e| anyhow::anyhow!("pair s2: {e}"))?;
+        ensure!(s2.authenticated && s2.session_id != s1.session_id);
+        let state_after_switch = engine
+            .call_routed("utilities.state", json!({}))
+            .await
+            .map_err(|e| anyhow::anyhow!("state after switch: {e}"))?;
+        ensure!(
+            state_after_switch["preferences"]["theme"].as_str() == Some("dracula")
+                && state_after_switch["preferences"]["last_project"].is_null()
+                && engine.outbox_len() == 0
+                && storage.get_raw(WEB_CHAT_OUTBOX_STORAGE_KEY).is_none()
+                && storage.get_raw(WEB_CHAT_CACHE_STORAGE_KEY).is_none(),
+            "session switch must clear last_project/outbox/chat_cache while preserving device theme: {state_after_switch}"
+        );
+
+        // Save new last_project in session 2, then trigger WS close `4401` -> clears session prefs, keeps theme!
+        let _ = engine
+            .call_routed("utilities.configure", json!({ "last_project": pid }))
+            .await
+            .map_err(|e| anyhow::anyhow!("save s2 last_project: {e}"))?;
+        engine.connect_ws();
+        let gen_s2 = engine.active_socket_gen();
+        engine.on_ws_open(gen_s2);
+        let _ = engine
+            .on_ws_closed(gen_s2, Some(WS_CLOSE_SESSION_REVOKED))
+            .await;
+        ensure!(!engine.is_authenticated());
+        let state_after_4401 = engine
+            .call_routed("utilities.state", json!({}))
+            .await
+            .map_err(|e| anyhow::anyhow!("state after 4401: {e}"))?;
+        ensure!(
+            state_after_4401["preferences"]["theme"].as_str() == Some("dracula")
+                && state_after_4401["preferences"]["last_project"].is_null()
+                && storage.get_raw(WEB_SESSION_PREFS_STORAGE_KEY).is_none()
+                && storage.get_raw(WEB_DEVICE_PREFS_STORAGE_KEY).is_some(),
+            "WS 4401 must clear session last_project while preserving device theme: {state_after_4401}"
+        );
+
+        // Pair Session 3, populate last_project + outbox + chat_cache, revoke server-side, then
+        // issue authenticated POST /api/rpc -> HTTP 401 MUST clear session keys while keeping theme!
+        let s3 = engine
+            .auth_pair(&pair_code_3, "Phone Session 3")
+            .await
+            .map_err(|e| anyhow::anyhow!("pair s3: {e}"))?;
+        let s3_id = s3
+            .session_id
+            .clone()
+            .context("expected session_id on pair s3")?;
+        let _ = engine
+            .call_routed("utilities.configure", json!({ "last_project": pid }))
+            .await
+            .map_err(|e| anyhow::anyhow!("save s3 last_project: {e}"))?;
+        host.set_online(false);
+        let _ = engine
+            .enqueue_chat_send(
+                canban_bots::MAIN_THREAD_ID.to_owned(),
+                format!("Session 3 offline msg before HTTP 401 (seed={seed})"),
+                false,
+            )
+            .await;
+        host.set_online(true);
+        let _ = engine
+            .sync_chat_thread(canban_bots::MAIN_THREAD_ID, seq1, false, false)
+            .await;
+        ensure!(
+            storage.get_raw(WEB_CHAT_OUTBOX_STORAGE_KEY).is_some()
+                && storage.get_raw(WEB_CHAT_CACHE_STORAGE_KEY).is_some()
+                && storage.get_raw(WEB_SESSION_PREFS_STORAGE_KEY).is_some(),
+            "expected session 3 keys populated before HTTP 401 test"
+        );
+        let revoke_s3 = srv_for_http_401.call("web.session.revoke", json!({ "id": s3_id }))?;
+        ensure!(revoke_s3["revoked"].as_bool() == Some(true));
+
+        let rpc_401 = engine
+            .call_routed("app.state", json!({ "view": "mobile" }))
+            .await;
+        ensure!(
+            matches!(rpc_401, Err(WebRpcError::Unauthorized(_))),
+            "revoked session POST /api/rpc must return WebRpcError::Unauthorized, got {rpc_401:?}"
+        );
+        ensure!(!engine.is_authenticated());
+        let state_after_http_401 = engine
+            .call_routed("utilities.state", json!({}))
+            .await
+            .map_err(|e| anyhow::anyhow!("state after HTTP 401: {e}"))?;
+        ensure!(
+            state_after_http_401["preferences"]["theme"].as_str() == Some("dracula")
+                && state_after_http_401["preferences"]["last_project"].is_null()
+                && engine.outbox_len() == 0
+                && storage.get_raw(WEB_CHAT_OUTBOX_STORAGE_KEY).is_none()
+                && storage.get_raw(WEB_CHAT_CACHE_STORAGE_KEY).is_none()
+                && storage.get_raw(WEB_SESSION_PREFS_STORAGE_KEY).is_none()
+                && storage.get_raw(WEB_DEVICE_PREFS_STORAGE_KEY).is_some(),
+            "HTTP 401 must clear chat_cache/outbox/last_project while preserving device theme: {state_after_http_401}"
+        );
+
+        Ok::<(), anyhow::Error>(())
+    })?;
+
+    // Host `AppServer` preferences (`desktop.json`) MUST be completely untouched!
+    let host_utilities_after = world.server_call(HOST, "utilities.state", json!({}))?;
+    ensure!(
+        host_utilities_after["preferences"] == host_utilities_before["preferences"],
+        "WebUI preferences leaked into host AppServer preferences! before={host_utilities_before} after={host_utilities_after}"
+    );
+    ensure!(
+        std::fs::read(&desktop_json_path).ok() == desktop_json_before,
+        "WebUI preferences modified host config/desktop.json!"
+    );
+
+    world.hit("web_gateway.device_local_preferences_and_session_isolation");
+    Ok(())
+}
+
+fn verify_web_ws_keepalive_revocation_and_503(world: &mut crate::world::SimWorld) -> Result<()> {
+    let srv = world.server(HOST).context("server missing")?;
+    let (session_id, session_token) = pair_new_session(world, "Live WS Keepalive Phone")?;
+    let pair_code = world.server_call(HOST, "web.pair.create", json!({ "ttl_secs": 300 }))?["code"]
+        .as_str()
+        .context("pair_code")?
+        .to_owned();
+
+    let app = canban_web::router_with_ws_keepalive(
+        GatewayBackend::InProcess(srv),
+        None,
+        Duration::from_millis(60),
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("build tokio runtime for WS keepalive + 503 verification")?;
+    let loopback = SocketAddr::from(([127, 0, 0, 1], 45_678));
+
+    // 1. Transient backend failpoints on `web.session.verify` and `web.pair.exchange` MUST
+    //    return HTTP 503 (NOT 401, NOT 500 with `authenticated: false`).
+    world.failpoints(HOST).arm(
+        "web.session.verify",
+        FailpointAction::FailOnce("injected transient sqlite busy".into()),
+    );
+    rt.block_on(async {
+        let req = Request::builder()
+            .uri("/api/auth/session")
+            .header(
+                header::COOKIE,
+                format!("{SESSION_COOKIE_NAME}={session_token}"),
+            )
+            .body(Body::empty())?;
+        let resp = app.clone().oneshot(req).await?;
+        let status = resp.status();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await?)?;
+        ensure!(
+            status == StatusCode::SERVICE_UNAVAILABLE && body.get("authenticated").is_none(),
+            "GET /api/auth/session under transient backend fault must return 503 without authenticated:false, got {status}: {body}"
+        );
+        Ok::<(), anyhow::Error>(())
+    })?;
+
+    world.failpoints(HOST).arm(
+        "web.pair.exchange",
+        FailpointAction::FailOnce("injected transient backend restart".into()),
+    );
+    rt.block_on(async {
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/auth/pair")
+            .header(header::HOST, "127.0.0.1:7421")
+            .header(header::ORIGIN, "http://127.0.0.1:7421")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&json!({
+                "code": pair_code,
+                "device_label": "Retryable Phone",
+            }))?))?;
+        req.extensions_mut().insert(ConnectInfo(loopback));
+        let resp = app.clone().oneshot(req).await?;
+        let status = resp.status();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await?)?;
+        ensure!(
+            status == StatusCode::SERVICE_UNAVAILABLE && body.get("authenticated").is_none(),
+            "POST /api/auth/pair under transient backend fault must return 503 without authenticated:false, got {status}: {body}"
+        );
+        Ok::<(), anyhow::Error>(())
+    })?;
+
+    // 2. Live WebSocket over loopback TCP:
+    //    - Replies `{"type":"pong"}` to `{"type":"ping"}`.
+    //    - Keepalive tick survives transient `web.session.verify` fault (does NOT close 4401!).
+    //    - Session revocation promptly sends explicit close frame `4401`.
+    let failpoints = world.failpoints(HOST);
+    let srv_for_revoke = world.server(HOST).context("server missing")?;
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+        });
+
+        let mut ws = SimWsClient::connect(addr, &session_token).await?;
+
+        // App-level ping -> pong round-trip.
+        ws.send_text(r#"{"type":"ping"}"#).await?;
+        let mut got_pong = false;
+        for _ in 0..8 {
+            match ws.recv_frame(Duration::from_secs(2)).await? {
+                SimWsFrame::Text(txt) => {
+                    let parsed: Value = serde_json::from_str(&txt).unwrap_or(Value::Null);
+                    if parsed["type"].as_str() == Some("pong") {
+                        got_pong = true;
+                        break;
+                    }
+                }
+                SimWsFrame::Ping(p) => {
+                    ws.send_pong(&p).await?;
+                }
+                other => bail!("unexpected WS frame waiting for pong: {other:?}"),
+            }
+        }
+        ensure!(
+            got_pong,
+            "gateway WS did not reply with {{\"type\":\"pong\"}}"
+        );
+
+        // Arm transient failpoint on `web.session.verify` right before the 60ms keepalive tick.
+        // Snapshot the fired count first so any pre-armed Ping already in flight cannot vacuously
+        // satisfy the check: we require BOTH `fired == fired_before + 1` AND a post-fault Ping!
+        let fired_before = failpoints.stats_for("web.session.verify").fired;
+        failpoints.arm(
+            "web.session.verify",
+            FailpointAction::FailOnce("transient verify blip".into()),
+        );
+        // Wait for the server's transport Ping frame emitted AFTER the failpoint actually fired.
+        let mut saw_keepalive_ping = false;
+        for _ in 0..24 {
+            match ws.recv_frame(Duration::from_secs(2)).await? {
+                SimWsFrame::Ping(p) => {
+                    ws.send_pong(&p).await?;
+                    if failpoints.stats_for("web.session.verify").fired > fired_before {
+                        saw_keepalive_ping = true;
+                        break;
+                    }
+                }
+                SimWsFrame::Text(_) => {}
+                SimWsFrame::Close(code, reason) => {
+                    bail!(
+                        "WS falsely closed on transient verify error: code={code:?} reason={reason}"
+                    );
+                }
+                other => bail!("unexpected frame during keepalive transient fault: {other:?}"),
+            }
+        }
+        let fired_after = failpoints.stats_for("web.session.verify").fired;
+        ensure!(
+            saw_keepalive_ping && fired_after == fired_before + 1,
+            "expected web.session.verify FailOnce to fire exactly once (before={fired_before}, after={fired_after}) and keepalive Ping to continue (saw_ping={saw_keepalive_ping})"
+        );
+
+        // Confirm socket is STILL alive by doing a second app-level ping -> pong!
+        ws.send_text(r#"{"type":"ping"}"#).await?;
+        let mut got_second_pong = false;
+        for _ in 0..8 {
+            match ws.recv_frame(Duration::from_secs(2)).await? {
+                SimWsFrame::Text(txt) => {
+                    let parsed: Value = serde_json::from_str(&txt).unwrap_or(Value::Null);
+                    if parsed["type"].as_str() == Some("pong") {
+                        got_second_pong = true;
+                        break;
+                    }
+                }
+                SimWsFrame::Ping(p) => {
+                    ws.send_pong(&p).await?;
+                }
+                SimWsFrame::Close(code, reason) => {
+                    bail!(
+                        "WS closed unexpectedly before revocation: code={code:?} reason={reason}"
+                    );
+                }
+                other => bail!("unexpected frame waiting for second pong: {other:?}"),
+            }
+        }
+        ensure!(
+            got_second_pong,
+            "WS did not stay alive after transient verify fault"
+        );
+
+        // Now revoke the session -> live WS MUST promptly receive explicit close code 4401!
+        let revoke_res = srv_for_revoke.call("web.session.revoke", json!({ "id": session_id }))?;
+        ensure!(revoke_res["revoked"].as_bool() == Some(true));
+
+        let mut close_code: Option<u16> = None;
+        for _ in 0..12 {
+            match ws.recv_frame(Duration::from_secs(2)).await? {
+                SimWsFrame::Close(code, _reason) => {
+                    close_code = code;
+                    break;
+                }
+                SimWsFrame::Ping(p) => {
+                    ws.send_pong(&p).await?;
+                }
+                SimWsFrame::Text(_) => {}
+                SimWsFrame::Eof => break,
+                SimWsFrame::Pong(_) => {}
+            }
+        }
+        ensure!(
+            close_code == Some(WS_CLOSE_SESSION_REVOKED),
+            "expected WS Close(4401) on session revocation, got {close_code:?}"
+        );
+
+        let _ = shutdown_tx.send(());
+        let _ = server_task.await;
+        Ok::<(), anyhow::Error>(())
+    })?;
+
+    world.hit("web_gateway.ws_keepalive_revocation_4401_and_503");
     Ok(())
 }
 

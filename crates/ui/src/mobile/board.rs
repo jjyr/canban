@@ -2,12 +2,12 @@
 //! Linear-style hairline flat Card rows with long-press native context menu, Assignee-enabled
 //! Card creation sheet, and searchable Project picker.
 use super::{
-    CardSegment, MobileSheet, MobileState,
+    CardSegment, MobileRoute, MobileSheet, MobileState,
     chrome::{
-        MOBILE_CAPTION, MOBILE_FOOTNOTE, disclosure_chevron, empty_state, hairline_divider_inset,
-        hairline_list_inset, is_mobile_os, mobile_button, mobile_field, mobile_footnote,
-        mobile_inline_button, mobile_subhead, mobile_title, section_header, tab_scroll_bottom_pad,
-        trigger_haptic,
+        MOBILE_BODY, MOBILE_CAPTION, MOBILE_FOOTNOTE, disclosure_chevron, empty_state,
+        hairline_divider_inset, hairline_list_inset, is_mobile_os, mobile_button, mobile_field,
+        mobile_footnote, mobile_inline_button, mobile_sheet, mobile_subhead, mobile_title,
+        section_header, tab_scroll_bottom_pad, trigger_haptic,
     },
     mobile_hosts,
 };
@@ -17,7 +17,7 @@ use canban_ui_kit::{pull_refresh_scroll, tokens::*, *};
 use nsh_base::{MenuButtonItem, carousel, carousel_content, carousel_item, context_menu};
 use nsh_core::{Haptic, HapticImpact, prelude::*};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, rc::Rc};
 
 #[derive(Clone, PartialEq)]
 struct BoardHeaderModel {
@@ -308,7 +308,7 @@ fn mobile_card_row(
     let show_terminal = false;
     let has_footer = !tags.is_empty() || branch.is_some() || replies > 0 || show_terminal || has_pr;
 
-    let mut card_surface = press_target()
+    let mut card_surface = view()
         .w_full()
         .px_4()
         .py_3p5()
@@ -445,9 +445,7 @@ fn mobile_card_row(
 
     if !is_mobile_os() {
         let move_id = card_id;
-        return view()
-            .w_full()
-            .child(card_surface)
+        return card_surface
             .on_long_press(move || {
                 trigger_haptic(Haptic::Impact(HapticImpact::Medium));
                 state.open_sheet(MobileSheet::MoveCard(move_id.clone()));
@@ -455,6 +453,7 @@ fn mobile_card_row(
             .into_element();
     }
 
+    let stages_for_toast = stages.clone();
     let stage_items: Vec<MenuButtonItem> = stages
         .into_iter()
         .map(|(sid, sname)| {
@@ -494,6 +493,8 @@ fn mobile_card_row(
     ));
 
     let cid_menu = card.id.clone();
+    let card_num_menu = card.number;
+    let card_stage_menu = card.stage.clone();
     let card_for_resolve = card;
     context_menu()
         .w_full()
@@ -503,8 +504,19 @@ fn mobile_card_row(
             trigger_haptic(Haptic::Selection);
             let raw = choice.as_ref();
             if let Some(target_stage) = raw.strip_prefix("stage:") {
-                move_card(ui, &cid_menu, target_stage);
-                state.board_stage.set(target_stage.to_owned());
+                if target_stage != card_stage_menu {
+                    move_card(ui, &cid_menu, target_stage);
+                    let target_name = stages_for_toast
+                        .iter()
+                        .find(|(sid, _)| sid == target_stage)
+                        .map(|(_, name)| name.as_str())
+                        .unwrap_or(target_stage);
+                    if card_num_menu > 0 {
+                        ui.notify(format!("Moved #{card_num_menu} to {target_name}"));
+                    } else {
+                        ui.notify(format!("Moved card to {target_name}"));
+                    }
+                }
                 return;
             }
             match raw {
@@ -527,6 +539,10 @@ fn mobile_card_row(
 }
 
 pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
+    crate::links::set_mobile_card_opener(ui, move |cid| {
+        state.push_card(cid, CardSegment::Conversation);
+    });
+    let archive_open = signal(false);
     let header_model = computed(move || build_board_header(ui));
     let stage_structure = computed(move || {
         let hm = header_model.get();
@@ -538,6 +554,37 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                 .map(|(id, name, _)| (id, name))
                 .collect(),
         }
+    });
+
+    let archived_cards_for_project = computed(move || {
+        let hm = header_model.get();
+        if hm.project_id.is_empty() {
+            return Vec::new();
+        }
+        let is_global = is_global_project(&hm.project_id);
+        ui.snapshot.with(|s| {
+            let mut list: Vec<Card> = s
+                .cards
+                .iter()
+                .filter(|c| {
+                    c.archived_at.is_some()
+                        && c.removed_at.is_none()
+                        && if is_global {
+                            is_global_project(&c.project_id)
+                        } else {
+                            c.project_id == hm.project_id
+                        }
+                })
+                .cloned()
+                .collect();
+            list.sort_by(|a, b| {
+                b.archived_at
+                    .unwrap_or(b.created_at)
+                    .cmp(&a.archived_at.unwrap_or(a.created_at))
+                    .then_with(|| b.number.cmp(&a.number))
+            });
+            list
+        })
     });
 
     let active_stage = computed(move || {
@@ -567,37 +614,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
     let board_root_visible =
         computed(move || is_board_tab.get() && state.stack.with(Vec::is_empty));
 
-    #[cfg(target_arch = "wasm32")]
-    let strip_ready = signal(false);
-    #[cfg(target_arch = "wasm32")]
-    let pager_ready = signal(false);
-    #[cfg(target_arch = "wasm32")]
-    {
-        let mount_timers_started = stored(false);
-        let mount_timers = stored(Vec::new());
-        effect(move || {
-            if !pager_ready.get_untracked()
-                && board_root_visible.get()
-                && !mount_timers_started.get()
-            {
-                mount_timers_started.replace(true);
-                mount_timers.replace(vec![
-                    set_timeout(std::time::Duration::from_millis(32), move || {
-                        let _ = strip_ready.try_set(true);
-                    }),
-                    set_timeout(std::time::Duration::from_millis(64), move || {
-                        let _ = pager_ready.try_set(true);
-                    }),
-                ]);
-            }
-        });
-    }
-
     let stage_raw_cards_map = computed(move || {
-        #[cfg(target_arch = "wasm32")]
-        if !pager_ready.get() {
-            return BTreeMap::new();
-        }
         let hm = header_model.get();
         let mut by_stage: BTreeMap<String, Vec<Card>> = BTreeMap::new();
         if hm.project_id.is_empty() {
@@ -627,19 +644,13 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         by_stage
     });
 
-    let pager_width = signal(390.0_f32);
+    let initial_pager_width = {
+        let w = ui.window_size.get_untracked().0;
+        if w > 50.0 { w } else { 390.0 }
+    };
+    let pager_width = signal(initial_pager_width);
 
     let stage_strip = dynamic(move || {
-        #[cfg(target_arch = "wasm32")]
-        if !strip_ready.get() {
-            return view()
-                .w_full()
-                .h(px(57.))
-                .flex_shrink_0()
-                .border_b_1()
-                .border_color(BORDER)
-                .bg(BACKGROUND);
-        }
         let structure = stage_structure.get();
         if structure.stages.is_empty() {
             return view().hidden();
@@ -650,78 +661,115 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             .border_b_1()
             .border_color(BORDER)
             .bg(BACKGROUND)
+            .flex_row()
+            .items_center()
             .child(
-                scroll().horizontal().scrollbar(false).w_full().child(
+                scroll()
+                    .horizontal()
+                    .scrollbar(false)
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(
+                        view()
+                            .px_4()
+                            .py_1p5()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .children(structure.stages.into_iter().map(|(id, name)| {
+                                let id_bg = id.clone();
+                                let id_name = id.clone();
+                                let id_count = id.clone();
+                                let id_count_style = id.clone();
+                                let next_id = id;
+                                press_target()
+                                    .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                                    .min_h(px(44.))
+                                    .px_3p5()
+                                    .py_2p5()
+                                    .rounded_full()
+                                    .bg(SURFACE)
+                                    .style_when(
+                                        move || active_stage.with(|cur| cur == &id_bg),
+                                        |s| s.bg(ACCENT_FILL),
+                                    )
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .cursor_pointer()
+                                    .active(|s| s.opacity(0.75).scale(0.96))
+                                    .child(
+                                        text(name)
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(TEXT)
+                                            .style_when(
+                                                move || active_stage.with(|cur| cur == &id_name),
+                                                |s| {
+                                                    s.font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(ON_ACCENT)
+                                                },
+                                            ),
+                                    )
+                                    .child(
+                                        text(move || {
+                                            header_model
+                                                .with(|hm| {
+                                                    hm.stages
+                                                        .iter()
+                                                        .find(|(sid, _, _)| sid == &id_count)
+                                                        .map(|(_, _, c)| *c)
+                                                        .unwrap_or(0)
+                                                })
+                                                .to_string()
+                                        })
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(MUTED)
+                                        .opacity(1.0)
+                                        .style_when(
+                                            move || active_stage.with(|cur| cur == &id_count_style),
+                                            |s| s.text_color(ON_ACCENT).opacity(0.85),
+                                        )
+                                        .tabular_nums(),
+                                    )
+                                    .on_press(move |_: &()| {
+                                        trigger_haptic(Haptic::Selection);
+                                        state.board_stage.set(next_id.clone());
+                                    })
+                            })),
+                    ),
+            )
+            .child(when(
+                move || !archived_cards_for_project.with(Vec::is_empty),
+                move || {
                     view()
-                        .px_4()
-                        .py_1p5()
-                        .flex_row()
-                        .items_center()
-                        .gap_1p5()
-                        .children(structure.stages.into_iter().map(|(id, name)| {
-                            let id_bg = id.clone();
-                            let id_name = id.clone();
-                            let id_count = id.clone();
-                            let id_count_style = id.clone();
-                            let next_id = id;
+                        .flex_shrink_0()
+                        .pr_2()
+                        .pl_1()
+                        .border_l_1()
+                        .border_color(BORDER)
+                        .child(
                             press_target()
                                 .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                                .w(px(44.))
+                                .h(px(44.))
+                                .min_w(px(44.))
                                 .min_h(px(44.))
-                                .px_3p5()
-                                .py_2p5()
-                                .rounded_full()
-                                .bg(SURFACE)
-                                .style_when(
-                                    move || active_stage.with(|cur| cur == &id_bg),
-                                    |s| s.bg(ACCENT_FILL),
-                                )
-                                .flex_row()
+                                .rounded(px(10.))
                                 .items_center()
-                                .gap_1p5()
+                                .justify_center()
                                 .cursor_pointer()
-                                .active(|s| s.opacity(0.75).scale(0.96))
-                                .child(
-                                    text(name)
-                                        .text_size(px(13.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(TEXT)
-                                        .style_when(
-                                            move || active_stage.with(|cur| cur == &id_name),
-                                            |s| {
-                                                s.font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(ON_ACCENT)
-                                            },
-                                        ),
-                                )
-                                .child(
-                                    text(move || {
-                                        header_model
-                                            .with(|hm| {
-                                                hm.stages
-                                                    .iter()
-                                                    .find(|(sid, _, _)| sid == &id_count)
-                                                    .map(|(_, _, c)| *c)
-                                                    .unwrap_or(0)
-                                            })
-                                            .to_string()
-                                    })
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(MUTED)
-                                    .opacity(1.0)
-                                    .style_when(
-                                        move || active_stage.with(|cur| cur == &id_count_style),
-                                        |s| s.text_color(ON_ACCENT).opacity(0.85),
-                                    )
-                                    .tabular_nums(),
-                                )
+                                .active(|s| s.opacity(0.65).scale(0.94))
+                                .accessibility_label(Some(SharedString::from("Archived cards")))
+                                .child(icon_tinted(Icon::Archive, MUTED).w(px(18.)).h(px(18.)))
                                 .on_press(move |_: &()| {
                                     trigger_haptic(Haptic::Selection);
-                                    state.board_stage.set(next_id.clone());
-                                })
-                        })),
-                ),
-            )
+                                    archive_open.set(true);
+                                }),
+                        )
+                },
+            ))
     });
 
     let pager = view()
@@ -734,10 +782,6 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             }
         })
         .child(dynamic(move || {
-            #[cfg(target_arch = "wasm32")]
-            if !pager_ready.get() {
-                return view().size_full().into_element();
-            }
             let structure = stage_structure.get();
             if structure.project_id.is_empty() || structure.stages.is_empty() {
                 return view()
@@ -759,6 +803,9 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             }
 
             let stages_for_change = structure.stages.clone();
+            #[cfg(target_arch = "wasm32")]
+            let stages_for_effect = structure.stages.clone();
+            let initial_cur_idx = active_stage_idx.get_untracked();
             let mut stage_hooks = Vec::with_capacity(structure.stages.len());
             let slides: Vec<_> = structure
                 .stages
@@ -769,12 +816,9 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     let scroll_ref = element_ref();
                     let refreshing = signal(false);
                     let saved_scroll_y = stored(0.0_f32);
+                    let stage_mounted = signal(stage_idx.abs_diff(initial_cur_idx) <= 1);
                     #[cfg(target_arch = "wasm32")]
-                    let stage_mounted = signal(false);
-                    #[cfg(not(target_arch = "wasm32"))]
-                    let stage_mounted = signal(active_stage_idx.get_untracked() == stage_idx);
-                    #[cfg(target_arch = "wasm32")]
-                    let visible_limit = signal(2_usize);
+                    let visible_limit = signal(6_usize);
                     #[cfg(target_arch = "wasm32")]
                     let hydration_started = stored(false);
                     #[cfg(target_arch = "wasm32")]
@@ -798,7 +842,14 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                             return Vec::new();
                         }
                         #[cfg(target_arch = "wasm32")]
-                        let limit = visible_limit.get();
+                        let limit = if state
+                            .recent_created_stage
+                            .with(|s| s.as_deref() == Some(sid_lookup.as_str()))
+                        {
+                            usize::MAX
+                        } else {
+                            visible_limit.get()
+                        };
                         let cards: Vec<Card> = stage_raw_cards_map.with(|m| {
                             let Some(list) = m.get(&sid_lookup) else {
                                 return Vec::new();
@@ -927,71 +978,91 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     return;
                 }
                 let cur_idx = active_stage_idx.get();
-                let prev_idx = last_visible_stage.replace(Some(cur_idx));
                 #[cfg(target_arch = "wasm32")]
-                if let Some(&(
-                    stage_mounted,
-                    scroll_ref,
-                    saved_scroll_y,
-                    visible_limit,
-                    hydration_started,
-                    restoring_scroll,
-                )) = stage_hooks.get(cur_idx)
+                let recent_created = state.recent_created_stage.get();
+                let prev_idx = last_visible_stage.replace(Some(cur_idx));
+                let neighbor_start = cur_idx.saturating_sub(1);
+                let neighbor_end = (cur_idx + 1).min(stage_hooks.len().saturating_sub(1));
+                #[cfg(target_arch = "wasm32")]
                 {
-                    if !hydration_started.get() {
-                        hydration_started.replace(true);
-                        let mount_timer =
-                            set_timeout(std::time::Duration::from_millis(32), move || {
-                                if let Some(false) = stage_mounted.try_get() {
-                                    let _ = stage_mounted.try_set(true);
-                                }
-                            });
-                        let scheduled = [
-                            (64_u64, 5_usize),
-                            (100_u64, 8_usize),
-                            (136_u64, 12_usize),
-                            (172_u64, 16_usize),
-                            (208_u64, usize::MAX),
-                        ]
-                        .into_iter()
-                        .map(|(delay_ms, target)| {
-                            set_timeout(std::time::Duration::from_millis(delay_ms), move || {
-                                if let Some(n) = visible_limit.try_get()
-                                    && n < target
-                                {
-                                    let _ = visible_limit.try_set(target);
-                                }
-                            })
-                        });
-                        let mut timers = hydration_timers.replace(Vec::new());
-                        timers.push(mount_timer);
-                        timers.extend(scheduled);
-                        hydration_timers.replace(timers);
-                    } else if !stage_mounted.get_untracked() {
-                        stage_mounted.set(true);
+                    for idx in neighbor_start..=neighbor_end {
+                        if let Some(&(stage_mounted, ..)) = stage_hooks.get(idx)
+                            && !stage_mounted.get_untracked()
+                        {
+                            stage_mounted.set(true);
+                        }
                     }
-                    if prev_idx != Some(cur_idx) {
-                        let y = saved_scroll_y.get();
-                        if y > 0.5 {
-                            restoring_scroll.replace(true);
-                            scroll_ref.scroll_to(Point::new(px(0.), px(y)), false);
-                            restore_timer.replace(Some(set_timeout(
-                                std::time::Duration::from_millis(16),
-                                move || {
-                                    scroll_ref.scroll_to(Point::new(px(0.), px(y)), false);
-                                    restoring_scroll.replace(false);
-                                },
-                            )));
+                    if let Some(&(
+                        stage_mounted,
+                        scroll_ref,
+                        saved_scroll_y,
+                        visible_limit,
+                        hydration_started,
+                        restoring_scroll,
+                    )) = stage_hooks.get(cur_idx)
+                    {
+                        let cur_stage_id =
+                            stages_for_effect.get(cur_idx).map(|(id, _)| id.as_str());
+                        let is_recent_created = recent_created.as_deref().is_some()
+                            && recent_created.as_deref() == cur_stage_id;
+                        if !stage_mounted.get_untracked() {
+                            stage_mounted.set(true);
+                        }
+                        if is_recent_created {
+                            hydration_started.replace(true);
+                            if visible_limit.get_untracked() != usize::MAX {
+                                visible_limit.set(usize::MAX);
+                            }
+                            scroll_ref.scroll_to_end(false);
+                            let _ = state.recent_created_stage.try_set(None);
+                        } else if !hydration_started.get() {
+                            hydration_started.replace(true);
+                            let scheduled = [(48_u64, 12_usize), (96_u64, usize::MAX)]
+                                .into_iter()
+                                .map(|(delay_ms, target)| {
+                                    set_timeout(
+                                        std::time::Duration::from_millis(delay_ms),
+                                        move || {
+                                            if let Some(n) = visible_limit.try_get()
+                                                && n < target
+                                            {
+                                                let _ = visible_limit.try_set(target);
+                                            }
+                                        },
+                                    )
+                                });
+                            let mut timers = hydration_timers.replace(Vec::new());
+                            timers.extend(scheduled);
+                            hydration_timers.replace(timers);
+                        }
+                        if prev_idx != Some(cur_idx) {
+                            let y = saved_scroll_y.get();
+                            if y > 0.5 {
+                                restoring_scroll.replace(true);
+                                scroll_ref.scroll_to(Point::new(px(0.), px(y)), false);
+                                restore_timer.replace(Some(set_timeout(
+                                    std::time::Duration::from_millis(16),
+                                    move || {
+                                        scroll_ref.scroll_to(Point::new(px(0.), px(y)), false);
+                                        restoring_scroll.replace(false);
+                                    },
+                                )));
+                            }
                         }
                     }
                 }
                 #[cfg(not(target_arch = "wasm32"))]
-                if let Some(&(stage_mounted, scroll_ref, saved_scroll_y)) = stage_hooks.get(cur_idx)
                 {
-                    if !stage_mounted.get_untracked() {
-                        stage_mounted.set(true);
+                    for idx in neighbor_start..=neighbor_end {
+                        if let Some(&(stage_mounted, ..)) = stage_hooks.get(idx)
+                            && !stage_mounted.get_untracked()
+                        {
+                            stage_mounted.set(true);
+                        }
                     }
-                    if prev_idx != Some(cur_idx) {
+                    if let Some(&(_, scroll_ref, saved_scroll_y)) = stage_hooks.get(cur_idx)
+                        && prev_idx != Some(cur_idx)
+                    {
                         let y = saved_scroll_y.get();
                         if y > 0.5 {
                             scroll_ref.scroll_to(Point::new(px(0.), px(y)), false);
@@ -1017,11 +1088,213 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
 
     view()
         .size_full()
+        .relative()
         .flex_col()
         .min_h(px(0.))
         .bg(BACKGROUND)
         .child(stage_strip)
         .child(pager)
+        .child(when(
+            move || archive_open.get(),
+            move || {
+                mobile_sheet(
+                    "Archive".to_owned(),
+                    false,
+                    Rc::new(move || archive_open.set(false)),
+                    archive_sheet_body(ui, state, archived_cards_for_project, archive_open),
+                )
+            },
+        ))
+}
+
+fn archive_sheet_body(
+    ui: Ui,
+    state: MobileState,
+    archived_cards: Memo<Vec<Card>>,
+    archive_open: Signal<bool>,
+) -> impl IntoElement {
+    let query = signal(String::new());
+
+    view()
+        .w_full()
+        .gap_4()
+        .child(mobile_field(query, "Search archived cards…").return_key_type(ReturnKeyType::Search))
+        .child(dynamic(move || {
+            let cards = archived_cards.get();
+            if cards.is_empty() {
+                return empty_state(Icon::Archive, Tone::Neutral, "No archived cards", "", None)
+                    .into_element();
+            }
+            let needle = query.get().trim().to_lowercase();
+            let filtered: Vec<Card> = cards
+                .into_iter()
+                .filter(|c| {
+                    needle.is_empty()
+                        || c.title.to_lowercase().contains(&needle)
+                        || c.body.to_lowercase().contains(&needle)
+                        || c.stage.to_lowercase().contains(&needle)
+                        || format!("#{}", c.number).contains(&needle)
+                })
+                .collect();
+            if filtered.is_empty() {
+                return empty_state(Icon::Search, Tone::Neutral, "No matches", "", None)
+                    .into_element();
+            }
+            let rows: Vec<AnyElement> = filtered
+                .into_iter()
+                .map(|card| {
+                    let cid_open = card.id.clone();
+                    let card_restore = card.clone();
+                    let num_str = if card.number == 0 {
+                        "Local".to_owned()
+                    } else {
+                        format!("#{}", card.number)
+                    };
+                    view()
+                        .w_full()
+                        .min_h(px(56.))
+                        .px_4()
+                        .py_2p5()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            press_target()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .min_h(px(44.))
+                                .justify_center()
+                                .gap_0p5()
+                                .cursor_pointer()
+                                .active(|s| s.opacity(0.72))
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            text(num_str)
+                                                .text_size(px(MOBILE_FOOTNOTE))
+                                                .font_family(MONO_FONT)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(MUTED)
+                                                .tabular_nums(),
+                                        )
+                                        .child(mobile_footnote(card.stage.clone()).truncate()),
+                                )
+                                .child(
+                                    text(card.title)
+                                        .text_size(px(MOBILE_BODY))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(TEXT)
+                                        .truncate()
+                                        .min_w(px(0.)),
+                                )
+                                .on_press(move |_: &()| {
+                                    trigger_haptic(Haptic::Selection);
+                                    archive_open.set(false);
+                                    state.push_card(cid_open.clone(), CardSegment::Conversation);
+                                }),
+                        )
+                        .child(
+                            mobile_inline_button("Restore", Variant::Secondary, move |_| {
+                                archive_or_restore_card(ui, card_restore.clone(), false);
+                                ui.notify("Card restored");
+                            })
+                            .flex_shrink_0(),
+                        )
+                        .into_element()
+                })
+                .collect();
+            hairline_list_inset(rows, 16.0).into_element()
+        }))
+}
+
+fn archive_or_restore_card(ui: Ui, card: Card, archive: bool) {
+    let card = ui
+        .snapshot
+        .with_untracked(|s| s.cards.iter().find(|c| c.id == card.id).cloned())
+        .unwrap_or(card);
+    let id = card.id.clone();
+    let now_ms = ui.now_ms();
+    if !ui.has_rpc_dispatcher() {
+        ui.snapshot.update(|s| {
+            if let Some(c) = s.cards.iter_mut().find(|c| c.id == id) {
+                if archive {
+                    c.archived_at = Some(now_ms);
+                } else {
+                    c.archived_at = None;
+                    c.removed_at = None;
+                }
+                c.revision += 1;
+            }
+        });
+        return;
+    }
+    let method = if archive {
+        "card.archive"
+    } else {
+        "card.restore"
+    };
+    if ui.is_entity_pending_untracked(&id) || ui.is_method_pending(method) {
+        return;
+    }
+    let kind = if archive {
+        crate::presenter::submission::InFlightMutationKind::CardArchive {
+            archived_at: now_ms,
+        }
+    } else {
+        crate::presenter::submission::InFlightMutationKind::CardRestore
+    };
+    let op_id = ui.begin_in_flight(id.clone(), kind);
+    let verb = if archive { "archive" } else { "restore" };
+    dispatch_complete(
+        ui,
+        method,
+        json!({ "card_id": id, "revision": card.revision }),
+        move |res| match res {
+            Ok(_) => ui.finish_in_flight(op_id, true, None),
+            Err(err) => {
+                ui.finish_in_flight(op_id, false, Some(format!("Failed to {verb} Card: {err}")));
+            }
+        },
+    );
+}
+
+fn action_sheet_row(
+    ic: Icon,
+    label_text: impl Into<SharedString>,
+    tint: ThemeColor,
+    on_press: impl Fn(&()) + 'static,
+) -> AnyElement {
+    press_target()
+        .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+        .w_full()
+        .min_h(px(50.))
+        .px_4()
+        .py_2p5()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .cursor_pointer()
+        .active(|s| s.opacity(0.72))
+        .child(icon_tinted(ic, tint).w(px(17.)).h(px(17.)).flex_shrink_0())
+        .child(
+            text(label_text.into())
+                .text_size(px(MOBILE_BODY))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(tint)
+                .flex_1()
+                .min_w(px(0.))
+                .truncate(),
+        )
+        .on_press(move |ev: &()| {
+            trigger_haptic(Haptic::Selection);
+            on_press(ev);
+        })
+        .into_element()
 }
 
 pub(crate) fn move_card_sheet_body(
@@ -1031,12 +1304,37 @@ pub(crate) fn move_card_sheet_body(
 ) -> impl IntoElement {
     let cid_lookup = card_id.clone();
     let info = computed(move || {
+        let profiles: Vec<(String, Icon)> = ui
+            .mention_targets()
+            .into_iter()
+            .filter(|p| p.enabled)
+            .map(|p| {
+                let ic = crate::runtimes::provider(&p).0;
+                (p.id, ic)
+            })
+            .collect();
         ui.snapshot.with(|s| {
             let card = s.cards.iter().find(|c| c.id == cid_lookup)?.clone();
             let has_repo = !is_global_project(&card.project_id)
                 && s.projects
                     .iter()
                     .any(|p| p.id == card.project_id && !p.directory.trim().is_empty());
+            let branch = if has_repo {
+                card.branch.clone().filter(|b| !b.is_empty())
+            } else {
+                None
+            };
+            let has_deliver_run = s.workflow_runs.iter().any(|r| {
+                r.active()
+                    && r.card_id.as_deref() == Some(card.id.as_str())
+                    && matches!(r.state.as_str(), "waiting_approval" | "stale")
+                    && r.step.as_ref().is_some_and(|k| {
+                        matches!(
+                            r.definition.steps.get(k),
+                            Some(canban_types::WorkflowStep::Deliver { .. })
+                        )
+                    })
+            });
             let mut stages: Vec<(String, String)> = s
                 .projects
                 .iter()
@@ -1052,20 +1350,22 @@ pub(crate) fn move_card_sheet_body(
             if stages.is_empty() && is_global_project(&card.project_id) {
                 stages = default_general_stages();
             }
-            Some((card, stages, has_repo))
+            Some((card, stages, has_repo, branch, has_deliver_run, profiles))
         })
     });
 
     dynamic(move || {
-        let Some((card, stages, has_repo)) = info.get() else {
+        let Some((card, stages, has_repo, branch, has_deliver_run, profiles)) = info.get() else {
             return mobile_subhead("Card unavailable").into_element();
         };
 
+        let card_number = card.number;
         let stage_rows: Vec<AnyElement> = stages
             .into_iter()
             .map(|(stage_id, stage_name)| {
                 let is_current = stage_id == card.stage;
                 let cid = card.id.clone();
+                let toast_stage = stage_name.clone();
                 press_target()
                     .w_full()
                     .min_h(px(50.))
@@ -1092,22 +1392,28 @@ pub(crate) fn move_card_sheet_body(
                     )
                     .on_press(move |_: &()| {
                         trigger_haptic(Haptic::Selection);
-                        move_card(ui, &cid, &stage_id);
-                        state.board_stage.set(stage_id.clone());
+                        if !is_current {
+                            move_card(ui, &cid, &stage_id);
+                            if !state.stack.with_untracked(Vec::is_empty) {
+                                state.board_stage.set(stage_id.clone());
+                            }
+                            if card_number > 0 {
+                                ui.notify(format!("Moved #{card_number} to {toast_stage}"));
+                            } else {
+                                ui.notify(format!("Moved card to {toast_stage}"));
+                            }
+                        }
                         state.close_sheet();
                     })
                     .into_element()
             })
             .collect();
 
-        #[cfg(not(target_arch = "wasm32"))]
-        let term_cid = card.id.clone();
-        let edit_cid = card.id.clone();
-        let resolved = card.resolved();
         let mut col = view()
             .w_full()
             .gap_4()
             .child(mobile_title(format!("#{} {}", card.number, card.title)));
+
         if !stage_rows.is_empty() {
             col = col.child(
                 view()
@@ -1116,43 +1422,190 @@ pub(crate) fn move_card_sheet_body(
                     .child(hairline_list_inset(stage_rows, 16.0)),
             );
         }
-        let action_row = view().w_full().flex_row().gap_2().child(
-            mobile_inline_button("Edit", Variant::Secondary, move |_| {
-                state.open_sheet(MobileSheet::EditCard(edit_cid.clone()));
-            })
-            .flex_1(),
-        );
+
+        if card.active() && !profiles.is_empty() {
+            let current_assignee = card.assignee.clone();
+            let cid_unassign = card.id.clone();
+            let is_unassigned = current_assignee.is_none();
+            let mut chips = view().flex_row().flex_wrap().gap_2().child(
+                press_target()
+                    .min_h(px(44.))
+                    .min_w(px(44.))
+                    .px_3()
+                    .rounded_full()
+                    .bg(if is_unassigned { SELECTED } else { SURFACE })
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .active(|s| s.opacity(0.75))
+                    .child(
+                        text("Unassign")
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if is_unassigned { ACCENT } else { MUTED }),
+                    )
+                    .on_press(move |_: &()| {
+                        trigger_haptic(Haptic::Selection);
+                        assign_card(ui, &cid_unassign, None);
+                        state.close_sheet();
+                    }),
+            );
+            for (pid, ic) in profiles {
+                let is_sel = current_assignee.as_deref() == Some(pid.as_str());
+                let cid_assign = card.id.clone();
+                let assign_pid = pid.clone();
+                chips = chips.child(
+                    press_target()
+                        .min_h(px(44.))
+                        .min_w(px(44.))
+                        .px_3()
+                        .rounded_full()
+                        .bg(if is_sel { SELECTED } else { SURFACE })
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap_1p5()
+                        .cursor_pointer()
+                        .active(|s| s.opacity(0.75))
+                        .child(
+                            icon_tinted(ic, if is_sel { ACCENT } else { MUTED })
+                                .w(px(14.))
+                                .h(px(14.))
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            text(format!("@{pid}"))
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if is_sel { ACCENT } else { TEXT }),
+                        )
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            assign_card(ui, &cid_assign, Some(&assign_pid));
+                            state.close_sheet();
+                        }),
+                );
+            }
+            col = col.child(
+                view()
+                    .w_full()
+                    .gap_1p5()
+                    .child(section_header("ASSIGN AGENT", None))
+                    .child(chips),
+            );
+        }
+
+        let mut action_rows: Vec<AnyElement> = Vec::new();
+        let edit_cid = card.id.clone();
+        action_rows.push(action_sheet_row(Icon::Edit, "Edit", TEXT, move |_| {
+            state.open_sheet(MobileSheet::EditCard(edit_cid.clone()));
+        }));
+
         #[cfg(not(target_arch = "wasm32"))]
-        let action_row = if has_repo {
-            action_row.child(
-                mobile_inline_button("Terminal", Variant::Secondary, move |_| {
+        if has_repo {
+            let term_cid = card.id.clone();
+            action_rows.push(action_sheet_row(
+                Icon::Terminal,
+                "Terminal",
+                TEXT,
+                move |_| {
                     state.close_sheet();
                     state.push_card(term_cid.clone(), CardSegment::Shell);
-                })
-                .flex_1(),
-            )
-        } else {
-            let _ = term_cid;
-            action_row
-        };
-        #[cfg(target_arch = "wasm32")]
-        let _ = has_repo;
+                },
+            ));
+        }
+
+        let rework_cid = card.id.clone();
+        action_rows.push(action_sheet_row(
+            Icon::Undo,
+            "Return for Rework",
+            TEXT,
+            move |_| {
+                state.open_sheet(MobileSheet::Rework(rework_cid.clone()));
+            },
+        ));
+
+        if has_repo {
+            let deliver_card_obj = card.clone();
+            let deliver_cid = card.id.clone();
+            let deliver_rev = card.revision;
+            action_rows.push(action_sheet_row(
+                Icon::GitMerge,
+                "Deliver…",
+                TEXT,
+                move |_| {
+                    if !crate::backend::is_connected() {
+                        ui.notify("Delivered");
+                    } else if has_deliver_run {
+                        dispatch(
+                            ui,
+                            "workflow.deliver",
+                            json!({"card_id": deliver_cid, "revision": deliver_rev}),
+                        );
+                    } else {
+                        crate::card::quick_merge_start(ui, deliver_card_obj.clone());
+                    }
+                    state.close_sheet();
+                },
+            ));
+        }
+
+        if let Some(br) = branch {
+            action_rows.push(action_sheet_row(
+                Icon::Copy,
+                "Copy branch",
+                TEXT,
+                move |_| {
+                    copy_text(ui, br.clone());
+                    state.close_sheet();
+                },
+            ));
+        }
+
+        let resolved = card.resolved();
+        let resolve_card = card.clone();
+        action_rows.push(action_sheet_row(
+            if resolved { Icon::Refresh } else { Icon::Check },
+            if resolved { "Reopen" } else { "Resolve" },
+            TEXT,
+            move |_| {
+                if resolved {
+                    crate::card::resolve_reopen(ui, resolve_card.clone());
+                } else {
+                    crate::card::resolve_start(ui, resolve_card.clone());
+                }
+                state.close_sheet();
+            },
+        ));
+
+        if card.active() {
+            let archive_card = card.clone();
+            let archived_id = card.id.clone();
+            action_rows.push(action_sheet_row(
+                Icon::Archive,
+                "Archive",
+                DANGER,
+                move |_| {
+                    archive_or_restore_card(ui, archive_card.clone(), true);
+                    state.close_sheet();
+                    if state.stack.with_untracked(|routes| {
+                        matches!(
+                            routes.last(),
+                            Some(MobileRoute::Card { card_id, .. }) if card_id == &archived_id
+                        )
+                    }) {
+                        state.pop();
+                    }
+                    ui.notify("Card archived");
+                },
+            ));
+        }
+
         col.child(
-            action_row.child(
-                mobile_inline_button(
-                    if resolved { "Reopen" } else { "Resolve" },
-                    Variant::Secondary,
-                    move |_| {
-                        if resolved {
-                            crate::card::resolve_reopen(ui, card.clone());
-                        } else {
-                            crate::card::resolve_start(ui, card.clone());
-                        }
-                        state.close_sheet();
-                    },
-                )
-                .flex_1(),
-            ),
+            view()
+                .w_full()
+                .child(section_header("ACTIONS", None))
+                .child(hairline_list_inset(action_rows, 45.0)),
         )
         .into_element()
     })
@@ -1165,15 +1618,24 @@ pub(crate) fn create_card_sheet_body(
 ) -> impl IntoElement {
     let title = signal(String::new());
     let body = signal(String::new());
-    let stages = untracked(|| {
+    let mut stages: Vec<(String, String)> = untracked(|| {
         ui.snapshot.with_untracked(|s| {
             s.projects
                 .iter()
                 .find(|p| p.id == project_id)
-                .map(|p| p.workflow.stages.clone())
+                .map(|p| {
+                    p.workflow
+                        .stages
+                        .iter()
+                        .map(|st| (st.id.clone(), st.name.clone()))
+                        .collect()
+                })
                 .unwrap_or_default()
         })
     });
+    if stages.is_empty() && is_global_project(&project_id) {
+        stages = default_general_stages();
+    }
     let profiles: Vec<(String, Icon)> = untracked(|| {
         ui.mention_targets_untracked()
             .into_iter()
@@ -1184,10 +1646,17 @@ pub(crate) fn create_card_sheet_body(
             })
             .collect()
     });
-    let initial_stage = stages
-        .first()
-        .map(|st| st.id.clone())
-        .unwrap_or_else(|| "backlog".to_owned());
+    let current_board_stage = state.board_stage.get_untracked();
+    let initial_stage = if !current_board_stage.is_empty()
+        && stages.iter().any(|(id, _)| id == &current_board_stage)
+    {
+        current_board_stage
+    } else {
+        stages
+            .first()
+            .map(|(id, _)| id.clone())
+            .unwrap_or_else(|| "backlog".to_owned())
+    };
     let stage = signal(initial_stage);
     let assignee = signal(Option::<String>::None);
     let busy = signal(false);
@@ -1235,8 +1704,8 @@ pub(crate) fn create_card_sheet_body(
                         .flex_row()
                         .flex_wrap()
                         .gap_2()
-                        .children(stages.into_iter().map(move |st| {
-                            let sid = st.id.clone();
+                        .children(stages.into_iter().map(move |(st_id, st_name)| {
+                            let sid = st_id.clone();
                             let sid_bg = sid.clone();
                             let sid_fg = sid;
                             press_target()
@@ -1255,7 +1724,7 @@ pub(crate) fn create_card_sheet_body(
                                 .justify_center()
                                 .active(|s| s.opacity(0.75))
                                 .child(
-                                    text(st.name)
+                                    text(st_name)
                                         .text_size(px(14.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(move || {
@@ -1264,7 +1733,7 @@ pub(crate) fn create_card_sheet_body(
                                 )
                                 .on_press(move |_: &()| {
                                     trigger_haptic(Haptic::Selection);
-                                    stage.set(st.id.clone());
+                                    stage.set(st_id.clone());
                                 })
                         })),
                 )
@@ -1386,7 +1855,7 @@ pub(crate) fn create_card_sheet_body(
                     let b = body.get_untracked();
                     let st = stage.get_untracked();
                     let asg = assignee.get_untracked();
-                    if !crate::backend::is_connected() {
+                    if !ui.has_rpc_dispatcher() {
                         let new_id = format!("card-{}", canban_types::id());
                         let new_card: Card = serde_json::from_value(json!({
                             "id": new_id,
@@ -1401,8 +1870,14 @@ pub(crate) fn create_card_sheet_body(
                         }))
                         .unwrap();
                         ui.snapshot.update(|s| s.cards.push(new_card));
-                        state.board_stage.set(st);
-                        state.close_sheet();
+                        state.board_stage.set(st.clone());
+                        state.recent_created_stage.set(Some(st));
+                        if matches!(
+                            state.sheet.get_untracked(),
+                            Some(MobileSheet::CreateCard(_))
+                        ) {
+                            state.close_sheet();
+                        }
                         return;
                     }
                     busy.set(true);
@@ -1414,11 +1889,14 @@ pub(crate) fn create_card_sheet_body(
                     }
                     dispatch_complete(ui, "card.create", params, move |res| {
                         let _ = busy.try_set(false);
-                        if let Ok(val) = res {
+                        if res.is_ok() {
                             let _ = state.board_stage.try_set(next_stage.clone());
-                            state.close_sheet();
-                            if let Some(cid) = val["id"].as_str() {
-                                state.push_card(cid.to_owned(), CardSegment::Conversation);
+                            let _ = state.recent_created_stage.try_set(Some(next_stage));
+                            if matches!(
+                                state.sheet.try_get().flatten(),
+                                Some(MobileSheet::CreateCard(_))
+                            ) {
+                                state.close_sheet();
                             }
                         }
                     });

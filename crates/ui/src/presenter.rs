@@ -31,11 +31,120 @@ const PREFETCH_REPORT_BATCH_LIMIT: usize = 48;
 type DispatchFuture = Pin<Box<dyn Future<Output = anyhow::Result<Value>>>>;
 type RpcDispatcher = Rc<dyn Fn(&'static str, Value, String) -> DispatchFuture>;
 type CachedReadHook = Rc<dyn Fn(&str, &Value, Option<&str>) -> Option<Value>>;
+type SnapshotFuture = Pin<Box<dyn Future<Output = anyhow::Result<Option<Snapshot>>>>>;
+type SnapshotFetcher = Rc<dyn Fn() -> SnapshotFuture>;
 
 #[derive(Clone)]
 pub(crate) struct WindowRpc {
     ids: Arc<dyn IdGen>,
     dispatch: RpcDispatcher,
+}
+
+/// Returns `true` when `msg` indicates a transient transport or connectivity failure
+/// (network drop, timeout, offline/reconnecting, HTTP 408/429/500/502/503/504), rather than
+/// a permanent client/domain error (HTTP 400/401/403/404/409/422, revision conflicts, etc.).
+///
+/// Evaluated in four strict precedence tiers so reverse-proxy transient HTTP responses whose
+/// body mentions `"not found"` or `"conflict"` (e.g. `"HTTP 502: upstream not found"`) are
+/// never misclassified as permanent errors.
+pub fn is_transient_connectivity_error(msg: &str) -> bool {
+    let lower = msg.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    // Tier 1: Explicit permanent HTTP 4xx status codes (excluding 408/429) and auth denials.
+    for permanent_http in [
+        "http 400",
+        "http 401",
+        "http 403",
+        "http 404",
+        "http 409",
+        "http 422",
+        "status 400",
+        "status 401",
+        "status 403",
+        "status 404",
+        "status 409",
+        "status 422",
+        "400 bad request",
+        "401 unauthorized",
+        "403 forbidden",
+        "404 not found",
+        "409 conflict",
+        "session expired",
+        "unauthorized",
+        "forbidden",
+        "not permitted",
+    ] {
+        if lower.contains(permanent_http) {
+            return false;
+        }
+    }
+    // Tier 2: Explicit transient HTTP status codes (take precedence over body substrings).
+    for transient_http in [
+        "http 408",
+        "http 429",
+        "http 500",
+        "http 502",
+        "http 503",
+        "http 504",
+        "status 408",
+        "status 429",
+        "status 500",
+        "status 502",
+        "status 503",
+        "status 504",
+        "408 request timeout",
+        "429 too many requests",
+        "502 bad gateway",
+        "503 service unavailable",
+        "504 gateway timeout",
+    ] {
+        if lower.contains(transient_http) {
+            return true;
+        }
+    }
+    // Tier 3: Broad permanent domain phrases (when no transient HTTP status code was present).
+    for permanent_domain in ["revision conflict", "conflict", "not found", "bad request"] {
+        if lower.contains(permanent_domain) {
+            return false;
+        }
+    }
+    // Tier 4: Broad transient transport phrases.
+    for transient in [
+        "network request failed",
+        "network error",
+        "failed to fetch",
+        "load failed",
+        "timeout",
+        "timed out",
+        "offline",
+        "disconnected",
+        "connection refused",
+        "connection reset",
+        "connection closed",
+        "broken pipe",
+        "stream reset",
+        "unreachable",
+        "reconnecting",
+        "temporarily unavailable",
+        "service unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "too many requests",
+        "request timeout",
+        "econnrefused",
+        "econnreset",
+        "etimedout",
+        "enetunreach",
+        "ehostunreach",
+        "websocket",
+    ] {
+        if lower.contains(transient) {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -143,6 +252,11 @@ pub struct Ui {
     pub(crate) local_hostname_override: Stored<Option<Option<String>>>,
     pub(crate) backend: Stored<Option<Arc<dyn crate::backend::UiBackend>>>,
     pub(crate) cached_read_hook: Stored<Option<CachedReadHook>>,
+    pub(crate) snapshot_fetcher: Stored<Option<SnapshotFetcher>>,
+    pub mobile_shell: Stored<bool>,
+    pub reconnect_epoch: Signal<u64>,
+    pub operation_error_transient: Signal<bool>,
+    pub(crate) refresh_needs_recovery: Stored<bool>,
     pub github: crate::github::Browser,
     pub chats: crate::chats::State,
     #[cfg(not(target_arch = "wasm32"))]
@@ -873,6 +987,33 @@ impl Ui {
         });
     }
 
+    pub fn set_mobile_shell(self, mobile: bool) {
+        let _ = self.mobile_shell.try_with(|slot| *slot = mobile);
+    }
+
+    pub fn is_mobile_shell(self) -> bool {
+        self.mobile_shell.try_with(|slot| *slot).unwrap_or(false)
+    }
+
+    pub fn bump_reconnect_epoch(self) {
+        untracked(|| {
+            if let Some(cur) = self.reconnect_epoch.try_get() {
+                let _ = self.reconnect_epoch.try_set(cur.wrapping_add(1));
+            }
+        });
+    }
+
+    pub fn set_operation_error(self, message: impl Into<String>) {
+        let msg = message.into();
+        let transient = !msg.is_empty() && is_transient_connectivity_error(&msg);
+        let _ = self.operation_error.try_set(msg);
+        let _ = self.operation_error_transient.try_set(transient);
+    }
+
+    pub fn clear_operation_error(self) {
+        let _ = self.operation_error.try_set(String::new());
+        let _ = self.operation_error_transient.try_set(false);
+    }
     /// Use a window-scoped RPC adapter for presenter dispatch.
     pub fn set_rpc_dispatcher<F, Fut>(self, ids: Arc<dyn IdGen>, dispatch: F)
     where
@@ -1033,8 +1174,31 @@ impl Ui {
         crate::backend::merged_runtime_state_async_with(self.backend()).await
     }
 
+    /// Use a window-scoped snapshot fetcher for deterministic refresh & mutation testing.
+    pub fn set_snapshot_fetcher<F, Fut>(self, fetch: F)
+    where
+        F: Fn() -> Fut + 'static,
+        Fut: Future<Output = anyhow::Result<Option<Snapshot>>> + 'static,
+    {
+        let fetcher: SnapshotFetcher = Rc::new(move || Box::pin(fetch()));
+        self.snapshot_fetcher.replace(Some(fetcher));
+    }
+
     pub(crate) fn has_rpc_dispatcher(self) -> bool {
         self.rpc_dispatcher.with(|rpc| rpc.is_some()) || self.is_backend_connected()
+    }
+
+    pub(crate) fn has_snapshot_fetcher(self) -> bool {
+        self.snapshot_fetcher.with(|f| f.is_some())
+    }
+
+    pub(crate) async fn fetch_merged_snapshot_if_changed(self) -> anyhow::Result<Option<Snapshot>> {
+        let fetcher = self.snapshot_fetcher.with(|f| f.clone());
+        if let Some(fetch) = fetcher {
+            fetch().await
+        } else {
+            self.merged_snapshot_if_changed_async().await
+        }
     }
 
     pub(crate) fn next_request_key(self) -> String {
@@ -1053,6 +1217,24 @@ impl Ui {
             (rpc.dispatch)(method, crate::with_ui_projection(method, params), project).await
         } else {
             self.call_routed_async(method, params, Some(&project)).await
+        }
+    }
+
+    pub(crate) async fn call_local_in_window(
+        self,
+        method: &'static str,
+        params: Value,
+    ) -> anyhow::Result<Value> {
+        let dispatcher = self.rpc_dispatcher.with(|rpc| rpc.clone());
+        if let Some(rpc) = dispatcher {
+            (rpc.dispatch)(
+                method,
+                crate::with_ui_projection(method, params),
+                String::new(),
+            )
+            .await
+        } else {
+            crate::backend::call_local_async(method, params).await
         }
     }
 
@@ -1132,6 +1314,11 @@ impl Ui {
             local_hostname_override: stored(None),
             backend: stored(None),
             cached_read_hook: stored(None),
+            snapshot_fetcher: stored(None),
+            mobile_shell: stored(false),
+            reconnect_epoch: signal(0),
+            operation_error_transient: signal(false),
+            refresh_needs_recovery: stored(false),
             github: crate::github::Browser::new(),
             chats: crate::chats::State::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -1787,7 +1974,7 @@ impl Ui {
     }
 
     pub fn ensure_card_timeline(self, card_id: String) {
-        if card_id.is_empty() || !self.is_backend_connected() {
+        if card_id.is_empty() || !self.has_rpc_dispatcher() {
             return;
         }
         let existing = self
@@ -2123,7 +2310,7 @@ impl Ui {
         if trimmed.is_empty() {
             return;
         }
-        let _ = self.operation_error.try_set(trimmed.to_owned());
+        self.set_operation_error(trimmed);
         let _ = self.status.try_set(trimmed.to_owned());
         let next = self.toast_epoch.get_untracked() + 1;
         let _ = self.toast_epoch.try_set(next);
@@ -2244,13 +2431,33 @@ fn finish_pull_refresh(waiters: Vec<Signal<bool>>) {
     });
 }
 
+fn on_refresh_recovered(ui: Ui) {
+    let had_transient_error = untracked(|| {
+        ui.operation_error_transient.try_get().unwrap_or(false)
+            || ui
+                .operation_error
+                .try_get()
+                .is_some_and(|msg| is_transient_connectivity_error(&msg))
+    });
+    let needs_recovery = ui
+        .refresh_needs_recovery
+        .try_with(|slot| std::mem::replace(slot, false))
+        .unwrap_or(false);
+    if had_transient_error {
+        ui.clear_operation_error();
+    }
+    if had_transient_error || needs_recovery {
+        ui.bump_reconnect_epoch();
+    }
+}
+
 pub fn refresh(ui: Ui) {
     if ui.refreshing.get_untracked() {
         ui.refresh_pending.set(RefreshPending::Full);
         return;
     }
     let waiters = ui.pull_refresh_waiters.replace(Vec::new());
-    if !ui.is_backend_connected() {
+    if !ui.is_backend_connected() && !ui.has_snapshot_fetcher() {
         ui.status
             .set("Gallery preview: no AppServer connected".into());
         finish_pull_refresh(waiters);
@@ -2263,11 +2470,11 @@ pub fn refresh(ui: Ui) {
     let cfg_host = ui.effective_config_host();
     ui.spawn(async move {
         let result: Result<anyhow::Result<_>, &'static str> = Ok(async {
-            let Some(snapshot) = ui.merged_snapshot_if_changed_async().await? else {
+            let Some(snapshot) = ui.fetch_merged_snapshot_if_changed().await? else {
                 return Ok::<_, anyhow::Error>(None);
             };
             let summaries = snapshot_summaries(&snapshot);
-            let saved_project = if restore_project {
+            let saved_project = if restore_project && ui.is_backend_connected() {
                 ui.call_local_async("utilities.state", json!({}))
                     .await
                     .ok()
@@ -2296,7 +2503,9 @@ pub fn refresh(ui: Ui) {
             return;
         }
         match result {
-            Ok(Ok(None)) => {}
+            Ok(Ok(None)) => {
+                on_refresh_recovered(ui);
+            }
             Ok(Ok(Some((mut snapshot, config, summaries, saved_project)))) => {
                 crate::backend::commit_snapshot_hash(snapshot.state_hash.clone());
                 let _span = canban_profiler::Span::new("ui.apply");
@@ -2322,9 +2531,6 @@ pub fn refresh(ui: Ui) {
                             )
                         })
                     };
-                    if !summaries.is_empty() {
-                        ui.apply_hosts(summaries);
-                    }
                     ui.apply_config(&config);
                     if cur_project.is_empty() {
                         let restored = crate::projects::selection::restore(
@@ -2332,10 +2538,11 @@ pub fn refresh(ui: Ui) {
                             saved_project.as_deref(),
                         );
                         ui.pending_remote_project.replace(
-                            crate::projects::selection::PendingRemoteRestore::from_bootstrap(
+                            crate::projects::selection::PendingRemoteRestore::from_bootstrap_with_hosts(
                                 &snapshot.projects,
                                 saved_project.as_deref(),
                                 restored.as_deref(),
+                                &summaries,
                             ),
                         );
                         if let Some(id) = restored {
@@ -2364,11 +2571,15 @@ pub fn refresh(ui: Ui) {
                             ui.page.set("board".into());
                         }
                     }
+                    if !summaries.is_empty() {
+                        ui.apply_hosts(summaries);
+                    }
                     if different {
                         ui.runtime_clock.set(ui.now_ms());
                         ui.snapshot.set(snapshot);
                     }
                     ui.snapshot_ready.set(true);
+                    on_refresh_recovered(ui);
                 });
                 if different {
                     ui.prefetch_active_reports();
@@ -2378,8 +2589,22 @@ pub fn refresh(ui: Ui) {
                     }
                 }
             }
-            Ok(Err(e)) => ui.operation_error.set(format!("Could not refresh: {e:#}")),
-            Err(e) => ui.operation_error.set(format!("Refresh worker: {e}")),
+            Ok(Err(e)) => {
+                let msg = format!("Could not refresh: {e:#}");
+                if is_transient_connectivity_error(&msg) {
+                    let _ = ui.refresh_needs_recovery.try_with(|slot| *slot = true);
+                } else {
+                    ui.set_operation_error(msg);
+                }
+            }
+            Err(e) => {
+                let msg = format!("Refresh worker: {e}");
+                if is_transient_connectivity_error(&msg) {
+                    let _ = ui.refresh_needs_recovery.try_with(|slot| *slot = true);
+                } else {
+                    ui.set_operation_error(msg);
+                }
+            }
         }
         finish_pull_refresh(waiters);
         finish_refresh(ui);
@@ -2419,16 +2644,30 @@ pub fn refresh_runtime(ui: Ui) {
         }
         match result {
             Ok(Ok(Some(runtime))) => {
+                on_refresh_recovered(ui);
                 if !ui.accept_runtime_state(runtime) {
                     ui.refresh_pending.set(RefreshPending::Full);
                 }
             }
-            Ok(Ok(None)) | Ok(Err(_)) => {
+            Ok(Ok(None)) => {
                 ui.refresh_pending.set(RefreshPending::Full);
             }
-            Err(e) => ui
-                .operation_error
-                .set(format!("Runtime refresh worker: {e}")),
+            Ok(Err(e)) => {
+                let msg = format!("{e:#}");
+                if is_transient_connectivity_error(&msg) {
+                    let _ = ui.refresh_needs_recovery.try_with(|slot| *slot = true);
+                } else {
+                    ui.refresh_pending.set(RefreshPending::Full);
+                }
+            }
+            Err(e) => {
+                let msg = format!("Runtime refresh worker: {e}");
+                if is_transient_connectivity_error(&msg) {
+                    let _ = ui.refresh_needs_recovery.try_with(|slot| *slot = true);
+                } else {
+                    ui.set_operation_error(msg);
+                }
+            }
         }
         finish_refresh(ui);
     });
@@ -2508,7 +2747,7 @@ fn dispatch_complete_inner(
         });
     }
     ui.pending.set(true);
-    ui.operation_error.set(String::new());
+    ui.clear_operation_error();
     ui.status.set(format!("{method}…"));
     let rpc_dispatcher = ui.rpc_dispatcher.with(|rpc| rpc.clone());
     if params.get("request_key").is_none() {
@@ -2546,30 +2785,59 @@ fn dispatch_complete_inner(
     #[cfg(not(target_arch = "wasm32"))]
     let terminal_launch = (method == "terminal.create").then(|| params.clone());
     let epoch = ui.snapshot_epoch.get_untracked();
+    let has_snapshot_fetcher = ui.has_snapshot_fetcher();
     ui.spawn(async move {
-        type DispatchOutcome = Result<anyhow::Result<(Value, Option<(Snapshot, Config)>)>, &'static str>;
-        let result: DispatchOutcome =
-            if let Some(rpc) = rpc_dispatcher {
-                let params = crate::with_ui_projection(method, params);
-                Ok((rpc.dispatch)(method, params, active_project)
-                    .await
-                    .map(|value| (value, None)))
-            } else {
-                Ok(async {
-                    let value = ui
-                        .call_routed_async(method, params, Some(active_project.as_str()))
-                        .await?;
-                    let refreshed = if skip_snapshot {
-                        None
+        type DispatchOutcome =
+            Result<anyhow::Result<(Value, Option<(Snapshot, Config)>, bool, bool)>, &'static str>;
+        let result: DispatchOutcome = if let Some(rpc) = rpc_dispatcher {
+            let params = crate::with_ui_projection(method, params);
+            Ok(async {
+                let value = (rpc.dispatch)(method, params, active_project).await?;
+                let (refreshed, refresh_failed, refresh_transient) =
+                    if skip_snapshot || !has_snapshot_fetcher {
+                        (None, false, false)
                     } else {
-                        ui.merged_snapshot_if_changed_async()
-                            .await?
-                            .map(|snapshot| (snapshot, ui.config_for_host(&cfg_host)))
+                        match ui.fetch_merged_snapshot_if_changed().await {
+                            Ok(Some(snapshot)) => (
+                                Some((snapshot, ui.config_for_host(&cfg_host))),
+                                false,
+                                false,
+                            ),
+                            Ok(None) => (None, false, false),
+                            Err(e) => {
+                                let msg = format!("{e:#}");
+                                (None, true, is_transient_connectivity_error(&msg))
+                            }
+                        }
                     };
-                    Ok::<_, anyhow::Error>((value, refreshed))
-                }
-                .await)
-            };
+                Ok::<_, anyhow::Error>((value, refreshed, refresh_failed, refresh_transient))
+            }
+            .await)
+        } else {
+            Ok(async {
+                let value = ui
+                    .call_routed_async(method, params, Some(active_project.as_str()))
+                    .await?;
+                let (refreshed, refresh_failed, refresh_transient) = if skip_snapshot {
+                    (None, false, false)
+                } else {
+                    match ui.fetch_merged_snapshot_if_changed().await {
+                        Ok(Some(snapshot)) => (
+                            Some((snapshot, ui.config_for_host(&cfg_host))),
+                            false,
+                            false,
+                        ),
+                        Ok(None) => (None, false, false),
+                        Err(e) => {
+                            let msg = format!("{e:#}");
+                            (None, true, is_transient_connectivity_error(&msg))
+                        }
+                    }
+                };
+                Ok::<_, anyhow::Error>((value, refreshed, refresh_failed, refresh_transient))
+            }
+            .await)
+        };
         if lock_method {
             ui.pending_methods.update(|s| {
                 s.remove(method);
@@ -2591,7 +2859,10 @@ fn dispatch_complete_inner(
                 .unwrap_or(false);
         ui.pending.set(still_pending);
         match result {
-            Ok(Ok((value, refreshed))) => {
+            Ok(Ok((value, refreshed, refresh_failed, refresh_transient))) => {
+                if refresh_transient {
+                    let _ = ui.refresh_needs_recovery.try_with(|slot| *slot = true);
+                }
                 let stale = ui.snapshot_epoch.get_untracked() != epoch;
                 if stale {
                     crate::backend::clear_snapshot_hash();
@@ -2652,7 +2923,7 @@ fn dispatch_complete_inner(
                         }
                         ui.apply_config(&config);
                         ui.snapshot.set(snapshot);
-                    } else if immediate {
+                    } else if immediate || refresh_failed {
                         let has_base = ui
                             .base_snapshot
                             .try_with(|b| b.is_some())
@@ -2696,7 +2967,7 @@ fn dispatch_complete_inner(
                 if failed {
                     let msg = format_incomplete_outcome(method, &value);
                     ui.status.set(msg.clone());
-                    ui.operation_error.set(msg);
+                    ui.set_operation_error(msg);
                 } else if value["offline_queued"] == true {
                     let host_name = crate::hosts::host_name(ui, &target_host);
                     ui.notify(format!("Saved offline · will sync when {host_name} reconnects"));
@@ -2867,7 +3138,9 @@ fn dispatch_complete_inner(
                             crate::projects::after_archive(ui, id);
                         }
                     }
-                    "card.create" | "github.issue.add" | "github.item.add" if active => {
+                    "card.create" | "github.issue.add" | "github.item.add"
+                        if active && !ui.is_mobile_shell() =>
+                    {
                         if let Some(id) = value["id"].as_str() {
                             ui.open_card(id.into());
                             #[cfg(not(target_arch = "wasm32"))]
@@ -2896,20 +3169,20 @@ fn dispatch_complete_inner(
                     _ => {}
                 }
                 after(Ok(value));
-                if immediate || (!config_only && stale) {
+                if immediate || refresh_failed || (!config_only && stale) {
                     refresh(ui);
                 }
             }
             Ok(Err(e)) => {
                 let error = format!("{e:#}");
                 ui.status.set(error.clone());
-                ui.operation_error.set(error.clone());
+                ui.set_operation_error(error.clone());
                 after(Err(error));
             }
             Err(e) => {
                 let error = e.to_string();
                 ui.status.set(error.clone());
-                ui.operation_error.set(error.clone());
+                ui.set_operation_error(error.clone());
                 after(Err(error));
             }
         }
@@ -3143,9 +3416,7 @@ pub fn open_resource(ui: Ui, card_id: String, path: String) {
         .await
         {
             Ok(Ok(())) => ui.notify("Attachment opened"),
-            Ok(Err(e)) => ui
-                .operation_error
-                .set(format!("Unable to open attachment: {e:#}")),
+            Ok(Err(e)) => ui.set_operation_error(format!("Unable to open attachment: {e:#}")),
             Err(e) => ui.status.set(e.to_string()),
         }
     });

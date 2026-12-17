@@ -39,6 +39,203 @@ pub(crate) fn is_mobile_os() -> bool {
     is_ios()
 }
 
+#[cfg(target_arch = "wasm32")]
+mod web_kb {
+    use nsh_core::prelude::*;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static INSTALLED: Cell<bool> = const { Cell::new(false) };
+        static HEIGHT_SIGNAL: RefCell<Option<Signal<f32>>> = const { RefCell::new(None) };
+        static LAST_HEIGHT: Cell<f32> = const { Cell::new(0.0) };
+    }
+
+    pub(super) fn install() {
+        let already = INSTALLED.with(|flag| {
+            let prev = flag.get();
+            flag.set(true);
+            prev
+        });
+        if already {
+            return;
+        }
+        on_host_event("canban:viewport:keyboard", |payload| {
+            let open = payload
+                .get("open")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let raw_h = payload
+                .get("height")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.0) as f32;
+            let height = if open && raw_h > 0.0 { raw_h } else { 0.0 };
+            LAST_HEIGHT.with(|c| c.set(height));
+            HEIGHT_SIGNAL.with(|cell| {
+                if let Some(sig) = *cell.borrow() {
+                    let _ = sig.try_set(height);
+                }
+            });
+        });
+        cleanup(|| {
+            INSTALLED.with(|flag| flag.set(false));
+            HEIGHT_SIGNAL.with(|cell| *cell.borrow_mut() = None);
+        });
+    }
+
+    pub(super) fn height() -> f32 {
+        install();
+        let existing = HEIGHT_SIGNAL.with(|cell| *cell.borrow());
+        if let Some(sig) = existing
+            && let Some(val) = sig.try_get()
+        {
+            return val;
+        }
+        let initial = LAST_HEIGHT.with(Cell::get);
+        let sig = signal(initial);
+        HEIGHT_SIGNAL.with(|cell| *cell.borrow_mut() = Some(sig));
+        sig.get()
+    }
+}
+
+/// Ensures the Web `visualViewport` keyboard bridge is installed in the current scope.
+pub(crate) fn install_web_keyboard_bridge() {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = web_kb::height();
+    }
+}
+
+/// Effective software keyboard height in logical pixels.
+/// On `wasm32`, merges `nsh_core::prelude::keyboard_height()` with the host
+/// `visualViewport` bridge so shrinking `#app` above the keyboard still reports open state.
+pub(crate) fn effective_keyboard_height() -> f32 {
+    let env_kb = keyboard_height().0;
+    #[cfg(target_arch = "wasm32")]
+    {
+        env_kb.max(web_kb::height())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        env_kb
+    }
+}
+
+/// Total height of the Mobile Web bottom tab bar (`1px` top border + `50px` tab row +
+/// bottom safe-area spacer when the keyboard is closed).
+pub fn web_tab_bar_height(safe_bottom: f32, kb_height: f32) -> f32 {
+    51.0 + if kb_height > 0.0 {
+        0.0
+    } else {
+        (safe_bottom - 14.0).max(0.0)
+    }
+}
+
+/// Reactive height of the Mobile Web bottom tab bar for the current viewport.
+pub(crate) fn web_tab_bar_height_now() -> f32 {
+    web_tab_bar_height(safe_area().bottom.0, effective_keyboard_height())
+}
+
+/// Reactive bottom inset for retained Mobile Web tab layers (collapses to `0` when the
+/// soft keyboard is open and the tab bar is hidden).
+pub(crate) fn web_tab_layer_bottom_inset() -> f32 {
+    let kb = effective_keyboard_height();
+    if kb > 0.0 {
+        0.0
+    } else {
+        web_tab_bar_height(safe_area().bottom.0, kb)
+    }
+}
+
+/// Reactive bottom safe-area padding for mobile Chat composers and fallback action bars.
+pub(crate) fn composer_bottom_pad() -> f32 {
+    if is_mobile_os() {
+        keyboard_height().0.max(safe_area().bottom.0).max(10.0)
+    } else if effective_keyboard_height() > 0.0 {
+        10.0
+    } else {
+        safe_area().bottom.0.max(10.0)
+    }
+}
+
+/// Shared non-iOS pushed-page navigation header with balanced left/right geometry so
+/// centered titles stay aligned across Mobile Web and Desktop Gallery phone frames.
+pub(crate) fn mobile_pushed_header(
+    back_label: impl IntoReactive<SharedString>,
+    on_back: impl Fn() + 'static,
+    center: impl IntoElement,
+    trailing: Option<AnyElement>,
+) -> View {
+    const SIDE_SLOT_W: f32 = 84.0;
+    let left_slot = view()
+        .w(px(SIDE_SLOT_W))
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .justify_start()
+        .child(
+            press_target()
+                .min_h(px(44.))
+                .min_w(px(44.))
+                .max_w(px(SIDE_SLOT_W))
+                .px_1p5()
+                .rounded(px(8.))
+                .flex_row()
+                .items_center()
+                .gap_0p5()
+                .overflow_hidden()
+                .active(|s| s.opacity(0.72))
+                .accessibility_label(Some(SharedString::from("Back")))
+                .child(
+                    icon_tinted(Icon::Back, ACCENT)
+                        .w(px(16.))
+                        .h(px(16.))
+                        .flex_shrink_0(),
+                )
+                .child(
+                    text(back_label)
+                        .text_size(px(14.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ACCENT)
+                        .truncate()
+                        .min_w(px(0.)),
+                )
+                .on_press(move |_: &()| {
+                    trigger_haptic(Haptic::Selection);
+                    on_back();
+                }),
+        );
+
+    let right_slot = view()
+        .w(px(SIDE_SLOT_W))
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .justify_end()
+        .children(trailing);
+
+    view()
+        .w_full()
+        .h(px(52.))
+        .px_2()
+        .border_b_1()
+        .border_color(BORDER)
+        .bg(BACKGROUND)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_1()
+        .child(left_slot)
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .items_center()
+                .child(center),
+        )
+        .child(right_slot)
+}
+
 /// Triggers a native mobile haptic pulse when running on iOS.
 pub(crate) fn trigger_haptic(kind: Haptic) {
     if is_mobile_os() {
@@ -522,6 +719,17 @@ pub struct MobileHeaderReconnectStatus {
     pub pending_total: usize,
 }
 
+/// Filters offline hosts shown in mobile offline/reconnect status indicators.
+/// On `wasm32` (`is_web == true`), the primary gateway host (`is_local`) is omitted so WebUI
+/// relies exclusively on the WebSocket connection state (respecting its reconnect grace window),
+/// while still surfacing sync conflicts and offline remote hosts.
+pub fn offline_banner_hosts(scoped: &[HostSummary], is_web: bool) -> Vec<&HostSummary> {
+    scoped
+        .iter()
+        .filter(|h| !h.is_connected() && !(is_web && h.is_local))
+        .collect()
+}
+
 /// Pure projection computing the compact mobile header reconnect indicator state.
 pub fn compute_mobile_header_reconnect_status(
     ws_status_label: Option<&str>,
@@ -557,7 +765,7 @@ pub fn compute_mobile_header_reconnect_status(
         });
     }
 
-    let offline_hosts: Vec<&HostSummary> = hosts.iter().filter(|h| !h.is_connected()).collect();
+    let offline_hosts = offline_banner_hosts(hosts, cfg!(target_arch = "wasm32"));
     let pending_total: usize = hosts.iter().map(|h| h.pending_mutations).sum();
     if !offline_hosts.is_empty() {
         let primary = offline_hosts
@@ -794,6 +1002,7 @@ pub(crate) fn mobile_tab_bar(
     tab: Signal<super::MobileTab>,
     chats_badge: impl Fn() -> usize + Copy + 'static,
     hidden: impl Fn() -> bool + Copy + 'static,
+    is_web: bool,
     on_select: impl Fn(super::MobileTab) + Clone + 'static,
 ) -> View {
     if is_mobile_os() {
@@ -924,7 +1133,6 @@ pub(crate) fn mobile_tab_bar(
                 }
             }));
 
-        #[allow(unused_mut)]
         let mut bar = view()
             .app_class("canban-mobile-tab-bar")
             .label("Mobile tab bar")
@@ -935,31 +1143,30 @@ pub(crate) fn mobile_tab_bar(
             .border_color(BORDER)
             .bg(SURFACE)
             .child(row);
-        #[cfg(target_arch = "wasm32")]
-        {
-            bar = bar.child(view().w_full().flex_shrink_0().h(move || {
-                px(if keyboard_height().0 > 0.0 {
-                    0.0
-                } else {
-                    (safe_area().bottom.0 - 14.0).max(0.0)
-                })
-            }));
+        if is_web {
+            bar = bar.child(
+                view()
+                    .w_full()
+                    .flex_shrink_0()
+                    .h(move || px((web_tab_bar_height_now() - 51.0).max(0.0))),
+            );
         }
         bar
     };
 
-    #[cfg(target_arch = "wasm32")]
-    {
+    if is_web {
         view()
             .w_full()
-            .style_when(hidden, |s| {
-                s.invisible().pointer_events(PointerEvents::None)
-            })
+            .style_when(
+                move || hidden() || effective_keyboard_height() > 0.0,
+                |s| s.hidden().pointer_events(PointerEvents::None),
+            )
             .child(build_bar())
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        view().child(when(move || !hidden(), build_bar))
+    } else {
+        view().child(when(
+            move || !hidden() && effective_keyboard_height() <= 0.0,
+            build_bar,
+        ))
     }
 }
 
@@ -1092,8 +1299,6 @@ pub(crate) fn mobile_sheet(
         .w_full()
         .flex_shrink_0()
         .relative()
-        .app_class("canban-mobile-sheet-header")
-        .label("Mobile sheet header")
         .min_h(px(56.))
         .px_4()
         .pt_3()
@@ -1136,18 +1341,21 @@ pub(crate) fn mobile_sheet(
                 }),
         );
 
-    let panel_body = view()
-        .w_full()
-        .flex_1()
-        .min_h(px(0.))
-        .bg(BACKGROUND)
-        .child(header_bar)
-        .child(
-            scroll()
-                .flex_1()
-                .min_h(px(0.))
-                .child(view().w_full().p_4().gap_4().pb(px(40.)).child(body)),
-        );
+    let body_scroll = scroll().flex_1().min_h(px(0.)).child(
+        view()
+            .w_full()
+            .p_4()
+            .gap_4()
+            .pb(move || {
+                let safe_b = if effective_keyboard_height() > 0.0 {
+                    0.0
+                } else {
+                    safe_area().bottom.0
+                };
+                px(32.0 + safe_b)
+            })
+            .child(body),
+    );
 
     if is_mobile_os() {
         let on_cancel_cb = on_close.clone();
@@ -1173,10 +1381,48 @@ pub(crate) fn mobile_sheet(
                         .flex_col()
                         .min_h(px(0.))
                         .bg(BACKGROUND)
-                        .child(panel_body),
+                        .child(header_bar)
+                        .child(body_scroll),
                 ),
         );
     }
+
+    let ty = animated_value(0.0_f32);
+    let ty_end = ty;
+    let on_pan_dismiss = on_close.clone();
+    let drag_activation = PanActivation::default()
+        .active_offset_y(px(8.0))
+        .fail_offset_x(px(16.0))
+        .direction(PanDirection::Down);
+    let drag_header = view()
+        .w_full()
+        .flex_col()
+        .flex_shrink_0()
+        .app_class("canban-mobile-sheet-header")
+        .label("Mobile sheet header")
+        .pan_activation(drag_activation)
+        .pan_values(None, Some(&ty))
+        .on_pan_end(move |e: &PanEvent| {
+            let dy = e.translation.y.0;
+            let vy = e.velocity_y;
+            if !e.cancelled && (dy >= 72.0 || (dy >= 28.0 && vy >= 320.0)) {
+                trigger_haptic(Haptic::Selection);
+                on_pan_dismiss();
+            } else {
+                let _ = ty_end.spring(0.0, Spring::default());
+            }
+        })
+        .child(
+            view().w_full().py_2().items_center().flex_shrink_0().child(
+                view()
+                    .w(px(36.))
+                    .h(px(5.))
+                    .rounded_full()
+                    .bg(MUTED)
+                    .opacity(0.45),
+            ),
+        )
+        .child(header_bar);
 
     let on_backdrop = on_close.clone();
     let sheet_overlay = view()
@@ -1193,8 +1439,8 @@ pub(crate) fn mobile_sheet(
                 .flex_col()
                 .app_class("canban-mobile-sheet")
                 .label("Mobile sheet")
-                .h(px(if medium_default { 460. } else { 680. }))
-                .max_h(Percentage(0.94))
+                .h(Percentage(if medium_default { 0.62 } else { 0.88 }))
+                .max_h(Percentage(0.92))
                 .min_h(px(0.))
                 .flex_shrink(1.)
                 .rounded_t(px(18.))
@@ -1202,25 +1448,17 @@ pub(crate) fn mobile_sheet(
                 .border_color(BORDER)
                 .bg(SURFACE)
                 .overflow_hidden()
+                .bind_translate_y(&ty)
                 .on_press(|_: &PressEvent| {})
+                .child(drag_header)
                 .child(
                     view()
                         .w_full()
-                        .py_2()
-                        .items_center()
-                        .flex_shrink_0()
-                        .app_class("canban-mobile-sheet-header")
-                        .label("Mobile sheet header")
-                        .child(
-                            view()
-                                .w(px(36.))
-                                .h(px(5.))
-                                .rounded_full()
-                                .bg(MUTED)
-                                .opacity(0.45),
-                        ),
-                )
-                .child(panel_body),
+                        .flex_1()
+                        .min_h(px(0.))
+                        .bg(BACKGROUND)
+                        .child(body_scroll),
+                ),
         );
 
     if cfg!(target_arch = "wasm32") {
@@ -1239,8 +1477,10 @@ pub(crate) fn mobile_sheet(
 }
 
 /// Concise host connection badge for Host rows & pickers.
-pub(crate) fn host_connection_status(summary: &HostSummary) -> (String, Tone) {
-    if summary.is_local {
+/// On `wasm32` (`is_web == true`), `summary.is_local` represents the browser's gateway host,
+/// so its live `connection` state is inspected instead of hardcoding `"Connected"`.
+pub fn host_connection_status_for_target(summary: &HostSummary, is_web: bool) -> (String, Tone) {
+    if summary.is_local && !is_web {
         return ("Connected".into(), Tone::Success);
     }
     let label = summary.connection.short_status();
@@ -1255,4 +1495,9 @@ pub(crate) fn host_connection_status(summary: &HostSummary) -> (String, Tone) {
         | canban_types::HostConnectionState::Offline { .. } => Tone::Attention,
     };
     (label, tone)
+}
+
+/// Concise host connection badge for Host rows & pickers.
+pub fn host_connection_status(summary: &HostSummary) -> (String, Tone) {
+    host_connection_status_for_target(summary, cfg!(target_arch = "wasm32"))
 }

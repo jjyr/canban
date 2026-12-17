@@ -10,10 +10,11 @@
 use super::{
     CardSegment, MobileRoute, MobileSheet, MobileState, MobileTab,
     chrome::{
-        MOBILE_BODY, MOBILE_SECTION, disclosure_chevron, empty_state, hairline_divider,
-        hairline_list_inset, ios_header_reconnect_item, is_ios, is_mobile_os, mobile_button,
+        MOBILE_BODY, MOBILE_SECTION, composer_bottom_pad, disclosure_chevron, empty_state,
+        hairline_divider, hairline_list_inset, ios_header_reconnect_item, is_ios, mobile_button,
         mobile_field, mobile_footnote, mobile_header_reconnect_indicator, mobile_inline_button,
-        mobile_sheet, mobile_title, section_header, tab_scroll_bottom_pad, trigger_haptic,
+        mobile_pushed_header, mobile_sheet, mobile_title, section_header, tab_scroll_bottom_pad,
+        trigger_haptic,
     },
 };
 use crate::chats::{
@@ -430,18 +431,17 @@ fn render_mobile_markdown(ui: Ui, source: &str) -> View {
                             ),
                     )
                     .child(
-                        view()
-                            .w_full()
-                            .min_w(px(0.))
-                            .overflow_hidden()
-                            .px_3()
-                            .py_2p5()
-                            .child(
+                        scroll().horizontal().w_full().min_w(px(0.)).child(
+                            view().min_w(Percentage(1.0)).px_3().py_2p5().child(
                                 text(code)
                                     .font_family(MONO_FONT)
                                     .text_size(px(12.5))
-                                    .text_color(TEXT),
+                                    .line_height(px(18.5))
+                                    .text_color(TEXT)
+                                    .select_text()
+                                    .flex_shrink_0(),
                             ),
+                        ),
                     );
                 container = container.child(block);
             }
@@ -2829,6 +2829,31 @@ fn thread_settings_sheet_body(
         .into_element()
 }
 
+fn card_has_workspace(card: &canban_types::Card) -> bool {
+    card.worktree.is_some()
+        || card.branch.is_some()
+        || card.is_github_pr()
+        || card.pull_request.is_some()
+}
+
+fn thread_diff_card_id(ui: Ui, m: &ChatThreadViewModel) -> Option<String> {
+    if let Some(cid) = m.card_id.as_deref() {
+        return ui.snapshot.with_untracked(|s| {
+            s.cards
+                .iter()
+                .find(|c| c.id == cid && card_has_workspace(c))
+                .map(|c| c.id.clone())
+        });
+    }
+    let pid = m.scope_id.as_deref().filter(|p| !is_global_project(p))?;
+    ui.snapshot.with_untracked(|s| {
+        s.cards
+            .iter()
+            .find(|c| c.project_id == pid && c.active() && card_has_workspace(c))
+            .map(|c| c.id.clone())
+    })
+}
+
 fn handle_workbench_action(
     ui: Ui,
     state: MobileState,
@@ -2853,32 +2878,10 @@ fn handle_workbench_action(
             state.select_tab(MobileTab::Board);
         }
         "diff" => {
-            if let Some(cid) = m.card_id.clone() {
+            if let Some(cid) = thread_diff_card_id(ui, m) {
                 state.push_card(cid, CardSegment::Diff);
-            } else if let Some(pid) = m.scope_id.as_deref().filter(|p| !is_global_project(p)) {
-                let first_card = ui.snapshot.with_untracked(|s| {
-                    s.cards
-                        .iter()
-                        .find(|c| c.project_id == pid && c.active())
-                        .map(|c| c.id.clone())
-                });
-                if let Some(cid) = first_card {
-                    state.push_card(cid, CardSegment::Diff);
-                } else {
-                    ui.notify("No active Card diff");
-                }
             } else {
                 ui.notify("No active Card diff");
-            }
-        }
-        "files" => {
-            if let Some(cid) = m.card_id.clone() {
-                state.push_card(cid, CardSegment::Diff);
-            } else if let Some(pid) = m.scope_id.clone().filter(|p| !is_global_project(p)) {
-                ui.project.set(pid);
-                state.select_tab(MobileTab::Board);
-            } else {
-                state.open_sheet(MobileSheet::ProjectPicker);
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -2967,20 +2970,14 @@ fn thread_view_inner(
         map.get(&thread_id)
             .is_some_and(|st| st.initialized && st.messages.is_empty())
     });
-    let initially_hydrated = {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = already_initialized_empty;
-            false
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            !initial_msgs.is_empty() || already_initialized_empty
-        }
-    };
+    let initially_hydrated = !initial_msgs.is_empty() || already_initialized_empty;
     let messages: Signal<Vec<ChatMessage>> = signal(initial_msgs);
     #[cfg(target_arch = "wasm32")]
-    let visible_limit = signal(1_usize);
+    let visible_limit = signal(if initially_hydrated {
+        10_usize
+    } else {
+        1_usize
+    });
     #[cfg(not(target_arch = "wasm32"))]
     let visible_limit = signal(10_usize);
     let hydrated = signal(initially_hydrated);
@@ -3055,7 +3052,8 @@ fn thread_view_inner(
     let delta_gap_tick = signal(0u64);
     #[cfg(target_arch = "wasm32")]
     let last_fetch_state =
-        stored(Option::<(String, u64, u64, u64, Option<AcpSessionState>, usize)>::None);
+        stored(Option::<(String, u64, u64, u64, u64, Option<AcpSessionState>, usize)>::None);
+    let last_reconnect_epoch = stored(ui.reconnect_epoch.get_untracked());
 
     #[cfg(target_arch = "wasm32")]
     let mark_read_timer = stored(None);
@@ -3171,27 +3169,45 @@ fn thread_view_inner(
         let tid = m.thread_id.clone();
         let seq = m.last_sequence;
         let r_tick = retry_tick.get();
+        let r_epoch = ui.reconnect_epoch.get();
+        let reconnect_bumped = last_reconnect_epoch.replace(r_epoch) != r_epoch;
+        if reconnect_bumped {
+            load_error.set(String::new());
+        }
         let seeded_empty = seq == 0
             && r_tick == 0
+            && !reconnect_bumped
             && ui.chats.threads.with_untracked(|map| {
                 map.get(&tid)
                     .is_some_and(|st| st.initialized && st.messages.is_empty())
             });
+        #[cfg(not(target_arch = "wasm32"))]
+        let seeded_offline_ready = !ui.is_backend_connected()
+            && r_tick == 0
+            && !reconnect_bumped
+            && ui.chats.threads.with_untracked(|map| {
+                map.get(&tid).is_some_and(|st| {
+                    st.initialized && !st.messages.is_empty() && st.highwater_sequence >= seq
+                })
+            });
         #[cfg(target_arch = "wasm32")]
-        let sync_plan = {
+        let (sync_plan, pending_fetch_key) = {
             let gap_tick = delta_gap_tick.get();
             let fetch_key = (
                 tid.clone(),
                 gap_tick,
                 r_tick,
+                r_epoch,
                 seq,
                 m.active_acp_state,
                 m.open_actions.len(),
             );
             let prev = last_fetch_state.with(|s| s.clone());
-            let open_actions_changed = prev.as_ref().is_some_and(|p| p.5 != m.open_actions.len());
+            let open_actions_changed = prev.as_ref().is_some_and(|p| p.6 != m.open_actions.len());
             let gap_tick_changed = prev.as_ref().is_some_and(|p| p.1 != gap_tick);
             let retry_triggered = prev.as_ref().is_some_and(|p| p.2 != r_tick);
+            let reconnect_triggered =
+                reconnect_bumped || prev.as_ref().is_some_and(|p| p.3 != r_epoch);
             let local_max_seq = messages.with_untracked(|list| {
                 list.iter()
                     .filter(|msg| !msg.id.starts_with("optimistic:") && msg.sequence != u64::MAX)
@@ -3201,7 +3217,7 @@ fn thread_view_inner(
             });
             let key_changed = prev.as_ref() != Some(&fetch_key);
             let seq_behind = seq > local_max_seq;
-            if seeded_empty && !gap_tick_changed && !retry_triggered {
+            if seeded_empty && !gap_tick_changed && !retry_triggered && !reconnect_triggered {
                 last_fetch_state.replace(Some(fetch_key));
                 loading.set(false);
                 load_error.set(String::new());
@@ -3212,16 +3228,25 @@ fn thread_view_inner(
                 &tid,
                 seq,
                 open_actions_changed,
-                gap_tick_changed || retry_triggered,
+                gap_tick_changed || retry_triggered || reconnect_triggered,
             );
             if !key_changed && !seq_behind && matches!(plan, ChatSyncPlan::UpToDate) {
                 return;
             }
-            last_fetch_state.replace(Some(fetch_key));
-            plan
+            (plan, fetch_key)
         };
         #[cfg(not(target_arch = "wasm32"))]
-        if seeded_empty {
+        if seeded_empty || seeded_offline_ready {
+            if seeded_offline_ready {
+                let seeded = ui.chats.threads.with(|map| {
+                    map.get(&tid)
+                        .map(|st| st.messages.clone())
+                        .unwrap_or_default()
+                });
+                if !seeded.is_empty() {
+                    messages.set(seeded);
+                }
+            }
             loading.set(false);
             load_error.set(String::new());
             hydrated.set(true);
@@ -3231,7 +3256,7 @@ fn thread_view_inner(
         let ticket = fetch_epoch.get().wrapping_add(1);
         fetch_epoch.replace(ticket);
 
-        if !ui.is_backend_connected() {
+        if !ui.has_rpc_dispatcher() {
             let seeded = ui.chats.threads.with(|map| {
                 map.get(&tid)
                     .map(|st| st.messages.clone())
@@ -3268,6 +3293,7 @@ fn thread_view_inner(
                         .unwrap_or(if seq != u64::MAX { seq } else { 0 })
                 })
             };
+            last_fetch_state.replace(Some(pending_fetch_key));
             loading.set(false);
             load_error.set(String::new());
             let already_marked =
@@ -3425,6 +3451,10 @@ fn thread_view_inner(
             let _ = loading.try_set(false);
             match res {
                 Ok(parsed) => {
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let _ = last_fetch_state.try_with(|slot| *slot = Some(pending_fetch_key));
+                    }
                     let last_seq = parsed
                         .iter()
                         .filter(|msg| {
@@ -4211,7 +4241,9 @@ fn thread_view_inner(
                         })
                         .children(top_slot)
                         .child(when(
-                            move || !load_error.with(String::is_empty),
+                            move || {
+                                !load_error.with(String::is_empty) && messages.with(Vec::is_empty)
+                            },
                             move || {
                                 let (bg, fg) = tone_colors(Tone::Danger);
                                 view()
@@ -4690,13 +4722,7 @@ fn thread_view_inner(
             });
             dynamic(move || {
                 let (bot_enabled, has_acp, supports_image, bot_id) = composer_mode.get();
-                let bottom_pad = move || {
-                    if is_mobile_os() {
-                        px(keyboard_height().0.max(safe_area().bottom.0).max(10.0))
-                    } else {
-                        px(10.0)
-                    }
-                };
+                let bottom_pad = move || px(composer_bottom_pad());
 
                 if !bot_enabled {
                     let bid = bot_id.unwrap_or_else(|| MAIN_BOT_ID.to_owned());
@@ -4749,7 +4775,6 @@ fn thread_view_inner(
                 }
 
                 let send_btn = send_submit.clone();
-                let send_enter = send_submit.clone();
                 let send_mod_enter = send_submit.clone();
                 let composer_focused = signal(false);
                 effect(move || {
@@ -4811,8 +4836,7 @@ fn thread_view_inner(
                                 .on_focus(move |_: &()| composer_focused.set(true))
                                 .on_blur(move |_: &()| composer_focused.set(false))
                                 .multiline(true)
-                                .submit_behavior(SubmitBehavior::Submit)
-                                .on_submit(move |_: &str| send_enter())
+                                .submit_behavior(SubmitBehavior::Newline)
                                 .placeholder(move || {
                                     let m = model.get();
                                     if let Some(ext) = m.external_channel {
@@ -4835,7 +4859,7 @@ fn thread_view_inner(
                                 })
                                 .w_full()
                                 .min_w(px(0.))
-                                .min_h(px(42.))
+                                .min_h(px(44.))
                                 .max_h(px(110.))
                                 .py_0()
                                 .text_size(px(MOBILE_BODY))
@@ -4954,8 +4978,9 @@ fn chat_actions_sheet_body(
         actions.push(("delete", "Delete", Icon::Close, true));
     }
     actions.push(("board", "Board", Icon::Board, false));
-    actions.push(("diff", "Diff", Icon::Compare, false));
-    actions.push(("files", "Files", Icon::Folder, false));
+    if thread_diff_card_id(ui, &m).is_some() {
+        actions.push(("diff", "Diff", Icon::Compare, false));
+    }
     #[cfg(not(target_arch = "wasm32"))]
     actions.push(("shell", "Shell", Icon::Terminal, false));
 
@@ -5123,8 +5148,6 @@ fn pushed_page_shell(
                 }));
             }
             let m_board = m.clone();
-            let m_diff = m.clone();
-            let m_files = m.clone();
             items.push(
                 MenuItem::new("Board")
                     .symbol("rectangle.3.group")
@@ -5132,16 +5155,16 @@ fn pushed_page_shell(
                         handle_workbench_action(ui, state, &m_board, "board", bot_settings_open)
                     }),
             );
-            items.push(
-                MenuItem::new("Diff")
-                    .symbol("arrow.left.arrow.right")
-                    .on_select(move || {
-                        handle_workbench_action(ui, state, &m_diff, "diff", bot_settings_open)
-                    }),
-            );
-            items.push(MenuItem::new("Files").symbol("folder").on_select(move || {
-                handle_workbench_action(ui, state, &m_files, "files", bot_settings_open)
-            }));
+            if thread_diff_card_id(ui, &m).is_some() {
+                let m_diff = m.clone();
+                items.push(
+                    MenuItem::new("Diff")
+                        .symbol("arrow.left.arrow.right")
+                        .on_select(move || {
+                            handle_workbench_action(ui, state, &m_diff, "diff", bot_settings_open)
+                        }),
+                );
+            }
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let m_shell = m.clone();
@@ -5165,146 +5188,103 @@ fn pushed_page_shell(
             header_items
         });
     } else {
-        // Gallery / desktop phone preview / mobile WebUI header with Back button + title/subtitle + `⋯` or `[⚙]` button.
-        page = page.header(
-            view()
-                .w_full()
-                .h(px(52.))
-                .px_3()
-                .border_b_1()
-                .border_color(BORDER)
-                .bg(BACKGROUND)
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    press_target()
-                        .min_h(px(44.))
+        let center =
+            dynamic(move || {
+                let m = model.get();
+                let (line1, line2, ext_icon) = if let Some(ref ext) = m.external_channel {
+                    let (l1, l2) = external_channel_header_lines(ext, &m.title);
+                    (
+                        l1,
+                        Some(l2),
+                        Some(super::bots::channel_platform_icon_str(&ext.platform)),
+                    )
+                } else {
+                    (m.title, m.subtitle, None)
+                };
+                view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .items_center()
+                    .child(
+                        text(line1)
+                            .text_size(px(15.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(TEXT)
+                            .truncate()
+                            .min_w(px(0.)),
+                    )
+                    .children(line2.map(|sub| {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .gap_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .children(ext_icon.map(|ic| {
+                                icon_tinted(ic, MUTED).w(px(12.)).h(px(12.)).flex_shrink_0()
+                            }))
+                            .child(
+                                text(sub)
+                                    .text_size(px(11.5))
+                                    .text_color(MUTED)
+                                    .truncate()
+                                    .min_w(px(0.)),
+                            )
+                    }))
+            });
+        let trailing = view()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .flex_shrink_0()
+            .child(mobile_header_reconnect_indicator(ui, state, None))
+            .child(dynamic(move || {
+                let m = model.get();
+                if let Some(ext) = m.external_channel {
+                    let bound_bot_id = ext.bound_bot_id;
+                    return press_target()
+                        .w(px(44.))
+                        .h(px(44.))
                         .min_w(px(44.))
-                        .px_2()
-                        .rounded(px(8.))
-                        .flex_row()
+                        .min_h(px(44.))
+                        .rounded_full()
                         .items_center()
-                        .gap_1()
-                        .flex_shrink_0()
+                        .justify_center()
                         .active(|s| s.opacity(0.72))
-                        .child(icon_tinted(Icon::Back, ACCENT).w(px(16.)).h(px(16.)))
-                        .child(
-                            text("Chats")
-                                .text_size(px(14.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ACCENT),
-                        )
-                        .on_press(move |_: &()| state.pop()),
-                )
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .items_center()
-                        .child(dynamic(move || {
-                            let m = model.get();
-                            let (line1, line2, ext_icon) = if let Some(ref ext) = m.external_channel
-                            {
-                                let (l1, l2) = external_channel_header_lines(ext, &m.title);
-                                (
-                                    l1,
-                                    Some(l2),
-                                    Some(super::bots::channel_platform_icon_str(&ext.platform)),
-                                )
-                            } else {
-                                (m.title, m.subtitle, None)
-                            };
-                            view()
-                                .w_full()
-                                .min_w(px(0.))
-                                .overflow_hidden()
-                                .items_center()
-                                .child(
-                                    text(line1)
-                                        .text_size(px(15.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(TEXT)
-                                        .truncate()
-                                        .min_w(px(0.)),
-                                )
-                                .children(line2.map(|sub| {
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_center()
-                                        .gap_1()
-                                        .min_w(px(0.))
-                                        .overflow_hidden()
-                                        .children(ext_icon.map(|ic| {
-                                            icon_tinted(ic, MUTED)
-                                                .w(px(12.))
-                                                .h(px(12.))
-                                                .flex_shrink_0()
-                                        }))
-                                        .child(
-                                            text(sub)
-                                                .text_size(px(11.5))
-                                                .text_color(MUTED)
-                                                .truncate()
-                                                .min_w(px(0.)),
-                                        )
-                                }))
-                        })),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .flex_shrink_0()
-                        .child(mobile_header_reconnect_indicator(ui, state, None))
-                        .child(dynamic(move || {
-                            let m = model.get();
-                            if let Some(ext) = m.external_channel {
-                                let bound_bot_id = ext.bound_bot_id;
-                                return press_target()
-                                    .w(px(44.))
-                                    .h(px(44.))
-                                    .min_w(px(44.))
-                                    .min_h(px(44.))
-                                    .rounded_full()
-                                    .items_center()
-                                    .justify_center()
-                                    .active(|s| s.opacity(0.72))
-                                    .accessibility_label(Some(SharedString::from("Bot Settings")))
-                                    .child(
-                                        icon_tinted(Icon::Settings, ACCENT).w(px(19.)).h(px(19.)),
-                                    )
-                                    .on_press(move |_: &()| {
-                                        trigger_haptic(Haptic::Selection);
-                                        state.open_sheet(MobileSheet::BotSettings(
-                                            bound_bot_id.clone(),
-                                        ));
-                                    })
-                                    .into_element();
-                            }
-                            press_target()
-                                .w(px(44.))
-                                .h(px(44.))
-                                .min_w(px(44.))
-                                .min_h(px(44.))
-                                .rounded_full()
-                                .items_center()
-                                .justify_center()
-                                .active(|s| s.bg(INSET).opacity(0.72))
-                                .accessibility_label(Some(SharedString::from("Chat actions")))
-                                .child(icon_tinted(Icon::More, ACCENT).w(px(20.)).h(px(20.)))
-                                .on_press(move |_: &()| {
-                                    trigger_haptic(Haptic::Selection);
-                                    actions_sheet_open.set(true);
-                                })
-                                .into_element()
-                        })),
-                ),
-        );
+                        .accessibility_label(Some(SharedString::from("Bot Settings")))
+                        .child(icon_tinted(Icon::Settings, ACCENT).w(px(19.)).h(px(19.)))
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            state.open_sheet(MobileSheet::BotSettings(bound_bot_id.clone()));
+                        })
+                        .into_element();
+                }
+                press_target()
+                    .w(px(44.))
+                    .h(px(44.))
+                    .min_w(px(44.))
+                    .min_h(px(44.))
+                    .rounded_full()
+                    .items_center()
+                    .justify_center()
+                    .active(|s| s.bg(INSET).opacity(0.72))
+                    .accessibility_label(Some(SharedString::from("Chat actions")))
+                    .child(icon_tinted(Icon::More, ACCENT).w(px(20.)).h(px(20.)))
+                    .on_press(move |_: &()| {
+                        trigger_haptic(Haptic::Selection);
+                        actions_sheet_open.set(true);
+                    })
+                    .into_element()
+            }))
+            .into_element();
+        page = page.header(mobile_pushed_header(
+            move || SharedString::from(state.back_label()),
+            move || state.pop(),
+            center,
+            Some(trailing),
+        ));
     }
 
     page
@@ -6692,7 +6672,7 @@ fn render_mobile_diff_summary(
         press_target()
             .w_full()
             .min_w(px(0.))
-            .min_h(px(40.))
+            .min_h(px(44.))
             .overflow_hidden()
             .flex_row()
             .items_center()
@@ -6711,7 +6691,7 @@ fn render_mobile_diff_summary(
         view()
             .w_full()
             .min_w(px(0.))
-            .min_h(px(40.))
+            .min_h(px(44.))
             .overflow_hidden()
             .flex_row()
             .items_center()

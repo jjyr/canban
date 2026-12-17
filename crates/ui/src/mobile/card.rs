@@ -489,12 +489,21 @@ fn conversation_view(
             ctx = ctx.child(when(
                 move || details_open.get() && body_hydrated.get(),
                 move || {
+                    let body_md = context_body.clone();
                     view()
                         .w_full()
+                        .min_w(px(0.))
+                        .overflow_hidden()
                         .p_3p5()
                         .rounded(px(10.))
                         .bg(SURFACE)
-                        .child(read_text(context_body.clone()))
+                        .child(
+                            canban_ui_kit::markdown::reader(move || body_md.clone())
+                                .text_size(px(MOBILE_BODY))
+                                .on_link_press(move |e: &nsh_base::TextViewLinkPressEvent| {
+                                    crate::links::open(ui, &e.url);
+                                }),
+                        )
                 },
             ));
         }
@@ -725,6 +734,9 @@ pub(crate) fn pushed_page(
     card_id: String,
     initial_segment: CardSegment,
 ) -> impl IntoElement {
+    crate::links::set_mobile_card_opener(ui, move |cid| {
+        state.push_card(cid, CardSegment::Conversation);
+    });
     // This signal belongs to the pushed route, which can outlive the row that opened it.
     #[cfg(target_arch = "wasm32")]
     let initial_segment = if initial_segment == CardSegment::Shell {
@@ -857,7 +869,6 @@ pub(crate) fn pushed_page(
     };
 
     let move_cid_gallery = cid_actions.clone();
-    let edit_cid_gallery = cid_actions.clone();
     let desktop_header = view()
         .w_full()
         .h(px(52.))
@@ -878,6 +889,7 @@ pub(crate) fn pushed_page(
                 .flex_row()
                 .items_center()
                 .gap_1()
+                .flex_shrink_0()
                 .active(|s| s.opacity(0.65).scale(0.96))
                 .child(icon_tinted(Icon::Back, ACCENT).w(px(18.)).h(px(18.)))
                 .child(
@@ -891,41 +903,26 @@ pub(crate) fn pushed_page(
                     state.pop();
                 }),
         )
-        .child(mobile_title(title_fn).truncate().flex_1().min_w(px(0.)))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .child(mobile_title(title_fn).truncate().min_w(px(0.))),
+        )
         .child(
             view()
                 .flex_row()
                 .items_center()
-                .gap_1p5()
+                .gap_1()
                 .flex_shrink_0()
                 .child(mobile_header_reconnect_indicator(ui, state, None))
                 .child(
                     press_target()
                         .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
-                        .min_w(px(44.))
-                        .min_h(px(44.))
-                        .px_3()
-                        .rounded(px(10.))
-                        .bg(SURFACE)
-                        .items_center()
-                        .justify_center()
-                        .active(|s| s.opacity(0.72).scale(0.96))
-                        .child(
-                            text("Edit")
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(TEXT),
-                        )
-                        .on_press(move |_: &()| {
-                            trigger_haptic(Haptic::Selection);
-                            state.open_sheet(MobileSheet::EditCard(edit_cid_gallery.clone()));
-                        }),
-                )
-                .child(
-                    press_target()
-                        .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
                         .w(px(44.))
                         .h(px(44.))
+                        .flex_shrink_0()
                         .rounded(px(10.))
                         .items_center()
                         .justify_center()
@@ -1039,21 +1036,25 @@ pub(crate) fn pushed_page(
                         .w_full()
                         .flex_shrink_0()
                         .px_4()
-                        .py_2()
+                        .py_1()
+                        .min_h(px(44.))
                         .bg(BACKGROUND)
-                        .child(mobile_segmented_control(
-                            segment_labels,
-                            move || segment_sig.get().index(),
-                            move |idx| {
-                                if let Some(next) = CardSegment::from_index(idx) {
-                                    #[cfg(target_arch = "wasm32")]
-                                    if next == CardSegment::Shell {
-                                        return;
+                        .child(
+                            mobile_segmented_control(
+                                segment_labels,
+                                move || segment_sig.get().index(),
+                                move |idx| {
+                                    if let Some(next) = CardSegment::from_index(idx) {
+                                        #[cfg(target_arch = "wasm32")]
+                                        if next == CardSegment::Shell {
+                                            return;
+                                        }
+                                        segment_sig.set(next);
                                     }
-                                    segment_sig.set(next);
-                                }
-                            },
-                        ))
+                                },
+                            )
+                            .min_h(px(44.)),
+                        )
                 },
             ))
             .child({

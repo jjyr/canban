@@ -36,6 +36,8 @@ pub const DEFAULT_PORT: u16 = 7421;
 pub const DEFAULT_BIND: &str = "127.0.0.1";
 pub const SESSION_COOKIE_NAME: &str = "canban_web_session";
 pub const SESSION_COOKIE_MAX_AGE_SECS: u64 = 2_592_000; // 30 days
+pub const WS_CLOSE_SESSION_REVOKED: u16 = 4401;
+pub const DEFAULT_WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
 
 const EMBEDDED_INDEX_HTML: &[u8] = include_bytes!("../assets/index.html");
 const EMBEDDED_NSH_JS: &[u8] = include_bytes!("../assets/nsh.js");
@@ -95,6 +97,10 @@ impl GatewayBackend {
     pub async fn call(&self, method: String, params: Value) -> Result<Value> {
         match self {
             Self::InProcess(server) => {
+                if matches!(method.as_str(), "web.session.verify" | "web.pair.exchange") {
+                    canban_types::Failpoints::check_opt(server.failpoints(), &method)
+                        .map_err(anyhow::Error::msg)?;
+                }
                 let server = server.clone();
                 tokio::task::spawn_blocking(move || server.call(&method, params))
                     .await
@@ -330,6 +336,8 @@ pub fn is_rpc_allowed(method: &str) -> bool {
         "diagnostics.status",
         "utilities.state",
         "usage.state",
+        "usage.status",
+        "usage.refresh",
         "presence.update",
         "agent.runs.list",
         "agent.run.transcript",
@@ -405,6 +413,7 @@ struct CachedStaticAsset {
 struct GatewayState {
     backend: GatewayBackend,
     assets_dir: Option<PathBuf>,
+    ws_keepalive_interval: Duration,
     asset_hash_cache: Mutex<Option<CachedAssetHash>>,
     nsh_js_cache: Mutex<Option<CachedStaticAsset>>,
     wasm_cache: Mutex<Option<CachedStaticAsset>>,
@@ -412,9 +421,20 @@ struct GatewayState {
 
 /// Builds the Axum router for the Canban WebUI gateway.
 pub fn router(backend: GatewayBackend, assets_dir: Option<PathBuf>) -> Router {
+    router_with_ws_keepalive(backend, assets_dir, DEFAULT_WS_KEEPALIVE_INTERVAL)
+}
+
+/// Builds the Axum router with an explicit WebSocket keepalive verification interval
+/// (primarily used by deterministic simulations).
+pub fn router_with_ws_keepalive(
+    backend: GatewayBackend,
+    assets_dir: Option<PathBuf>,
+    ws_keepalive_interval: Duration,
+) -> Router {
     let state = Arc::new(GatewayState {
         backend,
         assets_dir,
+        ws_keepalive_interval,
         asset_hash_cache: Mutex::new(None),
         nsh_js_cache: Mutex::new(None),
         wasm_cache: Mutex::new(None),
@@ -655,7 +675,7 @@ async fn verify_session(
         .await
         .map_err(|err| {
             (
-                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({ "error": { "message": err.to_string() } })),
             )
         })?;
@@ -733,19 +753,44 @@ async fn auth_pair(
         }
         Err(err) => {
             let msg = err.to_string();
-            let status = if msg.contains("Too many failed pairing attempts") {
-                StatusCode::TOO_MANY_REQUESTS
+            if msg.contains("Too many failed pairing attempts") {
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({
+                        "authenticated": false,
+                        "error": { "message": msg },
+                    })),
+                )
+                    .into_response()
+            } else if msg.contains("Invalid or expired pairing code") {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({
+                        "authenticated": false,
+                        "error": { "message": msg },
+                    })),
+                )
+                    .into_response()
+            } else if msg.contains("code is required") {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "authenticated": false,
+                        "error": { "message": msg },
+                    })),
+                )
+                    .into_response()
             } else {
-                StatusCode::UNAUTHORIZED
-            };
-            (
-                status,
-                Json(json!({
-                    "authenticated": false,
-                    "error": { "message": msg },
-                })),
-            )
-                .into_response()
+                // Transient backend / database / daemon error: return 503 without
+                // claiming `authenticated: false`.
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "error": { "message": msg },
+                    })),
+                )
+                    .into_response()
+            }
         }
     }
 }
@@ -784,9 +829,8 @@ async fn auth_session(State(state): State<Arc<GatewayState>>, headers: HeaderMap
             }
         }
         Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
-                "authenticated": false,
                 "error": { "message": err.to_string() },
             })),
         )
@@ -928,10 +972,26 @@ async fn events_ws_handler(
         Err(err_resp) => return err_resp.into_response(),
     };
     let backend = state.backend.clone();
+    let keepalive_interval = state.ws_keepalive_interval;
     let _ = (&session.device_label, &session.host_name);
     let session_id = session.session_id;
     let session_token = session.token;
-    ws.on_upgrade(move |socket| handle_events_socket(socket, backend, session_id, session_token))
+    ws.on_upgrade(move |socket| {
+        handle_events_socket(
+            socket,
+            backend,
+            session_id,
+            session_token,
+            keepalive_interval,
+        )
+    })
+}
+
+fn revoked_close_frame() -> Message {
+    Message::Close(Some(axum::extract::ws::CloseFrame {
+        code: WS_CLOSE_SESSION_REVOKED,
+        reason: "Session revoked".into(),
+    }))
 }
 
 async fn handle_events_socket(
@@ -939,28 +999,33 @@ async fn handle_events_socket(
     backend: GatewayBackend,
     session_id: String,
     session_token: String,
+    keepalive_interval: Duration,
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut events_rx = backend.subscribe_stream();
-    let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
+    let mut ping_interval = tokio::time::interval(keepalive_interval);
     ping_interval.tick().await;
 
     loop {
         tokio::select! {
             _ = ping_interval.tick() => {
-                // Re-verify session on every keepalive tick so revoked sessions cannot linger.
-                let still_valid = backend
+                // Re-verify session on every keepalive tick so revoked sessions cannot linger,
+                // while surviving transient backend errors without falsely revoking the socket.
+                match backend
                     .call(
                         "web.session.verify".to_owned(),
                         json!({ "token": session_token, "touch": false }),
                     )
                     .await
-                    .ok()
-                    .and_then(|v| v["authenticated"].as_bool())
-                    .unwrap_or(false);
-                if !still_valid {
-                    let _ = ws_tx.send(Message::Close(None)).await;
-                    break;
+                {
+                    Ok(v) if v["authenticated"].as_bool() == Some(true) => {}
+                    Ok(_) => {
+                        let _ = ws_tx.send(revoked_close_frame()).await;
+                        break;
+                    }
+                    Err(_) => {
+                        // Transient backend error: keep socket alive and still probe transport.
+                    }
                 }
                 if ws_tx.send(Message::Ping(Bytes::new())).await.is_err() {
                     break;
@@ -973,7 +1038,7 @@ async fn handle_events_socket(
                 match item {
                     GatewayStreamItem::SessionRevoked(revoked_id) => {
                         if revoked_id == session_id {
-                            let _ = ws_tx.send(Message::Close(None)).await;
+                            let _ = ws_tx.send(revoked_close_frame()).await;
                             break;
                         }
                     }
@@ -989,19 +1054,32 @@ async fn handle_events_socket(
             maybe_msg = ws_rx.next() => {
                 match maybe_msg {
                     Some(Ok(Message::Text(text))) => {
-                        if let Ok(v) = serde_json::from_str::<Value>(text.as_str())
-                            && v["type"].as_str() == Some("presence")
-                            && let Some(foreground) = v["foreground"].as_bool()
-                        {
-                            let _ = backend
-                                .call(
-                                    "web.presence.set".to_owned(),
-                                    json!({
-                                        "session_id": session_id,
-                                        "foreground": foreground,
-                                    }),
-                                )
-                                .await;
+                        if let Ok(v) = serde_json::from_str::<Value>(text.as_str()) {
+                            match v["type"].as_str() {
+                                Some("ping") => {
+                                    if ws_tx
+                                        .send(Message::Text(r#"{"type":"pong"}"#.into()))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Some("presence") => {
+                                    if let Some(foreground) = v["foreground"].as_bool() {
+                                        let _ = backend
+                                            .call(
+                                                "web.presence.set".to_owned(),
+                                                json!({
+                                                    "session_id": session_id,
+                                                    "foreground": foreground,
+                                                }),
+                                            )
+                                            .await;
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {

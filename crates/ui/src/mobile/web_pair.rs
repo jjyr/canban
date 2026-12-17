@@ -6,10 +6,15 @@ use super::{
     DeepLinkTarget, MobileState,
     chrome::{mobile_button, mobile_field},
 };
-use crate::{backend_web, presenter::Ui};
+use crate::{
+    backend_web,
+    presenter::Ui,
+    web_engine::{STARTUP_AUTH_RECONNECT_HINT_MS, StartupAuthDecision, StartupAuthMachine},
+};
 use canban_ui_kit::{tokens::*, *};
 use nsh_core::{platform::Lifecycle, prelude::*};
 use std::time::Duration;
+use tokio::sync::mpsc::unbounded_channel;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AuthPhase {
@@ -22,23 +27,51 @@ enum AuthPhase {
 pub fn CanbanWeb() -> impl IntoElement {
     canban_ui_kit::tokens::install_theme();
     let phase = signal(AuthPhase::Checking);
+    let startup_reconnecting = signal(false);
     let code_input = signal(String::new());
     let busy = signal(false);
     let error = signal(String::new());
     let pending_deep_link: Signal<Option<DeepLinkTarget>> = signal(None);
 
+    let (retry_tx, mut retry_rx) = unbounded_channel::<()>();
+
     let ui = Ui::new();
+    ui.set_mobile_shell(true);
     let state = MobileState::new();
+    backend_web::install_root_owner();
     crate::links::install(ui);
     crate::utilities::init(ui);
     crate::github::init(ui);
     backend_web::init_ws_signals();
+    crate::projects::selection::remember(ui);
     backend_web::install_push_bridge();
 
-    // Return to Pairing screen if any RPC reports 401 Unauthorized.
+    // Forward WebSocket / network recovery ticks into `Ui::reconnect_epoch` so
+    // `selection::remember`, chat/diff views, and transient recovery hooks react cleanly.
+    let last_ws_reconnect_epoch = stored(untracked(backend_web::reconnect_epoch));
+    effect(move || {
+        let cur = backend_web::reconnect_epoch();
+        if cur != last_ws_reconnect_epoch.replace(cur) && cur > 0 {
+            ui.bump_reconnect_epoch();
+        }
+    });
+
+    // Pre-load device-local web preferences immediately on mount so even the Pairing
+    // screen renders with the user's saved theme.
+    ui.spawn(async move {
+        let prefs = backend_web::preload_preferences().await;
+        crate::utilities::apply_push(ui, prefs);
+    });
+
+    // Return to Pairing screen if any RPC reports 401 Unauthorized or WS closes with 4401.
     backend_web::set_on_unauthorized(move || {
         let _ = phase.try_set(AuthPhase::Unauthenticated);
+        let _ = startup_reconnecting.try_set(false);
         let _ = busy.try_set(false);
+        let _ = ui.project.try_set(String::new());
+        let _ = ui.snapshot_ready.try_set(false);
+        ui.pending_remote_project.replace(None);
+        let _ = state.board_stage.try_set(String::new());
     });
 
     // Live ServiceWorker push notification deep-link navigation (`canban:navigate`).
@@ -53,7 +86,8 @@ pub fn CanbanWeb() -> impl IntoElement {
         }
     });
 
-    // Apply any queued deep-link once authenticated (waiting for snapshot only for action-only links).
+    // Apply any queued deep-link once authenticated, waiting for `ui.snapshot_ready` for
+    // both card links and action-only links so project/stage resolution never races cold boot.
     effect(move || {
         if phase.get() != AuthPhase::Authenticated {
             return;
@@ -62,28 +96,12 @@ pub fn CanbanWeb() -> impl IntoElement {
             return;
         };
         let needs_snapshot =
-            target.thread_id.is_none() && target.card_id.is_none() && target.action_id.is_some();
-        if needs_snapshot {
-            let ready = ui.snapshot.with(|s| {
-                !s.pending_actions.is_empty() || !s.bots.is_empty() || !s.projects.is_empty()
-            });
-            if !ready {
-                return;
-            }
+            target.card_id.is_some() || (target.thread_id.is_none() && target.action_id.is_some());
+        if needs_snapshot && !ui.snapshot_ready.get() {
+            return;
         }
         pending_deep_link.set(None);
         state.navigate_deep_link(ui, target);
-    });
-
-    // Seed project selection once snapshots arrive.
-    effect(move || {
-        if ui.project.get_untracked().is_empty()
-            && let Some(pid) = ui
-                .snapshot
-                .with(|s| s.projects.first().map(|p| p.id.clone()))
-        {
-            ui.project.set(pid);
-        }
     });
 
     if let Some(mut events_rx) = ui.subscribe_backend() {
@@ -135,23 +153,29 @@ pub fn CanbanWeb() -> impl IntoElement {
         }
         let active = cur == Lifecycle::Active;
         if active && was != Lifecycle::Active {
+            // Let `on_foreground()` verify WS liveness (or reconnect) and emit `resync`
+            // once connectivity is live rather than firing a doomed immediate HTTP refresh.
             backend_web::on_foreground();
-            crate::presenter::refresh(ui);
         } else if !active && was == Lifecycle::Active {
             backend_web::send_presence(false);
         }
     });
 
     let enter_authenticated = move || {
+        let _ = startup_reconnecting.try_set(false);
         if !phase.try_set(AuthPhase::Authenticated) {
             return;
         }
         backend_web::connect_events();
         backend_web::request_push_status();
+        crate::utilities::refresh(ui);
         crate::presenter::refresh(ui);
     };
 
-    // Startup auth check + optional `?pair=<code>` auto-submit + initial deep-link parsing.
+    // Startup auth check with automatic backoff retry on transient errors + optional `?pair=<code>`
+    // auto-submit + initial deep-link parsing. Transitions to `Unauthenticated` ONLY on definite
+    // `authenticated == false` or `401 Unauthorized` (never on transient network/5xx blips).
+    let retry_tx_hint = retry_tx.clone();
     ui.spawn(async move {
         if let Some(initial_url) = backend_web::current_app_url().await
             && let Some(target) = DeepLinkTarget::parse_url(&initial_url)
@@ -159,15 +183,67 @@ pub fn CanbanWeb() -> impl IntoElement {
             let _ = pending_deep_link.try_set(Some(target));
         }
         let pair_code = backend_web::current_pair_query_param().await;
-        match backend_web::auth_session().await {
-            Ok(session) if session.authenticated => {
-                if pair_code.is_some() {
-                    backend_web::clear_pair_query_param();
+
+        struct CancelTimerOnDrop(Option<Spawned<()>>);
+        impl Drop for CancelTimerOnDrop {
+            fn drop(&mut self) {
+                if let Some(h) = self.0.take() {
+                    h.cancel();
                 }
-                enter_authenticated();
-                return;
             }
-            _ => {}
+        }
+
+        let mut machine = StartupAuthMachine::new(backend_web::now_ms());
+        let hint_timer = CancelTimerOnDrop(Some(set_timeout(
+            Duration::from_millis(STARTUP_AUTH_RECONNECT_HINT_MS),
+            move || {
+                if phase.try_get() == Some(AuthPhase::Checking) {
+                    let _ = startup_reconnecting.try_set(true);
+                }
+            },
+        )));
+
+        loop {
+            let res = backend_web::auth_session_typed().await;
+            match machine.on_result(&res, backend_web::now_ms()) {
+                StartupAuthDecision::Authenticated(_) => {
+                    drop(hint_timer);
+                    if pair_code.is_some() {
+                        backend_web::clear_pair_query_param();
+                    }
+                    enter_authenticated();
+                    return;
+                }
+                StartupAuthDecision::Unauthenticated => {
+                    drop(hint_timer);
+                    break;
+                }
+                StartupAuthDecision::UnauthenticatedWithError(msg) => {
+                    drop(hint_timer);
+                    let _ = error.try_set(msg);
+                    break;
+                }
+                StartupAuthDecision::RetryAfter {
+                    delay_ms,
+                    show_hint,
+                } => {
+                    if show_hint {
+                        let _ = startup_reconnecting.try_set(true);
+                    }
+                    let tx_wake = retry_tx_hint.clone();
+                    let wait_timer = CancelTimerOnDrop(Some(set_timeout(
+                        Duration::from_millis(delay_ms),
+                        move || {
+                            let _ = tx_wake.send(());
+                        },
+                    )));
+                    // Wait for either backoff timer or manual "Retry" button press; dropping
+                    // `wait_timer` cancels the underlying `Spawned` task via `.cancel()`.
+                    let _ = retry_rx.recv().await;
+                    while retry_rx.try_recv().is_ok() {}
+                    drop(wait_timer);
+                }
+            }
         }
 
         if let Some(code) = pair_code {
@@ -192,6 +268,7 @@ pub fn CanbanWeb() -> impl IntoElement {
             }
         }
 
+        let _ = startup_reconnecting.try_set(false);
         let _ = phase.try_set(AuthPhase::Unauthenticated);
     });
 
@@ -234,13 +311,40 @@ pub fn CanbanWeb() -> impl IntoElement {
         .bg(BACKGROUND)
         .child(dynamic(move || -> AnyElement {
             match phase.get() {
-                AuthPhase::Checking => view()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .bg(BACKGROUND)
-                    .child(text("Connecting…").text_size(px(14.)).text_color(MUTED))
-                    .into_element(),
+                AuthPhase::Checking => {
+                    let retry_tx_btn = retry_tx.clone();
+                    view()
+                        .size_full()
+                        .items_center()
+                        .justify_center()
+                        .gap_3()
+                        .bg(BACKGROUND)
+                        .child(
+                            text(move || -> SharedString {
+                                if startup_reconnecting.get() {
+                                    "Reconnecting…".into()
+                                } else {
+                                    "Connecting…".into()
+                                }
+                            })
+                            .text_size(px(14.))
+                            .text_color(MUTED),
+                        )
+                        .child(when(
+                            move || startup_reconnecting.get(),
+                            move || {
+                                let tx = retry_tx_btn.clone();
+                                view().w(px(120.)).child(mobile_button(
+                                    "Retry",
+                                    Variant::Secondary,
+                                    move |_: &()| {
+                                        let _ = tx.send(());
+                                    },
+                                ))
+                            },
+                        ))
+                        .into_element()
+                }
                 AuthPhase::Unauthenticated => {
                     let submit_btn = submit_pair;
                     let submit_enter = submit_pair;

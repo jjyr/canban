@@ -2,6 +2,7 @@ const SHELL_CACHE = "canban-shell-{{ASSET_HASH}}";
 // Precache only tiny shell assets during install so first load never downloads
 // the large canban_web.wasm twice concurrently over slow links.
 const PRECACHE_ASSETS = [
+  "/",
   "{{ASSET_BASE}}/nsh.js",
   "/manifest.webmanifest",
   "{{ASSET_BASE}}/icon.svg",
@@ -54,6 +55,32 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith("/api/")) return;
+
+  // Network-first fallback cache for the root app shell so PWA reloads recover across brief blips.
+  if (req.mode === "navigate" || url.pathname === "/" || url.pathname === "/index.html") {
+    event.respondWith(
+      caches.open(SHELL_CACHE).then((cache) =>
+        fetch(req)
+          .then((resp) => {
+            if (resp && resp.status === 200) {
+              cache.put("/", resp.clone()).catch(() => {});
+            }
+            return resp;
+          })
+          .catch(() =>
+            cache.match("/").then(
+              (cached) =>
+                cached ||
+                new Response("Offline", {
+                  status: 503,
+                  headers: { "Content-Type": "text/plain; charset=utf-8" },
+                })
+            )
+          )
+      )
+    );
+    return;
+  }
 
   if (SHELL_ASSETS.includes(url.pathname)) {
     event.respondWith(

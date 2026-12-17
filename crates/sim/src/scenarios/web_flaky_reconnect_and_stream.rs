@@ -38,6 +38,13 @@ use canban_mcp::{
     JSONRPC_VERSION, JsonRpcId, JsonRpcRequest, McpActorKind, McpSourceTrust, McpTokenClaims,
 };
 use canban_types::{AppEvent, FailpointAction, GLOBAL_PROJECT_ID};
+use canban_ui::web_engine::{
+    StartupAuthDecision, StartupAuthMachine, WEB_CHAT_CACHE_STORAGE_KEY,
+    WEB_CHAT_OUTBOX_STORAGE_KEY, WEB_DEVICE_PREFS_STORAGE_KEY, WEB_SESSION_PREFS_STORAGE_KEY,
+    WS_CLOSE_SESSION_REVOKED, WS_PING_PROBE_TIMEOUT_MS, WebClientEngine, WebHost as _, WebRpcError,
+    WsAction, WsConnectionState, restore_project_from_prefs,
+};
+use canban_web::GatewayBackend;
 use serde_json::{Value, json};
 use tokio::sync::broadcast::error::TryRecvError;
 
@@ -45,6 +52,7 @@ use crate::{
     acp_fake::SimAcpScriptedTurn,
     oracle::InvariantOracle,
     scenarios::finalize_digest,
+    web_sim::{SimHttpFault, SimWebHost, SimWebStorage},
     wire_telemetry::WireChannel,
     world::{SimWorldConfig, run_with_world},
 };
@@ -1591,7 +1599,884 @@ pub fn run(seed: u64) -> Result<u64> {
             world.hit("web_flaky.chat_load_error_retry_recovery_verified");
         }
 
+        // =====================================================================
+        // Test 6: Full-Stack `WebClientEngine` + `SimWebHost` + `SimWebStorage`
+        //         against REAL `canban_web::router` + REAL `AppServer` + SQLite
+        // =====================================================================
+        verify_full_stack_web_engine_resilience(world, seed)?;
+
         oracle.check_quiescent_invariants(world)?;
         Ok(finalize_digest(world))
     })
+}
+
+fn verify_full_stack_web_engine_resilience(
+    world: &mut crate::world::SimWorld,
+    seed: u64,
+) -> Result<()> {
+    let dir_a = world.project_dir("web-engine-alpha")?;
+    let dir_b = world.project_dir("web-engine-beta")?;
+    let proj_a = world.server_call(
+        "local-server",
+        "project.create",
+        json!({ "name": "Web Alpha", "directory": dir_a }),
+    )?;
+    let proj_b = world.server_call(
+        "local-server",
+        "project.create",
+        json!({ "name": "Web Beta", "directory": dir_b }),
+    )?;
+    let pid_a = proj_a["id"].as_str().context("pid_a")?.to_owned();
+    let pid_b = proj_b["id"].as_str().context("pid_b")?.to_owned();
+    ensure!(pid_a != pid_b, "expected distinct project IDs");
+
+    let srv = world.server("local-server").context("local-server")?;
+    let router = canban_web::router(GatewayBackend::InProcess(srv.clone()), None);
+    let initial_now = world.now_ms();
+
+    // Pair a real session via `canban_web::router` (`POST /api/auth/pair`).
+    let pair_code_1 = world.server_call(
+        "local-server",
+        "web.pair.create",
+        json!({ "ttl_secs": 300 }),
+    )?["code"]
+        .as_str()
+        .context("pair_code_1")?
+        .to_owned();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("build tokio runtime for full-stack WebClientEngine DST")?;
+    let local = tokio::task::LocalSet::new();
+
+    let storage = SimWebStorage::new();
+    let host = SimWebHost::new(router.clone(), storage.clone(), initial_now);
+    let engine = WebClientEngine::new(host.clone());
+    engine.set_chat_send_trigger_turn(Some(false));
+
+    local.block_on(&rt, async {
+        let session = engine
+            .auth_pair(&pair_code_1, "Sim Mobile Safari")
+            .await
+            .map_err(|e| anyhow::anyhow!("auth_pair failed: {e}"))?;
+        ensure!(
+            session.authenticated && session.session_id.is_some(),
+            "expected authenticated web session after pair: {session:?}"
+        );
+
+        // Save `last_project = pid_b` (second project, NOT projects.first()!) and `theme = "dracula"`.
+        let cfg_res = engine
+            .call_routed(
+                "utilities.configure",
+                json!({ "theme": "dracula", "last_project": pid_b }),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("local utilities.configure failed: {e}"))?;
+        ensure!(
+            cfg_res["preferences"]["theme"].as_str() == Some("dracula")
+                && cfg_res["preferences"]["last_project"].as_str() == Some(pid_b.as_str()),
+            "local utilities.configure returned unexpected state: {cfg_res}"
+        );
+        ensure!(
+            host.rpc_call_count("utilities.configure") == 0
+                && host.rpc_call_count("utilities.state") == 0,
+            "utilities.configure / utilities.state MUST NEVER hit /api/rpc!"
+        );
+        ensure!(
+            host.theme_syncs()
+                .iter()
+                .any(|p| p["theme"].as_str() == Some("dracula")
+                    && p["bg"].as_str().is_some_and(|b| b.starts_with('#'))),
+            "expected canban:theme:sync emission on theme change: {:?}",
+            host.theme_syncs()
+        );
+
+        // Pre-seed chat cache in storage before testing cold-boot delayed storage race.
+        let snap0 = engine
+            .merged_snapshot_if_changed()
+            .await
+            .map_err(|e| anyhow::anyhow!("initial app.state: {e}"))?
+            .context("expected initial snapshot")?;
+        let main_seq_0 = snap0
+            .chat_threads
+            .iter()
+            .find(|t| t.id == MAIN_THREAD_ID)
+            .map(|t| t.last_sequence)
+            .context("MAIN_THREAD_ID missing")?;
+        let cached_0 = engine
+            .sync_chat_thread(MAIN_THREAD_ID, main_seq_0, false, false)
+            .await
+            .map_err(|e| anyhow::anyhow!("initial sync_chat_thread: {e}"))?;
+        ensure!(!cached_0.is_empty(), "expected non-empty chat cache before reload");
+
+        // Pre-seed 1 persisted outbox message in storage before reload so we verify strict FIFO
+        // merge ordering (`[persisted, newer_in_memory]`) when delayed storage reads resolve!
+        host.set_online(false);
+        let persisted_outbox_key = engine
+            .enqueue_chat_send(
+                MAIN_THREAD_ID.to_owned(),
+                format!("Persisted pre-reload outbox msg (seed={seed})"),
+                false,
+            )
+            .await;
+        host.set_online(true);
+        ensure!(
+            storage.get_raw(WEB_CHAT_OUTBOX_STORAGE_KEY).is_some(),
+            "expected persisted outbox item in SimWebStorage before reload"
+        );
+
+        // ---------------------------------------------------------------------
+        // 6.1 Cold-boot async `storage.get` delayed past `app.state`
+        // ---------------------------------------------------------------------
+        let reloaded = host.reload_web_client();
+        reloaded.set_chat_send_trigger_turn(Some(false));
+        let reads_before_cold = storage.reads_started();
+        storage.set_hold_reads(true);
+
+        // Start `auth_session()` (will block on `ensure_storage_loaded()` while reads are held!)
+        let reloaded_auth = reloaded.clone();
+        let auth_task = tokio::task::spawn_local(async move { reloaded_auth.auth_session().await });
+        tokio::task::yield_now().await;
+
+        // Meanwhile, `app.state` completes IMMEDIATELY before `storage.get` resolves!
+        let cold_snap = reloaded
+            .merged_snapshot_if_changed()
+            .await
+            .map_err(|e| anyhow::anyhow!("cold app.state failed: {e}"))?
+            .context("expected cold snapshot")?;
+        ensure!(
+            cold_snap.projects.first().map(|p| p.id.as_str()) != Some(pid_b.as_str()),
+            "test precondition: pid_b must not be projects.first() (first={:?}, pid_b={pid_b})",
+            cold_snap.projects.first().map(|p| &p.id)
+        );
+
+        // Concurrently start `utilities.state` (simulating `presenter::refresh` restoring project)
+        // AND enqueue a new in-memory outbox message + apply a newer in-memory chat delta BEFORE
+        // `storage.get` resolves!
+        let reloaded_prefs = reloaded.clone();
+        let prefs_task =
+            tokio::task::spawn_local(async move { reloaded_prefs.call_routed("utilities.state", json!({})).await });
+        tokio::task::yield_now().await;
+
+        let in_flight_outbox_key = reloaded
+            .enqueue_chat_send(
+                MAIN_THREAD_ID.to_owned(),
+                format!("In-memory msg queued during delayed cold storage load (seed={seed})"),
+                false,
+            )
+            .await;
+        // Simulate a thread load + live WS delta completing in memory BEFORE delayed `storage.get`
+        // finishes with older persisted cache -> coalesced merge MUST keep the newer in-memory state!
+        reloaded
+            .store_chat_full_page(MAIN_THREAD_ID, cached_0.clone())
+            .await;
+        let mut newer_msg = cached_0.last().context("last cached msg")?.clone();
+        newer_msg.id = format!("in-mem-delta-{seed}");
+        newer_msg.sequence = main_seq_0 + 1;
+        let applied_delta = reloaded
+            .apply_cached_chat_delta(
+                MAIN_THREAD_ID,
+                &ChatDeltaPatch::FullMessage {
+                    message: newer_msg.clone(),
+                },
+            )
+            .await;
+        ensure!(applied_delta, "expected in-memory delta to apply during delayed load");
+
+        // Prove the delayed storage read actually started and is genuinely parked behind the gate!
+        ensure!(
+            storage.reads_started() > reads_before_cold && !reloaded.is_storage_loaded(),
+            "expected cold storage load to be genuinely parked on hold_reads gate (before={reads_before_cold}, now={})",
+            storage.reads_started()
+        );
+
+        // Now release delayed `storage.get` reads!
+        storage.set_hold_reads(false);
+        let auth_res = auth_task
+            .await
+            .context("join auth_task")?
+            .map_err(|e| anyhow::anyhow!("cold auth_session failed: {e}"))?;
+        ensure!(auth_res.authenticated, "expected cold auth_session authenticated");
+        let prefs_state = prefs_task
+            .await
+            .context("join prefs_task")?
+            .map_err(|e| anyhow::anyhow!("cold utilities.state failed: {e}"))?;
+
+        let restored_pid = restore_project_from_prefs(&cold_snap.projects, &prefs_state);
+        ensure!(
+            restored_pid.as_deref() == Some(pid_b.as_str()),
+            "cold boot delayed storage must restore saved last_project={pid_b}, got {restored_pid:?}"
+        );
+        ensure!(
+            prefs_state["preferences"]["theme"].as_str() == Some("dracula"),
+            "cold boot must restore saved theme=dracula: {prefs_state}"
+        );
+        let merged_keys: Vec<String> = reloaded
+            .outbox_items()
+            .into_iter()
+            .map(|i| i.client_request_key)
+            .collect();
+        ensure!(
+            merged_keys == vec![persisted_outbox_key.clone(), in_flight_outbox_key.clone()],
+            "coalesced storage load must preserve persisted + in-memory outbox in strict FIFO order: {merged_keys:?}"
+        );
+        ensure!(
+            reloaded
+                .cached_chat_messages(MAIN_THREAD_ID)
+                .iter()
+                .any(|m| m.id == newer_msg.id),
+            "coalesced storage load clobbered newer in-memory chat delta!"
+        );
+        // Clean up the synthetic test delta & flush both persisted + in-memory outbox items cleanly.
+        reloaded
+            .store_chat_full_page(MAIN_THREAD_ID, cached_0.clone())
+            .await;
+        let (acked_cold, _, _) = reloaded.flush_outbox_once().await;
+        ensure!(
+            acked_cold == 2 && reloaded.outbox_len() == 0,
+            "failed to flush both cold outbox items (acked={acked_cold}, remaining={})",
+            reloaded.outbox_len()
+        );
+
+        // Verify `load_gen` fencing: if `handle_unauthorized` fires while `set_authenticated`'s
+        // `ensure_storage_loaded` is parked on delayed reads (with session prefs & outbox on
+        // disk), waiting tasks wake cleanly without deadlock, stale session data is discarded,
+        // and the post-401 reload keeps device `theme` while leaving session state empty.
+        let fence_storage = SimWebStorage::new();
+        for key in [
+            WEB_DEVICE_PREFS_STORAGE_KEY,
+            WEB_SESSION_PREFS_STORAGE_KEY,
+            WEB_CHAT_OUTBOX_STORAGE_KEY,
+        ] {
+            if let Some(raw) = storage.get_raw(key) {
+                fence_storage.inject_raw(key, Some(&raw));
+            }
+        }
+        let fence_host = SimWebHost::new(router.clone(), fence_storage.clone(), host.now_ms());
+        let fenced_tab = WebClientEngine::new(fence_host);
+        let reads_before_fence = fence_storage.reads_started();
+        fence_storage.set_hold_reads(true);
+        let fenced_reader = fenced_tab.clone();
+        let fenced_auth = auth_res.clone();
+        let fenced_task = tokio::task::spawn_local(async move {
+            fenced_reader.set_authenticated(&fenced_auth).await;
+        });
+        tokio::task::yield_now().await;
+        ensure!(
+            fence_storage.reads_started() > reads_before_fence && fenced_tab.is_authenticated(),
+            "expected fenced set_authenticated storage load to be parked on storage gate"
+        );
+        fenced_tab.handle_unauthorized().await;
+        fence_storage.set_hold_reads(false);
+        fenced_task.await.context("join fenced_task")?;
+        ensure!(
+            !fenced_tab.is_authenticated()
+                && fenced_tab.session_id().is_none()
+                && fenced_tab.is_storage_loaded()
+                && fenced_tab.outbox_len() == 0
+                && fenced_tab.preferences().session.last_project.is_none()
+                && fenced_tab.preferences().device.theme == "dracula",
+            "stale storage load must be fenced after handle_unauthorized while preserving device theme: auth={} sid={:?} loaded={} outbox={} prefs={:?}",
+            fenced_tab.is_authenticated(),
+            fenced_tab.session_id(),
+            fenced_tab.is_storage_loaded(),
+            fenced_tab.outbox_len(),
+            fenced_tab.preferences()
+        );
+        world.hit("web_flaky.cold_boot_delayed_storage_restore_verified");
+
+        // ---------------------------------------------------------------------
+        // 6.2 `QuotaExceededError` priority eviction: evicts `chat_cache` first,
+        //     preserves `outbox` & `prefs`, converges cleanly after reload
+        // ---------------------------------------------------------------------
+        let mut bloated_msgs = cached_0.clone();
+        let mut big_msg = cached_0[0].clone();
+        big_msg.id = format!("big-quota-msg-{seed}");
+        big_msg.sequence = main_seq_0 + 50;
+        big_msg.parts = vec![ChatContentPart::Text {
+            text: "Q".repeat(24_000),
+        }];
+        bloated_msgs.push(big_msg);
+        reloaded
+            .store_chat_full_page(MAIN_THREAD_ID, bloated_msgs)
+            .await;
+        let cache_bytes_before = storage
+            .get_raw(WEB_CHAT_CACHE_STORAGE_KEY)
+            .map(|s| s.len())
+            .unwrap_or(0);
+        ensure!(
+            cache_bytes_before > 20_000,
+            "expected large chat_cache before quota test, got {cache_bytes_before}B"
+        );
+
+        // Set byte quota tight enough to reject adding outbox while chat_cache is present,
+        // yet comfortably able to hold prefs + outbox once chat_cache is evicted!
+        let tight_quota = cache_bytes_before;
+        storage.set_byte_quota(Some(tight_quota));
+        reloaded.host().set_online(false);
+        let q_key_1 = reloaded
+            .enqueue_chat_send(
+                MAIN_THREAD_ID.to_owned(),
+                format!("Quota survivor msg #1 (seed={seed})"),
+                false,
+            )
+            .await;
+        let q_key_2 = reloaded
+            .enqueue_chat_send(
+                MAIN_THREAD_ID.to_owned(),
+                format!("Quota survivor msg #2 (seed={seed})"),
+                false,
+            )
+            .await;
+        ensure!(
+            storage.quota_exceeded_count() > 0,
+            "expected SimWebStorage to trigger QuotaExceededError"
+        );
+        ensure!(
+            storage.get_raw(WEB_CHAT_CACHE_STORAGE_KEY).is_none(),
+            "QuotaExceeded must evict chat_cache first to preserve outbox & prefs"
+        );
+        ensure!(
+            storage.get_raw(WEB_CHAT_OUTBOX_STORAGE_KEY).is_some()
+                && storage.get_raw(WEB_DEVICE_PREFS_STORAGE_KEY).is_some()
+                && storage.get_raw(WEB_SESSION_PREFS_STORAGE_KEY).is_some(),
+            "outbox and prefs MUST survive QuotaExceeded eviction of chat_cache"
+        );
+
+        // Clear quota, reload browser client, come back online, flush outbox -> exact DB parity!
+        storage.set_byte_quota(None);
+        let after_quota = host.reload_web_client();
+        after_quota.set_chat_send_trigger_turn(Some(false));
+        after_quota.host().set_online(true);
+        let s_q = after_quota
+            .auth_session()
+            .await
+            .map_err(|e| anyhow::anyhow!("after_quota auth_session: {e}"))?;
+        ensure!(s_q.authenticated);
+        let p_q = after_quota
+            .call_routed("utilities.state", json!({}))
+            .await
+            .map_err(|e| anyhow::anyhow!("after_quota utilities.state: {e}"))?;
+        ensure!(
+            p_q["preferences"]["theme"].as_str() == Some("dracula")
+                && p_q["preferences"]["last_project"].as_str() == Some(pid_b.as_str()),
+            "prefs did not survive QuotaExceeded + reload: {p_q}"
+        );
+        ensure!(
+            after_quota.outbox_len() == 2,
+            "both outbox messages must survive QuotaExceeded + reload, got {}",
+            after_quota.outbox_len()
+        );
+        let (acked_q, _, _) = after_quota.flush_outbox_once().await;
+        ensure!(
+            acked_q == 2 && after_quota.outbox_len() == 0,
+            "expected 2 quota-surviving outbox messages flushed, acked={acked_q}"
+        );
+        let db_after_q: Vec<ChatMessage> = serde_json::from_value(
+            after_quota
+                .call_routed(
+                    "chat.messages.list",
+                    json!({ "thread_id": MAIN_THREAD_ID, "limit": MAX_MESSAGES_PER_THREAD }),
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("list after quota: {e}"))?["messages"]
+                .clone(),
+        )?;
+        ensure!(
+            db_after_q.iter().any(|m| m.client_request_key.as_deref() == Some(q_key_1.as_str()))
+                && db_after_q
+                    .iter()
+                    .any(|m| m.client_request_key.as_deref() == Some(q_key_2.as_str())),
+            "quota-surviving outbox messages missing from AppServer SQLite"
+        );
+        world.hit("web_flaky.quota_exceeded_priority_eviction_verified");
+
+        // ---------------------------------------------------------------------
+        // 6.3 Corrupt/truncated JSON in SimWebStorage -> lossy recovery without panic
+        // ---------------------------------------------------------------------
+        storage.inject_raw(WEB_DEVICE_PREFS_STORAGE_KEY, Some("{corrupt-device-json"));
+        storage.inject_raw(WEB_SESSION_PREFS_STORAGE_KEY, Some("{\"session_id\":"));
+        storage.inject_raw(WEB_CHAT_OUTBOX_STORAGE_KEY, Some("[truncated"));
+        storage.inject_raw(WEB_CHAT_CACHE_STORAGE_KEY, Some("{\"version\":1,\"threads\":{"));
+
+        let corrupt_client = host.reload_web_client();
+        corrupt_client.set_chat_send_trigger_turn(Some(false));
+        let s_corrupt = corrupt_client
+            .auth_session()
+            .await
+            .map_err(|e| anyhow::anyhow!("corrupt auth_session: {e}"))?;
+        ensure!(s_corrupt.authenticated);
+        let p_corrupt = corrupt_client
+            .call_routed("utilities.state", json!({}))
+            .await
+            .map_err(|e| anyhow::anyhow!("corrupt utilities.state: {e}"))?;
+        ensure!(
+            p_corrupt["preferences"]["theme"].as_str() == Some("canban")
+                && p_corrupt["preferences"]["last_project"].is_null(),
+            "corrupt prefs JSON did not recover cleanly to defaults: {p_corrupt}"
+        );
+        ensure!(
+            corrupt_client.outbox_len() == 0,
+            "corrupt outbox JSON must recover to empty queue"
+        );
+        let snap_corrupt = corrupt_client
+            .merged_snapshot_if_changed()
+            .await
+            .map_err(|e| anyhow::anyhow!("corrupt app.state: {e}"))?
+            .context("expected snapshot")?;
+        let seq_corrupt = snap_corrupt
+            .chat_threads
+            .iter()
+            .find(|t| t.id == MAIN_THREAD_ID)
+            .map(|t| t.last_sequence)
+            .context("MAIN_THREAD_ID missing")?;
+        let recovered_msgs = corrupt_client
+            .sync_chat_thread(MAIN_THREAD_ID, seq_corrupt, false, false)
+            .await
+            .map_err(|e| anyhow::anyhow!("corrupt sync_chat_thread: {e}"))?;
+        ensure!(
+            recovered_msgs == db_after_q,
+            "corrupt storage recovery did not converge to exact DB parity"
+        );
+        world.hit("web_flaky.corrupt_storage_lossy_recovery_verified");
+
+        // ---------------------------------------------------------------------
+        // 6.4 Multi-tab shared `SimWebStorage` + page reload -> exact DB convergence
+        // ---------------------------------------------------------------------
+        let tab_a = WebClientEngine::new(host.spawn_tab());
+        let tab_b = WebClientEngine::new(host.spawn_tab());
+        tab_a.set_chat_send_trigger_turn(Some(false));
+        tab_b.set_chat_send_trigger_turn(Some(false));
+        ensure!(tab_a.auth_session().await.is_ok_and(|s| s.authenticated));
+        ensure!(tab_b.auth_session().await.is_ok_and(|s| s.authenticated));
+
+        // Tab A sends 2 messages while online; Tab B sends 1 message while offline then reloads.
+        let tab_a_k1 = tab_a
+            .enqueue_chat_send(MAIN_THREAD_ID.to_owned(), format!("Tab A #1 (seed={seed})"), false)
+            .await;
+        let tab_a_k2 = tab_a
+            .enqueue_chat_send(MAIN_THREAD_ID.to_owned(), format!("Tab A #2 (seed={seed})"), false)
+            .await;
+        let (acked_a, _, _) = tab_a.flush_outbox_once().await;
+        ensure!(acked_a == 2 && tab_a.outbox_len() == 0);
+
+        tab_b.host().set_online(false);
+        let tab_b_k1 = tab_b
+            .enqueue_chat_send(MAIN_THREAD_ID.to_owned(), format!("Tab B offline #1 (seed={seed})"), false)
+            .await;
+        // Reload Tab B on the shared SimWebStorage while online.
+        let tab_b_reloaded = tab_b.host().reload_web_client();
+        tab_b_reloaded.set_chat_send_trigger_turn(Some(false));
+        tab_b_reloaded.host().set_online(true);
+        tab_b_reloaded.on_network_change(true);
+        ensure!(tab_b_reloaded.auth_session().await.is_ok_and(|s| s.authenticated));
+        let (acked_b, _, _) = tab_b_reloaded.flush_outbox_once().await;
+        ensure!(
+            acked_b == 1 && tab_b_reloaded.outbox_len() == 0,
+            "expected tab_b_reloaded to flush 1 item (acked_b={acked_b}, remaining={})",
+            tab_b_reloaded.outbox_len()
+        );
+
+        let snap_mt = tab_a
+            .merged_snapshot_if_changed()
+            .await
+            .map_err(|e| anyhow::anyhow!("multi-tab snapshot: {e}"))?
+            .context("multi-tab snapshot")?;
+        let seq_mt = snap_mt
+            .chat_threads
+            .iter()
+            .find(|t| t.id == MAIN_THREAD_ID)
+            .map(|t| t.last_sequence)
+            .context("MAIN_THREAD_ID")?;
+        let msgs_a = tab_a
+            .sync_chat_thread(MAIN_THREAD_ID, seq_mt, false, false)
+            .await
+            .map_err(|e| anyhow::anyhow!("tab_a sync: {e}"))?;
+        let msgs_b = tab_b_reloaded
+            .sync_chat_thread(MAIN_THREAD_ID, seq_mt, false, false)
+            .await
+            .map_err(|e| anyhow::anyhow!("tab_b sync: {e}"))?;
+        let db_mt: Vec<ChatMessage> = serde_json::from_value(
+            tab_a
+                .call_routed(
+                    "chat.messages.list",
+                    json!({ "thread_id": MAIN_THREAD_ID, "limit": MAX_MESSAGES_PER_THREAD }),
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("db_mt: {e}"))?["messages"]
+                .clone(),
+        )?;
+        ensure!(
+            msgs_a == db_mt && msgs_b == db_mt,
+            "multi-tab caches diverged from DB!"
+        );
+        for key in [&tab_a_k1, &tab_a_k2, &tab_b_k1] {
+            let count = db_mt
+                .iter()
+                .filter(|m| m.client_request_key.as_deref() == Some(key.as_str()))
+                .count();
+            ensure!(count == 1, "expected exactly 1 copy of {key}, got {count}");
+        }
+        world.hit("web_flaky.multi_tab_reload_convergence_verified");
+
+        // ---------------------------------------------------------------------
+        // 6.5 Stale-socket fencing (`socket_gen`) & browser `error`+`closed` dedup
+        // ---------------------------------------------------------------------
+        let ws_host = host.spawn_tab();
+        let ws_eng = WebClientEngine::new(ws_host.clone());
+        ensure!(ws_eng.auth_session().await.is_ok_and(|s| s.authenticated));
+        let connects_start = ws_host.ws_connects().len();
+        let act1 = ws_eng.connect_ws();
+        let gen1 = ws_eng.active_socket_gen();
+        ensure!(
+            gen1 == 1 && act1.iter().any(|a| matches!(a, WsAction::Connect { socket_gen: 1, .. })),
+            "expected gen=1 connect: {act1:?}"
+        );
+        ws_eng.on_ws_open(gen1);
+        ensure!(
+            ws_eng.ws_state() == WsConnectionState::Connected && !ws_eng.ws_banner_visible(),
+            "expected gen=1 connected"
+        );
+
+        // Foreground/reconnect spawns gen=2 and opens it.
+        ws_eng.on_ws_error(gen1); // transient disconnect on gen=1
+        ws_host.advance_ms(600);
+        let fg_actions = ws_eng.on_foreground();
+        let gen2 = ws_eng.active_socket_gen();
+        ensure!(
+            gen2 == 2 && fg_actions.iter().any(|a| matches!(a, WsAction::Connect { socket_gen: 2, .. })),
+            "expected gen=2 connect on foreground: {fg_actions:?}"
+        );
+        ws_eng.on_ws_open(gen2);
+        let epoch_after_gen2 = ws_eng.reconnect_epoch();
+        ensure!(
+            ws_eng.ws_state() == WsConnectionState::Connected
+                && !ws_eng.ws_banner_visible()
+                && epoch_after_gen2 >= 1,
+            "expected gen=2 connected with bumped reconnect_epoch={epoch_after_gen2}"
+        );
+
+        // Late `onclose(gen=1)` and `onerror(gen=1)` arrive AFTER `gen=2` opened -> MUST BE IGNORED!
+        let connects_before_stale = ws_host.ws_connects().len();
+        let stale_err = ws_eng.on_ws_error(gen1);
+        let stale_close = ws_eng.on_ws_closed(gen1, Some(1006)).await;
+        let stale_4401 = ws_eng.on_ws_closed(gen1, Some(WS_CLOSE_SESSION_REVOKED)).await;
+        ensure!(
+            stale_err.is_empty() && stale_close.is_empty() && stale_4401.is_empty(),
+            "stale socket gen=1 events MUST be fenced/ignored: err={stale_err:?} close={stale_close:?} 4401={stale_4401:?}"
+        );
+        ensure!(
+            ws_eng.ws_state() == WsConnectionState::Connected
+                && !ws_eng.ws_banner_visible()
+                && ws_eng.active_socket_gen() == gen2
+                && ws_host.ws_connects().len() == connects_before_stale
+                && ws_host.ws_connects().len() > connects_start,
+            "stale socket gen=1 corrupted gen=2 connected state!"
+        );
+
+        // Browser `error` + `closed` pair on active `gen=2` is deduped (stays within grace!).
+        let pair_err = ws_eng.on_ws_error(gen2);
+        let pair_close = ws_eng.on_ws_closed(gen2, Some(1006)).await;
+        ensure!(
+            !pair_err.is_empty() && pair_close.is_empty() && !ws_eng.ws_banner_visible(),
+            "browser error+closed pair on same gen must be deduped (not flash banner immediately)"
+        );
+        world.hit("web_flaky.ws_stale_socket_fencing_verified");
+
+        // ---------------------------------------------------------------------
+        // 6.6 Startup transient 503/network error x3 -> stays reconnecting -> succeeds;
+        //     contrast with 401 / WS 4401 -> immediate Unauthenticated
+        // ---------------------------------------------------------------------
+        let boot_host = host.spawn_tab();
+        let boot_eng = WebClientEngine::new(boot_host.clone());
+        boot_host.queue_fault(
+            "/api/auth/session",
+            SimHttpFault::SyntheticStatus(503, "daemon restarting".into()),
+        );
+        boot_host.queue_fault("/api/auth/session", SimHttpFault::NetworkTimeout);
+        boot_host.queue_fault(
+            "/api/auth/session",
+            SimHttpFault::SyntheticStatus(502, "bad gateway not found".into()),
+        );
+
+        let mut startup = StartupAuthMachine::new(boot_host.now_ms());
+        let expected_delays = [500u64, 1_000, 2_000];
+        for (idx, expected_delay) in expected_delays.iter().enumerate() {
+            let res = boot_eng.auth_session().await;
+            ensure!(
+                res.as_ref().is_err_and(WebRpcError::is_transient),
+                "startup attempt {idx} expected transient error, got {res:?}"
+            );
+            let decision = startup.on_result(&res, boot_host.now_ms());
+            match decision {
+                StartupAuthDecision::RetryAfter {
+                    delay_ms,
+                    show_hint,
+                } => {
+                    ensure!(
+                        delay_ms == *expected_delay,
+                        "startup attempt {idx} backoff mismatch: got {delay_ms}, expected {expected_delay}"
+                    );
+                    if idx == 0 {
+                        ensure!(!show_hint, "hint should not show at t=0ms");
+                    }
+                    boot_host.advance_ms(delay_ms);
+                }
+                other => bail!(
+                    "transient startup failure #{idx} MUST stay reconnecting (never Unauthenticated), got {other:?}"
+                ),
+            }
+        }
+        // After 3500ms (>= 3000ms), hint flag is true; 4th attempt succeeds!
+        ensure!(startup.should_show_reconnecting_hint(boot_host.now_ms()));
+        let ok_res = boot_eng.auth_session().await;
+        ensure!(
+            matches!(
+                startup.on_result(&ok_res, boot_host.now_ms()),
+                StartupAuthDecision::Authenticated(_)
+            ),
+            "4th startup attempt should authenticate cleanly: {ok_res:?}"
+        );
+
+        // Contrast: definite `401` / `authenticated == false` -> immediate Unauthenticated!
+        let unauth_host = host.spawn_tab();
+        unauth_host.set_cookie_token(Some("bogus-revoked-cookie".into()));
+        let unauth_eng = WebClientEngine::new(unauth_host.clone());
+        let mut startup_unauth = StartupAuthMachine::new(unauth_host.now_ms());
+        let unauth_res = unauth_eng.auth_session().await;
+        ensure!(
+            startup_unauth.on_result(&unauth_res, unauth_host.now_ms())
+                == StartupAuthDecision::Unauthenticated,
+            "invalid cookie must immediately transition to Unauthenticated: {unauth_res:?}"
+        );
+        // Contrast: WS close code `4401` on authenticated engine -> immediate logout!
+        boot_eng.connect_ws();
+        let boot_gen = boot_eng.active_socket_gen();
+        boot_eng.on_ws_open(boot_gen);
+        let rev_acts = boot_eng
+            .on_ws_closed(boot_gen, Some(WS_CLOSE_SESSION_REVOKED))
+            .await;
+        ensure!(
+            rev_acts == vec![WsAction::SessionRevoked] && !boot_eng.is_authenticated(),
+            "WS close 4401 must immediately revoke session: {rev_acts:?}"
+        );
+        world.hit("web_flaky.startup_auth_transient_recovery_verified");
+
+        // ---------------------------------------------------------------------
+        // 6.7 Zombie half-open sleep-wake ping timeout + online/offline immediate wakeup
+        // ---------------------------------------------------------------------
+        let z_host = host.spawn_tab();
+        let z_eng = WebClientEngine::new(z_host.clone());
+        ensure!(z_eng.auth_session().await.is_ok_and(|s| s.authenticated));
+        z_eng.connect_ws();
+        let z_gen1 = z_eng.active_socket_gen();
+        z_eng.on_ws_open(z_gen1);
+
+        // Case A: Healthy socket responds to foreground ping probe with pong.
+        let fg_probe_1 = z_eng.on_foreground();
+        ensure!(
+            fg_probe_1.iter().any(|a| matches!(a, WsAction::SendPing { socket_gen } if *socket_gen == z_gen1))
+                && fg_probe_1.iter().any(|a| matches!(a, WsAction::SchedulePingTimeout { delay_ms, .. } if *delay_ms == WS_PING_PROBE_TIMEOUT_MS)),
+            "on_foreground while connected must send ping probe with 2500ms timeout: {fg_probe_1:?}"
+        );
+        z_host.advance_ms(200);
+        let pong_acts = z_eng.on_ws_pong(z_gen1);
+        ensure!(
+            z_eng.pending_ping_probe_gen().is_none()
+                && z_eng.ws_state() == WsConnectionState::Connected
+                && pong_acts.contains(&WsAction::FlushOutbox),
+            "pong must clear ping probe and keep socket connected: {pong_acts:?}"
+        );
+
+        // Case B: Zombie socket drops ping -> 2500ms timeout forces close & fresh reconnect!
+        z_host.advance_ms(5_000);
+        let _ = z_eng.on_foreground();
+        let zombie_probe = z_eng
+            .pending_ping_probe_gen()
+            .context("expected pending ping probe")?;
+        z_host.advance_ms(WS_PING_PROBE_TIMEOUT_MS);
+        let epoch_before_zombie = z_eng.reconnect_epoch();
+        let timeout_acts = z_eng.on_ws_ping_timeout(zombie_probe);
+        let z_gen2 = z_eng.active_socket_gen();
+        ensure!(
+            z_gen2 == z_gen1 + 1
+                && timeout_acts.contains(&WsAction::CloseSocket { socket_gen: z_gen1 })
+                && timeout_acts.iter().any(|a| matches!(a, WsAction::Connect { socket_gen, .. } if *socket_gen == z_gen2)),
+            "zombie ping timeout must close old socket and reconnect immediately: {timeout_acts:?}"
+        );
+        z_eng.on_ws_open(z_gen2);
+        ensure!(
+            z_eng.reconnect_epoch() == epoch_before_zombie + 1,
+            "zombie reconnect must increment reconnect_epoch"
+        );
+        // Verify JS-bridge generation parity after CloseSocket + Connect (no off-by-1 desync!):
+        // subsequent SendPing on `z_gen2` MUST NOT be dropped by the JS bridge.
+        ensure!(
+            z_host.js_socket_gen() == z_gen2
+                && z_host.js_active_socket_gen() == Some(z_gen2)
+                && z_host.dropped_ws_sends() == 0,
+            "JS bridge socketGen desynced after zombie CloseSocket+Connect: js_gen={} active={:?} expected={z_gen2} dropped={}",
+            z_host.js_socket_gen(),
+            z_host.js_active_socket_gen(),
+            z_host.dropped_ws_sends()
+        );
+        let fg_probe_2 = z_eng.on_foreground();
+        ensure!(
+            fg_probe_2
+                .iter()
+                .any(|a| matches!(a, WsAction::SendPing { socket_gen } if *socket_gen == z_gen2))
+                && z_host.dropped_ws_sends() == 0,
+            "follow-up SendPing on z_gen2 was dropped by JS bridge socketGen mismatch: dropped={}",
+            z_host.dropped_ws_sends()
+        );
+        let _ = z_eng.on_ws_pong(z_gen2);
+
+        // Case C: `offline` pauses outbox & cancels backoff; `online` wakes immediately!
+        z_eng.on_ws_error(z_gen2);
+        let _ = z_eng.on_auth_check_complete(&Err(WebRpcError::Offline("offline".into()))).await;
+        z_host.set_online(false);
+        let off_acts = z_eng.on_network_change(false);
+        ensure!(
+            off_acts.contains(&WsAction::SetOutboxOffline(true)),
+            "offline transition must pause outbox: {off_acts:?}"
+        );
+        z_host.advance_ms(300);
+        z_host.set_online(true);
+        let on_acts = z_eng.on_network_change(true);
+        ensure!(
+            on_acts.contains(&WsAction::SetOutboxOffline(false))
+                && on_acts.iter().any(|a| matches!(a, WsAction::Connect { .. })),
+            "online transition must immediately unpause outbox and reconnect without waiting backoff: {on_acts:?}"
+        );
+        let z_gen3 = z_eng.active_socket_gen();
+        z_eng.on_ws_open(z_gen3);
+        world.hit("web_flaky.ws_zombie_ping_and_network_wakeup_verified");
+
+        // ---------------------------------------------------------------------
+        // 6.8 Outbox offline >2 min + 502 "not found" transient (no silent drop!)
+        //     + Dropped-ACK HTTP fault idempotency + idempotent read auto-retry
+        // ---------------------------------------------------------------------
+        let ob_host = host.spawn_tab();
+        let ob_eng = WebClientEngine::new(ob_host.clone());
+        ob_eng.set_chat_send_trigger_turn(Some(false));
+        ensure!(ob_eng.auth_session().await.is_ok_and(|s| s.authenticated));
+        ob_eng.connect_ws();
+        let ob_gen = ob_eng.active_socket_gen();
+        ob_eng.on_ws_open(ob_gen);
+
+        // Go offline for 150 seconds (>2 min) and enqueue 2 messages: 0 attempts burned, 0 dropped!
+        ob_host.set_online(false);
+        ob_eng.on_network_change(false);
+        let long_k1 = ob_eng
+            .enqueue_chat_send(
+                MAIN_THREAD_ID.to_owned(),
+                format!("Survived 150s offline + 9x 502 #1 (seed={seed})"),
+                false,
+            )
+            .await;
+        let long_k2 = ob_eng
+            .enqueue_chat_send(
+                MAIN_THREAD_ID.to_owned(),
+                format!("Survived 150s offline + 9x 502 #2 (seed={seed})"),
+                false,
+            )
+            .await;
+        for _ in 0..10 {
+            ob_host.advance_ms(15_000);
+            let (a, t, p) = ob_eng.flush_outbox_once().await;
+            ensure!(a == 0 && t == 0 && p == 0, "offline outbox must not dispatch or fail");
+        }
+        ensure!(
+            ob_eng.outbox_len() == 2 && ob_eng.outbox_items().iter().all(|i| i.attempts == 0),
+            "150s offline must burn 0 attempts and drop 0 messages: {:?}",
+            ob_eng.outbox_items()
+        );
+
+        // Return online, inject 9 consecutive `502 Bad Gateway` responses whose body says
+        // `"upstream not found"` -> MUST be classified transient AND NEVER silently deleted!
+        ob_host.set_online(true);
+        ob_eng.on_network_change(true);
+        for _ in 0..9 {
+            ob_host.queue_fault(
+                "chat.send",
+                SimHttpFault::SyntheticStatus(502, "upstream not found".into()),
+            );
+        }
+        for _ in 0..8 {
+            let (a, t, p) = ob_eng.flush_outbox_once().await;
+            ensure!(
+                a == 0 && t == 1 && p == 0,
+                "502 with 'not found' body MUST be transient (not permanent!): a={a} t={t} p={p}"
+            );
+            ob_host.advance_ms(20_000);
+        }
+        // After 8 transient attempts, item #1 is paused/retryable — STILL PRESERVED (NOT deleted)!
+        ensure!(
+            ob_eng.outbox_len() == 2 && ob_eng.outbox_items()[0].is_paused_retryable(),
+            "outbox MUST NOT silently delete message after CHAT_OUTBOX_MAX_TRANSIENT_ATTEMPTS: {:?}",
+            ob_eng.outbox_items()
+        );
+        // Drain the 9th queued 502 fault via clear or reconnect cycle:
+        // On reconnect (`on_ws_open`), paused/retryable item resets attempts and resumes!
+        let ob_gen2 = ob_eng.active_socket_gen();
+        ob_eng.on_ws_open(ob_gen2);
+        // Attempt 1 hits the 9th 502 transient; then queue a Dropped-ACK after server commit!
+        let (_, t9, p9) = ob_eng.flush_outbox_once().await;
+        ensure!(t9 == 1 && p9 == 0);
+        ob_host.advance_ms(2_000);
+        ob_host.queue_fault("chat.send", SimHttpFault::DropAckAfterServerCommit);
+        let (a_drop, t_drop, p_drop) = ob_eng.flush_outbox_once().await;
+        ensure!(
+            a_drop == 0 && t_drop == 1 && p_drop == 0 && ob_eng.outbox_len() == 2,
+            "dropped ACK should retry as transient: a={a_drop} t={t_drop} p={p_drop}"
+        );
+        ob_host.advance_ms(5_000);
+        let (a_final, t_final, p_final) = ob_eng.flush_outbox_once().await;
+        ensure!(
+            a_final == 2 && t_final == 0 && p_final == 0 && ob_eng.outbox_len() == 0,
+            "idempotent retry after dropped ACK must flush both items cleanly: a={a_final} t={t_final} p={p_final}"
+        );
+
+        // Verify exact 1 copy of each message in SQLite (0 duplicates despite Dropped-ACK!).
+        let db_final: Vec<ChatMessage> = serde_json::from_value(
+            ob_eng
+                .call_routed(
+                    "chat.messages.list",
+                    json!({ "thread_id": MAIN_THREAD_ID, "limit": MAX_MESSAGES_PER_THREAD }),
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("final list: {e}"))?["messages"]
+                .clone(),
+        )?;
+        for key in [&long_k1, &long_k2] {
+            let count = db_final
+                .iter()
+                .filter(|m| m.client_request_key.as_deref() == Some(key.as_str()))
+                .count();
+            ensure!(
+                count == 1,
+                "expected exact 1 DB copy of {key} after dropped ACK retry, got {count}"
+            );
+        }
+
+        // Verify idempotent read auto-retry (2 quick retries on transient errors while online).
+        ob_host.queue_fault(
+            "app.state",
+            SimHttpFault::SyntheticStatus(503, "temporarily unavailable".into()),
+        );
+        ob_host.queue_fault("app.state", SimHttpFault::NetworkTimeout);
+        let auto_retried = ob_eng
+            .call_routed("app.state", json!({ "view": "mobile" }))
+            .await;
+        ensure!(
+            auto_retried.is_ok(),
+            "idempotent read app.state must auto-retry 2 transient failures and succeed: {auto_retried:?}"
+        );
+        world.hit("web_flaky.outbox_long_offline_and_502_transient_verified");
+
+        Ok::<(), anyhow::Error>(())
+    })?;
+
+    Ok(())
 }

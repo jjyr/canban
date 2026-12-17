@@ -137,7 +137,11 @@ pub const CAPTION_SIZE: f32 = 12.0;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub const MONO_FONT: &str = "SF Mono, Menlo, PingFang SC";
 
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(target_arch = "wasm32")]
+pub const MONO_FONT: &str =
+    "ui-monospace, SFMono-Regular, Menlo, Roboto Mono, Noto Sans Mono, monospace";
+
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))]
 pub const MONO_FONT: &str = "JetBrains Mono, DejaVu Sans Mono, Liberation Mono, Noto Sans Mono, Noto Sans CJK SC, monospace";
 
 #[cfg(test)]

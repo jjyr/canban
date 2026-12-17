@@ -1,14 +1,12 @@
 //! Mobile `Settings` tab (flat hairline Hosts / Preferences / Sync),
 //! device-local Theme picker persisted via local `utilities.configure`,
 //! pushed `HostDetail` page, Offline Sync Queue sheet, and Host Diagnostics sheet.
-#[cfg(not(target_arch = "wasm32"))]
-use super::chrome::confirm_destructive;
 use super::{
     MobileSheet, MobileState,
     chrome::{
-        MOBILE_BODY, MOBILE_CAPTION, MOBILE_FOOTNOTE, MOBILE_SUBHEAD, disclosure_chevron,
-        empty_state, hairline_list, hairline_list_inset, host_connection_status,
-        ios_header_reconnect_item, is_ios, is_mobile_os, mobile_footnote,
+        MOBILE_BODY, MOBILE_CAPTION, MOBILE_FOOTNOTE, MOBILE_SUBHEAD, confirm_destructive,
+        disclosure_chevron, empty_state, hairline_list, hairline_list_inset,
+        host_connection_status, ios_header_reconnect_item, is_ios, is_mobile_os, mobile_footnote,
         mobile_header_reconnect_indicator, mobile_inline_button, mobile_subhead, mobile_switch,
         mobile_title, section_header, surface_block, tab_scroll_bottom_pad, trigger_haptic,
     },
@@ -592,14 +590,43 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
     let acp_runtimes_section = move || {
         dynamic(move || {
             let rt_state = ui.chats.acp_runtimes.get();
-            let entries = if rt_state.runtimes.is_empty() {
-                crate::chats::state::AcpRuntimesState::fallback_preview().runtimes
-            } else {
-                rt_state.runtimes
-            };
             let refresh_btn = section_action_button("Refresh", move |_| {
                 crate::chats::state::refresh_acp_runtimes(ui);
             });
+            let entries = if rt_state.runtimes.is_empty() {
+                if !crate::backend::is_connected() {
+                    crate::chats::state::AcpRuntimesState::fallback_preview().runtimes
+                } else {
+                    let status_text = if rt_state.loading || !rt_state.loaded {
+                        "Loading…"
+                    } else {
+                        "No runtimes available"
+                    };
+                    let placeholder_row = view()
+                        .w_full()
+                        .min_h(px(50.))
+                        .px_4()
+                        .py_2p5()
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            text(status_text)
+                                .text_size(px(MOBILE_BODY))
+                                .text_color(MUTED),
+                        )
+                        .into_element();
+                    return view()
+                        .w_full()
+                        .child(
+                            view()
+                                .px_4()
+                                .child(section_header("ACP RUNTIMES", Some(refresh_btn))),
+                        )
+                        .child(hairline_list(vec![placeholder_row]));
+                }
+            } else {
+                rt_state.runtimes
+            };
             let rt_rows: Vec<AnyElement> = entries
                 .into_iter()
                 .map(|rt| {
@@ -1049,9 +1076,17 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             )
             .on_press(move |_: &()| {
                 trigger_haptic(Haptic::Selection);
-                ui.spawn(async move {
-                    let _ = crate::backend_web::auth_logout().await;
-                });
+                confirm_destructive(
+                    ui,
+                    "Sign out?",
+                    "You will need a new pairing code to reconnect.",
+                    "Sign Out",
+                    move || {
+                        ui.spawn(async move {
+                            let _ = crate::backend_web::auth_logout().await;
+                        });
+                    },
+                );
             })
             .into_element();
 
@@ -1310,7 +1345,13 @@ pub(crate) fn host_detail_page(ui: Ui, state: MobileState, host_id: String) -> i
                 )
                 .on_press(move |_: &()| state.pop()),
         )
-        .child(mobile_title(title_fn).truncate().flex_1().min_w(px(0.)))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .child(mobile_title(title_fn).truncate().min_w(px(0.))),
+        )
         .child(view().flex_row().items_center().flex_shrink_0().child(
             mobile_header_reconnect_indicator(ui, state, Some(host_id.clone())),
         ));
@@ -1339,8 +1380,8 @@ pub(crate) fn host_detail_page(ui: Ui, state: MobileState, host_id: String) -> i
         scroll().size_full().bg(BACKGROUND).child(
             view()
                 .w_full()
-                .py_4()
-                .pb(px(40.))
+                .pt_4()
+                .pb(move || px(safe_area().bottom.0.max(40.)))
                 .gap_6()
                 .child(dynamic(move || {
                     let Some(host) = host_memo.get() else {
@@ -1879,20 +1920,42 @@ pub(crate) fn diagnostics_sheet_body(ui: Ui, host_id: String) -> impl IntoElemen
                         sheet_key_value_row("Storage", storage_str),
                     ])),
             )
-            .child(
+            .child({
+                let log_copy = log_text.to_owned();
+                let copy_btn = press_target()
+                    .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                    .w(px(44.))
+                    .h(px(44.))
+                    .min_w(px(44.))
+                    .min_h(px(44.))
+                    .rounded(px(8.))
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .active(|s| s.opacity(0.65).scale(0.94))
+                    .accessibility_label(Some(SharedString::from("Copy logs")))
+                    .child(icon_tinted(Icon::Copy, MUTED).w(px(16.)).h(px(16.)))
+                    .on_press(move |_: &()| {
+                        trigger_haptic(Haptic::Selection);
+                        copy_text(ui, log_copy.clone());
+                    })
+                    .into_element();
                 view()
                     .w_full()
-                    .child(section_header("RECENT LOGS", None))
+                    .child(section_header("RECENT LOGS", Some(copy_btn)))
                     .child(
                         surface_block().p_3p5().child(
-                            text(log_text.to_owned())
-                                .text_size(px(MOBILE_CAPTION))
-                                .line_height(px(17.))
-                                .font_family(MONO_FONT)
-                                .text_color(MUTED),
+                            scroll().horizontal().w_full().child(
+                                text(log_text.to_owned())
+                                    .select_text()
+                                    .text_size(px(MOBILE_CAPTION))
+                                    .line_height(px(17.))
+                                    .font_family(MONO_FONT)
+                                    .text_color(MUTED),
+                            ),
                         ),
-                    ),
-            )
+                    )
+            })
             .into_element()
     }))
 }

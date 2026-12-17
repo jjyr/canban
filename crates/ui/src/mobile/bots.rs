@@ -1609,12 +1609,25 @@ pub(crate) fn searchable_model_dropdown(
                     .overflow_hidden()
                     .rounded(px(12.))
                     .bg(INSET)
-                    .p_2()
+                    .px_2()
+                    .pb_2()
                     .gap_1p5()
                     .child(
-                        mobile_field(filter_query, "Filter models…")
+                        nsh_base::input()
+                            .value(move || filter_query.get())
+                            .on_change(move |v: &str| filter_query.set(v.to_owned()))
+                            .placeholder("Filter models…")
                             .w_full()
-                            .min_w(px(0.)),
+                            .min_w(px(0.))
+                            .min_h(px(44.))
+                            .px_2p5()
+                            .py_0()
+                            .bg(CLEAR)
+                            .border_b_1()
+                            .border_color(BORDER)
+                            .text_size(px(MOBILE_BODY))
+                            .text_color(TEXT)
+                            .focus(|s| s.border_color(ACCENT)),
                     )
                     .child(
                         scroll()

@@ -7,7 +7,7 @@ use super::{
         MOBILE_BODY, MOBILE_SUBHEAD, confirm_destructive, empty_state, hairline_divider,
         hairline_list_inset, ios_header_reconnect_item, is_ios, mobile_button, mobile_footnote,
         mobile_header_reconnect_indicator, mobile_inline_button, mobile_segmented_control,
-        mobile_title, section_header, tab_scroll_bottom_pad, trigger_haptic,
+        mobile_title, section_header, trigger_haptic,
     },
 };
 use crate::InFlightMutationKind;
@@ -1185,7 +1185,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     .w_full()
                     .min_w(px(0.))
                     .pt_2()
-                    .pb(px(tab_scroll_bottom_pad()))
+                    .pb(move || px(safe_area().bottom.0.max(40.)))
                     .gap_5()
                     .child(when(
                         move || add_open.get(),

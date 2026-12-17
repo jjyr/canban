@@ -22,6 +22,7 @@ use crate::{
     net::StreamFaultConfig,
     oracle::InvariantOracle,
     scenarios::finalize_digest,
+    web_sim::{SimHttpFault, SimWebHost, SimWebStorage},
     world::{
         FsDurability, PRIMARY_CLIENT, SIM_PORT, SimWorld, SimWorldConfig, StorageFaultKind,
         run_with_world,
@@ -30,11 +31,19 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use canban_pty::PtyBackend as _;
 use canban_types::{
-    EnvEntryMeta, FP_GIT_AFTER_PUSH_BEFORE_BATCH_FINALIZE, FP_GITHUB_AFTER_PR_WRITE_BEFORE_DB,
+    ChatContentPart, ChatMessage, ChatMessageStatus, ChatSenderKind, EnvEntryMeta,
+    FP_GIT_AFTER_PUSH_BEFORE_BATCH_FINALIZE, FP_GITHUB_AFTER_PR_WRITE_BEFORE_DB,
     FP_HERDR_AFTER_SEND_BEFORE_DB, FP_HERDR_AFTER_TERMINAL_RUN_BEFORE_DB,
-    FP_OUTBOX_MID_WRITE_TRUNCATE, FailpointAction, HostConnectionState, HostTransport, SavedHost,
-    SyncAction, SyncItemState, unqualified_entity_id,
+    FP_OUTBOX_MID_WRITE_TRUNCATE, FailpointAction, GLOBAL_PROJECT_ID, HostConnectionState,
+    HostTransport, MAIN_THREAD_ID, MAX_MESSAGES_PER_THREAD, SavedHost, SyncAction, SyncItemState,
+    unqualified_entity_id,
 };
+use canban_ui::web_engine::{
+    WEB_CHAT_CACHE_STORAGE_KEY, WEB_CHAT_OUTBOX_STORAGE_KEY, WEB_DEVICE_PREFS_STORAGE_KEY,
+    WEB_SESSION_PREFS_STORAGE_KEY, WS_CLOSE_SESSION_REVOKED, WS_PING_PROBE_TIMEOUT_MS,
+    WebClientEngine, WebHost as _, restore_project_from_prefs,
+};
+use canban_web::GatewayBackend;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,6 +54,14 @@ use std::time::Duration;
 const SECONDARY_CLIENT: &str = "ui-client-2";
 const NUM_CHAOS_OP_KINDS: usize = 45;
 const RPC_READ_TIMEOUT_MS: u64 = canban_transport::DEFAULT_RPC_READ_TIMEOUT.as_millis() as u64;
+const WEB_CHAOS_THEMES: [&str; 6] = [
+    "canban",
+    "dracula",
+    "nord",
+    "gruvbox",
+    "tokyo-night",
+    "one-dark",
+];
 
 const CHAOS_WORKFLOW_YAML: &str = r#"schema: 12
 id: chaos-flow
@@ -772,6 +789,7 @@ pub struct ChaosStep {
     editor: Option<EditorInteraction>,
     output: Option<(bool, u32)>,
     reply: Option<u32>,
+    web: Option<WebChaosOp>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1015,6 +1033,17 @@ pub enum ChaosOp {
     BotChaos(crate::chaos_bots::BotChaosOp),
 }
 
+/// Deterministic materialized operation for the full-stack WebUI participant in Chaos DST.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WebChaosOp {
+    SwitchProject { project_pick: usize },
+    ThemeConfigure { theme_idx: usize },
+    SendChat { fault_kind: u8, tag: u32 },
+    WsFlapAndStaleClose { zombie_ping: bool },
+    StorageQuotaAndReload { tag: u32 },
+    SessionRevokeAndRepair { use_ws_4401: bool, tag: u32 },
+}
+
 /// Result of deterministic shrinking for a failing Chaos seed.
 #[derive(Clone, Debug)]
 pub struct ShrinkReport {
@@ -1031,6 +1060,7 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
     let profile = ChaosProfile::from_seed(seed);
     let mut rng = StdRng::seed_from_u64(seed ^ 0x517C_C1B7_2722_0A95);
     let mut ui_rng = StdRng::seed_from_u64(seed ^ 0xED17_0A12);
+    let mut web_rng = StdRng::seed_from_u64(seed ^ 0x7EB0_C11E_CAFE_1234);
     let total_weight: u32 = profile.weights.iter().sum::<u32>().max(1);
     let mut ops = Vec::with_capacity(max_ops);
 
@@ -1281,11 +1311,34 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
             .random_bool(0.3)
             .then(|| (ui_rng.random_bool(0.5), ui_rng.random_range(1..=6)));
         let reply = ui_rng.random_bool(0.25).then_some(tag);
+        let web = web_rng
+            .random_bool(0.22)
+            .then(|| match web_rng.random_range(0..6u8) {
+                0 => WebChaosOp::SwitchProject {
+                    project_pick: web_rng.random_range(0..16),
+                },
+                1 => WebChaosOp::ThemeConfigure {
+                    theme_idx: web_rng.random_range(0..WEB_CHAOS_THEMES.len()),
+                },
+                2 => WebChaosOp::SendChat {
+                    fault_kind: web_rng.random_range(0..4),
+                    tag,
+                },
+                3 => WebChaosOp::WsFlapAndStaleClose {
+                    zombie_ping: web_rng.random_bool(0.55),
+                },
+                4 => WebChaosOp::StorageQuotaAndReload { tag },
+                _ => WebChaosOp::SessionRevokeAndRepair {
+                    use_ws_4401: web_rng.random_bool(0.50),
+                    tag,
+                },
+            });
         ops.push(ChaosStep {
             backend: op,
             editor,
             output,
             reply,
+            web,
         });
     }
 
@@ -1903,6 +1956,12 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
             .clone();
         let mut comment_frames = vec![comment_snapshot(&first, &comment_card)];
         let mut typing = vec![Some(0)];
+        let web_server_key: &'static str = if profile.desktop_local {
+            "local-server"
+        } else {
+            "remote-a"
+        };
+        let mut web_client = ChaosWebClient::new(world, web_server_key, seed)?;
         for (step_idx, step) in ops.iter().enumerate() {
             let op = &step.backend;
             if let Some((history, count)) = step.output {
@@ -6285,6 +6344,10 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                 }
             }
 
+            if let Some(ref web_op) = step.web {
+                web_client.execute_op(world, web_op)?;
+            }
+
             // Advance a small virtual tick, observe any real delivery batches, classify real client
             // event batches through `canban_ui`, and check step invariants after EVERY SINGLE OP!
             world.advance(Duration::from_millis(80))?;
@@ -6543,6 +6606,11 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
             );
         }
 
+        // Final strict quiescent convergence check for the full-stack `WebClientEngine` participant
+        // against `AppServer` SQLite (`app.state` snapshot, `chat.messages.list`, preferences,
+        // zero duplicates, and quota/session isolation coverage).
+        web_client.verify_quiescence(world)?;
+
         // Final strict quiescent invariant check (RYW, At-Most-Once, fails on ANY unexpected
         // `SyncItemState::Failed`, divergence on ANY client, SQLite integrity error, post-bounce
         // stuck state, or secret leak!).
@@ -6553,6 +6621,804 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
         let _ = world.sample_remote_transport_wire_stats();
         Ok(finalize_digest(world))
     })
+}
+
+struct ChaosWebClient {
+    server_key: &'static str,
+    seed: u64,
+    server: Arc<canban_app_server::AppServer>,
+    rt: tokio::runtime::Runtime,
+    storage: SimWebStorage,
+    host: SimWebHost,
+    engine: WebClientEngine<SimWebHost>,
+    expected_theme: String,
+    expected_last_project: Option<String>,
+    committed_client_keys: BTreeSet<String>,
+    quota_tested: bool,
+    session_isolation_tested: bool,
+}
+
+impl ChaosWebClient {
+    fn new(world: &mut SimWorld, server_key: &'static str, seed: u64) -> Result<Self> {
+        let server = world
+            .server(server_key)
+            .with_context(|| format!("missing web chaos server {server_key}"))?;
+        let router = canban_web::router(GatewayBackend::InProcess(server.clone()), None);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("build tokio runtime for chaos WebClientEngine")?;
+        let storage = SimWebStorage::new();
+        let host = SimWebHost::new(router, storage.clone(), world.now_ms());
+        let engine = WebClientEngine::new(host.clone());
+        engine.set_chat_send_trigger_turn(Some(false));
+
+        let mut client = Self {
+            server_key,
+            seed,
+            server,
+            rt,
+            storage,
+            host,
+            engine,
+            expected_theme: WEB_CHAOS_THEMES[0].to_owned(),
+            expected_last_project: None,
+            committed_client_keys: BTreeSet::new(),
+            quota_tested: false,
+            session_isolation_tested: false,
+        };
+        client.pair_fresh_session(world, "Sim Chaos Mobile Web")?;
+        Ok(client)
+    }
+
+    fn sync_clock_and_server(&mut self, world: &SimWorld) -> Result<bool> {
+        let Some(cur_srv) = world.server(self.server_key) else {
+            return Ok(false);
+        };
+        let next_now = self.host.now_ms().max(world.now_ms());
+        self.host.set_now_ms(next_now);
+        if !Arc::ptr_eq(&cur_srv, &self.server) {
+            let cookie = self.host.cookie_token();
+            let router = canban_web::router(GatewayBackend::InProcess(cur_srv.clone()), None);
+            let next_host = SimWebHost::new(router, self.storage.clone(), next_now);
+            next_host.set_cookie_token(cookie);
+            next_host.set_online(true);
+            let next_engine = WebClientEngine::new(next_host.clone());
+            next_engine.set_chat_send_trigger_turn(Some(false));
+            self.server = cur_srv;
+            self.host = next_host;
+            self.engine = next_engine;
+            let engine = self.engine.clone();
+            let local = tokio::task::LocalSet::new();
+            let _ = local.block_on(&self.rt, async move { engine.auth_session().await });
+        }
+        Ok(true)
+    }
+
+    fn pair_fresh_session(&mut self, world: &mut SimWorld, label: &str) -> Result<String> {
+        let pair_code = world.server_call(
+            self.server_key,
+            "web.pair.create",
+            json!({ "ttl_secs": 3600 }),
+        )?["code"]
+            .as_str()
+            .context("web.pair.create missing code")?
+            .to_owned();
+        self.host.set_online(true);
+        let engine = self.engine.clone();
+        let label = label.to_owned();
+        let local = tokio::task::LocalSet::new();
+        let status = local
+            .block_on(&self.rt, async move {
+                engine.auth_pair(&pair_code, &label).await
+            })
+            .map_err(|e| anyhow::anyhow!("chaos web auth_pair failed: {e}"))?;
+        ensure!(
+            status.authenticated && status.session_id.is_some(),
+            "chaos web auth_pair returned unauthenticated status: {status:?}"
+        );
+        Ok(status.session_id.unwrap())
+    }
+
+    fn ensure_authenticated(&mut self, world: &mut SimWorld) -> Result<()> {
+        if !self.engine.is_authenticated() {
+            self.pair_fresh_session(world, "Sim Chaos Re-pair")?;
+            self.expected_last_project = None;
+        }
+        Ok(())
+    }
+
+    fn reload_client(&mut self) {
+        let reloaded = self.host.reload_web_client();
+        reloaded.set_chat_send_trigger_turn(Some(false));
+        self.host = reloaded.host().clone();
+        self.engine = reloaded;
+    }
+
+    fn advance_host_to_wakeup(&self) {
+        if let Some(wakeup) = self.engine.next_outbox_wakeup_ms() {
+            let target = wakeup.max(self.host.now_ms()).saturating_add(1);
+            self.host.set_now_ms(target);
+        }
+    }
+
+    fn execute_op(&mut self, world: &mut SimWorld, op: &WebChaosOp) -> Result<()> {
+        if !self.sync_clock_and_server(world)? {
+            return Ok(());
+        }
+        self.storage.set_byte_quota(None);
+        self.host.set_online(true);
+        self.ensure_authenticated(world)?;
+
+        match op {
+            WebChaosOp::SwitchProject { project_pick } => {
+                let snap = self.server.snapshot()?;
+                let mut candidates: Vec<String> =
+                    snap.projects.iter().map(|p| p.id.clone()).collect();
+                candidates.push(GLOBAL_PROJECT_ID.to_owned());
+                candidates.sort();
+                candidates.dedup();
+                let target_pid = candidates[*project_pick % candidates.len()].clone();
+
+                let rpc_before = self.host.rpc_call_count("utilities.configure");
+                let engine = self.engine.clone();
+                let pid_req = target_pid.clone();
+                let local = tokio::task::LocalSet::new();
+                let configured = local
+                    .block_on(&self.rt, async move {
+                        engine
+                            .call_routed("utilities.configure", json!({ "last_project": pid_req }))
+                            .await
+                    })
+                    .map_err(|e| anyhow::anyhow!("chaos web switch project failed: {e}"))?;
+                ensure!(
+                    configured["preferences"]["last_project"].as_str() == Some(target_pid.as_str()),
+                    "chaos web utilities.configure did not persist last_project={target_pid}: {configured}"
+                );
+                ensure!(
+                    self.host.rpc_call_count("utilities.configure") == rpc_before,
+                    "chaos web utilities.configure must remain device/session local and never hit /api/rpc"
+                );
+                ensure!(
+                    self.storage
+                        .get_raw(WEB_SESSION_PREFS_STORAGE_KEY)
+                        .is_some_and(|raw| raw.contains(&target_pid)),
+                    "chaos web SimWebStorage missing persisted last_project={target_pid}"
+                );
+                self.expected_last_project = Some(target_pid.clone());
+
+                // Reload client and verify `last_project` + `theme` restore cleanly from SimWebStorage.
+                self.reload_client();
+                let reloaded = self.engine.clone();
+                let projects_for_restore = snap.projects.clone();
+                let (auth_status, state_val) = local
+                    .block_on(&self.rt, async move {
+                        let s = reloaded.auth_session().await?;
+                        let v = reloaded.call_routed("utilities.state", json!({})).await?;
+                        Ok::<_, canban_ui::web_engine::WebRpcError>((s, v))
+                    })
+                    .map_err(|e| anyhow::anyhow!("chaos web reload after switch project: {e}"))?;
+                ensure!(
+                    auth_status.authenticated,
+                    "reloaded chaos web client lost session after project switch"
+                );
+                ensure!(
+                    state_val["preferences"]["last_project"].as_str() == Some(target_pid.as_str())
+                        && state_val["preferences"]["theme"].as_str()
+                            == Some(self.expected_theme.as_str()),
+                    "reloaded chaos web prefs mismatch (expected project={target_pid}, theme={}): {state_val}",
+                    self.expected_theme
+                );
+                if target_pid != GLOBAL_PROJECT_ID {
+                    let restored = restore_project_from_prefs(&projects_for_restore, &state_val);
+                    ensure!(
+                        restored.as_deref() == Some(target_pid.as_str()),
+                        "restore_project_from_prefs returned {restored:?}, expected {target_pid}"
+                    );
+                }
+                world.hit("chaos.web.switch_project_reload");
+            }
+            WebChaosOp::ThemeConfigure { theme_idx } => {
+                let mut idx = *theme_idx % WEB_CHAOS_THEMES.len();
+                if WEB_CHAOS_THEMES[idx] == self.expected_theme {
+                    idx = (idx + 1) % WEB_CHAOS_THEMES.len();
+                }
+                let theme = WEB_CHAOS_THEMES[idx];
+                let host_state_before =
+                    world.server_call(self.server_key, "utilities.state", json!({}))?;
+                let rpc_before = self.host.rpc_call_count("utilities.configure");
+                let engine = self.engine.clone();
+                let local = tokio::task::LocalSet::new();
+                let configured = local
+                    .block_on(&self.rt, async move {
+                        engine
+                            .call_routed("utilities.configure", json!({ "theme": theme }))
+                            .await
+                    })
+                    .map_err(|e| anyhow::anyhow!("chaos web theme configure failed: {e}"))?;
+                ensure!(
+                    configured["preferences"]["theme"].as_str() == Some(theme),
+                    "chaos web theme configure mismatch: {configured}"
+                );
+                ensure!(
+                    self.host.rpc_call_count("utilities.configure") == rpc_before,
+                    "chaos web theme configure hit /api/rpc"
+                );
+                let host_state_after =
+                    world.server_call(self.server_key, "utilities.state", json!({}))?;
+                ensure!(
+                    host_state_before["preferences"] == host_state_after["preferences"],
+                    "chaos web utilities.configure mutated host desktop.json! before={host_state_before} after={host_state_after}"
+                );
+                ensure!(
+                    self.storage
+                        .get_raw(WEB_DEVICE_PREFS_STORAGE_KEY)
+                        .is_some_and(|raw| raw.contains(theme)),
+                    "chaos web device theme missing from SimWebStorage"
+                );
+                self.expected_theme = theme.to_owned();
+                world.hit("chaos.web.theme_device_local");
+            }
+            WebChaosOp::SendChat { fault_kind, tag } => {
+                let content = format!("Chaos web chat seed={} tag={tag}", self.seed);
+                let engine = self.engine.clone();
+                let host = self.host.clone();
+                let storage = self.storage.clone();
+                let local = tokio::task::LocalSet::new();
+                let key = match fault_kind % 4 {
+                    0 => local.block_on(&self.rt, async move {
+                        let k = engine
+                            .enqueue_chat_send(MAIN_THREAD_ID.to_owned(), content, false)
+                            .await;
+                        let (acked, _, _) = engine.flush_outbox_once().await;
+                        ensure!(
+                            acked >= 1 && engine.outbox_len() == 0,
+                            "clean online WebSendChat failed to flush (acked={acked}, rem={})",
+                            engine.outbox_len()
+                        );
+                        Ok::<_, anyhow::Error>(k)
+                    })?,
+                    1 => local.block_on(&self.rt, async move {
+                        host.set_online(false);
+                        let k = engine
+                            .enqueue_chat_send(MAIN_THREAD_ID.to_owned(), content, false)
+                            .await;
+                        ensure!(
+                            storage.get_raw(WEB_CHAT_OUTBOX_STORAGE_KEY).is_some()
+                                && engine.outbox_len() >= 1,
+                            "offline WebSendChat did not persist outbox item"
+                        );
+                        host.set_online(true);
+                        let (acked, _, _) = engine.flush_outbox_once().await;
+                        ensure!(
+                            acked >= 1 && engine.outbox_len() == 0,
+                            "offline->online WebSendChat failed to drain (acked={acked}, rem={})",
+                            engine.outbox_len()
+                        );
+                        Ok::<_, anyhow::Error>(k)
+                    })?,
+                    2 => {
+                        let k = local.block_on(&self.rt, async {
+                            host.queue_fault(
+                                "chat.send",
+                                SimHttpFault::SyntheticStatus(503, "simulated 503".into()),
+                            );
+                            let k = engine
+                                .enqueue_chat_send(MAIN_THREAD_ID.to_owned(), content, false)
+                                .await;
+                            let (acked1, _, _) = engine.flush_outbox_once().await;
+                            ensure!(
+                                acked1 == 0 && engine.outbox_len() >= 1,
+                                "503 WebSendChat must stay queued in outbox"
+                            );
+                            Ok::<_, anyhow::Error>(k)
+                        })?;
+                        self.advance_host_to_wakeup();
+                        let engine_retry = self.engine.clone();
+                        local.block_on(&self.rt, async move {
+                            let (acked2, _, _) = engine_retry.flush_outbox_once().await;
+                            ensure!(
+                                acked2 >= 1 && engine_retry.outbox_len() == 0,
+                                "503 retry WebSendChat failed to drain (acked={acked2}, rem={})",
+                                engine_retry.outbox_len()
+                            );
+                            Ok::<_, anyhow::Error>(())
+                        })?;
+                        k
+                    }
+                    _ => {
+                        let k = local.block_on(&self.rt, async {
+                            host.queue_fault("chat.send", SimHttpFault::DropAckAfterServerCommit);
+                            let k = engine
+                                .enqueue_chat_send(MAIN_THREAD_ID.to_owned(), content, false)
+                                .await;
+                            let (acked1, _, _) = engine.flush_outbox_once().await;
+                            ensure!(
+                                acked1 == 0 && engine.outbox_len() >= 1,
+                                "DropAckAfterServerCommit must leave outbox item queued for idempotent retry"
+                            );
+                            Ok::<_, anyhow::Error>(k)
+                        })?;
+                        self.advance_host_to_wakeup();
+                        let engine_retry = self.engine.clone();
+                        local.block_on(&self.rt, async move {
+                            let (acked2, _, _) = engine_retry.flush_outbox_once().await;
+                            ensure!(
+                                acked2 >= 1 && engine_retry.outbox_len() == 0,
+                                "DropAckAfterServerCommit idempotent retry failed to converge (acked={acked2}, rem={})",
+                                engine_retry.outbox_len()
+                            );
+                            Ok::<_, anyhow::Error>(())
+                        })?;
+                        k
+                    }
+                };
+                self.committed_client_keys.insert(key);
+                world.hit("chaos.web.send_chat_outbox");
+            }
+            WebChaosOp::WsFlapAndStaleClose { zombie_ping } => {
+                let engine = self.engine.clone();
+                let host = self.host.clone();
+                let local = tokio::task::LocalSet::new();
+                local.block_on(&self.rt, async move {
+                    let _ = engine.disconnect_ws();
+                    let _ = engine.connect_ws();
+                    let gen1 = engine.active_socket_gen();
+                    let _ = engine.on_ws_open(gen1);
+                    ensure!(
+                        engine.ws_is_connected(),
+                        "expected WS connected after open(gen1)"
+                    );
+
+                    // Transient error on `gen1` + reconnect advances socket generation to `gen2`,
+                    // then late stale `onclose(gen1, 1006)` and `onclose(gen1, 4401)` MUST be ignored!
+                    let _ = engine.on_ws_error(gen1);
+                    host.advance_ms(600);
+                    let _ = engine.reconnect_now();
+                    let gen2 = engine.active_socket_gen();
+                    ensure!(gen2 > gen1, "reconnect_now must advance socket gen");
+                    let _ = engine.on_ws_open(gen2);
+                    let stale_close = engine.on_ws_closed(gen1, Some(1006)).await;
+                    let stale_4401 = engine
+                        .on_ws_closed(gen1, Some(WS_CLOSE_SESSION_REVOKED))
+                        .await;
+                    ensure!(
+                        stale_close.is_empty()
+                            && stale_4401.is_empty()
+                            && engine.active_socket_gen() == gen2
+                            && engine.ws_is_connected()
+                            && engine.is_authenticated(),
+                        "stale WS close(gen={gen1}) corrupted active WS gen={gen2}"
+                    );
+
+                    if *zombie_ping {
+                        // Foreground resume sends ping probe; silence past `WS_PING_PROBE_TIMEOUT_MS`
+                        // must tear down zombie socket and schedule reconnect.
+                        let _ = engine.on_foreground();
+                        let probe_gen = engine
+                            .pending_ping_probe_gen()
+                            .context("on_foreground must arm a ping probe when WS is connected")?;
+                        host.advance_ms(WS_PING_PROBE_TIMEOUT_MS + 50);
+                        let _ = engine.on_ws_ping_timeout(probe_gen);
+                        ensure!(
+                            !engine.ws_is_connected(),
+                            "zombie ping timeout must close stale WS connection"
+                        );
+                        let _ = engine.reconnect_now();
+                        let gen3 = engine.active_socket_gen();
+                        let _ = engine.on_ws_open(gen3);
+                        ensure!(
+                            engine.ws_is_connected() && gen3 > gen2,
+                            "WS failed to recover after zombie ping timeout"
+                        );
+                    }
+                    Ok::<_, anyhow::Error>(())
+                })?;
+                world.hit("chaos.web.ws_flap_and_stale_close");
+            }
+            WebChaosOp::StorageQuotaAndReload { tag } => {
+                // Ensure both device (`theme`) and session (`last_project`) prefs exist in storage
+                // so we prove both survive `QuotaExceededError` eviction of `chat_cache`!
+                let target_proj = self
+                    .expected_last_project
+                    .clone()
+                    .unwrap_or_else(|| GLOBAL_PROJECT_ID.to_owned());
+                let cur_theme = if self.storage.get_raw(WEB_DEVICE_PREFS_STORAGE_KEY).is_none()
+                    && self.expected_theme == WEB_CHAOS_THEMES[0]
+                {
+                    WEB_CHAOS_THEMES[1].to_owned()
+                } else {
+                    self.expected_theme.clone()
+                };
+                if self.expected_last_project.is_none()
+                    || self.storage.get_raw(WEB_DEVICE_PREFS_STORAGE_KEY).is_none()
+                    || self
+                        .storage
+                        .get_raw(WEB_SESSION_PREFS_STORAGE_KEY)
+                        .is_none()
+                {
+                    let engine = self.engine.clone();
+                    let local = tokio::task::LocalSet::new();
+                    let proj_req = target_proj.clone();
+                    let theme_req = cur_theme.clone();
+                    let _ = local
+                        .block_on(&self.rt, async move {
+                            engine
+                                .call_routed(
+                                    "utilities.configure",
+                                    json!({ "theme": theme_req, "last_project": proj_req }),
+                                )
+                                .await
+                        })
+                        .map_err(|e| anyhow::anyhow!("seed prefs for quota op: {e}"))?;
+                    self.expected_theme = cur_theme;
+                    self.expected_last_project = Some(target_proj);
+                }
+
+                // Populate a large (>20KB) `chat_cache` entry so a tight byte quota forces priority
+                // eviction of `chat_cache` while keeping `outbox` and `prefs` intact!
+                let now_ms = self.host.now_ms();
+                let bloated_msg = ChatMessage {
+                    id: format!("sim-quota-pad-{}-{tag}", self.seed),
+                    thread_id: MAIN_THREAD_ID.to_owned(),
+                    sequence: 1,
+                    client_request_key: None,
+                    sender_kind: ChatSenderKind::User,
+                    sender_id: "user".to_owned(),
+                    profile_id: None,
+                    external_sender: None,
+                    parts: vec![ChatContentPart::Text {
+                        text: "Q".repeat(24_000),
+                    }],
+                    status: ChatMessageStatus::Completed,
+                    created_at: now_ms,
+                    updated_at: now_ms,
+                };
+                let engine = self.engine.clone();
+                let local = tokio::task::LocalSet::new();
+                local.block_on(&self.rt, async move {
+                    engine
+                        .store_chat_full_page(MAIN_THREAD_ID, vec![bloated_msg])
+                        .await;
+                });
+                let cache_bytes = self
+                    .storage
+                    .get_raw(WEB_CHAT_CACHE_STORAGE_KEY)
+                    .map(|s| s.len())
+                    .unwrap_or(0);
+                ensure!(
+                    cache_bytes > 20_000,
+                    "expected >20KB chat_cache before QuotaExceeded op, got {cache_bytes}B"
+                );
+
+                let quota_before = self.storage.quota_exceeded_count();
+                self.storage.set_byte_quota(Some(cache_bytes));
+                self.host.set_online(false);
+                let seed = self.seed;
+                let engine_q = self.engine.clone();
+                let q_key = local.block_on(&self.rt, async move {
+                    engine_q
+                        .enqueue_chat_send(
+                            MAIN_THREAD_ID.to_owned(),
+                            format!("Chaos quota survivor seed={seed} tag={tag}"),
+                            false,
+                        )
+                        .await
+                });
+                ensure!(
+                    self.storage.quota_exceeded_count() > quota_before,
+                    "QuotaExceededError did not fire during chaos WebStorageQuotaAndReload"
+                );
+                ensure!(
+                    self.storage.get_raw(WEB_CHAT_CACHE_STORAGE_KEY).is_none(),
+                    "QuotaExceededError must evict chat_cache first"
+                );
+                ensure!(
+                    self.storage.get_raw(WEB_CHAT_OUTBOX_STORAGE_KEY).is_some()
+                        && self.storage.get_raw(WEB_DEVICE_PREFS_STORAGE_KEY).is_some()
+                        && self
+                            .storage
+                            .get_raw(WEB_SESSION_PREFS_STORAGE_KEY)
+                            .is_some(),
+                    "outbox and prefs MUST survive QuotaExceeded eviction"
+                );
+
+                // Release quota, bring network back online, reload browser client, flush outbox, and verify SQLite convergence!
+                self.storage.set_byte_quota(None);
+                self.host.set_online(true);
+                self.reload_client();
+                let _ = self.engine.on_network_change(true);
+                let after = self.engine.clone();
+                let exp_theme = self.expected_theme.clone();
+                let exp_proj = self.expected_last_project.clone();
+                let q_key_check = q_key.clone();
+                local.block_on(&self.rt, async move {
+                    let s = after
+                        .auth_session()
+                        .await
+                        .map_err(|e| anyhow::anyhow!("post-quota auth_session: {e}"))?;
+                    ensure!(s.authenticated, "session lost after quota + reload");
+                    let prefs = after
+                        .call_routed("utilities.state", json!({}))
+                        .await
+                        .map_err(|e| anyhow::anyhow!("post-quota utilities.state: {e}"))?;
+                    ensure!(
+                        prefs["preferences"]["theme"].as_str() == Some(exp_theme.as_str())
+                            && prefs["preferences"]["last_project"].as_str() == exp_proj.as_deref(),
+                        "prefs did not survive QuotaExceeded + reload: {prefs}"
+                    );
+                    ensure!(
+                        after.outbox_len() >= 1,
+                        "outbox message vanished after QuotaExceeded + reload"
+                    );
+                    let (acked, _, _) = after.flush_outbox_once().await;
+                    ensure!(
+                        acked >= 1 && after.outbox_len() == 0,
+                        "post-quota outbox failed to flush (acked={acked}, rem={})",
+                        after.outbox_len()
+                    );
+                    after.clear_snapshot_hash();
+                    let snap = after
+                        .merged_snapshot_if_changed()
+                        .await
+                        .map_err(|e| anyhow::anyhow!("post-quota app.state: {e}"))?
+                        .context("post-quota snapshot")?;
+                    let main_seq = snap
+                        .chat_threads
+                        .iter()
+                        .find(|t| t.id == MAIN_THREAD_ID)
+                        .map(|t| t.last_sequence)
+                        .unwrap_or(0);
+                    let synced = after
+                        .sync_chat_thread(MAIN_THREAD_ID, main_seq, false, false)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("post-quota sync_chat_thread: {e}"))?;
+                    ensure!(
+                        synced
+                            .iter()
+                            .any(|m| m.client_request_key.as_deref() == Some(q_key_check.as_str())),
+                        "quota-surviving message missing after reload sync"
+                    );
+                    Ok::<_, anyhow::Error>(())
+                })?;
+                self.committed_client_keys.insert(q_key);
+                self.quota_tested = true;
+                world.hit("chaos.web.storage_quota_and_reload");
+            }
+            WebChaosOp::SessionRevokeAndRepair { use_ws_4401, tag } => {
+                // Populate device `theme` + session `last_project` + offline outbox + chat_cache before revoking.
+                let engine = self.engine.clone();
+                let host = self.host.clone();
+                let local = tokio::task::LocalSet::new();
+                let seed = self.seed;
+                let tag_val = *tag;
+                let cur_theme = if self.storage.get_raw(WEB_DEVICE_PREFS_STORAGE_KEY).is_none()
+                    && self.expected_theme == WEB_CHAOS_THEMES[0]
+                {
+                    WEB_CHAOS_THEMES[1].to_owned()
+                } else {
+                    self.expected_theme.clone()
+                };
+                let theme_req = cur_theme.clone();
+                let cur_sid = engine.session_id();
+                local.block_on(&self.rt, async move {
+                    let _ = engine
+                        .call_routed(
+                            "utilities.configure",
+                            json!({ "theme": theme_req, "last_project": GLOBAL_PROJECT_ID }),
+                        )
+                        .await
+                        .map_err(|e| anyhow::anyhow!("seed prefs pre-revoke: {e}"))?;
+                    let _ = engine
+                        .sync_chat_thread(MAIN_THREAD_ID, 0, true, false)
+                        .await;
+                    host.set_online(false);
+                    let _ = engine
+                        .enqueue_chat_send(
+                            MAIN_THREAD_ID.to_owned(),
+                            format!("Pre-revoke unsent msg seed={seed} tag={tag_val}"),
+                            false,
+                        )
+                        .await;
+                    Ok::<_, anyhow::Error>(())
+                })?;
+                self.expected_theme = cur_theme;
+
+                if *use_ws_4401 || cur_sid.is_none() {
+                    let engine_ws = self.engine.clone();
+                    local.block_on(&self.rt, async move {
+                        let _ = engine_ws.connect_ws();
+                        let g = engine_ws.active_socket_gen();
+                        let _ = engine_ws.on_ws_open(g);
+                        let _ = engine_ws
+                            .on_ws_closed(g, Some(WS_CLOSE_SESSION_REVOKED))
+                            .await;
+                    });
+                } else if let Some(sid) = cur_sid {
+                    let _ = world.server_call(
+                        self.server_key,
+                        "web.session.revoke",
+                        json!({ "id": sid }),
+                    )?;
+                    self.host.set_online(true);
+                    let engine_http = self.engine.clone();
+                    local.block_on(&self.rt, async move {
+                        let res = engine_http.call_routed("app.state", json!({})).await;
+                        ensure!(
+                            res.is_err(),
+                            "revoked web session must fail HTTP RPC with 401"
+                        );
+                        Ok::<_, anyhow::Error>(())
+                    })?;
+                }
+
+                ensure!(
+                    !self.engine.is_authenticated()
+                        && self.engine.outbox_len() == 0
+                        && self.storage.get_raw(WEB_CHAT_OUTBOX_STORAGE_KEY).is_none()
+                        && self.storage.get_raw(WEB_CHAT_CACHE_STORAGE_KEY).is_none()
+                        && self
+                            .storage
+                            .get_raw(WEB_SESSION_PREFS_STORAGE_KEY)
+                            .is_none()
+                        && self.storage.get_raw(WEB_DEVICE_PREFS_STORAGE_KEY).is_some(),
+                    "session revoke (401/4401) must clear chat_cache/outbox/last_project while keeping device theme!"
+                );
+                let engine_check = self.engine.clone();
+                let state_after = local
+                    .block_on(&self.rt, async move {
+                        engine_check.call_routed("utilities.state", json!({})).await
+                    })
+                    .map_err(|e| anyhow::anyhow!("utilities.state after revoke: {e}"))?;
+                ensure!(
+                    state_after["preferences"]["theme"].as_str()
+                        == Some(self.expected_theme.as_str())
+                        && state_after["preferences"]["last_project"].is_null(),
+                    "post-revoke utilities.state mismatch (expected theme={}, last_project=null): {state_after}",
+                    self.expected_theme
+                );
+                self.expected_last_project = None;
+
+                // Re-pair cleanly so subsequent chaos steps & quiescence run authenticated.
+                self.pair_fresh_session(world, "Sim Chaos Post-Revoke")?;
+                self.session_isolation_tested = true;
+                world.hit("chaos.web.session_revoke_and_repair");
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_quiescence(&mut self, world: &mut SimWorld) -> Result<()> {
+        ensure!(
+            self.sync_clock_and_server(world)?,
+            "web chaos server `{}` unavailable at quiescence",
+            self.server_key
+        );
+        self.storage.set_byte_quota(None);
+        self.host.set_online(true);
+        self.ensure_authenticated(world)?;
+
+        // Drain any remaining outbox items cleanly.
+        self.advance_host_to_wakeup();
+        let engine = self.engine.clone();
+        let local = tokio::task::LocalSet::new();
+        let (web_snap, cached_msgs, db_msgs, prefs_state) =
+            local.block_on(&self.rt, async move {
+                let _ = engine.flush_outbox_once().await;
+                ensure!(
+                    engine.outbox_len() == 0,
+                    "chaos web outbox non-empty at quiescence: {}",
+                    engine.outbox_len()
+                );
+                engine.clear_snapshot_hash();
+                let web_snap = engine
+                    .merged_snapshot_if_changed()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("quiescence web app.state: {e}"))?
+                    .context("quiescence web snapshot missing")?;
+                let main_seq = web_snap
+                    .chat_threads
+                    .iter()
+                    .find(|t| t.id == MAIN_THREAD_ID)
+                    .map(|t| t.last_sequence)
+                    .unwrap_or(0);
+                let cached_msgs = engine
+                    .sync_chat_thread(MAIN_THREAD_ID, main_seq, false, false)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("quiescence sync_chat_thread: {e}"))?;
+                let db_raw = engine
+                    .call_routed(
+                        "chat.messages.list",
+                        json!({ "thread_id": MAIN_THREAD_ID, "limit": MAX_MESSAGES_PER_THREAD }),
+                    )
+                    .await
+                    .map_err(|e| anyhow::anyhow!("quiescence chat.messages.list: {e}"))?;
+                let db_msgs: Vec<ChatMessage> = serde_json::from_value(db_raw["messages"].clone())
+                    .context("deserialize quiescence db chat messages")?;
+                let prefs_state = engine
+                    .call_routed("utilities.state", json!({}))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("quiescence utilities.state: {e}"))?;
+                Ok::<_, anyhow::Error>((web_snap, cached_msgs, db_msgs, prefs_state))
+            })?;
+
+        // 1. Strict snapshot convergence between `WebClientEngine` and `AppServer` SQLite.
+        let srv_snap = self.server.snapshot()?;
+        let srv_projects: BTreeSet<&str> =
+            srv_snap.projects.iter().map(|p| p.id.as_str()).collect();
+        let web_projects: BTreeSet<&str> =
+            web_snap.projects.iter().map(|p| p.id.as_str()).collect();
+        ensure!(
+            srv_projects == web_projects,
+            "chaos web active projects diverged from AppServer SQLite (srv={srv_projects:?}, web={web_projects:?})"
+        );
+        let srv_cards: BTreeMap<&str, u64> = srv_snap
+            .cards
+            .iter()
+            .filter(|c| c.active())
+            .map(|c| (c.id.as_str(), c.revision))
+            .collect();
+        let web_cards: BTreeMap<&str, u64> = web_snap
+            .cards
+            .iter()
+            .filter(|c| c.active())
+            .map(|c| (c.id.as_str(), c.revision))
+            .collect();
+        ensure!(
+            srv_cards == web_cards,
+            "chaos web active cards/revisions diverged from AppServer SQLite (srv_len={}, web_len={})",
+            srv_cards.len(),
+            web_cards.len()
+        );
+
+        // 2. Strict chat cache <-> SQLite convergence + zero duplicate client_request_keys.
+        let cached_ids: Vec<(String, u64)> = cached_msgs
+            .iter()
+            .map(|m| (m.id.clone(), m.sequence))
+            .collect();
+        let db_ids: Vec<(String, u64)> =
+            db_msgs.iter().map(|m| (m.id.clone(), m.sequence)).collect();
+        ensure!(
+            cached_ids == db_ids,
+            "chaos WebClientEngine chat cache diverged from AppServer SQLite (cached={}, db={})",
+            cached_ids.len(),
+            db_ids.len()
+        );
+        let mut seen_keys = BTreeSet::new();
+        for msg in &db_msgs {
+            if let Some(ref k) = msg.client_request_key {
+                ensure!(
+                    seen_keys.insert(k.clone()),
+                    "duplicate client_request_key `{k}` found in AppServer SQLite!"
+                );
+            }
+        }
+        // Check all committed keys within the retained tail window are present in SQLite.
+        if db_msgs.len() < MAX_MESSAGES_PER_THREAD {
+            for k in &self.committed_client_keys {
+                ensure!(
+                    seen_keys.contains(k),
+                    "committed chaos web chat message key `{k}` missing from AppServer SQLite!"
+                );
+            }
+        }
+
+        // 3. Strict device/session preference consistency.
+        ensure!(
+            prefs_state["preferences"]["theme"].as_str() == Some(self.expected_theme.as_str())
+                && prefs_state["preferences"]["last_project"].as_str()
+                    == self.expected_last_project.as_deref(),
+            "quiescence web preferences diverged (expected theme={}, last_project={:?}): {prefs_state}",
+            self.expected_theme,
+            self.expected_last_project
+        );
+
+        world.hit("chaos.web.engine_full_stack_sync_converged");
+        if self.quota_tested && self.session_isolation_tested {
+            world.hit("chaos.web.storage_quota_and_session_isolation");
+        }
+        Ok(())
+    }
 }
 
 fn archived_edit_race(world: &SimWorld, item: &canban_types::SyncItemView) -> bool {

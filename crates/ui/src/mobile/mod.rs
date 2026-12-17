@@ -160,9 +160,28 @@ impl MobileSheet {
     }
 }
 
+/// Layout mode for the mobile shell (switches between native/Gallery layout and
+/// Mobile Web retained tab layers + safe-area insets for `wasm32` and native DST).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MobileLayoutMode {
+    NativeOrGallery,
+    MobileWeb,
+}
+
+impl Default for MobileLayoutMode {
+    fn default() -> Self {
+        if cfg!(target_arch = "wasm32") {
+            Self::MobileWeb
+        } else {
+            Self::NativeOrGallery
+        }
+    }
+}
+
 /// Reactive state for the mobile shell (also constructed directly by Gallery mobile scenes).
 #[derive(Clone, Copy)]
 pub struct MobileState {
+    pub layout_mode: Signal<MobileLayoutMode>,
     pub tab: Signal<MobileTab>,
     /// Active tab's pushed routes (synchronized with `tab_stacks[tab.index()]`).
     pub stack: Signal<Vec<MobileRoute>>,
@@ -170,6 +189,7 @@ pub struct MobileState {
     pub tab_stacks: Signal<[Vec<MobileRoute>; 3]>,
     pub sheet: Signal<Option<MobileSheet>>,
     pub board_stage: Signal<String>,
+    pub recent_created_stage: Signal<Option<String>>,
     pub terminal_fullscreen: Signal<bool>,
     pub pairing_uri_input: Signal<String>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -192,11 +212,13 @@ impl Default for MobileState {
 impl MobileState {
     pub fn new() -> Self {
         Self {
+            layout_mode: signal(MobileLayoutMode::default()),
             tab: signal(MobileTab::Chats),
             stack: signal(Vec::new()),
             tab_stacks: signal([Vec::new(), Vec::new(), Vec::new()]),
             sheet: signal(None),
             board_stage: signal(String::new()),
+            recent_created_stage: signal(None),
             terminal_fullscreen: signal(false),
             pairing_uri_input: signal(String::new()),
             #[cfg(not(target_arch = "wasm32"))]
@@ -209,6 +231,41 @@ impl MobileState {
             joining_host_addrs: signal(BTreeSet::new()),
             force_onboarding: signal(false),
         }
+    }
+
+    pub fn set_web_layout_preview(self, enabled: bool) {
+        self.layout_mode.set(if enabled {
+            MobileLayoutMode::MobileWeb
+        } else {
+            MobileLayoutMode::NativeOrGallery
+        });
+    }
+
+    pub fn is_web_layout(self) -> bool {
+        cfg!(target_arch = "wasm32") || self.layout_mode.get() == MobileLayoutMode::MobileWeb
+    }
+
+    pub fn is_web_layout_untracked(self) -> bool {
+        cfg!(target_arch = "wasm32")
+            || self.layout_mode.get_untracked() == MobileLayoutMode::MobileWeb
+    }
+
+    pub(crate) fn back_label(self) -> &'static str {
+        self.stack.with(|routes| {
+            if routes.len() >= 2 {
+                match &routes[routes.len() - 2] {
+                    MobileRoute::Chat { .. } => "Chat",
+                    MobileRoute::Card { .. } => "Card",
+                    MobileRoute::Terminal { .. } => "Shell",
+                    MobileRoute::HostDetail { .. } => "Host",
+                    MobileRoute::Schedules => "Schedules",
+                    MobileRoute::Channels => "Channels",
+                    MobileRoute::Swarm { .. } => "Swarm",
+                }
+            } else {
+                root_back_title(self.tab.get())
+            }
+        })
     }
 
     pub fn select_tab(self, next: MobileTab) {
@@ -371,13 +428,18 @@ impl MobileState {
             return;
         }
         if let Some(card_id) = target.card_id {
-            if let Some(project_id) = ui.snapshot.with_untracked(|s| {
+            if let Some((project_id, stage)) = ui.snapshot.with_untracked(|s| {
                 s.cards
                     .iter()
                     .find(|c| c.id == card_id)
-                    .map(|c| c.project_id.clone())
+                    .map(|c| (c.project_id.clone(), c.stage.clone()))
             }) {
-                ui.project.set(project_id);
+                batch(move || {
+                    ui.project.set(project_id);
+                    if !stage.is_empty() {
+                        self.board_stage.set(stage);
+                    }
+                });
             }
             self.open_tab_route(
                 MobileTab::Board,
@@ -992,7 +1054,6 @@ fn ios_retained_tab_stack(
         .child(stack.size_full())
 }
 
-#[cfg(target_arch = "wasm32")]
 fn retained_web_tab_layer(ui: Ui, state: MobileState, tab: MobileTab) -> View {
     let mounted = signal(state.tab.get_untracked() == tab);
     effect(move || {
@@ -1005,7 +1066,7 @@ fn retained_web_tab_layer(ui: Ui, state: MobileState, tab: MobileTab) -> View {
         .top_0()
         .left_0()
         .right_0()
-        .bottom(px(58.))
+        .bottom(move || px(chrome::web_tab_layer_bottom_inset()))
         .flex_col()
         .min_h(px(0.))
         .style_when(move || state.tab.get() != tab, |s| s.hidden())
@@ -1017,6 +1078,12 @@ fn retained_web_tab_layer(ui: Ui, state: MobileState, tab: MobileTab) -> View {
 
 /// Reusable production mobile shell rendered by [`CanbanMobile`] and Gallery phone scenes.
 pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
+    ui.set_mobile_shell(true);
+    crate::links::set_mobile_card_opener(ui, move |cid| {
+        state.push_card(cid, CardSegment::Conversation);
+    });
+    chrome::install_web_keyboard_bridge();
+    let is_web_layout = state.is_web_layout_untracked();
     #[cfg(not(target_arch = "wasm32"))]
     let show_onboarding = computed(move || {
         state.force_onboarding.get()
@@ -1043,6 +1110,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         state.tab,
         move || chats::badge_count(ui),
         move || has_pushed_routes.get(),
+        is_web_layout,
         move |next| state.select_tab(next),
     );
 
@@ -1071,23 +1139,24 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             ))
             .child(tab_bar_el)
     } else {
-        #[cfg(target_arch = "wasm32")]
-        let root_body = view()
-            .size_full()
-            .relative()
-            .flex_col()
-            .min_h(px(0.))
-            .child(retained_web_tab_layer(ui, state, MobileTab::Chats))
-            .child(retained_web_tab_layer(ui, state, MobileTab::Board))
-            .child(retained_web_tab_layer(ui, state, MobileTab::Settings));
-        #[cfg(not(target_arch = "wasm32"))]
-        let root_body = view()
-            .size_full()
-            .flex_col()
-            .min_h(px(0.))
-            .child(dynamic(move || {
-                tab_root_content(ui, state, state.tab.get())
-            }));
+        let root_body = if is_web_layout {
+            view()
+                .size_full()
+                .relative()
+                .flex_col()
+                .min_h(px(0.))
+                .child(retained_web_tab_layer(ui, state, MobileTab::Chats))
+                .child(retained_web_tab_layer(ui, state, MobileTab::Board))
+                .child(retained_web_tab_layer(ui, state, MobileTab::Settings))
+        } else {
+            view()
+                .size_full()
+                .flex_col()
+                .min_h(px(0.))
+                .child(dynamic(move || {
+                    tab_root_content(ui, state, state.tab.get())
+                }))
+        };
 
         let root_page = nav_page()
             .key("mobile-tabs-root")
@@ -1108,8 +1177,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         ));
 
         let shell = view().size_full().flex_col().min_h(px(0.)).bg(BACKGROUND);
-        #[cfg(target_arch = "wasm32")]
-        {
+        if is_web_layout {
             shell.child(
                 view()
                     .relative()
@@ -1126,9 +1194,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                             .child(tab_bar_el),
                     ),
             )
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
+        } else {
             shell.child(stack.flex_1().min_h(px(0.))).child(tab_bar_el)
         }
     };
@@ -1236,7 +1302,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                     .text_color(DANGER),
                                             )
                                             .on_press(move |_: &()| {
-                                                ui.operation_error.set(String::new())
+                                                ui.clear_operation_error();
                                             }),
                                     ),
                             ),
@@ -1251,6 +1317,12 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     .bottom(move || {
                         px(if chrome::is_mobile_os() {
                             safe_area().bottom.0 + 76.0
+                        } else if state.is_web_layout() {
+                            if chrome::effective_keyboard_height() > 0.0 {
+                                72.0
+                            } else {
+                                safe_area().bottom.0 + 76.0
+                            }
                         } else {
                             72.0
                         })
@@ -1291,6 +1363,7 @@ fn has_configured_host(ui: Ui) -> bool {
 pub fn CanbanMobile() -> impl IntoElement {
     canban_ui_kit::tokens::install_theme();
     let ui = Ui::new();
+    ui.set_mobile_shell(true);
     let state = MobileState::new();
     crate::links::install(ui);
 
@@ -1303,18 +1376,8 @@ pub fn CanbanMobile() -> impl IntoElement {
     }
 
     crate::utilities::init(ui);
+    crate::projects::selection::remember(ui);
     crate::github::init(ui);
-
-    // Seed project selection once snapshots arrive.
-    effect(move || {
-        if ui.project.get_untracked().is_empty()
-            && let Some(pid) = ui
-                .snapshot
-                .with(|s| s.projects.first().map(|p| p.id.clone()))
-        {
-            ui.project.set(pid);
-        }
-    });
 
     if let Some(mut events_rx) = ui.subscribe_backend() {
         ui.spawn(async move {

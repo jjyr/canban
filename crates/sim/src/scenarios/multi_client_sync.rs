@@ -9,7 +9,8 @@ use crate::{
     world::{SimWorldConfig, run_with_world},
 };
 use anyhow::{Result, ensure};
-use canban_types::{SyncAction, SyncItemState};
+use canban_types::{HostConnectionState, SyncAction, SyncItemState};
+use canban_ui::projects::selection::{PendingRemoteRestore, restore as restore_project_selection};
 use serde_json::json;
 use std::time::Duration;
 
@@ -503,6 +504,146 @@ pub fn run(seed: u64) -> Result<u64> {
             "remote-a theme unexpectedly changed after ui-client restart: {remote_prefs_final}"
         );
         world.hit("multi_client.device_local_preferences_isolated");
+
+        // 7b. Mobile pure-remote `last_project` persistence (unqualified + qualified),
+        //     host & peer isolation, crash/restart durability, and selection/PendingRemoteRestore.
+        let dir2 = world.project_dir("multi-client-second")?;
+        let proj2 = world.client_call_on(
+            "ui-client",
+            "project.create",
+            json!({ "host_id": "remote-a", "name": "Second Shared Project", "directory": dir2 }),
+            None,
+        )?;
+        let pid2 = proj2["id"].as_str().unwrap().to_owned();
+        world.wait_until(15_000, |w| {
+            let s1 = w.client_merged_snapshot_on("ui-client")?;
+            Ok(s1.projects.iter().any(|p| p.id == pid2))
+        })?;
+
+        let remote_last_before = world.server_call("remote-a", "utilities.state", json!({}))?;
+        let c1_saved_unqual = world.client_call_on(
+            "ui-client",
+            "utilities.configure",
+            json!({ "last_project": pid2 }),
+            Some(&pid2),
+        )?;
+        ensure!(
+            c1_saved_unqual["preferences"]["last_project"].as_str() == Some(pid2.as_str()),
+            "ui-client failed to persist unqualified last_project: {c1_saved_unqual}"
+        );
+        let qualified_pid = canban_types::qualify_host_id("remote-a", &pid);
+        let c2_saved_qual = world.client_call_on(
+            "ui-client-2",
+            "utilities.configure",
+            json!({ "last_project": qualified_pid }),
+            Some(&pid),
+        )?;
+        ensure!(
+            c2_saved_qual["preferences"]["last_project"].as_str() == Some(qualified_pid.as_str()),
+            "ui-client-2 failed to persist qualified last_project: {c2_saved_qual}"
+        );
+
+        // Verify host and peer isolation.
+        let remote_last_after = world.server_call("remote-a", "utilities.state", json!({}))?;
+        ensure!(
+            remote_last_after["preferences"]["last_project"]
+                == remote_last_before["preferences"]["last_project"],
+            "mobile last_project leaked onto remote-a: before={remote_last_before} after={remote_last_after}"
+        );
+        let c1_state_check = world
+            .client_named("ui-client")
+            .unwrap()
+            .call_local("utilities.state", json!({}))?;
+        let c2_state_check = world
+            .client_named("ui-client-2")
+            .unwrap()
+            .call_local("utilities.state", json!({}))?;
+        ensure!(
+            c1_state_check["preferences"]["last_project"].as_str() == Some(pid2.as_str())
+                && c2_state_check["preferences"]["last_project"].as_str()
+                    == Some(qualified_pid.as_str()),
+            "peer last_project isolation violated: c1={c1_state_check} c2={c2_state_check}"
+        );
+
+        // Crash + bounce both pure-remote clients and verify last_project survives restart.
+        world.crash_client_named("ui-client")?;
+        world.crash_client_named("ui-client-2")?;
+        world.advance(Duration::from_millis(120))?;
+        world.bounce_client_named("ui-client")?;
+        world.bounce_client_named("ui-client-2")?;
+        world.quiesce_natural(20_000)?;
+
+        let c1_restarted = world
+            .client_named("ui-client")
+            .unwrap()
+            .call_local("utilities.state", json!({}))?;
+        let c2_restarted = world
+            .client_named("ui-client-2")
+            .unwrap()
+            .call_local("utilities.state", json!({}))?;
+        let restored_saved_c1 = c1_restarted["preferences"]["last_project"]
+            .as_str()
+            .map(str::to_owned);
+        let restored_saved_c2 = c2_restarted["preferences"]["last_project"]
+            .as_str()
+            .map(str::to_owned);
+        ensure!(
+            restored_saved_c1.as_deref() == Some(pid2.as_str()),
+            "ui-client unqualified last_project lost across restart: {c1_restarted}"
+        );
+        ensure!(
+            restored_saved_c2.as_deref() == Some(qualified_pid.as_str()),
+            "ui-client-2 qualified last_project lost across restart: {c2_restarted}"
+        );
+
+        // Verify startup restore & PendingRemoteRestore against live pure-remote snapshot.
+        let s1_restarted = world.client_merged_snapshot_on("ui-client")?;
+        let live_hosts: Vec<_> = s1_restarted.host_summaries.values().cloned().collect();
+        let connecting_hosts: Vec<_> = live_hosts
+            .iter()
+            .cloned()
+            .map(|mut h| {
+                h.connection = HostConnectionState::Connecting;
+                h
+            })
+            .collect();
+        let mut pending = PendingRemoteRestore::from_bootstrap_with_hosts(
+            &[],
+            restored_saved_c1.as_deref(),
+            None,
+            &connecting_hosts,
+        );
+        ensure!(
+            pending.is_some(),
+            "PendingRemoteRestore must stay armed while remote-a is Connecting"
+        );
+        let resolved_pid =
+            PendingRemoteRestore::resolve(&mut pending, "", &s1_restarted.projects, &live_hosts);
+        ensure!(
+            resolved_pid.as_deref() == Some(pid2.as_str()) && pending.is_none(),
+            "PendingRemoteRestore must restore saved project once remote-a connects: {resolved_pid:?}"
+        );
+        ensure!(
+            s1_restarted.projects.first().map(|p| p.id.as_str()) != Some(pid2.as_str()),
+            "expected second project {pid2} not to be projects.first() so restore is non-trivial"
+        );
+        ensure!(
+            restore_project_selection(&s1_restarted.projects, restored_saved_c1.as_deref())
+                .as_deref()
+                == Some(pid2.as_str()),
+            "selection::restore must select persisted second project rather than projects.first()"
+        );
+        let deleted_pending = PendingRemoteRestore::from_bootstrap_with_hosts(
+            &s1_restarted.projects,
+            Some("deleted-mobile-proj"),
+            Some(&pid),
+            &live_hosts,
+        );
+        ensure!(
+            deleted_pending.is_none(),
+            "connected pure-remote host missing a deleted last_project must clear PendingRemoteRestore immediately"
+        );
+        world.hit("multi_client.mobile_last_project_persisted_and_isolated");
 
         world.heal_and_quiesce(20_000)?;
         oracle.check_quiescent_invariants(world)?;

@@ -3134,6 +3134,57 @@ steps:
                 "connected remote host without saved project must clear PendingRemoteRestore"
             );
 
+            // Immediate bootstrap resolution when all hosts (or single local host) are already
+            // connected and saved_project was deleted/archived: must NOT arm PendingRemoteRestore
+            // so `selection::remember` is never suppressed until a second refresh.
+            let single_local_host: Vec<_> =
+                live_hosts.iter().filter(|h| h.is_local).cloned().collect();
+            ensure!(
+                PendingRemoteRestore::from_bootstrap_with_hosts(
+                    &merged_snap.projects,
+                    Some("deleted-unqualified-proj"),
+                    Some(&fallback),
+                    &live_hosts,
+                )
+                .is_none(),
+                "all-connected multi-host bootstrap with deleted unqualified saved_project must clear immediately"
+            );
+            ensure!(
+                PendingRemoteRestore::from_bootstrap_with_hosts(
+                    &local_only_projects,
+                    Some("deleted-single-host-proj"),
+                    Some(&fallback),
+                    &single_local_host,
+                )
+                .is_none(),
+                "single-host bootstrap with deleted saved_project must clear immediately"
+            );
+            ensure!(
+                PendingRemoteRestore::from_bootstrap_with_hosts(
+                    &merged_snap.projects,
+                    Some("host::remote-a::deleted-proj"),
+                    Some(&fallback),
+                    &live_hosts,
+                )
+                .is_none(),
+                "all-connected bootstrap with deleted qualified saved_project must clear immediately"
+            );
+            ensure!(
+                PendingRemoteRestore::from_bootstrap_with_hosts(
+                    &local_only_projects,
+                    Some(&pid_a),
+                    Some(&fallback),
+                    &connecting_hosts,
+                )
+                .is_some(),
+                "bootstrap while remote-a is still Connecting must arm PendingRemoteRestore"
+            );
+
+            // Headless `selection::remember(ui)` DST verification: `snapshot_ready` +
+            // `pending_remote_project` gating, in-flight async write coalescing, transient
+            // error suppression + reconnect retry, and permanent error reporting.
+            verify_selection_remember_coalescing(world.now_ms(), seed, &merged_snap)?;
+
             // Cross-host archive blocker scoping: a remote configuration/merge/scheduled terminal
             // sharing the same raw project ID as a local project must ONLY block the remote host's
             // qualified project, never the local project.
@@ -4169,5 +4220,292 @@ fn verify_assignee_picker_projection(world: &mut crate::world::SimWorld) -> Resu
     );
 
     world.hit("client_pages.assignee_picker_projection");
+    Ok(())
+}
+
+fn verify_selection_remember_coalescing(
+    now_ms: u64,
+    seed: u64,
+    base_snapshot: &Snapshot,
+) -> Result<()> {
+    use nsh_core::{
+        ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId,
+        element::{JsHost, JsIn, JsOwned, JsValue, Local, PropError, Root, TsTypes},
+        geometry::size,
+        prelude::*,
+        time::Clock,
+    };
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, Mutex},
+        time::UNIX_EPOCH,
+    };
+    use tokio::sync::oneshot;
+
+    type RememberReq = (&'static str, Value, oneshot::Sender<Result<Value>>);
+    type RememberAction = Box<dyn FnOnce(canban_ui::presenter::Ui) + Send>;
+
+    #[derive(Clone, Default)]
+    struct RememberDriver {
+        next: Arc<Mutex<Option<RememberAction>>>,
+        requests: Arc<Mutex<VecDeque<RememberReq>>>,
+    }
+    impl PartialEq for RememberDriver {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.next, &other.next)
+        }
+    }
+    impl Local for RememberDriver {}
+    impl JsValue for RememberDriver {
+        fn ts_type(_: &mut TsTypes) -> String {
+            "never".into()
+        }
+        fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
+            Err(PropError("Rust-only remember probe".into()))
+        }
+        fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
+            Err(PropError("Rust-only remember probe".into()))
+        }
+    }
+
+    #[derive(Clone, PartialEq, Props)]
+    struct RememberProbeProps {
+        #[prop(default)]
+        snapshot: Prop<Value>,
+        #[prop(default)]
+        now_ms: Prop<u64>,
+        #[prop(default)]
+        seed: Prop<u64>,
+        #[prop(default)]
+        driver: Prop<RememberDriver>,
+    }
+
+    #[component]
+    fn RememberProbe(props: RememberProbeProps) -> impl IntoElement {
+        let now_ms = props.now_ms.get_untracked();
+        let driver = props.driver.get_untracked();
+        let ui = canban_ui::presenter::Ui::with_clock(move || now_ms);
+        let requests = driver.requests.clone();
+        ui.set_rpc_dispatcher(
+            canban_types::deterministic_id_gen(props.seed.get_untracked()),
+            move |method, params, _project| {
+                let (tx, rx) = oneshot::channel();
+                requests.lock().unwrap().push_back((method, params, tx));
+                async move { rx.await? }
+            },
+        );
+        let snapshot: Snapshot =
+            serde_json::from_value(props.snapshot.get_untracked()).expect("remember snapshot");
+        let first_id = snapshot
+            .projects
+            .first()
+            .map(|p| p.id.clone())
+            .unwrap_or_default();
+        batch(move || {
+            ui.snapshot.set(snapshot);
+            ui.project.set(first_id);
+            ui.snapshot_ready.set(false);
+        });
+        canban_ui::projects::selection::remember(ui);
+        view()
+            .size_full()
+            .child(
+                view()
+                    .absolute()
+                    .label("__remember_act")
+                    .on_press(move |_: &()| {
+                        let action = driver
+                            .next
+                            .lock()
+                            .unwrap()
+                            .take()
+                            .expect("queued remember action");
+                        action(ui);
+                    }),
+            )
+    }
+
+    let mut snap = base_snapshot.clone();
+    let template = snap
+        .projects
+        .first()
+        .context("base snapshot must contain at least one project")?
+        .clone();
+    snap.projects.clear();
+    for id in ["rem-a", "rem-b", "rem-c", "rem-d"] {
+        let mut p = template.clone();
+        p.id = id.to_owned();
+        p.name = format!("Proj {id}");
+        snap.projects.push(p);
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+    let _time = clock.enter();
+    let _rt = runtime.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(400.), px(300.)));
+    core.set_components(nsh_base::registry());
+    let driver = RememberDriver::default();
+    let cap = driver.clone();
+    let snap_val = serde_json::to_value(&snap)?;
+    core.mount_root(&Root::new::<RememberProbe>(move || RememberProbeProps {
+        snapshot: snap_val.clone().into(),
+        now_ms: now_ms.into(),
+        seed: seed.into(),
+        driver: cap.clone().into(),
+    }));
+
+    let mut act_node: Option<NodeId> = None;
+    let pump = |core: &mut Core<ApproxTextEngine>, act_slot: &mut Option<NodeId>| {
+        let mut quiet = 0;
+        for _ in 0..24 {
+            clock.advance_to(clock.now() + Duration::from_millis(16));
+            core.run_frame(clock.now());
+            core.run_component_tasks();
+            let Some(batch) = core.commit() else {
+                quiet += 1;
+                if quiet >= 3 && !core.wants_frame() {
+                    return;
+                }
+                continue;
+            };
+            quiet = 0;
+            for item in batch.items {
+                match item {
+                    MountItem::ViewProps { id, props }
+                        if props.accessibility.label.as_deref() == Some("__remember_act") =>
+                    {
+                        *act_slot = Some(id);
+                    }
+                    MountItem::AccessibilityLabel { id, label }
+                        if label.as_deref() == Some("__remember_act") =>
+                    {
+                        *act_slot = Some(id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    };
+    pump(&mut core, &mut act_node);
+    let act_id = act_node.context("missing remember probe action node")?;
+    let run_act = |core: &mut Core<ApproxTextEngine>, f: RememberAction| -> Result<()> {
+        driver.next.lock().unwrap().replace(f);
+        ensure!(
+            core.component_event(act_id, EventKind::Press, &EventPayload::None),
+            "remember probe action press failed"
+        );
+        let mut ignored = None;
+        pump(core, &mut ignored);
+        Ok(())
+    };
+
+    // 1. While snapshot_ready == false, switching projects must not dispatch any write.
+    run_act(&mut core, Box::new(|ui| ui.project.set("rem-b".into())))?;
+    ensure!(
+        driver.requests.lock().unwrap().is_empty(),
+        "selection::remember must wait until snapshot_ready is true"
+    );
+
+    // 2. Enabling snapshot_ready triggers saving rem-b, and rapid switches while in-flight
+    //    coalesce intermediate rem-c so only the latest rem-d is persisted next.
+    run_act(&mut core, Box::new(|ui| ui.snapshot_ready.set(true)))?;
+    let first_req = driver
+        .requests
+        .lock()
+        .unwrap()
+        .pop_front()
+        .context("expected utilities.configure for rem-b once snapshot_ready=true")?;
+    ensure!(
+        first_req.0 == "utilities.configure" && first_req.1["last_project"] == "rem-b",
+        "unexpected first remember RPC: {} {}",
+        first_req.0,
+        first_req.1
+    );
+    run_act(&mut core, Box::new(|ui| ui.project.set("rem-c".into())))?;
+    run_act(&mut core, Box::new(|ui| ui.project.set("rem-d".into())))?;
+    ensure!(
+        driver.requests.lock().unwrap().is_empty(),
+        "selection::remember must keep at most one utilities.configure write in flight"
+    );
+    let _ = first_req.2.send(Ok(json!({})));
+    pump(&mut core, &mut None);
+
+    let coalesced_req = driver
+        .requests
+        .lock()
+        .unwrap()
+        .pop_front()
+        .context("expected coalesced utilities.configure for rem-d")?;
+    ensure!(
+        coalesced_req.0 == "utilities.configure" && coalesced_req.1["last_project"] == "rem-d",
+        "selection::remember must coalesce rem-c and save final rem-d, got {} {}",
+        coalesced_req.0,
+        coalesced_req.1
+    );
+
+    // 3. Transient connectivity failure must stay quiet and retry on reconnect_epoch bump.
+    let _ = coalesced_req
+        .2
+        .send(Err(anyhow::anyhow!("Network request failed: timeout")));
+    pump(&mut core, &mut None);
+    let err_after_transient = Arc::new(Mutex::new(String::new()));
+    let err_slot = err_after_transient.clone();
+    run_act(
+        &mut core,
+        Box::new(move |ui| {
+            *err_slot.lock().unwrap() = ui.operation_error.get_untracked();
+        }),
+    )?;
+    ensure!(
+        err_after_transient.lock().unwrap().is_empty(),
+        "transient utilities.configure failure must not pop operation_error"
+    );
+    run_act(&mut core, Box::new(|ui| ui.bump_reconnect_epoch()))?;
+    let retried_req = driver
+        .requests
+        .lock()
+        .unwrap()
+        .pop_front()
+        .context("expected selection::remember retry after reconnect_epoch bump")?;
+    ensure!(
+        retried_req.0 == "utilities.configure" && retried_req.1["last_project"] == "rem-d",
+        "unexpected retried remember RPC: {} {}",
+        retried_req.0,
+        retried_req.1
+    );
+    let _ = retried_req.2.send(Ok(json!({})));
+    pump(&mut core, &mut None);
+    ensure!(
+        driver.requests.lock().unwrap().is_empty(),
+        "expected remember queue idle after successful retry"
+    );
+
+    // 4. Permanent error surfaces operation_error with operation_error_transient == false.
+    run_act(&mut core, Box::new(|ui| ui.project.set("rem-a".into())))?;
+    let perm_req = driver
+        .requests
+        .lock()
+        .unwrap()
+        .pop_front()
+        .context("expected utilities.configure for rem-a")?;
+    let _ = perm_req.2.send(Err(anyhow::anyhow!("HTTP 403 Forbidden")));
+    pump(&mut core, &mut None);
+    let perm_state = Arc::new(Mutex::new((String::new(), true)));
+    let perm_slot = perm_state.clone();
+    run_act(
+        &mut core,
+        Box::new(move |ui| {
+            *perm_slot.lock().unwrap() = (
+                ui.operation_error.get_untracked(),
+                ui.operation_error_transient.get_untracked(),
+            );
+        }),
+    )?;
+    let (err_msg, is_transient) = perm_state.lock().unwrap().clone();
+    ensure!(
+        err_msg.contains("403") && !is_transient,
+        "permanent utilities.configure failure must populate operation_error with transient=false, got err={err_msg:?} transient={is_transient}"
+    );
     Ok(())
 }

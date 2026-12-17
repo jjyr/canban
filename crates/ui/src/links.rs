@@ -6,7 +6,35 @@ pub(crate) use document::content_links;
 use nsh_base::text_view::{CustomNode, MarkdownPlugin, MarkdownPlugins, Parser};
 use nsh_core::prelude::*;
 use serde_json::json;
+use std::rc::Rc;
 const NODE: &str = "canban-reference";
+
+#[derive(Clone)]
+struct MobileCardOpener(Rc<dyn Fn(String)>);
+
+/// Registers a per-window mobile card-open callback on `ui.owner` so tapping
+/// `Destination::Card(id)` links in Markdown opens the Card inside the mobile shell
+/// instead of mutating desktop `ui.card`/`ui.page`. Cleaned up automatically when
+/// `ui.owner` drops.
+pub fn set_mobile_card_opener(ui: Ui, cb: impl Fn(String) + 'static) {
+    let opener = MobileCardOpener(Rc::new(cb));
+    ui.owner.run(move || {
+        provide_context(opener);
+    });
+}
+
+fn open_card_target(ui: Ui, id: String) {
+    if ui.is_mobile_shell()
+        && let Some(opener) = ui
+            .owner
+            .run(use_context::<MobileCardOpener>)
+            .or_else(use_context::<MobileCardOpener>)
+    {
+        (opener.0)(id);
+        return;
+    }
+    ui.open_card(id);
+}
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Preview {
@@ -211,7 +239,7 @@ pub fn open(ui: Ui, url: &str) {
                 .snapshot
                 .with_untracked(|s| s.cards.iter().any(|c| c.id == id && c.removed_at.is_none()))
             {
-                ui.open_card(id);
+                open_card_target(ui, id);
             } else {
                 ui.operation_error
                     .set("This local Card is unavailable".into());
@@ -245,7 +273,7 @@ pub fn open(ui: Ui, url: &str) {
                     .snapshot
                     .with_untracked(|s| crate::github::matching_cards(s, &reference));
                 if let Some(card) = matching.first() {
-                    ui.open_card(card.id.clone());
+                    open_card_target(ui, card.id.clone());
                     return;
                 }
                 crate::review::open_standalone_pr(ui, reference.repository, num, reference.url);
