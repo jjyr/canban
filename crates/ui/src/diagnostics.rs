@@ -71,6 +71,7 @@ pub fn fixture_diagnostics(host_id: &str) -> (Value, Value) {
                 "git": { "available": true, "path": "/usr/bin/git", "version": "git version 2.47.0" },
                 "python3": { "available": true, "path": "/usr/bin/python3", "version": "Python 3.12.6" },
                 "tailscale": { "available": true, "ipv4": "100.84.0.1" },
+                "cloudflared": { "available": true, "path": "/opt/homebrew/bin/cloudflared", "version": "cloudflared version 2026.2.0" },
                 "service_manager": { "kind": "launchd", "installed": true, "active": true },
                 "profiles": [
                     { "id": "developer", "identity": true, "command": "codex", "available": true, "resolved_path": "/Users/demo/.local/bin/codex" },
@@ -115,6 +116,7 @@ pub fn fixture_diagnostics(host_id: &str) -> (Value, Value) {
                 "git": { "available": true, "path": "/usr/bin/git", "version": "git version 2.45.2" },
                 "python3": { "available": true, "path": "/usr/bin/python3", "version": "Python 3.12.3" },
                 "tailscale": { "available": true, "ipv4": "100.84.0.2" },
+                "cloudflared": { "available": false, "path": null, "version": null, "error": "cloudflared not found" },
                 "service_manager": { "kind": "systemd-user", "installed": true, "active": true, "linger": true },
                 "profiles": [
                     { "id": "developer", "identity": true, "command": "codex", "available": true, "resolved_path": "/home/builder/.local/bin/codex" },
@@ -512,6 +514,24 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
 
         // Group 2: Toolchain & Agent Binaries
         let ts_ip = tc["tailscale"]["ipv4"].as_str().unwrap_or("Not connected");
+        let cf_avail = tc["cloudflared"]["available"].as_bool().unwrap_or(false);
+        let cf_val = if cf_avail {
+            tc["cloudflared"]["version"]
+                .as_str()
+                .or_else(|| tc["cloudflared"]["path"].as_str())
+                .unwrap_or("Installed")
+                .to_owned()
+        } else {
+            "Optional · not installed".to_owned()
+        };
+        let cf_cell = if cf_avail {
+            mono_val(cf_val)
+        } else {
+            muted(cf_val)
+                .font_family(MONO_FONT)
+                .text_size(px(11.5))
+                .truncate()
+        };
         let svc_mgr = &tc["service_manager"];
         let svc_summary = format!(
             "{} · {}{}",
@@ -553,6 +573,7 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                 ),
             ))
             .row(settings_kv_row("Tailscale IPv4", mono_val(ts_ip.to_owned())))
+            .row(settings_kv_row("cloudflared", cf_cell))
             .row(settings_kv_row("Background service", mono_val(svc_summary)));
 
         if let Some(profs) = tc["profiles"].as_array() {
