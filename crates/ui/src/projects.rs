@@ -489,6 +489,8 @@ pub struct ProjectArchiveBlockers {
     pub active_merges: usize,
     pub active_config_sessions: usize,
     pub active_scheduled_runs: usize,
+    pub active_scripts: usize,
+    pub active_agent_sessions: usize,
 }
 
 impl ProjectArchiveBlockers {
@@ -497,6 +499,8 @@ impl ProjectArchiveBlockers {
             + self.active_merges
             + self.active_config_sessions
             + self.active_scheduled_runs
+            + self.active_scripts
+            + self.active_agent_sessions
     }
 
     pub fn summary(&self) -> String {
@@ -537,6 +541,24 @@ impl ProjectArchiveBlockers {
                 }
             ));
         }
+        if self.active_scripts > 0 {
+            parts.push(format!(
+                "{} active script{}",
+                self.active_scripts,
+                if self.active_scripts == 1 { "" } else { "s" }
+            ));
+        }
+        if self.active_agent_sessions > 0 {
+            parts.push(format!(
+                "{} active agent session{}",
+                self.active_agent_sessions,
+                if self.active_agent_sessions == 1 {
+                    ""
+                } else {
+                    "s"
+                }
+            ));
+        }
         parts.join(", ")
     }
 }
@@ -549,6 +571,29 @@ pub fn active_blockers(snapshot: &Snapshot, project_id: &str) -> ProjectArchiveB
         .iter()
         .filter(|c| c.project_id == project_id)
         .map(|c| c.id.as_str())
+        .collect();
+    let workflow_run_ids: std::collections::HashSet<&str> = snapshot
+        .workflow_runs
+        .iter()
+        .filter(|w| w.project_id == project_id)
+        .map(|w| w.id.as_str())
+        .collect();
+    let project_bot_ids: std::collections::HashSet<&str> = snapshot
+        .bots
+        .iter()
+        .filter(|b| b.scope_id.as_deref() == Some(project_id))
+        .map(|b| b.id.as_str())
+        .collect();
+    let project_thread_ids: std::collections::HashSet<&str> = snapshot
+        .chat_threads
+        .iter()
+        .filter(|t| {
+            t.scope_id.as_deref() == Some(project_id)
+                || t.bot_id
+                    .as_deref()
+                    .is_some_and(|bid| project_bot_ids.contains(bid))
+        })
+        .map(|t| t.id.as_str())
         .collect();
     let live_terminals = snapshot
         .terminals
@@ -587,13 +632,42 @@ pub fn active_blockers(snapshot: &Snapshot, project_id: &str) -> ProjectArchiveB
     let active_scheduled_runs = snapshot
         .scheduled_runs
         .iter()
-        .filter(|r| r.project_id == project_id && r.active())
+        .filter(|r| r.project_id == project_id && !r.creates_card && r.active())
+        .count();
+    let active_scripts = snapshot
+        .workflow_runs
+        .iter()
+        .filter(|w| w.project_id == project_id && w.active() && w.state == "waiting_script")
+        .count();
+    let active_agent_sessions = snapshot
+        .acp_sessions
+        .iter()
+        .filter(|s| {
+            if !s.state.is_active() || snapshot.host_of(&s.id) != project_host {
+                return false;
+            }
+            if project_thread_ids.contains(s.thread_id.as_str()) {
+                return true;
+            }
+            match &s.owner {
+                canban_types::ThreadOwner::Bot { bot_id } => {
+                    project_bot_ids.contains(bot_id.as_str())
+                }
+                canban_types::ThreadOwner::Resource(r) => {
+                    r.scope_id.as_deref() == Some(project_id)
+                        || (r.kind == "card" && card_ids.contains(r.id.as_str()))
+                        || (r.kind == "workflow_run" && workflow_run_ids.contains(r.id.as_str()))
+                }
+            }
+        })
         .count();
     ProjectArchiveBlockers {
         live_terminals,
         active_merges,
         active_config_sessions,
         active_scheduled_runs,
+        active_scripts,
+        active_agent_sessions,
     }
 }
 

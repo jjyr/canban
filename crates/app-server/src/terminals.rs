@@ -125,7 +125,21 @@ impl AppServer {
         }
     }
 
-    fn find_orphan_terminal_binding(
+    pub(super) fn find_orphan_terminal_in_inventory(
+        values: &[Value],
+        terminal_id: &str,
+    ) -> Option<String> {
+        let value = values.iter().find(|v| {
+            v["state"] != "finished"
+                && (v["labels"]["canban.terminal"].as_str() == Some(terminal_id)
+                    || v["labels"]["canban.schedule_run"].as_str() == Some(terminal_id)
+                    || v["labels"]["canban.configuration"].as_str() == Some(terminal_id))
+        })?;
+        let address = value["address"].as_str().filter(|s| !s.is_empty())?;
+        Some(address.to_owned())
+    }
+
+    pub(super) fn find_orphan_terminal_binding(
         &self,
         terminal_id: &str,
         expected_core: Option<&str>,
@@ -134,13 +148,8 @@ impl AppServer {
         if expected_core.is_some_and(|core| core != observed_core) {
             return None;
         }
-        let value = values.into_iter().find(|v| {
-            v["state"] != "finished"
-                && (v["labels"]["canban.terminal"].as_str() == Some(terminal_id)
-                    || v["labels"]["canban.configuration"].as_str() == Some(terminal_id))
-        })?;
-        let address = value["address"].as_str().filter(|s| !s.is_empty())?;
-        Some((observed_core, address.to_owned()))
+        let address = Self::find_orphan_terminal_in_inventory(&values, terminal_id)?;
+        Some((observed_core, address))
     }
 
     /// Close is a product lifecycle operation, independent of UI tab shortcuts.

@@ -861,7 +861,7 @@ impl AppServer {
             };
             return Ok(json!({"prompt": prompt}));
         }
-        self.mutate(method, &p, |db| {
+        let res = self.mutate(method, &p, |db| {
             let (sid, project_opt) = scope_from_params(db, &p)?;
             let current = files(&self.home, db, &sid)?;
             ensure!(
@@ -885,6 +885,17 @@ impl AppServer {
                 self.now_ms(),
             )?;
             files(&self.home, db, &sid)
-        })
+        })?;
+        if method == "workflow.apply" {
+            if let Some(scope_id) = res["project_id"].as_str() {
+                let _ = self.reclaim_cancelled_scheduled_terminals(scope_id);
+            }
+            self.emit("schedules", None);
+            self.emit("terminals", None);
+            self.emit("actions", None);
+            self.emit("chat", None);
+            self.wake_runtime();
+        }
+        Ok(res)
     }
 }

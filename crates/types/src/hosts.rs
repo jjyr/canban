@@ -1434,6 +1434,7 @@ impl Snapshot {
 
         for mut bs in remote.bot_schedules {
             remap_string(&mut bs.bot_id, &bot_map);
+            remap_opt(&mut bs.scope_id, &project_map);
             if existing_bot_schedules.contains(&bs.id) {
                 bs.id = qualify_host_id(&host_id, &bs.id);
             }

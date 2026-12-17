@@ -288,6 +288,11 @@ pub(crate) fn delete_project_bot_rows(conn: &Connection, project_id: &str) -> Re
         [project_id],
     )?;
     conn.execute(
+        "DELETE FROM bot_schedules WHERE scope_id = ?1 \
+         OR bot_id IN (SELECT id FROM bots WHERE scope = 'project' AND scope_id = ?1)",
+        [project_id],
+    )?;
+    conn.execute(
         "DELETE FROM chat_threads WHERE scope_id = ?1 \
          OR bot_id IN (SELECT id FROM bots WHERE scope = 'project' AND scope_id = ?1)",
         [project_id],
@@ -1190,6 +1195,33 @@ impl Db<'_> {
             params![thread_id, now_ms as i64],
         )?;
         Ok(changed)
+    }
+
+    pub fn close_open_pending_actions_for_resource(
+        &self,
+        resource_kind: &str,
+        resource_id: &str,
+        now_ms: u64,
+    ) -> Result<Vec<PendingAction>> {
+        let mut q = self.conn.prepare(&format!(
+            "SELECT {PENDING_ACTION_COLS} FROM pending_actions \
+             WHERE resource_kind = ?1 AND resource_id = ?2 AND status = 'open' \
+             ORDER BY created_at ASC, id ASC"
+        ))?;
+        let rows = q.query_map(params![resource_kind, resource_id], pending_action_from_row)?;
+        let mut open: Vec<PendingAction> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        if !open.is_empty() {
+            self.conn.execute(
+                "UPDATE pending_actions SET status = 'cancelled', resolved_at = ?3 \
+                 WHERE resource_kind = ?1 AND resource_id = ?2 AND status = 'open'",
+                params![resource_kind, resource_id, now_ms as i64],
+            )?;
+            for action in &mut open {
+                action.status = PendingActionStatus::Cancelled;
+                action.resolved_at = Some(now_ms);
+            }
+        }
+        Ok(open)
     }
 
     pub fn supersede_orphaned_permission_actions(&self, now_ms: u64) -> Result<usize> {

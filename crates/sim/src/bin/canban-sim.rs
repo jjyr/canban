@@ -945,6 +945,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "review_events.git_client_rpcs",
     "bundle.project_crud_and_onboarding",
     "schedules_budget.crud_and_artifact_read",
+    "schedules_budget.delete_and_archive_reconcile",
     // Phase 2B: GitHub browse/CI/intake & insights/overview/activity migrations
     "github.browse_and_references",
     "github.ci_fast_fail_and_cardless_issue",
@@ -2856,8 +2857,8 @@ mod tests {
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(
             all.len(),
-            274,
-            "full suite coverage gate must require 274 properties"
+            275,
+            "full suite coverage gate must require 275 properties"
         );
         assert_eq!(
             unique.len(),

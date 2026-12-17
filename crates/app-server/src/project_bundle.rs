@@ -275,6 +275,29 @@ impl AppServer {
             .filter(|c| c.project_id == pid)
             .map(|c| c.id)
             .collect();
+        let workflow_runs: Vec<WorkflowRun> = db
+            .list::<WorkflowRun>()?
+            .into_iter()
+            .filter(|w| w.project_id == pid)
+            .collect();
+        let workflow_run_ids: HashSet<&str> = workflow_runs.iter().map(|w| w.id.as_str()).collect();
+        let project_bot_ids: HashSet<String> = db
+            .list_bots()?
+            .into_iter()
+            .filter(|b| b.scope_id.as_deref() == Some(pid))
+            .map(|b| b.id)
+            .collect();
+        let project_thread_ids: HashSet<String> = db
+            .list_chat_threads(true)?
+            .into_iter()
+            .filter(|t| {
+                t.scope_id.as_deref() == Some(pid)
+                    || t.bot_id
+                        .as_deref()
+                        .is_some_and(|bid| project_bot_ids.contains(bid))
+            })
+            .map(|t| t.id)
+            .collect();
 
         let live_terminals = db
             .list::<TerminalEntry>()?
@@ -311,7 +334,32 @@ impl AppServer {
         let active_schedules = db
             .list::<ScheduledRun>()?
             .into_iter()
-            .filter(|r| r.project_id == pid && r.active())
+            .filter(|r| r.project_id == pid && !r.creates_card && r.active())
+            .count();
+        let active_scripts = workflow_runs
+            .iter()
+            .filter(|w| w.active() && w.state == "waiting_script")
+            .count();
+        let active_agent_sessions = db
+            .list_acp_sessions(500)?
+            .into_iter()
+            .filter(|s| {
+                if !s.state.is_active() {
+                    return false;
+                }
+                if project_thread_ids.contains(&s.thread_id) {
+                    return true;
+                }
+                match &s.owner {
+                    canban_bots::ThreadOwner::Bot { bot_id } => project_bot_ids.contains(bot_id),
+                    canban_bots::ThreadOwner::Resource(r) => {
+                        r.scope_id.as_deref() == Some(pid)
+                            || (r.kind == "card" && card_ids.contains(r.id.as_str()))
+                            || (r.kind == "workflow_run"
+                                && workflow_run_ids.contains(r.id.as_str()))
+                    }
+                }
+            })
             .count();
 
         let mut blockers = Vec::new();
@@ -337,6 +385,18 @@ impl AppServer {
             blockers.push(format!(
                 "{active_schedules} scheduled run{}",
                 if active_schedules == 1 { "" } else { "s" }
+            ));
+        }
+        if active_scripts > 0 {
+            blockers.push(format!(
+                "{active_scripts} active script{}",
+                if active_scripts == 1 { "" } else { "s" }
+            ));
+        }
+        if active_agent_sessions > 0 {
+            blockers.push(format!(
+                "{active_agent_sessions} active agent session{}",
+                if active_agent_sessions == 1 { "" } else { "s" }
             ));
         }
         ensure!(
