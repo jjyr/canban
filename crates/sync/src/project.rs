@@ -392,6 +392,7 @@ fn apply_one(snapshot: &mut Snapshot, host_id: &str, op: &Mutation) {
                 if thread.last_read_sequence >= thread.last_sequence {
                     thread.unread_count = 0;
                     thread.has_unread_error = false;
+                    thread.last_error = None;
                 }
             }
         }

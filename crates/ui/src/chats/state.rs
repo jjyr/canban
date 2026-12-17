@@ -3555,7 +3555,7 @@ fn touch_thread_lru(ui: Ui, thread_id: &str) {
 }
 
 fn is_placeholder_message(msg: &ChatMessage) -> bool {
-    msg.id.starts_with("optimistic:") || msg.sequence == u64::MAX
+    msg.id.starts_with("optimistic:") || msg.id.starts_with("offline:") || msg.sequence == u64::MAX
 }
 
 fn trim_thread_messages(entry: &mut ThreadMessagesState) {
@@ -3984,10 +3984,12 @@ fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, forc
     if skip_fetch {
         let highwater = ui.chats.threads.with_untracked(|map| {
             map.get(&thread_id)
-                .map(|st| st.highwater_sequence)
+                .map(|st| settled_highwater_sequence(&st.messages))
                 .unwrap_or(0)
         });
-        if highwater > 0 {
+        let still_viewing = ui.page.with_untracked(|p| p == "chats")
+            && ui.chats.selected_thread.with_untracked(|t| t == &thread_id);
+        if highwater > 0 && still_viewing {
             mark_thread_read(ui, thread_id, highwater);
         }
         return;
@@ -4191,18 +4193,25 @@ fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, forc
     });
 }
 
-/// Highest message sequence that has settled (not optimistic and not still `Streaming`).
-/// Ensures thinking placeholders never advance `last_read_sequence` prematurely.
+/// Highest message sequence that has settled (not a placeholder, valid server sequence, and not still `Streaming`).
+/// Ensures thinking/offline placeholders never advance `last_read_sequence` prematurely or leak `u64::MAX`.
 fn settled_highwater_sequence(messages: &[ChatMessage]) -> u64 {
     messages
         .iter()
-        .filter(|m| !m.id.starts_with("optimistic:") && m.status != ChatMessageStatus::Streaming)
+        .filter(|m| {
+            !is_placeholder_message(m)
+                && m.sequence <= i64::MAX as u64
+                && m.status != ChatMessageStatus::Streaming
+        })
         .map(|m| m.sequence)
         .max()
         .unwrap_or(0)
 }
 
 fn mark_thread_read(ui: Ui, thread_id: String, sequence: u64) {
+    if sequence == 0 || sequence > i64::MAX as u64 {
+        return;
+    }
     let needs_mark = ui.snapshot.with_untracked(|s| {
         s.chat_threads
             .iter()

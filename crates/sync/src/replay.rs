@@ -399,12 +399,18 @@ fn apply_chat_reply_to_snapshot(snapshot: &mut Snapshot, op: &Mutation, reply: &
                     .get("read_cursor")
                     .and_then(|c| c.get("last_read_sequence"))
                     .and_then(Value::as_u64)
-                    .or_else(|| op.params.get("sequence").and_then(Value::as_u64))
+                    .or_else(|| {
+                        op.params
+                            .get("sequence")
+                            .and_then(Value::as_u64)
+                            .filter(|&s| crate::is_valid_chat_sequence(s))
+                    })
                     .unwrap_or(existing.last_sequence);
                 existing.last_read_sequence = existing.last_read_sequence.max(seq);
                 if existing.last_read_sequence >= existing.last_sequence {
                     existing.unread_count = 0;
                     existing.has_unread_error = false;
+                    existing.last_error = None;
                 }
             }
         }
