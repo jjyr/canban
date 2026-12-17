@@ -1080,6 +1080,18 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "channel.parsers_and_feishu_proto3_verified",
     "channel.untrusted_external_guardrail_under_default_auto_verified",
     "acp.mode_and_reasoning_effort_verified",
+    "acp_proto.claude_nested_depth2_verified",
+    "acp_proto.claude_mid_child_permission_verified",
+    "acp_proto.claude_agent_id_resume_verified",
+    "acp_proto.claude_teams_verified",
+    "acp_proto.orphan_child_first_verified",
+    "acp_proto.duplicate_out_of_order_verified",
+    "acp_proto.opencode_task_coarse_verified",
+    "acp_proto.gemini_coarse_subagent_verified",
+    "acp_proto.pi_negative_gating_verified",
+    "acp_proto.non_pi_false_positive_guard_verified",
+    "acp_proto.depth2_permission_and_inline_bounds_verified",
+    "acp_proto.bot_delegation_survives_caller_idle_verified",
 ];
 
 const SCHEDULER_CONTENTION_REQUIRED_COVERAGE: &[&str] = &[
@@ -1192,6 +1204,24 @@ const ACP_LIFECYCLE_REQUIRED_COVERAGE: &[&str] = &[
     "acp.agy_profile_resolution_no_fallback",
     "acp.codex_app_server_framing",
     "acp.subagent_lifecycle_verified",
+];
+
+const ACP_SUBAGENT_PROTOCOLS_REQUIRED_COVERAGE: &[&str] = &[
+    "oracle.bots_invariants_checked",
+    "oracle.orchestration_db_checked",
+    "oracle.orchestration_inline_checked",
+    "acp_proto.claude_nested_depth2_verified",
+    "acp_proto.claude_mid_child_permission_verified",
+    "acp_proto.claude_agent_id_resume_verified",
+    "acp_proto.claude_teams_verified",
+    "acp_proto.orphan_child_first_verified",
+    "acp_proto.duplicate_out_of_order_verified",
+    "acp_proto.opencode_task_coarse_verified",
+    "acp_proto.gemini_coarse_subagent_verified",
+    "acp_proto.pi_negative_gating_verified",
+    "acp_proto.non_pi_false_positive_guard_verified",
+    "acp_proto.depth2_permission_and_inline_bounds_verified",
+    "acp_proto.bot_delegation_survives_caller_idle_verified",
 ];
 
 const MCP_SECURITY_REQUIRED_COVERAGE: &[&str] = &[
@@ -1350,6 +1380,7 @@ fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
         Scenario::UiPerfAsync => UI_PERF_ASYNC_REQUIRED_COVERAGE,
         Scenario::AcpLifecycleRecovery => ACP_LIFECYCLE_REQUIRED_COVERAGE,
         Scenario::AgySwarm => AGY_SWARM_REQUIRED_COVERAGE,
+        Scenario::AcpSubagentProtocols => ACP_SUBAGENT_PROTOCOLS_REQUIRED_COVERAGE,
         Scenario::McpPermissionAndSecurity => MCP_SECURITY_REQUIRED_COVERAGE,
         Scenario::BotKanbanDecoupling => BOT_DECOUPLING_REQUIRED_COVERAGE,
         Scenario::BotRedesignLifecycle => BOT_REDESIGN_LIFECYCLE_REQUIRED_COVERAGE,
@@ -1417,6 +1448,7 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "chaos.bots.git_observe_dedup",
     "chaos.bots.global_observe_skipped",
     "chaos.bots.commands_listed",
+    "chaos.bots.subagent_protocols",
     "chaos.channels.telegram_lifecycle",
     "chaos.channels.pairing_and_group_guard",
     "chaos.channels.multiplatform_lifecycle",

@@ -44,6 +44,17 @@ pub const FP_ACP_SET_MODE_UNSUPPORTED: &str = "acp.set_mode_unsupported";
 /// Failpoint: inject a transient JSON-RPC error when fetching a Codex child thread transcript
 /// (`thread/read` or `thread/items/list`).
 pub const FP_ACP_SUBAGENT_TRANSCRIPT_FETCH_FAULT: &str = "acp.subagent.transcript_fetch_fault";
+/// Failpoint: reorder ACP `session/update` frames so child steps arrive BEFORE their parent
+/// subagent spawn frame (orphan-child-first provisional merge).
+pub const FP_ACP_SUBAGENT_ORPHAN_CHILD_FIRST: &str = "acp.subagent.orphan_child_first";
+/// Failpoint: duplicate and deliver out-of-order subagent/child `session/update` frames
+/// (including replaying early `running` frames after `completed`) to verify idempotency and
+/// terminal-state monotonicity.
+pub const FP_ACP_SUBAGENT_DUPLICATE_AND_OUT_OF_ORDER: &str =
+    "acp.subagent.duplicate_and_out_of_order";
+/// Failpoint: inject a mid-child `session/request_permission` tagged with
+/// `_meta.claudeCode.parentToolUseId` referencing an active subagent run mid-turn.
+pub const FP_ACP_SUBAGENT_PERMISSION_MID_CHILD: &str = "acp.subagent.permission_mid_child";
 
 const DEFAULT_DUPLEX_CAPACITY: usize = 4096;
 const DEFAULT_PARTIAL_CHUNK_BYTES: usize = 11;
@@ -883,6 +894,27 @@ async fn run_sim_acp_agent(
                     }
                 };
 
+                let mut updates = turn.updates;
+
+                // Scoped subagent failpoints (checked only on turns containing matching frames so
+                // armed-vs-fired coverage remains honest with zero vacuous fires).
+                if let Some((parent_idx, child_idx)) = find_first_parent_child_pair(&updates)
+                    && failpoints
+                        .check(FP_ACP_SUBAGENT_ORPHAN_CHILD_FIRST)
+                        .is_err()
+                {
+                    let child_frame = updates.remove(child_idx);
+                    updates.insert(parent_idx, child_frame);
+                }
+
+                if has_subagent_tool_frames(&updates)
+                    && failpoints
+                        .check(FP_ACP_SUBAGENT_DUPLICATE_AND_OUT_OF_ORDER)
+                        .is_err()
+                {
+                    inject_duplicate_and_out_of_order_frames(&mut updates);
+                }
+
                 let chunk = active_chunk_bytes(&failpoints, turn.partial_chunk_bytes);
                 let inject_malformed =
                     turn.inject_malformed_line || failpoints.check(FP_ACP_MALFORMED_JSON).is_err();
@@ -890,28 +922,45 @@ async fn run_sim_acp_agent(
                     turn.inject_mid_stream_eof || failpoints.check(FP_ACP_MID_STREAM_EOF).is_err();
                 let inject_cancel_race =
                     turn.cancel_race_yields > 0 || failpoints.check(FP_ACP_CANCEL_RACE).is_err();
-                let perm_spec = turn.permission_request.or_else(|| {
-                    (failpoints.check(FP_ACP_INTERLEAVE_PERMISSION).is_err())
-                        .then(SimAcpPermissionSpec::default)
-                });
+                let mut perm_spec = turn.permission_request;
+                if perm_spec.is_none()
+                    && let Some(parent_id) = first_subagent_tool_call_id(&updates)
+                    && failpoints
+                        .check(FP_ACP_SUBAGENT_PERMISSION_MID_CHILD)
+                        .is_err()
+                {
+                    perm_spec = Some(claude_mid_child_permission_spec(&parent_id));
+                }
+                if perm_spec.is_none() && failpoints.check(FP_ACP_INTERLEAVE_PERMISSION).is_err() {
+                    perm_spec = Some(SimAcpPermissionSpec::default());
+                }
 
                 let mut cancelled = false;
 
-                // Emit first update (or all updates before permission/EOF).
-                if let Some(first_update) = turn.updates.first() {
+                // Determine how many initial updates to emit before a permission prompt or EOF:
+                // if `perm_spec` correlates to a specific parent subagent `toolCallId`, emit up
+                // through that parent spawn (at least 1 update) so correlation sees the live run.
+                let pre_perm_count = if updates.is_empty() {
+                    0
+                } else if let Some(ref perm) = perm_spec
+                    && let Some(corr) = extract_frame_parent_correlation(&perm.tool_call)
+                    && let Some(pos) = updates
+                        .iter()
+                        .position(|u| frame_tool_call_id(u).as_deref() == Some(corr.as_str()))
+                {
+                    pos + 1
+                } else {
+                    1
+                };
+
+                for pre_update in updates.iter().take(pre_perm_count) {
                     if let Some(rec) = state.lock().unwrap().sessions.get_mut(&session_id) {
-                        rec.replay_history.push(first_update.clone());
+                        rec.replay_history.push(pre_update.clone());
                     }
-                    let note = json!({
-                        "jsonrpc": JSONRPC_VERSION,
-                        "method": "session/update",
-                        "params": {
-                            "sessionId": session_id,
-                            "update": first_update,
-                        }
-                    });
+                    let note = build_session_update_note(&session_id, pre_update);
                     if write_json_line(&mut agent_tx, &note, chunk).await.is_err() {
-                        break;
+                        reader_task.abort();
+                        return;
                     }
                 }
 
@@ -948,15 +997,19 @@ async fn run_sim_acp_agent(
 
                 if !cancelled && let Some(perm) = perm_spec {
                     let perm_id = AcpJsonRpcId::String(format!("sim-perm-{}", id_gen.next_id()));
+                    let mut perm_params = json!({
+                        "sessionId": session_id,
+                        "toolCall": perm.tool_call,
+                        "options": perm.options,
+                    });
+                    if let Some(meta) = perm.tool_call.get("_meta").cloned() {
+                        perm_params["_meta"] = meta;
+                    }
                     let perm_req = json!({
                         "jsonrpc": JSONRPC_VERSION,
                         "id": perm_id,
                         "method": "session/request_permission",
-                        "params": {
-                            "sessionId": session_id,
-                            "toolCall": perm.tool_call,
-                            "options": perm.options,
-                        }
+                        "params": perm_params,
                     });
                     if write_json_line(&mut agent_tx, &perm_req, chunk)
                         .await
@@ -1008,18 +1061,11 @@ async fn run_sim_acp_agent(
                 }
 
                 if !cancelled {
-                    for update in turn.updates.iter().skip(1) {
+                    for update in updates.iter().skip(pre_perm_count) {
                         if let Some(rec) = state.lock().unwrap().sessions.get_mut(&session_id) {
                             rec.replay_history.push(update.clone());
                         }
-                        let note = json!({
-                            "jsonrpc": JSONRPC_VERSION,
-                            "method": "session/update",
-                            "params": {
-                                "sessionId": session_id,
-                                "update": update,
-                            }
-                        });
+                        let note = build_session_update_note(&session_id, update);
                         if write_json_line(&mut agent_tx, &note, chunk).await.is_err() {
                             reader_task.abort();
                             return;
@@ -2505,4 +2551,663 @@ fn record_codex_approval_response(
         .received_permission_responses
         .push((req_id.clone(), resp.clone()));
     Some((req_id, resp))
+}
+
+fn build_session_update_note(session_id: &str, update: &Value) -> Value {
+    let mut params = json!({
+        "sessionId": session_id,
+        "update": update,
+    });
+    if let Some(meta) = update.get("_meta").filter(|v| !v.is_null()) {
+        params["_meta"] = meta.clone();
+    }
+    json!({
+        "jsonrpc": JSONRPC_VERSION,
+        "method": "session/update",
+        "params": params,
+    })
+}
+
+fn frame_tool_call_id(update: &Value) -> Option<String> {
+    update
+        .get("toolCallId")
+        .or_else(|| update.get("tool_call_id"))
+        .or_else(|| update.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn extract_frame_parent_correlation(update: &Value) -> Option<String> {
+    canban_acp::extract_parent_correlation(update, update.get("_meta"))
+}
+
+fn find_first_parent_child_pair(updates: &[Value]) -> Option<(usize, usize)> {
+    for (child_idx, child) in updates.iter().enumerate() {
+        let Some(parent_id) = extract_frame_parent_correlation(child) else {
+            continue;
+        };
+        if let Some(parent_idx) = updates[..child_idx]
+            .iter()
+            .position(|u| frame_tool_call_id(u).as_deref() == Some(parent_id.as_str()))
+        {
+            return Some((parent_idx, child_idx));
+        }
+    }
+    None
+}
+
+fn is_subagent_like_frame(update: &Value) -> bool {
+    let su = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if su != "tool_call" && su != "tool_call_update" {
+        return false;
+    }
+    if update
+        .get("kind")
+        .and_then(Value::as_str)
+        .is_some_and(|k| k.eq_ignore_ascii_case("subagent"))
+    {
+        return true;
+    }
+    let name = update
+        .get("_meta")
+        .and_then(|m| m.get("claudeCode").or_else(|| m.get("claude_code")))
+        .and_then(|cc| cc.get("toolName").or_else(|| cc.get("tool_name")))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            update
+                .get("title")
+                .or_else(|| update.get("name"))
+                .and_then(Value::as_str)
+        });
+    name.is_some_and(canban_acp::is_subagent_tool_name)
+}
+
+fn has_subagent_tool_frames(updates: &[Value]) -> bool {
+    updates.iter().any(is_subagent_like_frame)
+}
+
+fn first_subagent_tool_call_id(updates: &[Value]) -> Option<String> {
+    updates
+        .iter()
+        .find(|u| is_subagent_like_frame(u))
+        .and_then(frame_tool_call_id)
+}
+
+fn inject_duplicate_and_out_of_order_frames(updates: &mut Vec<Value>) {
+    let first_parent_running = updates
+        .iter()
+        .find(|u| {
+            is_subagent_like_frame(u)
+                && u.get("status")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| !canban_acp::AgentRunStatus::from_str_lossy(s).is_terminal())
+        })
+        .cloned();
+    let first_child_running = updates
+        .iter()
+        .find(|u| {
+            extract_frame_parent_correlation(u).is_some()
+                && !is_subagent_like_frame(u)
+                && u.get("status")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| !canban_acp::AgentRunStatus::from_str_lossy(s).is_terminal())
+        })
+        .cloned();
+    let last_completed = updates
+        .iter()
+        .rev()
+        .find(|u| {
+            u.get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|s| canban_acp::AgentRunStatus::from_str_lossy(s).is_terminal())
+        })
+        .cloned();
+
+    // Duplicate a terminal completion frame, then replay stale early `running` frames out of order.
+    if let Some(done) = last_completed {
+        updates.push(done);
+    }
+    if let Some(child_run) = first_child_running {
+        updates.push(child_run.clone());
+        updates.push(child_run);
+    }
+    if let Some(parent_run) = first_parent_running {
+        updates.push(parent_run);
+    }
+}
+
+/// Builds a Claude-style mid-child `session/request_permission` payload correlated via
+/// `_meta.claudeCode.parentToolUseId`.
+pub fn claude_mid_child_permission_spec(parent_tool_use_id: &str) -> SimAcpPermissionSpec {
+    SimAcpPermissionSpec {
+        tool_call: json!({
+            "toolCallId": format!("tc-perm-{parent_tool_use_id}"),
+            "title": "Bash",
+            "kind": "execute",
+            "rawInput": { "command": "cargo check -p canban-acp" },
+            "_meta": {
+                "claudeCode": {
+                    "parentToolUseId": parent_tool_use_id,
+                    "toolName": "Bash",
+                }
+            }
+        }),
+        ..SimAcpPermissionSpec::default()
+    }
+}
+
+/// Builds a wire-faithful Claude Code (`claude-agent-acp`) turn exercising:
+/// - Depth-1 `Agent` subagent spawn with `subagent_type`, `model`, `description`, `prompt`
+/// - Child tool call correlated via `_meta.claudeCode.parentToolUseId` + `_meta.claudeCode.toolName`
+/// - Depth-2 nested `Task` subagent correlated under depth-1 via `_meta.claudeCode.parentToolUseId`
+/// - Depth-2 child tool call correlated under depth-2
+/// - Optional mid-child permission request correlated via `_meta.claudeCode.parentToolUseId`
+/// - Terminal completion returning `agent_id` for subsequent resume aliasing.
+pub fn claude_nested_subagent_turn(
+    tag: &str,
+    agent_id: &str,
+    with_mid_child_permission: bool,
+) -> SimAcpScriptedTurn {
+    let p1 = format!("toolu_claude_p1_{tag}");
+    let c1 = format!("toolu_claude_c1_{tag}");
+    let p2 = format!("toolu_claude_p2_{tag}");
+    let c2 = format!("toolu_claude_c2_{tag}");
+    SimAcpScriptedTurn {
+        updates: vec![
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": p1,
+                "title": "Agent",
+                "kind": "other",
+                "status": "running",
+                "rawInput": {
+                    "subagent_type": "Explore",
+                    "description": format!("Audit ACP wire normalization ({tag})"),
+                    "prompt": "Inspect crates/acp/src/normalize.rs and check child correlation",
+                    "model": "claude-sonnet-4-5",
+                },
+                "_meta": {
+                    "claudeCode": {
+                        "toolName": "Agent",
+                    }
+                }
+            }),
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": c1,
+                "title": "Read",
+                "kind": "read",
+                "status": "running",
+                "rawInput": { "file_path": "crates/acp/src/normalize.rs" },
+                "_meta": {
+                    "claudeCode": {
+                        "parentToolUseId": p1,
+                        "toolName": "Read",
+                    }
+                }
+            }),
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": c1,
+                "status": "completed",
+                "rawOutput": { "summary": "Read 635 lines of normalize.rs" },
+                "_meta": {
+                    "claudeCode": {
+                        "parentToolUseId": p1,
+                        "toolName": "Read",
+                    }
+                }
+            }),
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": p2,
+                "title": "Task",
+                "kind": "other",
+                "status": "running",
+                "rawInput": {
+                    "subagent_type": "verifier",
+                    "description": format!("Verify depth-2 permission correlation ({tag})"),
+                    "model": "claude-haiku-4-5",
+                },
+                "_meta": {
+                    "claudeCode": {
+                        "parentToolUseId": p1,
+                        "toolName": "Task",
+                    }
+                }
+            }),
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": c2,
+                "title": "Grep",
+                "kind": "search",
+                "status": "running",
+                "rawInput": { "pattern": "parentToolUseId" },
+                "_meta": {
+                    "claudeCode": {
+                        "parentToolUseId": p2,
+                        "toolName": "Grep",
+                    }
+                }
+            }),
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": c2,
+                "status": "completed",
+                "rawOutput": { "summary": "Matched 4 correlation sites" },
+                "_meta": {
+                    "claudeCode": {
+                        "parentToolUseId": p2,
+                        "toolName": "Grep",
+                    }
+                }
+            }),
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": p2,
+                "status": "completed",
+                "rawOutput": { "summary": "Depth-2 verification passed" },
+                "_meta": {
+                    "claudeCode": {
+                        "parentToolUseId": p1,
+                        "toolName": "Task",
+                    }
+                }
+            }),
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": p1,
+                "status": "completed",
+                "rawOutput": {
+                    "summary": format!("Claude audit complete ({tag})"),
+                    "agent_id": agent_id,
+                },
+                "_meta": {
+                    "claudeCode": {
+                        "toolName": "Agent",
+                        "agentId": agent_id,
+                    }
+                }
+            }),
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": format!("Claude nested subagent finished ({tag}).") }
+            }),
+        ],
+        permission_request: with_mid_child_permission
+            .then(|| claude_mid_child_permission_spec(&p1)),
+        ..SimAcpScriptedTurn::default()
+    }
+}
+
+/// Builds a wire-faithful Claude Code resumed subagent turn using `rawInput.resume = agent_id`
+/// under a fresh `toolCallId`, plus a correlated child step and completion.
+pub fn claude_resume_subagent_turn(tag: &str, agent_id: &str) -> SimAcpScriptedTurn {
+    let resume_call = format!("toolu_claude_resume_{tag}");
+    let step_call = format!("toolu_claude_resume_step_{tag}");
+    SimAcpScriptedTurn {
+        updates: vec![
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": resume_call,
+                "title": "Agent",
+                "kind": "other",
+                "status": "running",
+                "rawInput": {
+                    "resume": agent_id,
+                    "description": format!("Follow-up verification ({tag})"),
+                    "prompt": "Check edge cases on resumed session",
+                },
+                "_meta": {
+                    "claudeCode": {
+                        "toolName": "Agent",
+                    }
+                }
+            }),
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": step_call,
+                "title": "Bash",
+                "kind": "execute",
+                "status": "running",
+                "rawInput": { "command": "git diff --stat" },
+                "_meta": {
+                    "claudeCode": {
+                        "parentToolUseId": resume_call,
+                        "toolName": "Bash",
+                    }
+                }
+            }),
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": step_call,
+                "status": "completed",
+                "rawOutput": { "summary": "Working tree clean" },
+                "_meta": {
+                    "claudeCode": {
+                        "parentToolUseId": resume_call,
+                        "toolName": "Bash",
+                    }
+                }
+            }),
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": resume_call,
+                "status": "completed",
+                "rawOutput": {
+                    "summary": format!("Resumed follow-up complete ({tag})"),
+                    "agent_id": agent_id,
+                },
+                "_meta": {
+                    "claudeCode": {
+                        "toolName": "Agent",
+                        "agentId": agent_id,
+                    }
+                }
+            }),
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": format!("Resumed Claude agent {agent_id} cleanly.") }
+            }),
+        ],
+        ..SimAcpScriptedTurn::default()
+    }
+}
+
+/// Builds a wire-faithful Claude Code experimental Agent Teams turn exercising
+/// `TeamCreate`, `TeammateTool` (with correlated child step via `parentToolUseId`),
+/// `TaskCreate`, `SendMessage`, `TaskUpdate`, and `TeamDelete`.
+pub fn claude_teams_turn(tag: &str) -> SimAcpScriptedTurn {
+    let team = format!("claude-team-{tag}");
+    let tm_call = format!("toolu_teammate_{tag}");
+    SimAcpScriptedTurn {
+        updates: vec![
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": format!("toolu_team_create_{tag}"),
+                "title": "TeamCreate",
+                "kind": "other",
+                "status": "completed",
+                "rawInput": {
+                    "team_name": team,
+                    "description": format!("Auth Hardening Team ({tag})"),
+                },
+                "_meta": { "claudeCode": { "toolName": "TeamCreate", "teamName": team } }
+            }),
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": tm_call,
+                "title": "TeammateTool",
+                "kind": "other",
+                "status": "running",
+                "rawInput": {
+                    "operation": "spawn",
+                    "team_name": team,
+                    "name": "auditor",
+                    "subagent_type": "security-reviewer",
+                    "model": "claude-opus-4-6",
+                    "prompt": "Review token validation",
+                },
+                "_meta": { "claudeCode": { "toolName": "TeammateTool", "teamName": team } }
+            }),
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": format!("toolu_tm_step_{tag}"),
+                "title": "Read",
+                "kind": "read",
+                "status": "completed",
+                "rawInput": { "file_path": "crates/acp/src/normalize_acp_v1.rs" },
+                "_meta": {
+                    "claudeCode": {
+                        "parentToolUseId": tm_call,
+                        "toolName": "Read",
+                    }
+                }
+            }),
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": format!("toolu_task_create_{tag}"),
+                "title": "TaskCreate",
+                "kind": "other",
+                "status": "completed",
+                "rawInput": {
+                    "taskId": "task-1",
+                    "subject": "Verify permission correlation",
+                    "status": "in_progress",
+                    "owner": "auditor",
+                },
+                "_meta": { "claudeCode": { "toolName": "TaskCreate" } }
+            }),
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": format!("toolu_send_msg_{tag}_1"),
+                "title": "SendMessage",
+                "kind": "other",
+                "status": "completed",
+                "rawInput": {
+                    "team_name": team,
+                    "from": "team-lead",
+                    "recipient": "auditor",
+                    "type": "message",
+                    "content": format!("@auditor please verify permission gating for {tag}"),
+                    "seq": 1,
+                },
+                "_meta": { "claudeCode": { "toolName": "SendMessage", "teamName": team } }
+            }),
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": format!("toolu_task_update_{tag}"),
+                "title": "TaskUpdate",
+                "kind": "other",
+                "status": "completed",
+                "rawInput": {
+                    "taskId": "task-1",
+                    "status": "completed",
+                },
+                "_meta": { "claudeCode": { "toolName": "TaskUpdate" } }
+            }),
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": tm_call,
+                "title": "TeammateTool",
+                "kind": "other",
+                "status": "completed",
+                "rawInput": {
+                    "operation": "spawn",
+                    "team_name": team,
+                    "name": "auditor",
+                    "subagent_type": "security-reviewer",
+                },
+                "rawOutput": { "summary": "Security checks passed" },
+                "_meta": { "claudeCode": { "toolName": "TeammateTool", "teamName": team } }
+            }),
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": format!("toolu_team_delete_{tag}"),
+                "title": "TeamDelete",
+                "kind": "other",
+                "status": "completed",
+                "rawInput": { "team_name": team },
+                "_meta": { "claudeCode": { "toolName": "TeamDelete", "teamName": team } }
+            }),
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": format!("Claude Agent Team {team} completed.") }
+            }),
+        ],
+        ..SimAcpScriptedTurn::default()
+    }
+}
+
+/// Builds a wire-faithful OpenCode (`opencode acp`) `task` turn returning child `sessionID`
+/// in metadata/output while degrading cleanly to `SubagentVisibilityTier::Coarse` when child
+/// session events are absent.
+pub fn opencode_task_turn(tag: &str, child_session_id: &str) -> SimAcpScriptedTurn {
+    let call_id = format!("oc_task_{tag}");
+    SimAcpScriptedTurn {
+        updates: vec![
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": call_id,
+                "title": "task",
+                "kind": "other",
+                "status": "running",
+                "rawInput": {
+                    "subagent_type": "explore",
+                    "description": format!("OpenCode repository scan ({tag})"),
+                    "prompt": "Find all RPC endpoints in crates/app-server",
+                },
+                "metadata": {
+                    "sessionID": child_session_id,
+                }
+            }),
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": call_id,
+                "status": "completed",
+                "rawOutput": {
+                    "sessionID": child_session_id,
+                    "summary": format!("Indexed 42 RPC handlers ({tag})"),
+                },
+            }),
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": format!("OpenCode task completed ({child_session_id}).") }
+            }),
+        ],
+        ..SimAcpScriptedTurn::default()
+    }
+}
+
+/// Builds a wire-faithful Gemini CLI (`gemini --acp`) coarse subagent turn (`Codebase Investigator`
+/// + `kind == "subagent"`) that yields `SubagentVisibilityTier::Coarse` and `has_transcript = false`.
+pub fn gemini_coarse_subagent_turn(tag: &str) -> SimAcpScriptedTurn {
+    let call_id = format!("gem_sub_{tag}");
+    SimAcpScriptedTurn {
+        updates: vec![
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": call_id,
+                "title": "Codebase Investigator",
+                "kind": "subagent",
+                "status": "running",
+                "rawInput": {
+                    "objective": format!("Map SQLite schema migrations ({tag})"),
+                    "model": "gemini-2.5-pro",
+                },
+                "_meta": {
+                    "geminiCli": {
+                        "isSubagent": true,
+                        "agentName": "Codebase Investigator",
+                        "model": "gemini-2.5-pro",
+                    }
+                }
+            }),
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": call_id,
+                "status": "completed",
+                "rawOutput": {
+                    "text": format!("session_id: not-a-transcript-id\nMapped 35 schema migrations cleanly ({tag})"),
+                    "summary": format!("Mapped 35 schema migrations cleanly ({tag})"),
+                }
+            }),
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": format!("Gemini investigation finished ({tag}).") }
+            }),
+        ],
+        ..SimAcpScriptedTurn::default()
+    }
+}
+
+/// Builds a wire-faithful `pi` (`pi-acp`) turn emitting normal MCP tools named `"task"`,
+/// `"agent"`, `"invoke_subagent"`, `"TeamCreate"`, `"SendMessage"`, `"Codebase Investigator"`,
+/// and even a `kind == "subagent"` frame to verify strict unconditional negative-gating
+/// (0 `AgentRun`s, 0 `SwarmGroup`s, 0 `ChatContentPart::Subagent`, kept as `ChatContentPart::ToolCall`).
+pub fn pi_normal_task_tool_turn(tag: &str) -> SimAcpScriptedTurn {
+    let t1 = format!("pi_mcp_task_{tag}");
+    let t2 = format!("pi_mcp_agent_{tag}");
+    let t3 = format!("pi_mcp_invoke_{tag}");
+    let t4 = format!("pi_mcp_team_{tag}");
+    let t5 = format!("pi_mcp_send_{tag}");
+    let t6 = format!("pi_mcp_gem_{tag}");
+    SimAcpScriptedTurn {
+        updates: vec![
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": t1,
+                "title": "task",
+                "name": "task",
+                "kind": "other",
+                "status": "running",
+                "rawInput": {
+                    "action": "create",
+                    "description": format!("Normal MCP task item ({tag})"),
+                }
+            }),
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": t1,
+                "status": "completed",
+                "rawOutput": {
+                    "ok": true,
+                    "sessionID": "not-a-subagent-session",
+                    "summary": "Created todo task #7",
+                }
+            }),
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": t2,
+                "title": "agent",
+                "name": "agent",
+                "kind": "execute",
+                "status": "completed",
+                "rawInput": { "query": "status" },
+                "rawOutput": { "text": "Normal pi tool output" }
+            }),
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": t3,
+                "title": "invoke_subagent",
+                "kind": "subagent",
+                "status": "completed",
+                "rawInput": { "role": "noop" }
+            }),
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": t4,
+                "title": "TeamCreate",
+                "kind": "other",
+                "status": "completed",
+                "rawInput": { "team_name": "should-not-create" }
+            }),
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": t5,
+                "title": "SendMessage",
+                "kind": "other",
+                "status": "completed",
+                "rawInput": { "team_name": "should-not-create", "content": "noop" }
+            }),
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": t6,
+                "title": "Codebase Investigator",
+                "kind": "other",
+                "status": "completed",
+                "rawInput": { "objective": "noop" }
+            }),
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": format!("Pi completed normal MCP task tool ({tag}).") }
+            }),
+        ],
+        ..SimAcpScriptedTurn::default()
+    }
 }

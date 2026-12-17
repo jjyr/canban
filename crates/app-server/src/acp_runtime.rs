@@ -3810,8 +3810,6 @@ impl AppServer {
         } else {
             BTreeMap::new()
         };
-        let norm_ctx = canban_acp::NormalizeContext::for_backend(backend_kind)
-            .with_folded_tool_names(folded_map);
         let mut next_id = || self.next_id();
 
         let (patch_opt, full_msg_opt, orch_res) = {
@@ -3825,11 +3823,23 @@ impl AppServer {
                         return Ok((None, None, None));
                     }
 
-                    let known_keys: std::collections::BTreeSet<String> = db
-                        .list_agent_runs(thread_id, Some(msg_id), None, true)?
+                    let active_swarm_ref = db
+                        .list_swarm_groups_for_thread(thread_id)?
                         .into_iter()
-                        .map(|r| r.provider_run_key)
-                        .collect();
+                        .rev()
+                        .find(|s| s.status.is_active())
+                        .map(|s| s.provider_swarm_ref);
+                    let norm_ctx = canban_acp::NormalizeContext::for_backend(backend_kind)
+                        .with_folded_tool_names(folded_map.clone())
+                        .with_active_swarm_ref(active_swarm_ref);
+
+                    let mut known_keys = std::collections::BTreeSet::new();
+                    for run in db.list_agent_runs(thread_id, Some(msg_id), None, true)? {
+                        known_keys.insert(run.provider_run_key);
+                        if let Some(psid) = run.provider_session_id {
+                            known_keys.insert(psid);
+                        }
+                    }
                     let normalized = canban_acp::normalize_session_update(
                         &norm_ctx,
                         update_params,
@@ -4349,7 +4359,12 @@ impl AppServer {
                                 reason,
                             )?
                         } else {
-                            (0, Vec::new())
+                            db.settle_completed_turn_orchestration(
+                                thread_id,
+                                msg_id,
+                                acp_session_id,
+                                now_ms,
+                            )?
                         };
                         let refreshed = db.get_chat_message(msg_id)?.unwrap_or(msg);
                         return Ok((Some(refreshed), orch_count, orch_msgs));

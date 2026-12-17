@@ -7,7 +7,7 @@ use canban_types::{
     AgentRunItemRecord, AgentRunOrigin, AgentRunRecord, AgentRunStatus, ChatContentPart,
     MAX_AGENT_RUN_DEPTH, MAX_INLINE_SUBAGENT_STEPS, SubagentStep, SubagentVisibilityTier,
     SwarmBoardMessageRecord, SwarmGroupRecord, SwarmPlanStep, SwarmStatus,
-    ThreadOrchestrationBadge,
+    ThreadOrchestrationBadge, truncate_bounded_chars,
 };
 use rusqlite::{OptionalExtension, Row, params};
 use serde_json::Value;
@@ -234,9 +234,11 @@ impl Db<'_> {
                 ?24, ?25, ?26, ?27, ?28
              )
              ON CONFLICT(id) DO UPDATE SET
+                message_id = excluded.message_id,
                 acp_session_id = excluded.acp_session_id,
                 parent_run_id = excluded.parent_run_id,
                 swarm_id = excluded.swarm_id,
+                provider_run_key = excluded.provider_run_key,
                 provider_session_id = excluded.provider_session_id,
                 origin = excluded.origin,
                 role = excluded.role,
@@ -357,6 +359,27 @@ impl Db<'_> {
             .optional()?)
     }
 
+    /// Finds the canonical [`AgentRunRecord`] on `thread_id` matching an explicit
+    /// `provider_session_id` (e.g. Claude `agent_id` / `resume` or OpenCode `sessionID`).
+    pub fn find_agent_run_by_provider_session(
+        &self,
+        thread_id: &str,
+        provider_session_id: &str,
+    ) -> Result<Option<AgentRunRecord>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {AGENT_RUN_COLS} FROM agent_runs \
+                     WHERE thread_id = ?1 AND provider_session_id = ?2 \
+                     ORDER BY updated_at DESC, id ASC LIMIT 1"
+                ),
+                params![thread_id, provider_session_id],
+                agent_run_from_row,
+            )
+            .optional()?)
+    }
+
     pub fn find_agent_run_by_pending_action(
         &self,
         action_id: &str,
@@ -420,23 +443,184 @@ impl Db<'_> {
         Ok(count.clamp(0, u16::MAX as i64) as u16)
     }
 
+    /// Returns the `pending_action_id` of any descendant run currently in `waiting_permission`
+    /// under `parent_run_id` so flat depth-1 inline cards surface nested child approval waits.
+    pub fn find_descendant_pending_permission(
+        &self,
+        parent_run_id: &str,
+    ) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "WITH RECURSIVE descendants(id, depth) AS (
+                    SELECT id, 1 FROM agent_runs WHERE parent_run_id = ?1
+                    UNION ALL
+                    SELECT a.id, d.depth + 1
+                    FROM agent_runs a
+                    JOIN descendants d ON a.parent_run_id = d.id
+                    WHERE d.depth < 8
+                 )
+                 SELECT a.pending_action_id
+                 FROM agent_runs a
+                 JOIN descendants d ON a.id = d.id
+                 WHERE a.status = 'waiting_permission' AND a.pending_action_id IS NOT NULL
+                 ORDER BY a.updated_at DESC, a.id ASC
+                 LIMIT 1",
+                [parent_run_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?)
+    }
+
+    /// Recomputes `depth` for direct and transitive descendants of `root_id`, clamping within
+    /// `1..=MAX_AGENT_RUN_DEPTH` and detaching any child that would exceed `MAX_AGENT_RUN_DEPTH`.
+    /// Returns the IDs of any descendants detached to `depth = 1` so callers can project them.
+    pub fn refresh_descendant_depths(&self, root_id: &str, root_depth: u8) -> Result<Vec<String>> {
+        let mut queue: std::collections::VecDeque<(String, u8)> = std::collections::VecDeque::new();
+        queue.push_back((root_id.to_owned(), root_depth.clamp(1, MAX_AGENT_RUN_DEPTH)));
+        let mut visited: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        visited.insert(root_id.to_owned());
+        let mut detached_roots = Vec::new();
+
+        while let Some((pid, pdepth)) = queue.pop_front() {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id FROM agent_runs WHERE parent_run_id = ?1 ORDER BY id ASC")?;
+            let child_ids: Vec<String> = stmt
+                .query_map([&pid], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for cid in child_ids {
+                if !visited.insert(cid.clone()) {
+                    continue;
+                }
+                if pdepth >= MAX_AGENT_RUN_DEPTH {
+                    self.conn.execute(
+                        "UPDATE agent_runs SET parent_run_id = NULL, depth = 1 WHERE id = ?1",
+                        [&cid],
+                    )?;
+                    detached_roots.push(cid.clone());
+                    queue.push_back((cid, 1));
+                } else {
+                    let next_depth = pdepth.saturating_add(1);
+                    self.conn.execute(
+                        "UPDATE agent_runs SET depth = ?2 WHERE id = ?1",
+                        params![cid, next_depth as i64],
+                    )?;
+                    queue.push_back((cid, next_depth));
+                }
+            }
+        }
+        Ok(detached_roots)
+    }
+
+    /// Merges any early items, pending permission, and child references from a provisional
+    /// `AgentRun` into an existing canonical `AgentRun` (e.g. orphan-child-first on a resumed
+    /// `agent_id`), validating DAG acyclicity and `MAX_AGENT_RUN_DEPTH = 8` for every reparented
+    /// child, refreshing descendant depths, and deleting the provisional row.
+    ///
+    /// Returns `(preserved_pending_action_id, detached_depth1_child_ids)`.
+    pub fn merge_provisional_run_into_canonical(
+        &self,
+        provisional_id: &str,
+        canonical_id: &str,
+    ) -> Result<(Option<String>, Vec<String>)> {
+        if provisional_id == canonical_id {
+            return Ok((None, Vec::new()));
+        }
+        let prov_pending = self
+            .get_agent_run(provisional_id)?
+            .and_then(|r| r.pending_action_id);
+        let canonical_depth = self
+            .get_agent_run(canonical_id)?
+            .map(|r| r.depth.clamp(1, MAX_AGENT_RUN_DEPTH))
+            .unwrap_or(1);
+
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {AGENT_RUN_ITEM_COLS} FROM agent_run_items \
+             WHERE run_id = ?1 ORDER BY sequence ASC"
+        ))?;
+        let items: Vec<AgentRunItemRecord> = stmt
+            .query_map([provisional_id], agent_run_item_from_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+
+        for mut item in items {
+            item.run_id = canonical_id.to_owned();
+            item.sequence = 0;
+            let _ = self.upsert_agent_run_item(&item)?;
+        }
+
+        // Validate DAG acyclicity & depth bound per child before reparenting.
+        let mut child_stmt = self
+            .conn
+            .prepare("SELECT id FROM agent_runs WHERE parent_run_id = ?1 ORDER BY id ASC")?;
+        let child_ids: Vec<String> = child_stmt
+            .query_map([provisional_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(child_stmt);
+
+        let mut detached_roots = Vec::new();
+        for cid in child_ids {
+            if cid == canonical_id {
+                self.conn.execute(
+                    "UPDATE agent_runs SET parent_run_id = NULL, depth = 1 WHERE id = ?1",
+                    [&cid],
+                )?;
+                continue;
+            }
+            if let Some(chain_depth) = self.validated_parent_chain_depth(&cid, canonical_id)? {
+                let next_depth = chain_depth.saturating_add(1);
+                self.conn.execute(
+                    "UPDATE agent_runs SET parent_run_id = ?1, depth = ?2 WHERE id = ?3",
+                    params![canonical_id, next_depth as i64, cid],
+                )?;
+            } else {
+                self.conn.execute(
+                    "UPDATE agent_runs SET parent_run_id = NULL, depth = 1 WHERE id = ?1",
+                    [&cid],
+                )?;
+                detached_roots.push(cid);
+            }
+        }
+
+        self.conn
+            .execute("DELETE FROM agent_runs WHERE id = ?1", [provisional_id])?;
+
+        detached_roots.extend(self.refresh_descendant_depths(canonical_id, canonical_depth)?);
+        Ok((prov_pending, detached_roots))
+    }
+
     // --- AgentRunItems ---
 
     /// Inserts or updates a step/transcript item for `item.run_id`.
-    /// Deduplicates by `(run_id, provider_item_id)` when `provider_item_id` is `Some`.
+    /// Deduplicates by `(run_id, provider_item_id)` when `provider_item_id` is `Some`,
+    /// and never regresses a terminal step status (`completed`/`failed`/`cancelled`) back
+    /// to a non-terminal status (`running`/`pending`) on out-of-order replay.
     pub fn upsert_agent_run_item(&self, item: &AgentRunItemRecord) -> Result<AgentRunItemRecord> {
         let payload_json = serde_json::to_string(&item.payload)?;
         if let Some(ref pid) = item.provider_item_id
-            && let Some(existing_seq) = self
+            && let Some((existing_seq, existing_status)) = self
                 .conn
                 .query_row(
-                    "SELECT sequence FROM agent_run_items \
+                    "SELECT sequence, status FROM agent_run_items \
                      WHERE run_id = ?1 AND provider_item_id = ?2",
                     params![item.run_id, pid],
-                    |r| r.get::<_, i64>(0),
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
                 )
                 .optional()?
         {
+            let existing_terminal = existing_status
+                .as_deref()
+                .is_some_and(|s| AgentRunStatus::from_str_lossy(s).is_terminal());
+            let incoming_terminal = item
+                .status
+                .as_deref()
+                .is_some_and(|s| AgentRunStatus::from_str_lossy(s).is_terminal());
+            let effective_status = if existing_terminal && !incoming_terminal {
+                existing_status.clone()
+            } else {
+                item.status.clone()
+            };
             self.conn.execute(
                 "UPDATE agent_run_items SET
                     kind = ?3,
@@ -453,7 +637,7 @@ impl Db<'_> {
                     item.kind,
                     item.role,
                     item.name,
-                    item.status,
+                    effective_status,
                     item.text,
                     item.detail,
                     payload_json,
@@ -549,7 +733,11 @@ impl Db<'_> {
                     .unwrap_or_else(|| format!("step-{}", it.sequence)),
                 name: it.name.unwrap_or(it.kind),
                 status: it.status.unwrap_or_else(|| "completed".to_owned()),
-                detail: it.detail.or(it.text),
+                detail: it
+                    .detail
+                    .or(it.text)
+                    .map(|s| truncate_bounded_chars(&s, 256))
+                    .filter(|s| !s.is_empty()),
             })
             .collect())
     }
@@ -1071,6 +1259,104 @@ impl Db<'_> {
             stopped_workers + cancelled_runs + reconciled_swarms,
             updated_msgs,
         ))
+    }
+
+    /// Settles any unclosed non-delegation, non-swarm `agent_runs` left active when an ACP turn
+    /// finishes normally (`AcpSessionState::Idle`), e.g. if a closing `tool_call_update` was
+    /// dropped by a transient storage fault or omitted by the provider before `end_turn`.
+    ///
+    /// Strictly preserves async `origin = 'bot_delegation'` runs (resolved asynchronously by
+    /// `apply_delegation_writeback`), async persistent `origin = 'child_session'` runs (e.g.
+    /// Codex child threads that remain interactive while the parent is `Idle`), and multi-turn
+    /// `swarm_groups` / swarm workers. Only settles synchronous turn-scoped `origin = 'subagent_tool'`
+    /// runs and their exact matching inline `Subagent` parts.
+    pub fn settle_completed_turn_orchestration(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        acp_session_id: &str,
+        now_ms: u64,
+    ) -> Result<(usize, Vec<canban_types::ChatMessage>)> {
+        let now_i64 = now_ms as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, provider_run_key FROM agent_runs
+             WHERE thread_id = ?1
+               AND (message_id = ?2 OR acp_session_id = ?3)
+               AND swarm_id IS NULL
+               AND origin = 'subagent_tool'
+               AND status IN ('pending_init', 'running', 'waiting', 'waiting_permission')",
+        )?;
+        let settled_rows: Vec<(String, String)> = stmt
+            .query_map(params![thread_id, msg_id, acp_session_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if settled_rows.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+
+        let completed_runs = self.conn.execute(
+            "UPDATE agent_runs
+             SET status = 'completed',
+                 pending_action_id = NULL,
+                 finished_at = COALESCE(finished_at, MAX(started_at, ?1)),
+                 updated_at = ?1
+             WHERE thread_id = ?2
+               AND (message_id = ?3 OR acp_session_id = ?4)
+               AND swarm_id IS NULL
+               AND origin = 'subagent_tool'
+               AND status IN ('pending_init', 'running', 'waiting', 'waiting_permission')",
+            params![now_i64, thread_id, msg_id, acp_session_id],
+        )?;
+        if completed_runs == 0 {
+            return Ok((0, Vec::new()));
+        }
+
+        let settled_ids: std::collections::BTreeSet<&str> = settled_rows
+            .iter()
+            .flat_map(|(id, key)| [id.as_str(), key.as_str()])
+            .collect();
+
+        let mut updated_msgs = Vec::new();
+        if let Some(mut msg) = self.get_chat_message(msg_id)? {
+            let mut touched = false;
+            for part in &mut msg.parts {
+                if let ChatContentPart::Subagent {
+                    id,
+                    run_id,
+                    status,
+                    started_at,
+                    finished_at,
+                    pending_action_id,
+                    swarm_id,
+                    target_thread_id,
+                    ..
+                } = part
+                    && swarm_id.is_none()
+                    && target_thread_id.is_none()
+                    && (settled_ids.contains(id.as_str())
+                        || run_id.as_deref().is_some_and(|r| settled_ids.contains(r)))
+                {
+                    let parsed = AgentRunStatus::from_str_lossy(status);
+                    if parsed.is_active() && parsed != AgentRunStatus::Delegated {
+                        *status = AgentRunStatus::Completed.as_str().to_owned();
+                        let fin = started_at.map_or(now_ms, |s| now_ms.max(s));
+                        if finished_at.is_none() {
+                            *finished_at = Some(fin);
+                        }
+                        *pending_action_id = None;
+                        touched = true;
+                    }
+                }
+            }
+            if touched {
+                msg.updated_at = now_ms;
+                self.update_chat_message(&msg)?;
+                updated_msgs.push(msg);
+            }
+        }
+
+        Ok((completed_runs, updated_msgs))
     }
 
     fn reconcile_message_inline_orchestration(

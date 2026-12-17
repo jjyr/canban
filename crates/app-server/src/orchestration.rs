@@ -77,14 +77,41 @@ pub(crate) fn sync_subagent_part_for_run(
     // Nested depth >= 2 runs are persisted in `agent_runs` and summarized via `nested_run_count`
     // on their depth-1 ancestor to preserve flat chat hierarchy.
     if run.depth > 1 {
+        let before_len = msg.parts.len();
+        msg.parts.retain(|p| {
+            !matches!(
+                p,
+                ChatContentPart::Subagent { id, run_id, .. }
+                    if run_id.as_deref() == Some(run.id.as_str())
+                        || id == &run.provider_run_key
+                        || id == &run.id
+            )
+        });
+        let removed_stale = msg.parts.len() != before_len;
         if let Some(root) = find_depth_one_ancestor(db, run)? {
-            return sync_subagent_part_for_run(db, msg, &root);
+            let root_changed = sync_subagent_part_for_run(db, msg, &root)?;
+            return Ok(removed_stale || root_changed);
         }
-        return Ok(false);
+        return Ok(removed_stale);
     }
 
     let steps = db.latest_agent_run_steps(&run.id, MAX_INLINE_SUBAGENT_STEPS)?;
     let nested_run_count = db.count_nested_agent_runs(&run.id)?;
+    let descendant_pending_action = if run.pending_action_id.is_none() && !run.status.is_terminal()
+    {
+        db.find_descendant_pending_permission(&run.id)?
+    } else {
+        None
+    };
+    let effective_pending_action = run
+        .pending_action_id
+        .clone()
+        .or(descendant_pending_action.clone());
+    let effective_status = if descendant_pending_action.is_some() {
+        AgentRunStatus::WaitingPermission.as_str().to_owned()
+    } else {
+        run.status.as_str().to_owned()
+    };
 
     let existing_idx = msg.parts.iter().position(|p| {
         matches!(
@@ -100,15 +127,23 @@ pub(crate) fn sync_subagent_part_for_run(
         id: run.provider_run_key.clone(),
         role: run.role.clone(),
         model: run.model.clone(),
-        status: run.status.as_str().to_owned(),
-        task: run.task.clone(),
+        status: effective_status,
+        task: truncate_bounded_chars(&run.task, 256),
         latest_activity: run
             .latest_activity
             .as_deref()
             .map(|s| truncate_bounded_chars(s, MAX_SWARM_ACTIVITY_CHARS)),
         steps,
-        summary: run.summary.clone(),
-        error: run.error.clone(),
+        summary: run
+            .summary
+            .as_deref()
+            .map(|s| truncate_bounded_chars(s, 512))
+            .filter(|s| !s.is_empty()),
+        error: run
+            .error
+            .as_deref()
+            .map(|s| truncate_bounded_chars(s, 256))
+            .filter(|s| !s.is_empty()),
         started_at: Some(run.started_at),
         finished_at: run.finished_at,
         target_thread_id: run.target_thread_id.clone(),
@@ -120,7 +155,7 @@ pub(crate) fn sync_subagent_part_for_run(
         child_session_id: run.provider_session_id.clone(),
         step_count: run.step_count,
         has_transcript: run.has_transcript,
-        pending_action_id: run.pending_action_id.clone(),
+        pending_action_id: effective_pending_action,
         visibility_tier: run.visibility_tier,
     };
 
@@ -263,7 +298,33 @@ fn ensure_swarm_group_in_tx(
         if let Some(steps) = plan_steps
             && !steps.is_empty()
         {
-            existing.plan_steps = steps;
+            if steps.len() == 1
+                && let Some(ref incoming_id) = steps[0].id
+                && !existing.plan_steps.is_empty()
+            {
+                let incoming = &steps[0];
+                if let Some(target) = existing
+                    .plan_steps
+                    .iter_mut()
+                    .find(|s| s.id.as_deref() == Some(incoming_id.as_str()))
+                {
+                    if !incoming.label.trim().is_empty() {
+                        target.label = incoming.label.clone();
+                    }
+                    if !incoming.status.trim().is_empty() {
+                        target.status = incoming.status.clone();
+                    }
+                    if incoming.owner.is_some() {
+                        target.owner = incoming.owner.clone();
+                    }
+                } else if existing.plan_steps.len() < 64 {
+                    existing.plan_steps.push(incoming.clone());
+                }
+            } else {
+                let mut bounded = steps;
+                bounded.truncate(64);
+                existing.plan_steps = bounded;
+            }
         }
         if existing.status.is_terminal() && existing.finished_at.is_none() {
             existing.finished_at = Some(now_ms.max(existing.started_at));
@@ -278,6 +339,8 @@ fn ensure_swarm_group_in_tx(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(swarm_ref);
+    let mut initial_plan_steps = plan_steps.unwrap_or_default();
+    initial_plan_steps.truncate(64);
     let record = SwarmGroupRecord {
         id,
         thread_id: thread_id.to_owned(),
@@ -285,7 +348,7 @@ fn ensure_swarm_group_in_tx(
         provider_swarm_ref: swarm_ref.to_owned(),
         title: truncate_bounded_chars(title_str, MAX_SWARM_TITLE_CHARS),
         status,
-        plan_steps: plan_steps.unwrap_or_default(),
+        plan_steps: initial_plan_steps,
         board_head_seq: 0,
         started_at: now_ms,
         finished_at: status.is_terminal().then_some(now_ms),
@@ -308,6 +371,9 @@ fn ensure_provisional_run_in_tx(
         return Ok(existing);
     }
     if let Some(existing) = db.find_agent_run_by_correlation(thread_id, Some(msg_id), run_key)? {
+        return Ok(existing);
+    }
+    if let Some(existing) = db.find_agent_run_by_provider_session(thread_id, run_key)? {
         return Ok(existing);
     }
     let record = AgentRunRecord {
@@ -470,7 +536,7 @@ pub(crate) fn apply_normalized_events_in_tx(
                     None
                 };
 
-                let existing = if let Some(ref sw) = swarm {
+                let mut existing = if let Some(ref sw) = swarm {
                     db.find_agent_run_by_correlation(thread_id, None, &key)
                         .ok()
                         .flatten()
@@ -487,6 +553,53 @@ pub(crate) fn apply_normalized_events_in_tx(
                             .flatten()
                     })
                 };
+
+                // Canonical `agent_id` / `child_session_id` resume aliasing:
+                // attach resumed work strictly via explicit `provider_session_id` match rather
+                // than thread-wide `toolCallId` lookup (preventing cross-turn `toolCallId` collisions).
+                let mut merged_provisional = false;
+                let mut preserved_pending_action: Option<String> = None;
+                let mut detached_roots: Vec<String> = Vec::new();
+                if let Some(ref cid) = child_session_id {
+                    match existing {
+                        None => {
+                            existing = db.find_agent_run_by_provider_session(thread_id, cid)?;
+                        }
+                        Some(ref prov) if prov.provisional => {
+                            if let Some(mut canon) =
+                                db.find_agent_run_by_provider_session(thread_id, cid)?
+                                && canon.id != prov.id
+                            {
+                                let prov_id = prov.id.clone();
+                                let prov_key = prov.provider_run_key.clone();
+                                let (prov_pending, detached) =
+                                    db.merge_provisional_run_into_canonical(&prov_id, &canon.id)?;
+                                preserved_pending_action = prov_pending;
+                                detached_roots.extend(detached);
+                                merged_provisional = true;
+                                let before = msg.parts.len();
+                                msg.parts.retain(|p| {
+                                    !matches!(
+                                        p,
+                                        ChatContentPart::Subagent { id, run_id, .. }
+                                            if run_id.as_deref() == Some(prov_id.as_str())
+                                                || id == &prov_key
+                                                || id == &prov_id
+                                    )
+                                });
+                                if msg.parts.len() != before {
+                                    out.msg_changed = true;
+                                }
+                                canon.step_count = db.count_agent_run_items(&canon.id)?;
+                                if canon.step_count > 0 {
+                                    canon.has_transcript = true;
+                                }
+                                existing = Some(canon);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
 
                 let candidate_run_id = existing.as_ref().map(|ex| ex.id.as_str()).unwrap_or("");
                 let (validated_parent_id, computed_depth) = if let Some(ref parent) = parent_run {
@@ -519,17 +632,59 @@ pub(crate) fn apply_normalized_events_in_tx(
                     status
                 };
 
+                let prev_depth = existing.as_ref().map(|ex| ex.depth);
                 let mut run = if let Some(mut ex) = existing {
+                    let is_resumed_alias = (ex.provider_run_key != key || ex.message_id != msg.id)
+                        && child_session_id.is_some()
+                        && ex.provider_session_id.as_deref() == child_session_id.as_deref();
+
                     // Enforce monotonic lifecycle within the same generation:
                     // - Terminal runs never regress or switch terminal states within the same generation.
-                    // - `Stopped -> active` revival explicitly bumps `generation` and clears `finished_at`
-                    //   (blocked above when the owning swarm group is terminal).
-                    if !ex.status.is_terminal() {
+                    // - `Stopped -> active` revival or explicit `agent_id` resume under a new
+                    //   `toolCallId`/turn bumps `generation`, rebinds `(message_id, provider_run_key)`
+                    //   to the active turn (supporting both active and single-shot terminal-first
+                    //   resumes), and keeps Turn-1's historical inline card untouched (blocked above
+                    //   when the owning swarm group is terminal).
+                    // - Active `WaitingPermission` with a live `pending_action_id` is preserved
+                    //   against interleaved non-terminal `Running` updates until resolved/terminal.
+                    if is_resumed_alias {
+                        if ex.status.is_terminal() {
+                            ex.generation = ex.generation.saturating_add(1);
+                            ex.finished_at = effective_status
+                                .is_terminal()
+                                .then_some(now_ms.max(ex.started_at));
+                            ex.error = None;
+                            ex.pending_action_id = None;
+                            ex.status = effective_status;
+                        } else if !(ex.status == AgentRunStatus::WaitingPermission
+                            && ex.pending_action_id.is_some()
+                            && !effective_status.is_terminal())
+                        {
+                            ex.status = effective_status;
+                        }
+                        ex.message_id = msg.id.clone();
+                        ex.provider_run_key = key;
+                        if let Some(sid) = acp_session_id {
+                            ex.acp_session_id = Some(sid.to_owned());
+                        }
+                    } else if !ex.status.is_terminal() {
                         if ex.status == AgentRunStatus::Stopped && effective_status.is_active() {
                             ex.generation = ex.generation.saturating_add(1);
                             ex.finished_at = None;
                         }
-                        ex.status = effective_status;
+                        if !(ex.status == AgentRunStatus::WaitingPermission
+                            && ex.pending_action_id.is_some()
+                            && !effective_status.is_terminal())
+                        {
+                            ex.status = effective_status;
+                        }
+                    }
+                    if let Some(pend_act) = preserved_pending_action
+                        && !ex.status.is_terminal()
+                        && ex.pending_action_id.is_none()
+                    {
+                        ex.pending_action_id = Some(pend_act);
+                        ex.status = AgentRunStatus::WaitingPermission;
                     }
                     if let Some(r) = role.filter(|s| !s.trim().is_empty()) {
                         ex.role = r;
@@ -641,6 +796,9 @@ pub(crate) fn apply_normalized_events_in_tx(
                     }
                 }
                 db.save_agent_run(&run)?;
+                if prev_depth.is_some_and(|old| old != run.depth) || merged_provisional {
+                    detached_roots.extend(db.refresh_descendant_depths(&run.id, run.depth)?);
+                }
 
                 if let Some(ref sw) = swarm {
                     sync_swarm_anchor_to_owner_in_tx(db, msg, sw, now_ms, &mut out)?;
@@ -648,6 +806,13 @@ pub(crate) fn apply_normalized_events_in_tx(
                     out.board_head_seq = Some(sw.board_head_seq);
                 } else if sync_subagent_part_for_run(db, msg, &run)? {
                     out.msg_changed = true;
+                }
+                for detached_id in detached_roots {
+                    if let Some(detached_run) = db.get_agent_run(&detached_id)?
+                        && sync_subagent_part_for_run(db, msg, &detached_run)?
+                    {
+                        out.msg_changed = true;
+                    }
                 }
                 out.touched_run_id = Some(run.id);
             }
@@ -743,7 +908,9 @@ pub(crate) fn correlate_permission_to_agent_run_in_tx(
     action_id: &str,
     now_ms: u64,
 ) -> Result<Option<(Option<String>, String)>> {
-    let Some(mut run) = db.find_agent_run_by_correlation(thread_id, Some(&msg.id), correlation)?
+    let Some(mut run) = db
+        .find_agent_run_by_correlation(thread_id, Some(&msg.id), correlation)?
+        .or(db.find_agent_run_by_provider_session(thread_id, correlation)?)
     else {
         return Ok(None);
     };

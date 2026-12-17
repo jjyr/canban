@@ -123,13 +123,16 @@ pub enum AcpNormalizedEvent {
 pub struct NormalizeContext {
     pub backend: AcpBackendKind,
     /// When `false` (e.g. `pi`), generic tool names like `"task"` or `"agent"` are NOT
-    /// classified as subagent spawns unless the wire frame explicitly declares `kind == "subagent"`
-    /// or uses a structured `subagent_update` / ACP v2 event.
+    /// classified as subagent spawns.
     pub allow_tool_name_heuristics: bool,
     pub default_visibility_tier: SubagentVisibilityTier,
     /// Previously folded coordinator tool calls (`toolCallId -> canonical tool name`) so
     /// follow-up `tool_call_update` frames that omit `title`/`name` keep folding cleanly.
     pub folded_tool_names: BTreeMap<String, String>,
+    /// Active swarm reference on the current thread (if any), used to scope team-less
+    /// Claude Agent Teams follow-up tools (`SendMessage`/`TaskCreate`/`TaskUpdate`/`TaskList`)
+    /// without hijacking standalone todo or messaging tools.
+    pub active_swarm_ref: Option<String>,
 }
 
 impl NormalizeContext {
@@ -140,24 +143,34 @@ impl NormalizeContext {
                 allow_tool_name_heuristics: false,
                 default_visibility_tier: SubagentVisibilityTier::Opaque,
                 folded_tool_names: BTreeMap::new(),
+                active_swarm_ref: None,
             },
             AcpBackendKind::Codex => Self {
                 backend,
                 allow_tool_name_heuristics: true,
                 default_visibility_tier: SubagentVisibilityTier::FullTranscript,
                 folded_tool_names: BTreeMap::new(),
+                active_swarm_ref: None,
             },
             AcpBackendKind::Agy => Self {
                 backend,
                 allow_tool_name_heuristics: true,
                 default_visibility_tier: SubagentVisibilityTier::Coarse,
                 folded_tool_names: BTreeMap::new(),
+                active_swarm_ref: None,
             },
         }
     }
 
     pub fn with_folded_tool_names(mut self, folded_tool_names: BTreeMap<String, String>) -> Self {
         self.folded_tool_names = folded_tool_names;
+        self
+    }
+
+    pub fn with_active_swarm_ref(mut self, swarm_ref: Option<String>) -> Self {
+        self.active_swarm_ref = swarm_ref
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         self
     }
 }
@@ -170,6 +183,8 @@ pub fn is_subagent_tool_name(name: &str) -> bool {
         "invoke_subagent" | "spawn_agent" | "subagent" | "task" | "agent"
     ) || lower.starts_with("invoke_subagent")
         || lower.starts_with("spawn_agent")
+        || lower.starts_with("agent:")
+        || lower.starts_with("task:")
 }
 
 fn extract_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
@@ -188,45 +203,13 @@ fn extract_summary(val: &Value) -> Option<String> {
     extract_str(val, &["summary", "text", "result", "output", "message"]).map(str::to_owned)
 }
 
-fn extract_step_detail(
-    arguments: &Value,
-    output: Option<&Value>,
-    error: Option<&str>,
-) -> Option<String> {
-    if let Some(err) = error.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(err.to_owned());
-    }
-    if let Some(out) = output.and_then(extract_summary) {
-        return Some(out);
-    }
-    if let Some(s) = arguments.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(s.to_owned());
-    }
-    extract_str(
-        arguments,
-        &[
-            "command", "path", "file", "query", "pattern", "target", "url",
-        ],
-    )
-    .map(str::to_owned)
-}
-
-fn extract_claude_meta_parent(meta: Option<&Value>) -> Option<String> {
-    let m = meta?;
-    m.get("claudeCode")
-        .or_else(|| m.get("claude_code"))
-        .and_then(|cc| extract_str(cc, &["parentToolUseId", "parent_tool_use_id"]))
-        .or_else(|| extract_str(m, &["parentToolUseId", "parent_tool_use_id"]))
-        .map(str::to_owned)
-}
-
 /// Extracts parent run correlation key from an ACP `session/update` frame and its `_meta`.
 ///
 /// Correlation priority:
 /// 1. Explicit ACP v2 / structured parent fields (`parentRunId`, `parentSessionId`, `parentThreadId`)
 /// 2. Standard/extended tool correlation (`parentToolCallId`, `parent_tool_call_id`, `agentThreadId`)
 /// 3. Claude Code `_meta.claudeCode.parentToolUseId` (on either params `_meta` or `update._meta`)
-/// 4. OpenCode `parentID` / `parent_id`
+/// 4. OpenCode `parentID` / `parent_id` (on `update`, `metadata`, `rawInput`, `rawOutput`, or `_meta`)
 pub fn extract_parent_correlation(update: &Value, meta: Option<&Value>) -> Option<String> {
     if let Some(id) = extract_str(
         update,
@@ -245,13 +228,11 @@ pub fn extract_parent_correlation(update: &Value, meta: Option<&Value>) -> Optio
     ) {
         return Some(id.to_owned());
     }
-    if let Some(id) =
-        extract_claude_meta_parent(meta).or_else(|| extract_claude_meta_parent(update.get("_meta")))
-    {
+    if let Some(id) = crate::normalize_acp_v1::extract_claude_parent_tool_use_id(update, meta) {
         return Some(id);
     }
-    if let Some(id) = extract_str(update, &["parentID", "parent_id"]) {
-        return Some(id.to_owned());
+    if let Some(id) = crate::normalize_acp_v1::extract_opencode_parent_id(update, meta) {
+        return Some(id);
     }
     meta.and_then(|m| {
         extract_str(
@@ -270,25 +251,78 @@ pub fn extract_parent_correlation(update: &Value, meta: Option<&Value>) -> Optio
 }
 
 /// Extracts a parent/child run correlation key from an incoming `session/request_permission`
-/// request (`params._meta`, `tool_call._meta`, `tool_call.parentToolCallId`, `agentThreadId`,
-/// or `childSessionId`).
+/// request (`params._meta`, `tool_call._meta`, `_meta.claudeCode.{parentToolUseId,agentId}`,
+/// `tool_call.parentToolCallId`, `tool_call.metadata.sessionID`, `agentThreadId`, `agent_id`,
+/// `sessionID`, or `childSessionId`).
 pub fn extract_permission_parent_correlation(
     params: &AcpPermissionRequestParams,
 ) -> Option<String> {
-    extract_parent_correlation(&params.tool_call, params.effective_meta()).or_else(|| {
-        extract_str(
-            &params.tool_call,
-            &[
-                "childSessionId",
-                "child_session_id",
-                "subagentId",
-                "subagent_id",
-                "runId",
-                "run_id",
-            ],
-        )
-        .map(str::to_owned)
-    })
+    extract_parent_correlation(&params.tool_call, params.meta.as_ref())
+        .or_else(|| extract_parent_correlation(&params.tool_call, params.effective_meta()))
+        .or_else(|| {
+            crate::normalize_acp_v1::extract_claude_meta(
+                &params.tool_call,
+                params.meta.as_ref().or_else(|| params.effective_meta()),
+            )
+            .and_then(|cc| extract_str(cc, &["agentId", "agent_id", "sessionId", "session_id"]))
+            .map(str::to_owned)
+        })
+        .or_else(|| {
+            params
+                .tool_call
+                .get("metadata")
+                .and_then(|m| {
+                    extract_str(
+                        m,
+                        &[
+                            "sessionID",
+                            "session_id",
+                            "parentID",
+                            "parent_id",
+                            "childSessionId",
+                        ],
+                    )
+                })
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            extract_str(
+                &params.tool_call,
+                &[
+                    "childSessionId",
+                    "child_session_id",
+                    "subagentId",
+                    "subagent_id",
+                    "runId",
+                    "run_id",
+                    "agent_id",
+                    "agentId",
+                    "sessionID",
+                    "session_id",
+                ],
+            )
+            .map(str::to_owned)
+        })
+        .or_else(|| {
+            params.effective_meta().and_then(|m| {
+                extract_str(
+                    m,
+                    &[
+                        "childSessionId",
+                        "child_session_id",
+                        "subagentId",
+                        "subagent_id",
+                        "runId",
+                        "run_id",
+                        "agent_id",
+                        "agentId",
+                        "sessionID",
+                        "session_id",
+                    ],
+                )
+                .map(str::to_owned)
+            })
+        })
 }
 
 fn parse_swarm_plan_steps(val: &Value) -> Vec<SwarmPlanStep> {
@@ -520,6 +554,9 @@ pub fn normalize_session_update(
             }]
         }
         "tool_call" | "tool_call_update" => {
+            if ctx.backend == AcpBackendKind::Pi {
+                return Vec::new();
+            }
             let call_id = extract_str(update, &["toolCallId", "tool_call_id", "id"])
                 .unwrap_or("tool-call")
                 .to_owned();
@@ -555,127 +592,12 @@ pub fn normalize_session_update(
                 return agy_swarm_events;
             }
 
-            // 1. Check whether this tool call itself spawns/updates a subagent.
-            let is_subagent_kind = update
-                .get("kind")
-                .and_then(Value::as_str)
-                .is_some_and(|k| k.eq_ignore_ascii_case("subagent"));
-            let is_known_run = known_run_keys.contains(&call_id);
-            let is_subagent_call = is_known_run
-                || is_subagent_kind
-                || (ctx.allow_tool_name_heuristics && raw_name.is_some_and(is_subagent_tool_name));
-
-            let parent_key = extract_parent_correlation(update, meta).or_else(|| {
-                let sid = params.session_id.trim();
-                (!sid.is_empty() && sid != call_id && known_run_keys.contains(sid))
-                    .then(|| sid.to_owned())
-            });
-
-            if is_subagent_call {
-                let role = extract_str(
-                    &arguments,
-                    &[
-                        "role",
-                        "agent",
-                        "subagent_type",
-                        "subagent",
-                        "agentRole",
-                        "name",
-                    ],
-                )
-                .or_else(|| extract_str(update, &["role", "agentRole", "agent"]))
-                .or_else(|| raw_name.filter(|n| !is_subagent_tool_name(n)))
-                .map(str::to_owned);
-                let model = extract_str(&arguments, &["model"])
-                    .or_else(|| extract_str(update, &["model"]))
-                    .map(str::to_owned);
-                let task = extract_str(
-                    &arguments,
-                    &["task", "prompt", "description", "instruction"],
-                )
-                .or_else(|| extract_str(update, &["task", "prompt", "description"]))
-                .map(str::to_owned);
-                let latest_activity =
-                    extract_str(update, &["latestActivity", "latest_activity"]).map(str::to_owned);
-                let summary = update
-                    .get("summary")
-                    .or(output.as_ref())
-                    .and_then(extract_summary);
-                let child_session_id = extract_str(
-                    update,
-                    &[
-                        "childSessionId",
-                        "child_session_id",
-                        "sessionID",
-                        "agent_id",
-                        "agentId",
-                    ],
-                )
-                .or_else(|| {
-                    output.as_ref().and_then(|o| {
-                        extract_str(
-                            o,
-                            &[
-                                "childSessionId",
-                                "child_session_id",
-                                "sessionID",
-                                "agent_id",
-                                "agentId",
-                            ],
-                        )
-                    })
-                })
-                .map(str::to_owned);
-                let target_thread_id = extract_str(update, &["targetThreadId", "target_thread_id"])
-                    .or_else(|| extract_str(&arguments, &["targetThreadId", "target_thread_id"]))
-                    .map(str::to_owned);
-                let visibility_tier =
-                    if child_session_id.is_some() || ctx.backend == AcpBackendKind::Codex {
-                        SubagentVisibilityTier::FullTranscript
-                    } else {
-                        ctx.default_visibility_tier
-                    };
-
-                return vec![AcpNormalizedEvent::AgentRunUpsert {
-                    key: call_id,
-                    parent_key,
-                    swarm_ref: extract_str(update, &["swarmId", "swarm_id"]).map(str::to_owned),
-                    origin: AgentRunOrigin::SubagentTool,
-                    role,
-                    roster_name: None,
-                    model,
-                    status: AgentRunStatus::from_str_lossy(&status_str),
-                    task,
-                    latest_activity,
-                    summary,
-                    error,
-                    child_session_id,
-                    target_thread_id,
-                    depth: None,
-                    visibility_tier,
-                }];
-            }
-
-            // 2. Otherwise, if correlated to a parent AgentRun, emit an AgentRunStep.
-            if let Some(run_key) = parent_key {
-                let detail = extract_step_detail(&arguments, output.as_ref(), error.as_deref());
-                let step_kind = update
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool_call")
-                    .to_owned();
-                return vec![AcpNormalizedEvent::AgentRunStep {
-                    run_key,
-                    step_id: call_id,
-                    kind: step_kind,
-                    name: raw_name.unwrap_or_default().to_owned(),
-                    status: status_str,
-                    detail,
-                    raw_payload: update.clone(),
-                }];
-            }
-
-            Vec::new()
+            crate::normalize_acp_v1::normalize_acp_v1_tool_update(
+                ctx,
+                params,
+                known_run_keys,
+                now_ms,
+            )
         }
         _ => Vec::new(),
     }

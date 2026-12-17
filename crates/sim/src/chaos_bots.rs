@@ -20,7 +20,10 @@ use rand::{Rng, rngs::StdRng};
 use serde_json::{Value, json};
 
 use crate::{
-    acp_fake::{SimAcpPermissionSpec, SimAcpScriptedTurn},
+    acp_fake::{
+        SimAcpPermissionSpec, SimAcpScriptedTurn, claude_nested_subagent_turn, claude_teams_turn,
+        gemini_coarse_subagent_turn, opencode_task_turn, pi_normal_task_tool_turn,
+    },
     exec::SimGitRepo,
     scenarios::multi_host_web_payload::{
         MOBILE_FORBIDDEN_SNAPSHOT_FIELDS, assert_mobile_snapshot_stripped,
@@ -106,6 +109,11 @@ pub enum BotChaosOp {
         op_pick: u8,
         tag: u32,
     },
+    SubagentProtocolChaos {
+        vendor_pick: u8,
+        fault_pick: u8,
+        tag: u32,
+    },
 }
 
 /// Samples a deterministic [`BotChaosOp`] from `rng`.
@@ -151,9 +159,18 @@ pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
             approve: rng.random_bool(0.75),
             tag,
         },
-        9 => BotChaosOp::MarkChatRead {
-            thread_pick: rng.random_range(0..16),
-        },
+        9 => {
+            let pick = rng.random_range(0..16);
+            if tag.is_multiple_of(3) {
+                BotChaosOp::MarkChatRead { thread_pick: pick }
+            } else {
+                BotChaosOp::SubagentProtocolChaos {
+                    vendor_pick: (pick % 5) as u8,
+                    fault_pick: (tag % 4) as u8,
+                    tag,
+                }
+            }
+        }
         10 | 17 => BotChaosOp::UpdateBotConfig {
             bot_pick: rng.random_range(0..16),
             preset_auto: rng.random_bool(0.50),
@@ -2601,6 +2618,124 @@ pub fn execute_bot_chaos_op(
                         json!({ "account_id": mp_acc_id }),
                     );
                 }
+            }
+        }
+        BotChaosOp::SubagentProtocolChaos {
+            vendor_pick,
+            fault_pick,
+            tag,
+        } => {
+            let Some(acp) = world.acp(&host) else {
+                return Ok(());
+            };
+            let is_pi = (*vendor_pick % 5) == 4;
+            let (thread_title, desired_agent) = if is_pi {
+                ("Chaos Pi Negative", "pi")
+            } else {
+                ("Chaos ACP Subagent", "agy")
+            };
+
+            let thread_id = if let Some(existing) = snap
+                .chat_threads
+                .iter()
+                .find(|t| t.title == thread_title && !t.archived)
+            {
+                existing.id.clone()
+            } else {
+                match world.server_call(
+                    &host,
+                    "chat.thread.create",
+                    json!({
+                        "scope_id": GLOBAL_PROJECT_ID,
+                        "title": thread_title,
+                        "acp_agent": desired_agent,
+                    }),
+                ) {
+                    Ok(v) => match v["thread"]["id"].as_str() {
+                        Some(id) => id.to_owned(),
+                        None => return Ok(()),
+                    },
+                    Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                    Err(err) => return Err(err),
+                }
+            };
+
+            let tag_str = format!("c{tag}");
+            let with_perm = (*vendor_pick % 5) == 0 && (*fault_pick % 2) == 0;
+            let mut turn = match vendor_pick % 5 {
+                0 => {
+                    claude_nested_subagent_turn(&tag_str, &format!("chaos-agent-{tag}"), with_perm)
+                }
+                1 => claude_teams_turn(&tag_str),
+                2 => opencode_task_turn(&tag_str, &format!("ses_chaos_oc_{tag}")),
+                3 => gemini_coarse_subagent_turn(&tag_str),
+                _ => pi_normal_task_tool_turn(&tag_str),
+            };
+            // Deterministic orphan-child-first & duplicate/out-of-order perturbation on Claude turns.
+            if (*vendor_pick % 5) == 0 && (*fault_pick % 4) == 1 && turn.updates.len() >= 3 {
+                turn.updates.swap(0, 1);
+                let replay_first = turn.updates[1].clone();
+                turn.updates.push(replay_first);
+            }
+            acp.enqueue_turn(turn);
+
+            let send_res = match world.server_call(
+                &host,
+                "chat.send",
+                json!({
+                    "thread_id": thread_id,
+                    "client_request_key": format!("chaos-subagent-proto-{tag}"),
+                    "text": format!("Chaos subagent protocol probe {tag}"),
+                }),
+            ) {
+                Ok(v) => v,
+                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            };
+            let Some(msg_id) = send_res["assistant_message_id"].as_str().map(str::to_owned) else {
+                return Ok(());
+            };
+
+            if with_perm && let Some(act_id) = wait_chaos_open_permission(world, &host, &thread_id)
+            {
+                let _ = world.server_call(
+                    &host,
+                    "action.resolve",
+                    json!({
+                        "action_id": act_id,
+                        "resolution_request_key": format!("chaos-sub-perm-res-{tag}"),
+                        "decision": "approve",
+                        "option_id": "allow_once",
+                    }),
+                );
+            }
+
+            if let Some(completed_msg) = wait_chaos_msg_completed(world, &host, &thread_id, &msg_id)
+            {
+                if is_pi {
+                    ensure!(
+                        !completed_msg.parts.iter().any(|p| matches!(
+                            p,
+                            ChatContentPart::Subagent { .. } | ChatContentPart::SwarmAnchor { .. }
+                        )),
+                        "CHAOS PI NEGATIVE GATE VIOLATION: pi message contained Subagent/SwarmAnchor parts: {:?}",
+                        completed_msg.parts
+                    );
+                    if let Ok(runs_val) = world.server_call(
+                        &host,
+                        "agent.runs.list",
+                        json!({ "thread_id": thread_id, "include_nested": true }),
+                    ) && let Some(arr) = runs_val["runs"].as_array()
+                    {
+                        ensure!(
+                            arr.is_empty(),
+                            "CHAOS PI NEGATIVE GATE VIOLATION: pi thread produced {} agent_runs",
+                            arr.len()
+                        );
+                    }
+                    world.hit("chaos.bots.subagent_pi_negative_gated");
+                }
+                world.hit("chaos.bots.subagent_protocols");
             }
         }
     }

@@ -7,6 +7,7 @@
 pub mod codex_app_server;
 pub mod launch;
 pub mod normalize;
+pub mod normalize_acp_v1;
 pub mod normalize_agy;
 pub mod protocol;
 pub mod skills;

@@ -1,4 +1,5 @@
 pub mod acp_lifecycle_recovery;
+pub mod acp_subagent_protocols;
 pub mod agy_swarm;
 pub mod bot_kanban_decoupling;
 pub mod bot_redesign_lifecycle;
@@ -78,6 +79,7 @@ pub enum Scenario {
     UiHoverStability,
     UiPerfAsync,
     AcpLifecycleRecovery,
+    AcpSubagentProtocols,
     AgySwarm,
     McpPermissionAndSecurity,
     BotKanbanDecoupling,
@@ -118,6 +120,7 @@ impl Scenario {
         Scenario::UiHoverStability,
         Scenario::UiPerfAsync,
         Scenario::AcpLifecycleRecovery,
+        Scenario::AcpSubagentProtocols,
         Scenario::AgySwarm,
         Scenario::McpPermissionAndSecurity,
         Scenario::BotKanbanDecoupling,
@@ -158,6 +161,7 @@ impl Scenario {
             Scenario::UiHoverStability => "ui_hover_stability",
             Scenario::UiPerfAsync => "ui_perf_async",
             Scenario::AcpLifecycleRecovery => "acp_lifecycle_recovery",
+            Scenario::AcpSubagentProtocols => "acp_subagent_protocols",
             Scenario::AgySwarm => "agy_swarm",
             Scenario::McpPermissionAndSecurity => "mcp_permission_and_security",
             Scenario::BotKanbanDecoupling => "bot_kanban_decoupling",
@@ -205,6 +209,9 @@ impl Scenario {
             "ui_perf_async" | "ui_perf" => Ok(Scenario::UiPerfAsync),
             "acp_lifecycle_recovery" | "acp_lifecycle" | "acp" => {
                 Ok(Scenario::AcpLifecycleRecovery)
+            }
+            "acp_subagent_protocols" | "acp_subagents" | "subagent_protocols" => {
+                Ok(Scenario::AcpSubagentProtocols)
             }
             "agy_swarm" | "agy" => Ok(Scenario::AgySwarm),
             "mcp_permission_and_security" | "mcp_security" | "mcp" => {
@@ -274,6 +281,7 @@ pub fn run_scenario(scenario: Scenario, seed: u64, ops: usize) -> Result<u64> {
         Scenario::UiHoverStability => ui_hover_stability::run(seed),
         Scenario::UiPerfAsync => ui_perf_async::run(seed),
         Scenario::AcpLifecycleRecovery => acp_lifecycle_recovery::run(seed),
+        Scenario::AcpSubagentProtocols => acp_subagent_protocols::run(seed),
         Scenario::AgySwarm => agy_swarm::run(seed),
         Scenario::McpPermissionAndSecurity => mcp_permission_and_security::run(seed),
         Scenario::BotKanbanDecoupling => bot_kanban_decoupling::run(seed),
