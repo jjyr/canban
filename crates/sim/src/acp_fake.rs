@@ -205,6 +205,10 @@ pub struct SimCodexChildThread {
     pub interrupted_count: usize,
     pub unsubscribed_count: usize,
     pub resumed_count: usize,
+    /// When > 0, child `turn/start` emits this many child-thread streaming notifications
+    /// (`item/agentMessage/delta`, `item/started` commandExecution, `turn/plan/updated`)
+    /// to test child-stream isolation and idle-parent `run_reader` non-deadlock (>512).
+    pub emit_stream_burst_on_start: usize,
 }
 
 /// Inspectable shared state for [`SimAcpTransport`].
@@ -1777,7 +1781,7 @@ async fn run_sim_codex_app_server_agent(
 
                 // Child thread `turn/start` (e.g. from `control_child(Resume { text })`)
                 // updates the simulated child thread directly without consuming a parent scripted turn.
-                let is_child_thread = {
+                let child_burst_count = {
                     let mut st = state.lock().unwrap();
                     if let Some(child) = st.codex_child_threads.get_mut(&thread_id) {
                         let now_ms = clock.now_ms();
@@ -1799,12 +1803,12 @@ async fn run_sim_codex_app_server_agent(
                                 }
                             }));
                         }
-                        true
+                        Some(child.emit_stream_burst_on_start)
                     } else {
-                        false
+                        None
                     }
                 };
-                if is_child_thread {
+                if let Some(burst_count) = child_burst_count {
                     let chunk = active_chunk_bytes(&failpoints, None);
                     let start_resp = json!({
                         "jsonrpc": JSONRPC_VERSION,
@@ -1821,6 +1825,51 @@ async fn run_sim_codex_app_server_agent(
                         .is_err()
                     {
                         break;
+                    }
+                    // Emit child-thread streaming notifications (which must NOT leak into
+                    // parent chat or deadlock `run_reader` when parent is idle).
+                    for idx in 0..burst_count {
+                        let child_notif = match idx % 3 {
+                            0 => json!({
+                                "jsonrpc": JSONRPC_VERSION,
+                                "method": "item/agentMessage/delta",
+                                "params": {
+                                    "threadId": thread_id,
+                                    "turnId": turn_id,
+                                    "itemId": format!("child-msg-{idx}"),
+                                    "delta": format!("child-stream-chunk-{idx}"),
+                                }
+                            }),
+                            1 => json!({
+                                "jsonrpc": JSONRPC_VERSION,
+                                "method": "item/started",
+                                "params": {
+                                    "threadId": thread_id,
+                                    "turnId": turn_id,
+                                    "item": {
+                                        "type": "commandExecution",
+                                        "id": format!("child-cmd-{idx}"),
+                                        "command": "echo child-isolated",
+                                    }
+                                }
+                            }),
+                            _ => json!({
+                                "jsonrpc": JSONRPC_VERSION,
+                                "method": "turn/plan/updated",
+                                "params": {
+                                    "threadId": thread_id,
+                                    "turnId": turn_id,
+                                    "plan": [{ "step": "child private plan", "status": "in_progress" }],
+                                }
+                            }),
+                        };
+                        if write_json_line(&mut agent_tx, &child_notif, chunk)
+                            .await
+                            .is_err()
+                        {
+                            reader_task.abort();
+                            return;
+                        }
                     }
                     continue;
                 }
@@ -1913,12 +1962,22 @@ async fn run_sim_codex_app_server_agent(
                 let mut cancelled = false;
                 let item_id = format!("item-sim-{}", id_gen.next_id());
 
-                if let Some(first_update) = turn.updates.first()
-                    && let Some(note) =
-                        codex_notification_from_update(&thread_id, &turn_id, &item_id, first_update)
-                    && write_json_line(&mut agent_tx, &note, chunk).await.is_err()
-                {
-                    break;
+                if let Some(first_update) = turn.updates.first() {
+                    let mut write_failed = false;
+                    for note in codex_notifications_from_update(
+                        &thread_id,
+                        &turn_id,
+                        &item_id,
+                        first_update,
+                    ) {
+                        if write_json_line(&mut agent_tx, &note, chunk).await.is_err() {
+                            write_failed = true;
+                            break;
+                        }
+                    }
+                    if write_failed {
+                        break;
+                    }
                 }
 
                 if inject_eof {
@@ -2016,12 +2075,13 @@ async fn run_sim_codex_app_server_agent(
 
                 if !cancelled {
                     for update in turn.updates.iter().skip(1) {
-                        if let Some(note) =
-                            codex_notification_from_update(&thread_id, &turn_id, &item_id, update)
-                            && write_json_line(&mut agent_tx, &note, chunk).await.is_err()
+                        for note in
+                            codex_notifications_from_update(&thread_id, &turn_id, &item_id, update)
                         {
-                            reader_task.abort();
-                            return;
+                            if write_json_line(&mut agent_tx, &note, chunk).await.is_err() {
+                                reader_task.abort();
+                                return;
+                            }
                         }
                     }
                 }
@@ -2072,15 +2132,17 @@ async fn run_sim_codex_app_server_agent(
     reader_task.abort();
 }
 
-fn codex_notification_from_update(
+fn codex_notifications_from_update(
     thread_id: &str,
     turn_id: &str,
     default_item_id: &str,
     update: &Value,
-) -> Option<Value> {
+) -> Vec<Value> {
     // Allow scenarios to inject authentic raw Codex v0.174 JSON-RPC notifications verbatim.
     if let Some(raw_notif) = update.get("codexNotification") {
-        let method = raw_notif.get("method").and_then(Value::as_str)?;
+        let Some(method) = raw_notif.get("method").and_then(Value::as_str) else {
+            return Vec::new();
+        };
         let mut params = raw_notif
             .get("params")
             .cloned()
@@ -2092,6 +2154,35 @@ fn codex_notification_from_update(
                 obj.entry("turnId")
                     .or_insert_with(|| Value::String(turn_id.to_owned()));
             }
+            if method == "thread/started"
+                && let Some(thread_obj) = obj.get_mut("thread").and_then(Value::as_object_mut)
+            {
+                if thread_obj
+                    .get("parentThreadId")
+                    .and_then(Value::as_str)
+                    .is_some_and(str::is_empty)
+                {
+                    thread_obj.insert(
+                        "parentThreadId".to_owned(),
+                        Value::String(thread_id.to_owned()),
+                    );
+                }
+                if let Some(spawn_obj) = thread_obj
+                    .get_mut("source")
+                    .and_then(|s| s.get_mut("subAgent"))
+                    .and_then(|sa| sa.get_mut("thread_spawn"))
+                    .and_then(Value::as_object_mut)
+                    && spawn_obj
+                        .get("parent_thread_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(str::is_empty)
+                {
+                    spawn_obj.insert(
+                        "parent_thread_id".to_owned(),
+                        Value::String(thread_id.to_owned()),
+                    );
+                }
+            }
             if let Some(item_obj) = obj.get_mut("item").and_then(Value::as_object_mut)
                 && item_obj.get("type").and_then(Value::as_str) == Some("collabAgentToolCall")
             {
@@ -2100,11 +2191,11 @@ fn codex_notification_from_update(
                     .or_insert_with(|| Value::String(thread_id.to_owned()));
             }
         }
-        return Some(json!({
+        return vec![json!({
             "jsonrpc": JSONRPC_VERSION,
             "method": method,
             "params": params,
-        }));
+        })];
     }
 
     let kind = update
@@ -2113,11 +2204,14 @@ fn codex_notification_from_update(
         .unwrap_or("");
     match kind {
         "agent_message_chunk" => {
-            let delta = update
+            let Some(delta) = update
                 .get("content")
                 .and_then(|c| c.get("text").and_then(Value::as_str).or_else(|| c.as_str()))
-                .or_else(|| update.get("text").and_then(Value::as_str))?;
-            Some(json!({
+                .or_else(|| update.get("text").and_then(Value::as_str))
+            else {
+                return Vec::new();
+            };
+            vec![json!({
                 "jsonrpc": JSONRPC_VERSION,
                 "method": "item/agentMessage/delta",
                 "params": {
@@ -2126,14 +2220,17 @@ fn codex_notification_from_update(
                     "itemId": default_item_id,
                     "delta": delta,
                 }
-            }))
+            })]
         }
         "agent_thought_chunk" => {
-            let delta = update
+            let Some(delta) = update
                 .get("content")
                 .and_then(|c| c.get("text").and_then(Value::as_str).or_else(|| c.as_str()))
-                .or_else(|| update.get("text").and_then(Value::as_str))?;
-            Some(json!({
+                .or_else(|| update.get("text").and_then(Value::as_str))
+            else {
+                return Vec::new();
+            };
+            vec![json!({
                 "jsonrpc": JSONRPC_VERSION,
                 "method": "item/reasoning/summaryTextDelta",
                 "params": {
@@ -2142,7 +2239,7 @@ fn codex_notification_from_update(
                     "itemId": format!("{default_item_id}-reason"),
                     "delta": delta,
                 }
-            }))
+            })]
         }
         "tool_call" => {
             let call_id = update
@@ -2153,7 +2250,7 @@ fn codex_notification_from_update(
                 .get("title")
                 .and_then(Value::as_str)
                 .unwrap_or("Run command");
-            Some(json!({
+            vec![json!({
                 "jsonrpc": JSONRPC_VERSION,
                 "method": "item/started",
                 "params": {
@@ -2165,7 +2262,7 @@ fn codex_notification_from_update(
                         "command": title,
                     }
                 }
-            }))
+            })]
         }
         "tool_call_update" => {
             let call_id = update
@@ -2181,7 +2278,7 @@ fn codex_notification_from_update(
                 .or_else(|| update.get("rawOutput"))
                 .cloned()
                 .unwrap_or(Value::Null);
-            Some(json!({
+            vec![json!({
                 "jsonrpc": JSONRPC_VERSION,
                 "method": "item/completed",
                 "params": {
@@ -2194,7 +2291,7 @@ fn codex_notification_from_update(
                         "aggregatedOutput": output,
                     }
                 }
-            }))
+            })]
         }
         "subagent_update" => {
             let subagent_id = update
@@ -2237,6 +2334,35 @@ fn codex_notification_from_update(
             if let Some(msg) = agent_message {
                 agent_state["message"] = Value::String(msg.to_owned());
             }
+            let mut out = Vec::new();
+            // Emit real Codex v0.174 `thread/started` carrying `source.subAgent.thread_spawn`
+            // on initial spawn (never placing a fictional `source` field on `collabAgentToolCall`).
+            if tool == "spawnAgent"
+                && let Some(role) = update.get("role").and_then(Value::as_str)
+            {
+                out.push(json!({
+                    "jsonrpc": JSONRPC_VERSION,
+                    "method": "thread/started",
+                    "params": {
+                        "thread": {
+                            "id": subagent_id,
+                            "parentThreadId": thread_id,
+                            "agentRole": role,
+                            "model": update.get("model").cloned().unwrap_or(Value::Null),
+                            "status": { "type": "active", "activeFlags": [] },
+                            "source": {
+                                "subAgent": {
+                                    "thread_spawn": {
+                                        "parent_thread_id": thread_id,
+                                        "depth": 1,
+                                        "agent_role": role,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }));
+            }
             let mut item = json!({
                 "type": "collabAgentToolCall",
                 "id": format!("call-{tool}-{subagent_id}"),
@@ -2248,24 +2374,13 @@ fn codex_notification_from_update(
                     subagent_id: agent_state,
                 },
             });
-            if let Some(role) = update.get("role").and_then(Value::as_str) {
-                item["source"] = json!({
-                    "subAgent": {
-                        "thread_spawn": {
-                            "parent_thread_id": thread_id,
-                            "depth": 1,
-                            "agent_role": role,
-                        }
-                    }
-                });
-            }
             if let Some(model) = update.get("model") {
                 item["model"] = model.clone();
             }
             if let Some(task) = update.get("task") {
                 item["prompt"] = task.clone();
             }
-            Some(json!({
+            out.push(json!({
                 "jsonrpc": JSONRPC_VERSION,
                 "method": "item/completed",
                 "params": {
@@ -2273,9 +2388,10 @@ fn codex_notification_from_update(
                     "turnId": turn_id,
                     "item": item,
                 }
-            }))
+            }));
+            out
         }
-        _ => None,
+        _ => Vec::new(),
     }
 }
 

@@ -467,14 +467,9 @@ async fn serve_stream(
         let srv = server.clone();
         let params = input["params"].clone();
         let call_res = match method.as_str() {
-            "agent.run.transcript" => srv
-                .agent_run_transcript_rpc_async(params)
-                .await
-                .map(|r| (r, false)),
-            "agent.run.control" => srv
-                .agent_run_control_rpc_async(params)
-                .await
-                .map(|r| (r, false)),
+            "agent.run.transcript" | "agent.run.control" => {
+                srv.call_inner_async(&method, params, true).await
+            }
             _ => {
                 server
                     .run_work(move || srv.call_inner(&method, params, true))

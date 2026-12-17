@@ -3,23 +3,34 @@
 //! Exercises the native Codex (`codex app-server` v0.174) subagent protocol end-to-end over
 //! real [`canban_acp::CodexAppServerSession`] + `tokio::io::duplex` + `AppServer` + SQLite +
 //! framed JSON-RPC (`serve_local_stream`):
-//! 1. **Codex identity invariant**: `spawnAgent` (`item/started` with empty `receiverThreadIds`
-//!    followed by `item/completed` with `receiverThreadIds`) -> `sendInput` -> `wait` ->
-//!    `closeAgent` targeting the same `receiverThreadId` produces **exactly 1** `AgentRun` row
-//!    and **1** inline `ChatContentPart::Subagent` (never 4 cards), preserves `Completed` over
-//!    subsequent `closeAgent` (`shutdown`), and ignores dead/nonexistent notifications
-//!    (`item/collabAgentToolCall/delta`, `subagent/update`).
-//! 2. **`subAgentActivity` streaming & inline cap**: 10 distinct `subAgentActivity` items
+//! 1. **Codex identity invariant & authentic v0.174 wire schemas**: real `thread/started`
+//!    (`thread.source.subAgent.thread_spawn`) + `spawnAgent` (`item/started` with empty
+//!    `receiverThreadIds` followed by `item/completed` with `receiverThreadIds`) -> `sendInput` ->
+//!    `wait` -> `closeAgent` targeting the same `receiverThreadId` produces **exactly 1** depth-1
+//!    `AgentRun` row and **1** inline `ChatContentPart::Subagent`, preserves `Completed` over
+//!    subsequent `closeAgent` (`shutdown`), ignores dead/nonexistent notifications
+//!    (`item/collabAgentToolCall/delta`, `subagent/update`), and isolates child `turn/completed`
+//!    emitted mid-parent-turn so it never terminates the parent turn.
+//! 2. **Nested depth-2 subagent & multi-receiver `collabAgentToolCall` + lifecycle notifications**:
+//!    - Depth-1 child spawns a depth-2 grandchild (`senderThreadId == child_1`), preserving
+//!      `parent_run_id` + `depth == 2` in DB while incrementing `nested_run_count` on the depth-1
+//!      inline `Subagent` part.
+//!    - Multi-receiver `wait` (`receiverThreadIds.len() == 3`) verifies `CollabAgentStatus`
+//!      `errored`, `interrupted`, and `notFound`, plus `thread/status/changed` and `thread/closed`.
+//! 3. **`subAgentActivity` streaming & inline cap**: 10 distinct `subAgentActivity` items
 //!    (including `item/started` + `item/completed` dedup) stream into `agent_run_items` with
 //!    `step_count == 10` while inline `Subagent.steps.len() <= 8` (`MAX_INLINE_SUBAGENT_STEPS`).
-//! 3. **On-demand child transcript pagination & fault recovery**: `agent.run.transcript`
-//!    (`prefer_live: true`) calls `thread/read` (`includeTurns: false`), `thread/turns/list`,
-//!    and paginated `thread/items/list` with monotonic sequences across forward (`after_sequence`)
-//!    and backward (`before_sequence`) pages, and handles `acp.subagent.transcript_fetch_fault`
-//!    gracefully without corrupting DB state.
-//! 4. **Interactive control (`steer`, `interrupt`, `cancel`, `resume`)**: verifies real Codex
-//!    v0.174 RPCs (`turn/steer`, `turn/interrupt`, `thread/unsubscribe`, `thread/resume` +
-//!    `turn/start`), idempotency on `client_request_key`, and terminal/generation immutability.
+//! 4. **On-demand child transcript pagination & fault recovery**: `agent.run.transcript`
+//!    (`prefer_live: true`) calls `thread/read` (`includeTurns: false`), `thread/turns/list`
+//!    (initial page), and paginated `thread/items/list` with monotonic sequences across opaque
+//!    `next_cursor` replay (`codex:<base>:<wire>`), `after_sequence`, and `before_sequence`, and
+//!    handles `acp.subagent.transcript_fetch_fault` gracefully without corrupting DB state.
+//! 5. **Interactive control (`steer`, `interrupt`, `cancel`, `resume`), child-stream isolation &
+//!    idle-parent backpressure safety**: verifies `turn/steer`, `turn/interrupt` (active-only),
+//!    `thread/unsubscribe`, `thread/resume` + `turn/start`, idempotency on `client_request_key`,
+//!    terminal/generation immutability, rejection of `resume` on already-`Running`, and a 600-event
+//!    resumed-child stream burst while parent is idle (> `EVENT_CHANNEL_CAPACITY = 512`) causing
+//!    zero `run_reader` deadlock and zero leakage into parent `ChatMessage`.
 
 use anyhow::{Context, Result, ensure};
 use canban_acp::{AgentRunOrigin, AgentRunStatus, SubagentVisibilityTier};
@@ -43,9 +54,11 @@ use crate::{
 pub const CODEX_SUBAGENT_REQUIRED_COVERAGE: &[&str] = &[
     "codex.subagent_identity_dedup_verified",
     "codex.subagent_activity_bounded_steps_verified",
+    "codex.subagent_nested_and_multi_receiver_verified",
     "codex.subagent_transcript_pagination_verified",
     "codex.subagent_transcript_fault_recovery_verified",
     "codex.subagent_control_idempotency_and_immutability_verified",
+    "codex.subagent_child_stream_isolation_verified",
     "codex.subagent_dead_notifications_ignored",
 ];
 
@@ -158,7 +171,13 @@ pub fn run(seed: u64) -> Result<u64> {
             .to_owned();
 
         let child_1_tid = format!("thr-codex-child-1-{seed}");
+        let grandchild_1_tid = format!("thr-codex-grandchild-1-{seed}");
         let child_2_tid = format!("thr-codex-child-2-{seed}");
+        let child_3_tid = format!("thr-codex-child-idle-{seed}");
+        let child_err_tid = format!("thr-codex-err-{seed}");
+        let child_int_tid = format!("thr-codex-int-{seed}");
+        let child_nf_tid = format!("thr-codex-nf-{seed}");
+        let child_closed_tid = format!("thr-codex-closed-{seed}");
         let base_ms = world.elapsed_ms().max(1_700_000_000_000);
 
         acp.register_codex_child_thread(SimCodexChildThread {
@@ -209,13 +228,33 @@ pub fn run(seed: u64) -> Result<u64> {
                     "content": [{ "type": "text", "text": "Implement interactive control" }]
                 }
             })],
+            // Emit 600 child-thread notifications (> EVENT_CHANNEL_CAPACITY = 512) when resumed
+            // while parent is idle to prove zero `run_reader` deadlock and zero parent leakage.
+            emit_stream_burst_on_start: 600,
+            ..SimCodexChildThread::default()
+        });
+
+        // Child 3 has only a completed turn (no inProgress turn) to verify active-only `Interrupt`.
+        acp.register_codex_child_thread(SimCodexChildThread {
+            thread_id: child_3_tid.clone(),
+            parent_thread_id: None,
+            depth: 1,
+            agent_role: Some("observer".to_owned()),
+            model: Some("gpt-5.3-codex".to_owned()),
+            status: "idle".to_owned(),
+            turns: vec![SimCodexChildTurn {
+                id: "child3-turn-1".to_owned(),
+                status: "completed".to_owned(),
+            }],
+            items: Vec::new(),
             ..SimCodexChildThread::default()
         });
 
         // ------------------------------------------------------------------
-        // Phase 1: Codex identity dedup (spawnAgent -> sendInput -> wait -> closeAgent)
-        //          + 10 subAgentActivity items (bounded inline steps <= 8, step_count == 10)
-        //          + dead/nonexistent notifications ignored.
+        // Phase 1: Authentic Codex v0.174 wire schemas (`thread/started` + `collabAgentToolCall`
+        //          with NO fictional `source` field) + identity dedup + 10 `subAgentActivity`
+        //          items + depth-2 nested child + child `turn/completed` isolation + dead
+        //          notifications ignored.
         // ------------------------------------------------------------------
         let mut turn1_updates: Vec<Value> = vec![
             // Dead/nonexistent Codex notification methods MUST be ignored (no spurious AgentRun).
@@ -240,7 +279,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 }
             }),
             // 1a. `spawnAgent` item/started BEFORE `receiverThreadIds` is assigned (must stash, not
-            //     emit a duplicate AgentRun keyed by `call-spawn-1`).
+            //     emit a duplicate AgentRun keyed by `call-spawn-1`). Strictly real v0.174 fields.
             json!({
                 "codexNotification": {
                     "method": "item/started",
@@ -254,7 +293,24 @@ pub fn run(seed: u64) -> Result<u64> {
                             "agentsStates": {},
                             "prompt": "Audit codex protocol wiring",
                             "model": "gpt-5.3-codex",
+                            "reasoningEffort": "high"
+                        }
+                    }
+                }
+            }),
+            // 1b. Real Codex v0.174 `thread/started` carrying `source.subAgent.thread_spawn`.
+            json!({
+                "codexNotification": {
+                    "method": "thread/started",
+                    "params": {
+                        "thread": {
+                            "id": child_1_tid,
+                            "parentThreadId": "",
+                            "agentRole": "reviewer",
+                            "agentNickname": "codex-rev",
+                            "model": "gpt-5.3-codex",
                             "reasoningEffort": "high",
+                            "status": { "type": "notLoaded" },
                             "source": {
                                 "subAgent": {
                                     "thread_spawn": {
@@ -270,7 +326,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     }
                 }
             }),
-            // 1b. `spawnAgent` item/completed assigning `receiverThreadIds: [child_1_tid]` with
+            // 1c. `spawnAgent` item/completed assigning `receiverThreadIds: [child_1_tid]` with
             //     `agentsStates[child_1_tid].status == "pendingInit"` (NOT completed!).
             json!({
                 "codexNotification": {
@@ -295,7 +351,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     }
                 }
             }),
-            // 1c. `sendInput` targeting the SAME `receiverThreadId` (must update the SAME AgentRun,
+            // 1d. `sendInput` targeting the SAME `receiverThreadId` (must update the SAME AgentRun,
             //     and must NOT overwrite original `task` or `role`).
             json!({
                 "codexNotification": {
@@ -318,9 +374,63 @@ pub fn run(seed: u64) -> Result<u64> {
                     }
                 }
             }),
+            // 1e. Child-thread `item/agentMessage/delta` & `item/started` commandExecution emitted
+            //     mid-parent-turn MUST NOT leak into parent `ChatMessage`.
+            json!({
+                "codexNotification": {
+                    "method": "item/agentMessage/delta",
+                    "params": {
+                        "threadId": child_1_tid,
+                        "turnId": "child-turn-1",
+                        "itemId": "child-leak-msg-1",
+                        "delta": "LEAKED_CHILD_TEXT_MUST_NOT_APPEAR_IN_PARENT"
+                    }
+                }
+            }),
+            json!({
+                "codexNotification": {
+                    "method": "item/started",
+                    "params": {
+                        "threadId": child_1_tid,
+                        "turnId": "child-turn-1",
+                        "item": {
+                            "type": "commandExecution",
+                            "id": "child-leak-cmd-1",
+                            "command": "LEAKED_CHILD_CMD"
+                        }
+                    }
+                }
+            }),
+            // 1f. Depth-2 nested subagent spawned BY `child_1_tid` (`senderThreadId == child_1_tid`
+            //     and `params.threadId == child_1_tid`). Verifies M3 (`parentThreadId` preserved!).
+            json!({
+                "codexNotification": {
+                    "method": "item/completed",
+                    "params": {
+                        "threadId": child_1_tid,
+                        "turnId": "child-turn-1",
+                        "item": {
+                            "type": "collabAgentToolCall",
+                            "id": "call-spawn-grandchild-1",
+                            "tool": "spawnAgent",
+                            "status": "completed",
+                            "senderThreadId": child_1_tid,
+                            "receiverThreadIds": [grandchild_1_tid],
+                            "agentsStates": {
+                                &grandchild_1_tid: {
+                                    "status": "completed",
+                                    "message": "Grandchild schema cross-check done"
+                                }
+                            },
+                            "prompt": "Verify nested depth-2 correlation",
+                            "model": "gpt-5.3-codex"
+                        }
+                    }
+                }
+            }),
         ];
 
-        // 1d. Emit 10 distinct `subAgentActivity` items (first one with both `item/started` and
+        // 1g. Emit 10 distinct `subAgentActivity` items (first one with both `item/started` and
         //     `item/completed` to prove provider_item_id deduplication).
         turn1_updates.push(json!({
             "codexNotification": {
@@ -358,7 +468,22 @@ pub fn run(seed: u64) -> Result<u64> {
             }));
         }
 
-        // 1e. `wait` completes with `agentsStates[child_1_tid].status == "completed"`.
+        // 1h. Child `turn/completed` emitted MID-parent-turn MUST NOT prematurely complete the
+        //     parent turn (the subsequent `wait`, `closeAgent`, and final reply must still land!).
+        turn1_updates.push(json!({
+            "codexNotification": {
+                "method": "turn/completed",
+                "params": {
+                    "threadId": child_1_tid,
+                    "turn": {
+                        "id": "child-turn-2",
+                        "status": "completed"
+                    }
+                }
+            }
+        }));
+
+        // 1i. `wait` completes with `agentsStates[child_1_tid].status == "completed"`.
         turn1_updates.push(json!({
             "codexNotification": {
                 "method": "item/completed",
@@ -380,7 +505,7 @@ pub fn run(seed: u64) -> Result<u64> {
             }
         }));
 
-        // 1f. `closeAgent` shuts down the child thread (`agentsStates[child_1_tid].status == "shutdown"`).
+        // 1j. `closeAgent` shuts down the child thread (`agentsStates[child_1_tid].status == "shutdown"`).
         //     Must STILL map to the single canonical AgentRun AND preserve `Completed` via terminal
         //     immutability (never overwrite `Completed` with `Cancelled`!).
         turn1_updates.push(json!({
@@ -403,7 +528,7 @@ pub fn run(seed: u64) -> Result<u64> {
             }
         }));
 
-        // Final assistant reply.
+        // Final assistant reply AFTER child `turn/completed` to prove parent turn stayed alive.
         turn1_updates.push(json!({
             "codexNotification": {
                 "method": "item/agentMessage/delta",
@@ -445,22 +570,23 @@ pub fn run(seed: u64) -> Result<u64> {
                 .any(|m| m.id == aid1 && m.status == ChatMessageStatus::Completed))
         })?;
 
-        let runs_res = world.client_call(
+        // Check depth-1 runs (`include_nested: false`) -> MUST be exactly 1 (child_1_tid).
+        let top_runs_res = world.client_call(
             "agent.runs.list",
             json!({
                 "thread_id": codex_thread_id,
                 "message_id": aid1,
-                "include_nested": true,
+                "include_nested": false,
             }),
             None,
         )?;
-        let runs: Vec<AgentRunRecord> = serde_json::from_value(runs_res["runs"].clone())?;
+        let top_runs: Vec<AgentRunRecord> = serde_json::from_value(top_runs_res["runs"].clone())?;
         ensure!(
-            runs.len() == 1,
-            "Codex identity invariant violated: expected exactly 1 AgentRun for spawnAgent+sendInput+wait+closeAgent (and 0 for dead notifications), got {} runs: {runs:?}",
-            runs.len()
+            top_runs.len() == 1,
+            "Codex identity invariant violated: expected exactly 1 depth-1 AgentRun for spawnAgent+sendInput+wait+closeAgent (and 0 for dead notifications), got {}: {top_runs:?}",
+            top_runs.len()
         );
-        let run1 = &runs[0];
+        let run1 = &top_runs[0];
         ensure!(
             run1.provider_run_key == child_1_tid
                 && run1.provider_session_id.as_deref() == Some(child_1_tid.as_str())
@@ -474,9 +600,39 @@ pub fn run(seed: u64) -> Result<u64> {
                 && run1.step_count == 10
                 && run1.has_transcript
                 && run1.visibility_tier == SubagentVisibilityTier::FullTranscript
+                && run1.depth == 1
+                && run1.parent_run_id.is_none()
                 && run1.generation == 1
                 && run1.finished_at.is_some(),
             "unexpected AgentRunRecord for child_1: {run1:?}"
+        );
+
+        // Check all runs (`include_nested: true`) -> MUST be exactly 2 (child_1 + depth-2 grandchild_1).
+        let all_runs_res = world.client_call(
+            "agent.runs.list",
+            json!({
+                "thread_id": codex_thread_id,
+                "message_id": aid1,
+                "include_nested": true,
+            }),
+            None,
+        )?;
+        let all_runs: Vec<AgentRunRecord> = serde_json::from_value(all_runs_res["runs"].clone())?;
+        ensure!(
+            all_runs.len() == 2,
+            "expected exactly 2 runs (child_1 + nested grandchild_1), got {}: {all_runs:?}",
+            all_runs.len()
+        );
+        let grandchild_run = all_runs
+            .iter()
+            .find(|r| r.provider_run_key == grandchild_1_tid)
+            .context("depth-2 grandchild AgentRun missing")?;
+        ensure!(
+            grandchild_run.depth == 2
+                && grandchild_run.parent_run_id.as_deref() == Some(run1.id.as_str())
+                && grandchild_run.status == AgentRunStatus::Completed
+                && grandchild_run.summary.as_deref() == Some("Grandchild schema cross-check done"),
+            "unexpected depth-2 grandchild run: {grandchild_run:?}"
         );
         world.hit("codex.subagent_identity_dedup_verified");
         world.hit("codex.subagent_dead_notifications_ignored");
@@ -493,6 +649,14 @@ pub fn run(seed: u64) -> Result<u64> {
             .iter()
             .find(|m| m.id == aid1)
             .context("assistant1 message missing")?;
+        // Verify child stream isolation & parent turn survival past child `turn/completed`.
+        let assistant1_json = serde_json::to_string(&assistant1.parts)?;
+        ensure!(
+            assistant1_json.contains("Codex reviewer completed the protocol audit.")
+                && !assistant1_json.contains("LEAKED_CHILD_TEXT")
+                && !assistant1_json.contains("LEAKED_CHILD_CMD"),
+            "parent message leaked child stream or missed final reply: {assistant1_json}"
+        );
         let subagent_parts: Vec<&ChatContentPart> = assistant1
             .parts
             .iter()
@@ -500,7 +664,7 @@ pub fn run(seed: u64) -> Result<u64> {
             .collect();
         ensure!(
             subagent_parts.len() == 1,
-            "expected exactly 1 inline Subagent part, got {}: {:?}",
+            "expected exactly 1 flat inline Subagent part, got {}: {:?}",
             subagent_parts.len(),
             subagent_parts
         );
@@ -512,6 +676,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 status,
                 has_transcript,
                 child_session_id,
+                nested_run_count,
                 ..
             } => {
                 ensure!(
@@ -520,8 +685,9 @@ pub fn run(seed: u64) -> Result<u64> {
                         && status == "completed"
                         && *has_transcript
                         && *step_count == 10
-                        && steps.len() == MAX_INLINE_SUBAGENT_STEPS,
-                    "inline Subagent projection mismatch: id={id}, status={status}, step_count={step_count}, inline_steps={}",
+                        && steps.len() == MAX_INLINE_SUBAGENT_STEPS
+                        && *nested_run_count == 1,
+                    "inline Subagent projection mismatch: id={id}, status={status}, step_count={step_count}, inline_steps={}, nested={nested_run_count}",
                     steps.len()
                 );
             }
@@ -553,8 +719,8 @@ pub fn run(seed: u64) -> Result<u64> {
         oracle.check_step_invariants(world)?;
 
         // ------------------------------------------------------------------
-        // Phase 2: On-demand live child transcript pagination + fault recovery
-        //          (`acp.subagent.transcript_fetch_fault`).
+        // Phase 2: On-demand live child transcript pagination (opaque `next_cursor` replay +
+        //          `after_sequence` + `before_sequence`) & `acp.subagent.transcript_fetch_fault`.
         // ------------------------------------------------------------------
         world.failpoints("local-server").arm(
             FP_ACP_SUBAGENT_TRANSCRIPT_FETCH_FAULT,
@@ -574,7 +740,6 @@ pub fn run(seed: u64) -> Result<u64> {
             fault_res.is_err(),
             "expected agent.run.transcript to surface acp.subagent.transcript_fetch_fault error"
         );
-        // Verify local state is completely uncorrupted after the transient fetch fault.
         let runs_after_fault: Vec<AgentRunRecord> = serde_json::from_value(
             world.client_call(
                 "agent.runs.list",
@@ -588,13 +753,13 @@ pub fn run(seed: u64) -> Result<u64> {
                 .clone(),
         )?;
         ensure!(
-            runs_after_fault == runs,
+            runs_after_fault == all_runs,
             "transient transcript fetch fault corrupted agent_runs state"
         );
         world.failpoints("local-server").clear();
         world.hit("codex.subagent_transcript_fault_recovery_verified");
 
-        // Now paginate the live child thread transcript (7 items total).
+        // Page 1 (initial): verifies `thread/read(includeTurns=false)` + `thread/turns/list` + `thread/items/list`.
         let reqs_before_transcript = acp.state().lock().unwrap().received_requests.len();
         let page1 = world.client_call(
             "agent.run.transcript",
@@ -606,6 +771,10 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
             None,
         )?;
+        let p1_cursor = page1["next_cursor"]
+            .as_str()
+            .context("page1 must return next_cursor")?
+            .to_owned();
         ensure!(
             page1["source"].as_str() == Some("provider_live")
                 && page1["has_more"].as_bool() == Some(true),
@@ -620,9 +789,6 @@ pub fn run(seed: u64) -> Result<u64> {
                 && p1_items[2].kind == "command_execution",
             "unexpected page1 items: {p1_items:?}"
         );
-
-        // Verify exact Codex v0.174 RPC sequence (`thread/read` with `includeTurns: false`,
-        // `thread/turns/list`, and `thread/items/list`).
         {
             let st = acp.state().lock().unwrap();
             let slice = &st.received_requests[reqs_before_transcript..];
@@ -645,8 +811,69 @@ pub fn run(seed: u64) -> Result<u64> {
             );
         }
 
-        // Forward pagination: after_sequence=3 -> [4, 5, 6] (has_more=true)
-        let page2 = world.client_call(
+        // Page 2 via opaque `next_cursor` replay -> MUST yield monotonic `[4, 5, 6]` (NOT `[1, 2, 3]`)
+        // AND must NOT issue a redundant `thread/turns/list` RPC.
+        let reqs_before_cursor_p2 = acp.state().lock().unwrap().received_requests.len();
+        let page2_cur = world.client_call(
+            "agent.run.transcript",
+            json!({
+                "thread_id": codex_thread_id,
+                "run_id": run1.id,
+                "prefer_live": true,
+                "cursor": p1_cursor,
+                "limit": 3,
+            }),
+            None,
+        )?;
+        let p2_cur_items: Vec<ChildTranscriptItem> =
+            serde_json::from_value(page2_cur["items"].clone())?;
+        let p2_cur_seqs: Vec<u64> = p2_cur_items.iter().map(|i| i.sequence).collect();
+        let p2_cursor = page2_cur["next_cursor"]
+            .as_str()
+            .context("page2_cur must return next_cursor")?
+            .to_owned();
+        ensure!(
+            page2_cur["source"].as_str() == Some("provider_live")
+                && page2_cur["has_more"].as_bool() == Some(true)
+                && p2_cur_seqs == vec![4, 5, 6],
+            "opaque cursor page2 failed monotonic sequence invariant: {page2_cur}"
+        );
+        {
+            let st = acp.state().lock().unwrap();
+            let slice = &st.received_requests[reqs_before_cursor_p2..];
+            ensure!(
+                !slice.iter().any(|(m, _)| m == "thread/turns/list"),
+                "paginated cursor fetch must not issue redundant thread/turns/list: {slice:?}"
+            );
+        }
+
+        // Page 3 via opaque `next_cursor` replay -> `[7]`, `has_more == false`, `next_cursor == null`.
+        let page3_cur = world.client_call(
+            "agent.run.transcript",
+            json!({
+                "thread_id": codex_thread_id,
+                "run_id": run1.id,
+                "prefer_live": true,
+                "cursor": p2_cursor,
+                "limit": 3,
+            }),
+            None,
+        )?;
+        let p3_cur_items: Vec<ChildTranscriptItem> =
+            serde_json::from_value(page3_cur["items"].clone())?;
+        let p3_cur_seqs: Vec<u64> = p3_cur_items.iter().map(|i| i.sequence).collect();
+        ensure!(
+            page3_cur["source"].as_str() == Some("provider_live")
+                && page3_cur["has_more"].as_bool() == Some(false)
+                && page3_cur["next_cursor"].is_null()
+                && p3_cur_seqs == vec![7]
+                && p3_cur_items[0].text.as_deref()
+                    == Some("All 3 schema mismatches verified fixed."),
+            "opaque cursor page3 mismatch: {page3_cur}"
+        );
+
+        // Sequence-anchored pagination: `after_sequence=3` -> `[4, 5, 6]` and `before_sequence=5` -> `[3, 4]`.
+        let after_page = world.client_call(
             "agent.run.transcript",
             json!({
                 "thread_id": codex_thread_id,
@@ -657,38 +884,16 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
             None,
         )?;
-        let p2_items: Vec<ChildTranscriptItem> = serde_json::from_value(page2["items"].clone())?;
-        let p2_seqs: Vec<u64> = p2_items.iter().map(|i| i.sequence).collect();
+        let after_seqs: Vec<u64> =
+            serde_json::from_value::<Vec<ChildTranscriptItem>>(after_page["items"].clone())?
+                .into_iter()
+                .map(|i| i.sequence)
+                .collect();
         ensure!(
-            page2["source"].as_str() == Some("provider_live")
-                && page2["has_more"].as_bool() == Some(true)
-                && p2_seqs == vec![4, 5, 6],
-            "unexpected page2: {page2}"
+            after_seqs == vec![4, 5, 6] && after_page["has_more"].as_bool() == Some(true),
+            "after_sequence pagination mismatch: {after_page}"
         );
 
-        // Forward pagination tail: after_sequence=6 -> [7] (has_more=false)
-        let page3 = world.client_call(
-            "agent.run.transcript",
-            json!({
-                "thread_id": codex_thread_id,
-                "run_id": run1.id,
-                "prefer_live": true,
-                "after_sequence": 6,
-                "limit": 3,
-            }),
-            None,
-        )?;
-        let p3_items: Vec<ChildTranscriptItem> = serde_json::from_value(page3["items"].clone())?;
-        let p3_seqs: Vec<u64> = p3_items.iter().map(|i| i.sequence).collect();
-        ensure!(
-            page3["source"].as_str() == Some("provider_live")
-                && page3["has_more"].as_bool() == Some(false)
-                && p3_seqs == vec![7]
-                && p3_items[0].text.as_deref() == Some("All 3 schema mismatches verified fixed."),
-            "unexpected page3: {page3}"
-        );
-
-        // Backward pagination: before_sequence=5, limit=2 -> [3, 4] (has_more=true)
         let back_page = world.client_call(
             "agent.run.transcript",
             json!({
@@ -700,9 +905,11 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
             None,
         )?;
-        let back_items: Vec<ChildTranscriptItem> =
-            serde_json::from_value(back_page["items"].clone())?;
-        let back_seqs: Vec<u64> = back_items.iter().map(|i| i.sequence).collect();
+        let back_seqs: Vec<u64> =
+            serde_json::from_value::<Vec<ChildTranscriptItem>>(back_page["items"].clone())?
+                .into_iter()
+                .map(|i| i.sequence)
+                .collect();
         ensure!(
             back_page["source"].as_str() == Some("provider_live")
                 && back_page["has_more"].as_bool() == Some(true)
@@ -710,15 +917,62 @@ pub fn run(seed: u64) -> Result<u64> {
             "unexpected backward page: {back_page}"
         );
 
+        // Beyond-end `after_sequence` must return empty items with `has_more == false` and `next_cursor == null`.
+        let past_end = world.client_call(
+            "agent.run.transcript",
+            json!({
+                "thread_id": codex_thread_id,
+                "run_id": run1.id,
+                "prefer_live": true,
+                "after_sequence": 5000,
+                "limit": 3,
+            }),
+            None,
+        )?;
+        ensure!(
+            past_end["items"].as_array().is_some_and(Vec::is_empty)
+                && past_end["has_more"].as_bool() == Some(false)
+                && past_end["next_cursor"].is_null(),
+            "past-end after_sequence must not return has_more=true with empty items: {past_end}"
+        );
+
         world.hit("codex.subagent_transcript_pagination_verified");
         oracle.check_step_invariants(world)?;
 
         // ------------------------------------------------------------------
-        // Phase 3: Interactive control (`steer`, `interrupt`, `cancel`, `resume`),
-        //          idempotency on `client_request_key`, and terminal/generation immutability.
+        // Phase 3: Multi-receiver `collabAgentToolCall` (`errored`, `interrupted`, `notFound`),
+        //          `thread/status/changed`, `thread/closed`, and spawning controllable children.
         // ------------------------------------------------------------------
         acp.enqueue_turn(SimAcpScriptedTurn {
             updates: vec![
+                // Real `thread/started` for child_2 (running) and child_3 (idle) and child_closed.
+                json!({
+                    "codexNotification": {
+                        "method": "thread/started",
+                        "params": {
+                            "thread": {
+                                "id": child_2_tid,
+                                "parentThreadId": "",
+                                "agentRole": "implementer",
+                                "agentNickname": "codex-impl",
+                                "model": "gpt-5.3-codex",
+                                "reasoningEffort": "medium",
+                                "status": { "type": "active", "activeFlags": [] },
+                                "source": {
+                                    "subAgent": {
+                                        "thread_spawn": {
+                                            "parent_thread_id": "",
+                                            "depth": 1,
+                                            "agent_path": "/root/implementer",
+                                            "agent_role": "implementer",
+                                            "agent_nickname": "codex-impl"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }),
                 json!({
                     "codexNotification": {
                         "method": "item/completed",
@@ -737,16 +991,97 @@ pub fn run(seed: u64) -> Result<u64> {
                                 },
                                 "prompt": "Implement interactive control",
                                 "model": "gpt-5.3-codex",
-                                "reasoningEffort": "medium",
+                                "reasoningEffort": "medium"
+                            }
+                        }
+                    }
+                }),
+                // child_3 transitions active -> idle via `thread/status/changed` -> `Waiting`.
+                json!({
+                    "codexNotification": {
+                        "method": "thread/started",
+                        "params": {
+                            "thread": {
+                                "id": child_3_tid,
+                                "parentThreadId": "",
+                                "agentRole": "observer",
+                                "model": "gpt-5.3-codex",
+                                "status": { "type": "active", "activeFlags": [] },
                                 "source": {
                                     "subAgent": {
                                         "thread_spawn": {
                                             "parent_thread_id": "",
                                             "depth": 1,
-                                            "agent_path": "/root/implementer",
-                                            "agent_role": "implementer",
-                                            "agent_nickname": "codex-impl"
+                                            "agent_role": "observer"
                                         }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }),
+                json!({
+                    "codexNotification": {
+                        "method": "thread/status/changed",
+                        "params": {
+                            "threadId": child_3_tid,
+                            "status": { "type": "idle" }
+                        }
+                    }
+                }),
+                // child_closed transitions active -> `thread/closed` -> `Cancelled`.
+                json!({
+                    "codexNotification": {
+                        "method": "thread/started",
+                        "params": {
+                            "thread": {
+                                "id": child_closed_tid,
+                                "parentThreadId": "",
+                                "agentRole": "cleaner",
+                                "status": { "type": "active", "activeFlags": [] },
+                                "source": {
+                                    "subAgent": {
+                                        "thread_spawn": {
+                                            "parent_thread_id": "",
+                                            "depth": 1,
+                                            "agent_role": "cleaner"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }),
+                json!({
+                    "codexNotification": {
+                        "method": "thread/closed",
+                        "params": {
+                            "threadId": child_closed_tid
+                        }
+                    }
+                }),
+                // Multi-receiver `wait` covering `errored`, `interrupted`, and `notFound` in 1 call.
+                json!({
+                    "codexNotification": {
+                        "method": "item/completed",
+                        "params": {
+                            "item": {
+                                "type": "collabAgentToolCall",
+                                "id": "call-wait-multi",
+                                "tool": "wait",
+                                "status": "completed",
+                                "receiverThreadIds": [child_err_tid, child_int_tid, child_nf_tid],
+                                "agentsStates": {
+                                    &child_err_tid: {
+                                        "status": "errored",
+                                        "message": "Child compilation failed"
+                                    },
+                                    &child_int_tid: {
+                                        "status": "interrupted"
+                                    },
+                                    &child_nf_tid: {
+                                        "status": "notFound",
+                                        "message": "Worker thread expired"
                                     }
                                 }
                             }
@@ -771,7 +1106,7 @@ pub fn run(seed: u64) -> Result<u64> {
             json!({
                 "thread_id": codex_thread_id,
                 "client_request_key": format!("codex-subagent-turn-2-{seed}"),
-                "text": "Spawn live controllable codex subagent",
+                "text": "Spawn live controllable codex subagents and multi-receiver fanout",
             }),
             None,
         )?;
@@ -804,13 +1139,79 @@ pub fn run(seed: u64) -> Result<u64> {
             )?["runs"]
                 .clone(),
         )?;
+        let find_run = |key: &str| -> Result<&AgentRunRecord> {
+            runs2
+                .iter()
+                .find(|r| r.provider_run_key == key)
+                .with_context(|| format!("missing AgentRun for key '{key}' in {runs2:?}"))
+        };
+        let run2 = find_run(&child_2_tid)?;
+        let run3 = find_run(&child_3_tid)?;
+        let run_closed = find_run(&child_closed_tid)?;
+        let run_err = find_run(&child_err_tid)?;
+        let run_int = find_run(&child_int_tid)?;
+        let run_nf = find_run(&child_nf_tid)?;
         ensure!(
-            runs2.len() == 1 && runs2[0].status == AgentRunStatus::Running,
-            "expected 1 running AgentRun for child_2, got: {runs2:?}"
+            run2.status == AgentRunStatus::Running
+                && run3.status == AgentRunStatus::Waiting
+                && run_closed.status == AgentRunStatus::Cancelled
+                && run_err.status == AgentRunStatus::Failed
+                && run_err.error.as_deref() == Some("Child compilation failed")
+                && run_int.status == AgentRunStatus::Cancelled
+                && run_nf.status == AgentRunStatus::Failed
+                && run_nf.error.as_deref() == Some("Worker thread expired"),
+            "multi-receiver / status / closed mapping mismatch: runs2={runs2:?}"
         );
-        let run2_id = runs2[0].id.clone();
+        world.hit("codex.subagent_nested_and_multi_receiver_verified");
+        let run2_id = run2.id.clone();
+        let run3_id = run3.id.clone();
 
-        // 3a. `steer` + idempotent replay on `client_request_key`.
+        // ------------------------------------------------------------------
+        // Phase 4: Interactive control (`steer`, `interrupt`, `cancel`, `resume`),
+        //          idempotency, terminal/generation immutability, active-only interrupt,
+        //          and 600-notification child stream burst while parent is idle.
+        // ------------------------------------------------------------------
+
+        // 4a. `resume` on an already-`Running` run MUST be rejected without bumping generation.
+        let resume_while_running = world.client_call(
+            "agent.run.control",
+            json!({
+                "thread_id": codex_thread_id,
+                "run_id": run2_id,
+                "action": "resume",
+                "client_request_key": format!("ctrl-resume-running-{seed}"),
+            }),
+            None,
+        );
+        ensure!(
+            resume_while_running.is_err(),
+            "resume on already-Running AgentRun must be rejected"
+        );
+
+        // 4b. `interrupt` on idle `child_3` (no `inProgress` turn) returns `noop: true` without
+        //     sending a bogus `turn/interrupt` for a completed turn.
+        let int_idle = world.client_call(
+            "agent.run.control",
+            json!({
+                "thread_id": codex_thread_id,
+                "run_id": run3_id,
+                "action": "interrupt",
+                "client_request_key": format!("ctrl-int-idle-{seed}"),
+            }),
+            None,
+        )?;
+        ensure!(
+            int_idle["ok"].as_bool() == Some(true)
+                && int_idle["provider_result"]["noop"].as_bool() == Some(true)
+                && acp
+                    .codex_child_thread(&child_3_tid)
+                    .unwrap()
+                    .interrupted_count
+                    == 0,
+            "interrupt on idle child must be provider noop without calling turn/interrupt: {int_idle}"
+        );
+
+        // 4c. `steer` + idempotent replay on `client_request_key`.
         let steer_key = format!("ctrl-steer-{seed}");
         let steer1 = world.client_call(
             "agent.run.control",
@@ -843,6 +1244,22 @@ pub fn run(seed: u64) -> Result<u64> {
             steer1_replay == steer1,
             "steer replay must return identical cached response"
         );
+        // Conflicting payload with the same `client_request_key` must be rejected.
+        let steer1_conflict = world.client_call(
+            "agent.run.control",
+            json!({
+                "thread_id": codex_thread_id,
+                "run_id": run2_id,
+                "action": "steer",
+                "text": "Different payload",
+                "client_request_key": steer_key,
+            }),
+            None,
+        );
+        ensure!(
+            steer1_conflict.is_err(),
+            "conflicting client_request_key payload must be rejected"
+        );
         let c2_after_steer = acp
             .codex_child_thread(&child_2_tid)
             .context("child_2 missing")?;
@@ -852,7 +1269,7 @@ pub fn run(seed: u64) -> Result<u64> {
             c2_after_steer.steered_messages
         );
 
-        // 3b. `interrupt` + idempotent replay.
+        // 4d. `interrupt` + idempotent replay.
         let int_key = format!("ctrl-int-{seed}");
         let int1 = world.client_call(
             "agent.run.control",
@@ -890,8 +1307,7 @@ pub fn run(seed: u64) -> Result<u64> {
             "interrupt must not re-fire on idempotent replay"
         );
 
-        // 3c. Terminal immutability checks:
-        // - `steer` on terminal `Cancelled` run2 MUST fail.
+        // 4e. Terminal immutability checks:
         let steer_on_term = world.client_call(
             "agent.run.control",
             json!({
@@ -907,7 +1323,6 @@ pub fn run(seed: u64) -> Result<u64> {
             steer_on_term.is_err(),
             "steer on terminal Cancelled AgentRun must be rejected"
         );
-        // - `cancel` on terminal `Completed` run1 MUST preserve `Completed`, `finished_at`, and `generation == 1`.
         let cancel_completed = world.client_call(
             "agent.run.control",
             json!({
@@ -934,7 +1349,9 @@ pub fn run(seed: u64) -> Result<u64> {
             "noop cancel on terminal Completed run must not invoke thread/unsubscribe"
         );
 
-        // 3d. `resume` bumps `generation` (1 -> 2), clears `finished_at`, restores `Running`, and is idempotent.
+        // 4f. `resume` bumps `generation` (1 -> 2), triggers 600 child streaming notifications while
+        //     parent is idle (> EVENT_CHANNEL_CAPACITY = 512), and must NOT deadlock `run_reader`
+        //     or leak into parent chat!
         let resume_key = format!("ctrl-resume-{seed}");
         let resume1 = world.client_call(
             "agent.run.control",
@@ -956,6 +1373,11 @@ pub fn run(seed: u64) -> Result<u64> {
                 && resume1["provider_result"]["turnId"].as_str().is_some(),
             "unexpected resume response: {resume1}"
         );
+        // Step the simulation so all 600 child streaming notifications flow into `run_reader`
+        // while the parent session has no active turn draining `event_rx`.
+        for _ in 0..10 {
+            world.step_once()?;
+        }
         let resume1_replay = world.client_call(
             "agent.run.control",
             json!({
@@ -976,7 +1398,27 @@ pub fn run(seed: u64) -> Result<u64> {
             "resume must not re-fire on idempotent replay"
         );
 
-        // 3e. `cancel` on active generation 2 sends `turn/interrupt` + `thread/unsubscribe`
+        // Prove `run_reader` is NOT deadlocked after 600 idle-parent child notifications:
+        // both live `agent.run.transcript` and `agent.run.control(Cancel)` succeed immediately!
+        let c2_live_transcript = world.client_call(
+            "agent.run.transcript",
+            json!({
+                "thread_id": codex_thread_id,
+                "run_id": run2_id,
+                "prefer_live": true,
+                "limit": 20,
+            }),
+            None,
+        )?;
+        ensure!(
+            c2_live_transcript["source"].as_str() == Some("provider_live")
+                && c2_live_transcript["items"]
+                    .as_array()
+                    .is_some_and(|arr| arr.len() >= 3),
+            "expected live child_2 transcript to remain responsive after 600-event child burst: {c2_live_transcript}"
+        );
+
+        // 4g. `cancel` on active generation 2 sends `turn/interrupt` + `thread/unsubscribe`
         //     and transitions generation 2 to `Cancelled` (idempotently).
         let cancel_key = format!("ctrl-cancel-gen2-{seed}");
         let cancel2 = world.client_call(
@@ -1019,6 +1461,21 @@ pub fn run(seed: u64) -> Result<u64> {
             "cancel must not re-fire on idempotent replay"
         );
 
+        // Verify ZERO child streaming notifications leaked into any parent message.
+        let final_msgs = world.client_call(
+            "chat.messages.list",
+            json!({ "thread_id": codex_thread_id, "limit": 20 }),
+            None,
+        )?;
+        let final_msgs_str = serde_json::to_string(&final_msgs)?;
+        ensure!(
+            !final_msgs_str.contains("child-stream-chunk-")
+                && !final_msgs_str.contains("echo child-isolated")
+                && !final_msgs_str.contains("child private plan"),
+            "resumed child notifications leaked into parent chat messages"
+        );
+
+        world.hit("codex.subagent_child_stream_isolation_verified");
         world.hit("codex.subagent_control_idempotency_and_immutability_verified");
         oracle.check_step_invariants(world)?;
         world.heal_and_quiesce(5_000)?;

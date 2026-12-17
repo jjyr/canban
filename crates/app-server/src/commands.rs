@@ -117,6 +117,29 @@ impl AppServer {
         Ok((representation::render(method, &p, result), pending_stop))
     }
 
+    pub(crate) async fn call_inner_async(
+        &self,
+        method: &str,
+        p: Value,
+        _defer_stop: bool,
+    ) -> Result<(Value, bool)> {
+        representation::validate(method, &p)?;
+        let mut business = p.clone();
+        if method != "app.state" {
+            business.as_object_mut().unwrap().remove("view");
+        }
+        business.as_object_mut().unwrap().remove("fields");
+        if canban_updater::handoff::active(&self.home) {
+            bail!("Canban is upgrading; retry after the service handoff");
+        }
+        let result = match method {
+            "agent.run.transcript" => self.agent_run_transcript_rpc_async(business).await?,
+            "agent.run.control" => self.agent_run_control_rpc_async(business).await?,
+            other => bail!("call_inner_async does not handle method '{other}'"),
+        };
+        Ok((representation::render(method, &p, result), false))
+    }
+
     fn call_business(&self, method: &str, p: Value, defer_stop: bool) -> Result<Value> {
         if canban_updater::handoff::active(&self.home)
             && !matches!(

@@ -388,8 +388,8 @@ pub fn normalize_session_update(
                 .or_else(|| {
                     agent_path.and_then(|p| {
                         p.rsplit('/')
-                            .find(|seg| !seg.trim().is_empty())
                             .map(str::trim)
+                            .find(|seg| !seg.is_empty() && *seg != "root")
                     })
                 })
                 .map(str::to_owned);

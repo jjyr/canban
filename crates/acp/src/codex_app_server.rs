@@ -48,6 +48,8 @@ const SKILLS_LIST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CODEX_SKILLS: usize = 500;
 const MAX_CHILD_TRANSCRIPT_SCAN_ITEMS: usize = 2000;
 const MAX_CHILD_TRANSCRIPT_PAGE_ROUNDS: usize = 40;
+const MAX_KNOWN_CHILD_THREADS: usize = 512;
+const MAX_PENDING_SPAWNS: usize = 256;
 
 type PendingMap =
     BTreeMap<AcpJsonRpcId, oneshot::Sender<std::result::Result<Value, AcpJsonRpcError>>>;
@@ -658,38 +660,55 @@ where
             .map(|sec| sec.saturating_mul(1000))
             .unwrap_or(0);
 
-        // Validate paginated turns metadata per Codex v0.174 contract without hydrating full history.
-        let _turns_resp = self
-            .request(
-                "thread/turns/list",
-                json!({
-                    "threadId": thread_id,
-                    "itemsView": "notLoaded",
-                    "sortDirection": "asc",
-                    "limit": 100,
-                }),
-            )
-            .await?;
-
         let trimmed_cursor = cursor.map(str::trim).filter(|c| !c.is_empty());
+
+        // Validate paginated turns metadata on the initial page per Codex v0.174 contract
+        // without paying a redundant RPC round-trip on every subsequent page.
+        if trimmed_cursor.is_none() {
+            let _turns_resp = self
+                .request(
+                    "thread/turns/list",
+                    json!({
+                        "threadId": thread_id,
+                        "itemsView": "notLoaded",
+                        "sortDirection": "asc",
+                        "limit": 100,
+                    }),
+                )
+                .await?;
+        }
+
         let before_seq = trimmed_cursor
             .and_then(|c| c.strip_prefix("before:"))
             .and_then(|n| n.parse::<u64>().ok());
         let after_seq = trimmed_cursor
             .and_then(|c| c.strip_prefix("after:"))
             .and_then(|n| n.parse::<u64>().ok());
-        let opaque_cursor = if before_seq.is_none() && after_seq.is_none() {
-            trimmed_cursor
-        } else {
-            None
-        };
+        let encoded_codex_cursor: Option<(u64, &str)> = trimmed_cursor
+            .and_then(|c| c.strip_prefix("codex:"))
+            .and_then(|rest| rest.split_once(':'))
+            .and_then(|(base, wire)| {
+                let base_seq = base.parse::<u64>().ok()?;
+                let wire = wire.trim();
+                (!wire.is_empty()).then_some((base_seq, wire))
+            });
+        let opaque_cursor =
+            if before_seq.is_none() && after_seq.is_none() && encoded_codex_cursor.is_none() {
+                trimmed_cursor
+            } else {
+                None
+            };
 
         if before_seq.is_none() && after_seq.is_none() {
+            let (base_seq, wire_cursor) = match encoded_codex_cursor {
+                Some((base, wc)) => (base, Some(wc)),
+                None => (0, opaque_cursor),
+            };
             let mut req = Map::new();
             req.insert("threadId".to_owned(), Value::String(thread_id.to_owned()));
             req.insert("sortDirection".to_owned(), Value::String("asc".to_owned()));
             req.insert("limit".to_owned(), json!(page_limit));
-            if let Some(c) = opaque_cursor {
+            if let Some(c) = wire_cursor {
                 req.insert("cursor".to_owned(), Value::String(c.to_owned()));
             }
             let items_resp = self
@@ -700,7 +719,7 @@ where
                 .and_then(Value::as_array)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let next_cursor = items_resp
+            let raw_next_cursor = items_resp
                 .get("nextCursor")
                 .and_then(Value::as_str)
                 .map(str::trim)
@@ -712,10 +731,24 @@ where
                 .take(page_limit)
                 .enumerate()
                 .map(|(idx, entry)| {
-                    map_codex_thread_item_entry(entry, (idx as u64) + 1, fallback_created_at)
+                    map_codex_thread_item_entry(
+                        entry,
+                        base_seq.saturating_add(idx as u64).saturating_add(1),
+                        fallback_created_at,
+                    )
                 })
                 .collect();
-            let has_more = overflow || next_cursor.is_some();
+            let last_seq = items.last().map(|it| it.sequence).unwrap_or(base_seq);
+            let has_more = !items.is_empty() && (overflow || raw_next_cursor.is_some());
+            // Encode `base_seq` into the returned cursor so passing `next_cursor` back
+            // preserves strictly monotonic sequence numbers in O(page_limit) without rescans.
+            let next_cursor = if !has_more {
+                None
+            } else if !overflow && let Some(wc) = raw_next_cursor {
+                Some(format!("codex:{last_seq}:{wc}"))
+            } else {
+                Some(format!("after:{last_seq}"))
+            };
             return Ok(ChildTranscriptPage {
                 child_session_id: thread_id.to_owned(),
                 items,
@@ -780,10 +813,14 @@ where
                 .into_iter()
                 .filter(|it| it.sequence > after)
                 .collect();
-            let has_more = filtered.len() > page_limit || server_has_more;
+            let filtered_len = filtered.len();
             let items: Vec<ChildTranscriptItem> = filtered.into_iter().take(page_limit).collect();
+            let last_seq = items.last().map(|it| it.sequence).unwrap_or(after);
+            let within_scan_cap = (last_seq as usize) < MAX_CHILD_TRANSCRIPT_SCAN_ITEMS;
+            let has_more = !items.is_empty()
+                && (filtered_len > page_limit || (server_has_more && within_scan_cap));
             let next_cursor = if has_more {
-                items.last().map(|it| format!("after:{}", it.sequence))
+                Some(format!("after:{last_seq}"))
             } else {
                 None
             };
@@ -861,8 +898,8 @@ where
                 }))
             }
             AgentRunControlAction::Interrupt => {
-                let (in_progress_turn_id, latest_turn_id) = self.find_child_turn(thread_id).await?;
-                if let Some(turn_id) = in_progress_turn_id.or(latest_turn_id) {
+                let (in_progress_turn_id, _) = self.find_child_turn(thread_id).await?;
+                if let Some(turn_id) = in_progress_turn_id {
                     let resp = self
                         .request(
                             "turn/interrupt",
@@ -1247,6 +1284,51 @@ struct ReaderState {
     pending_spawns: BTreeMap<String, PendingSpawnMeta>,
 }
 
+impl ReaderState {
+    fn record_child_thread(&mut self, thread_id: String) {
+        if self.known_child_threads.contains(&thread_id) {
+            return;
+        }
+        if self.known_child_threads.len() >= MAX_KNOWN_CHILD_THREADS {
+            let _ = self.known_child_threads.pop_first();
+        }
+        self.known_child_threads.insert(thread_id);
+    }
+
+    fn insert_pending_spawn(&mut self, item_id: String, meta: PendingSpawnMeta) {
+        if !self.pending_spawns.contains_key(&item_id)
+            && self.pending_spawns.len() >= MAX_PENDING_SPAWNS
+        {
+            let _ = self.pending_spawns.pop_first();
+        }
+        self.pending_spawns.insert(item_id, meta);
+    }
+}
+
+enum NotificationOutcome {
+    Updates(Vec<AcpSessionUpdateParams>),
+    /// Child-thread stream notification intentionally suppressed from parent chat & event_tx.
+    Suppressed,
+    /// Unrecognized notification forwarded best-effort as raw `AcpEvent::Notification`.
+    Unhandled,
+}
+
+async fn emit_reader_event(
+    event_tx: &mpsc::Sender<AcpEvent>,
+    active_turn: &Arc<Mutex<Option<ActiveTurn>>>,
+    event: AcpEvent,
+) {
+    // Only apply backpressure when an active parent turn is draining `event_rx`.
+    // When the parent is idle (e.g., a resumed child thread streaming notifications),
+    // use non-blocking `try_send` so `run_reader` never deadlocks JSON-RPC responses.
+    let parent_active = active_turn.lock().await.is_some();
+    if parent_active {
+        let _ = event_tx.send(event).await;
+    } else {
+        let _ = event_tx.try_send(event);
+    }
+}
+
 async fn run_reader<R: AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
     pending: Arc<Mutex<PendingMap>>,
@@ -1423,6 +1505,7 @@ async fn handle_raw_line(
                 };
                 if matches_active {
                     reader_state.streamed_text_items.clear();
+                    reader_state.pending_spawns.clear();
                     let turn_result = build_turn_result(&params);
                     if let Some(current) = guard.take() {
                         let _ = current.done_tx.send(turn_result);
@@ -1441,28 +1524,33 @@ async fn handle_raw_line(
                     .or_else(|| params.get("message").and_then(Value::as_str))
                     .unwrap_or("codex app-server error")
                     .to_owned();
-                let _ = event_tx
-                    .send(AcpEvent::ProtocolError {
+                emit_reader_event(
+                    event_tx,
+                    active_turn,
+                    AcpEvent::ProtocolError {
                         message,
                         raw_line: Some(line.to_owned()),
-                    })
-                    .await;
+                    },
+                )
+                .await;
                 return;
             }
             let root_tid = root_thread_id.lock().await.clone();
-            let updates =
-                translate_codex_notification(method, &params, root_tid.as_deref(), reader_state);
-            if !updates.is_empty() {
-                for update in updates {
-                    let _ = event_tx.send(AcpEvent::SessionUpdate(update)).await;
+            match translate_codex_notification(method, &params, root_tid.as_deref(), reader_state) {
+                NotificationOutcome::Updates(updates) => {
+                    for update in updates {
+                        emit_reader_event(event_tx, active_turn, AcpEvent::SessionUpdate(update))
+                            .await;
+                    }
                 }
-            } else {
-                let _ = event_tx
-                    .send(AcpEvent::Notification {
+                NotificationOutcome::Suppressed => {}
+                NotificationOutcome::Unhandled => {
+                    // Best-effort non-blocking forward so unhandled notifications never stall `run_reader`.
+                    let _ = event_tx.try_send(AcpEvent::Notification {
                         method: method.to_owned(),
                         params,
-                    })
-                    .await;
+                    });
+                }
             }
         }
         // Response to an earlier client request.
@@ -1589,21 +1677,27 @@ fn translate_codex_notification(
     params: &Value,
     root_thread_id: Option<&str>,
     reader_state: &mut ReaderState,
-) -> Vec<AcpSessionUpdateParams> {
+) -> NotificationOutcome {
     let session_id = params
         .get("threadId")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
+    let is_child_thread = !session_id.is_empty()
+        && (reader_state.known_child_threads.contains(&session_id)
+            || root_thread_id.is_some_and(|root| !root.is_empty() && root != session_id));
 
-    match method {
+    let updates = match method {
         "item/agentMessage/delta" => {
+            if is_child_thread {
+                return NotificationOutcome::Suppressed;
+            }
             let Some(delta) = params
                 .get("delta")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             else {
-                return Vec::new();
+                return NotificationOutcome::Unhandled;
             };
             if let Some(item_id) = params.get("itemId").and_then(Value::as_str) {
                 reader_state.streamed_text_items.insert(item_id.to_owned());
@@ -1618,12 +1712,15 @@ fn translate_codex_notification(
             }]
         }
         "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+            if is_child_thread {
+                return NotificationOutcome::Suppressed;
+            }
             let Some(delta) = params
                 .get("delta")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             else {
-                return Vec::new();
+                return NotificationOutcome::Unhandled;
             };
             vec![AcpSessionUpdateParams {
                 session_id,
@@ -1636,10 +1733,10 @@ fn translate_codex_notification(
         }
         "item/started" => {
             let Some(item) = params.get("item") else {
-                return Vec::new();
+                return NotificationOutcome::Unhandled;
             };
             let Some(item_type) = item.get("type").and_then(Value::as_str) else {
-                return Vec::new();
+                return NotificationOutcome::Unhandled;
             };
             let item_id = item
                 .get("id")
@@ -1665,6 +1762,9 @@ fn translate_codex_notification(
                 .into_iter()
                 .collect(),
                 "commandExecution" | "fileChange" | "mcpToolCall" => {
+                    if is_child_thread {
+                        return NotificationOutcome::Suppressed;
+                    }
                     let (title, raw_input) = match item_type {
                         "commandExecution" => (
                             item.get("command")
@@ -1698,10 +1798,14 @@ fn translate_codex_notification(
                         meta: None,
                     }]
                 }
+                _ if is_child_thread => return NotificationOutcome::Suppressed,
                 _ => Vec::new(),
             }
         }
         "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
+            if is_child_thread {
+                return NotificationOutcome::Suppressed;
+            }
             let item_id = params
                 .get("itemId")
                 .and_then(Value::as_str)
@@ -1711,7 +1815,7 @@ fn translate_codex_notification(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             else {
-                return Vec::new();
+                return NotificationOutcome::Unhandled;
             };
             vec![AcpSessionUpdateParams {
                 session_id,
@@ -1726,10 +1830,10 @@ fn translate_codex_notification(
         }
         "item/completed" => {
             let Some(item) = params.get("item") else {
-                return Vec::new();
+                return NotificationOutcome::Unhandled;
             };
             let Some(item_type) = item.get("type").and_then(Value::as_str) else {
-                return Vec::new();
+                return NotificationOutcome::Unhandled;
             };
             let item_id = item
                 .get("id")
@@ -1737,15 +1841,18 @@ fn translate_codex_notification(
                 .unwrap_or("codex-item");
             match item_type {
                 "agentMessage" => {
+                    if is_child_thread {
+                        return NotificationOutcome::Suppressed;
+                    }
                     if reader_state.streamed_text_items.contains(item_id) {
-                        return Vec::new();
+                        return NotificationOutcome::Suppressed;
                     }
                     let Some(text) = item
                         .get("text")
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                     else {
-                        return Vec::new();
+                        return NotificationOutcome::Suppressed;
                     };
                     vec![AcpSessionUpdateParams {
                         session_id,
@@ -1757,6 +1864,9 @@ fn translate_codex_notification(
                     }]
                 }
                 "commandExecution" | "fileChange" | "mcpToolCall" => {
+                    if is_child_thread {
+                        return NotificationOutcome::Suppressed;
+                    }
                     let status = match item
                         .get("status")
                         .and_then(Value::as_str)
@@ -1813,6 +1923,7 @@ fn translate_codex_notification(
                 )
                 .into_iter()
                 .collect(),
+                _ if is_child_thread => return NotificationOutcome::Suppressed,
                 _ => Vec::new(),
             }
         }
@@ -1820,11 +1931,8 @@ fn translate_codex_notification(
             .into_iter()
             .collect(),
         "thread/status/changed" => {
-            if session_id.is_empty()
-                || !reader_state.known_child_threads.contains(&session_id)
-                || root_thread_id.is_some_and(|root| root == session_id)
-            {
-                return Vec::new();
+            if !is_child_thread || !reader_state.known_child_threads.contains(&session_id) {
+                return NotificationOutcome::Unhandled;
             }
             let status_type = params
                 .get("status")
@@ -1835,7 +1943,7 @@ fn translate_codex_notification(
                 "idle" => "waiting",
                 "systemError" => "failed",
                 "notLoaded" => "stopped",
-                _ => return Vec::new(),
+                _ => return NotificationOutcome::Unhandled,
             };
             vec![AcpSessionUpdateParams {
                 session_id: root_thread_id.unwrap_or(&session_id).to_owned(),
@@ -1849,11 +1957,8 @@ fn translate_codex_notification(
             }]
         }
         "thread/closed" => {
-            if session_id.is_empty()
-                || !reader_state.known_child_threads.contains(&session_id)
-                || root_thread_id.is_some_and(|root| root == session_id)
-            {
-                return Vec::new();
+            if !is_child_thread || !reader_state.known_child_threads.contains(&session_id) {
+                return NotificationOutcome::Unhandled;
             }
             vec![AcpSessionUpdateParams {
                 session_id: root_thread_id.unwrap_or(&session_id).to_owned(),
@@ -1867,8 +1972,11 @@ fn translate_codex_notification(
             }]
         }
         "turn/plan/updated" => {
+            if is_child_thread {
+                return NotificationOutcome::Suppressed;
+            }
             let Some(plan) = params.get("plan").and_then(Value::as_array) else {
-                return Vec::new();
+                return NotificationOutcome::Unhandled;
             };
             let entries: Vec<Value> = plan
                 .iter()
@@ -1890,7 +1998,14 @@ fn translate_codex_notification(
                 meta: None,
             }]
         }
+        _ if is_child_thread => return NotificationOutcome::Suppressed,
         _ => Vec::new(),
+    };
+
+    if updates.is_empty() {
+        NotificationOutcome::Unhandled
+    } else {
+        NotificationOutcome::Updates(updates)
     }
 }
 
@@ -1987,9 +2102,7 @@ fn translate_codex_thread_started(
         return None;
     }
 
-    reader_state
-        .known_child_threads
-        .insert(child_thread_id.clone());
+    reader_state.record_child_thread(child_thread_id.clone());
 
     let role = spawn
         .agent_role
@@ -2148,7 +2261,7 @@ fn translate_collab_agent_tool_call(
             // `spawnAgent` `item/started` may arrive before `receiverThreadIds` is assigned.
             // Stash metadata keyed by `item_id` so `item/completed` merges it into the single
             // canonical child-thread `AgentRun` instead of creating a duplicate keyed by `item_id`.
-            reader_state.pending_spawns.insert(
+            reader_state.insert_pending_spawn(
                 item_id.to_owned(),
                 PendingSpawnMeta {
                     prompt,
@@ -2213,7 +2326,7 @@ fn translate_collab_agent_tool_call(
     let mut updates = Vec::with_capacity(target_thread_ids.len());
 
     for tid in target_thread_ids {
-        reader_state.known_child_threads.insert(tid.clone());
+        reader_state.record_child_thread(tid.clone());
         let state_obj = agents_states.get(&tid).copied();
         let agent_state_status = state_obj.and_then(|s| non_empty_str(s, &["status"]));
         let agent_state_message = state_obj.and_then(|s| non_empty_str(s, &["message"]));
@@ -2287,7 +2400,6 @@ fn translate_collab_agent_tool_call(
         }
         if let Some(ref parent_id) = effective_parent
             && parent_id != &tid
-            && parent_id != session_id
             && parent_id != root_ref
         {
             update["parentThreadId"] = Value::String(parent_id.clone());
@@ -2324,11 +2436,7 @@ fn translate_collab_agent_tool_call(
         }
 
         updates.push(AcpSessionUpdateParams {
-            session_id: if session_id.is_empty() {
-                root_ref.to_owned()
-            } else {
-                session_id.to_owned()
-            },
+            session_id: root_ref.to_owned(),
             update,
             meta: None,
         });
@@ -2346,9 +2454,7 @@ fn translate_subagent_activity(
     reader_state: &mut ReaderState,
 ) -> Option<AcpSessionUpdateParams> {
     let agent_thread_id = non_empty_str(item, &["agentThreadId", "agent_thread_id"])?;
-    reader_state
-        .known_child_threads
-        .insert(agent_thread_id.to_owned());
+    reader_state.record_child_thread(agent_thread_id.to_owned());
 
     let kind = non_empty_str(item, &["kind"]).unwrap_or("interacted");
     let agent_path = non_empty_str(item, &["agentPath", "agent_path"]);

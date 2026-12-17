@@ -1331,19 +1331,24 @@ impl AppServer {
         match self.prepare_agent_run_control(p)? {
             ControlPrep::Cached(resp) => Ok(resp),
             ControlPrep::NoopTerminal {
-                run,
+                thread_id,
+                run_id,
                 action,
                 op_key,
                 fingerprint,
-            } => self.finish_terminal_control_noop(*run, action, op_key, fingerprint),
+                _guard,
+            } => {
+                self.finish_terminal_control_noop(&thread_id, &run_id, action, op_key, fingerprint)
+            }
             ControlPrep::Execute {
                 thread_id,
-                run,
+                run_id,
                 action,
                 op_key,
                 fingerprint,
                 session,
                 child_session_id,
+                _guard,
             } => {
                 let action_clone = action.clone();
                 let provider_result = self.block_on_acp(async move {
@@ -1351,7 +1356,7 @@ impl AppServer {
                 })?;
                 self.finish_agent_run_control(
                     &thread_id,
-                    *run,
+                    &run_id,
                     action,
                     op_key,
                     fingerprint,
@@ -1365,26 +1370,31 @@ impl AppServer {
         match self.prepare_agent_run_control(p)? {
             ControlPrep::Cached(resp) => Ok(resp),
             ControlPrep::NoopTerminal {
-                run,
+                thread_id,
+                run_id,
                 action,
                 op_key,
                 fingerprint,
-            } => self.finish_terminal_control_noop(*run, action, op_key, fingerprint),
+                _guard,
+            } => {
+                self.finish_terminal_control_noop(&thread_id, &run_id, action, op_key, fingerprint)
+            }
             ControlPrep::Execute {
                 thread_id,
-                run,
+                run_id,
                 action,
                 op_key,
                 fingerprint,
                 session,
                 child_session_id,
+                _guard,
             } => {
                 let provider_result = session
                     .control_child(&child_session_id, action.clone())
                     .await?;
                 self.finish_agent_run_control(
                     &thread_id,
-                    *run,
+                    &run_id,
                     action,
                     op_key,
                     fingerprint,
@@ -1392,6 +1402,40 @@ impl AppServer {
                 )
             }
         }
+    }
+
+    fn acquire_control_guard(
+        &self,
+        run_id: &str,
+        op_key: Option<&str>,
+        fingerprint: &str,
+    ) -> Result<ControlOpGuard> {
+        let run_guard_key = format!("run:{run_id}");
+        let mut map = self.in_flight_control_ops.lock().unwrap();
+        if let Some(key) = op_key
+            && let Some(existing_fp) = map.get(key)
+        {
+            if existing_fp != fingerprint {
+                bail!(
+                    "request_key_conflict: client_request_key already in flight with different parameters"
+                );
+            }
+            bail!("Control operation for this client_request_key is already in flight");
+        }
+        if map.contains_key(&run_guard_key) {
+            bail!("Another control operation is already in flight for AgentRun '{run_id}'");
+        }
+        let mut keys = Vec::with_capacity(2);
+        map.insert(run_guard_key.clone(), fingerprint.to_owned());
+        keys.push(run_guard_key);
+        if let Some(key) = op_key {
+            map.insert(key.to_owned(), fingerprint.to_owned());
+            keys.push(key.to_owned());
+        }
+        Ok(ControlOpGuard {
+            table: Arc::clone(&self.in_flight_control_ops),
+            keys,
+        })
     }
 
     fn prepare_agent_run_control(&self, p: Value) -> Result<ControlPrep> {
@@ -1407,7 +1451,8 @@ impl AppServer {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .context("run_id is required")?;
+            .context("run_id is required")?
+            .to_owned();
         let action_raw = p
             .get("action")
             .and_then(Value::as_str)
@@ -1449,6 +1494,11 @@ impl AppServer {
             &action
         ]))?);
 
+        // Acquire in-flight guard BEFORE checking cache / calling provider so two concurrent
+        // calls with the same `client_request_key` or targeting the same `run_id` never race
+        // across `.await` or double-fire provider control RPCs.
+        let guard = self.acquire_control_guard(&run_id, op_key.as_deref(), &fingerprint)?;
+
         // Idempotent replay check before touching runtime or DB.
         if let Some(ref key) = op_key {
             let store = self.store.lock().unwrap();
@@ -1461,7 +1511,7 @@ impl AppServer {
             let store = self.store.lock().unwrap();
             let db = store.db();
             let run = db
-                .get_agent_run(run_id)?
+                .get_agent_run(&run_id)?
                 .filter(|r| r.thread_id == thread_id)
                 .with_context(|| format!("AgentRun not found: {run_id}"))?;
             let backend_kind = if let Some(ref sid) = run.acp_session_id {
@@ -1501,7 +1551,16 @@ impl AppServer {
                 )
             })?;
 
-        // Enforce terminal/generation immutability before invoking provider control RPCs.
+        // Enforce terminal/generation immutability and reject redundant `Resume` on active runs
+        // before invoking provider control RPCs.
+        if matches!(action, AgentRunControlAction::Resume { .. })
+            && run.status == AgentRunStatus::Running
+        {
+            bail!(
+                "AgentRun '{}' is already running; use steer instead of resume",
+                run.id
+            );
+        }
         if run.status.is_terminal() {
             match &action {
                 AgentRunControlAction::Steer { .. } => {
@@ -1513,10 +1572,12 @@ impl AppServer {
                 }
                 AgentRunControlAction::Interrupt | AgentRunControlAction::Cancel => {
                     return Ok(ControlPrep::NoopTerminal {
-                        run: Box::new(run),
+                        thread_id,
+                        run_id,
                         action,
                         op_key,
                         fingerprint,
+                        _guard: guard,
                     });
                 }
                 AgentRunControlAction::Resume { .. } => {}
@@ -1529,112 +1590,171 @@ impl AppServer {
             .context("No active live ACP session for thread")?;
         Ok(ControlPrep::Execute {
             thread_id,
-            run: Box::new(run),
+            run_id,
             action,
             op_key,
             fingerprint,
             session,
             child_session_id,
+            _guard: guard,
         })
     }
 
     fn finish_terminal_control_noop(
         &self,
-        run: AgentRunRecord,
+        thread_id: &str,
+        run_id: &str,
         action: AgentRunControlAction,
         op_key: Option<String>,
         fingerprint: String,
     ) -> Result<Value> {
-        let response = json!({
-            "ok": true,
-            "noop": true,
-            "run": run,
-            "action": action.kind_str(),
-            "provider_result": Value::Null,
-        });
-        if let Some(ref key) = op_key {
-            self.store.lock().unwrap().write_topic("chat", |db| {
+        self.store.lock().unwrap().write_topic("chat", |db| {
+            if let Some(ref key) = op_key
+                && let Some(cached) = Self::lookup_cached_operation(db, key, &fingerprint)?
+            {
+                return Ok(cached);
+            }
+            let run = db
+                .get_agent_run(run_id)?
+                .filter(|r| r.thread_id == thread_id)
+                .with_context(|| format!("AgentRun not found: {run_id}"))?;
+            let response = json!({
+                "ok": true,
+                "noop": true,
+                "run": run,
+                "action": action.kind_str(),
+                "provider_result": Value::Null,
+            });
+            if let Some(ref key) = op_key {
                 db.conn.execute(
-                    "INSERT OR REPLACE INTO operations(id,fingerprint,result) VALUES(?1,?2,?3)",
+                    "INSERT INTO operations(id,fingerprint,result) VALUES(?1,?2,?3)",
                     params![key, fingerprint, serde_json::to_string(&response)?],
                 )?;
-                Ok(())
-            })?;
-        }
-        Ok(response)
+            }
+            Ok(response)
+        })
     }
 
     fn finish_agent_run_control(
         &self,
         thread_id: &str,
-        mut run: AgentRunRecord,
+        run_id: &str,
         action: AgentRunControlAction,
         op_key: Option<String>,
         fingerprint: String,
         provider_result: Value,
     ) -> Result<Value> {
         let now_ms = self.now_ms();
-        match &action {
-            AgentRunControlAction::Cancel | AgentRunControlAction::Interrupt => {
-                if !run.status.is_terminal() {
-                    run.status = AgentRunStatus::Cancelled;
-                    run.pending_action_id = None;
-                    if run.finished_at.is_none() {
-                        run.finished_at = Some(now_ms.max(run.started_at));
+        let (response, updated_msg, delta_info) =
+            self.store.lock().unwrap().write_topic("chat", |db| {
+                // Re-check cached operation inside the write transaction to guarantee strict
+                // idempotency and never overwrite a conflicting fingerprint.
+                if let Some(ref key) = op_key
+                    && let Some(cached) = Self::lookup_cached_operation(db, key, &fingerprint)?
+                {
+                    return Ok((cached, None, None));
+                }
+
+                // Reload fresh `AgentRunRecord` inside the write transaction so concurrent
+                // streaming updates (`step_count`, `latest_activity`, `summary`, terminal state)
+                // that landed while awaiting `control_child` are never clobbered.
+                let mut run = db
+                    .get_agent_run(run_id)?
+                    .filter(|r| r.thread_id == thread_id)
+                    .with_context(|| format!("AgentRun not found: {run_id}"))?;
+
+                let mut mutated = false;
+                let mut noop = false;
+                match &action {
+                    AgentRunControlAction::Cancel | AgentRunControlAction::Interrupt => {
+                        if run.status.is_terminal() {
+                            noop = true;
+                        } else {
+                            run.status = AgentRunStatus::Cancelled;
+                            run.pending_action_id = None;
+                            if run.finished_at.is_none() {
+                                run.finished_at = Some(now_ms.max(run.started_at));
+                            }
+                            run.updated_at = now_ms;
+                            mutated = true;
+                        }
+                    }
+                    AgentRunControlAction::Resume { .. } => {
+                        if run.status == AgentRunStatus::Running {
+                            noop = true;
+                        } else {
+                            run.generation = run.generation.saturating_add(1);
+                            run.status = AgentRunStatus::Running;
+                            run.finished_at = None;
+                            run.error = None;
+                            run.updated_at = now_ms;
+                            mutated = true;
+                        }
+                    }
+                    AgentRunControlAction::Steer { .. } => {
+                        if run.status.is_terminal() {
+                            noop = true;
+                        } else {
+                            run.updated_at = now_ms;
+                            mutated = true;
+                        }
                     }
                 }
-                run.updated_at = now_ms;
-            }
-            AgentRunControlAction::Resume { .. } => {
-                run.generation = run.generation.saturating_add(1);
-                run.status = AgentRunStatus::Running;
-                run.finished_at = None;
-                run.error = None;
-                run.updated_at = now_ms;
-            }
-            AgentRunControlAction::Steer { .. } => {
-                run.updated_at = now_ms;
-            }
-        }
 
-        let response = json!({
-            "ok": true,
-            "run": run,
-            "action": action.kind_str(),
-            "provider_result": provider_result,
-        });
-
-        let updated_msg = self.store.lock().unwrap().write_topic("chat", |db| {
-            db.save_agent_run(&run)?;
-            let mut updated_msg = None;
-            if let Some(mut msg) = db.get_chat_message(&run.message_id)? {
-                let changed = if let Some(ref sid) = run.swarm_id
-                    && let Some(sw) = db.get_swarm_group(sid)?
-                {
-                    sync_swarm_anchor_part(db, &mut msg, &sw)?
-                } else {
-                    sync_subagent_part_for_run(db, &mut msg, &run)?
-                };
-                if changed {
-                    msg.updated_at = now_ms;
-                    db.update_chat_message(&msg)?;
-                    updated_msg = Some(msg);
+                let mut updated_msg = None;
+                if mutated {
+                    db.save_agent_run(&run)?;
+                    if let Some(mut msg) = db.get_chat_message(&run.message_id)? {
+                        let changed = if let Some(ref sid) = run.swarm_id
+                            && let Some(sw) = db.get_swarm_group(sid)?
+                        {
+                            sync_swarm_anchor_part(db, &mut msg, &sw)?
+                        } else {
+                            sync_subagent_part_for_run(db, &mut msg, &run)?
+                        };
+                        if changed {
+                            msg.updated_at = now_ms;
+                            db.update_chat_message(&msg)?;
+                            updated_msg = Some(msg);
+                        }
+                    }
                 }
-            }
-            if let Some(ref key) = op_key {
-                db.conn.execute(
-                    "INSERT OR REPLACE INTO operations(id,fingerprint,result) VALUES(?1,?2,?3)",
-                    params![key, fingerprint, serde_json::to_string(&response)?],
-                )?;
-            }
-            Ok(updated_msg)
-        })?;
+
+                let response = if noop {
+                    json!({
+                        "ok": true,
+                        "noop": true,
+                        "run": run,
+                        "action": action.kind_str(),
+                        "provider_result": provider_result,
+                    })
+                } else {
+                    json!({
+                        "ok": true,
+                        "run": run,
+                        "action": action.kind_str(),
+                        "provider_result": provider_result,
+                    })
+                };
+
+                if let Some(ref key) = op_key {
+                    db.conn.execute(
+                        "INSERT INTO operations(id,fingerprint,result) VALUES(?1,?2,?3)",
+                        params![key, fingerprint, serde_json::to_string(&response)?],
+                    )?;
+                }
+
+                let delta_info = mutated.then(|| (run.swarm_id.clone(), run.id.clone()));
+                Ok((response, updated_msg, delta_info))
+            })?;
 
         if let Some(msg) = updated_msg {
             self.emit_chat_delta(thread_id, &msg);
         }
-        self.emit_orchestration_delta(thread_id, run.swarm_id.clone(), Some(run.id.clone()), None);
-        self.emit("chat", None);
+        if let Some((swarm_id, rid)) = delta_info {
+            self.emit_orchestration_delta(thread_id, swarm_id, Some(rid), None);
+            self.emit("chat", None);
+        }
 
         Ok(response)
     }
@@ -1648,27 +1768,39 @@ impl AppServer {
             if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
                 return tokio::task::block_in_place(|| handle.block_on(fut));
             }
-            // CurrentThread runtime (e.g. SimWorld): `block_in_place` panics on single-threaded
-            // Tokio runtimes, so execute on a dedicated OS thread with a lightweight current_thread
-            // runtime and join.
-            return std::thread::spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()?;
-                rt.block_on(fut)
-            })
-            .join()
-            .map_err(|_| anyhow::anyhow!("ACP helper thread panicked"))?;
+            // Never spawn and `.join()` a separate thread when already on a single-threaded
+            // Tokio runtime: the live ACP session's reader/writer tasks run on this thread and
+            // blocking it would deadlock permanently.
+            bail!(
+                "Live ACP session RPC cannot block synchronously on a CurrentThread Tokio runtime; use async dispatch"
+            );
         }
-        if let Some(handle) = self.runtime_handle.lock().unwrap().clone()
-            && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-        {
-            return handle.block_on(fut);
+        if let Some(handle) = self.runtime_handle.lock().unwrap().clone() {
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                return handle.block_on(fut);
+            }
+            bail!(
+                "Live ACP session RPC cannot block synchronously when AppServer runs on a CurrentThread Tokio runtime; use async dispatch"
+            );
         }
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         rt.block_on(fut)
+    }
+}
+
+struct ControlOpGuard {
+    table: Arc<Mutex<std::collections::BTreeMap<String, String>>>,
+    keys: Vec<String>,
+}
+
+impl Drop for ControlOpGuard {
+    fn drop(&mut self) {
+        let mut map = self.table.lock().unwrap();
+        for key in &self.keys {
+            map.remove(key);
+        }
     }
 }
 
@@ -1686,18 +1818,21 @@ enum TranscriptPrep {
 enum ControlPrep {
     Cached(Value),
     NoopTerminal {
-        run: Box<AgentRunRecord>,
+        thread_id: String,
+        run_id: String,
         action: AgentRunControlAction,
         op_key: Option<String>,
         fingerprint: String,
+        _guard: ControlOpGuard,
     },
     Execute {
         thread_id: String,
-        run: Box<AgentRunRecord>,
+        run_id: String,
         action: AgentRunControlAction,
         op_key: Option<String>,
         fingerprint: String,
         session: Arc<dyn canban_acp::StructuredSession>,
         child_session_id: String,
+        _guard: ControlOpGuard,
     },
 }
