@@ -21,6 +21,12 @@ pub enum MutationKind {
     ResolveCard,
     SyncGlobalEnv,
     ChatSend,
+    ChatSteer,
+    ChatCancel,
+    ChatMarkRead,
+    ChatThreadCreate,
+    ChatThreadUpdate,
+    ChatThreadDelete,
     ActionResolve,
 }
 
@@ -34,6 +40,12 @@ impl MutationKind {
             Self::ResolveCard => "card.resolve",
             Self::SyncGlobalEnv => "env.global.sync",
             Self::ChatSend => "chat.send",
+            Self::ChatSteer => "chat.steer",
+            Self::ChatCancel => "chat.cancel",
+            Self::ChatMarkRead => "chat.mark_read",
+            Self::ChatThreadCreate => "chat.thread.create",
+            Self::ChatThreadUpdate => "chat.thread.update",
+            Self::ChatThreadDelete => "chat.thread.delete",
             Self::ActionResolve => "action.resolve",
         }
     }
@@ -47,6 +59,12 @@ impl MutationKind {
             Self::ResolveCard => "Resolve Card",
             Self::SyncGlobalEnv => "Sync Global Environment",
             Self::ChatSend => "Send Chat Message",
+            Self::ChatSteer => "Steer Chat Turn",
+            Self::ChatCancel => "Stop Chat Turn",
+            Self::ChatMarkRead => "Mark Conversation Read",
+            Self::ChatThreadCreate => "Create Conversation",
+            Self::ChatThreadUpdate => "Update Conversation",
+            Self::ChatThreadDelete => "Delete Conversation",
             Self::ActionResolve => "Resolve Pending Action",
         }
     }
@@ -105,10 +123,17 @@ impl Mutation {
     pub fn block_key(&self) -> String {
         match self.kind {
             MutationKind::SyncGlobalEnv => "__global_env__".to_owned(),
-            MutationKind::ChatSend => {
+            MutationKind::ChatSend
+            | MutationKind::ChatSteer
+            | MutationKind::ChatCancel
+            | MutationKind::ChatMarkRead
+            | MutationKind::ChatThreadCreate
+            | MutationKind::ChatThreadUpdate
+            | MutationKind::ChatThreadDelete => {
                 let tid = self
                     .params
                     .get("thread_id")
+                    .or_else(|| self.params.get("id"))
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                     .or_else(|| (!self.card_id.is_empty()).then_some(self.card_id.as_str()))
@@ -285,7 +310,7 @@ impl Outbox {
 
     /// Enqueue `mutation`, coalescing an update into a queued `CreateCard` for the same Card.
     /// Duplicate `mutation.id` returns the existing op without adding a second copy.
-    pub fn enqueue(&mut self, mutation: Mutation) -> Result<(Mutation, bool)> {
+    pub fn enqueue(&mut self, mut mutation: Mutation) -> Result<(Mutation, bool)> {
         if let Some(existing) = self.ops.iter().find(|m| m.id == mutation.id) {
             return Ok((existing.clone(), false));
         }
@@ -315,6 +340,81 @@ impl Outbox {
                 existing.retry_same_params = false;
                 existing.attempts = 0;
                 let updated = existing.clone();
+                save_or_rollback(self)?;
+                return Ok((updated, true));
+            }
+        }
+        if mutation.kind == MutationKind::ChatMarkRead {
+            if mutation
+                .params
+                .get("sequence")
+                .and_then(Value::as_u64)
+                .is_some_and(|seq| !crate::is_valid_chat_sequence(seq))
+                && let Some(obj) = mutation.params.as_object_mut()
+            {
+                obj.remove("sequence");
+            }
+            let block_key = mutation.block_key();
+            if let Some(last_pos) = self.ops.iter().rposition(|m| m.block_key() == block_key)
+                && self.ops[last_pos].kind == MutationKind::ChatMarkRead
+                && matches!(self.ops[last_pos].state, MutationState::Queued)
+                && !self.ops[last_pos].retry_same_params
+            {
+                let old_seq = self.ops[last_pos]
+                    .params
+                    .get("sequence")
+                    .and_then(Value::as_u64)
+                    .filter(|&s| crate::is_valid_chat_sequence(s));
+                let new_seq = mutation
+                    .params
+                    .get("sequence")
+                    .and_then(Value::as_u64)
+                    .filter(|&s| crate::is_valid_chat_sequence(s));
+                if let Some(obj) = self.ops[last_pos].params.as_object_mut() {
+                    match (old_seq, new_seq) {
+                        (Some(a), Some(b)) => {
+                            obj.insert("sequence".into(), Value::from(a.max(b)));
+                        }
+                        _ => {
+                            obj.remove("sequence");
+                        }
+                    }
+                }
+                self.ops[last_pos].created_at =
+                    self.ops[last_pos].created_at.max(mutation.created_at);
+                let updated = self.ops[last_pos].clone();
+                save_or_rollback(self)?;
+                return Ok((updated, true));
+            }
+        }
+        if mutation.kind == MutationKind::ChatCancel {
+            let block_key = mutation.block_key();
+            // If queued `chat.send` ops for the same thread are waiting ahead of this cancel,
+            // suppress spawning a fresh turn on replay so reconnect does not start and immediately
+            // kill a brand-new ACP turn.
+            for pending in self.ops.iter_mut() {
+                if pending.block_key() == block_key
+                    && pending.kind == MutationKind::ChatSend
+                    && matches!(pending.state, MutationState::Queued)
+                    && !pending.retry_same_params
+                    && pending
+                        .params
+                        .get("trigger_turn")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true)
+                    && let Some(obj) = pending.params.as_object_mut()
+                {
+                    obj.insert("trigger_turn".into(), Value::Bool(false));
+                }
+            }
+            if let Some(last_pos) = self.ops.iter().rposition(|m| m.block_key() == block_key)
+                && self.ops[last_pos].kind == MutationKind::ChatCancel
+                && matches!(self.ops[last_pos].state, MutationState::Queued)
+                && !self.ops[last_pos].retry_same_params
+            {
+                self.ops[last_pos].created_at =
+                    self.ops[last_pos].created_at.max(mutation.created_at);
+                let updated = self.ops[last_pos].clone();
                 save_or_rollback(self)?;
                 return Ok((updated, true));
             }

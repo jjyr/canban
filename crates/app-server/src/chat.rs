@@ -242,17 +242,38 @@ impl AppServer {
         } else {
             orchestrator
         };
+        let requested_thread_id = p
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let now_ms = self.now_ms();
         let archived_requested = p.get("archived").and_then(Value::as_bool);
-        let thread = self.store.lock().unwrap().write_topic("chat", |db| {
+        let (thread, created) = self.store.lock().unwrap().write_topic("chat", |db| {
             let project_id = match raw_project_id.as_deref() {
                 None => GLOBAL_PROJECT_ID.to_owned(),
                 Some(raw) if is_global_project_id(raw) => GLOBAL_PROJECT_ID.to_owned(),
                 Some(raw) => super::resolve_project_id(db, raw)?,
             };
-            let conv_id = format!("conv-{}", self.next_id());
+            let (conv_id, thread_id) = if let Some(ref raw_tid) = requested_thread_id {
+                let raw_conv = raw_tid.strip_prefix("thread:").unwrap_or(raw_tid);
+                ensure!(
+                    raw_conv.starts_with("conv-") && canban_types::is_valid_client_id(raw_conv),
+                    "Invalid client thread_id: {raw_tid}"
+                );
+                let tid = format!("thread:{raw_conv}");
+                if let Some(existing) = db.get_chat_thread(&tid)? {
+                    return Ok((existing, false));
+                }
+                (raw_conv.to_owned(), tid)
+            } else {
+                let conv_id = format!("conv-{}", self.next_id());
+                let tid = format!("thread:{conv_id}");
+                (conv_id, tid)
+            };
             let thread = canban_bots::ChatThread {
-                id: format!("thread:{conv_id}"),
+                id: thread_id,
                 owner: ThreadOwner::conversation(conv_id, project_id.clone()),
                 scope_id: Some(project_id),
                 bot_id: Some(canban_bots::MAIN_BOT_ID.to_owned()),
@@ -269,18 +290,24 @@ impl AppServer {
                 created_at: now_ms,
             };
             db.save_chat_thread(&thread)?;
-            Ok(thread)
+            Ok((thread, true))
         })?;
-        if archived_requested == Some(true)
-            && (matches!(
-                &thread.owner,
-                canban_bots::ThreadOwner::Resource(r) if r.kind == "merge_batch"
-            ) || thread.id.starts_with("thread:merge_batch:"))
-        {
-            let _ = self.cancel_batch_from_thread_close(&thread.id);
+        if created {
+            if archived_requested == Some(true)
+                && (matches!(
+                    &thread.owner,
+                    canban_bots::ThreadOwner::Resource(r) if r.kind == "merge_batch"
+                ) || thread.id.starts_with("thread:merge_batch:"))
+            {
+                let _ = self.cancel_batch_from_thread_close(&thread.id);
+            }
+            self.emit("chat", None);
         }
-        self.emit("chat", None);
-        Ok(json!({ "thread": thread }))
+        Ok(json!({
+            "thread": thread,
+            "created": created,
+            "idempotent": !created,
+        }))
     }
 
     pub(super) fn chat_thread_update_rpc(&self, p: Value) -> Result<Value> {
@@ -790,11 +817,28 @@ impl AppServer {
     pub(super) fn chat_mark_read_rpc(&self, p: Value) -> Result<Value> {
         let thread_id = crate::bots::canonical_thread_id(strp(&p, "thread_id")?);
         let now_ms = self.now_ms();
+        let requested_seq = p.get("sequence").and_then(Value::as_u64);
+        if requested_seq.is_some_and(|s| s > i64::MAX as u64) {
+            let cursor = {
+                let store = self.store.lock().unwrap();
+                let db = store.db();
+                let thread = db
+                    .get_chat_thread(thread_id)?
+                    .with_context(|| format!("Chat thread not found: {thread_id}"))?;
+                db.get_chat_read(&thread.id)?
+                    .unwrap_or(canban_types::ChatReadCursor {
+                        thread_id: thread.id,
+                        last_read_sequence: 0,
+                        updated_at: now_ms,
+                    })
+            };
+            return Ok(json!({ "read_cursor": cursor }));
+        }
         let cursor = self.store.lock().unwrap().write_topic("chat", |db| {
             let thread = db
                 .get_chat_thread(thread_id)?
                 .with_context(|| format!("Chat thread not found: {thread_id}"))?;
-            let seq = match p.get("sequence").and_then(Value::as_u64) {
+            let seq = match requested_seq {
                 Some(explicit) => explicit,
                 None => db.max_settled_chat_sequence(&thread.id)?,
             };

@@ -4,7 +4,7 @@ use crate::{
     outbox::{Mutation, MutationKind, MutationState, Outbox},
 };
 use anyhow::Result;
-use canban_types::{Card, Snapshot};
+use canban_types::{Card, ChatThread, ChatThreadSummary, Snapshot};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -92,7 +92,7 @@ fn prepare_params(op: &Mutation, snapshot: &Snapshot) -> PrepareResult {
         MutationKind::CreateCard => PrepareResult::Send(strip_host_and_force(op.params.clone())),
         MutationKind::AddComment => PrepareResult::Send(strip_host_and_force(op.params.clone())),
         MutationKind::SyncGlobalEnv => PrepareResult::Send(op.params.clone()),
-        MutationKind::ChatSend => {
+        MutationKind::ChatSend | MutationKind::ChatSteer => {
             let mut p = strip_host_and_force(op.params.clone());
             if let Some(obj) = p.as_object_mut() {
                 let req_key = obj
@@ -104,6 +104,28 @@ fn prepare_params(op: &Mutation, snapshot: &Snapshot) -> PrepareResult {
                 obj.insert("client_request_key".into(), Value::String(req_key));
             }
             PrepareResult::Send(p)
+        }
+        MutationKind::ChatCancel
+        | MutationKind::ChatThreadCreate
+        | MutationKind::ChatThreadUpdate
+        | MutationKind::ChatThreadDelete => {
+            PrepareResult::Send(strip_host_and_force(op.params.clone()))
+        }
+        MutationKind::ChatMarkRead => {
+            let tid = op
+                .params
+                .get("thread_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(op.card_id.as_str());
+            if !tid.is_empty()
+                && let Some(req_seq) = op.params.get("sequence").and_then(Value::as_u64)
+                && let Some(existing) = snapshot.chat_threads.iter().find(|t| t.id == tid)
+                && existing.last_read_sequence >= req_seq
+            {
+                return PrepareResult::AlreadySatisfied;
+            }
+            PrepareResult::Send(strip_host_and_force(op.params.clone()))
         }
         MutationKind::ActionResolve => {
             let action_id = op
@@ -303,7 +325,98 @@ fn card_already_matches_after_key_conflict(op: &Mutation, snapshot: &Snapshot) -
         MutationKind::AddComment
         | MutationKind::SyncGlobalEnv
         | MutationKind::ChatSend
+        | MutationKind::ChatSteer
+        | MutationKind::ChatCancel
+        | MutationKind::ChatMarkRead
+        | MutationKind::ChatThreadCreate
+        | MutationKind::ChatThreadUpdate
+        | MutationKind::ChatThreadDelete
         | MutationKind::ActionResolve => false,
+    }
+}
+
+fn apply_chat_reply_to_snapshot(snapshot: &mut Snapshot, op: &Mutation, reply: &Value) {
+    let tid = op
+        .params
+        .get("thread_id")
+        .or_else(|| op.params.get("id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(op.card_id.as_str());
+    match op.kind {
+        MutationKind::ChatThreadCreate | MutationKind::ChatThreadUpdate => {
+            if let Some(thread_val) = reply.get("thread")
+                && let Ok(th) = serde_json::from_value::<ChatThread>(thread_val.clone())
+            {
+                if let Some(existing) = snapshot.chat_threads.iter_mut().find(|t| t.id == th.id) {
+                    existing.title = th.title;
+                    existing.acp_agent = th.acp_agent;
+                    existing.acp_model = th.acp_model;
+                    existing.reasoning_effort = th.reasoning_effort;
+                    existing.orchestrator = th.orchestrator;
+                    existing.pinned = th.pinned;
+                    existing.archived = th.archived;
+                    existing.last_message_at = existing.last_message_at.max(th.last_message_at);
+                    existing.last_sequence = existing.last_sequence.max(th.last_sequence);
+                } else {
+                    snapshot.chat_threads.push(ChatThreadSummary {
+                        id: th.id,
+                        owner: th.owner,
+                        scope_id: th.scope_id,
+                        bot_id: th.bot_id,
+                        title: th.title,
+                        acp_agent: th.acp_agent,
+                        acp_model: th.acp_model,
+                        reasoning_effort: th.reasoning_effort,
+                        orchestrator: th.orchestrator,
+                        pinned: th.pinned,
+                        last_message_at: th.last_message_at,
+                        last_sequence: th.last_sequence,
+                        last_read_sequence: 0,
+                        unread_count: 0,
+                        has_unread_error: false,
+                        last_error: None,
+                        last_preview: None,
+                        active_acp_state: None,
+                        active_orchestration: None,
+                        archived: th.archived,
+                        external_channel: th.external_channel,
+                        created_at: th.created_at,
+                    });
+                }
+            }
+        }
+        MutationKind::ChatThreadDelete => {
+            if !tid.is_empty() {
+                snapshot.chat_threads.retain(|t| t.id != tid);
+            }
+        }
+        MutationKind::ChatMarkRead => {
+            if !tid.is_empty()
+                && let Some(existing) = snapshot.chat_threads.iter_mut().find(|t| t.id == tid)
+            {
+                let seq = reply
+                    .get("read_cursor")
+                    .and_then(|c| c.get("last_read_sequence"))
+                    .and_then(Value::as_u64)
+                    .or_else(|| op.params.get("sequence").and_then(Value::as_u64))
+                    .unwrap_or(existing.last_sequence);
+                existing.last_read_sequence = existing.last_read_sequence.max(seq);
+                if existing.last_read_sequence >= existing.last_sequence {
+                    existing.unread_count = 0;
+                    existing.has_unread_error = false;
+                }
+            }
+        }
+        MutationKind::ChatCancel => {
+            if !tid.is_empty()
+                && let Some(existing) = snapshot.chat_threads.iter_mut().find(|t| t.id == tid)
+                && existing.active_acp_state.is_some_and(|s| s.is_active())
+            {
+                existing.active_acp_state = None;
+            }
+        }
+        _ => {}
     }
 }
 
@@ -532,6 +645,17 @@ pub fn finish_step(
                     pa.status = canban_types::PendingActionStatus::Resolved;
                     pa.resolution_request_key = Some(req_key);
                 }
+            } else if matches!(
+                outbox.ops[pos].kind,
+                MutationKind::ChatSend
+                    | MutationKind::ChatSteer
+                    | MutationKind::ChatCancel
+                    | MutationKind::ChatMarkRead
+                    | MutationKind::ChatThreadCreate
+                    | MutationKind::ChatThreadUpdate
+                    | MutationKind::ChatThreadDelete
+            ) {
+                apply_chat_reply_to_snapshot(snapshot, &outbox.ops[pos], &reply);
             } else {
                 upsert_card_into_snapshot(snapshot, &outbox.ops[pos], &reply);
             }
@@ -616,6 +740,16 @@ pub fn finish_step(
                     report.applied += 1;
                     return FinishOutcome::Continue;
                 }
+            }
+            if matches!(
+                outbox.ops[pos].kind,
+                MutationKind::ChatMarkRead | MutationKind::ChatCancel
+            ) && msg.contains("Chat thread not found")
+            {
+                outbox.ops.remove(pos);
+                let _ = outbox.save();
+                report.applied += 1;
+                return FinishOutcome::Continue;
             }
             if outbox.ops[pos].kind == MutationKind::ActionResolve && is_action_conflict_error(&msg)
             {

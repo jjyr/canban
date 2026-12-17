@@ -586,15 +586,43 @@ fn entity_id_candidates<'a>(method: &str, params: &'a Value) -> Vec<&'a str> {
             "id",
         ],
     };
-    keys.iter()
-        .filter_map(|k| {
-            params
-                .get(*k)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .collect()
+    let mut out = Vec::new();
+    for k in keys {
+        if let Some(val) = params
+            .get(*k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push(val);
+            if *k == "thread_id" {
+                let raw = canban_types::unqualified_entity_id(val);
+                if let Some(card_id) = raw.strip_prefix("thread:card:")
+                    && !card_id.is_empty()
+                {
+                    out.push(card_id);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn normalize_card_thread_id_param(params: &mut Value, host_id: &str) {
+    if let Some(tid) = params
+        .get("thread_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        && let Some(card_part) = tid.strip_prefix("thread:card:")
+        && let Some((h, raw_card_id)) = canban_types::split_qualified_host_id(card_part)
+        && h == host_id
+        && let Some(obj) = params.as_object_mut()
+    {
+        obj.insert(
+            "thread_id".into(),
+            json!(format!("thread:card:{raw_card_id}")),
+        );
+    }
 }
 
 fn snapshot_contains_entity(snap: &Snapshot, id: &str) -> bool {
@@ -927,6 +955,44 @@ fn cache_and_augment_timeline(
                     }
                     arr.push(v);
                 }
+            }
+        }
+    }
+    response
+}
+
+fn augment_chat_messages_with_pending(
+    mut response: Value,
+    outbox: &Outbox,
+    thread_id: &str,
+) -> Value {
+    if thread_id.is_empty() {
+        return response;
+    }
+    let pending = canban_sync::pending_chat_messages(&outbox.ops, thread_id);
+    if pending.is_empty() {
+        return response;
+    }
+    if let Some(arr) = response.get_mut("messages").and_then(Value::as_array_mut) {
+        for msg in pending {
+            let already_confirmed = msg.client_request_key.as_deref().is_some_and(|key| {
+                arr.iter().any(|existing| {
+                    let is_opt = existing
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| id.starts_with("optimistic:"));
+                    !is_opt
+                        && existing.get("client_request_key").and_then(Value::as_str) == Some(key)
+                })
+            });
+            let already_present = arr.iter().any(|existing| {
+                existing.get("id").and_then(Value::as_str) == Some(msg.id.as_str())
+            });
+            if !already_confirmed
+                && !already_present
+                && let Ok(v) = serde_json::to_value(msg)
+            {
+                arr.push(v);
             }
         }
     }
@@ -2733,27 +2799,61 @@ impl MultiHostClient {
             if let Some((h, _)) = canban_types::split_qualified_host_id(tid) {
                 return h.to_owned();
             }
-            if let Some(h) = self.entity_hosts.read().unwrap().get(tid) {
-                return h.clone();
+            let card_id_from_thread = tid.strip_prefix("thread:card:").filter(|s| !s.is_empty());
+            if let Some(cid) = card_id_from_thread
+                && let Some((h, _)) = canban_types::split_qualified_host_id(cid)
+            {
+                return h.to_owned();
             }
-            if let Some(h) = self.acknowledged_owners.lock().unwrap().get(tid) {
-                return h.clone();
+            {
+                let map = self.entity_hosts.read().unwrap();
+                if let Some(h) = map.get(tid) {
+                    return h.clone();
+                }
+                if let Some(cid) = card_id_from_thread
+                    && let Some(h) = map.get(cid)
+                {
+                    return h.clone();
+                }
+            }
+            {
+                let ack = self.acknowledged_owners.lock().unwrap();
+                if let Some(h) = ack.get(tid) {
+                    return h.clone();
+                }
+                if let Some(cid) = card_id_from_thread
+                    && let Some(h) = ack.get(cid)
+                {
+                    return h.clone();
+                }
             }
             if self.local_host.is_some() && tid == canban_types::MAIN_THREAD_ID {
                 return "local".into();
             }
             let raw_tid = canban_types::unqualified_entity_id(tid);
+            let raw_card_id = card_id_from_thread.map(canban_types::unqualified_entity_id);
             let guard = self.hosts.read().unwrap();
             for slot in guard.values() {
                 let outbox = slot.outbox.lock().unwrap();
                 let in_outbox = outbox.ops.iter().any(|m| {
-                    m.card_id == tid || canban_types::unqualified_entity_id(&m.card_id) == raw_tid
+                    m.card_id == tid
+                        || canban_types::unqualified_entity_id(&m.card_id) == raw_tid
+                        || raw_card_id.is_some_and(|cid| {
+                            m.card_id == cid
+                                || canban_types::unqualified_entity_id(&m.card_id) == cid
+                        })
                 });
                 let in_threads =
                     slot.cached.snapshot.chat_threads.iter().any(|t| {
                         t.id == tid || canban_types::unqualified_entity_id(&t.id) == raw_tid
                     });
-                if in_outbox || in_threads {
+                let in_cards =
+                    raw_card_id.is_some_and(|cid| {
+                        slot.cached.snapshot.cards.iter().any(|c| {
+                            c.id == cid || canban_types::unqualified_entity_id(&c.id) == cid
+                        })
+                    });
+                if in_outbox || in_threads || in_cards {
                     return slot.saved.id.clone();
                 }
             }
@@ -2814,6 +2914,49 @@ impl MultiHostClient {
             .or_else(|| guard.values().next())
             .map(|s| s.saved.id.clone())
             .unwrap_or_default()
+    }
+
+    /// Synchronously returns a locally cached response for cacheable read methods
+    /// (such as `chat.messages.list` and `timeline.list`) with zero network I/O.
+    pub fn read_cached_response(
+        &self,
+        method: &str,
+        params: &serde_json::Value,
+        active_project_id: Option<&str>,
+    ) -> Option<serde_json::Value> {
+        if !canban_sync::is_read_cacheable_method(method) {
+            return None;
+        }
+        let host_id = self.resolve_target_host(method, params, active_project_id);
+        if host_id.is_empty() || host_id == "local" {
+            return None;
+        }
+        let mut clean_params = params.clone();
+        if let Some(obj) = clean_params.as_object_mut() {
+            obj.remove("host_id");
+        }
+        canban_types::strip_qualified_host_ids(&mut clean_params, &host_id);
+        normalize_card_thread_id_param(&mut clean_params, &host_id);
+
+        let now_ms = self.now_ms();
+        let mut cached = {
+            let guard = self.hosts.read().unwrap();
+            let slot = guard.get(&host_id)?;
+            let outbox = slot.outbox.lock().unwrap();
+            let mut reads = slot.reads.lock().unwrap();
+            let val = reads.get_cached(method, &clean_params, now_ms)?;
+            if method == "timeline.list" {
+                let card_id = clean_params["card_id"].as_str().unwrap_or("");
+                cache_and_augment_timeline(val, method, &outbox, &slot.cached.snapshot, card_id)
+            } else if method == "chat.messages.list" {
+                let thread_id = clean_params["thread_id"].as_str().unwrap_or("");
+                augment_chat_messages_with_pending(val, &outbox, thread_id)
+            } else {
+                val
+            }
+        };
+        self.qualify_remote_response(&host_id, &mut cached);
+        Some(cached)
     }
 
     /// Executes an entity-routed RPC synchronously (with offline outbox/cache fallback).
@@ -2904,6 +3047,7 @@ impl MultiHostClient {
             return Ok(res);
         }
         canban_types::strip_qualified_host_ids(&mut params, &host_id);
+        normalize_card_thread_id_param(&mut params, &host_id);
         if let Some(auth_err) = self.slot_auth_failed_error(&host_id) {
             return Err(auth_err);
         }
@@ -2989,6 +3133,19 @@ impl MultiHostClient {
                 self.qualify_remote_response(&host_id, &mut fallback);
                 return Ok(fallback);
             }
+            if method == "chat.messages.list"
+                && let Some(tid) = params["thread_id"].as_str().filter(|s| !s.is_empty())
+                && self.has_pending_chat_thread_create(&host_id, tid)
+            {
+                let mut fallback = self.offline_fallback(
+                    &host_id,
+                    method,
+                    params,
+                    anyhow!("Conversation creation is still syncing"),
+                )?;
+                self.qualify_remote_response(&host_id, &mut fallback);
+                return Ok(fallback);
+            }
             let (client_opt, client_gen) = {
                 let guard = self.hosts.read().unwrap();
                 let slot = guard
@@ -3013,6 +3170,15 @@ impl MultiHostClient {
                                     &slot.cached.snapshot,
                                     cid,
                                 );
+                            }
+                        } else if method == "chat.messages.list"
+                            && let Some(tid) =
+                                params["thread_id"].as_str().filter(|s| !s.is_empty())
+                        {
+                            let guard = self.hosts.read().unwrap();
+                            if let Some(slot) = guard.get(&host_id) {
+                                let outbox = slot.outbox.lock().unwrap();
+                                val = augment_chat_messages_with_pending(val, &outbox, tid);
                             }
                         }
                         self.qualify_remote_response(&host_id, &mut val);
@@ -3061,17 +3227,22 @@ impl MultiHostClient {
                     .unwrap()
                     .blocked_cards()
                     .contains("__global_env__"),
-                QueueDecision::Queue(MutationKind::ChatSend) => {
+                QueueDecision::Queue(
+                    MutationKind::ChatSend
+                    | MutationKind::ChatSteer
+                    | MutationKind::ChatCancel
+                    | MutationKind::ChatMarkRead
+                    | MutationKind::ChatThreadUpdate
+                    | MutationKind::ChatThreadDelete,
+                ) => {
                     let tid = params["thread_id"].as_str().unwrap_or_default();
                     let key = format!("chat_thread:{tid}");
                     let ob = slot.outbox.lock().unwrap();
                     !tid.is_empty()
                         && (ob.blocked_cards().contains(&key)
-                            || ob
-                                .ops
-                                .iter()
-                                .any(|m| m.kind == MutationKind::ChatSend && m.block_key() == key))
+                            || ob.ops.iter().any(|m| m.block_key() == key))
                 }
+                QueueDecision::Queue(MutationKind::ChatThreadCreate) => false,
                 QueueDecision::Queue(MutationKind::ActionResolve) => {
                     let aid = params["action_id"]
                         .as_str()
@@ -3163,9 +3334,11 @@ impl MultiHostClient {
             }
             QueueDecision::Queue(kind) => {
                 let request_key = match kind {
-                    MutationKind::ChatSend => params["client_request_key"]
-                        .as_str()
-                        .or_else(|| params["request_key"].as_str()),
+                    MutationKind::ChatSend | MutationKind::ChatSteer => {
+                        params["client_request_key"]
+                            .as_str()
+                            .or_else(|| params["request_key"].as_str())
+                    }
                     MutationKind::ActionResolve => params["resolution_request_key"]
                         .as_str()
                         .or_else(|| params["request_key"].as_str()),
@@ -3177,7 +3350,7 @@ impl MultiHostClient {
                 .unwrap_or_else(|| self.id_gen.next_uuid().to_string());
                 if let Some(obj) = params.as_object_mut() {
                     obj.insert("request_key".into(), json!(request_key));
-                    if kind == MutationKind::ChatSend {
+                    if matches!(kind, MutationKind::ChatSend | MutationKind::ChatSteer) {
                         obj.insert("client_request_key".into(), json!(request_key));
                     } else if kind == MutationKind::ActionResolve {
                         obj.insert("resolution_request_key".into(), json!(request_key));
@@ -3191,6 +3364,18 @@ impl MultiHostClient {
                     {
                         obj.insert("id".into(), json!(self.id_gen.next_id()));
                     }
+                    if kind == MutationKind::ChatThreadCreate
+                        && obj
+                            .get("thread_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .is_none_or(str::is_empty)
+                    {
+                        obj.insert(
+                            "thread_id".into(),
+                            json!(format!("thread:conv-{}", self.id_gen.next_id())),
+                        );
+                    }
                 }
                 {
                     let guard = self.hosts.read().unwrap();
@@ -3198,12 +3383,16 @@ impl MultiHostClient {
                         let ob = slot.outbox.lock().unwrap();
                         if let Some(existing) = ob.ops.iter().find(|m| m.id == request_key).cloned()
                         {
-                            return canban_sync::synthetic_receipt(
+                            let mut receipt = canban_sync::synthetic_receipt(
                                 &existing,
                                 &slot.cached.snapshot,
                                 &ob.ops,
                                 &host_id,
-                            );
+                            )?;
+                            drop(ob);
+                            drop(guard);
+                            self.qualify_remote_response(&host_id, &mut receipt);
+                            return Ok(receipt);
                         }
                     }
                 }
@@ -3380,11 +3569,15 @@ impl MultiHostClient {
                 | "github.issue.add"
                 | "github.item.add"
                 | "terminal.create"
+                | "chat.send"
+                | "chat.steer"
+                | "chat.cancel"
                 | "chat.thread.create"
                 | "chat.thread.update"
                 | "chat.thread.delete"
                 | "chat.mark_read"
         ) {
+            self.record_chat_mutation_in_read_cache(host_id, method, res);
             if method == "chat.thread.create"
                 && let Some(id) = res["thread"]["id"]
                     .as_str()
@@ -3475,7 +3668,15 @@ impl MultiHostClient {
         let card_id = match kind {
             MutationKind::SyncGlobalEnv => String::new(),
             MutationKind::CreateCard => params["id"].as_str().unwrap_or_default().to_owned(),
-            MutationKind::ChatSend => params["thread_id"].as_str().unwrap_or_default().to_owned(),
+            MutationKind::ChatSend
+            | MutationKind::ChatSteer
+            | MutationKind::ChatCancel
+            | MutationKind::ChatMarkRead
+            | MutationKind::ChatThreadCreate
+            | MutationKind::ChatThreadUpdate
+            | MutationKind::ChatThreadDelete => {
+                params["thread_id"].as_str().unwrap_or_default().to_owned()
+            }
             MutationKind::ActionResolve => params["action_id"]
                 .as_str()
                 .or_else(|| params["id"].as_str())
@@ -3483,7 +3684,7 @@ impl MultiHostClient {
                 .to_owned(),
             _ => extract_card_id_for_mutation(&params, self.id_gen.as_ref()),
         };
-        let receipt = {
+        let mut receipt = {
             let guard = self.hosts.read().unwrap();
             let slot = guard
                 .get(host_id)
@@ -3519,7 +3720,12 @@ impl MultiHostClient {
             canban_sync::synthetic_receipt(&stored, &slot.cached.snapshot, &outbox.ops, host_id)
                 .context("Failed to compute offline synthetic receipt")?
         };
-        if kind == MutationKind::CreateCard && !card_id.is_empty() {
+        self.record_chat_mutation_in_read_cache(host_id, kind.as_method(), &receipt);
+        if matches!(
+            kind,
+            MutationKind::CreateCard | MutationKind::ChatThreadCreate
+        ) && !card_id.is_empty()
+        {
             self.acknowledged_owners
                 .lock()
                 .unwrap()
@@ -3529,6 +3735,7 @@ impl MultiHostClient {
                 .unwrap()
                 .insert(card_id.clone(), host_id.to_owned());
         }
+        self.qualify_remote_response(host_id, &mut receipt);
         self.emit_host(
             host_id,
             AppEvent::Changed {
@@ -3596,6 +3803,28 @@ impl MultiHostClient {
         if !canban_sync::is_read_cacheable_method(method) {
             return;
         }
+        let now_ms = self.now_ms();
+        if method == "chat.messages.list" {
+            let Some(tid) = params
+                .get("thread_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return;
+            };
+            let reads = {
+                let guard = self.hosts.read().unwrap();
+                guard.get(host_id).map(|slot| Arc::clone(&slot.reads))
+            };
+            if let Some(reads) = reads {
+                let _ = reads
+                    .lock()
+                    .unwrap()
+                    .put_chat_messages_page(tid, params, val, now_ms);
+            }
+            return;
+        }
         let guard = self.hosts.read().unwrap();
         let Some(slot) = guard.get(host_id) else {
             return;
@@ -3610,7 +3839,92 @@ impl MultiHostClient {
                 .map(|c| c.revision)
         });
         let mut reads = slot.reads.lock().unwrap();
-        let _ = reads.put(method, params, val, card_id, card_rev, self.now_ms());
+        let _ = reads.put(method, params, val, card_id, card_rev, now_ms);
+    }
+
+    fn record_chat_mutation_in_read_cache(&self, host_id: &str, method: &str, reply: &Value) {
+        let reads = {
+            let guard = self.hosts.read().unwrap();
+            guard.get(host_id).map(|slot| Arc::clone(&slot.reads))
+        };
+        let Some(reads) = reads else {
+            return;
+        };
+        let now_ms = self.now_ms();
+        match method {
+            "chat.send" | "chat.steer" => {
+                if reply.get("offline_queued").and_then(Value::as_bool) == Some(true) {
+                    return;
+                }
+                if let Some(msg_val) = reply.get("message")
+                    && let Ok(msg) =
+                        serde_json::from_value::<canban_types::ChatMessage>(msg_val.clone())
+                    && !msg.id.starts_with("optimistic:")
+                {
+                    let _ = reads.lock().unwrap().upsert_chat_message_if_cached(
+                        &msg.thread_id,
+                        &msg,
+                        now_ms,
+                    );
+                }
+            }
+            "chat.thread.create" => {
+                if let Some(th_val) = reply.get("thread")
+                    && let Ok(thread) =
+                        serde_json::from_value::<canban_types::ChatThread>(th_val.clone())
+                {
+                    let _ = reads
+                        .lock()
+                        .unwrap()
+                        .init_chat_thread_if_absent(&thread, now_ms);
+                }
+            }
+            "chat.thread.delete" => {
+                if let Some(tid) = reply
+                    .get("thread_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    let _ = reads.lock().unwrap().remove_chat_thread(tid);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_chat_delta_to_read_cache(
+        &self,
+        host_id: &str,
+        thread_id: &str,
+        patch: Option<&Value>,
+        message: Option<&Value>,
+    ) {
+        let reads = {
+            let guard = self.hosts.read().unwrap();
+            guard.get(host_id).map(|slot| Arc::clone(&slot.reads))
+        };
+        let Some(reads) = reads else {
+            return;
+        };
+        let _ = reads.lock().unwrap().apply_chat_delta_if_cached(
+            thread_id,
+            patch,
+            message,
+            self.now_ms(),
+        );
+    }
+
+    fn has_pending_chat_thread_create(&self, host_id: &str, thread_id: &str) -> bool {
+        let guard = self.hosts.read().unwrap();
+        let Some(slot) = guard.get(host_id) else {
+            return false;
+        };
+        slot.outbox
+            .lock()
+            .unwrap()
+            .ops
+            .iter()
+            .any(|m| m.card_id == thread_id && m.kind == MutationKind::ChatThreadCreate)
     }
 
     fn has_pending_create(&self, host_id: &str, card_id: &str) -> bool {
@@ -3679,14 +3993,47 @@ impl MultiHostClient {
             let mut reads = slot.reads.lock().unwrap();
             let now_ms = self.now_ms();
             if let Some(cached) = reads.get(method, &params, now_ms) {
-                let card_id = params["card_id"].as_str().unwrap_or("");
-                return Ok(cache_and_augment_timeline(
-                    cached,
-                    method,
-                    &outbox,
-                    &slot.cached.snapshot,
-                    card_id,
-                ));
+                if method == "timeline.list" {
+                    let card_id = params["card_id"].as_str().unwrap_or("");
+                    return Ok(cache_and_augment_timeline(
+                        cached,
+                        method,
+                        &outbox,
+                        &slot.cached.snapshot,
+                        card_id,
+                    ));
+                }
+                if method == "chat.messages.list" {
+                    let thread_id = params["thread_id"].as_str().unwrap_or("");
+                    return Ok(augment_chat_messages_with_pending(
+                        cached, &outbox, thread_id,
+                    ));
+                }
+                return Ok(cached);
+            }
+            if method == "chat.messages.list" {
+                let thread_id = params["thread_id"].as_str().unwrap_or("");
+                let is_created_offline = outbox
+                    .ops
+                    .iter()
+                    .any(|m| m.card_id == thread_id && m.kind == MutationKind::ChatThreadCreate);
+                let pending = canban_sync::pending_chat_messages(&outbox.ops, thread_id);
+                if is_created_offline || !pending.is_empty() {
+                    let mut projected = slot.cached.snapshot.clone();
+                    canban_sync::apply(&mut projected, host_id, &outbox.ops);
+                    let thread_val = projected
+                        .chat_threads
+                        .iter()
+                        .find(|t| t.id == thread_id)
+                        .and_then(|t| serde_json::to_value(t).ok())
+                        .unwrap_or(Value::Null);
+                    return Ok(json!({
+                        "thread": thread_val,
+                        "messages": pending,
+                        "read_cursor": Value::Null,
+                        "offline_partial": !is_created_offline,
+                    }));
+                }
             }
             if method == "timeline.list" {
                 let card_id = params["card_id"].as_str().unwrap_or("");
@@ -3915,7 +4262,7 @@ impl MultiHostClient {
 
     /// Applies a user resolution or retry/discard action to an outbox mutation.
     pub fn sync_action(&self, host_id: &str, mutation_id: &str, action: SyncAction) -> Result<()> {
-        let (card_id, wake_drain) = {
+        let (card_id, wake_drain, discarded_created_thread) = {
             let guard = self.hosts.read().unwrap();
             let slot = guard
                 .get(host_id)
@@ -3932,7 +4279,13 @@ impl MultiHostClient {
                             .ops
                             .iter()
                             .any(|op| matches!(op.state, MutationState::Queued));
-                    (removed.map(|m| m.card_id), wake)
+                    let discarded_created_thread = removed
+                        .as_ref()
+                        .filter(|m| {
+                            m.kind == MutationKind::ChatThreadCreate && !m.card_id.is_empty()
+                        })
+                        .map(|m| (Arc::clone(&slot.reads), m.card_id.clone()));
+                    (removed.map(|m| m.card_id), wake, discarded_created_thread)
                 }
                 SyncAction::Retry => {
                     let op = outbox
@@ -3944,7 +4297,7 @@ impl MultiHostClient {
                     op.retry_same_params = false;
                     let cid = op.card_id.clone();
                     outbox.save()?;
-                    (Some(cid), slot.saved.enabled)
+                    (Some(cid), slot.saved.enabled, None)
                 }
                 SyncAction::UseMine => {
                     let op = outbox
@@ -3983,7 +4336,7 @@ impl MultiHostClient {
                     op.state = MutationState::Queued;
                     let cid = op.card_id.clone();
                     outbox.save()?;
-                    (Some(cid), slot.saved.enabled)
+                    (Some(cid), slot.saved.enabled, None)
                 }
                 SyncAction::UseEdited { fields } => {
                     let op = outbox
@@ -4027,10 +4380,13 @@ impl MultiHostClient {
                     op.state = MutationState::Queued;
                     let cid = op.card_id.clone();
                     outbox.save()?;
-                    (Some(cid), slot.saved.enabled)
+                    (Some(cid), slot.saved.enabled, None)
                 }
             }
         };
+        if let Some((reads, thread_id)) = discarded_created_thread {
+            let _ = reads.lock().unwrap().remove_chat_thread(&thread_id);
+        }
 
         self.emit_host(
             host_id,
@@ -5026,6 +5382,9 @@ impl MultiHostClient {
                 Err(e) => Err(e),
             };
             let sync_succeeded = result.is_ok();
+            if let Ok(ref reply) = result {
+                self.record_chat_mutation_in_read_cache(host_id, method, reply);
+            }
             if is_global_env_sync && sync_succeeded {
                 save_global_env_sync_fingerprint_with_durability(
                     &self.config.data_dir,
@@ -6089,6 +6448,12 @@ async fn host_supervisor_task(
                             patch,
                             message,
                         })) => {
+                            rc.apply_chat_delta_to_read_cache(
+                                &host_id,
+                                &thread_id,
+                                patch.as_ref(),
+                                message.as_ref(),
+                            );
                             rc.emit(ClientEvent::ChatDelta {
                                 host_id: host_id.clone(),
                                 seq,
