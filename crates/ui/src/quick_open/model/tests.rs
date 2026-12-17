@@ -392,7 +392,7 @@ fn command_queries_require_gt_prefix_and_match_agent_setup_commands() {
     assert_eq!(gt_setup[0].id, "go-agent-setup");
 
     let notif = crate::quick_open::matching_commands(">notifications");
-    assert!(notif.iter().any(|c| c.id == "toggle-notifications"));
+    assert!(!notif.iter().any(|c| c.id == "toggle-notifications"));
     assert!(notif.iter().any(|c| c.id == "mark-all-read"));
 
     let split = crate::quick_open::matching_commands(">auxiliary shell");

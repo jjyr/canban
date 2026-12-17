@@ -32,7 +32,7 @@ Current protocol & schema baselines:
 - **GitHub (`canban-github`):** `gh` CLI primary transport + optional `canban-app` Device Flow fallback, automatic remote detection, Issue/PR intake, Board filters, remote PR review, automated `canban review publish`, and disposable file-backed ETag caches. See [GitHub Workspace](github-workspace.md).
 - **Git Workbench:** Standalone Git client with branch commit history, single-commit detail, working-tree staging/commit composer, and `fetch`/`pull`/`push`. See [Git Workbench](git-workbench.md).
 - **Insights:** Timeline-first activity tracking (`activity_segments`), Project/Machine/Agent comparisons, usage/cost analytics, and 365-day cadence heatmaps. See [Insights](insights.md).
-- **Events & Notifications:** Durable event journal, cross-GitHub loop suppression, `card_reads` cursors, 4-category sound notifications, and the persistent top-right Activity & Notifications popover (`Command+I`). See [Events & Notifications](product/events-and-notifications.md).
+- **Events & Notifications:** Durable event journal, cross-GitHub loop suppression, `card_reads` cursors, and 4-category sound notifications. See [Events & Notifications](product/events-and-notifications.md).
 
 ## Build, Dev, and Verification Commands
 

@@ -9,7 +9,7 @@ canban-ui
   Sidebar: collapsible Machine -> Project tree
   Screens: Chats / Board / Task / Git / Schedules / Insights / Settings
   Collapsible Right Workbench: [Tasks | Diff | Files | >_ Shell]
-  Global overlays: Quick Open & Command Palette / Right-side Activity & Notifications popover
+  Global overlays: Quick Open & Command Palette / Hosts popover
        |
   Product components: CardTile / StageColumn / TimelineItem / EmbeddedTerminal
                       AgentRunPanel / MentionComposer / ReportViewer / ChromeSlots
@@ -35,7 +35,7 @@ canban-ui
 Unified 42-point Window Chrome (all pages)
   +-- Left: traffic-light clearance + stable Back/Forward (< >) + breadcrumbs
   +-- Center: window drag region
-  +-- Right: page primary actions + Workbench toggle + Hosts pill + Activity & Notifications [⚡ N · ● running]
+  +-- Right: page primary actions + Workbench toggle + Hosts pill
 
 Collapsible Sidebar: Machine -> Project tree
   +-- Chats (100% ACP Bot home: Main + Custom Bots, Task Outcome Reports)
@@ -51,7 +51,7 @@ Collapsible Right Workbench ([Tasks | Diff | Files | >_ Shell], Command+J)
 ```
 
 Core UI design rules:
-- **Unified 42-point window chrome:** Every screen shares one 42-point top bar with fixed coordinates for traffic-light clearance and `<` / `>` Back/Forward buttons, and the global Activity & Notifications pill anchored on the far right.
+- **Unified 42-point window chrome:** Every screen shares one 42-point top bar with fixed coordinates for traffic-light clearance and `<` / `>` Back/Forward buttons, with page actions, the Workbench toggle, and the `Hosts` pill anchored on the right.
 - **No explanatory UI copy:** Show data, state, and actions directly. Never write instructional sentences, rule explanations, or meta-captions explaining how a section, badge, filter, or interaction works.
 - **Flat hierarchy, no nested borders:** Keep lists, tables, and report sections directly on the canvas separated by 1px hairline dividers, spacing, and subtle accent bars rather than bordered boxes inside bordered boxes.
 - **Independent visual semantics:** Never overload one color or badge with stage, execution state, and attention. Every clickable target uses `cursor_pointer()` (via UI Kit `press_target()`); disabled targets use the default cursor.

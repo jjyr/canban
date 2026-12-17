@@ -37,9 +37,6 @@ pub mod shortcuts {
     pub const SAVE_WORKFLOW_KEY: &str = platform_str!("mod+s", "ctrl+s");
     pub const SAVE_WORKFLOW_DISPLAY: &str = platform_str!("⌘S", "Ctrl+S");
 
-    pub const NOTIFICATIONS_KEY: &str = platform_str!("mod+i", "ctrl+shift+i");
-    pub const NOTIFICATIONS_DISPLAY: &str = platform_str!("⌘I", "Ctrl+Shift+I");
-
     pub const NEW_CARD_KEY: &str = platform_str!("mod+n", "ctrl+shift+n");
     pub const NEW_CARD_DISPLAY: &str = platform_str!("⌘N", "Ctrl+Shift+N");
 
@@ -101,14 +98,6 @@ pub const CATALOG: &[Command] = &[
         display: shortcuts::TOGGLE_SIDEBAR_DISPLAY,
         context: "Global",
         keywords: "sidebar rail navigation collapse expand",
-    },
-    Command {
-        id: "toggle-notifications",
-        title: "Toggle Live Activity & Notifications",
-        key: shortcuts::NOTIFICATIONS_KEY,
-        display: shortcuts::NOTIFICATIONS_DISPLAY,
-        context: "Global",
-        keywords: "live activity pulse notifications overview alerts running blocked queued status slots",
     },
     Command {
         id: "toggle-hosts",
@@ -777,11 +766,6 @@ pub const CATALOG: &[Command] = &[
 ];
 
 pub fn execute(ui: Ui, id: &str) {
-    if id == "toggle-notifications" || id == "go-overview" {
-        ui.quick_open.set(false);
-        crate::overview::toggle(ui);
-        return;
-    }
     match id {
         "open-file" => {
             crate::files::show_picker(ui);
@@ -1709,7 +1693,6 @@ mod tests {
         let linux_bindings = [
             "ctrl+enter",
             "ctrl+s",
-            "ctrl+shift+i",
             "ctrl+shift+n",
             "ctrl+shift+k",
             "ctrl+shift+o",

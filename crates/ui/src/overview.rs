@@ -1,4 +1,4 @@
-//! Global Activity & Notifications popover (⌘I) + shared Overview rows.
+//! Shared Overview screen, attention classification, and card read helpers.
 use crate::{
     drafts::{capture_scroll, scroll_position},
     presenter::*,
@@ -6,19 +6,8 @@ use crate::{
 use canban_notifications::{OverviewRow, overview};
 pub use canban_ui_kit::{Icon, Tone};
 use canban_ui_kit::{tokens::*, *};
-use nsh_core::{keymap::When, prelude::*};
+use nsh_core::prelude::*;
 use serde_json::json;
-
-pub fn toggle(ui: Ui) {
-    crate::utilities::open(ui, "notifications");
-}
-
-pub fn close(ui: Ui) {
-    if ui.utility_popup.get_untracked() == "notifications" {
-        crate::utilities::close(ui);
-        ui.restore_active_surface_focus();
-    }
-}
 
 fn apply_card_read_local(ui: Ui, card_id: &str, sequence: u64) {
     ui.snapshot.update(|s| {
@@ -252,579 +241,7 @@ pub fn running_agents_count_from(
     card_running + standalone_running
 }
 
-fn live_pulse_summary(ui: Ui) -> (usize, usize, usize, usize) {
-    let all_rows = ui.overview_rows.get();
-    let (urgent, running, queued) = ui.snapshot.with(|s| {
-        ui.terminal_entries.with(|entries| {
-            let mut urgent_cards = std::collections::BTreeSet::new();
-            for row in all_rows.iter().filter(|r| r.actionable()) {
-                urgent_cards.insert(row.card.id.as_str());
-            }
-            let standalone_urgent = entries
-                .iter()
-                .filter(|e| standalone_terminal_needs_you(s, e))
-                .count();
-            let running = running_agents_count_from(s, &all_rows, entries, None);
-            let queued = s
-                .terminals
-                .iter()
-                .filter(|t| {
-                    t.agent
-                        .as_ref()
-                        .is_some_and(|a| a.state == "queued" || a.pending.is_some())
-                })
-                .count();
-            (urgent_cards.len() + standalone_urgent, running, queued)
-        })
-    });
-    let chats_actionable = ui.snapshot.with(crate::chats::needs_you_count);
-    (urgent, running, queued, chats_actionable)
-}
-
-pub fn trigger_pill(ui: Ui) -> impl IntoElement {
-    let stats = computed(move || live_pulse_summary(ui));
-    let is_open = computed(move || ui.utility_popup.get() == "notifications");
-    let has_urgent = computed(move || stats.get().0 > 0);
-    view()
-        .flex_shrink_0()
-        .window_drag(false)
-        .tooltip(
-            hint_tooltip(move || {
-                let (urgent, running, queued, needs_you) = stats.get();
-                if queued > 0 {
-                    format!(
-                        "Live Activity · {}\n{} running · {} queued · {} blocked/urgent\nNeeds You: {}",
-                        crate::commands::shortcuts::NOTIFICATIONS_DISPLAY,
-                        running,
-                        queued,
-                        urgent,
-                        needs_you
-                    )
-                } else {
-                    format!(
-                        "Live Activity · {}\n{} running · {} blocked/urgent\nNeeds You: {}",
-                        crate::commands::shortcuts::NOTIFICATIONS_DISPLAY,
-                        running,
-                        urgent,
-                        needs_you
-                    )
-                }
-            })
-            .placement(Placement::Bottom),
-        )
-        .child(
-            canban_ui_kit::press_target()
-                .h(px(28.))
-                .px_2p5()
-                .rounded(px(RADIUS))
-                .border_1()
-                .border_color(move || {
-                    if is_open.get() {
-                        ACCENT
-                    } else if stats.get().0 > 0 {
-                        ATTENTION
-                    } else {
-                        BORDER
-                    }
-                })
-                .bg(move || {
-                    if is_open.get() {
-                        SELECTED
-                    } else if stats.get().0 > 0 {
-                        ATTENTION_SURFACE
-                    } else {
-                        INSET
-                    }
-                })
-                .hover(|s| s.bg(CARD_HOVER))
-                .focus(|s| s.ring(px(1.)).ring_color(ACCENT))
-                .flex_row()
-                .items_center()
-                .gap_1p5()
-                .accessibility_label(move || {
-                    let (urgent, running, _, _) = stats.get();
-                    Some(
-                        format!("Live Activity, {running} running, {urgent} urgent").into(),
-                    )
-                })
-                .on_press(move |_: &()| toggle(ui))
-                .child(when(
-                    move || has_urgent.get(),
-                    move || {
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                icon_tinted(Icon::Zap, ATTENTION)
-                                    .w(px(12.5))
-                                    .h(px(12.5)),
-                            )
-                            .child(
-                                label(move || stats.get().0.to_string())
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(ATTENTION),
-                            )
-                            .child(muted("·").text_size(px(11.)))
-                    },
-                ))
-                .child(
-                    view()
-                        .w(px(6.))
-                        .h(px(6.))
-                        .rounded_full()
-                        .bg(move || if stats.get().1 > 0 { SUCCESS } else { MUTED }),
-                )
-                .child(
-                    muted(move || stats.get().1.to_string())
-                        .text_size(px(11.5))
-                        .font_family(canban_ui_kit::tokens::MONO_FONT),
-                ),
-        )
-}
-
-#[derive(Clone, PartialEq)]
-struct LivePulsePopoverModel {
-    urgent_rows: Vec<PreparedOverviewRow>,
-    urgent_standalone: Vec<PreparedStandaloneRow>,
-    overflow_urgent: usize,
-    running_rows: Vec<PreparedOverviewRow>,
-    running_standalone: Vec<PreparedStandaloneRow>,
-    queued_rows: Vec<PreparedOverviewRow>,
-}
-
-const POPOVER_MAX_URGENT: usize = 5;
-
-pub fn popover(ui: Ui) -> impl IntoElement {
-    let stats = computed(move || live_pulse_summary(ui));
-    let pulse_model = computed(move || {
-        let all_rows = ui.overview_rows.get();
-        let entries = ui.terminal_entries.get();
-        let counts = ui.reminder_counts.get();
-        let profiles = ui.runtimes.get();
-        let idx = ui.index.get();
-
-        ui.snapshot.with(|s| {
-            let mut rows: Vec<_> = all_rows.iter().cloned().collect();
-            rows.sort_by(|a, b| {
-                (&a.project_name, a.card.number, &a.id).cmp(&(
-                    &b.project_name,
-                    b.card.number,
-                    &b.id,
-                ))
-            });
-
-            let mut all_urgent_rows: Vec<PreparedOverviewRow> = rows
-                .iter()
-                .filter(|r| r.actionable())
-                .cloned()
-                .map(|r| prepare_overview_row(ui, s, &idx, &counts, &profiles, r, true))
-                .collect();
-            let mut all_urgent_standalone: Vec<PreparedStandaloneRow> = entries
-                .iter()
-                .filter(|e| standalone_terminal_needs_you(s, e))
-                .map(|e| prepare_standalone_row(ui, s, e, true))
-                .collect();
-
-            let total_urgent = all_urgent_rows.len() + all_urgent_standalone.len();
-            let overflow_urgent = total_urgent.saturating_sub(POPOVER_MAX_URGENT);
-            if all_urgent_rows.len() >= POPOVER_MAX_URGENT {
-                all_urgent_rows.truncate(POPOVER_MAX_URGENT);
-                all_urgent_standalone.clear();
-            } else {
-                let left = POPOVER_MAX_URGENT - all_urgent_rows.len();
-                all_urgent_standalone.truncate(left);
-            }
-
-            let running_rows: Vec<PreparedOverviewRow> = rows
-                .iter()
-                .filter(|r| r.group == "Working" && !r.actionable())
-                .cloned()
-                .map(|r| prepare_overview_row(ui, s, &idx, &counts, &profiles, r, true))
-                .collect();
-            let running_standalone: Vec<PreparedStandaloneRow> = entries
-                .iter()
-                .filter(|e| standalone_terminal_is_running(s, e))
-                .map(|e| prepare_standalone_row(ui, s, e, true))
-                .collect();
-            let queued_rows: Vec<PreparedOverviewRow> = rows
-                .iter()
-                .filter(|r| r.group == "Queued" && !r.actionable())
-                .cloned()
-                .map(|r| prepare_overview_row(ui, s, &idx, &counts, &profiles, r, true))
-                .collect();
-
-            LivePulsePopoverModel {
-                urgent_rows: all_urgent_rows,
-                urgent_standalone: all_urgent_standalone,
-                overflow_urgent,
-                running_rows,
-                running_standalone,
-                queued_rows,
-            }
-        })
-    });
-
-    on_key_with(
-        "escape",
-        KeyOptions {
-            when: When::Always,
-            ..Default::default()
-        },
-        move |_| close(ui),
-    );
-    nsh_base::dialog()
-        .animation(canban_ui_kit::motion::modal)
-        .close_on_escape(true)
-        .close_on_backdrop_press(true)
-        .on_cancel(move || close(ui))
-        .child(
-            view()
-                .flex_1()
-                .items_end()
-                .justify_start()
-                .pt(px(46.))
-                .pr(px(12.))
-                .pb(px(36.))
-                .pl(px(12.))
-                .bg(rgba(0x00000022))
-                .child(
-                    view()
-                        .absolute()
-                        .inset_0()
-                        .label("Dismiss Live Activity")
-                        .on_press(move || close(ui)),
-                )
-                .child(
-                    panel()
-                        .w(px(440.))
-                        .max_w(Percentage(0.95))
-                        .p_0()
-                        .gap_0()
-                        .overflow_hidden()
-                        .border_1()
-                        .border_color(BORDER)
-                        .bg(SURFACE)
-                        .child(
-                            view()
-                                .flex_shrink_0()
-                                .px_3p5()
-                                .py_2p5()
-                                .border_b_1()
-                                .border_color(BORDER)
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .min_w(px(0.))
-                                        .child(
-                                            label("Live Activity")
-                                                .font_weight(FontWeight::SEMIBOLD),
-                                        )
-                                        .child(when(
-                                            move || stats.get().1 > 0,
-                                            move || {
-                                                live_status(
-                                                    move || format!("{} running", stats.get().1),
-                                                    Tone::Info,
-                                                )
-                                            },
-                                        ))
-                                        .child(when(
-                                            move || stats.get().1 == 0,
-                                            move || status("0 running", Tone::Neutral),
-                                        ))
-                                        .child(when(
-                                            move || stats.get().2 > 0,
-                                            move || {
-                                                badge(move || format!("{} queued", stats.get().2))
-                                            },
-                                        )),
-                                )
-                                .child(chrome_button(
-                                    Icon::Close,
-                                    "Close Live Activity",
-                                    move |_| close(ui),
-                                )),
-                        )
-                        .child(scroll().max_h(px(480.)).p_3p5().child(dynamic(move || {
-                            let m = pulse_model.get();
-                            let urgent_count = m.urgent_rows.len() + m.urgent_standalone.len();
-                            let running_count = m.running_rows.len() + m.running_standalone.len();
-                            let queued_count = m.queued_rows.len();
-
-                            if urgent_count == 0 && running_count == 0 && queued_count == 0 {
-                                return crate::components::activity::empty(
-                                    "All quiet",
-                                    "No running, queued, or blocked agents right now.",
-                                )
-                                .into_element();
-                            }
-
-                            let mut body = view().gap_4().min_w(px(0.));
-
-                            if urgent_count > 0 {
-                                let mut urgent_list = view().min_w(px(0.));
-                                for row in m.urgent_rows {
-                                    urgent_list =
-                                        urgent_list.child(render_pulse_urgent_card(ui, row));
-                                }
-                                for entry in m.urgent_standalone {
-                                    urgent_list = urgent_list
-                                        .child(render_pulse_urgent_standalone(ui, entry));
-                                }
-                                if m.overflow_urgent > 0 {
-                                    let extra = m.overflow_urgent;
-                                    urgent_list = urgent_list.child(
-                                        view().pt_1p5().flex_row().justify_end().child(
-                                            compact_action(
-                                                format!("+{extra} more in Chats →"),
-                                                Variant::Quiet,
-                                                move |_| {
-                                                    close(ui);
-                                                    ui.navigate("chats");
-                                                },
-                                            ),
-                                        ),
-                                    );
-                                }
-                                body = body.child(
-                                    section_group("Blocked / Waiting")
-                                        .count(urgent_count + m.overflow_urgent)
-                                        .tone(Tone::Attention)
-                                        .child(urgent_list),
-                                );
-                            }
-
-                            if running_count > 0 {
-                                let mut run_list = view().min_w(px(0.));
-                                for row in m.running_rows {
-                                    run_list = run_list.child(render_prepared_overview_row(
-                                        ui,
-                                        row,
-                                        None,
-                                        stored(true),
-                                    ));
-                                }
-                                for entry in m.running_standalone {
-                                    run_list = run_list.child(render_standalone_row(ui, entry));
-                                }
-                                body = body.child(
-                                    section_group("Running")
-                                        .count(running_count)
-                                        .tone(Tone::Info)
-                                        .trailing(compact_action(
-                                            "Shell ↗",
-                                            Variant::Quiet,
-                                            move |_| {
-                                                close(ui);
-                                                crate::files::sidebar::open_tab(
-                                                    ui,
-                                                    crate::files::sidebar::WorkbenchTab::Shell,
-                                                );
-                                            },
-                                        ))
-                                        .child(run_list),
-                                );
-                            }
-
-                            if queued_count > 0 {
-                                let mut q_list = view().min_w(px(0.));
-                                for row in m.queued_rows {
-                                    q_list = q_list.child(render_prepared_overview_row(
-                                        ui,
-                                        row,
-                                        None,
-                                        stored(true),
-                                    ));
-                                }
-                                body = body.child(
-                                    section_group("Queued")
-                                        .count(queued_count)
-                                        .tone(Tone::Neutral)
-                                        .child(q_list),
-                                );
-                            }
-
-                            body.into_element()
-                        })))
-                        .child(
-                            view()
-                                .flex_shrink_0()
-                                .px_3p5()
-                                .py_2p5()
-                                .border_t_1()
-                                .border_color(BORDER)
-                                .bg(INSET)
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    muted(move || {
-                                        let actionable = stats.get().3;
-                                        if actionable == 0 {
-                                            "Main: nothing blocked ✓".into()
-                                        } else {
-                                            format!("{actionable} waiting in Main")
-                                        }
-                                    })
-                                    .text_size(px(12.)),
-                                )
-                                .child(compact_action(
-                                    "Open Chats →",
-                                    Variant::Secondary,
-                                    move |_| {
-                                        close(ui);
-                                        ui.navigate("chats");
-                                    },
-                                )),
-                        ),
-                ),
-        )
-}
-
-fn render_pulse_urgent_card(ui: Ui, prepared: PreparedOverviewRow) -> impl IntoElement {
-    let card_id = prepared.row.card.id.clone();
-    let card_num = prepared.row.card.number;
-    let card_title = prepared.row.card.title.clone();
-    let cid_read = card_id.clone();
-    let activate_row = prepared.row.clone();
-    let top_trailing = waiting_status_pill(ui, prepared.waiting_since);
-
-    view()
-        .flex_row()
-        .items_center()
-        .gap_1p5()
-        .py_1()
-        .min_w(px(0.))
-        .border_b_1()
-        .border_color(BORDER)
-        .child(
-            canban_ui_kit::press_target()
-                .flex_1()
-                .min_w(px(0.))
-                .items_center()
-                .flex_row()
-                .gap_2()
-                .py_1p5()
-                .px_1p5()
-                .rounded(px(RADIUS))
-                .bg(CLEAR)
-                .hover(|s| s.bg(CARD_HOVER))
-                .on_press(move |_: &()| activate(ui, &activate_row))
-                .child(tone_icon_badge(
-                    prepared.event.icon,
-                    prepared.event.tone,
-                    prepared.event.live,
-                ))
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .gap_0p5()
-                        .child(event_headline_row(
-                            prepared.event.headline,
-                            prepared.event.tone,
-                            prepared.event.detail,
-                            top_trailing,
-                        ))
-                        .child(card_context_row(
-                            card_num,
-                            card_title,
-                            Some(prepared.row.project_name),
-                            prepared.profile_tag,
-                            Vec::new(),
-                        )),
-                ),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .flex_shrink_0()
-                .child(chrome_button(Icon::Check, "Mark read", move |_| {
-                    let max_seq = ui.snapshot.with_untracked(|s| {
-                        s.card_summaries
-                            .get(&cid_read)
-                            .map(|c| c.last_event_seq)
-                            .unwrap_or(0)
-                    });
-                    if max_seq > 0 {
-                        mark_card_read(ui, cid_read.clone(), max_seq);
-                    }
-                })),
-        )
-}
-
-fn render_pulse_urgent_standalone(ui: Ui, row: PreparedStandaloneRow) -> impl IntoElement {
-    let tid = row.id.clone();
-    let tid_press = tid.clone();
-    let card_dest = row.card_dest.clone();
-    let top_trailing = waiting_status_pill(ui, row.waiting_since);
-
-    view()
-        .flex_row()
-        .items_center()
-        .gap_1p5()
-        .py_1()
-        .min_w(px(0.))
-        .border_b_1()
-        .border_color(BORDER)
-        .child(
-            canban_ui_kit::press_target()
-                .flex_1()
-                .min_w(px(0.))
-                .items_center()
-                .flex_row()
-                .gap_2()
-                .py_1p5()
-                .px_1p5()
-                .rounded(px(RADIUS))
-                .bg(CLEAR)
-                .hover(|s| s.bg(CARD_HOVER))
-                .on_press(move |_: &()| {
-                    close(ui);
-                    if let Some(cid) = &card_dest {
-                        ui.open_card_with_terminal(cid.clone(), Some(tid_press.clone()));
-                    } else {
-                        crate::terminals::open_shell_in_workbench(ui, tid_press.clone());
-                    }
-                })
-                .child(tone_icon_badge(
-                    row.event.icon,
-                    row.event.tone,
-                    row.event.live,
-                ))
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .gap_0p5()
-                        .child(event_headline_row(
-                            row.event.headline,
-                            row.event.tone,
-                            row.event.detail,
-                            top_trailing,
-                        ))
-                        .child(
-                            muted(format!("{} · {}", row.context_title, row.project_name))
-                                .text_size(px(11.5))
-                                .truncate(),
-                        ),
-                ),
-        )
-}
-
 fn destination(ui: Ui, row: &OverviewRow, review: bool) {
-    close(ui);
     ui.open_card(row.card.id.clone());
     if let Some(id) = row.outcome_terminal_id() {
         ui.request.set(id.into());
@@ -857,7 +274,6 @@ pub fn show_card_attention(ui: Ui, card: &str) {
             };
             items.push(MenuItem::new(menu_label).on_select(move || {
                 if source == "runtime" {
-                    close(ui);
                     ui.open_card_with_terminal(saved.card.id.clone(), Some(saved.id.clone()));
                 } else {
                     destination(ui, &saved, source == "review");
@@ -876,7 +292,6 @@ pub fn show_card_attention(ui: Ui, card: &str) {
 
 fn activate(ui: Ui, row: &OverviewRow) {
     ui.overview_selection.set(row.id.clone());
-    close(ui);
     if row.reasons.iter().any(|r| r.source == "review") {
         destination(ui, row, true);
     } else if row.reasons.iter().any(|r| r.source != "runtime") {
@@ -1833,7 +1248,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                 .min_h(px(0.))
                 .content_offset(scroll_position(ui, "overview:list"))
                 .on_scroll(move |e: &ScrollEvent| capture_scroll(ui, "overview:list".into(), e))
-                .child(activity_panel(ui, project_scope, focus_restored, false)),
+                .child(activity_panel(ui, project_scope, focus_restored)),
         )
 }
 
@@ -2104,7 +1519,6 @@ fn activity_panel(
     ui: Ui,
     project_scope: Signal<String>,
     focus_restored: Stored<bool>,
-    compact_popover: bool,
 ) -> impl IntoElement {
     let model = computed(move || {
         let raw_scope = project_scope.get();
@@ -2195,9 +1609,9 @@ fn activity_panel(
     dynamic(move || {
         let model = model.get();
         let mut content = view()
-            .max_w(px(if compact_popover { 10000. } else { 1080. }))
+            .max_w(px(1080.))
             .w_full()
-            .gap(px(if compact_popover { 16. } else { 24. }))
+            .gap(px(24.))
             .pb_2()
             .min_w(px(0.));
 
@@ -2276,7 +1690,6 @@ fn activity_panel(
                                 "Shell ↗",
                                 Variant::Quiet,
                                 move |_| {
-                                    close(ui);
                                     crate::files::sidebar::open_tab(
                                         ui,
                                         crate::files::sidebar::WorkbenchTab::Shell,
@@ -2494,7 +1907,6 @@ fn render_standalone_row(ui: Ui, row: PreparedStandaloneRow) -> impl IntoElement
                         .hover(|s| s.bg(CARD_HOVER))
                         .focus(|s| s.ring(px(1.)).ring_color(ACCENT))
                         .on_press(move |_: &()| {
-                            close(ui);
                             if let Some(cid) = &card_dest {
                                 ui.open_card_with_terminal(cid.clone(), Some(id.clone()));
                             } else {
@@ -2529,7 +1941,6 @@ fn render_standalone_row(ui: Ui, row: PreparedStandaloneRow) -> impl IntoElement
                 Variant::Quiet
             },
             move |_| {
-                close(ui);
                 if let Some(cid) = &card_dest_btn {
                     ui.open_card_with_terminal(cid.clone(), Some(id_btn.clone()));
                 } else {
@@ -2632,12 +2043,10 @@ fn render_prepared_overview_row(
 
     if let Some(ci_url) = checks_url {
         actions = actions.child(compact_action("Checks ↗", Variant::Quiet, move |_| {
-            close(ui);
             crate::github::open_url(ui, ci_url.clone());
         }));
     } else if let Some(pr_url) = pr_url {
         actions = actions.child(compact_action("PR ↗", Variant::Quiet, move |_| {
-            close(ui);
             crate::github::open_url(ui, pr_url.clone());
         }));
     }
@@ -2645,7 +2054,6 @@ fn render_prepared_overview_row(
     if let Some(merge_card) = quick_merge_card {
         actions = actions.child(
             compact_action("Merge", Variant::Quiet, move |_| {
-                close(ui);
                 crate::card::quick_merge_start(ui, merge_card.clone());
             })
             .disabled(move || crate::card::quick_merge_busy(ui)),
@@ -2657,7 +2065,6 @@ fn render_prepared_overview_row(
         let cid = row.card.id.clone();
         actions = actions.child(compact_action("Terminal", Variant::Quiet, move |_| {
             ui.overview_selection.set(id.clone());
-            close(ui);
             ui.open_card_with_terminal(cid.clone(), Some(id.clone()));
         }));
     }
@@ -2757,7 +2164,6 @@ fn render_unread_updates_section(ui: Ui, cards: Vec<PreparedUnreadCard>) -> Sect
                                 card.card_number, card.card_title
                             ))
                             .on_press(move |_: &()| {
-                                close(ui);
                                 ui.open_card(id.clone());
                                 ui.card_event.set(sequence);
                             })
@@ -2785,7 +2191,6 @@ fn render_unread_updates_section(ui: Ui, cards: Vec<PreparedUnreadCard>) -> Sect
             );
         if let Some((action_url, action_label)) = card.latest_pr_action {
             row_view = row_view.child(compact_action(action_label, Variant::Quiet, move |_| {
-                close(ui);
                 crate::github::open_url(ui, action_url.clone());
             }));
         }
@@ -2795,7 +2200,6 @@ fn render_unread_updates_section(ui: Ui, cards: Vec<PreparedUnreadCard>) -> Sect
                     mark_card_read(ui, id_read.clone(), max_seq);
                 }))
                 .child(compact_action("Card →", Variant::Secondary, move |_| {
-                    close(ui);
                     ui.open_card(id_btn.clone());
                     ui.card_event.set(sequence);
                 })),

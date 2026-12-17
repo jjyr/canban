@@ -165,9 +165,6 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
                     )
                     .into_element();
                 }
-                if popup == "notifications" {
-                    return crate::overview::popover(ui).into_element();
-                }
                 if popup == "hosts" {
                     return crate::hosts::popover(ui).into_element();
                 }

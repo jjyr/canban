@@ -9,7 +9,7 @@ This contract defines how Canban clients connect simultaneously to a local `AppS
 ## 1. Product goals and core mental model
 
 1. **Offline-resilient autonomous progression:** Each host runs a self-contained `canband` daemon with 100% ACP agent execution and built-in `canban-pty` (`libghostty-vt`), owning its own SQLite WAL database, Projects, Tasks, Workflow Engine, Scheduler, and Git worktrees. When the user's laptop sleeps or goes offline, remote `canband` hosts continue advancing Tasks, collecting Agent reports, running Queue Merge, and polling linked GitHub repositories without interruption.
-2. **Simultaneous multi-host client (zero context-switching friction):** `Canban.app` connects to `This Mac` (`local`) and configured remote hosts concurrently. Local Projects remain live when offline; remote Projects seamlessly stream updates and surface `Needs you` / `Updates` items in the global **Activity & Notifications** (`Command+I`) popover as soon as connectivity returns.
+2. **Simultaneous multi-host client (zero context-switching friction):** `Canban.app` connects to `This Mac` (`local`) and configured remote hosts concurrently. Local Projects remain live when offline; remote Projects seamlessly stream updates and surface live Bot/conversation activity and unread/action badges in the workspace sidebar as soon as connectivity returns.
 3. **One machine concept in the UI:** A Project lives on the `canband` host where it was created. Adding a machine connects (and optionally bootstraps) `canband` on that host directly.
 4. **Tailscale-first direct data plane with SSH discovery/bootstrap/fallback:**
    - Users select machines directly from discovered **Tailscale peers** (`tailscale status --json`) or **SSH hosts** (`~/.ssh/config` or `user@host`).
@@ -107,7 +107,7 @@ Project and known worktree invalidation as described in [Git workbench](git-work
 
 ### 3.1 Top-chrome `Hosts` status pill and quick popover
 
-Adjacent to the top-right `Activity & Notifications` pill (`⚡ N · ● running`) in the 42-point window chrome:
+Anchored on the far right of the 42-point window chrome:
 
 - **Status pill:** Shows `🟢 N Hosts` when remote hosts are configured (or a subtle single-host/add-host icon button when only `This Mac` is active; turns `🟡` on reconnect/API mismatch and `⚪` when a remote host is offline).
 - **Quick popover:**
@@ -128,10 +128,9 @@ Accessible from the `Hosts` popover, `Settings → Hosts`, `+ New Project` host 
      - **Running & same personal Tailscale account (`trust_tailscale_self` enabled):** Attempts **`ts_auto` Tailscale WhoIs auto-auth** directly over Noise_XX + `transport.mux` with zero SSH login or pairing code required (and omits storing `ssh_target` on automatic WhoIs connections). If WhoIs fails (cross-account peer, tagged server, or `trust_tailscale_self: false`), it falls back to **Pair automatically via SSH** (`canban pair --client-pubkey <b64> --json`) or **Paste pairing URI / code**.
      - **Not running / not installed:** Offers **Install & Start via SSH** (detects remote OS/arch, installs the Linux/macOS `canban` binary under `~/.local/bin`, enables `systemd --user` / `launchd` with `--tailscale`, authorizes the client's X25519 public key or authenticates via Tailscale WhoIs, and connects over Noise_XX Tailscale TCP) alongside a collapsible manual one-liner command. Interactive SSH password/host-key prompts open in a live Workbench `>_` Shell setup session when non-interactive SSH cannot complete automatically.
 
-### 3.3 Board, Activity & Notifications, Quick Open and Workbench Shell
+### 3.3 Board, Quick Open and Workbench Shell
 
 - **Board & Project Switcher:** Mixes Projects across all hosts. Remote Projects show a quiet host suffix/badge (`· home-linux` or offline badge when disconnected). When viewing an offline remote Project's Board, a calm top banner (`<host> is offline (...) · showing cached data · edits sync when it reconnects`, plus pending/conflict counts and a `Sync…` button) keeps Card creation, title/body/assignee editing, comments, stage moves, resolves, Chat sends, and action resolutions available via the client outbox while online-only actions (gates, delivery, live Shells) stay disabled ([Offline editing and synchronization](offline-sync.md)). `+ New Project` includes a **Host** selector (`This Mac` vs connected remote hosts) and browses directories on that selected `canband`.
-- **Activity & Notifications (`Command+I`):** Aggregates `Needs you`, `Updates`, and `Running` across all connected hosts, displaying the host name alongside Project context on remote items and routing `Open Chats →` / `Card →` / `Review →` / `✓ Read` to the owning host.
 - **Workbench `>_` Shell:** Opens manual human shell PTYs scoped to the selected Project/worktree's owning host (`This Mac` or remote `canband`). All AI execution runs via Robot (ACP/Bot) sessions rather than interactive terminal tabs.
 
 ### 3.4 Split `Settings` (`App` vs `Host Settings`) and `Diagnostics`
@@ -172,7 +171,7 @@ Dedicated diagnostic workspace for verifying and repairing multi-host setups:
 All four multi-host phases are shipped across `canban-transport`, `canban-client`, `canban-app-server`, `canban-cli`, and `canban-ui`:
 1. Daemon TCP/Tailscale listener, mandatory `Noise_XX` E2EE, X25519 public-key / `pair_...` / Tailscale `WhoIs` auth, `yamux/1` multiplexing, `canban service install` (`systemd --user` / `launchd`), and Diagnostics RPCs (`diagnostics.status`, `diagnostics.logs`).
 2. Unified `MultiHostClient` (`canban-client`), host-tagged entities, offline snapshot caching, and `canban-sync` offline outbox.
-3. Top-chrome `Hosts` pill/popover, `Connect a Machine` discovery/bootstrap wizard, and cross-host `Activity & Notifications`.
+3. Top-chrome `Hosts` pill/popover and `Connect a Machine` discovery/bootstrap wizard.
 4. Split `App` vs `Host Settings`, `Settings → Diagnostics`, Command Palette parity, and DST verification in `crates/sim`.
 
 ---

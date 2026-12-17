@@ -536,7 +536,7 @@ pub(crate) fn dot_color_for_tone(tone: Tone) -> ThemeColor {
     }
 }
 
-/// Top-chrome status pill mounted next to `Activity & Notifications`.
+/// Top-chrome status pill for connected hosts.
 pub fn trigger_pill(ui: Ui) -> impl IntoElement {
     let hosts_memo = computed(move || effective_hosts(ui));
     let pill_summary = computed(move || {

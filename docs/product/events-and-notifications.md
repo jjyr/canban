@@ -1,6 +1,6 @@
 # Events, Subscriptions, Timeline, and Notifications
 
-This is the canonical contract for Canban's durable event journal, subscription dispatcher, Task Timeline projection, reminder/sound rules, and global Activity & Notifications popover.
+This is the canonical contract for Canban's durable event journal, subscription dispatcher, Task Timeline projection, and reminder/sound rules.
 
 ## Facts, Subscriptions, and Execution
 
@@ -82,12 +82,3 @@ Task detail presents human/Agent narrative comments, structured reports, resourc
   2. **Agent failures**: `failed` reports, unreported exits, missing sessions, runtime errors, and uncertain deliveries.
   3. **Merge failures / paused deliveries**: `review.merge_failed`, `review.upstream_sync_failed`, and exhausted conflict retries.
   4. **Completed background merges**: automated Queue Merge (`review.merged` by `system`) and remote GitHub PR merge reconciliation (manual user-initiated merges rely on UI toast feedback).
-
-## Global Activity & Notifications Popover (`Command+I`)
-
-Cross-Project execution visibility and human intervention live in the persistent **top-right Activity & Notifications pill** (`⚡ N · ● M`) in the 42-point window chrome across every screen (`Chats`, `Board`, `Task`, `Git`, `Schedules`, `Insights`, `Settings`).
-
-- Clicking the pill or pressing `Command+I` opens a right-anchored popover with optional Project filtering (`All` or per-Project) and sections: **`Needs you`**, **`Updates`**, **`Running`**, **`Queued`**, and collapsible **`Idle`** / **`Closed`**.
-- `Running` tracks all active Canban-managed ACP Agents (Task, Workflow, Merge, Scheduled, and Bot Chat sessions).
-- Each row leads with a semantic icon tile (`ShieldAlert`, `CircleHelp`, `CirclePause`, `Eye`, `GitMerge`, `TriangleAlert`, `MessageSquare`, `Check`) and offers 1-step navigation (**Open Chats →**, **Task →**, **Review →**, **Merge**, **✓ Read**, **✓ Read all**).
-- While open, Escape or clicking outside dismisses the popover and restores focus; underlying `>_ Shell` keyboard input is gated so shortcuts never leak to a live shell PTY.

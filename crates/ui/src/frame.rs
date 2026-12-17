@@ -457,11 +457,6 @@ fn pane_screen(ui: Ui, root_window_size: Signal<(f32, f32)>) -> View {
                     .children(
                         left.then(|| view().flex_shrink_0().child(crate::hosts::trigger_pill(ui))),
                     )
-                    .children(left.then(|| {
-                        view()
-                            .flex_shrink_0()
-                            .child(crate::overview::trigger_pill(ui))
-                    }))
                     .children(
                         (!left)
                             .then(|| view().flex_shrink_0().child(crate::panes::close_button(ui))),

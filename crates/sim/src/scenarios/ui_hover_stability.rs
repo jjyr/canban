@@ -49,7 +49,6 @@ macro_rules! fixture {
 enum Surface {
     UtilityBar,
     Overview,
-    LiveActivity,
     Board,
     Card,
     Chats,
@@ -61,10 +60,9 @@ enum Surface {
 }
 
 impl Surface {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 10] = [
         Self::UtilityBar,
         Self::Overview,
-        Self::LiveActivity,
         Self::Board,
         Self::Card,
         Self::Chats,
@@ -79,7 +77,6 @@ impl Surface {
         match self {
             Self::UtilityBar => "Utility Bar",
             Self::Overview => "Overview",
-            Self::LiveActivity => "Live Activity",
             Self::Board => "Board",
             Self::Card => "Card",
             Self::Chats => "Chats",
@@ -93,7 +90,7 @@ impl Surface {
 
     fn page(self) -> &'static str {
         match self {
-            Self::Rail | Self::UtilityBar | Self::LiveActivity | Self::Chats => "chats",
+            Self::Rail | Self::UtilityBar | Self::Chats => "chats",
             Self::Chrome | Self::Board => "board",
             Self::Overview => "overview",
             Self::Card => "card",
@@ -107,7 +104,6 @@ impl Surface {
         match self {
             Self::UtilityBar => utilities::bar(ui).into_element(),
             Self::Overview => overview::screen(ui).into_element(),
-            Self::LiveActivity => overview::popover(ui).into_element(),
             Self::Board => board::screen(ui).into_element(),
             Self::Card => card::at(ui, CARD.into()).into_element(),
             Self::Chats => chats::screen(ui).into_element(),
@@ -130,7 +126,6 @@ impl Surface {
                 .flex_row()
                 .child(board::chrome_bar(ui))
                 .child(hosts::trigger_pill(ui))
-                .child(overview::trigger_pill(ui))
                 .into_element(),
         }
     }
@@ -2129,7 +2124,6 @@ fn validate_fixture(surface: Surface, mounted: &Mounted) -> Result<()> {
             "Refresh Codex subscription usage",
             "Refresh Claude subscription usage",
         ],
-        Surface::LiveActivity => &["Close Live Activity", "Mark read"],
         Surface::Rail => &["Search workspace", "Schedules", "Settings"],
         Surface::Schedules => &["Run now"],
         _ => &[],
