@@ -19,6 +19,28 @@ use crate::{
 };
 
 const MAX_WIRE_SWARM_FANOUT: usize = 32;
+const MAX_TASK_CHARS: usize = 512;
+const MAX_SUMMARY_CHARS: usize = 1024;
+const MAX_ERROR_CHARS: usize = 512;
+const MAX_STEP_DETAIL_CHARS: usize = 256;
+
+fn fnv1a_64(parts: &[&str]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for part in parts {
+        for &b in part.as_bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn bound_opt(val: Option<String>, max_chars: usize) -> Option<String> {
+    val.map(|s| canban_chat::truncate_bounded_chars(&s, max_chars))
+        .filter(|s| !s.is_empty())
+}
 
 fn extract_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|key| {
@@ -75,16 +97,23 @@ fn extract_mentions(text: &str) -> Vec<String> {
     set.into_iter().collect()
 }
 
-/// Strips optional tool namespace prefixes (`default_api:`, `agy:`, `swarm:`) and returns the
-/// canonical `agy` swarm coordinator tool name if `name` is one of `swarm`, `post_message`,
-/// `read_board`, or `swarm_wait`.
+/// Strips ONLY explicitly allowlisted `agy` tool namespace prefixes (`default_api:`, `agy:`,
+/// `swarm:`) and returns the canonical `agy` swarm coordinator tool name if the tool is one of
+/// `swarm`, `post_message`, `read_board`, or `swarm_wait`.
+///
+/// Legitimate third-party namespaced tools (e.g. `slack:post_message`, `discord:post_message`,
+/// `trello:read_board`, `docker:swarm`) return `None` so they render as normal `ToolCall`s.
 pub fn canonical_agy_swarm_tool_name(name: &str) -> Option<&'static str> {
-    let trimmed = name.trim();
-    let stripped = trimmed
-        .rsplit_once(':')
-        .map(|(_, tail)| tail)
-        .unwrap_or(trimmed);
-    match stripped.to_ascii_lowercase().as_str() {
+    let lower = name.trim().to_ascii_lowercase();
+    let base = if let Some((prefix, tail)) = lower.split_once(':') {
+        match prefix {
+            "default_api" | "agy" | "swarm" => tail,
+            _ => return None,
+        }
+    } else {
+        lower.as_str()
+    };
+    match base {
         "swarm" => Some("swarm"),
         "post_message" => Some("post_message"),
         "read_board" => Some("read_board"),
@@ -387,10 +416,10 @@ pub fn normalize_agy_swarm_tool_call(
                             roster_name: Some(worker_name),
                             model: model.clone(),
                             status: worker_status,
-                            task: worker_task,
+                            task: bound_opt(worker_task, MAX_TASK_CHARS),
                             latest_activity: activity.clone(),
                             summary: None,
-                            error: error.map(str::to_owned),
+                            error: bound_opt(error.map(str::to_owned), MAX_ERROR_CHARS),
                             child_session_id: child_sid,
                             target_thread_id: None,
                             depth: Some(1),
@@ -715,15 +744,24 @@ pub fn normalize_acp_v2_subagent_update(
             .map(str::to_owned),
         model: extract_str(update, &["model"]).map(str::to_owned),
         status,
-        task: extract_str(update, &["task", "prompt", "description"]).map(str::to_owned),
+        task: bound_opt(
+            extract_str(update, &["task", "prompt", "description"]).map(str::to_owned),
+            MAX_TASK_CHARS,
+        ),
         latest_activity: extract_str(update, &["latestActivity", "latest_activity", "activity"])
             .map(str::to_owned),
-        summary: update
-            .get("summary")
-            .or_else(|| update.get("rawOutput"))
-            .or_else(|| update.get("output"))
-            .and_then(extract_text_block),
-        error: update.get("error").and_then(extract_text_block),
+        summary: bound_opt(
+            update
+                .get("summary")
+                .or_else(|| update.get("rawOutput"))
+                .or_else(|| update.get("output"))
+                .and_then(extract_text_block),
+            MAX_SUMMARY_CHARS,
+        ),
+        error: bound_opt(
+            update.get("error").and_then(extract_text_block),
+            MAX_ERROR_CHARS,
+        ),
         child_session_id,
         target_thread_id: extract_str(update, &["targetThreadId", "target_thread_id"])
             .map(str::to_owned),
@@ -739,8 +777,12 @@ pub fn normalize_acp_v2_subagent_update(
         && nested.is_object()
     {
         let step_id = extract_str(nested, &["toolCallId", "tool_call_id", "id", "stepId"])
-            .unwrap_or("nested-step")
-            .to_owned();
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                let raw_s = nested.to_string();
+                let h = fnv1a_64(&[&key, &raw_s]);
+                format!("nested-step-{h:016x}")
+            });
         let step_kind = extract_str(nested, &["sessionUpdate", "kind", "type"])
             .unwrap_or("step")
             .to_owned();
@@ -750,12 +792,15 @@ pub fn normalize_acp_v2_subagent_update(
         let step_status = extract_str(nested, &["status"])
             .unwrap_or("running")
             .to_owned();
-        let detail = nested
-            .get("detail")
-            .or_else(|| nested.get("content"))
-            .or_else(|| nested.get("rawOutput"))
-            .or_else(|| nested.get("output"))
-            .and_then(extract_text_block);
+        let detail = bound_opt(
+            nested
+                .get("detail")
+                .or_else(|| nested.get("content"))
+                .or_else(|| nested.get("rawOutput"))
+                .or_else(|| nested.get("output"))
+                .and_then(extract_text_block),
+            MAX_STEP_DETAIL_CHARS,
+        );
         events.push(AcpNormalizedEvent::AgentRunStep {
             run_key: key,
             step_id,
@@ -815,7 +860,7 @@ pub fn normalize_acp_v2_session_message(
         .unwrap_or(0);
     let explicit_swarm_ref = extract_str(update, &["swarmId", "swarm_id", "swarmRef", "swarm_ref"]);
 
-    if explicit_swarm_ref.is_some() || (seq > 0 && kind != "session_message_chunk") || seq > 0 {
+    if explicit_swarm_ref.is_some() || seq > 0 {
         let swarm_ref = explicit_swarm_ref
             .or_else(|| {
                 let s = params.session_id.trim();
@@ -895,7 +940,10 @@ pub fn normalize_acp_v2_session_message(
     };
     let step_id = extract_str(update, &["messageId", "message_id", "id"])
         .map(str::to_owned)
-        .unwrap_or_else(|| format!("{kind}-{run_key}-{now_ms}"));
+        .unwrap_or_else(|| {
+            let h = fnv1a_64(&[kind, run_key, &sender, &text]);
+            format!("{kind}-{run_key}-{now_ms}-{h:016x}")
+        });
 
     vec![AcpNormalizedEvent::AgentRunStep {
         run_key: run_key.to_owned(),
@@ -907,7 +955,10 @@ pub fn normalize_acp_v2_session_message(
         } else {
             "completed".to_owned()
         },
-        detail: Some(text),
+        detail: Some(canban_chat::truncate_bounded_chars(
+            &text,
+            MAX_STEP_DETAIL_CHARS,
+        )),
         raw_payload: update.clone(),
     }]
 }

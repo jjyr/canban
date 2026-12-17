@@ -22,6 +22,9 @@ pub(crate) struct OrchestrationApplyResult {
     pub touched_swarm_id: Option<String>,
     pub touched_run_id: Option<String>,
     pub board_head_seq: Option<u64>,
+    /// Any prior message (e.g. an earlier turn's pinned `SwarmAnchor` owner message) that was
+    /// updated in place inside the same transaction and should emit a `chat.delta`.
+    pub extra_updated_messages: Vec<ChatMessage>,
 }
 
 fn compute_plan_progress(steps: &[SwarmPlanStep]) -> Option<SwarmPlanProgress> {
@@ -204,6 +207,39 @@ pub(crate) fn sync_swarm_anchor_part(
     Ok(true)
 }
 
+/// Pins `SwarmAnchor` updates to `swarm.message_id` so multi-turn swarm updates never spawn a
+/// duplicate `SwarmAnchor` onto a later turn's assistant message.
+fn sync_swarm_anchor_to_owner_in_tx(
+    db: Db<'_>,
+    current_msg: &mut ChatMessage,
+    swarm: &SwarmGroupRecord,
+    now_ms: u64,
+    out: &mut OrchestrationApplyResult,
+) -> Result<()> {
+    if swarm.message_id == current_msg.id {
+        if sync_swarm_anchor_part(db, current_msg, swarm)? {
+            out.msg_changed = true;
+        }
+        return Ok(());
+    }
+    if let Some(mut owner_msg) = db.get_chat_message(&swarm.message_id)?
+        && sync_swarm_anchor_part(db, &mut owner_msg, swarm)?
+    {
+        owner_msg.updated_at = now_ms;
+        db.update_chat_message(&owner_msg)?;
+        if let Some(existing) = out
+            .extra_updated_messages
+            .iter_mut()
+            .find(|m| m.id == owner_msg.id)
+        {
+            *existing = owner_msg;
+        } else {
+            out.extra_updated_messages.push(owner_msg);
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ensure_swarm_group_in_tx(
     db: Db<'_>,
@@ -340,9 +376,7 @@ pub(crate) fn apply_normalized_events_in_tx(
                     now_ms,
                     next_id,
                 )?;
-                if sync_swarm_anchor_part(db, msg, &swarm)? {
-                    out.msg_changed = true;
-                }
+                sync_swarm_anchor_to_owner_in_tx(db, msg, &swarm, now_ms, &mut out)?;
                 out.touched_swarm_id = Some(swarm.id);
                 out.board_head_seq = Some(swarm.board_head_seq);
             }
@@ -377,9 +411,7 @@ pub(crate) fn apply_normalized_events_in_tx(
                 };
                 let _ = db.upsert_swarm_board_message(&post)?;
                 swarm.board_head_seq = swarm.board_head_seq.max(seq);
-                if sync_swarm_anchor_part(db, msg, &swarm)? {
-                    out.msg_changed = true;
-                }
+                sync_swarm_anchor_to_owner_in_tx(db, msg, &swarm, now_ms, &mut out)?;
                 out.touched_swarm_id = Some(swarm.id);
                 out.board_head_seq = Some(swarm.board_head_seq);
             }
@@ -478,16 +510,26 @@ pub(crate) fn apply_normalized_events_in_tx(
                     .map(|s| truncate_bounded_chars(s, MAX_SWARM_ACTIVITY_CHARS))
                     .filter(|s| !s.is_empty());
 
+                // Never revive or insert active workers inside an already-terminal SwarmGroup.
+                let effective_status = if swarm.as_ref().is_some_and(|sw| sw.status.is_terminal())
+                    && status.is_active()
+                {
+                    AgentRunStatus::Stopped
+                } else {
+                    status
+                };
+
                 let mut run = if let Some(mut ex) = existing {
                     // Enforce monotonic lifecycle within the same generation:
                     // - Terminal runs never regress or switch terminal states within the same generation.
-                    // - `Stopped -> active` revival explicitly bumps `generation` and clears `finished_at`.
+                    // - `Stopped -> active` revival explicitly bumps `generation` and clears `finished_at`
+                    //   (blocked above when the owning swarm group is terminal).
                     if !ex.status.is_terminal() {
-                        if ex.status == AgentRunStatus::Stopped && status.is_active() {
+                        if ex.status == AgentRunStatus::Stopped && effective_status.is_active() {
                             ex.generation = ex.generation.saturating_add(1);
                             ex.finished_at = None;
                         }
-                        ex.status = status;
+                        ex.status = effective_status;
                     }
                     if let Some(r) = role.filter(|s| !s.trim().is_empty()) {
                         ex.role = r;
@@ -570,7 +612,7 @@ pub(crate) fn apply_normalized_events_in_tx(
                             .unwrap_or_else(|| "subagent".to_owned()),
                         roster_name,
                         model,
-                        status,
+                        status: effective_status,
                         task: task.unwrap_or_default(),
                         latest_activity: bounded_activity,
                         summary,
@@ -584,7 +626,7 @@ pub(crate) fn apply_normalized_events_in_tx(
                         pending_action_id: None,
                         visibility_tier,
                         started_at: now_ms,
-                        finished_at: status.is_terminal().then_some(now_ms),
+                        finished_at: effective_status.is_terminal().then_some(now_ms),
                         updated_at: now_ms,
                     }
                 };
@@ -601,9 +643,7 @@ pub(crate) fn apply_normalized_events_in_tx(
                 db.save_agent_run(&run)?;
 
                 if let Some(ref sw) = swarm {
-                    if sync_swarm_anchor_part(db, msg, sw)? {
-                        out.msg_changed = true;
-                    }
+                    sync_swarm_anchor_to_owner_in_tx(db, msg, sw, now_ms, &mut out)?;
                     out.touched_swarm_id = Some(sw.id.clone());
                     out.board_head_seq = Some(sw.board_head_seq);
                 } else if sync_subagent_part_for_run(db, msg, &run)? {
@@ -678,9 +718,7 @@ pub(crate) fn apply_normalized_events_in_tx(
                 if let Some(ref sid) = run.swarm_id
                     && let Some(sw) = db.get_swarm_group(sid)?
                 {
-                    if sync_swarm_anchor_part(db, msg, &sw)? {
-                        out.msg_changed = true;
-                    }
+                    sync_swarm_anchor_to_owner_in_tx(db, msg, &sw, now_ms, &mut out)?;
                     out.touched_swarm_id = Some(sw.id);
                     out.board_head_seq = Some(sw.board_head_seq);
                 } else if sync_subagent_part_for_run(db, msg, &run)? {
@@ -820,17 +858,21 @@ impl AppServer {
     pub fn poll_swarm_observations(&self, thread_id: &str) -> Result<usize> {
         let thread_id = bots::canonical_thread_id(thread_id);
         let now_ms = self.now_ms();
-        let (sess_opt, current_head) = {
+        let (sess_opt, existing_swarm) = {
             let store = self.store.lock().unwrap();
             let db = store.db();
             let sess = db.latest_acp_session_for_thread(thread_id)?;
-            let head = db
-                .list_swarm_groups_for_thread(thread_id)?
-                .into_iter()
-                .map(|s| s.board_head_seq)
-                .max()
-                .unwrap_or(0);
-            (sess, head)
+            let existing = if let Some(ref s) = sess
+                && let Some(prov_id) = s
+                    .provider_session_id
+                    .as_deref()
+                    .filter(|id| !id.trim().is_empty())
+            {
+                db.get_swarm_group_by_ref(thread_id, prov_id)?
+            } else {
+                None
+            };
+            (sess, existing)
         };
         let Some(sess) = sess_opt else {
             return Ok(0);
@@ -842,6 +884,10 @@ impl AppServer {
         else {
             return Ok(0);
         };
+        let current_head = existing_swarm
+            .as_ref()
+            .map(|s| s.board_head_seq)
+            .unwrap_or(0);
 
         let source = self.swarm_observation_source();
         let Some(observed) = source.observe_swarm(
@@ -861,8 +907,21 @@ impl AppServer {
                 | canban_bots::AcpSessionState::Failed
                 | canban_bots::AcpSessionState::Closed
         ) || (!sess.state.is_active() && !has_live_session);
-        let effective_swarm_status = if session_dead && observed.status.is_active() {
-            SwarmStatus::Cancelled
+        let existing_swarm_terminal = existing_swarm
+            .as_ref()
+            .is_some_and(|sw| sw.status.is_terminal());
+        let disallow_active = session_dead || existing_swarm_terminal;
+
+        let effective_swarm_status = if disallow_active && observed.status.is_active() {
+            existing_swarm
+                .as_ref()
+                .map(|sw| sw.status)
+                .unwrap_or(SwarmStatus::Cancelled)
+        } else if observed.members.is_empty()
+            && let Some(ref sw) = existing_swarm
+        {
+            // Preserve existing swarm status across transient torn `members.json` reads.
+            sw.status
         } else {
             observed.status
         };
@@ -876,7 +935,7 @@ impl AppServer {
         });
         for member in &observed.members {
             let key = format!("{}:{}", observed.swarm_ref, member.name);
-            let effective_member_status = if session_dead && member.status.is_active() {
+            let effective_member_status = if disallow_active && member.status.is_active() {
                 AgentRunStatus::Stopped
             } else {
                 member.status
@@ -957,6 +1016,9 @@ impl AppServer {
 
         if let Some(msg) = updated_msg {
             self.emit_chat_delta(thread_id, &msg);
+        }
+        for extra_msg in &apply_res.extra_updated_messages {
+            self.emit_chat_delta(thread_id, extra_msg);
         }
         if apply_res.touched_swarm_id.is_some() || apply_res.touched_run_id.is_some() {
             self.emit_orchestration_delta(

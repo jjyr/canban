@@ -383,9 +383,20 @@ pub fn normalize_session_update(
             let Some(detail) = detail else {
                 return Vec::new();
             };
+            let bounded_detail = canban_chat::truncate_bounded_chars(&detail, 256);
+            let mut hash: u64 = 0xcbf29ce484222325;
+            for &b in kind
+                .as_bytes()
+                .iter()
+                .chain(sid.as_bytes())
+                .chain(detail.as_bytes())
+            {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
             vec![AcpNormalizedEvent::AgentRunStep {
                 run_key: sid.to_owned(),
-                step_id: format!("{kind}-{sid}-{now_ms}"),
+                step_id: format!("{kind}-{sid}-{now_ms}-{hash:016x}"),
                 kind: kind.to_owned(),
                 name: if kind == "agent_thought_chunk" {
                     "thought".to_owned()
@@ -393,7 +404,7 @@ pub fn normalize_session_update(
                     "message".to_owned()
                 },
                 status: "streaming".to_owned(),
-                detail: Some(detail),
+                detail: Some(bounded_detail),
                 raw_payload: update.clone(),
             }]
         }

@@ -8,7 +8,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{BufReader, Read},
+    io::{BufReader, Read, Seek, SeekFrom},
     path::{Component, Path, PathBuf},
 };
 
@@ -133,12 +133,23 @@ struct AgyMembersFileRaw {
 }
 
 /// Result of parsing `members.json` deterministically into a sorted `BTreeMap` roster.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgyMembersParseResult {
     pub title: Option<String>,
     pub raw_members: BTreeMap<String, AgyMemberRaw>,
     pub members: Vec<ObservedSwarmMember>,
     pub inferred_status: SwarmStatus,
+}
+
+impl Default for AgyMembersParseResult {
+    fn default() -> Self {
+        Self {
+            title: None,
+            raw_members: BTreeMap::new(),
+            members: Vec::new(),
+            inferred_status: SwarmStatus::Waiting,
+        }
+    }
 }
 
 /// Result of parsing `board.jsonl` incrementally with torn trailing line resilience.
@@ -797,55 +808,177 @@ pub fn parse_agy_plan_json(
     })
 }
 
-/// Redacts common bearer/API token patterns in worker transcript text so secrets never leak
-/// through on-demand transcript RPC responses.
-pub fn redact_transcript_text(raw: &str) -> String {
+fn redact_pem_blocks(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
-    const PREFIXES: &[&str] = &[
-        "Bearer ",
-        "bearer ",
+    while let Some(begin_pos) = rest.find("-----BEGIN ") {
+        let after_begin = &rest[begin_pos..];
+        let Some(header_end_rel) = after_begin.find("-----") else {
+            out.push_str(rest);
+            return out;
+        };
+        let header_line_end = after_begin[header_end_rel + 5..]
+            .find("-----")
+            .map(|p| header_end_rel + 5 + p + 5);
+        let Some(header_end) = header_line_end else {
+            out.push_str(rest);
+            return out;
+        };
+        let header = &after_begin[..header_end];
+        if !header.contains("PRIVATE KEY") {
+            out.push_str(&rest[..begin_pos + header_end]);
+            rest = &rest[begin_pos + header_end..];
+            continue;
+        }
+        out.push_str(&rest[..begin_pos]);
+        out.push_str("[REDACTED PEM PRIVATE KEY]");
+        let body = &after_begin[header_end..];
+        if let Some(end_marker_pos) = body.find("-----END ")
+            && let Some(end_tail) = body[end_marker_pos + 9..].find("-----")
+        {
+            rest = &body[end_marker_pos + 9 + end_tail + 5..];
+        } else {
+            // Unclosed/truncated PEM block: redact through end of line/string.
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_secret_value_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b'+' | b'=')
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn find_next_kv_secret(s: &str) -> Option<(usize, usize)> {
+    const SUFFIXES: &[&str] = &[
+        "CANBAN_MCP_TOKEN=",
+        "API_KEY=",
+        "SECRET_KEY=",
+        "ACCESS_TOKEN=",
+        "AUTH_TOKEN=",
+        "PRIVATE_KEY=",
+        "CLIENT_SECRET=",
+        "PASSWORD=",
+        "TOKEN=",
+        "SECRET=",
+    ];
+    let upper = s.to_ascii_uppercase();
+    let bytes = upper.as_bytes();
+    let mut best: Option<(usize, usize)> = None;
+    for &suffix in SUFFIXES {
+        let mut search_from = 0usize;
+        while let Some(rel) = upper[search_from..].find(suffix) {
+            let match_pos = search_from + rel;
+            let eq_end = match_pos + suffix.len();
+            // Ensure suffix is preceded by start-of-string, non-ident, or `_` (for `*_API_KEY=`).
+            let valid_boundary = match_pos == 0
+                || !is_ident_byte(bytes[match_pos - 1])
+                || bytes[match_pos - 1] == b'_';
+            if valid_boundary {
+                let val_len = s[eq_end..]
+                    .bytes()
+                    .take_while(|b| is_secret_value_byte(*b))
+                    .count();
+                if val_len >= 8 {
+                    let cand = (eq_end, eq_end + val_len);
+                    if best.is_none_or(|(b_start, _)| cand.0 < b_start) {
+                        best = Some(cand);
+                    }
+                    break;
+                }
+            }
+            search_from = eq_end;
+        }
+    }
+    best
+}
+
+/// Redacts common bearer/basic/API/PEM/env secret patterns in worker transcript text so secrets
+/// never leak through on-demand transcript RPC responses.
+pub fn redact_transcript_text(raw: &str) -> String {
+    let pem_redacted = redact_pem_blocks(raw);
+    let mut out = String::with_capacity(pem_redacted.len());
+    let mut rest = pem_redacted.as_str();
+
+    // Exact-case token prefixes (preserving prefix only for auth headers handled below).
+    const TOKEN_PREFIXES: &[&str] = &[
+        "AIza",
         "ghp_",
         "gho_",
+        "ghs_",
+        "ghu_",
         "github_pat_",
+        "glpat-",
         "sk-",
         "xoxb-",
         "xoxp-",
         "AKIA",
-        "CANBAN_MCP_TOKEN=",
     ];
+    const AUTH_SCHEMES: &[&str] = &["bearer ", "basic "];
 
     while !rest.is_empty() {
-        let mut earliest: Option<(usize, &str)> = None;
-        for &prefix in PREFIXES {
-            if let Some(pos) = rest.find(prefix)
-                && earliest.is_none_or(|(best_pos, _)| pos < best_pos)
-            {
-                earliest = Some((pos, prefix));
+        // Candidate: (start_of_redacted_span, end_of_redacted_span)
+        let mut earliest: Option<(usize, usize)> = None;
+
+        for &prefix in TOKEN_PREFIXES {
+            let mut from = 0usize;
+            while let Some(rel) = rest[from..].find(prefix) {
+                let pos = from + rel;
+                let after = pos + prefix.len();
+                let token_len = rest[after..]
+                    .bytes()
+                    .take_while(|b| is_secret_value_byte(*b))
+                    .count();
+                if token_len >= 8 {
+                    let cand = (pos, after + token_len);
+                    if earliest.is_none_or(|(best_start, _)| cand.0 < best_start) {
+                        earliest = Some(cand);
+                    }
+                    break;
+                }
+                from = after;
             }
         }
-        let Some((pos, prefix)) = earliest else {
+
+        let lower = rest.to_ascii_lowercase();
+        for &scheme in AUTH_SCHEMES {
+            let mut from = 0usize;
+            while let Some(rel) = lower[from..].find(scheme) {
+                let pos = from + rel;
+                let after = pos + scheme.len();
+                let token_len = rest[after..]
+                    .bytes()
+                    .take_while(|b| is_secret_value_byte(*b))
+                    .count();
+                if token_len >= 8 {
+                    let cand = (after, after + token_len);
+                    if earliest.is_none_or(|(best_start, _)| cand.0 < best_start) {
+                        earliest = Some(cand);
+                    }
+                    break;
+                }
+                from = after;
+            }
+        }
+
+        if let Some(kv) = find_next_kv_secret(rest)
+            && earliest.is_none_or(|(best_start, _)| kv.0 < best_start)
+        {
+            earliest = Some(kv);
+        }
+
+        let Some((redact_start, redact_end)) = earliest else {
             out.push_str(rest);
             break;
         };
-        out.push_str(&rest[..pos]);
-        let after_prefix = &rest[pos + prefix.len()..];
-        let token_len = after_prefix
-            .bytes()
-            .take_while(|b| {
-                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b'+' | b'=')
-            })
-            .count();
-        if token_len >= 8 {
-            if prefix.ends_with(' ') || prefix.ends_with('=') {
-                out.push_str(prefix);
-            }
-            out.push_str("[REDACTED]");
-            rest = &after_prefix[token_len..];
-        } else {
-            out.push_str(prefix);
-            rest = after_prefix;
-        }
+        out.push_str(&rest[..redact_start]);
+        out.push_str("[REDACTED]");
+        rest = &rest[redact_end..];
     }
     out
 }
@@ -1045,11 +1178,118 @@ pub fn parse_agy_transcript_jsonl(
     }
 }
 
-fn read_file_bounded_readonly(path: &Path, max_bytes: u64) -> Result<Option<String>> {
-    let file = match File::open(path) {
+/// Walks every path segment from `brain_root` down to `target` using `symlink_metadata`,
+/// returning:
+/// - `Ok(false)` if `brain_root` or any intermediate/target segment does not exist,
+/// - `Err(...)` if `brain_root` or ANY segment is a symlink (preventing symlink escapes),
+/// - `Ok(true)` if all segments exist and none are symlinks.
+fn check_no_symlinks_under(brain_root: &Path, target: &Path) -> Result<bool> {
+    let rel = target
+        .strip_prefix(brain_root)
+        .context("target path is outside agy brain root")?;
+    let root_meta = match std::fs::symlink_metadata(brain_root) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to stat {}", brain_root.display()));
+        }
+    };
+    if root_meta.file_type().is_symlink() {
+        bail!(
+            "refusing to follow symlink at agy brain root {}",
+            brain_root.display()
+        );
+    }
+
+    let mut cur = brain_root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                cur.push(seg);
+                let meta = match std::fs::symlink_metadata(&cur) {
+                    Ok(m) => m,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                    Err(err) => {
+                        return Err(err)
+                            .with_context(|| format!("failed to stat {}", cur.display()));
+                    }
+                };
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "refusing to follow symlink under agy brain directory: {}",
+                        cur.display()
+                    );
+                }
+            }
+            _ => bail!("unsafe non-normal path component under agy brain directory"),
+        }
+    }
+    Ok(true)
+}
+
+fn verify_contained_dir(brain_root: &Path, dir: &Path) -> Result<bool> {
+    if !check_no_symlinks_under(brain_root, dir)? {
+        return Ok(false);
+    }
+    let meta = std::fs::symlink_metadata(dir)
+        .with_context(|| format!("failed to stat {}", dir.display()))?;
+    if !meta.file_type().is_dir() {
+        return Ok(false);
+    }
+    let canon_root = std::fs::canonicalize(brain_root)
+        .with_context(|| format!("failed to canonicalize {}", brain_root.display()))?;
+    let canon_dir = std::fs::canonicalize(dir)
+        .with_context(|| format!("failed to canonicalize {}", dir.display()))?;
+    if !canon_dir.starts_with(&canon_root) {
+        bail!(
+            "directory {} escapes agy brain root {}",
+            canon_dir.display(),
+            canon_root.display()
+        );
+    }
+    Ok(true)
+}
+
+fn open_contained_regular_file(brain_root: &Path, path: &Path) -> Result<Option<File>> {
+    if !check_no_symlinks_under(brain_root, path)? {
+        return Ok(None);
+    }
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("failed to stat {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!(
+            "refusing to read non-regular file under agy brain directory: {}",
+            path.display()
+        );
+    }
+    let canon_root = std::fs::canonicalize(brain_root)
+        .with_context(|| format!("failed to canonicalize {}", brain_root.display()))?;
+    let canon_path = std::fs::canonicalize(path)
+        .with_context(|| format!("failed to canonicalize {}", path.display()))?;
+    if !canon_path.starts_with(&canon_root) {
+        bail!(
+            "file {} escapes agy brain root {}",
+            canon_path.display(),
+            canon_root.display()
+        );
+    }
+    let file = match File::open(&canon_path) {
         Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err).with_context(|| format!("failed to open {}", path.display())),
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to open {}", canon_path.display()));
+        }
+    };
+    Ok(Some(file))
+}
+
+fn read_file_bounded_readonly(
+    brain_root: &Path,
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Option<String>> {
+    let Some(file) = open_contained_regular_file(brain_root, path)? else {
+        return Ok(None);
     };
     let mut buf = Vec::new();
     let mut reader = BufReader::new(file).take(max_bytes);
@@ -1057,6 +1297,45 @@ fn read_file_bounded_readonly(path: &Path, max_bytes: u64) -> Result<Option<Stri
         .read_to_end(&mut buf)
         .with_context(|| format!("failed to read {}", path.display()))?;
     Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
+/// Reads at most the trailing `max_bytes` of a JSONL file strictly read-only.
+///
+/// When the file exceeds `max_bytes`, seeks to `len - max_bytes` and drops the initial partial
+/// line (up to the first `\n`) so long-lived `board.jsonl` / `transcript.jsonl` files stay live
+/// without unbounded memory growth.
+fn read_jsonl_tail_bounded_readonly(
+    brain_root: &Path,
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Option<String>> {
+    let Some(mut file) = open_contained_regular_file(brain_root, path)? else {
+        return Ok(None);
+    };
+    let file_len = file
+        .metadata()
+        .with_context(|| format!("failed to read metadata for {}", path.display()))?
+        .len();
+    let mut truncated_head = false;
+    if file_len > max_bytes {
+        file.seek(SeekFrom::Start(file_len - max_bytes))
+            .with_context(|| format!("failed to seek {}", path.display()))?;
+        truncated_head = true;
+    }
+    let mut buf = Vec::new();
+    let mut reader = BufReader::new(file).take(max_bytes);
+    reader
+        .read_to_end(&mut buf)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if truncated_head {
+        if let Some(nl) = text.find('\n') {
+            text.drain(..=nl);
+        } else {
+            text.clear();
+        }
+    }
+    Ok(Some(text))
 }
 
 fn resolve_default_app_data_root() -> Option<PathBuf> {
@@ -1108,31 +1387,36 @@ impl AgySwarmObservationSource {
         self.app_data_root.as_deref()
     }
 
-    fn swarm_dir(&self, provider_session_id: &str) -> Result<Option<PathBuf>> {
-        let safe_id = validate_safe_session_id(provider_session_id)?;
-        let Some(root) = self.app_data_root.as_deref() else {
-            return Ok(None);
-        };
-        Ok(Some(
-            root.join("brain")
-                .join(safe_id)
-                .join(".system_generated")
-                .join("swarm"),
-        ))
+    fn brain_root(&self) -> Option<PathBuf> {
+        self.app_data_root.as_deref().map(|r| r.join("brain"))
     }
 
-    fn worker_transcript_path(&self, worker_conversation_id: &str) -> Result<Option<PathBuf>> {
-        let safe_id = validate_safe_session_id(worker_conversation_id)?;
-        let Some(root) = self.app_data_root.as_deref() else {
+    fn swarm_dir(&self, provider_session_id: &str) -> Result<Option<(PathBuf, PathBuf)>> {
+        let safe_id = validate_safe_session_id(provider_session_id)?;
+        let Some(brain_root) = self.brain_root() else {
             return Ok(None);
         };
-        Ok(Some(
-            root.join("brain")
-                .join(safe_id)
-                .join(".system_generated")
-                .join("logs")
-                .join("transcript.jsonl"),
-        ))
+        let dir = brain_root
+            .join(safe_id)
+            .join(".system_generated")
+            .join("swarm");
+        Ok(Some((brain_root, dir)))
+    }
+
+    fn worker_transcript_path(
+        &self,
+        worker_conversation_id: &str,
+    ) -> Result<Option<(PathBuf, PathBuf)>> {
+        let safe_id = validate_safe_session_id(worker_conversation_id)?;
+        let Some(brain_root) = self.brain_root() else {
+            return Ok(None);
+        };
+        let path = brain_root
+            .join(safe_id)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        Ok(Some((brain_root, path)))
     }
 }
 
@@ -1156,12 +1440,18 @@ pub fn parse_agy_swarm_snapshot_from_files(
     }
 
     let meta = swarm_json.and_then(|raw| parse_agy_swarm_meta(raw).ok());
-    let swarm_ref = meta
-        .as_ref()
-        .map(|m| m.swarm_id.trim())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(provider_session_id)
-        .to_owned();
+    // Key `swarm_ref` canonically to `provider_session_id` (1:1 with the sidecar directory and
+    // ACP wire `params.session_id`) so differing `swarm.json` aliases never cause split-brain
+    // duplicate `SwarmGroup` / `SwarmAnchor` records.
+    let swarm_ref = if !provider_session_id.trim().is_empty() {
+        provider_session_id.trim().to_owned()
+    } else {
+        meta.as_ref()
+            .map(|m| m.swarm_id.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("swarm")
+            .to_owned()
+    };
 
     let members_res = members_json
         .and_then(|raw| parse_agy_members(raw).ok())
@@ -1214,19 +1504,27 @@ impl SwarmObservationSource for AgySwarmObservationSource {
         if !is_agy_backend(backend_kind) {
             return Ok(None);
         }
-        let Some(dir) = self.swarm_dir(provider_session_id)? else {
+        let Some((brain_root, dir)) = self.swarm_dir(provider_session_id)? else {
             return Ok(None);
         };
-        if !dir.is_dir() {
+        if !verify_contained_dir(&brain_root, &dir)? {
             return Ok(None);
         }
 
-        let swarm_json = read_file_bounded_readonly(&dir.join("swarm.json"), MAX_META_FILE_BYTES)?;
-        let members_json =
-            read_file_bounded_readonly(&dir.join("members.json"), MAX_META_FILE_BYTES)?;
-        let board_jsonl =
-            read_file_bounded_readonly(&dir.join("board.jsonl"), MAX_JSONL_FILE_BYTES)?;
-        let plan_json = read_file_bounded_readonly(&dir.join("plan.json"), MAX_META_FILE_BYTES)?;
+        let swarm_json =
+            read_file_bounded_readonly(&brain_root, &dir.join("swarm.json"), MAX_META_FILE_BYTES)?;
+        let members_json = read_file_bounded_readonly(
+            &brain_root,
+            &dir.join("members.json"),
+            MAX_META_FILE_BYTES,
+        )?;
+        let board_jsonl = read_jsonl_tail_bounded_readonly(
+            &brain_root,
+            &dir.join("board.jsonl"),
+            MAX_JSONL_FILE_BYTES,
+        )?;
+        let plan_json =
+            read_file_bounded_readonly(&brain_root, &dir.join("plan.json"), MAX_META_FILE_BYTES)?;
 
         parse_agy_swarm_snapshot_from_files(
             provider_session_id,
@@ -1253,10 +1551,11 @@ impl SwarmObservationSource for AgySwarmObservationSource {
             return Ok(None);
         }
         let _ = validate_safe_session_id(provider_session_id)?;
-        let Some(path) = self.worker_transcript_path(child_session_id)? else {
+        let Some((brain_root, path)) = self.worker_transcript_path(child_session_id)? else {
             return Ok(None);
         };
-        let Some(raw) = read_file_bounded_readonly(&path, MAX_JSONL_FILE_BYTES)? else {
+        let Some(raw) = read_jsonl_tail_bounded_readonly(&brain_root, &path, MAX_JSONL_FILE_BYTES)?
+        else {
             return Ok(None);
         };
         Ok(Some(parse_agy_transcript_jsonl(

@@ -704,6 +704,7 @@ impl AcpRuntime {
         self.delegation_writebacks.lock().unwrap().clear();
         self.workflow_hooks.lock().unwrap().clear();
         self.active_turns.lock().unwrap().clear();
+        self.folded_swarm_tool_calls.lock().unwrap().clear();
     }
 
     pub fn active_message_for_thread(&self, thread_id: &str) -> Option<(String, String)> {
@@ -3785,7 +3786,6 @@ impl AppServer {
         let now_ms = self.now_ms();
         let folded_map = if backend_kind == AcpBackendKind::Agy {
             let mut guard = self.acp_runtime.folded_swarm_tool_calls.lock().unwrap();
-            let entry = guard.entry(msg_id.to_owned()).or_default();
             if let Some(call_id) = update_params
                 .update
                 .get("toolCallId")
@@ -3801,9 +3801,12 @@ impl AppServer {
                     .and_then(Value::as_str)
                 && let Some(canon) = canban_acp::canonical_agy_swarm_tool_name(raw_name)
             {
-                entry.insert(call_id.to_owned(), canon.to_owned());
+                guard
+                    .entry(msg_id.to_owned())
+                    .or_default()
+                    .insert(call_id.to_owned(), canon.to_owned());
             }
-            entry.clone()
+            guard.get(msg_id).cloned().unwrap_or_default()
         } else {
             BTreeMap::new()
         };
@@ -3878,19 +3881,22 @@ impl AppServer {
         } else if let Some(msg) = full_msg_opt {
             self.emit_chat_delta(thread_id, &msg);
         }
-        if let Some(res) = orch_res
-            && (res.touched_swarm_id.is_some() || res.touched_run_id.is_some())
-        {
-            let touched_swarm = res.touched_swarm_id.is_some();
-            self.emit_orchestration_delta(
-                thread_id,
-                res.touched_swarm_id,
-                res.touched_run_id,
-                res.board_head_seq,
-            );
-            self.emit("chat", None);
-            if touched_swarm {
-                let _ = self.poll_swarm_observations(thread_id);
+        if let Some(res) = orch_res {
+            for extra_msg in &res.extra_updated_messages {
+                self.emit_chat_delta(thread_id, extra_msg);
+            }
+            if res.touched_swarm_id.is_some() || res.touched_run_id.is_some() {
+                let touched_swarm = res.touched_swarm_id.is_some();
+                self.emit_orchestration_delta(
+                    thread_id,
+                    res.touched_swarm_id,
+                    res.touched_run_id,
+                    res.board_head_seq,
+                );
+                self.emit("chat", None);
+                if touched_swarm {
+                    let _ = self.poll_swarm_observations(thread_id);
+                }
             }
         }
     }
@@ -4111,6 +4117,13 @@ impl AppServer {
             .remove(thread_id);
 
         if let Some(ref entry) = live {
+            if let Some(ref mid) = entry.active_msg_id {
+                self.acp_runtime
+                    .folded_swarm_tool_calls
+                    .lock()
+                    .unwrap()
+                    .remove(mid);
+            }
             self.mcp_registry.revoke_session(&entry.acp_session_id);
             let session = Arc::clone(&entry.session);
             let provider_id = entry.provider_session_id.clone();
@@ -4414,6 +4427,11 @@ impl AppServer {
     }
 
     fn mark_acp_turn_failed(&self, msg_id: &str, acp_session_id: &str, err_text: &str) {
+        self.acp_runtime
+            .folded_swarm_tool_calls
+            .lock()
+            .unwrap()
+            .remove(msg_id);
         self.channel_runtime
             .lock()
             .unwrap()
