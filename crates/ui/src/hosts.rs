@@ -3922,6 +3922,7 @@ fn default_web_server_status() -> WebServerStatus {
         tailscale_serve: false,
         tailscale_url: None,
         error: None,
+        ..Default::default()
     }
 }
 
@@ -4197,6 +4198,7 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
                 tailscale_url: tailscale_serve
                     .then(|| "https://this-mac.tailnet.ts.net".to_owned()),
                 error: None,
+                ..Default::default()
             });
             return;
         }
@@ -4229,6 +4231,7 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
                 tailscale_serve: web_status.get_untracked().tailscale_serve,
                 tailscale_url: None,
                 error: None,
+                ..Default::default()
             });
             return;
         }

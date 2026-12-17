@@ -1866,6 +1866,8 @@ impl AppServer {
             "web.server.status" => self.web_server_status_rpc(),
             "web.server.start" => self.web_server_start_rpc(p),
             "web.server.stop" => self.web_server_stop_rpc(),
+            "web.cloudflare.token.set" => self.web_cloudflare_token_set_rpc(p),
+            "web.cloudflare.token.clear" => self.web_cloudflare_token_clear_rpc(),
             "web.pair.create" => self.web_pair_create_rpc(p),
             "web.pair.exchange" => self.web_pair_exchange_rpc(p),
             "web.session.list" => self.web_session_list_rpc(p),

@@ -1476,6 +1476,7 @@ fn verify_web_controller_autostart_and_tailscale_persistence(
     let status = controller.start(WebServerStartConfig {
         port: Some(port),
         tailscale_serve: true,
+        ..Default::default()
     })?;
     ensure!(
         status.running && status.port == port,

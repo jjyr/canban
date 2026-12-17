@@ -1,5 +1,6 @@
 //! HTTP/WebSocket gateway and PWA asset server for Canban WebUI.
 
+pub mod cloudflare;
 pub mod controller;
 pub mod qr;
 pub mod tailscale;
@@ -469,7 +470,7 @@ fn normalize_authority(scheme: &str, authority: &str) -> String {
     }
 }
 
-fn is_https_request(headers: &HeaderMap, peer_is_loopback: bool) -> bool {
+pub fn is_https_request(headers: &HeaderMap, peer_is_loopback: bool) -> bool {
     if !peer_is_loopback {
         return false;
     }
@@ -483,6 +484,14 @@ fn is_https_request(headers: &HeaderMap, peer_is_loopback: bool) -> bool {
     }
     if let Some(forwarded) = headers.get("forwarded").and_then(|v| v.to_str().ok())
         && forwarded.to_ascii_lowercase().contains("proto=https")
+    {
+        return true;
+    }
+    if let Some(cf_visitor) = headers.get("cf-visitor").and_then(|v| v.to_str().ok())
+        && let Ok(parsed) = serde_json::from_str::<Value>(cf_visitor)
+        && parsed["scheme"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("https"))
     {
         return true;
     }
@@ -627,6 +636,19 @@ async fn verify_session(
     }
 }
 
+fn extract_client_ip(headers: &HeaderMap, peer: SocketAddr) -> String {
+    if peer.ip().is_loopback()
+        && let Some(cf_ip) = headers
+            .get("cf-connecting-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return cf_ip.to_owned();
+    }
+    peer.ip().to_string()
+}
+
 async fn auth_pair(
     State(state): State<Arc<GatewayState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -641,6 +663,7 @@ async fn auth_pair(
         )
             .into_response();
     }
+    let client_ip = extract_client_ip(&headers, peer);
     let result = state
         .backend
         .call(
@@ -648,6 +671,7 @@ async fn auth_pair(
             json!({
                 "code": req.code,
                 "device_label": req.device_label.unwrap_or_else(|| "Mobile Web".to_owned()),
+                "client_ip": client_ip,
             }),
         )
         .await;
@@ -715,7 +739,6 @@ async fn auth_session(State(state): State<Arc<GatewayState>>, headers: HeaderMap
                     StatusCode::OK,
                     Json(json!({
                         "authenticated": false,
-                        "host_name": resp["host_name"],
                     })),
                 )
                     .into_response()

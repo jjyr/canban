@@ -33,7 +33,7 @@ pub use channels::{
     ChannelTransportCredentials, ChannelTransportFactory, ProductionChannelTransportFactory,
 };
 pub use state::PushEvent;
-pub use web::WebGatewayController;
+pub use web::{WebGatewayController, load_cloudflare_tunnel_token_from_home};
 pub use web_push::{
     UreqWebPushTransport, WebPushDeliveryStats, WebPushHttpRequest, WebPushSendOutcome,
     WebPushTransport,
@@ -1258,6 +1258,9 @@ impl AppServer {
             .with_context(|| format!("Project '{}' ({})", project.name, source.filename))?;
         }
         Ok(())
+    }
+    pub fn clock(&self) -> &Arc<dyn canban_types::Clock> {
+        &self.clock
     }
     pub fn now_ms(&self) -> u64 {
         self.clock.now_ms()

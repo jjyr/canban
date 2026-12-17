@@ -14,9 +14,29 @@ const PAIR_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 const PAIR_RATE_WINDOW_MS: u64 = 60_000;
 const PAIR_MAX_FAILED_ATTEMPTS: usize = 5;
+const PAIR_GLOBAL_MAX_FAILED_ATTEMPTS: usize = 30;
 const PAIR_LOCKOUT_MS: u64 = 60_000;
+const PAIR_MAX_IP_BUCKETS: usize = 256;
 const DEFAULT_WEB_SERVER_PORT: u16 = 7421;
 const DEFAULT_WEB_SERVER_BIND: &str = "127.0.0.1";
+
+pub const VAULT_CLOUDFLARE_NAMESPACE: &str = "cloudflare_tunnel";
+pub const VAULT_CLOUDFLARE_SCOPE: &str = "default";
+pub const VAULT_CLOUDFLARE_TOKEN_KEY: &str = "tunnel_token";
+
+/// Reads the persisted Cloudflare Named Tunnel token directly from `<home>`'s Vault.
+pub fn load_cloudflare_tunnel_token_from_home(
+    home: &Path,
+) -> Result<Option<zeroize::Zeroizing<String>>> {
+    let store = canban_storage::Store::open(home)?;
+    canban_storage::vault::get(
+        store.db().conn,
+        home,
+        VAULT_CLOUDFLARE_NAMESPACE,
+        VAULT_CLOUDFLARE_SCOPE,
+        VAULT_CLOUDFLARE_TOKEN_KEY,
+    )
+}
 
 /// Controllable lifecycle seam for the managed Mobile WebUI HTTP/WebSocket gateway.
 /// Implemented by `canban-web::LiveWebGatewayController` in production and mockable in DST.
@@ -27,6 +47,8 @@ pub trait WebGatewayController: Send + Sync {
         cfg: canban_types::WebServerStartConfig,
     ) -> anyhow::Result<canban_types::WebServerStatus>;
     fn stop(&self) -> anyhow::Result<canban_types::WebServerStatus>;
+    /// Called after the Cloudflare Named Tunnel Vault token is updated or cleared.
+    fn on_cloudflare_token_changed(&self) {}
 }
 
 pub(crate) fn default_stopped_web_server_status() -> canban_types::WebServerStatus {
@@ -37,6 +59,12 @@ pub(crate) fn default_stopped_web_server_status() -> canban_types::WebServerStat
         url: None,
         tailscale_serve: false,
         tailscale_url: None,
+        cloudflare_tunnel: false,
+        cloudflare_state: canban_types::CloudflareTunnelState::Stopped,
+        cloudflare_url: None,
+        cloudflare_error: None,
+        cloudflared_available: false,
+        cloudflare_token_configured: false,
         error: None,
     }
 }
@@ -48,10 +76,18 @@ struct PendingPairCode {
 }
 
 #[derive(Default)]
-struct WebPairingState {
-    entries: Vec<PendingPairCode>,
+struct IpRateState {
     failed_attempts: Vec<u64>,
     locked_until: u64,
+    last_seen_ms: u64,
+}
+
+#[derive(Default)]
+struct WebPairingState {
+    entries: Vec<PendingPairCode>,
+    ip_buckets: BTreeMap<String, IpRateState>,
+    global_failed_attempts: Vec<u64>,
+    global_locked_until: u64,
 }
 
 #[derive(Default)]
@@ -121,6 +157,26 @@ fn generate_pair_code(id_gen: &dyn canban_types::IdGen) -> String {
     code
 }
 
+fn normalize_client_ip(raw: Option<&str>) -> String {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "unknown".to_owned();
+    };
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return ip.to_string();
+    }
+    let sanitized: String = trimmed
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .take(64)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if sanitized.is_empty() {
+        "unknown".to_owned()
+    } else {
+        sanitized
+    }
+}
+
 impl WebPairingStore {
     pub(crate) fn create(
         &self,
@@ -145,17 +201,48 @@ impl WebPairingStore {
         (code, expires_at)
     }
 
-    pub(crate) fn consume(&self, raw_code: &str, now_ms: u64) -> PairConsumeOutcome {
+    pub(crate) fn consume(
+        &self,
+        raw_code: &str,
+        client_ip: Option<&str>,
+        now_ms: u64,
+    ) -> PairConsumeOutcome {
         let mut guard = self.state.lock().unwrap();
-        if now_ms < guard.locked_until {
-            let remaining_ms = guard.locked_until.saturating_sub(now_ms);
+        let window_start = now_ms.saturating_sub(PAIR_RATE_WINDOW_MS);
+
+        // First prune expired pairing codes and expired rate-limit state.
+        guard.entries.retain(|entry| entry.expires_at > now_ms);
+        guard.global_failed_attempts.retain(|&ts| ts > window_start);
+        if now_ms >= guard.global_locked_until {
+            guard.global_locked_until = 0;
+        }
+        guard.ip_buckets.retain(|_, bucket| {
+            bucket.failed_attempts.retain(|&ts| ts > window_start);
+            if now_ms >= bucket.locked_until {
+                bucket.locked_until = 0;
+            }
+            !bucket.failed_attempts.is_empty() || bucket.locked_until > now_ms
+        });
+
+        // If no active pairing code exists, fail fast without incrementing lockout counters
+        // so background internet scanners cannot lock out the owner.
+        if guard.entries.is_empty() {
+            return PairConsumeOutcome::Invalid;
+        }
+
+        let ip_key = normalize_client_ip(client_ip);
+        let ip_locked_until = guard
+            .ip_buckets
+            .get(&ip_key)
+            .map(|b| b.locked_until)
+            .unwrap_or(0);
+        let effective_locked_until = guard.global_locked_until.max(ip_locked_until);
+        if now_ms < effective_locked_until {
+            let remaining_ms = effective_locked_until.saturating_sub(now_ms);
             return PairConsumeOutcome::RateLimited {
                 retry_after_secs: remaining_ms.div_ceil(1000).max(1),
             };
         }
-        let window_start = now_ms.saturating_sub(PAIR_RATE_WINDOW_MS);
-        guard.failed_attempts.retain(|&ts| ts > window_start);
-        guard.entries.retain(|entry| entry.expires_at > now_ms);
 
         let normalized = normalize_pair_code(raw_code);
         let matched_index = if normalized.is_empty() {
@@ -173,14 +260,35 @@ impl WebPairingStore {
 
         if let Some(idx) = matched_index {
             guard.entries.remove(idx);
-            guard.failed_attempts.clear();
-            guard.locked_until = 0;
+            guard.ip_buckets.remove(&ip_key);
             PairConsumeOutcome::Matched
         } else {
-            guard.failed_attempts.push(now_ms);
-            if guard.failed_attempts.len() >= PAIR_MAX_FAILED_ATTEMPTS {
-                guard.locked_until = now_ms.saturating_add(PAIR_LOCKOUT_MS);
-                guard.failed_attempts.clear();
+            let mut triggered_lockout = false;
+            guard.global_failed_attempts.push(now_ms);
+            if guard.global_failed_attempts.len() >= PAIR_GLOBAL_MAX_FAILED_ATTEMPTS {
+                guard.global_locked_until = now_ms.saturating_add(PAIR_LOCKOUT_MS);
+                guard.global_failed_attempts.clear();
+                triggered_lockout = true;
+            }
+            if !guard.ip_buckets.contains_key(&ip_key)
+                && guard.ip_buckets.len() >= PAIR_MAX_IP_BUCKETS
+                && let Some(oldest_key) = guard
+                    .ip_buckets
+                    .iter()
+                    .min_by_key(|(_, b)| b.last_seen_ms)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.ip_buckets.remove(&oldest_key);
+            }
+            let bucket = guard.ip_buckets.entry(ip_key).or_default();
+            bucket.last_seen_ms = now_ms;
+            bucket.failed_attempts.push(now_ms);
+            if bucket.failed_attempts.len() >= PAIR_MAX_FAILED_ATTEMPTS {
+                bucket.locked_until = now_ms.saturating_add(PAIR_LOCKOUT_MS);
+                bucket.failed_attempts.clear();
+                triggered_lockout = true;
+            }
+            if triggered_lockout {
                 return PairConsumeOutcome::RateLimited {
                     retry_after_secs: PAIR_LOCKOUT_MS.div_ceil(1000),
                 };
@@ -236,11 +344,104 @@ impl AppServer {
         *self.web_gateway_controller.lock().unwrap() = Some(controller);
     }
 
+    pub fn set_cloudflare_tunnel_token(&self, token: &str) -> Result<()> {
+        let trimmed = token.trim();
+        ensure!(
+            !trimmed.is_empty(),
+            "Cloudflare Tunnel token must not be empty"
+        );
+        ensure!(
+            !trimmed.chars().any(|c| c.is_control() || c.is_whitespace()),
+            "Cloudflare Tunnel token must not contain whitespace or control characters"
+        );
+        let now_ms = self.now_ms();
+        let fs_sync = self.fs_durability == canban_context::FsDurability::Full;
+        let vault_id_gen = self.vault_id_gen();
+        let _ = canban_storage::vault::load_or_create_master_key_with_sync_and_id_gen(
+            &self.home,
+            fs_sync,
+            vault_id_gen,
+        )?;
+        self.store.lock().unwrap().write(|db| {
+            canban_storage::vault::put_with_sync_and_id_gen(
+                db.conn,
+                &self.home,
+                VAULT_CLOUDFLARE_NAMESPACE,
+                VAULT_CLOUDFLARE_SCOPE,
+                VAULT_CLOUDFLARE_TOKEN_KEY,
+                trimmed,
+                now_ms,
+                fs_sync,
+                vault_id_gen,
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn clear_cloudflare_tunnel_token(&self) -> Result<()> {
+        self.store.lock().unwrap().write(|db| {
+            canban_storage::vault::delete(
+                db.conn,
+                VAULT_CLOUDFLARE_NAMESPACE,
+                VAULT_CLOUDFLARE_SCOPE,
+                VAULT_CLOUDFLARE_TOKEN_KEY,
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn has_cloudflare_tunnel_token(&self) -> bool {
+        let Ok(store) = self.store.lock() else {
+            return false;
+        };
+        canban_storage::vault::list_meta(
+            store.db().conn,
+            VAULT_CLOUDFLARE_NAMESPACE,
+            VAULT_CLOUDFLARE_SCOPE,
+        )
+        .ok()
+        .is_some_and(|meta| meta.contains_key(VAULT_CLOUDFLARE_TOKEN_KEY))
+    }
+
+    pub fn load_cloudflare_tunnel_token(&self) -> Result<Option<zeroize::Zeroizing<String>>> {
+        let store = self.store.lock().unwrap();
+        canban_storage::vault::get(
+            store.db().conn,
+            &self.home,
+            VAULT_CLOUDFLARE_NAMESPACE,
+            VAULT_CLOUDFLARE_SCOPE,
+            VAULT_CLOUDFLARE_TOKEN_KEY,
+        )
+    }
+
+    pub(super) fn web_cloudflare_token_set_rpc(&self, p: Value) -> Result<Value> {
+        let token = p["token"].as_str().context("token is required")?;
+        self.set_cloudflare_tunnel_token(token)?;
+        let ctrl = self.web_gateway_controller.lock().unwrap().clone();
+        if let Some(c) = ctrl {
+            c.on_cloudflare_token_changed();
+        }
+        Ok(json!({ "configured": true }))
+    }
+
+    pub(super) fn web_cloudflare_token_clear_rpc(&self) -> Result<Value> {
+        self.clear_cloudflare_tunnel_token()?;
+        let ctrl = self.web_gateway_controller.lock().unwrap().clone();
+        if let Some(c) = ctrl {
+            c.on_cloudflare_token_changed();
+        }
+        Ok(json!({ "configured": false }))
+    }
+
     pub(super) fn web_server_status_rpc(&self) -> Result<Value> {
         let ctrl = self.web_gateway_controller.lock().unwrap().clone();
         let status = match ctrl {
             Some(c) => c.status(),
-            None => default_stopped_web_server_status(),
+            None => {
+                let mut st = default_stopped_web_server_status();
+                st.cloudflare_token_configured = self.has_cloudflare_tunnel_token();
+                st
+            }
         };
         Ok(serde_json::to_value(status)?)
     }
@@ -255,6 +456,11 @@ impl AppServer {
                 .get("tailscale_serve")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            cloudflare_tunnel: p.get("cloudflare_tunnel").and_then(Value::as_bool),
+            cloudflare_url: p
+                .get("cloudflare_url")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
         };
         let ctrl = self
             .web_gateway_controller
@@ -270,7 +476,11 @@ impl AppServer {
         let ctrl = self.web_gateway_controller.lock().unwrap().clone();
         let status = match ctrl {
             Some(c) => c.stop()?,
-            None => default_stopped_web_server_status(),
+            None => {
+                let mut st = default_stopped_web_server_status();
+                st.cloudflare_token_configured = self.has_cloudflare_tunnel_token();
+                st
+            }
         };
         Ok(serde_json::to_value(status)?)
     }
@@ -306,8 +516,12 @@ impl AppServer {
             .chars()
             .take(MAX_DEVICE_LABEL_CHARS)
             .collect();
+        let client_ip = p["client_ip"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let now_ms = self.now_ms();
-        match self.web_pairing.consume(code, now_ms) {
+        match self.web_pairing.consume(code, client_ip, now_ms) {
             PairConsumeOutcome::Matched => {}
             PairConsumeOutcome::Invalid => bail!("Invalid or expired pairing code"),
             PairConsumeOutcome::RateLimited { retry_after_secs } => {

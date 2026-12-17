@@ -234,13 +234,22 @@ enum WebCmd {
         /// Expose the local gateway over Tailscale HTTPS via `tailscale serve --bg`.
         #[arg(long)]
         tailscale_serve: bool,
+        /// Expose the local gateway via a Cloudflare Named Tunnel (`cloudflared`).
+        #[arg(long)]
+        cloudflare_tunnel: bool,
+        /// Public HTTPS hostname for the Cloudflare Named Tunnel (e.g. https://canban.example.com).
+        #[arg(long)]
+        cloudflare_url: Option<String>,
+        /// Environment variable containing the Cloudflare Named Tunnel token.
+        #[arg(long, default_value = "CANBAN_CF_TUNNEL_TOKEN")]
+        cloudflare_token_env: String,
         /// Optional directory containing override PWA assets (index.html, nsh.js, canban_web.wasm).
         #[arg(long)]
         assets_dir: Option<PathBuf>,
     },
     /// Generate a one-time WebUI pairing code and QR code for a running AppServer.
     Pair {
-        /// Base WebUI URL (defaults to Tailscale Serve HTTPS URL if available, else http://127.0.0.1:7421).
+        /// Base WebUI URL (defaults to active Cloudflare Tunnel URL, then Tailscale Serve HTTPS URL, else http://127.0.0.1:7421).
         #[arg(long)]
         url: Option<String>,
         /// Time-to-live in seconds for the single-use pairing code (default: 600).
@@ -874,8 +883,19 @@ fn run() -> Result<()> {
                 port,
                 bind,
                 tailscale_serve,
+                cloudflare_tunnel,
+                cloudflare_url,
+                cloudflare_token_env,
                 assets_dir,
             } => {
+                let normalized_cf_url = if cloudflare_tunnel {
+                    let raw = cloudflare_url.as_deref().context(
+                        "--cloudflare-url <https://...> is required when --cloudflare-tunnel is enabled",
+                    )?;
+                    Some(canban_web::cloudflare::normalize_public_url(raw)?)
+                } else {
+                    None
+                };
                 let exe = std::env::current_exe()?;
                 let sock = home.join("app.sock");
                 let (_in_process_guard, backend) =
@@ -887,6 +907,31 @@ fn run() -> Result<()> {
                             (Some(running), canban_web::GatewayBackend::InProcess(app))
                         }
                     };
+                let cf_token = if cloudflare_tunnel {
+                    let from_env = std::env::var(&cloudflare_token_env)
+                        .ok()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                    let resolved = match from_env {
+                        Some(tok) => Some(tok),
+                        None => match &backend {
+                            canban_web::GatewayBackend::InProcess(app) => {
+                                app.load_cloudflare_tunnel_token()?.map(|z| z.to_string())
+                            }
+                            canban_web::GatewayBackend::Remote(_) => {
+                                canban_app_server::load_cloudflare_tunnel_token_from_home(&home)?
+                                    .map(|z| z.to_string())
+                            }
+                        },
+                    };
+                    Some(resolved.with_context(|| {
+                        format!(
+                            "Cloudflare Tunnel token not found in environment variable {cloudflare_token_env} or local Vault"
+                        )
+                    })?)
+                } else {
+                    None
+                };
                 let config = canban_web::GatewayConfig {
                     bind,
                     port,
@@ -898,27 +943,51 @@ fn run() -> Result<()> {
                 rt.block_on(async move {
                     let (listener, local_addr, router) =
                         canban_web::bind_gateway(&config, backend.clone()).await?;
-                    let base_url = if tailscale_serve {
-                        canban_web::tailscale::enable_tailscale_serve(
+                    let ts_url = if tailscale_serve {
+                        Some(canban_web::tailscale::enable_tailscale_serve(
                             &canban_exec::SystemRunner,
                             local_addr.port(),
-                        )?
+                        )?)
                     } else {
-                        format!("http://{local_addr}")
+                        None
                     };
+                    let cf_handle = if let Some(token) = cf_token.as_deref() {
+                        use canban_web::cloudflare::{
+                            CloudflareTunnelFactory, SystemCloudflareTunnelFactory,
+                        };
+                        let factory =
+                            SystemCloudflareTunnelFactory::new(canban_exec::system_runner());
+                        Some(factory.spawn_named(token)?)
+                    } else {
+                        None
+                    };
+                    let base_url = normalized_cf_url
+                        .clone()
+                        .or_else(|| ts_url.clone())
+                        .unwrap_or_else(|| format!("http://{local_addr}"));
                     let pair = backend
                         .call("web.pair.create".to_owned(), json!({}))
                         .await?;
                     let code = pair["code"].as_str().unwrap_or_default();
                     let pair_url = format!("{}/?pair={code}", base_url.trim_end_matches('/'));
                     println!("Canban WebUI listening at http://{local_addr}");
+                    if let Some(ref cf) = normalized_cf_url {
+                        println!("Cloudflare:   {cf}");
+                    }
+                    if let Some(ref ts) = ts_url {
+                        println!("Tailscale:    {ts}");
+                    }
                     println!("WebUI URL:    {base_url}");
                     println!("Pairing code: {code}");
                     println!("Pairing URL:  {pair_url}");
                     if let Ok(qr) = canban_web::qr::render_unicode_qr(&pair_url) {
                         println!("\n{qr}");
                     }
-                    canban_web::serve_until_shutdown(listener, router).await
+                    let serve_res = canban_web::serve_until_shutdown(listener, router).await;
+                    if let Some(handle) = cf_handle {
+                        handle.terminate();
+                    }
+                    serve_res
                 })?;
                 return Ok(());
             }
@@ -936,8 +1005,42 @@ fn run() -> Result<()> {
                     .map(|u| u.trim().trim_end_matches('/').to_owned())
                     .filter(|u| !u.is_empty())
                     .unwrap_or_else(|| {
-                        canban_web::tailscale::tailscale_https_url(&canban_exec::SystemRunner)
-                            .unwrap_or_else(|_| {
+                        let status =
+                            client
+                                .call("web.server.status", json!({}))
+                                .ok()
+                                .and_then(|v| {
+                                    serde_json::from_value::<canban_types::WebServerStatus>(v).ok()
+                                });
+                        let from_status = status.and_then(|st| {
+                            if st.cloudflare_tunnel
+                                && let Some(cf) = st
+                                    .cloudflare_url
+                                    .as_deref()
+                                    .map(|u| u.trim().trim_end_matches('/'))
+                                    .filter(|u| !u.is_empty())
+                            {
+                                return Some(cf.to_owned());
+                            }
+                            if st.tailscale_serve
+                                && let Some(ts) = st
+                                    .tailscale_url
+                                    .as_deref()
+                                    .map(|u| u.trim().trim_end_matches('/'))
+                                    .filter(|u| !u.is_empty())
+                            {
+                                return Some(ts.to_owned());
+                            }
+                            None
+                        });
+                        from_status
+                            .or_else(|| {
+                                canban_web::tailscale::tailscale_https_url(
+                                    &canban_exec::SystemRunner,
+                                )
+                                .ok()
+                            })
+                            .unwrap_or_else(|| {
                                 format!(
                                     "http://{}:{}",
                                     canban_web::DEFAULT_BIND,

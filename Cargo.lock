@@ -1049,10 +1049,12 @@ dependencies = [
  "canban-updater",
  "flate2",
  "futures-util",
+ "libc",
  "qrcode",
  "serde",
  "serde_json",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

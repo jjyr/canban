@@ -37,6 +37,7 @@ pub fn is_compression_excluded_method(method: &str) -> bool {
         || method.starts_with("auth.")
         || method.starts_with("web.pair.")
         || method.starts_with("web.session.")
+        || method.starts_with("web.cloudflare.")
 }
 
 /// Prepends already-buffered prefix bytes ahead of an async stream.

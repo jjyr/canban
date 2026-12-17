@@ -175,6 +175,12 @@ impl AppServer {
             &config.hc_env,
             self.exec_runner.as_ref(),
         );
+        let cloudflared = probe_tool(
+            "cloudflared",
+            "--version",
+            &config.hc_env,
+            self.exec_runner.as_ref(),
+        );
         let tailscale_ip = if self.exec_runner.is_system() {
             network::detect_tailscale_ipv4().ok()
         } else {
@@ -262,6 +268,7 @@ impl AppServer {
                     "available": tailscale_ip.is_some(),
                     "ipv4": tailscale_ip,
                 },
+                "cloudflared": cloudflared,
                 "service_manager": service_mgr,
                 "profiles": profile_checks,
             },

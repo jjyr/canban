@@ -2775,6 +2775,18 @@ pub struct WebPushMessage {
     pub tag: Option<String>,
 }
 
+/// Connection lifecycle state for a managed Cloudflare Named Tunnel (`cloudflared`).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudflareTunnelState {
+    #[default]
+    Stopped,
+    Starting,
+    Connected,
+    Reconnecting,
+    Error,
+}
+
 /// Runtime status of the managed Mobile WebUI HTTP/WebSocket gateway.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WebServerStatus {
@@ -2787,6 +2799,18 @@ pub struct WebServerStatus {
     pub tailscale_serve: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale_url: Option<String>,
+    #[serde(default)]
+    pub cloudflare_tunnel: bool,
+    #[serde(default)]
+    pub cloudflare_state: CloudflareTunnelState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloudflare_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloudflare_error: Option<String>,
+    #[serde(default)]
+    pub cloudflared_available: bool,
+    #[serde(default)]
+    pub cloudflare_token_configured: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -2798,4 +2822,8 @@ pub struct WebServerStartConfig {
     pub port: Option<u16>,
     #[serde(default)]
     pub tailscale_serve: bool,
+    #[serde(default)]
+    pub cloudflare_tunnel: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloudflare_url: Option<String>,
 }
