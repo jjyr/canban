@@ -20,6 +20,7 @@ const GROUP_WINDOW_MS: u64 = 300_000;
 #[derive(Clone, PartialEq, Eq)]
 enum AcpPickerTarget {
     Bot {
+        host_id: String,
         bot_id: String,
         acp_agent: String,
         model: Option<String>,
@@ -27,12 +28,21 @@ enum AcpPickerTarget {
         orchestrator: Option<OrchestratorConfig>,
     },
     Conversation {
+        host_id: String,
         thread_id: String,
         acp_agent: String,
         model: Option<String>,
         reasoning_effort: Option<String>,
         orchestrator: Option<OrchestratorConfig>,
     },
+}
+
+impl AcpPickerTarget {
+    fn host_id(&self) -> &str {
+        match self {
+            Self::Bot { host_id, .. } | Self::Conversation { host_id, .. } => host_id,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -47,6 +57,9 @@ struct TaskHeaderContext {
 #[derive(Clone, PartialEq, Eq)]
 struct HeaderModel {
     thread_id: String,
+    host_id: String,
+    host_name: Option<String>,
+    host_offline: bool,
     title: String,
     conv_title: String,
     has_bot: bool,
@@ -102,6 +115,17 @@ fn acp_runtime_icon(agent_id: &str) -> Icon {
 fn build_header_model(ui: Ui) -> HeaderModel {
     let thread_id = ui.chats.selected_thread.get();
     let drawer_open = ui.chats.drawer_open.get();
+    let hosts = ui.hosts.get();
+    let host_id = ui.snapshot.with(|snap| {
+        if let Some(b) = state::bot_for_thread(snap, &thread_id) {
+            snap.host_of(&b.id).to_owned()
+        } else if !thread_id.is_empty() {
+            snap.host_of(&thread_id).to_owned()
+        } else {
+            state::operating_host_id(&hosts, snap)
+        }
+    });
+    let runtimes = state::acp_runtimes_for_host(ui, &host_id);
     ui.snapshot.with(|snap| {
         let thread = snap.chat_threads.iter().find(|t| t.id == thread_id);
         let task_card = state::card_for_thread(snap, &thread_id);
@@ -134,6 +158,15 @@ fn build_header_model(ui: Ui) -> HeaderModel {
             && (state::is_main_thread_id(&thread_id)
                 || bot.as_ref().is_some_and(state::is_main_bot));
         let has_bot = !is_conversation && !is_task_thread && (is_main || bot.is_some());
+        let is_multi_host = state::is_multi_host_workspace(snap, &hosts);
+        let show_host_badge = is_multi_host
+            && !is_conversation
+            && !is_task_thread
+            && (has_bot || external_channel.is_some());
+        let host_name = show_host_badge
+            .then(|| state::resolve_host_display_name(snap, &hosts, &host_id))
+            .filter(|s| !s.trim().is_empty());
+        let host_offline = state::is_host_offline(snap, &hosts, &host_id);
 
         let bound_bot_label = external_channel.as_ref().map(|ext| {
             if let Some(handle) = ext
@@ -195,7 +228,13 @@ fn build_header_model(ui: Ui) -> HeaderModel {
             let name = bot
                 .as_ref()
                 .map(state::bot_display_name)
-                .unwrap_or_else(|| state::main_display_name(snap));
+                .or_else(|| {
+                    snap.bots
+                        .iter()
+                        .find(|b| state::is_main_bot(b) && snap.host_of(&b.id) == host_id)
+                        .map(state::bot_display_name)
+                })
+                .unwrap_or_else(|| "Bot".to_owned());
             (name, String::new())
         } else if let Some(b) = &bot {
             (state::bot_display_name(b), String::new())
@@ -205,56 +244,40 @@ fn build_header_model(ui: Ui) -> HeaderModel {
             ("Chats".to_owned(), String::new())
         };
 
-        let (picker_target, acp_pill_label, acp_agent_id) =
-            ui.chats.acp_runtimes.with(|runtimes| {
-                if is_conversation || is_task_thread {
-                    if let Some(t) = thread {
-                        let agent = state::thread_effective_acp_agent(t, bot.as_ref(), runtimes);
-                        let model = state::thread_effective_acp_model(t, bot.as_ref());
-                        let reasoning_effort =
-                            state::thread_effective_reasoning_effort(t, bot.as_ref());
-                        let orchestrator = state::thread_effective_orchestrator(t, bot.as_ref());
-                        let label = state::thread_acp_pill_label(t, bot.as_ref(), runtimes);
-                        (
-                            Some(AcpPickerTarget::Conversation {
-                                thread_id: t.id.clone(),
-                                acp_agent: agent.clone(),
-                                model,
-                                reasoning_effort,
-                                orchestrator,
-                            }),
-                            label,
-                            agent,
-                        )
-                    } else if is_task_thread && !thread_id.is_empty() {
-                        let agent =
-                            state::effective_acp_agent_for_thread(snap, &thread_id, runtimes);
-                        let label =
-                            state::format_acp_pill_label(agent.clone(), None, None, None, runtimes);
-                        (
-                            Some(AcpPickerTarget::Conversation {
-                                thread_id: thread_id.clone(),
-                                acp_agent: agent.clone(),
-                                model: None,
-                                reasoning_effort: None,
-                                orchestrator: None,
-                            }),
-                            label,
-                            agent,
-                        )
-                    } else {
-                        (None, String::new(), String::new())
-                    }
-                } else if let Some(b) = &bot {
-                    let agent = state::bot_effective_acp_agent(b, runtimes);
-                    let label = state::bot_acp_pill_label(b, runtimes);
+        let (picker_target, acp_pill_label, acp_agent_id) = {
+            let runtimes = &runtimes;
+            if is_conversation || is_task_thread {
+                if let Some(t) = thread {
+                    let agent = state::thread_effective_acp_agent(t, bot.as_ref(), runtimes);
+                    let model = state::thread_effective_acp_model(t, bot.as_ref());
+                    let reasoning_effort =
+                        state::thread_effective_reasoning_effort(t, bot.as_ref());
+                    let orchestrator = state::thread_effective_orchestrator(t, bot.as_ref());
+                    let label = state::thread_acp_pill_label(t, bot.as_ref(), runtimes);
                     (
-                        Some(AcpPickerTarget::Bot {
-                            bot_id: b.id.clone(),
+                        Some(AcpPickerTarget::Conversation {
+                            host_id: host_id.clone(),
+                            thread_id: t.id.clone(),
                             acp_agent: agent.clone(),
-                            model: b.model.clone(),
-                            reasoning_effort: b.reasoning_effort.clone(),
-                            orchestrator: b.orchestrator.clone(),
+                            model,
+                            reasoning_effort,
+                            orchestrator,
+                        }),
+                        label,
+                        agent,
+                    )
+                } else if is_task_thread && !thread_id.is_empty() {
+                    let agent = state::effective_acp_agent_for_thread(snap, &thread_id, runtimes);
+                    let label =
+                        state::format_acp_pill_label(agent.clone(), None, None, None, runtimes);
+                    (
+                        Some(AcpPickerTarget::Conversation {
+                            host_id: host_id.clone(),
+                            thread_id: thread_id.clone(),
+                            acp_agent: agent.clone(),
+                            model: None,
+                            reasoning_effort: None,
+                            orchestrator: None,
                         }),
                         label,
                         agent,
@@ -262,10 +285,31 @@ fn build_header_model(ui: Ui) -> HeaderModel {
                 } else {
                     (None, String::new(), String::new())
                 }
-            });
+            } else if let Some(b) = &bot {
+                let agent = state::bot_effective_acp_agent(b, runtimes);
+                let label = state::bot_acp_pill_label(b, runtimes);
+                (
+                    Some(AcpPickerTarget::Bot {
+                        host_id: host_id.clone(),
+                        bot_id: b.id.clone(),
+                        acp_agent: agent.clone(),
+                        model: b.model.clone(),
+                        reasoning_effort: b.reasoning_effort.clone(),
+                        orchestrator: b.orchestrator.clone(),
+                    }),
+                    label,
+                    agent,
+                )
+            } else {
+                (None, String::new(), String::new())
+            }
+        };
 
         HeaderModel {
             thread_id,
+            host_id,
+            host_name,
+            host_offline,
             title,
             conv_title,
             has_bot,
@@ -427,6 +471,7 @@ fn acp_runtime_dropdown_pill(
                 .flex_shrink_0(),
         );
 
+    let target_host_refresh = target.host_id().to_owned();
     let target_for_body = target.clone();
 
     nsh_base::popover()
@@ -442,7 +487,7 @@ fn acp_runtime_dropdown_pill(
             if let nsh_base::PopoverEvent::OpenChange(next, _) = e {
                 open.set(*next);
                 if *next {
-                    state::refresh_acp_runtimes(ui);
+                    state::refresh_acp_runtimes_for_host(ui, &target_host_refresh);
                 }
             }
         })
@@ -469,7 +514,7 @@ fn acp_runtime_popover_body(
             let _ = open.try_set(false);
         },
     );
-    let runtimes = ui.chats.acp_runtimes.get();
+    let runtimes = state::acp_runtimes_for_host(ui, target.host_id());
     let rt_state = if runtimes.loaded {
         runtimes
     } else {
@@ -1073,6 +1118,29 @@ fn chrome_title_label(title: String) -> View {
         )
 }
 
+fn chrome_host_badge(host_name: String, host_offline: bool) -> View {
+    let tip = if host_offline {
+        format!("{host_name} (Offline)")
+    } else {
+        host_name.clone()
+    };
+    view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .flex_shrink_0()
+        .tooltip(hint_tooltip(tip).placement(Placement::Bottom))
+        .child(muted("·").text_size(px(12.)).flex_shrink_0())
+        .child(status_dot(if host_offline { MUTED } else { SUCCESS }))
+        .child(
+            muted(host_name)
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .max_w(px(128.))
+                .truncate(),
+        )
+}
+
 fn chrome_quick_git_sync_button(
     ui: Ui,
     checkout: Memo<Option<crate::files::sidebar::WorkbenchCheckoutTarget>>,
@@ -1189,6 +1257,13 @@ fn chrome_quick_git_sync_button(
 
 pub fn chrome_bar(ui: Ui) -> impl IntoElement {
     let header = computed(move || build_header_model(ui));
+    let active_host_state = computed(move || header.with(|h| (h.host_id.clone(), h.host_offline)));
+    effect(move || {
+        let (hid, offline) = active_host_state.get();
+        if !hid.is_empty() && !offline {
+            state::ensure_acp_runtimes_for_host(ui, &hid);
+        }
+    });
     let checkout = computed(move || crate::files::sidebar::resolve_chat_checkout_target(ui));
     let git_status = signal(None::<(String, crate::files::sidebar::WorkbenchGitStatus)>);
     let git_fetch_ticket = signal(0_u64);
@@ -1313,12 +1388,15 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                                     .h(px(14.))
                                     .flex_shrink_0(),
                             )
-                            .child(chrome_title_label(h.title.clone()))
-                            .child(
-                                muted(format!("· {trigger}"))
-                                    .text_size(px(11.5))
-                                    .flex_shrink_0(),
-                            );
+                            .child(chrome_title_label(h.title.clone()));
+                        if let Some(host_name) = h.host_name {
+                            left = left.child(chrome_host_badge(host_name, h.host_offline));
+                        }
+                        left = left.child(
+                            muted(format!("· {trigger}"))
+                                .text_size(px(11.5))
+                                .flex_shrink_0(),
+                        );
                         if let Some(bot_lbl) = h.bound_bot_label {
                             left = left.child(
                                 view().flex_shrink_0().child(status(bot_lbl, Tone::Neutral)),
@@ -1326,6 +1404,9 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                         }
                     } else {
                         left = left.child(chrome_title_label(h.title.clone()));
+                        if let Some(host_name) = h.host_name {
+                            left = left.child(chrome_host_badge(host_name, h.host_offline));
+                        }
                         if let Some(target) = h.picker_target {
                             left = left.child(view().flex_shrink_0().child(
                                 acp_runtime_dropdown_pill(
@@ -1598,13 +1679,22 @@ fn needs_you_strip(ui: Ui) -> impl IntoElement {
                 .find(|t| t.id == thread_id)
                 .is_some_and(|t| t.owner.is_conversation());
             let bot = state::bot_for_thread(snap, &thread_id);
+            let thread_host = bot
+                .as_ref()
+                .map(|b| snap.host_of(&b.id))
+                .unwrap_or_else(|| snap.host_of(&thread_id));
             let is_main = !is_conversation
                 && (state::is_main_thread_id(&thread_id)
                     || bot.as_ref().is_some_and(state::is_main_bot));
             let mut open_actions = Vec::new();
             let mut resolved_actions = Vec::new();
             for act in &snap.pending_actions {
-                if !is_main && act.thread_id != thread_id {
+                let belongs = if is_main {
+                    state::pending_action_host(snap, act) == thread_host
+                } else {
+                    act.thread_id == thread_id
+                };
+                if !belongs {
                     continue;
                 }
                 if state::is_visible_pending_action(snap, act) {
@@ -1910,7 +2000,12 @@ fn message_feed(ui: Ui) -> impl IntoElement {
             .threads
             .with(|m| m.get(&thread_id).cloned().unwrap_or_default());
         let profiles = ui.runtimes.get();
-        let runtimes = ui.chats.acp_runtimes.get();
+        let thread_host = ui.snapshot.with(|snap| {
+            state::bot_for_thread(snap, &thread_id)
+                .map(|b| snap.host_of(&b.id).to_owned())
+                .unwrap_or_else(|| snap.host_of(&thread_id).to_owned())
+        });
+        let runtimes = state::acp_runtimes_for_host(ui, &thread_host);
         let has_acp_runtime = state::has_available_acp_runtime(&runtimes, &profiles);
         let installed_runtime_count = runtimes.installed_count();
         ui.snapshot.with(|snap| {
@@ -1921,7 +2016,12 @@ fn message_feed(ui: Ui) -> impl IntoElement {
             let is_main = !is_conversation
                 && (state::is_main_thread_id(&thread_id)
                     || bot.as_ref().is_some_and(state::is_main_bot));
-            let main_name = state::main_display_name(snap);
+            let main_name = snap
+                .bots
+                .iter()
+                .find(|b| state::is_main_bot(b) && snap.host_of(&b.id) == thread_host)
+                .map(state::bot_display_name)
+                .unwrap_or_else(|| "Bot".to_owned());
             let bot_display_name = if is_conversation {
                 thread
                     .map(|t| t.title.clone())
@@ -1938,7 +2038,7 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                         }
                     })
             };
-            let bot_names: BTreeMap<String, String> = snap
+            let mut bot_names: BTreeMap<String, String> = snap
                 .bots
                 .iter()
                 .map(|b| {
@@ -1948,10 +2048,26 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                     )
                 })
                 .collect();
+            for b in snap
+                .bots
+                .iter()
+                .filter(|b| snap.host_of(&b.id) == thread_host)
+            {
+                bot_names.insert(
+                    state::strip_host_prefix(&b.id).to_owned(),
+                    state::bot_display_name(b),
+                );
+            }
             let pending_actions: Vec<PendingAction> = snap
                 .pending_actions
                 .iter()
-                .filter(|a| is_main || a.thread_id == thread_id)
+                .filter(|a| {
+                    if is_main {
+                        state::pending_action_host(snap, a) == thread_host
+                    } else {
+                        a.thread_id == thread_id
+                    }
+                })
                 .cloned()
                 .collect();
             let bot_enabled = bot.as_ref().is_none_or(|b| b.enabled);
@@ -5157,9 +5273,13 @@ fn composer(ui: Ui) -> impl IntoElement {
         if tid.is_empty() {
             return None;
         }
-        let runtimes = ui.chats.acp_runtimes.get();
+        let host = ui.snapshot.with(|snap| {
+            state::bot_for_thread(snap, &tid)
+                .map(|b| snap.host_of(&b.id).to_owned())
+                .unwrap_or_else(|| snap.host_of(&tid).to_owned())
+        });
+        let runtimes = state::acp_runtimes_for_host(ui, &host);
         ui.snapshot.with(|snap| {
-            let host = snap.host_of(&tid).to_owned();
             let agent = state::effective_acp_agent_for_thread(snap, &tid, &runtimes);
             let scope_key = state::commands_scope_key_for_thread(snap, &tid);
             let project_id = state::thread_scope_project_id(snap, &tid);
@@ -5244,7 +5364,12 @@ fn composer(ui: Ui) -> impl IntoElement {
     let footer_model = computed(move || {
         let thread_id = ui.chats.selected_thread.get();
         let profiles = ui.runtimes.get();
-        let runtimes = ui.chats.acp_runtimes.get();
+        let thread_host = ui.snapshot.with(|snap| {
+            state::bot_for_thread(snap, &thread_id)
+                .map(|b| snap.host_of(&b.id).to_owned())
+                .unwrap_or_else(|| snap.host_of(&thread_id).to_owned())
+        });
+        let runtimes = state::acp_runtimes_for_host(ui, &thread_host);
         let has_acp_runtime = state::has_available_acp_runtime(&runtimes, &profiles);
         let pending_turn = ui.chats.pending_turns.with(|m| m.contains_key(&thread_id));
         let stopping = ui.chats.stopping_threads.with(|s| s.contains(&thread_id));
@@ -5451,12 +5576,6 @@ fn composer(ui: Ui) -> impl IntoElement {
                                         .disabled(move || ui.is_method_pending("bot.update")),
                                     );
                                 }
-                            } else if !fm.has_acp_runtime {
-                                right = right.child(compact_action(
-                                    "Setup ACP",
-                                    Variant::Primary,
-                                    move |_| ui.open_settings_section("agents"),
-                                ));
                             } else if fm.queued_stop {
                                 right = right.child(status("Stop queued", Tone::Attention)).child(
                                     crate::components::composer::desktop_send_button(
@@ -5488,6 +5607,12 @@ fn composer(ui: Ui) -> impl IntoElement {
                                             state::cancel_streaming(ui, tid_cancel.clone());
                                         },
                                     ));
+                            } else if !fm.has_acp_runtime {
+                                right = right.child(compact_action(
+                                    "Setup ACP",
+                                    Variant::Primary,
+                                    move |_| ui.open_settings_section("agents"),
+                                ));
                             } else {
                                 right =
                                     right.child(crate::components::composer::desktop_send_button(
@@ -5511,11 +5636,13 @@ fn composer(ui: Ui) -> impl IntoElement {
 
 pub(super) fn acp_agent_selector_list(
     ui: Ui,
+    host_id: impl Fn() -> String + Copy + 'static,
     selected_id: impl Fn() -> String + Copy + 'static,
     on_select: impl Fn(String) + Copy + 'static,
 ) -> impl IntoElement {
     let runtimes = computed(move || {
-        let st = ui.chats.acp_runtimes.get();
+        let hid = host_id();
+        let st = state::acp_runtimes_for_host(ui, &hid);
         if st.runtimes.is_empty() {
             AcpRuntimesState::fallback_preview().runtimes
         } else {
@@ -5624,6 +5751,7 @@ use state::{
 
 pub(super) fn acp_model_combobox(
     ui: Ui,
+    host_id: impl Fn() -> String + Copy + 'static,
     selected_agent: impl Fn() -> String + Copy + 'static,
     selected_model: impl Fn() -> Option<String> + Copy + 'static,
     on_select_model: impl Fn(Option<String>) + Copy + 'static,
@@ -5632,8 +5760,9 @@ pub(super) fn acp_model_combobox(
     let search_query = signal(String::new());
 
     dynamic(move || {
+        let hid = host_id();
         let agent = selected_agent();
-        let raw_rt = ui.chats.acp_runtimes.get();
+        let raw_rt = state::acp_runtimes_for_host(ui, &hid);
         let rt_state = if raw_rt.loaded || !raw_rt.runtimes.is_empty() {
             raw_rt
         } else {

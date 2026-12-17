@@ -3,11 +3,12 @@ use crate::world::{PRIMARY_CLIENT, SimWorld};
 use anyhow::{Context, Result, ensure};
 use canban_terminal::{AccessoryKey, MobileTerminalSink, mobile_bar::encode_accessory_key};
 use canban_types::{
-    AcpSessionState, ActionCard, ActionCardOption, AppEvent, Bot, ChatContentPart, ChatMessage,
-    ChatMessageStatus, ChatSenderKind, ChatThread, ChatThreadSummary, ExternalChannelMeta,
-    GLOBAL_PROJECT_ID, HostConnectionState, HostSummary, MAIN_BOT_ID, MAIN_THREAD_ID,
-    PendingAction, PendingActionStatus, Project, ResourceRef, RichEmbed, Snapshot, SourceTrust,
-    ThreadOwner, qualify_host_id,
+    AcpSessionState, ActionCard, ActionCardOption, AppEvent, Bot, ChannelAccountStatus,
+    ChannelAccountSummary, ChannelBinding, ChannelBindingKind, ChannelPlatform,
+    ChannelPolicyConfig, ChatContentPart, ChatMessage, ChatMessageStatus, ChatSenderKind,
+    ChatThread, ChatThreadSummary, ExternalChannelMeta, GLOBAL_PROJECT_ID, HostConnectionState,
+    HostSummary, MAIN_BOT_ID, MAIN_THREAD_ID, PendingAction, PendingActionStatus, Project,
+    ResourceRef, RichEmbed, Snapshot, SourceTrust, ThreadOwner, bot_thread_id, qualify_host_id,
 };
 use canban_ui::{
     chats::state::{AcpRuntimesState, ThreadMessagesState},
@@ -515,6 +516,8 @@ pub(super) fn verify(world: &mut SimWorld, card_id: &str, project_id: &str) -> R
         .first()
         .context("simulated snapshot must contain at least one project")?;
     verify_chats_badge_and_machine_hierarchy(now_ms, template_project)?;
+    verify_mobile_multihost_bots_parity(now_ms)?;
+    world.hit("mobile_ui.multihost_bots_parity_verified");
     verify_mobile_chats_hierarchy_layout(now_ms, template_project)?;
     verify_mobile_new_conversation_flow(now_ms, &frames[0])?;
     verify_mobile_create_card_flow(now_ms, &frames[0])?;
@@ -1492,6 +1495,32 @@ fn verify_chats_badge_and_machine_hierarchy(now_ms: u64, template_project: &Proj
         canban_ui::chats::needs_you_count(&snap)
     );
 
+    // Once `remote-a`'s main bot IS present in `snap.bots`, its unread messages and open action
+    // are included in multi-host totals without double-counting.
+    let mut with_remote_bot = snap.clone();
+    let mut remote_main_bot = Bot::default_main(now_ms, "codex");
+    remote_main_bot.id = qualify_host_id("remote-a", MAIN_BOT_ID);
+    with_remote_bot
+        .entity_hosts
+        .insert(remote_main_bot.id.clone(), "remote-a".to_owned());
+    with_remote_bot.bots.push(remote_main_bot);
+    let mut remote_act = make_action("act-remote-main", &remote_main_tid);
+    remote_act.host_id = "remote-a".to_owned();
+    with_remote_bot
+        .entity_hosts
+        .insert(remote_act.id.clone(), "remote-a".to_owned());
+    with_remote_bot.pending_actions.push(remote_act);
+    ensure!(
+        canban_ui::chats::state::visible_chats_unread_count_all_hosts(&with_remote_bot) == 17,
+        "multi-host unread count must include active remote bot (8+9=17, got {})",
+        canban_ui::chats::state::visible_chats_unread_count_all_hosts(&with_remote_bot)
+    );
+    ensure!(
+        canban_ui::chats::state::needs_you_count_all_hosts(&with_remote_bot) == 4,
+        "multi-host needs_you count must include open remote bot action (3+1=4, got {})",
+        canban_ui::chats::state::needs_you_count_all_hosts(&with_remote_bot)
+    );
+
     // 2. 2-level Machine -> Projects hierarchy grouping: local first, then remote alphabetically.
     let make_host = |id: &str, name: &str, is_local: bool, conn: HostConnectionState| HostSummary {
         id: id.to_owned(),
@@ -1675,6 +1704,424 @@ fn verify_chats_badge_and_machine_hierarchy(now_ms: u64, template_project: &Proj
         "group_chat_machines must omit machines with neither General nor Project matches, got {:?}",
         search_filtered
     );
+
+    Ok(())
+}
+
+/// Verifies Option A Mobile `build_bots_list` parity against `collect_multihost_bots`:
+/// single-host vs multi-host folding, promotion triggers, strict per-host badge/group/action
+/// isolation, offline cached bots, search surfacing collapsed bots, and mounted Mobile Chats UI.
+fn verify_mobile_multihost_bots_parity(now_ms: u64) -> Result<()> {
+    let connected = || HostConnectionState::Connected {
+        rtt_ms: 14,
+        api_version: 1,
+        version: String::new(),
+        platform: String::new(),
+    };
+    let make_host = |id: &str, name: &str, is_local: bool, conn: HostConnectionState| HostSummary {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        is_local,
+        transport_label: if is_local { "local" } else { "relay" }.to_owned(),
+        endpoint_label: String::new(),
+        ssh_target: None,
+        server_id: None,
+        server_pubkey_fingerprint: None,
+        connection: conn,
+        active_agents: 0,
+        max_agents: 2,
+        project_count: 0,
+        reconnect_count: 0,
+        last_synced_at: Some(now_ms),
+        pending_mutations: 0,
+        sync_conflicts: 0,
+        next_retry_at: None,
+    };
+    let make_bot_thread =
+        |id: &str, bot_id: &str, last_message_at: u64, unread: u64| ChatThreadSummary {
+            id: id.to_owned(),
+            owner: ThreadOwner::Bot {
+                bot_id: bot_id.to_owned(),
+            },
+            scope_id: None,
+            bot_id: Some(bot_id.to_owned()),
+            title: bot_id.to_owned(),
+            acp_agent: None,
+            acp_model: None,
+            reasoning_effort: None,
+            orchestrator: None,
+            pinned: false,
+            last_message_at,
+            last_sequence: unread,
+            last_read_sequence: 0,
+            unread_count: unread,
+            has_unread_error: false,
+            last_error: None,
+            last_preview: None,
+            active_acp_state: None,
+            active_orchestration: None,
+            archived: false,
+            external_channel: None,
+            created_at: now_ms,
+        };
+
+    let mut runtimes = AcpRuntimesState::fallback_preview();
+    runtimes.loaded = true;
+
+    // 1. Single-host parity: `is_multi_host == false`, all bots in `primary`, zero `other_host_bots`.
+    let local_host = make_host("local", "This Mac", true, connected());
+    let mut single_custom = Bot::default_main(now_ms, "codex");
+    single_custom.id = "bot-mobile-local-custom".to_owned();
+    single_custom.slug = "mobile-local-custom".to_owned();
+    single_custom.name = "Local Specialist".to_owned();
+    single_custom.builtin = false;
+    let mut single_snap = Snapshot {
+        bots: vec![Bot::default_main(now_ms, "agy"), single_custom],
+        ..Default::default()
+    };
+    single_snap
+        .host_summaries
+        .insert("local".to_owned(), local_host.clone());
+    let single_list = mobile::chats::build_bots_list(
+        &single_snap,
+        std::slice::from_ref(&local_host),
+        &runtimes,
+        "",
+        "",
+    );
+    ensure!(
+        !single_list.is_multi_host
+            && single_list.primary.len() == 2
+            && single_list.other_host_bots.is_empty()
+            && single_list.primary[0].is_main
+            && single_list.primary[1].bot_id == "bot-mobile-local-custom",
+        "single-host build_bots_list mismatch: {single_list:?}"
+    );
+
+    // 2. Multi-host fixture: `local` ("This Mac") + online `remote-a` ("devpc") + offline `remote-b` ("gpu-box").
+    let hosts = vec![
+        make_host(
+            "remote-b",
+            "gpu-box",
+            false,
+            HostConnectionState::Offline {
+                error: "unreachable".to_owned(),
+                cached_at: Some(now_ms),
+            },
+        ),
+        local_host,
+        make_host("remote-a", "devpc", false, connected()),
+    ];
+    let ra_main_id = qualify_host_id("remote-a", MAIN_BOT_ID);
+    let rb_main_id = qualify_host_id("remote-b", MAIN_BOT_ID);
+    let ra_main_tid = qualify_host_id("remote-a", MAIN_THREAD_ID);
+    let rb_main_tid = qualify_host_id("remote-b", MAIN_THREAD_ID);
+
+    let mut ra_main = Bot::default_main(now_ms, "codex");
+    ra_main.id = ra_main_id.clone();
+    ra_main.name = "Mentat".to_owned();
+
+    let mut rb_main = Bot::default_main(now_ms, "pi");
+    rb_main.id = rb_main_id.clone();
+    rb_main.name = "Chief".to_owned();
+
+    let mut ra_custom = Bot::default_main(now_ms, "codex");
+    ra_custom.id = "bot-mobile-ra-spec".to_owned();
+    ra_custom.slug = "mobile-ra-spec".to_owned();
+    ra_custom.name = "Remote Reviewer".to_owned();
+    ra_custom.builtin = false;
+    let ra_custom_tid = bot_thread_id(&ra_custom.id);
+
+    let mut snap = Snapshot {
+        bots: vec![
+            Bot::default_main(now_ms, "agy"),
+            ra_main,
+            rb_main,
+            ra_custom.clone(),
+        ],
+        chat_threads: vec![
+            make_bot_thread(MAIN_THREAD_ID, MAIN_BOT_ID, 0, 0),
+            make_bot_thread(&ra_main_tid, &ra_main_id, 0, 0),
+            make_bot_thread(&rb_main_tid, &rb_main_id, 0, 0),
+            make_bot_thread(&ra_custom_tid, &ra_custom.id, now_ms, 0),
+        ],
+        ..Default::default()
+    };
+    for h in &hosts {
+        snap.host_summaries.insert(h.id.clone(), h.clone());
+    }
+    snap.entity_hosts
+        .insert(MAIN_BOT_ID.to_owned(), "local".to_owned());
+    snap.entity_hosts
+        .insert(MAIN_THREAD_ID.to_owned(), "local".to_owned());
+    snap.entity_hosts
+        .insert(ra_main_id.clone(), "remote-a".to_owned());
+    snap.entity_hosts
+        .insert(ra_main_tid.clone(), "remote-a".to_owned());
+    snap.entity_hosts
+        .insert(rb_main_id.clone(), "remote-b".to_owned());
+    snap.entity_hosts
+        .insert(rb_main_tid.clone(), "remote-b".to_owned());
+    snap.entity_hosts
+        .insert(ra_custom.id.clone(), "remote-a".to_owned());
+    snap.entity_hosts
+        .insert(ra_custom_tid.clone(), "remote-a".to_owned());
+
+    // Exact parity between `build_bots_list` and shared `collect_multihost_bots`.
+    let shared = canban_ui::chats::state::collect_multihost_bots(&snap, &hosts, "");
+    let mobile_list = mobile::chats::build_bots_list(&snap, &hosts, &runtimes, "", "");
+    let shared_prim: Vec<&str> = shared.primary.iter().map(|b| b.bot_id.as_str()).collect();
+    let mobile_prim: Vec<&str> = mobile_list
+        .primary
+        .iter()
+        .map(|b| b.bot_id.as_str())
+        .collect();
+    let shared_other: Vec<&str> = shared
+        .other_host_bots
+        .iter()
+        .map(|b| b.bot_id.as_str())
+        .collect();
+    let mobile_other: Vec<&str> = mobile_list
+        .other_host_bots
+        .iter()
+        .map(|b| b.bot_id.as_str())
+        .collect();
+    ensure!(
+        mobile_list.is_multi_host == shared.is_multi_host
+            && mobile_prim == shared_prim
+            && mobile_other == shared_other
+            && mobile_prim == vec![MAIN_BOT_ID, "bot-mobile-ra-spec"]
+            && mobile_other == vec![ra_main_id.as_str(), rb_main_id.as_str()],
+        "mobile build_bots_list diverged from collect_multihost_bots: mobile=({mobile_prim:?}, {mobile_other:?}) shared=({shared_prim:?}, {shared_other:?})"
+    );
+    ensure!(
+        !mobile_list.other_host_bots[0].host_offline
+            && mobile_list.other_host_bots[1].host_offline
+            && mobile_list.other_host_bots[1].host_name == "gpu-box",
+        "offline host flag mismatch in mobile other_host_bots: {:?}",
+        mobile_list.other_host_bots
+    );
+
+    // 3. Search surfaces matching collapsed idle remote Main bot directly into `primary`.
+    let searched = mobile::chats::build_bots_list(&snap, &hosts, &runtimes, "", "gpu-box");
+    ensure!(
+        searched.primary.len() == 1
+            && searched.primary[0].bot_id == rb_main_id
+            && searched.primary[0].host_offline
+            && searched.other_host_bots.is_empty(),
+        "searching 'gpu-box' must surface collapsed idle remote-b main bot in primary: {searched:?}"
+    );
+
+    // 4. Promotion + strict per-host isolation of badges, nested groups, and pending actions.
+    let mut active_snap = snap.clone();
+    let ra_acc = ChannelAccountSummary {
+        id: "acc-mob-ra".to_owned(),
+        platform: ChannelPlatform::Telegram,
+        name: "DevPC TG".to_owned(),
+        bot_username: Some("devpc_bot".to_owned()),
+        bot_user_id: None,
+        token_hint: None,
+        app_id: None,
+        app_token_hint: None,
+        app_secret_hint: None,
+        default_bot_id: MAIN_BOT_ID.to_owned(),
+        policy: ChannelPolicyConfig::default(),
+        status: ChannelAccountStatus::Connected,
+        last_error: None,
+        enabled: true,
+        created_at: now_ms,
+        updated_at: now_ms,
+    };
+    let ra_bind = ChannelBinding {
+        id: "bind-mob-ra".to_owned(),
+        account_id: ra_acc.id.clone(),
+        bot_id: MAIN_BOT_ID.to_owned(),
+        kind: ChannelBindingKind::Group,
+        chat_id: Some("-9001".to_owned()),
+        topic_id: None,
+        chat_title: Some("DevPC Ops Group".to_owned()),
+        policy_override: None,
+        enabled: true,
+        created_at: now_ms,
+        updated_at: now_ms,
+    };
+    let mut ra_ext = make_bot_thread("thread:channel:tg-mob-ra", MAIN_BOT_ID, now_ms, 2);
+    ra_ext.owner = ThreadOwner::Resource(ResourceRef::new(
+        "channel",
+        "thread:channel:tg-mob-ra".to_owned(),
+        None,
+    ));
+    ra_ext.external_channel = Some(ExternalChannelMeta {
+        platform: "telegram".to_owned(),
+        account_handle: Some("@devpc_bot".to_owned()),
+        chat_title: Some("DevPC Ops Group".to_owned()),
+        trigger_mode: "mention".to_owned(),
+        bound_bot_id: MAIN_BOT_ID.to_owned(),
+    });
+    let ra_act = PendingAction {
+        id: "act-mob-ra".to_owned(),
+        host_id: "remote-a".to_owned(),
+        kind: "bot_ask".to_owned(),
+        status: PendingActionStatus::Open,
+        thread_id: ra_main_tid.clone(),
+        message_id: None,
+        bot_id: Some(ra_main_id.clone()),
+        scope_id: None,
+        resource_ref: None,
+        acp_session_id: None,
+        source_trust: SourceTrust::default(),
+        title: "Remote A Approval".to_owned(),
+        payload: Value::Null,
+        expires_at: None,
+        created_at: now_ms,
+        resolved_at: None,
+        resolved_by: None,
+        resolution_request_key: None,
+        resolution: None,
+        host_offline: false,
+    };
+    active_snap
+        .entity_hosts
+        .insert(ra_acc.id.clone(), "remote-a".to_owned());
+    active_snap
+        .entity_hosts
+        .insert(ra_bind.id.clone(), "remote-a".to_owned());
+    active_snap
+        .entity_hosts
+        .insert(ra_ext.id.clone(), "remote-a".to_owned());
+    active_snap
+        .entity_hosts
+        .insert(ra_act.id.clone(), "remote-a".to_owned());
+    active_snap.channel_accounts.push(ra_acc);
+    active_snap.channel_bindings.push(ra_bind);
+    active_snap.chat_threads.push(ra_ext);
+    active_snap.pending_actions.push(ra_act);
+
+    let active_list = mobile::chats::build_bots_list(&active_snap, &hosts, &runtimes, "", "");
+    let local_row = active_list
+        .primary
+        .iter()
+        .find(|r| r.host_id == "local" && r.is_main)
+        .context("local main row missing")?;
+    let ra_row = active_list
+        .primary
+        .iter()
+        .find(|r| r.host_id == "remote-a" && r.is_main)
+        .context("promoted remote-a main row missing")?;
+    ensure!(
+        local_row.badges.is_empty()
+            && local_row.nested_threads.is_empty()
+            && local_row.needs_you == 0,
+        "remote-a channel/group/action leaked onto local main bot row: {local_row:?}"
+    );
+    ensure!(
+        ra_row.badges.len() == 1
+            && ra_row.badges[0].platform == ChannelPlatform::Telegram
+            && ra_row.nested_threads.len() == 1
+            && ra_row.nested_threads[0].title == "DevPC Ops Group"
+            && ra_row.needs_you == 1,
+        "remote-a main bot row missing its host-scoped badge/group/action: {ra_row:?}"
+    );
+    ensure!(
+        active_list.other_host_bots.len() == 1
+            && active_list.other_host_bots[0].bot_id == rb_main_id,
+        "only idle remote-b main bot should remain collapsed: {:?}",
+        active_list.other_host_bots
+    );
+
+    // 5. Mounted Mobile Chats UI verification: renders primary remote custom bot with host suffix,
+    //    collapsible `▸ 1 other host bot` toggle, expands on tap, and has zero horizontal overflow.
+    let viewport_w = 390.0_f32;
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(viewport_w), px(844.)));
+    core.set_components(nsh_base::registry());
+    let snap_val = json!(active_snap);
+    core.mount_root(&Root::new::<MobileChatsListProbe>(move || {
+        MobileChatsListProbeProps {
+            snapshot: snap_val.clone().into(),
+            now_ms: now_ms.into(),
+            search_query: String::new().into(),
+        }
+    }));
+    let mut mounted = Mounted::default();
+    mounted.pump(&mut core, &clock);
+
+    ensure!(
+        mounted.contains_text("Remote Reviewer")
+            && mounted.contains_text("DevPC Ops Group")
+            && mounted.has_text("▸ 1 other host bot"),
+        "mounted Mobile Chats missing expected Option A bot rows or collapsed toggle: {:?}",
+        mounted.all_texts()
+    );
+    mounted.press(&mut core, &clock, "1 other host bot")?;
+    ensure!(
+        mounted.has_text("▾ 1 other host bot") && mounted.contains_text("gpu-box"),
+        "tapping '1 other host bot' must expand and reveal collapsed gpu-box bot: {:?}",
+        mounted.all_texts()
+    );
+    for (&id, text_val) in &mounted.texts {
+        if let Some((x, _y, w, h)) = mounted.abs_rect(id)
+            && w > 0.0
+            && h > 0.0
+        {
+            ensure!(
+                x >= -0.5 && x + w <= viewport_w + 0.5,
+                "Mobile Chats multi-host bot text '{text_val}' overflowed 390px viewport: ({x}, {_y}, {w}, {h})"
+            );
+        }
+    }
+
+    // 6. Long-hostname + long-bot-name 390px mobile overflow check (Red-Team MINOR #1).
+    let mut long_host_snap = active_snap;
+    let long_host_name = "very-long-production-workstation-hostname-01.tailnet.ts.net";
+    long_host_snap.host_summaries.insert(
+        "remote-long".to_owned(),
+        make_host("remote-long", long_host_name, false, connected()),
+    );
+    let mut long_bot = Bot::default_main(now_ms, "codex");
+    long_bot.id = "bot-mobile-long-host".to_owned();
+    long_bot.slug = "mobile-long-host".to_owned();
+    long_bot.name = "Very Long Named Remote Specialist Bot".to_owned();
+    long_bot.builtin = false;
+    let long_bot_tid = bot_thread_id(&long_bot.id);
+    long_host_snap
+        .entity_hosts
+        .insert(long_bot.id.clone(), "remote-long".to_owned());
+    long_host_snap
+        .entity_hosts
+        .insert(long_bot_tid.clone(), "remote-long".to_owned());
+    long_host_snap.bots.push(long_bot.clone());
+    long_host_snap
+        .chat_threads
+        .push(make_bot_thread(&long_bot_tid, &long_bot.id, now_ms, 0));
+    let mut core_long = Core::new(ApproxTextEngine, size(px(viewport_w), px(844.)));
+    core_long.set_components(nsh_base::registry());
+    let long_snap_val = json!(long_host_snap);
+    core_long.mount_root(&Root::new::<MobileChatsListProbe>(move || {
+        MobileChatsListProbeProps {
+            snapshot: long_snap_val.clone().into(),
+            now_ms: now_ms.into(),
+            search_query: String::new().into(),
+        }
+    }));
+    let mut mounted_long = Mounted::default();
+    mounted_long.pump(&mut core_long, &clock);
+    ensure!(
+        mounted_long.contains_text("Very Long Named Remote Specialist Bot"),
+        "mounted long-hostname Mobile Chats missing remote specialist bot"
+    );
+    for (&id, text_val) in &mounted_long.texts {
+        if let Some((x, _y, w, h)) = mounted_long.abs_rect(id)
+            && w > 0.0
+            && h > 0.0
+        {
+            ensure!(
+                x >= -0.5 && x + w <= viewport_w + 0.5,
+                "Mobile Chats long-hostname text '{text_val}' overflowed 390px viewport: ({x}, {_y}, {w}, {h})"
+            );
+        }
+    }
 
     Ok(())
 }
@@ -2144,6 +2591,7 @@ struct PendingRpcCall {
 #[derive(Default)]
 struct NewConvDriverInner {
     requests: VecDeque<PendingRpcCall>,
+    acp_runtime_hosts: Vec<String>,
     tab: MobileTab,
     stack: Vec<MobileRoute>,
     tab_stacks: [Vec<MobileRoute>; 3],
@@ -2212,15 +2660,24 @@ fn MobileNewConvProbe(props: MobileNewConvProbeProps) -> impl IntoElement {
         canban_types::deterministic_id_gen(42),
         move |method, params, _project| {
             let (tx, rx) = oneshot::channel();
-            rpc_driver
-                .lock()
-                .unwrap()
-                .requests
-                .push_back(PendingRpcCall {
-                    method: method.to_owned(),
-                    params,
-                    response: tx,
-                });
+            if method == "acp.runtimes.list" {
+                let host = params["host_id"].as_str().unwrap_or("").to_owned();
+                rpc_driver.lock().unwrap().acp_runtime_hosts.push(host);
+                let _ = tx.send(Ok(json!({
+                    "default_acp_agent": "agy",
+                    "runtimes": [],
+                })));
+            } else {
+                rpc_driver
+                    .lock()
+                    .unwrap()
+                    .requests
+                    .push_back(PendingRpcCall {
+                        method: method.to_owned(),
+                        params,
+                        response: tx,
+                    });
+            }
             async move { rx.await? }
         },
     );
@@ -2590,6 +3047,16 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
     ensure!(
         mounted.text_node("General · Remote Box").is_some(),
         "remote General chat detail header must show 'General · Remote Box'"
+    );
+    ensure!(
+        driver
+            .inner
+            .lock()
+            .unwrap()
+            .acp_runtime_hosts
+            .iter()
+            .any(|h| h == "z-empty-remote"),
+        "opening remote General chat must trigger host-scoped acp.runtimes.list for 'z-empty-remote'"
     );
     mounted.press(&mut core, &clock, NEW_CONV_POP)?;
 
@@ -4014,6 +4481,17 @@ fn verify_mobile_web_layout_and_safe_areas(
                 "acp.commands.list" => {
                     let _ = tx.send(Ok(json!({ "commands": [] })));
                 }
+                "acp.runtimes.list" => {
+                    let _ = tx.send(Ok(json!({
+                        "default_acp_agent": "agy",
+                        "runtimes": [{
+                            "id": "agy",
+                            "name": "Antigravity (agy)",
+                            "installed": true,
+                            "capabilities": { "models": [] }
+                        }],
+                    })));
+                }
                 "chat.mark_read" => {
                     let _ = tx.send(Ok(json!({ "ok": true })));
                 }
@@ -4323,6 +4801,16 @@ fn verify_mobile_web_layout_and_safe_areas(
                 if method == "chat.messages.list" {
                     let _ = tx.send(Err(anyhow::anyhow!("transient gateway drop")));
                     failed_initial = true;
+                } else if method == "acp.runtimes.list" {
+                    let _ = tx.send(Ok(json!({
+                        "default_acp_agent": "agy",
+                        "runtimes": [{
+                            "id": "agy",
+                            "name": "Antigravity (agy)",
+                            "installed": true,
+                            "capabilities": { "models": [] }
+                        }],
+                    })));
                 } else {
                     let _ = tx.send(Ok(json!({ "commands": [] })));
                 }
@@ -4367,6 +4855,16 @@ fn verify_mobile_web_layout_and_safe_areas(
                 if method == "chat.messages.list" {
                     let _ = tx.send(Ok(json!({ "messages": [recovered_msg.clone()] })));
                     retried_list = true;
+                } else if method == "acp.runtimes.list" {
+                    let _ = tx.send(Ok(json!({
+                        "default_acp_agent": "agy",
+                        "runtimes": [{
+                            "id": "agy",
+                            "name": "Antigravity (agy)",
+                            "installed": true,
+                            "capabilities": { "models": [] }
+                        }],
+                    })));
                 } else {
                     let _ = tx.send(Ok(json!({ "ok": true })));
                 }
@@ -4399,6 +4897,16 @@ fn verify_mobile_web_layout_and_safe_areas(
                 if method == "chat.messages.list" {
                     let _ = tx.send(Err(anyhow::anyhow!("transient cached refresh drop")));
                     retried_cached_list = true;
+                } else if method == "acp.runtimes.list" {
+                    let _ = tx.send(Ok(json!({
+                        "default_acp_agent": "agy",
+                        "runtimes": [{
+                            "id": "agy",
+                            "name": "Antigravity (agy)",
+                            "installed": true,
+                            "capabilities": { "models": [] }
+                        }],
+                    })));
                 } else {
                     let _ = tx.send(Ok(json!({ "ok": true })));
                 }

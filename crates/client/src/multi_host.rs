@@ -3499,8 +3499,10 @@ impl MultiHostClient {
                 | "viewer.presence"
                 | "chat.messages.list"
                 | "chat.threads.list"
+                | "acp.runtimes.list"
                 | "acp.commands.list"
                 | "bot.commands.list"
+                | "bot.memory.get"
                 | "agent.runs.list"
                 | "agent.run.transcript"
                 | "swarm.get"
@@ -3640,6 +3642,74 @@ impl MultiHostClient {
             }
             self.wake_host(host_id);
         } else {
+            if method == "bot.create" {
+                let mut qualified_bot_id: Option<(String, String)> = None;
+                if let Some(id) = res["bot"]["id"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                {
+                    let existing_other = {
+                        let eh = self.entity_hosts.read().unwrap();
+                        eh.get(&id).is_some_and(|owner| owner != host_id)
+                    };
+                    let tracked_id = if existing_other {
+                        let q = canban_types::qualify_host_id(host_id, &id);
+                        res["bot"]["id"] = json!(q);
+                        qualified_bot_id = Some((id, q.clone()));
+                        q
+                    } else {
+                        id
+                    };
+                    self.acknowledged_owners
+                        .lock()
+                        .unwrap()
+                        .insert(tracked_id.clone(), host_id.to_owned());
+                    self.entity_hosts
+                        .write()
+                        .unwrap()
+                        .insert(tracked_id, host_id.to_owned());
+                }
+                if let Some((orig_bid, qual_bid)) = qualified_bot_id
+                    && let Some(thread_obj) = res.get_mut("thread").and_then(Value::as_object_mut)
+                {
+                    if thread_obj.get("bot_id").and_then(Value::as_str) == Some(orig_bid.as_str()) {
+                        thread_obj.insert("bot_id".to_owned(), json!(&qual_bid));
+                    }
+                    if let Some(owner_obj) =
+                        thread_obj.get_mut("owner").and_then(Value::as_object_mut)
+                        && owner_obj.get("bot_id").and_then(Value::as_str)
+                            == Some(orig_bid.as_str())
+                    {
+                        owner_obj.insert("bot_id".to_owned(), json!(&qual_bid));
+                    }
+                }
+                if let Some(id) = res["thread"]["id"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                {
+                    let existing_other = {
+                        let eh = self.entity_hosts.read().unwrap();
+                        eh.get(&id).is_some_and(|owner| owner != host_id)
+                    };
+                    let tracked_id = if existing_other {
+                        let q = canban_types::qualify_host_id(host_id, &id);
+                        res["thread"]["id"] = json!(q);
+                        q
+                    } else {
+                        id
+                    };
+                    self.acknowledged_owners
+                        .lock()
+                        .unwrap()
+                        .insert(tracked_id.clone(), host_id.to_owned());
+                    self.entity_hosts
+                        .write()
+                        .unwrap()
+                        .insert(tracked_id, host_id.to_owned());
+                }
+            }
             self.qualify_remote_response(host_id, res);
             if let Some(client) = client_opt {
                 let _ = self

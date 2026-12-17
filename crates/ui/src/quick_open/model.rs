@@ -92,28 +92,15 @@ pub fn candidates_with_tags(s: &Snapshot, local_tags: &BTreeSet<String>) -> Vec<
             tags: Vec::new(),
         });
     }
-    let operating_host = crate::chats::state::operating_host_id_from_snapshot(s);
+    let is_multi_host = has_remote || crate::chats::state::is_multi_host_workspace(s, &[]);
     for bot in s.bots.iter() {
         let is_main = crate::chats::state::is_main_bot(bot);
         let hid = s.host_of(&bot.id);
-        if is_main && hid != operating_host {
-            continue;
-        }
-        let thread_id = s
-            .chat_threads
-            .iter()
-            .find(|t| {
-                t.bot_id.as_deref() == Some(bot.id.as_str())
-                    || (is_main
-                        && s.host_of(&t.id) == operating_host
-                        && crate::chats::state::is_main_thread_id(&t.id))
-            })
-            .map(|t| t.id.clone())
-            .unwrap_or_else(|| crate::chats::state::fallback_bot_thread_id(&bot.id));
+        let thread_id = crate::chats::state::find_bot_primary_thread_id(s, bot);
         let title = crate::chats::state::bot_display_name(bot);
         let handle = format!("@{}", bot.slug);
         let host_label = s.host_display_name(hid);
-        let host_suffix = if has_remote && !is_main {
+        let host_suffix = if is_multi_host {
             if s.is_host_offline(hid) {
                 format!(" · {host_label} (offline)")
             } else {
@@ -124,9 +111,9 @@ pub fn candidates_with_tags(s: &Snapshot, local_tags: &BTreeSet<String>) -> Vec<
         };
         let detail = if is_main {
             if bot.slug.is_empty() {
-                "Bot · Main".to_owned()
+                format!("Bot · Main{host_suffix}")
             } else {
-                format!("Bot · Main · {handle}")
+                format!("Bot · Main{host_suffix} · {handle}")
             }
         } else if bot.slug.is_empty() {
             format!("Bot{host_suffix}")

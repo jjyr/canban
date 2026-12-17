@@ -7,15 +7,12 @@
 //!   and `Machine -> General [+] + Projects [▦] [⑂] [+]` + nested conversations
 //! - Footer (36pt): `Schedules (N)` + `Archive` + `Insights` + `Updates` + `Settings`
 
-use crate::chats::state::{self, MachineChatGroup};
+use crate::chats::state::{self, AcpRuntimesState, MachineChatGroup, ProjectedBot};
 use crate::presenter::*;
-use canban_types::{
-    AcpSessionState, ChannelAccountStatus, ChannelPlatform, HostConnectionState, MAIN_THREAD_ID,
-    bot_thread_id,
-};
+use canban_types::{AcpSessionState, ChannelAccountStatus, ChannelPlatform, HostConnectionState};
 use canban_ui_kit::{tokens::*, *};
 use nsh_core::prelude::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const WORKSPACE_SIDEBAR_WIDTH: f32 = 240.;
 
@@ -84,10 +81,12 @@ pub fn resolve_thread_indicator(
             .acp_sessions
             .iter()
             .any(|s| s.thread_id == thread_id && s.state == AcpSessionState::WaitingPermission);
+    let thread_host = snap.host_of(thread_id);
     let open_action = snap.pending_actions.iter().find(|a| {
         a.status.is_open()
             && (a.thread_id == thread_id
                 || (include_global_actions
+                    && state::pending_action_host(snap, a) == thread_host
                     && (a.kind == "channel_pairing"
                         || a.thread_id.trim().is_empty()
                         || state::is_main_thread_id(&a.thread_id))))
@@ -131,6 +130,77 @@ pub fn resolve_thread_indicator(
     }
 
     // 5. Idle / Read.
+    ThreadIndicator::Idle
+}
+
+/// Host-scoped single-slot status indicator resolver for Bot rows (`primary` and `other_host_bots`).
+/// Strictly scopes `pending_actions` via `state::pending_action_matches_bot` so approvals/pairings
+/// on one host never bleed onto another host's `main` bot.
+pub fn resolve_bot_thread_indicator(
+    snap: &canban_types::Snapshot,
+    thread: Option<&canban_types::ChatThreadSummary>,
+    host_id: &str,
+    bare_bot_id: &str,
+    thread_id: &str,
+    is_main: bool,
+) -> ThreadIndicator {
+    if let Some(t) = thread
+        && t.has_unread_error
+    {
+        let tooltip = t
+            .last_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| "Turn failed".to_owned());
+        return ThreadIndicator::Failed { tooltip };
+    }
+
+    let orch_waiting_permission = thread
+        .and_then(|t| t.active_orchestration.as_ref())
+        .is_some_and(|b| b.waiting_permission_count > 0);
+    let waiting_permission = orch_waiting_permission
+        || thread.and_then(|t| t.active_acp_state) == Some(AcpSessionState::WaitingPermission)
+        || snap
+            .acp_sessions
+            .iter()
+            .any(|s| s.thread_id == thread_id && s.state == AcpSessionState::WaitingPermission);
+    let open_action = snap.pending_actions.iter().find(|a| {
+        state::pending_action_matches_bot(snap, a, host_id, bare_bot_id, thread_id, is_main)
+    });
+    if waiting_permission || open_action.is_some() {
+        let tooltip = open_action
+            .map(|a| a.title.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| "Approval required".to_owned());
+        return ThreadIndicator::Permission { tooltip };
+    }
+
+    let orch_active = thread
+        .and_then(|t| t.active_orchestration.as_ref())
+        .is_some_and(|b| b.active_subagents > 0 || b.swarm_working > 0);
+    let thinking = orch_active
+        || matches!(
+            thread.and_then(|t| t.active_acp_state),
+            Some(AcpSessionState::Starting | AcpSessionState::Running)
+        )
+        || snap.acp_sessions.iter().any(|s| {
+            s.thread_id == thread_id
+                && matches!(
+                    s.state,
+                    AcpSessionState::Starting | AcpSessionState::Running
+                )
+        });
+    if thinking {
+        return ThreadIndicator::Thinking;
+    }
+
+    if thread.is_some_and(|t| t.unread_count > 0) {
+        return ThreadIndicator::Replied;
+    }
+
     ThreadIndicator::Idle
 }
 
@@ -248,9 +318,14 @@ struct BotRow {
     bot_id: String,
     thread_id: String,
     display_name: String,
+    host_id: String,
+    host_name: String,
+    host_offline: bool,
+    is_multi_host: bool,
     acp_agent: String,
     is_main: bool,
     enabled: bool,
+    selected: bool,
     indicator: ThreadIndicator,
     orchestration_counter: Option<String>,
     platforms: Vec<PlatformBadge>,
@@ -298,7 +373,9 @@ struct ProjectRow {
 
 #[derive(Clone, PartialEq, Eq)]
 struct WorkspaceSidebarModel {
+    is_multi_host: bool,
     bots: Vec<BotRow>,
+    other_host_bots: Vec<BotRow>,
     machines: Vec<MachineChatGroup<GeneralRow, ProjectRow>>,
     active_page: String,
     active_project: String,
@@ -314,6 +391,36 @@ fn platform_icon_color(st: ChannelAccountStatus) -> ThemeColor {
     }
 }
 
+fn build_external_group_row(
+    snap: &canban_types::Snapshot,
+    t: &canban_types::ChatThreadSummary,
+) -> ExternalGroupRow {
+    let title = t
+        .external_channel
+        .as_ref()
+        .and_then(|ext| ext.chat_title.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if t.title.trim().is_empty() {
+                "External chat".to_owned()
+            } else {
+                t.title.clone()
+            }
+        });
+    let indicator = resolve_thread_indicator(snap, Some(t), &t.id, false, false, None);
+    let orchestration_counter = crate::chats::orchestration::format_thread_orchestration_counter(
+        t.active_orchestration.as_ref(),
+    );
+    ExternalGroupRow {
+        thread_id: t.id.clone(),
+        title,
+        indicator,
+        orchestration_counter,
+    }
+}
+
 fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
     let pane = ui.focused_pane();
     let active_page = pane.page.get();
@@ -321,6 +428,8 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
     let selected_thread = pane.chats.selected_thread.get();
     let hosts = ui.hosts.get();
     let runtimes = ui.chats.acp_runtimes.get();
+    let runtimes_by_host = ui.chats.acp_runtimes_by_host.get();
+    let empty_runtimes = AcpRuntimesState::default();
     let creating_scopes = state::creating_conversation_scopes(ui);
     let st_review = pane.review_state;
     let _draft_rev = st_review.draft_store_revision.get();
@@ -328,110 +437,48 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
     let active_draft_len = st_review.pending_comments.with(Vec::len);
 
     ui.snapshot.with(|snap| {
-        let operating_host = state::operating_host_id(&hosts, snap);
+        let on_chats = active_page == "chats";
+        let projection = state::collect_multihost_bots(snap, &hosts, &selected_thread);
+        let is_multi_host = projection.is_multi_host;
+        let operating_host = projection.operating_host.clone();
 
-        // Group external channel threads (`external_channel.is_some()`) by bound bot_id.
-        let mut ext_groups_by_bot: BTreeMap<String, Vec<ExternalGroupRow>> = BTreeMap::new();
-        for t in &snap.chat_threads {
-            if t.archived {
-                continue;
-            }
-            let Some(ext) = t.external_channel.as_ref() else {
-                continue;
-            };
-            let title = ext
-                .chat_title
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    if t.title.trim().is_empty() {
-                        "External chat".to_owned()
-                    } else {
-                        t.title.clone()
-                    }
-                });
-            let key = state::strip_host_prefix(&ext.bound_bot_id).to_owned();
-            let indicator = resolve_thread_indicator(snap, Some(t), &t.id, false, false, None);
-            let orchestration_counter =
-                crate::chats::orchestration::format_thread_orchestration_counter(
-                    t.active_orchestration.as_ref(),
-                );
-            ext_groups_by_bot
-                .entry(key)
-                .or_default()
-                .push(ExternalGroupRow {
-                    thread_id: t.id.clone(),
-                    title,
-                    indicator,
-                    orchestration_counter,
-                });
-        }
-
-        // Collect all visible bots: operating-host main bot pinned first, then user-created bots.
-        let mut bots_list: Vec<&canban_types::Bot> = Vec::new();
-        if let Some(main_bot) = snap
-            .bots
+        // Collect all non-archived external channel threads once; match them strictly by
+        // `(host_id, bare_bot_id)` using `state::external_thread_matches_bot`.
+        let ext_threads: Vec<&canban_types::ChatThreadSummary> = snap
+            .chat_threads
             .iter()
-            .find(|b| state::is_operating_host_main_bot(snap, &operating_host, b))
-        {
-            bots_list.push(main_bot);
-        }
-        let mut custom_bots: Vec<&canban_types::Bot> = snap
-            .bots
-            .iter()
-            .filter(|b| {
-                !b.builtin && !state::is_main_bot(b) && snap.host_of(&b.id) == operating_host
-            })
+            .filter(|t| !t.archived && t.external_channel.is_some())
             .collect();
-        custom_bots.sort_by(|a, b| {
-            a.name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-                .then_with(|| a.created_at.cmp(&b.created_at))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        bots_list.extend(custom_bots);
+        let mut matched_ext_ids: BTreeSet<String> = BTreeSet::new();
 
-        let mut bots = Vec::with_capacity(bots_list.len().max(1));
-        for b in bots_list {
-            let is_main = b.builtin || state::is_main_bot(b);
-            let bare_id = state::strip_host_prefix(&b.id).to_owned();
-            let thread_id = if is_main {
-                state::find_main_thread_id(snap)
-            } else {
-                snap.chat_threads
-                    .iter()
-                    .find(|t| {
-                        !t.archived
-                            && t.external_channel.is_none()
-                            && (t.bot_id.as_deref() == Some(b.id.as_str())
-                                || state::strip_host_prefix(&t.id) == bot_thread_id(&bare_id))
-                    })
-                    .map(|t| t.id.clone())
-                    .unwrap_or_else(|| bot_thread_id(&b.id))
-            };
-            let thread = snap.chat_threads.iter().find(|t| t.id == thread_id);
-            let indicator = if b.enabled {
-                resolve_thread_indicator(snap, thread, &thread_id, is_main, false, None)
+        let build_bot_row = |pb: ProjectedBot, matched_ext_ids: &mut BTreeSet<String>| -> BotRow {
+            let thread = snap.chat_threads.iter().find(|t| t.id == pb.thread_id);
+            let indicator = if pb.bot.enabled {
+                resolve_bot_thread_indicator(
+                    snap,
+                    thread,
+                    &pb.host_id,
+                    &pb.bare_bot_id,
+                    &pb.thread_id,
+                    pb.is_main,
+                )
             } else {
                 ThreadIndicator::Idle
             };
 
-            // Platform status badges from bound channel accounts or default_bot_id.
-            let mut seen_acc = std::collections::BTreeSet::new();
+            // Host-scoped platform status badges from bound channel accounts or default_bot_id.
+            let mut seen_acc = BTreeSet::new();
             let mut platforms = Vec::new();
             for bind in &snap.channel_bindings {
                 if !bind.enabled {
                     continue;
                 }
-                if (bind.bot_id == b.id || state::strip_host_prefix(&bind.bot_id) == bare_id)
+                if state::channel_binding_matches_bot(snap, bind, &pb.host_id, &pb.bare_bot_id)
                     && seen_acc.insert(bind.account_id.clone())
-                    && let Some(acc) = snap
-                        .channel_accounts
-                        .iter()
-                        .find(|a| a.id == bind.account_id)
+                    && let Some(acc) = snap.channel_accounts.iter().find(|a| {
+                        a.id == bind.account_id
+                            && state::channel_account_belongs_to_host(snap, a, &pb.host_id)
+                    })
                 {
                     platforms.push(PlatformBadge {
                         platform: acc.platform,
@@ -443,8 +490,7 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                 if !acc.enabled {
                     continue;
                 }
-                if (acc.default_bot_id == b.id
-                    || state::strip_host_prefix(&acc.default_bot_id) == bare_id)
+                if state::channel_account_matches_bot(snap, acc, &pb.host_id, &pb.bare_bot_id)
                     && seen_acc.insert(acc.id.clone())
                 {
                     platforms.push(PlatformBadge {
@@ -454,37 +500,93 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                 }
             }
 
-            let groups = ext_groups_by_bot.remove(&bare_id).unwrap_or_default();
-            let orchestration_counter = if b.enabled {
+            // Host-scoped nested external channel groups bound to this bot.
+            let mut groups = Vec::new();
+            for t in &ext_threads {
+                if state::external_thread_matches_bot(snap, t, &pb.host_id, &pb.bare_bot_id) {
+                    matched_ext_ids.insert(t.id.clone());
+                    groups.push(build_external_group_row(snap, t));
+                }
+            }
+
+            let orchestration_counter = if pb.bot.enabled {
                 crate::chats::orchestration::format_thread_orchestration_counter(
                     thread.and_then(|t| t.active_orchestration.as_ref()),
                 )
             } else {
                 None
             };
-            bots.push(BotRow {
-                bot_id: b.id.clone(),
-                thread_id,
-                display_name: state::bot_display_name(b),
-                acp_agent: state::bot_effective_acp_agent(b, &runtimes),
-                is_main,
-                enabled: b.enabled,
+
+            let host_rt = runtimes_by_host.get(&pb.host_id).unwrap_or_else(|| {
+                if pb.host_id == operating_host || pb.host_id == "local" {
+                    &runtimes
+                } else {
+                    &empty_runtimes
+                }
+            });
+            let selected = on_chats
+                && state::thread_matches_bot(
+                    snap,
+                    &selected_thread,
+                    &pb.thread_id,
+                    &pb.host_id,
+                    pb.is_main,
+                );
+
+            BotRow {
+                bot_id: pb.bot_id,
+                thread_id: pb.thread_id,
+                display_name: pb.display_name,
+                host_id: pb.host_id,
+                host_name: pb.host_name,
+                host_offline: pb.host_offline,
+                is_multi_host,
+                acp_agent: state::bot_effective_acp_agent(&pb.bot, host_rt),
+                is_main: pb.is_main,
+                enabled: pb.bot.enabled,
+                selected,
                 indicator,
                 orchestration_counter,
                 platforms,
                 groups,
-            });
-        }
+            }
+        };
 
-        if bots.is_empty() {
-            let main_thread = snap.chat_threads.iter().find(|t| t.id == MAIN_THREAD_ID);
+        let mut bots: Vec<BotRow> = projection
+            .primary
+            .into_iter()
+            .map(|pb| build_bot_row(pb, &mut matched_ext_ids))
+            .collect();
+        let mut other_host_bots: Vec<BotRow> = projection
+            .other_host_bots
+            .into_iter()
+            .map(|pb| build_bot_row(pb, &mut matched_ext_ids))
+            .collect();
+
+        if bots.is_empty() && other_host_bots.is_empty() {
+            let main_tid = state::find_main_thread_id_for_host(snap, &operating_host);
+            let main_thread = snap.chat_threads.iter().find(|t| t.id == main_tid);
             let main_counter = crate::chats::orchestration::format_thread_orchestration_counter(
                 main_thread.and_then(|t| t.active_orchestration.as_ref()),
             );
+            let host_name = state::resolve_host_display_name(snap, &hosts, &operating_host);
+            let host_offline = state::is_host_offline(snap, &hosts, &operating_host);
+            let selected = on_chats
+                && state::thread_matches_bot(
+                    snap,
+                    &selected_thread,
+                    &main_tid,
+                    &operating_host,
+                    true,
+                );
             bots.push(BotRow {
                 bot_id: "main".to_owned(),
-                thread_id: MAIN_THREAD_ID.to_owned(),
+                thread_id: main_tid.clone(),
                 display_name: "Bot".to_owned(),
+                host_id: operating_host.clone(),
+                host_name,
+                host_offline,
+                is_multi_host,
                 acp_agent: if runtimes.default_acp_agent.trim().is_empty() {
                     "agy".to_owned()
                 } else {
@@ -492,25 +594,46 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                 },
                 is_main: true,
                 enabled: true,
-                indicator: resolve_thread_indicator(
+                selected,
+                indicator: resolve_bot_thread_indicator(
                     snap,
                     main_thread,
-                    MAIN_THREAD_ID,
+                    &operating_host,
+                    "main",
+                    &main_tid,
                     true,
-                    false,
-                    None,
                 ),
                 orchestration_counter: main_counter,
                 platforms: Vec::new(),
                 groups: Vec::new(),
             });
         }
-        // Attach any leftover unmatched external groups under the first (main) bot.
-        if !ext_groups_by_bot.is_empty()
-            && let Some(first) = bots.first_mut()
-        {
-            for list in ext_groups_by_bot.into_values() {
-                first.groups.extend(list);
+
+        // Attach any leftover unmatched external groups ONLY to the same host's main bot,
+        // never across hosts.
+        for t in &ext_threads {
+            if matched_ext_ids.contains(&t.id) {
+                continue;
+            }
+            let th = snap.host_of(&t.id);
+            let thread_host = if th != "local" || snap.entity_hosts.contains_key(&t.id) {
+                th
+            } else if let Some(ext) = t.external_channel.as_ref() {
+                snap.host_of(&ext.bound_bot_id)
+            } else {
+                th
+            };
+            let row = build_external_group_row(snap, t);
+            if let Some(target_bot) = bots
+                .iter_mut()
+                .find(|b| b.is_main && b.host_id == thread_host)
+                .or_else(|| {
+                    other_host_bots
+                        .iter_mut()
+                        .find(|b| b.is_main && b.host_id == thread_host)
+                })
+            {
+                target_bot.groups.push(row);
             }
         }
 
@@ -791,7 +914,9 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
         );
 
         WorkspaceSidebarModel {
+            is_multi_host,
             bots,
+            other_host_bots,
             machines,
             active_page,
             active_project,
@@ -828,6 +953,7 @@ pub fn sidebar(ui: Ui) -> impl IntoElement {
 
 fn sidebar_body(ui: Ui) -> impl IntoElement {
     let model = computed(move || build_workspace_sidebar_model(ui));
+    let other_bots_expanded = signal(false);
 
     let search_bar = view()
         .w_full()
@@ -994,14 +1120,12 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
             ));
 
             for bot in m.bots {
-                let selected = on_chats
-                    && (m.selected_thread == bot.thread_id
-                        || (bot.is_main && state::is_main_thread_id(&m.selected_thread)));
                 let tid = bot.thread_id.clone();
                 let bid = bot.bot_id.clone();
+                let groups = bot.groups.clone();
                 col = col.child(bot_row_item(
-                    bot.clone(),
-                    selected,
+                    bot,
+                    false,
                     move || {
                         state::open_thread(ui.focused_pane(), tid.clone());
                     },
@@ -1009,7 +1133,7 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                         state::open_edit_bot_drawer(ui.focused_pane(), bid.clone());
                     },
                 ));
-                for grp in bot.groups {
+                for grp in groups {
                     let grp_selected = on_chats && m.selected_thread == grp.thread_id;
                     let gtid = grp.thread_id.clone();
                     col = col.child(
@@ -1027,6 +1151,16 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                             )),
                     );
                 }
+            }
+
+            if m.is_multi_host && !m.other_host_bots.is_empty() {
+                col = col.child(other_host_bots_section(
+                    ui,
+                    m.other_host_bots,
+                    on_chats,
+                    m.selected_thread.clone(),
+                    other_bots_expanded,
+                ));
             }
 
             // 2. Machine -> General [+] + Projects [▦] [⑂] [+]
@@ -1532,15 +1666,117 @@ fn project_heading_row(
         )
 }
 
+fn other_host_bots_section(
+    ui: Ui,
+    other_bots: Vec<BotRow>,
+    on_chats: bool,
+    selected_thread: String,
+    expanded: Signal<bool>,
+) -> impl IntoElement {
+    let count = other_bots.len();
+    let noun = if count == 1 {
+        "other host bot"
+    } else {
+        "other host bots"
+    };
+    let toggle_label = move || {
+        let arrow = if expanded.get() { "▾" } else { "▸" };
+        format!("{arrow} {count} {noun}")
+    };
+    let a11y = format!("Toggle {count} {noun}");
+
+    view()
+        .w_full()
+        .min_w(px(0.))
+        .gap_0p5()
+        .child(
+            press_target()
+                .w_full()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .min_h(px(24.))
+                .px_2()
+                .py_0p5()
+                .rounded(px(6.))
+                .hover(|s| s.bg(INSET))
+                .focus(|s| s.border_1().border_color(ACCENT))
+                .flex_row()
+                .items_center()
+                .accessibility_label(a11y)
+                .on_press(move || {
+                    expanded.update(|v| *v = !*v);
+                })
+                .child(
+                    muted(toggle_label)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate(),
+                ),
+        )
+        .child(when(
+            move || expanded.get(),
+            move || {
+                let mut rows = view().w_full().min_w(px(0.)).gap_0p5();
+                for bot in other_bots.clone() {
+                    let tid = bot.thread_id.clone();
+                    let bid = bot.bot_id.clone();
+                    let groups = bot.groups.clone();
+                    rows = rows.child(bot_row_item(
+                        bot,
+                        true,
+                        move || {
+                            state::open_thread(ui.focused_pane(), tid.clone());
+                        },
+                        move || {
+                            state::open_edit_bot_drawer(ui.focused_pane(), bid.clone());
+                        },
+                    ));
+                    for grp in groups {
+                        let grp_selected = on_chats && selected_thread == grp.thread_id;
+                        let gtid = grp.thread_id.clone();
+                        rows = rows.child(
+                            view()
+                                .w_full()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .pl_3()
+                                .child(external_group_item(
+                                    grp.title,
+                                    grp_selected,
+                                    grp.indicator,
+                                    grp.orchestration_counter,
+                                    move || state::open_thread(ui.focused_pane(), gtid.clone()),
+                                )),
+                        );
+                    }
+                }
+                rows
+            },
+        ))
+}
+
 fn bot_row_item(
     bot: BotRow,
-    selected: bool,
+    quiet: bool,
     on_click: impl Fn() + 'static,
     on_settings: impl Fn() + Clone + 'static,
 ) -> impl IntoElement {
+    let selected = bot.selected;
     let icon_kind = crate::runtimes::agent_icon(&bot.acp_agent.trim().to_ascii_lowercase());
     let hovered = signal(false);
     let display_name = bot.display_name;
+    let show_host_suffix = bot.is_multi_host && !bot.host_name.trim().is_empty();
+    let tooltip_text = if show_host_suffix {
+        if bot.host_offline {
+            format!("{display_name} · {} (Offline)", bot.host_name)
+        } else {
+            format!("{display_name} · {}", bot.host_name)
+        }
+    } else {
+        display_name.clone()
+    };
 
     let mut right = view().flex_row().items_center().gap_1().flex_shrink_0();
     for plat in bot.platforms {
@@ -1562,6 +1798,82 @@ fn bot_row_item(
     {
         right = right.child(ind);
     }
+
+    let dimmed = bot.host_offline || (quiet && !selected);
+    let icon_color = if !bot.enabled || dimmed {
+        if selected { ACCENT } else { MUTED }
+    } else if selected || bot.is_main {
+        ACCENT
+    } else {
+        MUTED
+    };
+    let name_color = if !bot.enabled || dimmed {
+        if selected { TEXT } else { MUTED }
+    } else {
+        TEXT
+    };
+    let name_weight = if selected || (!quiet && !bot.host_offline && bot.is_main) || unread_emphasis
+    {
+        FontWeight::SEMIBOLD
+    } else {
+        FontWeight::MEDIUM
+    };
+
+    let title_block: AnyElement = if show_host_suffix {
+        let mut suffix = view()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .flex_shrink(0.5)
+            .min_w(px(0.))
+            .max_w(px(86.))
+            .overflow_hidden()
+            .child(muted("·").text_size(px(11.)).flex_shrink_0());
+        if bot.host_offline {
+            suffix = suffix.child(view().flex_shrink_0().child(status_dot(MUTED)));
+        }
+        suffix = suffix.child(
+            muted(bot.host_name)
+                .text_size(px(11.))
+                .min_w(px(0.))
+                .truncate(),
+        );
+        view()
+            .flex_1()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .child(
+                label(display_name)
+                    .text_size(px(12.5))
+                    .text_color(name_color)
+                    .font_weight(name_weight)
+                    .flex_shrink(1.0)
+                    .min_w(px(0.))
+                    .truncate(),
+            )
+            .child(suffix)
+            .into_element()
+    } else {
+        label(display_name)
+            .text_size(px(12.5))
+            .text_color(name_color)
+            .font_weight(name_weight)
+            .flex_1()
+            .min_w(px(0.))
+            .truncate()
+            .into_element()
+    };
+
+    let row_opacity = if bot.host_offline && !selected {
+        0.68_f32
+    } else if quiet && !selected {
+        0.82_f32
+    } else {
+        1.0_f32
+    };
 
     view()
         .relative()
@@ -1590,12 +1902,13 @@ fn bot_row_item(
                 .px_2()
                 .py_1()
                 .rounded(px(6.))
+                .opacity(row_opacity)
                 .flex_row()
                 .items_center()
                 .justify_between()
                 .gap_1p5()
                 .focus(|s| s.border_1().border_color(ACCENT))
-                .tooltip(hint_tooltip(display_name.clone()).placement(Placement::Right))
+                .tooltip(hint_tooltip(tooltip_text).placement(Placement::Right))
                 .on_press(on_click)
                 .child(
                     view()
@@ -1606,33 +1919,12 @@ fn bot_row_item(
                         .items_center()
                         .gap_1p5()
                         .child(
-                            icon_tinted(
-                                icon_kind,
-                                if !bot.enabled {
-                                    MUTED
-                                } else if selected || bot.is_main {
-                                    ACCENT
-                                } else {
-                                    MUTED
-                                },
-                            )
-                            .w(px(13.))
-                            .h(px(13.))
-                            .flex_shrink_0(),
+                            icon_tinted(icon_kind, icon_color)
+                                .w(px(13.))
+                                .h(px(13.))
+                                .flex_shrink_0(),
                         )
-                        .child(
-                            label(display_name)
-                                .text_size(px(12.5))
-                                .text_color(if bot.enabled { TEXT } else { MUTED })
-                                .font_weight(if selected || bot.is_main || unread_emphasis {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .flex_1()
-                                .min_w(px(0.))
-                                .truncate(),
-                        ),
+                        .child(title_block),
                 )
                 .child(right),
         )

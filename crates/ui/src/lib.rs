@@ -48,7 +48,7 @@ pub mod projects;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod rail;
 #[cfg(not(target_arch = "wasm32"))]
-mod references;
+pub mod references;
 pub mod review;
 pub mod runtimes;
 #[cfg(not(target_arch = "wasm32"))]

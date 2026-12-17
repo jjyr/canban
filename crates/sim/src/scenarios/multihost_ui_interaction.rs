@@ -1412,6 +1412,15 @@ pub fn run(seed: u64) -> Result<u64> {
     run_with_world(cfg, |world| {
         let mut oracle = InvariantOracle::default();
 
+        // Register simulated ACP binaries on both hosts so host-scoped `acp.runtimes.list`
+        // (triggered when selecting remote `devpc` threads) reports installed runtimes matching
+        // the attached `SimAcpTransport`.
+        for host_name in ["local-server", "devpc"] {
+            if let Some(exec) = world.exec_runner(host_name) {
+                exec.register_executable("agy", "/sim/bin/agy");
+            }
+        }
+
         world.heal_and_quiesce(15_000)?;
 
         // Create local + remote projects and a remote card (for `thread:card:<id>` offline test).

@@ -59,6 +59,22 @@ struct BoundChannelRow {
 }
 
 #[derive(Clone, PartialEq, Eq)]
+struct TargetMachineOption {
+    host_id: String,
+    name: String,
+    offline: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct DrawerMachineContext {
+    is_multi_host: bool,
+    selected_host_id: String,
+    selected_host_name: String,
+    selected_host_offline: bool,
+    options: Vec<TargetMachineOption>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
 struct DrawerChannelData {
     bound: Vec<BoundChannelRow>,
     accounts: Vec<ChannelAccountSummary>,
@@ -113,6 +129,64 @@ pub fn bot_drawer(ui: Ui) -> impl IntoElement {
             .with(|s| !s.create_mode && !s.builtin && !s.is_main && !s.bot_id.is_empty())
     });
     let confirm_delete = computed(move || ui.chats.bot_settings.with(|s| s.confirm_delete));
+    let target_host_id = computed(move || {
+        let (is_create, explicit_host, bot_id) = ui.chats.bot_settings.with(|s| {
+            (
+                s.create_mode,
+                s.target_host_id.trim().to_owned(),
+                s.bot_id.trim().to_owned(),
+            )
+        });
+        if !is_create && !bot_id.is_empty() {
+            let snap_host = ui.snapshot.with(|snap| snap.host_of(&bot_id).to_owned());
+            if !snap_host.is_empty() && (snap_host != "local" || explicit_host.is_empty()) {
+                return snap_host;
+            }
+        }
+        if !explicit_host.is_empty() {
+            return explicit_host;
+        }
+        let hosts = ui.hosts.get();
+        ui.snapshot
+            .with(|snap| state::operating_host_id(&hosts, snap))
+    });
+    let machine_ctx = computed(move || {
+        let selected_host_id = target_host_id.get();
+        let hosts = ui.hosts.get();
+        ui.snapshot.with(|snap| {
+            let is_multi_host = state::is_multi_host_workspace(snap, &hosts);
+            let options = state::ordered_target_hosts(snap, &hosts)
+                .into_iter()
+                .map(|h| {
+                    let offline = state::is_host_offline(snap, &hosts, &h.id);
+                    TargetMachineOption {
+                        host_id: h.id,
+                        name: h.name,
+                        offline,
+                    }
+                })
+                .collect();
+            let selected_host_name =
+                state::resolve_host_display_name(snap, &hosts, &selected_host_id);
+            let selected_host_offline = state::is_host_offline(snap, &hosts, &selected_host_id);
+            DrawerMachineContext {
+                is_multi_host,
+                selected_host_id,
+                selected_host_name,
+                selected_host_offline,
+                options,
+            }
+        })
+    });
+    let target_host_online_state = computed(move || {
+        machine_ctx.with(|m| (m.selected_host_id.clone(), m.selected_host_offline))
+    });
+    effect(move || {
+        let (hid, offline) = target_host_online_state.get();
+        if !hid.is_empty() && !offline {
+            state::ensure_acp_runtimes_for_host(ui, &hid);
+        }
+    });
     let channel_data = computed(move || build_drawer_channel_data(ui));
 
     view()
@@ -151,15 +225,19 @@ pub fn bot_drawer(ui: Ui) -> impl IntoElement {
                 })),
         )
         .child(when(
+            move || !create_mode.get() && machine_ctx.with(|m| m.is_multi_host),
+            move || edit_machine_row(machine_ctx),
+        ))
+        .child(when(
             move || !create_mode.get(),
             move || drawer_tab_bar(ui, channel_data),
         ))
-        .child(
-            scroll()
-                .flex_1()
-                .min_h(px(0.))
-                .child(bot_drawer_body(ui, channel_data)),
-        )
+        .child(scroll().flex_1().min_h(px(0.)).child(bot_drawer_body(
+            ui,
+            target_host_id,
+            machine_ctx,
+            channel_data,
+        )))
         .child(
             view()
                 .flex_shrink_0()
@@ -215,13 +293,144 @@ pub fn bot_drawer(ui: Ui) -> impl IntoElement {
         )
 }
 
+fn edit_machine_row(machine_ctx: Memo<DrawerMachineContext>) -> impl IntoElement {
+    dynamic(move || {
+        let ctx = machine_ctx.get();
+        view()
+            .px_3()
+            .py_1p5()
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(BORDER)
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(muted("Machine").text_size(px(11.5)).flex_shrink_0())
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .min_w(px(0.))
+                    .child(status_dot(if ctx.selected_host_offline {
+                        MUTED
+                    } else {
+                        SUCCESS
+                    }))
+                    .child(
+                        label(ctx.selected_host_name)
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if ctx.selected_host_offline {
+                                MUTED
+                            } else {
+                                TEXT
+                            })
+                            .truncate()
+                            .min_w(px(0.)),
+                    )
+                    .children(
+                        ctx.selected_host_offline
+                            .then(|| muted("Offline").text_size(px(11.)).flex_shrink_0()),
+                    ),
+            )
+            .into_element()
+    })
+}
+
+fn create_machine_selector(ui: Ui, machine_ctx: Memo<DrawerMachineContext>) -> impl IntoElement {
+    dynamic(move || {
+        let ctx = machine_ctx.get();
+        if !ctx.is_multi_host {
+            return view().into_element();
+        }
+        let mut list = view().gap_0().min_w(px(0.));
+        for opt in ctx.options {
+            let is_sel = opt.host_id == ctx.selected_host_id;
+            let hid = opt.host_id.clone();
+            let offline = opt.offline;
+            list =
+                list.child(
+                    press_target()
+                        .w_full()
+                        .px_2()
+                        .py_1p5()
+                        .border_b_1()
+                        .border_color(BORDER)
+                        .bg(if is_sel { SELECTED } else { CLEAR })
+                        .hover(|s| s.bg(if is_sel { SELECTED } else { INSET }))
+                        .focus(|s| s.border_color(ACCENT))
+                        .disabled_style(|s| s.opacity(0.45))
+                        .disabled(offline)
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .on_press(move || {
+                            if !offline {
+                                state::set_create_bot_host(ui, hid.clone());
+                            }
+                        })
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .min_w(px(0.))
+                                .flex_1()
+                                .overflow_hidden()
+                                .child(status_dot(if offline { MUTED } else { SUCCESS }))
+                                .child(
+                                    label(opt.name)
+                                        .text_size(px(12.5))
+                                        .text_color(if offline { MUTED } else { TEXT })
+                                        .font_weight(if is_sel {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .truncate(),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .flex_shrink_0()
+                                .children(offline.then(|| muted("Offline").text_size(px(11.))))
+                                .children(is_sel.then(|| {
+                                    icon_tinted(Icon::Check, ACCENT).w(px(13.)).h(px(13.))
+                                })),
+                        ),
+                );
+        }
+        view()
+            .gap_1()
+            .min_w(px(0.))
+            .child(muted("Machine").text_size(px(11.5)))
+            .child(list)
+            .into_element()
+    })
+}
+
 fn build_drawer_channel_data(ui: Ui) -> DrawerChannelData {
-    let (is_create, bot_id) = ui
+    let (is_create, bot_id, _target_host) = ui
         .chats
         .bot_settings
-        .with(|s| (s.create_mode, s.bot_id.clone()));
+        .with(|s| (s.create_mode, s.bot_id.clone(), s.target_host_id.clone()));
+    let _hosts_connectivity: Vec<(String, bool)> = ui.hosts.with(|hosts| {
+        hosts
+            .iter()
+            .map(|h| (h.id.clone(), h.is_offline()))
+            .collect()
+    });
+    let host_id = channel_state::active_drawer_host(ui);
     ui.snapshot.with(|snap| {
-        let accounts = snap.channel_accounts.clone();
+        let accounts = channel_state::channel_accounts_for_host(snap, &host_id);
         if is_create || bot_id.is_empty() {
             return DrawerChannelData {
                 bound: Vec::new(),
@@ -232,45 +441,37 @@ fn build_drawer_channel_data(ui: Ui) -> DrawerChannelData {
         let bare_bot = state::strip_host_prefix(&bot_id);
         let mut bound_account_ids = std::collections::BTreeSet::new();
         let mut bound = Vec::new();
-        for b in &snap.channel_bindings {
-            if b.bot_id == bot_id || state::strip_host_prefix(&b.bot_id) == bare_bot {
-                bound_account_ids.insert(b.account_id.clone());
-                let acc = snap.channel_accounts.iter().find(|a| a.id == b.account_id);
-                let platform = acc.map(|a| a.platform).unwrap_or_default();
-                let handle = acc
-                    .map(account_display_handle)
-                    .unwrap_or_else(|| b.account_id.clone());
-                let st = acc
-                    .map(|a| a.status)
-                    .unwrap_or(ChannelAccountStatus::Disconnected);
-                let default_pol = canban_types::ChannelPolicyConfig::default();
-                let pol = acc.map(|a| &a.policy).unwrap_or(&default_pol);
-                let policy_text =
-                    channel_state::policy_summary(channel_state::binding_policy(b, pol));
-                bound.push(BoundChannelRow {
-                    binding: b.clone(),
-                    account_platform: platform,
-                    account_handle: handle,
-                    account_status: st,
-                    policy_text,
-                });
-            }
+        for b in channel_state::channel_bindings_for_bot(snap, &host_id, &bot_id) {
+            bound_account_ids.insert(b.account_id.clone());
+            let acc = accounts.iter().find(|a| a.id == b.account_id);
+            let platform = acc.map(|a| a.platform).unwrap_or_default();
+            let handle = acc
+                .map(account_display_handle)
+                .unwrap_or_else(|| b.account_id.clone());
+            let st = acc
+                .map(|a| a.status)
+                .unwrap_or(ChannelAccountStatus::Disconnected);
+            let default_pol = canban_types::ChannelPolicyConfig::default();
+            let pol = acc.map(|a| &a.policy).unwrap_or(&default_pol);
+            let policy_text = channel_state::policy_summary(channel_state::binding_policy(&b, pol));
+            bound.push(BoundChannelRow {
+                binding: b,
+                account_platform: platform,
+                account_handle: handle,
+                account_status: st,
+                policy_text,
+            });
         }
-        for acc in &snap.channel_accounts {
-            if acc.default_bot_id == bot_id
-                || state::strip_host_prefix(&acc.default_bot_id) == bare_bot
-            {
+        for acc in &accounts {
+            if state::channel_account_matches_bot(snap, acc, &host_id, bare_bot) {
                 bound_account_ids.insert(acc.id.clone());
             }
         }
-        let pairings = snap
-            .channel_pairings
-            .iter()
-            .filter(|p| {
-                p.status == PairingStatus::Pending && bound_account_ids.contains(&p.account_id)
-            })
-            .cloned()
-            .collect();
+        let pairings =
+            channel_state::channel_pairings_for_host(snap, &host_id, Some(&bound_account_ids))
+                .into_iter()
+                .filter(|p| p.status == PairingStatus::Pending)
+                .collect();
         DrawerChannelData {
             bound,
             accounts,
@@ -351,7 +552,12 @@ fn drawer_tab_button(
         .child(trailing)
 }
 
-fn bot_drawer_body(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl IntoElement {
+fn bot_drawer_body(
+    ui: Ui,
+    target_host_id: Memo<String>,
+    machine_ctx: Memo<DrawerMachineContext>,
+    channel_data: Memo<DrawerChannelData>,
+) -> impl IntoElement {
     let err = computed(move || ui.chats.bot_settings.with(|s| s.error.clone()));
     let create_mode = computed(move || ui.chats.bot_settings.with(|s| s.create_mode));
     let active_tab = ui.chats.drawer_tab;
@@ -380,11 +586,12 @@ fn bot_drawer_body(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl IntoEl
         if is_create || bot_id.is_empty() {
             return Vec::new();
         }
+        let target_host = target_host_id.get();
         let bare = state::strip_host_prefix(&bot_id);
         ui.snapshot.with(|snap| {
             snap.bot_schedules
                 .iter()
-                .filter(|sc| sc.bot_id == bot_id || state::strip_host_prefix(&sc.bot_id) == bare)
+                .filter(|sc| state::bot_schedule_matches_bot(snap, sc, &target_host, bare))
                 .cloned()
                 .collect::<Vec<BotSchedule>>()
         })
@@ -404,6 +611,10 @@ fn bot_drawer_body(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl IntoEl
                     move || !err.get().is_empty(),
                     move || notice(move || err.get(), Tone::Attention),
                 ))
+                .child(when(
+                    move || create_mode.get() && machine_ctx.with(|m| m.is_multi_host),
+                    move || create_machine_selector(ui, machine_ctx),
+                ))
                 .child(
                     view()
                         .gap_1()
@@ -421,6 +632,7 @@ fn bot_drawer_body(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl IntoEl
                 )
                 .child(acp_agent_selector_list(
                     ui,
+                    move || target_host_id.get(),
                     move || {
                         if create_mode.get() {
                             return ui.chats.bot_settings.with(|s| {
@@ -431,37 +643,38 @@ fn bot_drawer_body(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl IntoEl
                                 }
                             });
                         }
-                        ui.chats.acp_runtimes.with(|rt| {
-                            active_bot
-                                .get()
-                                .map(|b| state::bot_effective_acp_agent(&b, rt))
-                                .unwrap_or_else(|| {
-                                    if rt.default_acp_agent.trim().is_empty() {
-                                        "agy".to_owned()
-                                    } else {
-                                        rt.default_acp_agent.clone()
-                                    }
-                                })
-                        })
+                        let hid = target_host_id.get();
+                        let rt = state::acp_runtimes_for_host(ui, &hid);
+                        active_bot
+                            .get()
+                            .map(|b| state::bot_effective_acp_agent(&b, &rt))
+                            .unwrap_or_else(|| {
+                                if rt.default_acp_agent.trim().is_empty() {
+                                    "agy".to_owned()
+                                } else {
+                                    rt.default_acp_agent.clone()
+                                }
+                            })
                     },
                     move |agent| {
                         let is_create = ui.chats.bot_settings.with_untracked(|s| s.create_mode);
                         if is_create {
-                            let supported = ui.chats.acp_runtimes.with_untracked(|rt_state| {
-                                let eff_rt = if rt_state.loaded || !rt_state.runtimes.is_empty() {
-                                    rt_state.runtime(&agent).cloned()
-                                } else {
-                                    AcpRuntimesState::fallback_preview()
-                                        .runtime(&agent)
-                                        .cloned()
-                                };
-                                eff_rt
-                                    .as_ref()
-                                    .map(|r| state::supported_efforts_for_acp_model(r, None))
-                                    .unwrap_or_default()
-                            });
+                            let hid = target_host_id.get_untracked();
+                            let rt_state = state::acp_runtimes_for_host_untracked(ui, &hid);
+                            let eff_rt = if rt_state.loaded || !rt_state.runtimes.is_empty() {
+                                rt_state.runtime(&agent).cloned()
+                            } else {
+                                AcpRuntimesState::fallback_preview()
+                                    .runtime(&agent)
+                                    .cloned()
+                            };
+                            let supported = eff_rt
+                                .as_ref()
+                                .map(|r| state::supported_efforts_for_acp_model(r, None))
+                                .unwrap_or_default();
                             ui.chats.bot_settings.update(|s| {
                                 s.acp_agent = agent;
+                                s.acp_agent_dirty = true;
                                 s.model = None;
                                 s.mode = None;
                                 s.orchestrator = None;
@@ -481,6 +694,7 @@ fn bot_drawer_body(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl IntoEl
                 ))
                 .child(acp_model_combobox(
                     ui,
+                    move || target_host_id.get(),
                     move || {
                         if create_mode.get() {
                             return ui.chats.bot_settings.with(|s| {
@@ -491,18 +705,18 @@ fn bot_drawer_body(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl IntoEl
                                 }
                             });
                         }
-                        ui.chats.acp_runtimes.with(|rt| {
-                            active_bot
-                                .get()
-                                .map(|b| state::bot_effective_acp_agent(&b, rt))
-                                .unwrap_or_else(|| {
-                                    if rt.default_acp_agent.trim().is_empty() {
-                                        "agy".to_owned()
-                                    } else {
-                                        rt.default_acp_agent.clone()
-                                    }
-                                })
-                        })
+                        let hid = target_host_id.get();
+                        let rt = state::acp_runtimes_for_host(ui, &hid);
+                        active_bot
+                            .get()
+                            .map(|b| state::bot_effective_acp_agent(&b, &rt))
+                            .unwrap_or_else(|| {
+                                if rt.default_acp_agent.trim().is_empty() {
+                                    "agy".to_owned()
+                                } else {
+                                    rt.default_acp_agent.clone()
+                                }
+                            })
                     },
                     move || {
                         if create_mode.get() {
@@ -521,21 +735,21 @@ fn bot_drawer_body(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl IntoEl
                                     s.acp_agent.clone()
                                 }
                             });
-                            let supported = ui.chats.acp_runtimes.with_untracked(|rt_state| {
-                                let eff_rt = if rt_state.loaded || !rt_state.runtimes.is_empty() {
-                                    rt_state.runtime(&agent).cloned()
-                                } else {
-                                    AcpRuntimesState::fallback_preview()
-                                        .runtime(&agent)
-                                        .cloned()
-                                };
-                                eff_rt
-                                    .as_ref()
-                                    .map(|r| {
-                                        state::supported_efforts_for_acp_model(r, model.as_deref())
-                                    })
-                                    .unwrap_or_default()
-                            });
+                            let hid = target_host_id.get_untracked();
+                            let rt_state = state::acp_runtimes_for_host_untracked(ui, &hid);
+                            let eff_rt = if rt_state.loaded || !rt_state.runtimes.is_empty() {
+                                rt_state.runtime(&agent).cloned()
+                            } else {
+                                AcpRuntimesState::fallback_preview()
+                                    .runtime(&agent)
+                                    .cloned()
+                            };
+                            let supported = eff_rt
+                                .as_ref()
+                                .map(|r| {
+                                    state::supported_efforts_for_acp_model(r, model.as_deref())
+                                })
+                                .unwrap_or_default();
                             ui.chats.bot_settings.update(|s| {
                                 if !model.as_deref().is_some_and(is_orchestrator_model_id) {
                                     s.orchestrator = None;
@@ -557,7 +771,8 @@ fn bot_drawer_body(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl IntoEl
                 ))
                 .child(dynamic(move || {
                     let is_create = create_mode.get();
-                    let raw_rt = ui.chats.acp_runtimes.get();
+                    let hid = target_host_id.get();
+                    let raw_rt = state::acp_runtimes_for_host(ui, &hid);
                     let rt_state = if raw_rt.loaded || !raw_rt.runtimes.is_empty() {
                         raw_rt
                     } else {
@@ -652,17 +867,17 @@ fn bot_drawer_body(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl IntoEl
                                 {
                                     b.reasoning_effort
                                 } else {
-                                    ui.chats.acp_runtimes.with(|rt| {
-                                        let agent = state::bot_effective_acp_agent(&b, rt);
-                                        let raw_models = rt
-                                            .runtime(&agent)
-                                            .and_then(|r| r.capabilities.as_ref())
-                                            .map(|c| c.models.as_slice())
-                                            .unwrap_or(&[]);
-                                        b.model.as_deref().and_then(|m| {
-                                            extract_collapsed_model_effort(m, raw_models)
-                                                .map(|(_, eff)| eff.to_owned())
-                                        })
+                                    let hid = target_host_id.get();
+                                    let rt = state::acp_runtimes_for_host(ui, &hid);
+                                    let agent = state::bot_effective_acp_agent(&b, &rt);
+                                    let raw_models = rt
+                                        .runtime(&agent)
+                                        .and_then(|r| r.capabilities.as_ref())
+                                        .map(|c| c.models.as_slice())
+                                        .unwrap_or(&[]);
+                                    b.model.as_deref().and_then(|m| {
+                                        extract_collapsed_model_effort(m, raw_models)
+                                            .map(|(_, eff)| eff.to_owned())
                                     })
                                 }
                             } else {

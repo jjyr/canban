@@ -24,7 +24,9 @@ fn fallback_archived_card_thread(ui: Ui) {
     if ui.page.get_untracked() == "chats" {
         crate::chats::state::open_main(ui);
     } else if let Some(snap) = ui.snapshot.try_get() {
-        let main_tid = crate::chats::state::find_main_thread_id(&snap);
+        let hosts = ui.hosts.get_untracked();
+        let op_host = crate::chats::state::operating_host_id(&hosts, &snap);
+        let main_tid = crate::chats::state::find_main_thread_id_for_host(&snap, &op_host);
         let _ = ui.chats.selected_thread.try_set(main_tid);
     }
 }

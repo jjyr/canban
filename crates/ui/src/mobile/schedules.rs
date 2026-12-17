@@ -9,7 +9,7 @@ use super::{
         trigger_haptic,
     },
 };
-use crate::chats::state::{find_main_thread_id, strip_host_prefix};
+use crate::chats::state::{self as chat_state, strip_host_prefix};
 use crate::presenter::*;
 use canban_types::{BotSchedule, GLOBAL_PROJECT_ID, MAIN_BOT_ID, MAIN_THREAD_ID};
 use canban_ui_kit::{tokens::*, *};
@@ -26,6 +26,8 @@ fn is_global_scope(scope_id: &str) -> bool {
 #[derive(Clone, PartialEq)]
 struct ScheduleRowModel {
     id: String,
+    host_id: String,
+    host_name: String,
     project_name: String,
     workflow_name: String,
     rule_id: String,
@@ -38,6 +40,8 @@ struct ScheduleRowModel {
 struct BotScheduleRowModel {
     id: String,
     thread_id: String,
+    bot_label: String,
+    host_name: String,
     scope_label: String,
     name: String,
     cron: String,
@@ -47,7 +51,16 @@ struct BotScheduleRowModel {
 #[derive(Clone, PartialEq)]
 struct ScopeOption {
     id: String,
+    host_id: String,
     label: String,
+}
+
+#[derive(Clone, PartialEq)]
+struct BotOption {
+    bot_id: String,
+    host_id: String,
+    label: String,
+    offline: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -62,21 +75,29 @@ struct ScheduledRunRowModel {
 
 #[derive(Clone, PartialEq)]
 struct SchedulesModel {
+    is_multi_host: bool,
     schedules: Vec<ScheduleRowModel>,
     bot_schedules: Vec<BotScheduleRowModel>,
     recent_runs: Vec<ScheduledRunRowModel>,
     scopes: Vec<ScopeOption>,
+    bots: Vec<BotOption>,
 }
 
 fn build_schedules_model(ui: Ui) -> SchedulesModel {
+    let hosts = ui.hosts.get();
     ui.snapshot.with(|s| {
-        let project_name = |pid: &str| -> String {
+        let is_multi_host = chat_state::is_multi_host_workspace(s, &hosts);
+        let project_name_for_host = |host_id: &str, pid: &str| -> String {
             if pid.trim().is_empty() || is_global_scope(pid) {
                 return "General".to_owned();
             }
             s.projects
                 .iter()
-                .find(|p| p.id == pid || strip_host_prefix(&p.id) == strip_host_prefix(pid))
+                .find(|p| {
+                    p.id == pid
+                        || (s.host_of(&p.id) == host_id
+                            && strip_host_prefix(&p.id) == strip_host_prefix(pid))
+                })
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| "General".to_owned())
         };
@@ -84,14 +105,27 @@ fn build_schedules_model(ui: Ui) -> SchedulesModel {
         let mut schedules: Vec<ScheduleRowModel> = s
             .schedule_states
             .iter()
-            .map(|st| ScheduleRowModel {
-                id: st.id.clone(),
-                project_name: project_name(&st.project_id),
-                workflow_name: st.workflow_name.clone(),
-                rule_id: st.rule_id.clone(),
-                cron: st.cron.clone(),
-                enabled: st.enabled,
-                last_scheduled_at: st.last_scheduled_at,
+            .map(|st| {
+                let host_id = {
+                    let direct = s.host_of(&st.id);
+                    if direct != "local" || s.entity_hosts.contains_key(&st.id) {
+                        direct.to_owned()
+                    } else {
+                        s.project_host(&st.project_id).to_owned()
+                    }
+                };
+                let host_name = chat_state::resolve_host_display_name(s, &hosts, &host_id);
+                ScheduleRowModel {
+                    id: st.id.clone(),
+                    project_name: project_name_for_host(&host_id, &st.project_id),
+                    host_id,
+                    host_name,
+                    workflow_name: st.workflow_name.clone(),
+                    rule_id: st.rule_id.clone(),
+                    cron: st.cron.clone(),
+                    enabled: st.enabled,
+                    last_scheduled_at: st.last_scheduled_at,
+                }
             })
             .collect();
         schedules.sort_by(|a, b| {
@@ -101,23 +135,53 @@ fn build_schedules_model(ui: Ui) -> SchedulesModel {
                 .then_with(|| a.rule_id.cmp(&b.rule_id))
         });
 
-        let main_thread_id = {
-            let found = find_main_thread_id(s);
-            if found.trim().is_empty() {
-                MAIN_THREAD_ID.to_owned()
-            } else {
-                found
-            }
-        };
-
         let mut bot_schedules: Vec<BotScheduleRowModel> = s
             .bot_schedules
             .iter()
             .map(|sc| {
+                let sched_host = {
+                    let direct = s.host_of(&sc.id);
+                    if direct != "local" || s.entity_hosts.contains_key(&sc.id) {
+                        direct.to_owned()
+                    } else {
+                        s.host_of(&sc.bot_id).to_owned()
+                    }
+                };
+                let bare_bid = strip_host_prefix(&sc.bot_id);
+                let matched_bot = s
+                    .bots
+                    .iter()
+                    .find(|b| b.id == sc.bot_id && s.host_of(&b.id) == sched_host)
+                    .or_else(|| {
+                        s.bots.iter().find(|b| {
+                            s.host_of(&b.id) == sched_host && strip_host_prefix(&b.id) == bare_bid
+                        })
+                    });
+                let thread_id = if let Some(bot) = matched_bot {
+                    chat_state::find_bot_primary_thread_id(s, bot)
+                } else if chat_state::is_main_bot_id(&sc.bot_id) {
+                    let found = chat_state::find_main_thread_id_for_host(s, &sched_host);
+                    if found.trim().is_empty() {
+                        MAIN_THREAD_ID.to_owned()
+                    } else {
+                        found
+                    }
+                } else {
+                    let bare_tid = canban_types::bot_thread_id(bare_bid);
+                    if sched_host != "local" && !sched_host.is_empty() {
+                        canban_types::qualify_host_id(&sched_host, &bare_tid)
+                    } else {
+                        bare_tid
+                    }
+                };
+                let bot_label = matched_bot
+                    .map(chat_state::bot_display_name)
+                    .unwrap_or_else(|| "Bot".to_owned());
+                let host_name = chat_state::resolve_host_display_name(s, &hosts, &sched_host);
                 let scope_label = sc
                     .scope_id
                     .as_deref()
-                    .map(project_name)
+                    .map(|sid| project_name_for_host(&sched_host, sid))
                     .unwrap_or_else(|| "General".to_owned());
                 let name = if sc.name.trim().is_empty() {
                     "Schedule".to_owned()
@@ -126,7 +190,9 @@ fn build_schedules_model(ui: Ui) -> SchedulesModel {
                 };
                 BotScheduleRowModel {
                     id: sc.id.clone(),
-                    thread_id: main_thread_id.clone(),
+                    thread_id,
+                    bot_label,
+                    host_name,
                     scope_label,
                     name,
                     cron: sc.cron.clone(),
@@ -156,22 +222,60 @@ fn build_schedules_model(ui: Ui) -> SchedulesModel {
         recent_runs.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         recent_runs.truncate(20);
 
+        let operating_host = chat_state::operating_host_id(&hosts, s);
         let mut scopes = vec![ScopeOption {
             id: GLOBAL_PROJECT_ID.to_owned(),
+            host_id: String::new(),
             label: "General".to_owned(),
         }];
         for proj in &s.projects {
             scopes.push(ScopeOption {
                 id: proj.id.clone(),
+                host_id: s.project_host(&proj.id).to_owned(),
                 label: proj.name.clone(),
             });
         }
 
+        let proj = chat_state::collect_multihost_bots(s, &hosts, "");
+        let mut bots: Vec<BotOption> = proj
+            .primary
+            .into_iter()
+            .chain(proj.other_host_bots)
+            .map(|p| {
+                let label = if is_multi_host && !p.host_name.trim().is_empty() {
+                    format!("{} · {}", p.display_name, p.host_name)
+                } else {
+                    p.display_name
+                };
+                BotOption {
+                    bot_id: p.bot_id,
+                    host_id: p.host_id,
+                    label,
+                    offline: p.host_offline,
+                }
+            })
+            .collect();
+        if bots.is_empty() {
+            let op = if operating_host.is_empty() {
+                "local".to_owned()
+            } else {
+                operating_host
+            };
+            bots.push(BotOption {
+                bot_id: MAIN_BOT_ID.to_owned(),
+                host_id: op,
+                label: "Bot".to_owned(),
+                offline: false,
+            });
+        }
+
         SchedulesModel {
+            is_multi_host,
             schedules,
             bot_schedules,
             recent_runs,
             scopes,
+            bots,
         }
     })
 }
@@ -192,8 +296,26 @@ fn schedule_scope_chip(
 fn new_schedule_sheet_body(
     ui: Ui,
     scopes: Memo<Vec<ScopeOption>>,
+    bots: Memo<Vec<BotOption>>,
     open: Signal<bool>,
 ) -> impl IntoElement {
+    let initial_bot = bots.with_untracked(|list| {
+        list.iter()
+            .find(|b| !b.offline)
+            .or_else(|| list.first())
+            .cloned()
+    });
+    let initial_bot_id = initial_bot
+        .as_ref()
+        .map(|b| b.bot_id.clone())
+        .unwrap_or_else(|| MAIN_BOT_ID.to_owned());
+    let initial_bot_host = initial_bot
+        .as_ref()
+        .map(|b| b.host_id.clone())
+        .unwrap_or_else(|| "local".to_owned());
+
+    let bot_id_sig = signal(initial_bot_id);
+    let bot_host_sig = signal(initial_bot_host);
     let scope_sig = signal(GLOBAL_PROJECT_ID.to_owned());
     let name_sig = signal(String::new());
     let cron_sig = signal("0 9 * * *".to_owned());
@@ -206,6 +328,8 @@ fn new_schedule_sheet_body(
         let cr = cron_sig.get_untracked().trim().to_owned();
         let pr = prompt_sig.get_untracked().trim().to_owned();
         let sc_id = scope_sig.get_untracked();
+        let target_bot_id = bot_id_sig.get_untracked();
+        let target_host = bot_host_sig.get_untracked();
         if nm.is_empty() || cr.is_empty() || pr.is_empty() {
             err_sig.set("Name, cron, and prompt are required".into());
             return;
@@ -220,7 +344,7 @@ fn new_schedule_sheet_body(
             let now_ms = ui.now_ms();
             let sched = BotSchedule {
                 id: format!("bsched-local-{now_ms}"),
-                bot_id: MAIN_BOT_ID.to_owned(),
+                bot_id: target_bot_id,
                 scope_id: Some(sc_id),
                 name: nm,
                 cron: cr,
@@ -234,6 +358,9 @@ fn new_schedule_sheet_body(
                 updated_at: now_ms,
             };
             ui.snapshot.update(|s| {
+                if !target_host.is_empty() && target_host != "local" {
+                    s.entity_hosts.insert(sched.id.clone(), target_host.clone());
+                }
                 s.bot_schedules.push(sched);
             });
             let _ = open.try_set(false);
@@ -242,30 +369,29 @@ fn new_schedule_sheet_body(
         }
 
         busy_sig.set(true);
-        dispatch_complete(
-            ui,
-            "bot.schedule.create",
-            json!({
-                "bot_id": MAIN_BOT_ID,
-                "scope_id": sc_id,
-                "name": nm,
-                "cron": cr,
-                "prompt": pr,
-                "enabled": true,
-            }),
-            move |res| {
-                let _ = busy_sig.try_set(false);
-                match res {
-                    Ok(_) => {
-                        let _ = open.try_set(false);
-                        ui.notify("Schedule created");
-                    }
-                    Err(err) => {
-                        let _ = err_sig.try_set(err);
-                    }
+        let mut params = json!({
+            "bot_id": target_bot_id,
+            "scope_id": sc_id,
+            "name": nm,
+            "cron": cr,
+            "prompt": pr,
+            "enabled": true,
+        });
+        if !target_host.is_empty() {
+            params["host_id"] = json!(&target_host);
+        }
+        dispatch_complete(ui, "bot.schedule.create", params, move |res| {
+            let _ = busy_sig.try_set(false);
+            match res {
+                Ok(_) => {
+                    let _ = open.try_set(false);
+                    ui.notify("Schedule created");
                 }
-            },
-        );
+                Err(err) => {
+                    let _ = err_sig.try_set(err);
+                }
+            }
+        });
     };
 
     view()
@@ -275,13 +401,56 @@ fn new_schedule_sheet_body(
             move || !err_sig.with(String::is_empty),
             move || notice(move || err_sig.get(), Tone::Danger),
         ))
+        .child(dynamic(move || {
+            let opts = bots.get();
+            if opts.len() <= 1 {
+                return view().into_element();
+            }
+            let mut chips = view().flex_row().flex_wrap().gap_1p5();
+            for opt in opts {
+                let bid = opt.bot_id.clone();
+                let bid_cmp = opt.bot_id.clone();
+                let hid = opt.host_id.clone();
+                let offline = opt.offline;
+                let mut chip = schedule_scope_chip(
+                    opt.label,
+                    move || bot_id_sig.with(|cur| cur == &bid_cmp),
+                    move |_| {
+                        if offline {
+                            return;
+                        }
+                        trigger_haptic(Haptic::Selection);
+                        if bot_host_sig.get_untracked() != hid {
+                            scope_sig.set(GLOBAL_PROJECT_ID.to_owned());
+                        }
+                        bot_id_sig.set(bid.clone());
+                        bot_host_sig.set(hid.clone());
+                    },
+                );
+                if offline {
+                    chip = chip.opacity(0.5);
+                }
+                chips = chips.child(chip);
+            }
+            view()
+                .w_full()
+                .gap_1p5()
+                .child(section_header("BOT", None))
+                .child(chips)
+                .into_element()
+        }))
         .child(
             view()
                 .w_full()
                 .gap_1p5()
                 .child(section_header("SCOPE", None))
                 .child(dynamic(move || {
-                    let opts = scopes.get();
+                    let cur_host = bot_host_sig.get();
+                    let opts: Vec<ScopeOption> = scopes
+                        .get()
+                        .into_iter()
+                        .filter(|opt| opt.host_id.is_empty() || opt.host_id == cur_host)
+                        .collect();
                     let mut chips = view().flex_row().flex_wrap().gap_1p5();
                     for opt in opts {
                         let oid = opt.id.clone();
@@ -515,6 +684,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
 fn screen_with_create(ui: Ui, state: MobileState, create_open: Signal<bool>) -> impl IntoElement {
     let model = computed(move || build_schedules_model(ui));
     let scopes = computed(move || model.get().scopes);
+    let bots = computed(move || model.get().bots);
 
     let list_view = scroll()
         .w_full()
@@ -549,6 +719,7 @@ fn screen_with_create(ui: Ui, state: MobileState, create_open: Signal<bool>) -> 
                         .into_element();
                     }
 
+                    let is_multi_host = m.is_multi_host;
                     let mut col = view().w_full().gap_5();
 
                     if !m.schedules.is_empty() {
@@ -557,7 +728,15 @@ fn screen_with_create(ui: Ui, state: MobileState, create_open: Signal<bool>) -> 
                             .into_iter()
                             .map(|row| {
                                 let sid = row.id.clone();
-                                let meta = format!("{} · {}", row.project_name, row.cron);
+                                let shost = row.host_id.clone();
+                                let meta = if is_multi_host && !row.host_name.trim().is_empty() {
+                                    format!(
+                                        "{} · {} · {}",
+                                        row.project_name, row.host_name, row.cron
+                                    )
+                                } else {
+                                    format!("{} · {}", row.project_name, row.cron)
+                                };
                                 view()
                                     .w_full()
                                     .px_4()
@@ -599,11 +778,11 @@ fn screen_with_create(ui: Ui, state: MobileState, create_open: Signal<bool>) -> 
                                     .child(
                                         mobile_inline_button("Run", Variant::Quiet, move |_| {
                                             trigger_haptic(Haptic::Selection);
-                                            dispatch(
-                                                ui,
-                                                "schedule.run",
-                                                json!({ "schedule_id": sid }),
-                                            );
+                                            let mut params = json!({ "schedule_id": sid });
+                                            if !shost.is_empty() {
+                                                params["host_id"] = json!(&shost);
+                                            }
+                                            dispatch(ui, "schedule.run", params);
                                         })
                                         .disabled(move || ui.is_method_pending("schedule.run")),
                                     )
@@ -631,7 +810,15 @@ fn screen_with_create(ui: Ui, state: MobileState, create_open: Signal<bool>) -> 
                                 let tid = row.thread_id.clone();
                                 let sid = row.id.clone();
                                 let enabled = row.enabled;
-                                let scope_tag = format!("Bot · {}", row.scope_label);
+                                let scope_tag = if is_multi_host && !row.host_name.trim().is_empty()
+                                {
+                                    format!(
+                                        "{} · {} · {}",
+                                        row.bot_label, row.host_name, row.scope_label
+                                    )
+                                } else {
+                                    format!("{} · {}", row.bot_label, row.scope_label)
+                                };
                                 view()
                                     .w_full()
                                     .px_4()
@@ -821,7 +1008,7 @@ fn screen_with_create(ui: Ui, state: MobileState, create_open: Signal<bool>) -> 
                     "New Schedule".into(),
                     false,
                     close_cb,
-                    new_schedule_sheet_body(ui, scopes, create_open),
+                    new_schedule_sheet_body(ui, scopes, bots, create_open),
                 )
                 .into_element()
             } else {

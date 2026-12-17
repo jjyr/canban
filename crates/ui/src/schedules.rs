@@ -2208,6 +2208,8 @@ struct BotScheduleRow {
     id: String,
     thread_id: String,
     bot_name: String,
+    host_name: Option<String>,
+    host_offline: bool,
     name: String,
     cron: String,
     enabled: bool,
@@ -2215,27 +2217,72 @@ struct BotScheduleRow {
 
 fn bot_schedules_section(ui: Ui) -> impl IntoElement {
     let rows = computed(move || {
+        let hosts = ui.hosts.get();
         ui.snapshot.with(|snap| {
+            let is_multi_host = crate::chats::state::is_multi_host_workspace(snap, &hosts);
             let mut list: Vec<BotScheduleRow> = snap
                 .bot_schedules
                 .iter()
                 .map(|sc| {
+                    let direct_host = snap.host_of(&sc.id);
+                    let sched_host =
+                        if direct_host != "local" || snap.entity_hosts.contains_key(&sc.id) {
+                            direct_host
+                        } else {
+                            snap.host_of(&sc.bot_id)
+                        };
                     let bare = crate::chats::state::strip_host_prefix(&sc.bot_id);
+                    let bare_is_main =
+                        bare.eq_ignore_ascii_case("main") || bare.eq_ignore_ascii_case("chief");
                     let bot = snap.bots.iter().find(|b| {
-                        b.id == sc.bot_id || crate::chats::state::strip_host_prefix(&b.id) == bare
+                        snap.host_of(&b.id) == sched_host
+                            && (b.id == sc.bot_id
+                                || crate::chats::state::strip_host_prefix(&b.id) == bare
+                                || (bare_is_main && crate::chats::state::is_main_bot(b)))
                     });
                     let bot_name = bot
                         .map(crate::chats::state::bot_display_name)
-                        .unwrap_or_else(|| bare.to_owned());
-                    let thread_id = snap
-                        .chat_threads
-                        .iter()
-                        .find(|t| {
-                            t.bot_id.as_deref() == Some(sc.bot_id.as_str())
-                                || bot.is_some_and(|b| t.bot_id.as_deref() == Some(b.id.as_str()))
+                        .unwrap_or_else(|| {
+                            if bare_is_main {
+                                "Bot".to_owned()
+                            } else {
+                                bare.to_owned()
+                            }
+                        });
+                    let host_name = is_multi_host
+                        .then(|| {
+                            crate::chats::state::resolve_host_display_name(snap, &hosts, sched_host)
                         })
-                        .map(|t| t.id.clone())
-                        .unwrap_or_else(|| canban_types::bot_thread_id(&sc.bot_id));
+                        .filter(|s| !s.trim().is_empty());
+                    let host_offline =
+                        crate::chats::state::is_host_offline(snap, &hosts, sched_host);
+                    let thread_id = if let Some(b) = bot {
+                        crate::chats::state::find_bot_primary_thread_id(snap, b)
+                    } else if bare_is_main {
+                        crate::chats::state::find_main_thread_id_for_host(snap, sched_host)
+                    } else {
+                        snap.chat_threads
+                            .iter()
+                            .find(|t| {
+                                !t.archived
+                                    && t.external_channel.is_none()
+                                    && snap.host_of(&t.id) == sched_host
+                                    && (t.bot_id.as_deref() == Some(sc.bot_id.as_str())
+                                        || t.bot_id
+                                            .as_deref()
+                                            .map(crate::chats::state::strip_host_prefix)
+                                            == Some(bare))
+                            })
+                            .map(|t| t.id.clone())
+                            .unwrap_or_else(|| {
+                                let raw_tid = canban_types::bot_thread_id(bare);
+                                if sched_host == "local" {
+                                    raw_tid
+                                } else {
+                                    canban_types::qualify_host_id(sched_host, &raw_tid)
+                                }
+                            })
+                    };
                     let name = if sc.name.trim().is_empty() {
                         "Schedule".to_owned()
                     } else {
@@ -2245,6 +2292,8 @@ fn bot_schedules_section(ui: Ui) -> impl IntoElement {
                         id: sc.id.clone(),
                         thread_id,
                         bot_name,
+                        host_name,
+                        host_offline,
                         name,
                         cron: sc.cron.clone(),
                         enabled: sc.enabled,
@@ -2255,7 +2304,9 @@ fn bot_schedules_section(ui: Ui) -> impl IntoElement {
                 b.enabled
                     .cmp(&a.enabled)
                     .then_with(|| a.bot_name.cmp(&b.bot_name))
+                    .then_with(|| a.host_name.cmp(&b.host_name))
                     .then_with(|| a.name.cmp(&b.name))
+                    .then_with(|| a.id.cmp(&b.id))
             });
             list
         })
@@ -2286,6 +2337,30 @@ fn bot_schedules_section(ui: Ui) -> impl IntoElement {
             let tid = row.thread_id.clone();
             let sid = row.id.clone();
             let next_enabled = !row.enabled;
+            let mut bot_meta = view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .flex_shrink_0()
+                .child(muted(row.bot_name).text_size(px(11.)).flex_shrink_0());
+            if let Some(host_name) = row.host_name {
+                let mut host_suffix = view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .flex_shrink(0.5)
+                    .min_w(px(0.))
+                    .max_w(px(120.))
+                    .overflow_hidden()
+                    .child(muted("·").text_size(px(11.)).flex_shrink_0());
+                if row.host_offline {
+                    host_suffix =
+                        host_suffix.child(view().flex_shrink_0().child(status_dot(MUTED)));
+                }
+                host_suffix =
+                    host_suffix.child(muted(host_name).text_size(px(11.)).min_w(px(0.)).truncate());
+                bot_meta = bot_meta.child(host_suffix);
+            }
             col = col.child(
                 view()
                     .w_full()
@@ -2333,7 +2408,7 @@ fn bot_schedules_section(ui: Ui) -> impl IntoElement {
                                             .flex_1()
                                             .min_w(px(0.)),
                                     )
-                                    .child(muted(row.bot_name).text_size(px(11.)).flex_shrink_0()),
+                                    .child(bot_meta),
                             )
                             .child(
                                 muted(row.cron)

@@ -49,6 +49,10 @@ use std::{
     time::Duration,
 };
 
+pub use super::bots::{
+    BotChannelBadge, BotListRow, MobileBotsList, NestedExternalThreadRow, build_bots_list,
+};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MobileImageAttachment {
     pub name: String,
@@ -638,11 +642,9 @@ fn images_json(images: &[MobileImageAttachment]) -> Vec<Value> {
 
 /// Total actionable badge count for the mobile `Chats` tab, aligned with desktop (`needs_you.max(unread)`).
 pub(crate) fn badge_count(ui: Ui) -> usize {
-    let hosts = ui.hosts.get();
     ui.snapshot.with(|s| {
-        let operating_host = chat_state::operating_host_id(&hosts, s);
-        let needs_you = chat_state::needs_you_count_for_host(s, &operating_host);
-        let unread = chat_state::visible_chats_unread_count_for_host(s, &operating_host);
+        let needs_you = chat_state::needs_you_count_all_hosts(s);
+        let unread = chat_state::visible_chats_unread_count_all_hosts(s);
         needs_you.max(unread)
     })
 }
@@ -679,7 +681,7 @@ struct ChatsListModel {
     installed_acp_count: usize,
     show_onboarding: bool,
     search_active: bool,
-    bots: Vec<super::bots::BotListRow>,
+    bots: super::bots::MobileBotsList,
     machines: Vec<MachineChatSection>,
     archived_conversations: Vec<ConversationRow>,
 }
@@ -706,6 +708,7 @@ fn thread_conversation_project_id(thread: &ChatThreadSummary) -> Option<&str> {
 fn build_chats_list_model(ui: Ui) -> ChatsListModel {
     let profiles = ui.runtimes.get();
     let runtimes = ui.chats.acp_runtimes.get();
+    let runtimes_by_host = ui.chats.acp_runtimes_by_host.get();
     let has_acp_runtime = has_available_acp_runtime(&runtimes, &profiles);
     let installed_acp_count = runtimes.runtimes.iter().filter(|r| r.installed).count();
     let query = ui.chats.bot_search.get().trim().to_owned();
@@ -713,8 +716,14 @@ fn build_chats_list_model(ui: Ui) -> ChatsListModel {
     let hosts = ui.hosts.get();
     let creating_scopes = chat_state::creating_conversation_scopes(ui);
     ui.snapshot.with(|s| {
-        let operating_host = chat_state::operating_host_id(&hosts, s);
-        let bots = super::bots::build_bots_list(s, &runtimes, &operating_host, &query);
+        let bots = super::bots::build_bots_list_with_host_runtimes(
+            s,
+            &hosts,
+            &runtimes,
+            &runtimes_by_host,
+            "",
+            &query,
+        );
 
         let mut general_by_host: BTreeMap<String, Vec<ConversationRow>> = BTreeMap::new();
         let mut by_project: BTreeMap<String, Vec<ConversationRow>> = BTreeMap::new();
@@ -1267,12 +1276,14 @@ fn conversation_row(row: ConversationRow, now_ms: u64, state: MobileState) -> An
 fn acp_runtime_picker_list(
     ui: Ui,
     state: MobileState,
+    target_host: Signal<String>,
     selected_agent: Signal<String>,
     on_select: Option<Rc<dyn Fn(String)>>,
     on_open_settings: Option<Rc<dyn Fn()>>,
 ) -> View {
     let runtimes = computed(move || {
-        let st = ui.chats.acp_runtimes.get();
+        let cur_host = target_host.get();
+        let st = chat_state::acp_runtimes_for_host(ui, &cur_host);
         if st.runtimes.is_empty() {
             AcpRuntimesState::fallback_preview().runtimes
         } else {
@@ -1668,6 +1679,7 @@ fn archived_conversations_entry_row(
 /// Root `Chats` tab screen.
 pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
     let model = computed(move || build_chats_list_model(ui));
+    let other_hosts_expanded = signal(false);
     let archived_open = signal(false);
     let archived_search = signal(String::new());
 
@@ -1758,7 +1770,8 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     });
                     let archived_count = m.archived_conversations.len();
 
-                    if m.search_active && m.bots.is_empty() && !has_machine_convs {
+                    let bots_empty = m.bots.primary.is_empty() && m.bots.other_host_bots.is_empty();
+                    if m.search_active && bots_empty && !has_machine_convs {
                         col = col.child(empty_state(
                             Icon::Search,
                             Tone::Neutral,
@@ -1776,9 +1789,15 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         return col.into_element();
                     }
 
-                    if !m.bots.is_empty() || !m.search_active {
-                        col =
-                            col.child(super::bots::render_bots_section(ui, state, m.bots, now_ms));
+                    if !bots_empty || !m.search_active {
+                        col = col.child(super::bots::render_bots_section(
+                            ui,
+                            state,
+                            m.bots,
+                            m.search_active,
+                            other_hosts_expanded,
+                            now_ms,
+                        ));
                     }
 
                     for machine in m.machines {
@@ -1807,6 +1826,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         let machine_header = view()
                             .w_full()
                             .min_w(px(0.))
+                            .overflow_hidden()
                             .px_4()
                             .pt_1()
                             .flex_row()
@@ -1820,6 +1840,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                     .gap_2()
                                     .min_w(px(0.))
                                     .flex_1()
+                                    .overflow_hidden()
                                     .child(
                                         view()
                                             .w(px(7.))
@@ -1841,7 +1862,9 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                             .letter_spacing(px(0.6))
                                             .text_color(MUTED)
                                             .truncate()
-                                            .min_w(px(0.)),
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .overflow_hidden(),
                                     ),
                             )
                             .children(machine.offline.then(move || {
@@ -2051,6 +2074,10 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
 #[derive(Clone, PartialEq)]
 struct ChatThreadViewModel {
     thread_id: String,
+    host_id: String,
+    host_name: String,
+    host_offline: bool,
+    is_multi_host: bool,
     bot_id: Option<String>,
     bot_acp_agent: String,
     bot_model: Option<String>,
@@ -2138,11 +2165,53 @@ fn format_thread_acp_label(
     }
 }
 
+fn resolve_thread_host_id(s: &canban_types::Snapshot, thread_id: &str) -> String {
+    if let Some((host, _)) = canban_types::split_qualified_host_id(thread_id)
+        && !host.is_empty()
+    {
+        return host.to_owned();
+    }
+    let direct = s.host_of(thread_id);
+    if !direct.is_empty() {
+        return direct.to_owned();
+    }
+    "local".to_owned()
+}
+
+fn qualify_bot_id_for_host(s: &canban_types::Snapshot, host_id: &str, raw_bot_id: &str) -> String {
+    let bare = strip_host_prefix(raw_bot_id);
+    if let Some(found) = s
+        .bots
+        .iter()
+        .find(|b| b.id == raw_bot_id && s.host_of(&b.id) == host_id)
+        .or_else(|| {
+            s.bots
+                .iter()
+                .find(|b| s.host_of(&b.id) == host_id && strip_host_prefix(&b.id) == bare)
+        })
+    {
+        return found.id.clone();
+    }
+    if !host_id.is_empty()
+        && host_id != "local"
+        && canban_types::split_qualified_host_id(raw_bot_id).is_none()
+    {
+        canban_types::qualify_host_id(host_id, bare)
+    } else {
+        raw_bot_id.to_owned()
+    }
+}
+
 fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
     let profiles = ui.runtimes.get();
-    let runtimes = ui.chats.acp_runtimes.get();
+    let hosts = ui.hosts.get();
+    let thread_host = ui.snapshot.with(|s| resolve_thread_host_id(s, thread_id));
+    let runtimes = chat_state::acp_runtimes_for_host(ui, &thread_host);
     let has_acp_runtime = has_available_acp_runtime(&runtimes, &profiles);
     ui.snapshot.with(|s| {
+        let is_multi_host = chat_state::is_multi_host_workspace(s, &hosts);
+        let host_name = chat_state::resolve_host_display_name(s, &hosts, &thread_host);
+        let host_offline = chat_state::is_host_offline(s, &hosts, &thread_host);
         let thread = s.chat_threads.iter().find(|t| t.id == thread_id);
         let card_id = chat_state::card_id_for_thread(s, thread_id);
         let is_task_thread = card_id.is_some();
@@ -2162,11 +2231,19 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
             .and_then(|bid| {
                 s.bots
                     .iter()
-                    .find(|b| b.id == bid || strip_host_prefix(&b.id) == strip_host_prefix(bid))
+                    .find(|b| b.id == bid && s.host_of(&b.id) == thread_host)
+                    .or_else(|| {
+                        s.bots.iter().find(|b| {
+                            s.host_of(&b.id) == thread_host
+                                && strip_host_prefix(&b.id) == strip_host_prefix(bid)
+                        })
+                    })
             })
             .or_else(|| {
                 if is_main_thread_id(thread_id) || is_conversation {
-                    s.bots.iter().find(|b| is_main_bot(b))
+                    s.bots
+                        .iter()
+                        .find(|b| is_main_bot(b) && s.host_of(&b.id) == thread_host)
                 } else {
                     None
                 }
@@ -2180,11 +2257,10 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
             .or_else(|| chat_state::card_for_thread(s, thread_id).map(|c| c.project_id.clone()))
             .or_else(|| bot.and_then(|b| b.scope_id.clone()));
         let subtitle = if is_conversation {
-            let thread_host = s.host_of(thread_id);
             let label = match scope_id.as_deref() {
-                None => chat_state::general_display_name(s, thread_host),
+                None => chat_state::general_display_name(s, &thread_host),
                 Some(pid) if is_global_project(pid) => {
-                    chat_state::general_display_name(s, thread_host)
+                    chat_state::general_display_name(s, &thread_host)
                 }
                 Some(pid) => s
                     .projects
@@ -2195,7 +2271,7 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
                                 && strip_host_prefix(&p.id) == strip_host_prefix(pid))
                     })
                     .map(|p| p.name.clone())
-                    .unwrap_or_else(|| chat_state::general_display_name(s, thread_host)),
+                    .unwrap_or_else(|| chat_state::general_display_name(s, &thread_host)),
             };
             Some(label)
         } else {
@@ -2219,9 +2295,12 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
                 .unwrap_or_default();
             format_bot_title(&raw, true)
         } else {
-            thread
-                .map(|t| t.title.clone())
-                .filter(|n| !n.trim().is_empty())
+            bot.map(|b| format_bot_title(&b.name, false))
+                .or_else(|| {
+                    thread
+                        .map(|t| t.title.clone())
+                        .filter(|n| !n.trim().is_empty())
+                })
                 .unwrap_or_else(|| "Chat".to_owned())
         };
         let fallback_agent = bot
@@ -2321,20 +2400,41 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
             .map(|a| a.state)
             .or_else(|| thread.and_then(|t| t.active_acp_state));
 
-        let hosts = ui.hosts.get();
-        let operating_host = chat_state::operating_host_id(&hosts, s);
+        let external_channel = thread.and_then(|t| t.external_channel.clone());
+        let resolved_bot_id = bot
+            .map(|b| b.id.clone())
+            .or_else(|| thread_bot_id.map(|bid| qualify_bot_id_for_host(s, &thread_host, bid)));
+        let bare_bot_id = resolved_bot_id
+            .as_deref()
+            .map(strip_host_prefix)
+            .unwrap_or(MAIN_BOT_ID);
+
         let open_actions: Vec<PendingAction> = s
             .pending_actions
             .iter()
             .filter(|a| {
-                chat_state::is_visible_pending_action_for_host(s, &operating_host, a)
-                    && (is_main
-                        || a.thread_id == thread_id
+                if !a.status.is_open() || chat_state::pending_action_host(s, a) != thread_host {
+                    return false;
+                }
+                if external_channel.is_some() {
+                    a.thread_id == thread_id
+                } else if !is_conversation && !is_task_thread {
+                    chat_state::pending_action_matches_bot(
+                        s,
+                        a,
+                        &thread_host,
+                        bare_bot_id,
+                        thread_id,
+                        is_main,
+                    )
+                } else {
+                    a.thread_id == thread_id
                         || card_id.as_deref().is_some_and(|cid| {
                             a.resource_ref
                                 .as_ref()
                                 .is_some_and(|r| r.kind == "card" && r.id == cid)
-                        }))
+                        })
+                }
             })
             .cloned()
             .collect();
@@ -2361,13 +2461,13 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
             .map(|b| (b.id.clone(), (b.name.clone(), is_main_bot(b))))
             .collect();
 
-        let external_channel = thread.and_then(|t| t.external_channel.clone());
-
         ChatThreadViewModel {
             thread_id: thread_id.to_owned(),
-            bot_id: bot
-                .map(|b| b.id.clone())
-                .or_else(|| thread_bot_id.map(str::to_owned)),
+            host_id: thread_host,
+            host_name,
+            host_offline,
+            is_multi_host,
+            bot_id: resolved_bot_id,
             bot_acp_agent,
             bot_model,
             reasoning_effort,
@@ -2399,16 +2499,24 @@ fn open_thread_settings(
     m: &ChatThreadViewModel,
     bot_settings_open: Signal<bool>,
 ) {
-    chat_state::refresh_acp_runtimes(ui);
+    chat_state::refresh_acp_runtimes_for_host(ui, &m.host_id);
     if m.is_conversation || m.is_task_thread {
         bot_settings_open.set(true);
     } else {
         let bid = m
-            .external_channel
-            .as_ref()
-            .map(|ext| ext.bound_bot_id.clone())
-            .or_else(|| m.bot_id.clone())
-            .unwrap_or_else(|| MAIN_BOT_ID.to_owned());
+            .bot_id
+            .clone()
+            .or_else(|| {
+                m.external_channel.as_ref().map(|ext| {
+                    ui.snapshot.with_untracked(|s| {
+                        qualify_bot_id_for_host(s, &m.host_id, &ext.bound_bot_id)
+                    })
+                })
+            })
+            .unwrap_or_else(|| {
+                ui.snapshot
+                    .with_untracked(|s| qualify_bot_id_for_host(s, &m.host_id, MAIN_BOT_ID))
+            });
         state.open_sheet(MobileSheet::BotSettings(bid));
     }
 }
@@ -2461,6 +2569,9 @@ fn thread_settings_sheet_body(
     m: ChatThreadViewModel,
     open: Signal<bool>,
 ) -> impl IntoElement {
+    let thread_host = m.host_id.clone();
+    chat_state::ensure_acp_runtimes_for_host(ui, &thread_host);
+    let target_host = signal(thread_host.clone());
     let (
         initial_model,
         initial_effort,
@@ -2468,8 +2579,9 @@ fn thread_settings_sheet_body(
         init_planner_effort,
         init_worker_model,
         init_worker_effort,
-    ) = ui.chats.acp_runtimes.with_untracked(|raw_rt| {
-        let rt_state = super::bots::effective_acp_runtimes(raw_rt);
+    ) = {
+        let raw_rt = chat_state::acp_runtimes_for_host_untracked(ui, &thread_host);
+        let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
         let (norm_model, norm_effort) = super::bots::normalize_legacy_model_and_effort(
             m.bot_model.as_deref(),
             m.reasoning_effort.as_deref(),
@@ -2515,7 +2627,7 @@ fn thread_settings_sheet_body(
             we_raw.as_deref(),
         );
         (norm_model, valid_effort, pm, pe, wm, we)
-    });
+    };
     let title_sig = signal(m.title.clone());
     let agent_sig = signal(m.bot_acp_agent.clone());
     let model_sig = signal(initial_model);
@@ -2554,10 +2666,9 @@ fn thread_settings_sheet_body(
         }
         let new_agent = agent_sig.get_untracked().trim().to_owned();
         let new_model = model_sig.get_untracked().trim().to_owned();
-        let rt_state = ui
-            .chats
-            .acp_runtimes
-            .with_untracked(super::bots::effective_acp_runtimes);
+        let host_now = target_host.get_untracked();
+        let raw_rt = chat_state::acp_runtimes_for_host_untracked(ui, &host_now);
+        let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
         let new_model_opt = (!new_model.is_empty()).then_some(new_model.as_str());
         let is_orch = super::bots::is_orchestrator_mode(&rt_state, &new_agent, new_model_opt);
         let new_effort = if is_orch {
@@ -2679,10 +2790,18 @@ fn thread_settings_sheet_body(
                 .child(acp_runtime_picker_list(
                     ui,
                     state,
+                    target_host,
                     agent_sig,
                     Some(Rc::new(move |next_agent: String| {
+                        let host_now = target_host.get_untracked();
                         model_sig.set(String::new());
-                        super::bots::reconcile_effort_signal(ui, &next_agent, "", effort_sig);
+                        super::bots::reconcile_effort_signal_for_host(
+                            ui,
+                            &host_now,
+                            &next_agent,
+                            "",
+                            effort_sig,
+                        );
                         planner_model_sig.set(String::new());
                         planner_effort_sig.set(None);
                         worker_model_sig.set(String::new());
@@ -2698,11 +2817,17 @@ fn thread_settings_sheet_body(
                 .gap_1p5()
                 .child(section_header("MODEL", None))
                 .child(super::bots::searchable_model_dropdown(
-                    ui, agent_sig, model_sig, effort_sig, false,
+                    ui,
+                    target_host,
+                    agent_sig,
+                    model_sig,
+                    effort_sig,
+                    false,
                 )),
         )
         .child(super::bots::model_effort_or_orchestrator_section(
             ui,
+            target_host,
             agent_sig,
             model_sig,
             effort_sig,
@@ -2907,6 +3032,10 @@ pub(super) fn embedded_thread_view(
     thread_id: String,
     top_slot: Option<AnyElement>,
 ) -> View {
+    let init_host = ui
+        .snapshot
+        .with_untracked(|s| resolve_thread_host_id(s, &thread_id));
+    chat_state::ensure_acp_runtimes_for_host(ui, &init_host);
     let model = computed({
         let tid = thread_id.clone();
         move || build_thread_view_model(ui, &tid)
@@ -2917,6 +3046,10 @@ pub(super) fn embedded_thread_view(
 
 /// Pushed mobile Chat thread page (`MobileRoute::Chat { thread_id }`).
 pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoElement {
+    let init_host = ui
+        .snapshot
+        .with_untracked(|s| resolve_thread_host_id(s, &thread_id));
+    chat_state::ensure_acp_runtimes_for_host(ui, &init_host);
     let model = computed({
         let tid = thread_id.clone();
         move || build_thread_view_model(ui, &tid)
@@ -2946,6 +3079,14 @@ fn thread_view_inner(
     bot_settings_open: Signal<bool>,
     top_slot: Option<AnyElement>,
 ) -> View {
+    // Retry loading ACP runtimes whenever the active thread's host changes or reconnects.
+    let runtime_host_state = computed(move || model.with(|m| (m.host_id.clone(), m.host_offline)));
+    effect(move || {
+        let (host_id, host_offline) = runtime_host_state.get();
+        if !host_offline {
+            chat_state::ensure_acp_runtimes_for_host(ui, &host_id);
+        }
+    });
     let needs_you_expanded = signal(true);
     #[cfg(target_arch = "wasm32")]
     let initial_msgs = if ui.is_backend_connected() {
@@ -3164,10 +3305,20 @@ fn thread_view_inner(
         }
     }
 
+    let fetch_inputs = computed(move || {
+        model.with(|m| {
+            (
+                m.thread_id.clone(),
+                m.last_sequence,
+                m.active_acp_state,
+                m.open_actions.len(),
+            )
+        })
+    });
     effect(move || {
-        let m = model.get();
-        let tid = m.thread_id.clone();
-        let seq = m.last_sequence;
+        let (tid, seq, active_acp_state, open_actions_len) = fetch_inputs.get();
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = (active_acp_state, open_actions_len);
         let r_tick = retry_tick.get();
         let r_epoch = ui.reconnect_epoch.get();
         let reconnect_bumped = last_reconnect_epoch.replace(r_epoch) != r_epoch;
@@ -3199,11 +3350,11 @@ fn thread_view_inner(
                 r_tick,
                 r_epoch,
                 seq,
-                m.active_acp_state,
-                m.open_actions.len(),
+                active_acp_state,
+                open_actions_len,
             );
             let prev = last_fetch_state.with(|s| s.clone());
-            let open_actions_changed = prev.as_ref().is_some_and(|p| p.6 != m.open_actions.len());
+            let open_actions_changed = prev.as_ref().is_some_and(|p| p.6 != open_actions_len);
             let gap_tick_changed = prev.as_ref().is_some_and(|p| p.1 != gap_tick);
             let retry_triggered = prev.as_ref().is_some_and(|p| p.2 != r_tick);
             let reconnect_triggered =
@@ -5071,10 +5222,19 @@ fn pushed_page_shell(
         .header_style_with(|s| s.text_color(TEXT).tint_color(ACCENT))
         .title(move || {
             let m = model.get();
-            if let Some(ref ext) = m.external_channel {
+            let base = if let Some(ref ext) = m.external_channel {
                 external_channel_header_lines(ext, &m.title).0
             } else {
                 m.title
+            };
+            if m.is_multi_host
+                && !m.is_conversation
+                && !m.is_task_thread
+                && !m.host_name.trim().is_empty()
+            {
+                format!("{base} · {}", m.host_name)
+            } else {
+                base
             }
         })
         .on_dismiss(move |_: &()| state.pop())
@@ -5084,7 +5244,11 @@ fn pushed_page_shell(
         page = page.header_right_items(move || {
             let m = model.get();
             if let Some(ext) = m.external_channel {
-                let bound_bot_id = ext.bound_bot_id;
+                let bound_bot_id = m.bot_id.clone().unwrap_or_else(|| {
+                    ui.snapshot.with_untracked(|s| {
+                        qualify_bot_id_for_host(s, &m.host_id, &ext.bound_bot_id)
+                    })
+                });
                 let mut header_items = vec![
                     HeaderItem::symbol("gearshape")
                         .key("chat-bot-settings")
@@ -5191,6 +5355,10 @@ fn pushed_page_shell(
         let center =
             dynamic(move || {
                 let m = model.get();
+                let show_bot_host = m.is_multi_host
+                    && !m.is_conversation
+                    && !m.is_task_thread
+                    && !m.host_name.trim().is_empty();
                 let (line1, line2, ext_icon) = if let Some(ref ext) = m.external_channel {
                     let (l1, l2) = external_channel_header_lines(ext, &m.title);
                     (
@@ -5201,19 +5369,61 @@ fn pushed_page_shell(
                 } else {
                     (m.title, m.subtitle, None)
                 };
-                view()
+                let title_row = view()
                     .w_full()
                     .min_w(px(0.))
                     .overflow_hidden()
+                    .flex_row()
                     .items_center()
+                    .justify_center()
+                    .gap_1()
                     .child(
                         text(line1)
                             .text_size(px(15.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(TEXT)
                             .truncate()
-                            .min_w(px(0.)),
+                            .flex_shrink(1.0)
+                            .min_w(px(0.))
+                            .overflow_hidden(),
                     )
+                    .children(show_bot_host.then(|| {
+                        let mut host_el = view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink(0.5)
+                            .min_w(px(0.))
+                            .max_w(px(120.))
+                            .overflow_hidden();
+                        if m.host_offline {
+                            host_el = host_el.child(
+                                view()
+                                    .w(px(5.))
+                                    .h(px(5.))
+                                    .rounded_full()
+                                    .bg(MUTED)
+                                    .opacity(0.7)
+                                    .flex_shrink_0(),
+                            );
+                        }
+                        host_el.child(
+                            text(format!("· {}", m.host_name))
+                                .text_size(px(12.5))
+                                .text_color(MUTED)
+                                .opacity(if m.host_offline { 0.7 } else { 0.85 })
+                                .truncate()
+                                .flex_shrink(1.0)
+                                .min_w(px(0.))
+                                .overflow_hidden(),
+                        )
+                    }));
+                view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .items_center()
+                    .child(title_row)
                     .children(line2.map(|sub| {
                         view()
                             .flex_row()
@@ -5243,7 +5453,11 @@ fn pushed_page_shell(
             .child(dynamic(move || {
                 let m = model.get();
                 if let Some(ext) = m.external_channel {
-                    let bound_bot_id = ext.bound_bot_id;
+                    let bound_bot_id = m.bot_id.clone().unwrap_or_else(|| {
+                        ui.snapshot.with_untracked(|s| {
+                            qualify_bot_id_for_host(s, &m.host_id, &ext.bound_bot_id)
+                        })
+                    });
                     return press_target()
                         .w(px(44.))
                         .h(px(44.))
@@ -5326,7 +5540,16 @@ fn resolve_mobile_action(ui: Ui, action_id: String, opt_id: String) {
         "approve" | "allow" | "allow_once" | "allow_always" | "dispatch"
     );
     let aid_cb = action_id.clone();
-    let params = json!({
+    let target_host = ui.snapshot.with_untracked(|s| {
+        s.pending_actions
+            .iter()
+            .find(|a| a.id == action_id)
+            .map(|a| chat_state::pending_action_host(s, a).to_owned())
+            .filter(|h| !h.is_empty())
+            .or_else(|| remote_host_for_entity(ui, &action_id))
+            .unwrap_or_else(|| s.host_of(&action_id).to_owned())
+    });
+    let mut params = json!({
         "action_id": action_id,
         "resolution_request_key": req_key,
         "option_id": opt_id,
@@ -5334,15 +5557,21 @@ fn resolve_mobile_action(ui: Ui, action_id: String, opt_id: String) {
         "choice": opt_id,
         "approved": approved,
     });
+    if !target_host.is_empty() {
+        params["host_id"] = json!(&target_host);
+    }
     ui.spawn(async move {
-        let res = ui.call_routed_async("action.resolve", params, None).await;
+        let route_host = (!target_host.is_empty()).then_some(target_host.as_str());
+        let res = ui
+            .call_routed_async("action.resolve", params, route_host)
+            .await;
         if let Some(mut s) = ui.chats.resolving_actions.try_get() {
             s.remove(&aid_cb);
             let _ = ui.chats.resolving_actions.try_set(s);
         }
         match res {
             Ok(val) => {
-                ui.record_committed_write("action.resolve", &val, "");
+                ui.record_committed_write("action.resolve", &val, &target_host);
                 ui.finish_in_flight(op_id, true, None);
                 if let Some(e) = ui.chats.epoch.try_get() {
                     let _ = ui.chats.epoch.try_set(e.wrapping_add(1));

@@ -3,7 +3,7 @@
 
 use crate::chats::bot_drawer::channel_platform_icon_button;
 use crate::chats::channel_state::{self, ChannelVerifyStatus};
-use crate::chats::state::channel_platform_icon;
+use crate::chats::state::{self as chat_state, channel_platform_icon};
 use crate::presenter::Ui;
 use canban_types::{
     ChannelAccountStatus, ChannelAccountSummary, ChannelPlatform, PairingRequest, PairingStatus,
@@ -12,9 +12,53 @@ use canban_ui_kit::{tokens::*, *};
 use nsh_core::prelude::*;
 
 #[derive(Clone, PartialEq, Eq)]
+struct ChannelAccountRow {
+    account: ChannelAccountSummary,
+    host_name: Option<String>,
+    host_offline: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ChannelPairingRow {
+    pairing: PairingRequest,
+    host_name: Option<String>,
+    host_offline: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SettingsMachineOption {
+    host_id: String,
+    name: String,
+    offline: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
 struct ChannelsSettingsModel {
-    accounts: Vec<ChannelAccountSummary>,
-    pairings: Vec<PairingRequest>,
+    is_multi_host: bool,
+    accounts: Vec<ChannelAccountRow>,
+    pairings: Vec<ChannelPairingRow>,
+    target_hosts: Vec<SettingsMachineOption>,
+}
+
+fn render_host_suffix(host_name: String, host_offline: bool) -> View {
+    let mut suffix = view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .flex_shrink(0.5)
+        .min_w(px(0.))
+        .max_w(px(120.))
+        .overflow_hidden()
+        .child(muted("·").text_size(px(11.5)).flex_shrink_0());
+    if host_offline {
+        suffix = suffix.child(view().flex_shrink_0().child(status_dot(MUTED)));
+    }
+    suffix.child(
+        muted(host_name)
+            .text_size(px(11.5))
+            .min_w(px(0.))
+            .truncate(),
+    )
 }
 
 fn account_handle(acc: &ChannelAccountSummary) -> String {
@@ -53,16 +97,81 @@ fn status_label(st: ChannelAccountStatus) -> (&'static str, Tone) {
 
 pub fn section_view(ui: Ui) -> impl IntoElement {
     let model = computed(move || {
+        let hosts = ui.hosts.get();
         ui.snapshot.with(|snap| {
-            let accounts = snap.channel_accounts.clone();
+            let is_multi_host = chat_state::is_multi_host_workspace(snap, &hosts);
+            let accounts = snap
+                .channel_accounts
+                .iter()
+                .map(|acc| {
+                    let direct = snap.host_of(&acc.id);
+                    let acc_host = if direct != "local" || snap.entity_hosts.contains_key(&acc.id) {
+                        direct
+                    } else {
+                        snap.host_of(&acc.default_bot_id)
+                    };
+                    let host_name = is_multi_host
+                        .then(|| chat_state::resolve_host_display_name(snap, &hosts, acc_host))
+                        .filter(|s| !s.trim().is_empty());
+                    let host_offline = chat_state::is_host_offline(snap, &hosts, acc_host);
+                    ChannelAccountRow {
+                        account: acc.clone(),
+                        host_name,
+                        host_offline,
+                    }
+                })
+                .collect();
             let pairings = snap
                 .channel_pairings
                 .iter()
                 .filter(|p| p.status == PairingStatus::Pending)
-                .cloned()
+                .map(|p| {
+                    let direct = snap.host_of(&p.id);
+                    let pair_host = if direct != "local" || snap.entity_hosts.contains_key(&p.id) {
+                        direct
+                    } else {
+                        snap.host_of(&p.account_id)
+                    };
+                    let host_name = is_multi_host
+                        .then(|| chat_state::resolve_host_display_name(snap, &hosts, pair_host))
+                        .filter(|s| !s.trim().is_empty());
+                    let host_offline = chat_state::is_host_offline(snap, &hosts, pair_host);
+                    ChannelPairingRow {
+                        pairing: p.clone(),
+                        host_name,
+                        host_offline,
+                    }
+                })
                 .collect();
-            ChannelsSettingsModel { accounts, pairings }
+            let target_hosts = chat_state::ordered_target_hosts(snap, &hosts)
+                .into_iter()
+                .map(|h| {
+                    let offline = chat_state::is_host_offline(snap, &hosts, &h.id);
+                    SettingsMachineOption {
+                        host_id: h.id,
+                        name: h.name,
+                        offline,
+                    }
+                })
+                .collect();
+            ChannelsSettingsModel {
+                is_multi_host,
+                accounts,
+                pairings,
+                target_hosts,
+            }
         })
+    });
+    let selected_host_id = computed(move || {
+        let _explicit = ui.chats.channel.settings_host_id.get();
+        let _hosts_connectivity: Vec<(String, bool)> = ui.hosts.with(|hosts| {
+            hosts
+                .iter()
+                .map(|h| (h.id.clone(), h.is_offline()))
+                .collect()
+        });
+        let _snap_hosts = ui.snapshot.with(|s| s.host_summaries.len());
+        channel_state::resolved_settings_host(ui)
     });
 
     let add_open = ui.chats.channel.settings_add_open;
@@ -101,7 +210,17 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                         if !next {
                             channel_state::clear_settings_draft(ui);
                         } else {
-                            err.set(String::new());
+                            let cur_host = channel_state::resolved_settings_host(ui);
+                            let cur_offline = ui.hosts.with_untracked(|hosts| {
+                                ui.snapshot.with_untracked(|snap| {
+                                    chat_state::is_host_offline(snap, hosts, &cur_host)
+                                })
+                            });
+                            if cur_offline {
+                                channel_state::set_settings_host(ui, String::new());
+                            } else {
+                                err.set(String::new());
+                            }
                         }
                     },
                 )),
@@ -144,6 +263,73 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                     .child(when(
                         move || !err.with(String::is_empty),
                         move || notice(move || err.get(), Tone::Danger),
+                    ))
+                    .child(when(
+                        move || model.with(|m| m.is_multi_host),
+                        move || {
+                            dynamic(move || {
+                                let hosts_list = model.with(|m| m.target_hosts.clone());
+                                let active_host = selected_host_id.get();
+                                let mut row =
+                                    view().flex_row().flex_wrap().items_center().gap_1p5();
+                                for opt in hosts_list {
+                                    let is_sel = opt.host_id == active_host;
+                                    let hid = opt.host_id.clone();
+                                    let offline = opt.offline;
+                                    row = row.child(
+                                        press_target()
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded(px(6.))
+                                            .bg(if is_sel { SELECTED } else { INSET })
+                                            .border_1()
+                                            .border_color(if is_sel { ACCENT } else { BORDER })
+                                            .hover(|s| s.bg(SELECTED))
+                                            .focus(|s| s.border_color(ACCENT))
+                                            .disabled_style(|s| s.opacity(0.45))
+                                            .disabled(offline)
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .on_press(move || {
+                                                if !offline {
+                                                    channel_state::set_settings_host(
+                                                        ui,
+                                                        hid.clone(),
+                                                    );
+                                                }
+                                            })
+                                            .child(status_dot(if offline {
+                                                MUTED
+                                            } else {
+                                                SUCCESS
+                                            }))
+                                            .child(
+                                                label(opt.name)
+                                                    .text_size(px(12.))
+                                                    .text_color(if offline { MUTED } else { TEXT })
+                                                    .font_weight(if is_sel {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
+                                                    .max_w(px(140.))
+                                                    .truncate(),
+                                            )
+                                            .children(
+                                                offline
+                                                    .then(|| muted("Offline").text_size(px(11.))),
+                                            ),
+                                    );
+                                }
+                                view()
+                                    .gap_1()
+                                    .min_w(px(0.))
+                                    .child(muted("Machine").text_size(px(11.5)))
+                                    .child(row)
+                                    .into_element()
+                            })
+                        },
                     ))
                     .child(
                         view()
@@ -494,7 +680,12 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                 let pending_del = confirm_delete.get();
                 let current_edit = editing_id.get();
                 let mut col = view().gap_0().min_w(px(0.));
-                for acc in accounts {
+                for acc_row in accounts {
+                    let ChannelAccountRow {
+                        account: acc,
+                        host_name,
+                        host_offline,
+                    } = acc_row;
                     let aid_test = acc.id.clone();
                     let aid_del = acc.id.clone();
                     let aid_arm = acc.id.clone();
@@ -591,14 +782,29 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                                                     .h(px(14.))
                                                     .flex_shrink_0(),
                                                 )
-                                                .child(
-                                                    label(handle)
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_size(px(13.))
-                                                        .truncate()
+                                                .child({
+                                                    let mut title_row = view()
+                                                        .flex_1()
                                                         .min_w(px(0.))
-                                                        .flex_1(),
-                                                )
+                                                        .overflow_hidden()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            label(handle)
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_size(px(13.))
+                                                                .truncate()
+                                                                .min_w(px(0.))
+                                                                .flex_shrink(1.0),
+                                                        );
+                                                    if let Some(hn) = host_name {
+                                                        title_row = title_row.child(
+                                                            render_host_suffix(hn, host_offline),
+                                                        );
+                                                    }
+                                                    title_row
+                                                })
                                                 .child(status(st_text, st_tone).flex_shrink_0()),
                                         )
                                         .child(
@@ -876,7 +1082,12 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                             .into_element();
                     }
                     let mut col = view().border_t_1().border_color(BORDER).gap_0();
-                    for p in pairings {
+                    for pairing_row in pairings {
+                        let ChannelPairingRow {
+                            pairing: p,
+                            host_name,
+                            host_offline,
+                        } = pairing_row;
                         let pid_ok = p.id.clone();
                         let pid_no = p.id.clone();
                         let busy_key = format!("pair:{}", p.id);
@@ -927,6 +1138,10 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                                                 .font_family(MONO_FONT)
                                                 .text_size(px(11.5))
                                                 .flex_shrink_0(),
+                                        )
+                                        .children(
+                                            host_name
+                                                .map(|hn| render_host_suffix(hn, host_offline)),
                                         ),
                                 )
                                 .child(

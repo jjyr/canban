@@ -369,7 +369,7 @@ fn local_candidates(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn local_candidates_with_format(
+pub fn local_candidates_with_format(
     snapshot: &canban_types::Snapshot,
     runtimes: &[canban_types::RuntimeConfig],
     local_tags: &BTreeSet<String>,
@@ -381,34 +381,47 @@ fn local_candidates_with_format(
 ) -> Vec<EditorCompletionItem> {
     if trigger == '@' {
         let operating_host = crate::chats::state::operating_host_id_from_snapshot(snapshot);
-        let has_remote = snapshot.host_summaries.len() >= 2;
+        let target_host = {
+            let trimmed = target.trim();
+            if trimmed.is_empty() {
+                operating_host.clone()
+            } else if crate::chats::state::is_global_project(trimmed) {
+                canban_types::split_qualified_host_id(trimmed)
+                    .map(|(h, _)| h.to_owned())
+                    .unwrap_or_else(|| operating_host.clone())
+            } else {
+                snapshot.project_host(trimmed).to_owned()
+            }
+        };
+        let is_multi_host = crate::chats::state::is_multi_host_workspace(snapshot, &[]);
         let mut bots: Vec<&canban_types::Bot> = snapshot
             .bots
             .iter()
-            .filter(|b| {
-                b.enabled
-                    && (!crate::chats::state::is_main_bot(b)
-                        || snapshot.host_of(&b.id) == operating_host)
-            })
+            .filter(|b| b.enabled && snapshot.host_of(&b.id) == target_host)
             .collect();
         bots.sort_by(|a, b| {
             crate::chats::state::is_main_bot(b)
                 .cmp(&crate::chats::state::is_main_bot(a))
                 .then_with(|| a.slug.cmp(&b.slug))
+                .then_with(|| a.id.cmp(&b.id))
         });
         let mut out = Vec::new();
-        let mut seen = BTreeSet::new();
+        let mut seen_slugs: BTreeSet<String> = BTreeSet::new();
         for b in bots {
             let slug = b.slug.trim();
-            if slug.is_empty() || !seen.insert(slug.to_owned()) {
+            if slug.is_empty() || !seen_slugs.insert(slug.to_owned()) {
                 continue;
             }
-            let is_main = crate::chats::state::is_main_bot(b);
+            let hid = snapshot.host_of(&b.id);
             let display = crate::chats::state::bot_display_name(b);
             let agent = b.acp_agent.trim();
-            let host_suffix = if has_remote && !is_main {
-                let hid = snapshot.host_of(&b.id);
-                format!(" · {}", snapshot.host_display_name(hid))
+            let host_suffix = if is_multi_host {
+                let host_label = snapshot.host_display_name(hid);
+                if snapshot.is_host_offline(hid) {
+                    format!(" · {host_label} (offline)")
+                } else {
+                    format!(" · {host_label}")
+                }
             } else {
                 String::new()
             };
@@ -428,7 +441,7 @@ fn local_candidates_with_format(
         }
         let project = snapshot.projects.iter().find(|p| p.id == target);
         for p in runtimes.iter().filter(|p| p.enabled) {
-            if !seen.insert(p.id.clone()) {
+            if !seen_slugs.insert(p.id.clone()) {
                 continue;
             }
             let (prov, overridden) = crate::runtimes::effective_provider_name(p, project);

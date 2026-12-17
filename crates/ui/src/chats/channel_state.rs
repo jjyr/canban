@@ -4,9 +4,9 @@
 use crate::InFlightMutationKind;
 use crate::presenter::Ui;
 use canban_types::{
-    ChannelBinding, ChannelPlatform, ChannelPolicyConfig, DmPolicy, DmScope, GroupPolicy,
-    GroupSenderPolicy, GroupTrigger, MAIN_BOT_ID, MAIN_THREAD_ID, PermissionMode, PermissionPolicy,
-    bot_thread_id,
+    ChannelAccountSummary, ChannelBinding, ChannelPlatform, ChannelPolicyConfig, DmPolicy, DmScope,
+    GroupPolicy, GroupSenderPolicy, GroupTrigger, MAIN_BOT_ID, PairingRequest, PermissionMode,
+    PermissionPolicy, Snapshot,
 };
 use nsh_core::prelude::*;
 use serde_json::json;
@@ -153,6 +153,7 @@ pub struct ChannelState {
     pub bind_draft: Signal<ChannelBindDraft>,
     pub busy_ids: Signal<BTreeSet<String>>,
     pub settings_add_open: Signal<bool>,
+    pub settings_host_id: Signal<String>,
     pub settings_platform: Signal<ChannelPlatform>,
     pub settings_token: Signal<String>,
     pub settings_app_id: Signal<String>,
@@ -170,6 +171,7 @@ impl ChannelState {
             bind_draft: signal(ChannelBindDraft::default()),
             busy_ids: signal(BTreeSet::new()),
             settings_add_open: signal(false),
+            settings_host_id: signal(String::new()),
             settings_platform: signal(ChannelPlatform::Telegram),
             settings_token: signal(String::new()),
             settings_app_id: signal(String::new()),
@@ -212,13 +214,42 @@ pub fn is_busy(ui: Ui, id: &str) -> bool {
     ui.chats.channel.busy_ids.with(|set| set.contains(id))
 }
 
-fn resolve_target_host(ui: Ui, entity_id: Option<&str>) -> String {
-    if let Some(id) = entity_id.filter(|s| !s.is_empty()) {
-        let host = ui.snapshot.with_untracked(|s| s.host_of(id).to_owned());
-        if !host.is_empty() {
-            return host;
+/// Resolves the active Bot Drawer's owning host ID (`target_host_id` -> `snap.host_of(bot_id)` -> operating host).
+pub fn active_drawer_host(ui: Ui) -> String {
+    let (target_host, bot_id) = ui.chats.bot_settings.with_untracked(|s| {
+        (
+            s.target_host_id.trim().to_owned(),
+            s.bot_id.trim().to_owned(),
+        )
+    });
+    if !bot_id.is_empty() {
+        let from_snap = ui.snapshot.with_untracked(|s| {
+            let h = s.host_of(&bot_id);
+            if h != "local" || s.entity_hosts.contains_key(&bot_id) {
+                Some(h.to_owned())
+            } else {
+                None
+            }
+        });
+        if let Some(h) = from_snap {
+            return h;
         }
     }
+    if !target_host.is_empty() {
+        return target_host;
+    }
+    if !bot_id.is_empty() {
+        let h = ui
+            .snapshot
+            .with_untracked(|s| s.host_of(&bot_id).to_owned());
+        if !h.is_empty() {
+            return h;
+        }
+    }
+    operating_host_fallback(ui)
+}
+
+fn operating_host_fallback(ui: Ui) -> String {
     let hosts = ui.hosts.get_untracked();
     let operating = ui
         .snapshot
@@ -230,10 +261,92 @@ fn resolve_target_host(ui: Ui, entity_id: Option<&str>) -> String {
     }
 }
 
+fn resolve_target_host(ui: Ui, entity_id: Option<&str>) -> String {
+    if let Some(id) = entity_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let resolved = ui.snapshot.with_untracked(|s| {
+            let direct = s.host_of(id);
+            if direct != "local" || s.entity_hosts.contains_key(id) {
+                return Some(direct.to_owned());
+            }
+            if let Some(b) = s.channel_bindings.iter().find(|b| b.id == id) {
+                let bh = s.host_of(&b.bot_id);
+                if bh != "local" {
+                    return Some(bh.to_owned());
+                }
+                let ah = s.host_of(&b.account_id);
+                if ah != "local" {
+                    return Some(ah.to_owned());
+                }
+            }
+            if let Some(acc) = s.channel_accounts.iter().find(|a| a.id == id) {
+                let bh = s.host_of(&acc.default_bot_id);
+                if bh != "local" {
+                    return Some(bh.to_owned());
+                }
+            }
+            if let Some(p) = s.channel_pairings.iter().find(|p| p.id == id) {
+                let ah = s.host_of(&p.account_id);
+                if ah != "local" {
+                    return Some(ah.to_owned());
+                }
+            }
+            None
+        });
+        if let Some(host) = resolved {
+            return host;
+        }
+    }
+    operating_host_fallback(ui)
+}
+
+/// Host-scoped `ChannelAccountSummary` list for `host_id` (prevents cross-host account mixing in Bot Drawer).
+pub fn channel_accounts_for_host(snapshot: &Snapshot, host_id: &str) -> Vec<ChannelAccountSummary> {
+    snapshot
+        .channel_accounts
+        .iter()
+        .filter(|a| super::state::channel_account_belongs_to_host(snapshot, a, host_id))
+        .cloned()
+        .collect()
+}
+
+/// Host-scoped `ChannelBinding` list for `(host_id, bot_id)`.
+pub fn channel_bindings_for_bot(
+    snapshot: &Snapshot,
+    host_id: &str,
+    bot_id: &str,
+) -> Vec<ChannelBinding> {
+    let bare = super::state::strip_host_prefix(bot_id);
+    snapshot
+        .channel_bindings
+        .iter()
+        .filter(|b| super::state::channel_binding_matches_bot(snapshot, b, host_id, bare))
+        .cloned()
+        .collect()
+}
+
+/// Host-scoped pending `PairingRequest` list for `host_id` (optionally filtered to `account_ids`).
+pub fn channel_pairings_for_host(
+    snapshot: &Snapshot,
+    host_id: &str,
+    account_ids: Option<&BTreeSet<String>>,
+) -> Vec<PairingRequest> {
+    snapshot
+        .channel_pairings
+        .iter()
+        .filter(|p| {
+            super::state::channel_pairing_belongs_to_host(snapshot, p, host_id)
+                && account_ids.is_none_or(|ids| ids.contains(&p.account_id))
+        })
+        .cloned()
+        .collect()
+}
+
 pub fn open_bind_panel(ui: Ui) {
+    let host_id = active_drawer_host(ui);
     let default_existing = ui.snapshot.with_untracked(|s| {
         s.channel_accounts
-            .first()
+            .iter()
+            .find(|a| super::state::channel_account_belongs_to_host(s, a, &host_id))
             .map(|a| a.id.clone())
             .unwrap_or_default()
     });
@@ -260,6 +373,36 @@ pub fn close_bind_panel(ui: Ui) {
         d.error.clear();
         d.busy = false;
     });
+}
+
+/// Resolves the target host ID for Desktop `Settings -> Channels` (`settings_host_id` or operating host).
+pub fn resolved_settings_host(ui: Ui) -> String {
+    let explicit = ui
+        .chats
+        .channel
+        .settings_host_id
+        .with_untracked(|s| s.trim().to_owned());
+    if !explicit.is_empty() {
+        explicit
+    } else {
+        operating_host_fallback(ui)
+    }
+}
+
+/// Switches the target Machine for Desktop `Settings -> Channels` `+ Add Account`,
+/// clearing any stale verification status or error from a previous host.
+pub fn set_settings_host(ui: Ui, host_id: String) {
+    let _ = ui
+        .chats
+        .channel
+        .settings_host_id
+        .try_set(host_id.trim().to_owned());
+    let _ = ui
+        .chats
+        .channel
+        .settings_verify
+        .try_set(ChannelVerifyStatus::Idle);
+    let _ = ui.chats.channel.settings_error.try_set(String::new());
 }
 
 pub fn clear_settings_draft(ui: Ui) {
@@ -298,6 +441,15 @@ pub fn create_bot(
         });
         return;
     }
+    let target_host = active_drawer_host(ui);
+    if let Some(offline_err) = super::state::offline_remote_host_error(ui, &target_host) {
+        ui.chats.bot_settings.update(|s| {
+            s.saving = false;
+            s.error = offline_err.clone();
+        });
+        ui.notify_error(offline_err);
+        return;
+    }
     ui.chats.bot_settings.update(|s| {
         s.saving = true;
         s.error.clear();
@@ -310,35 +462,33 @@ pub fn create_bot(
         "role_instruction": role_instruction,
         "permission_policy": policy,
     });
+    if !target_host.is_empty() {
+        params["host_id"] = json!(&target_host);
+    }
     if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
         params["model"] = json!(m);
     }
     if let Some(e) = reasoning_effort.filter(|s| !s.trim().is_empty()) {
         params["reasoning_effort"] = json!(e);
     }
-    let target_host = resolve_target_host(ui, None);
     ui.spawn(async move {
-        let res = crate::backend::call_routed_async("bot.create", params, None).await;
+        let res = ui
+            .call_routed_async("bot.create", params, Some(&target_host))
+            .await;
         match res {
             Ok(val) => {
-                ui.record_committed_write("bot.create", &val, &target_host);
-                let bot_id = val["bot"]["id"].as_str().unwrap_or_default().to_owned();
-                let thread_id = val["thread"]["id"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| {
-                        if bot_id.is_empty() {
-                            MAIN_THREAD_ID.to_owned()
-                        } else {
-                            bot_thread_id(&bot_id)
-                        }
-                    });
+                let _ = ui
+                    .chats
+                    .last_created_bot_host
+                    .try_set(Some(target_host.clone()));
+                let (bot_id, thread_id) =
+                    super::state::hydrate_and_record_created_bot(ui, &val, &target_host);
                 crate::presenter::refresh(ui);
                 if let Some(mut s) = ui.chats.bot_settings.try_get() {
                     s.saving = false;
                     s.dirty = false;
                     s.create_mode = false;
+                    s.target_host_id = target_host.clone();
                     s.bot_id = bot_id.clone();
                     s.slug = val["bot"]["slug"].as_str().unwrap_or_default().to_owned();
                     s.builtin = false;
@@ -379,10 +529,20 @@ pub fn delete_bot(ui: Ui, bot_id: String) {
     let is_protected = ui.snapshot.with_untracked(|s| {
         s.bots
             .iter()
-            .find(|b| b.id == bot_id || super::state::strip_host_prefix(&b.id) == bare)
+            .find(|b| b.id == bot_id)
             .is_some_and(|b| b.builtin || super::state::is_main_bot(b))
     });
     if is_protected || ui.is_entity_pending_untracked(&bot_id) {
+        return;
+    }
+    let target_host = resolve_target_host(ui, Some(&bot_id));
+    if let Some(offline_err) = super::state::offline_remote_host_error(ui, &target_host) {
+        ui.chats.bot_settings.update(|s| {
+            s.saving = false;
+            s.confirm_delete = false;
+            s.error = offline_err.clone();
+        });
+        ui.notify_error(offline_err);
         return;
     }
     let op_id = ui.begin_in_flight(bot_id.clone(), InFlightMutationKind::BotDelete);
@@ -390,13 +550,16 @@ pub fn delete_bot(ui: Ui, bot_id: String) {
         s.saving = true;
         s.error.clear();
     });
-    let target_host = resolve_target_host(ui, Some(&bot_id));
     let _ = ui.chats.drawer_open.try_set(false);
-    super::state::open_thread(ui, MAIN_THREAD_ID.to_owned());
+    super::state::open_main(ui);
     ui.spawn(async move {
-        let res =
-            crate::backend::call_routed_async("bot.delete", json!({ "bot_id": bot_id }), None)
-                .await;
+        let mut params = json!({ "bot_id": bot_id });
+        if !target_host.is_empty() {
+            params["host_id"] = json!(&target_host);
+        }
+        let res = ui
+            .call_routed_async("bot.delete", params, Some(&target_host))
+            .await;
         match res {
             Ok(val) => {
                 ui.record_committed_write("bot.delete", &val, &target_host);
@@ -557,7 +720,24 @@ pub fn verify_channel_credentials(ui: Ui, for_settings: bool) {
             d.error.clear();
         });
     }
+    let target_host = if for_settings {
+        resolved_settings_host(ui)
+    } else {
+        active_drawer_host(ui)
+    };
+    if let Some(offline_err) = super::state::offline_remote_host_error(ui, &target_host) {
+        let status = ChannelVerifyStatus::Failed(offline_err);
+        if for_settings {
+            ui.chats.channel.settings_verify.set(status);
+        } else {
+            ui.chats.channel.bind_draft.update(|d| d.verify = status);
+        }
+        return;
+    }
     let mut params = json!({});
+    if !target_host.is_empty() {
+        params["host_id"] = json!(&target_host);
+    }
     attach_credential_params(
         &mut params,
         platform,
@@ -567,7 +747,9 @@ pub fn verify_channel_credentials(ui: Ui, for_settings: bool) {
         &app_secret,
     );
     ui.spawn(async move {
-        let res = crate::backend::call_routed_async("channel.account.verify", params, None).await;
+        let res = ui
+            .call_routed_async("channel.account.verify", params, Some(&target_host))
+            .await;
         let next = match res {
             Ok(val) => {
                 let bot_user_id = val["bot_user_id"].as_str().unwrap_or_default().to_owned();
@@ -616,6 +798,13 @@ pub fn create_channel_account_and_bind(ui: Ui, bot_id: String) {
         platform.display_name().to_owned()
     };
     let target_host = resolve_target_host(ui, Some(&bot_id));
+    if let Some(offline_err) = super::state::offline_remote_host_error(ui, &target_host) {
+        ui.chats.channel.bind_draft.update(|d| {
+            d.error = offline_err.clone();
+        });
+        ui.notify_error(offline_err);
+        return;
+    }
     let policy = draft.to_policy();
     // Scrub all secret input fields immediately on submit.
     ui.chats.channel.bind_draft.update(|d| {
@@ -629,6 +818,9 @@ pub fn create_channel_account_and_bind(ui: Ui, bot_id: String) {
         "policy": policy,
         "verify": true,
     });
+    if !target_host.is_empty() {
+        create_params["host_id"] = json!(&target_host);
+    }
     attach_credential_params(
         &mut create_params,
         platform,
@@ -638,8 +830,9 @@ pub fn create_channel_account_and_bind(ui: Ui, bot_id: String) {
         &app_secret,
     );
     ui.spawn(async move {
-        let create_res =
-            crate::backend::call_routed_async("channel.account.create", create_params, None).await;
+        let create_res = ui
+            .call_routed_async("channel.account.create", create_params, Some(&target_host))
+            .await;
         let account_id = match create_res {
             Ok(val) => {
                 ui.record_committed_write("channel.account.create", &val, &target_host);
@@ -664,17 +857,18 @@ pub fn create_channel_account_and_bind(ui: Ui, bot_id: String) {
             }
             return;
         }
-        let bind_res = crate::backend::call_routed_async(
-            "channel.binding.upsert",
-            json!({
-                "account_id": account_id,
-                "bot_id": bot_id,
-                "kind": "account",
-                "policy_override": policy,
-            }),
-            None,
-        )
-        .await;
+        let mut bind_params = json!({
+            "account_id": account_id,
+            "bot_id": bot_id,
+            "kind": "account",
+            "policy_override": policy,
+        });
+        if !target_host.is_empty() {
+            bind_params["host_id"] = json!(&target_host);
+        }
+        let bind_res = ui
+            .call_routed_async("channel.binding.upsert", bind_params, Some(&target_host))
+            .await;
         match bind_res {
             Ok(val) => {
                 ui.record_committed_write("channel.binding.upsert", &val, &target_host);
@@ -713,24 +907,32 @@ pub fn bind_existing_channel(ui: Ui, bot_id: String) {
         return;
     }
     let target_host = resolve_target_host(ui, Some(&bot_id));
+    if let Some(offline_err) = super::state::offline_remote_host_error(ui, &target_host) {
+        ui.chats.channel.bind_draft.update(|d| {
+            d.error = offline_err.clone();
+        });
+        ui.notify_error(offline_err);
+        return;
+    }
     let policy = draft.to_policy();
     ui.chats.channel.bind_draft.update(|d| {
         d.busy = true;
         d.clear_secrets();
         d.error.clear();
     });
+    let mut bind_params = json!({
+        "account_id": account_id,
+        "bot_id": bot_id,
+        "kind": "account",
+        "policy_override": policy,
+    });
+    if !target_host.is_empty() {
+        bind_params["host_id"] = json!(&target_host);
+    }
     ui.spawn(async move {
-        let res = crate::backend::call_routed_async(
-            "channel.binding.upsert",
-            json!({
-                "account_id": account_id,
-                "bot_id": bot_id,
-                "kind": "account",
-                "policy_override": policy,
-            }),
-            None,
-        )
-        .await;
+        let res = ui
+            .call_routed_async("channel.binding.upsert", bind_params, Some(&target_host))
+            .await;
         match res {
             Ok(val) => {
                 ui.record_committed_write("channel.binding.upsert", &val, &target_host);
@@ -770,12 +972,13 @@ pub fn unbind_channel(ui: Ui, binding_id: String) {
         InFlightMutationKind::ChannelBindingDelete,
     );
     ui.spawn(async move {
-        let res = crate::backend::call_routed_async(
-            "channel.binding.delete",
-            json!({ "binding_id": binding_id }),
-            None,
-        )
-        .await;
+        let mut params = json!({ "binding_id": binding_id });
+        if !target_host.is_empty() {
+            params["host_id"] = json!(&target_host);
+        }
+        let res = ui
+            .call_routed_async("channel.binding.delete", params, Some(&target_host))
+            .await;
         mark_busy(ui, &key, false);
         match res {
             Ok(val) => {
@@ -843,7 +1046,12 @@ pub fn create_channel_account_from_settings(ui: Ui) {
     } else {
         platform.display_name().to_owned()
     };
-    let target_host = resolve_target_host(ui, None);
+    let target_host = resolved_settings_host(ui);
+    if let Some(offline_err) = super::state::offline_remote_host_error(ui, &target_host) {
+        ui.chats.channel.settings_error.set(offline_err.clone());
+        ui.notify_error(offline_err);
+        return;
+    }
     // Scrub all secret input signals immediately on submit.
     scrub_settings_secrets(ui);
     ui.chats.channel.settings_busy.set(true);
@@ -853,6 +1061,9 @@ pub fn create_channel_account_from_settings(ui: Ui) {
         "default_bot_id": MAIN_BOT_ID,
         "verify": true,
     });
+    if !target_host.is_empty() {
+        params["host_id"] = json!(&target_host);
+    }
     attach_credential_params(
         &mut params,
         platform,
@@ -862,7 +1073,9 @@ pub fn create_channel_account_from_settings(ui: Ui) {
         &app_secret,
     );
     ui.spawn(async move {
-        let res = crate::backend::call_routed_async("channel.account.create", params, None).await;
+        let res = ui
+            .call_routed_async("channel.account.create", params, Some(&target_host))
+            .await;
         let _ = ui.chats.channel.settings_busy.try_set(false);
         match res {
             Ok(val) => {
@@ -928,9 +1141,14 @@ pub fn update_channel_account_credentials(
         app_secret.trim(),
     );
     let target_host = resolve_target_host(ui, Some(&account_id));
+    if !target_host.is_empty() {
+        params["host_id"] = json!(&target_host);
+    }
     mark_busy(ui, &key, true);
     ui.spawn(async move {
-        let res = crate::backend::call_routed_async("channel.account.update", params, None).await;
+        let res = ui
+            .call_routed_async("channel.account.update", params, Some(&target_host))
+            .await;
         mark_busy(ui, &key, false);
         match res {
             Ok(val) => {
@@ -959,12 +1177,13 @@ pub fn test_channel_account(ui: Ui, account_id: String) {
     let target_host = resolve_target_host(ui, Some(&account_id));
     mark_busy(ui, &key, true);
     ui.spawn(async move {
-        let res = crate::backend::call_routed_async(
-            "channel.account.test",
-            json!({ "account_id": account_id }),
-            None,
-        )
-        .await;
+        let mut params = json!({ "account_id": account_id });
+        if !target_host.is_empty() {
+            params["host_id"] = json!(&target_host);
+        }
+        let res = ui
+            .call_routed_async("channel.account.test", params, Some(&target_host))
+            .await;
         mark_busy(ui, &key, false);
         match res {
             Ok(val) => {
@@ -1001,12 +1220,13 @@ pub fn delete_channel_account(ui: Ui, account_id: String) {
         InFlightMutationKind::ChannelAccountDelete,
     );
     ui.spawn(async move {
-        let res = crate::backend::call_routed_async(
-            "channel.account.delete",
-            json!({ "account_id": account_id }),
-            None,
-        )
-        .await;
+        let mut params = json!({ "account_id": account_id });
+        if !target_host.is_empty() {
+            params["host_id"] = json!(&target_host);
+        }
+        let res = ui
+            .call_routed_async("channel.account.delete", params, Some(&target_host))
+            .await;
         mark_busy(ui, &key, false);
         match res {
             Ok(val) => {
@@ -1041,12 +1261,13 @@ pub fn approve_pairing(ui: Ui, pairing_id: String) {
         InFlightMutationKind::PairingResolve { approved: true },
     );
     ui.spawn(async move {
-        let res = crate::backend::call_routed_async(
-            "channel.pairing.approve",
-            json!({ "pairing_id": pairing_id }),
-            None,
-        )
-        .await;
+        let mut params = json!({ "pairing_id": pairing_id });
+        if !target_host.is_empty() {
+            params["host_id"] = json!(&target_host);
+        }
+        let res = ui
+            .call_routed_async("channel.pairing.approve", params, Some(&target_host))
+            .await;
         mark_busy(ui, &key, false);
         match res {
             Ok(val) => {
@@ -1081,12 +1302,13 @@ pub fn reject_pairing(ui: Ui, pairing_id: String) {
         InFlightMutationKind::PairingResolve { approved: false },
     );
     ui.spawn(async move {
-        let res = crate::backend::call_routed_async(
-            "channel.pairing.reject",
-            json!({ "pairing_id": pairing_id }),
-            None,
-        )
-        .await;
+        let mut params = json!({ "pairing_id": pairing_id });
+        if !target_host.is_empty() {
+            params["host_id"] = json!(&target_host);
+        }
+        let res = ui
+            .call_routed_async("channel.pairing.reject", params, Some(&target_host))
+            .await;
         mark_busy(ui, &key, false);
         match res {
             Ok(val) => {

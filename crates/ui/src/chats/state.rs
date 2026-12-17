@@ -393,6 +393,7 @@ pub struct ThreadMessagesState {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BotSettingsDraft {
     pub create_mode: bool,
+    pub target_host_id: String,
     pub bot_id: String,
     pub slug: String,
     pub is_main: bool,
@@ -400,6 +401,7 @@ pub struct BotSettingsDraft {
     pub enabled: bool,
     pub name: String,
     pub acp_agent: String,
+    pub acp_agent_dirty: bool,
     pub model: Option<String>,
     pub mode: Option<String>,
     pub reasoning_effort: Option<String>,
@@ -481,6 +483,9 @@ pub struct State {
     pub expanded_thinking: Signal<BTreeSet<String>>,
     pub threads: Signal<BTreeMap<String, ThreadMessagesState>>,
     pub acp_runtimes: Signal<AcpRuntimesState>,
+    pub acp_runtimes_owner_host: Signal<Option<String>>,
+    pub acp_runtimes_by_host: Signal<BTreeMap<String, AcpRuntimesState>>,
+    pub last_created_bot_host: Signal<Option<String>>,
     pub acp_picker_open: Signal<bool>,
     pub conv_menu_open: Signal<bool>,
     pub rename_conv_open: Signal<bool>,
@@ -535,6 +540,9 @@ impl State {
             expanded_thinking: signal(BTreeSet::new()),
             threads: signal(BTreeMap::new()),
             acp_runtimes: signal(AcpRuntimesState::default()),
+            acp_runtimes_owner_host: signal(None),
+            acp_runtimes_by_host: signal(BTreeMap::new()),
+            last_created_bot_host: signal(None),
             acp_picker_open: signal(false),
             conv_menu_open: signal(false),
             rename_conv_open: signal(false),
@@ -614,97 +622,90 @@ pub fn is_visible_chat_thread(thread: &ChatThreadSummary) -> bool {
             || thread.external_channel.is_some())
 }
 
-/// Exact set of `ChatThreadSummary::id` values rendered in the `Chats` surface for `operating_host`:
-/// - Single deduplicated main bot primary thread (preferring `operating_host`),
-/// - Primary threads for existing rendered custom bots (`!b.builtin && !is_main_bot(b)`),
-/// - Non-archived external channel threads whose `bound_bot_id` matches a rendered bot,
-/// - Non-archived conversation threads.
-pub fn rendered_chat_thread_ids(snapshot: &Snapshot, operating_host: &str) -> BTreeSet<String> {
+/// Exact set of `ChatThreadSummary::id` values rendered in the `Chats` surface across ALL hosts
+/// (operating-host main bot, all existing bots in `snapshot.bots` including active remote main bots
+/// and custom bots, host-scoped non-archived external channel threads bound to an existing bot on
+/// the same host, and non-archived conversation threads).
+pub fn rendered_chat_thread_ids_all_hosts(
+    snapshot: &Snapshot,
+    operating_host: &str,
+) -> BTreeSet<String> {
     let mut ids = BTreeSet::new();
 
-    // 1. Single deduplicated main bot primary thread (preferring `operating_host`).
-    let main_primary = snapshot
-        .chat_threads
-        .iter()
-        .find(|t| {
-            !t.archived
-                && t.external_channel.is_none()
-                && snapshot.host_of(&t.id) == operating_host
-                && (is_main_thread_id(&t.id)
-                    || (matches!(t.owner, ThreadOwner::Bot { .. })
-                        && t.bot_id.as_deref().is_some_and(is_main_bot_id)))
-        })
-        .or_else(|| {
-            snapshot
-                .chat_threads
-                .iter()
-                .find(|t| !t.archived && t.external_channel.is_none() && is_main_thread_id(&t.id))
-        });
-    if let Some(t) = main_primary {
-        ids.insert(t.id.clone());
+    // 1. Primary threads for all bots present in `snapshot.bots` (local + remote, main + custom).
+    let mut existing_bots_by_host: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut has_operating_main = false;
+    for bot in &snapshot.bots {
+        let bot_host = snapshot.host_of(&bot.id);
+        let bare_bot_id = strip_host_prefix(&bot.id);
+        let is_main = is_main_bot(bot);
+        if is_main && bot_host == operating_host {
+            has_operating_main = true;
+        }
+        existing_bots_by_host.insert((bot_host, if is_main { MAIN_BOT_ID } else { bare_bot_id }));
+        if let Some(t) = find_bot_primary_thread(snapshot, bot) {
+            ids.insert(t.id.clone());
+        }
     }
 
-    // 2. Primary threads for existing rendered custom bots (`!b.builtin && !is_main_bot(b)`).
-    let mut rendered_custom_bot_bare_ids: BTreeSet<&str> = BTreeSet::new();
-    for bot in snapshot
-        .bots
-        .iter()
-        .filter(|b| !b.builtin && !is_main_bot(b))
-    {
-        let bare_bot_id = strip_host_prefix(&bot.id);
-        rendered_custom_bot_bare_ids.insert(bare_bot_id);
-        let expected_tid = bot_thread_id(&bot.id);
-        let expected_bare_tid = strip_host_prefix(&expected_tid);
-        let bot_host = snapshot.host_of(&bot.id);
-        let primary = snapshot
+    // Fallback: if `snapshot.bots` does not yet contain the operating host's main bot,
+    // still include the operating host's deduplicated main thread (if present).
+    if !has_operating_main {
+        let main_primary = snapshot
             .chat_threads
             .iter()
             .find(|t| {
                 !t.archived
                     && t.external_channel.is_none()
-                    && (t.id == expected_tid
-                        || (snapshot.host_of(&t.id) == bot_host
-                            && (strip_host_prefix(&t.id) == expected_bare_tid
-                                || matches!(
-                                    &t.owner,
-                                    ThreadOwner::Bot { bot_id: bid }
-                                        if strip_host_prefix(bid) == bare_bot_id
-                                ))))
+                    && snapshot.host_of(&t.id) == operating_host
+                    && (is_main_thread_id(&t.id)
+                        || (matches!(t.owner, ThreadOwner::Bot { .. })
+                            && t.bot_id.as_deref().is_some_and(is_main_bot_id)))
             })
             .or_else(|| {
                 snapshot.chat_threads.iter().find(|t| {
                     !t.archived
                         && t.external_channel.is_none()
-                        && (strip_host_prefix(&t.id) == expected_bare_tid
-                            || matches!(
-                                &t.owner,
-                                ThreadOwner::Bot { bot_id: bid }
-                                    if strip_host_prefix(bid) == bare_bot_id
-                            ))
+                        && snapshot.host_of(&t.id) == operating_host
+                        && is_main_thread_id(&t.id)
                 })
             });
-        if let Some(t) = primary {
+        if let Some(t) = main_primary {
             ids.insert(t.id.clone());
+            existing_bots_by_host.insert((snapshot.host_of(&t.id), MAIN_BOT_ID));
         }
     }
 
-    // 3. Non-archived external channel threads bound to a rendered bot, and
-    // 4. Non-archived conversation threads.
+    // 2. Non-archived external channel threads bound to an existing bot on the same host, and
+    // 3. Non-archived conversation threads across all hosts.
     for thread in &snapshot.chat_threads {
         if thread.archived {
             continue;
         }
         if thread.owner.is_conversation() {
             ids.insert(thread.id.clone());
-        } else if let Some(ext) = thread.external_channel.as_ref()
-            && (is_main_bot_id(&ext.bound_bot_id)
-                || rendered_custom_bot_bare_ids.contains(strip_host_prefix(&ext.bound_bot_id)))
-        {
-            ids.insert(thread.id.clone());
+        } else if let Some(ext) = thread.external_channel.as_ref() {
+            let thread_host = entity_host_with_fallback(snapshot, &thread.id, &[&ext.bound_bot_id]);
+            let bare_bound = strip_host_prefix(ext.bound_bot_id.trim());
+            let canonical_bound = if is_main_bot_id(bare_bound) {
+                MAIN_BOT_ID
+            } else {
+                bare_bound
+            };
+            if !canonical_bound.is_empty()
+                && existing_bots_by_host.contains(&(thread_host, canonical_bound))
+            {
+                ids.insert(thread.id.clone());
+            }
         }
     }
 
     ids
+}
+
+/// Exact set of `ChatThreadSummary::id` values rendered in the `Chats` surface.
+pub fn rendered_chat_thread_ids(snapshot: &Snapshot, operating_host: &str) -> BTreeSet<String> {
+    rendered_chat_thread_ids_all_hosts(snapshot, operating_host)
 }
 
 fn is_visible_pending_action_in_rendered(
@@ -724,7 +725,13 @@ fn is_visible_pending_action_in_rendered(
     rendered.contains(tid)
 }
 
-/// Total unread message count across threads actually rendered in `Chats` for `operating_host`.
+/// Total unread message count across threads rendered in `Chats` across all hosts.
+pub fn visible_chats_unread_count_all_hosts(snapshot: &Snapshot) -> usize {
+    let op_host = operating_host_id_from_snapshot(snapshot);
+    visible_chats_unread_count_for_host(snapshot, &op_host)
+}
+
+/// Total unread message count across threads actually rendered in `Chats` (with `operating_host` fallback).
 pub fn visible_chats_unread_count_for_host(snapshot: &Snapshot, operating_host: &str) -> usize {
     let rendered = rendered_chat_thread_ids(snapshot, operating_host);
     snapshot
@@ -737,11 +744,10 @@ pub fn visible_chats_unread_count_for_host(snapshot: &Snapshot, operating_host: 
 
 /// Total unread message count across threads actually visible in `Chats`.
 pub fn visible_chats_unread_count(snapshot: &Snapshot) -> usize {
-    let op_host = operating_host_id_from_snapshot(snapshot);
-    visible_chats_unread_count_for_host(snapshot, &op_host)
+    visible_chats_unread_count_all_hosts(snapshot)
 }
 
-/// Whether a `PendingAction` is open and belongs to a rendered `Chats` thread for `operating_host` (or main/global).
+/// Whether a `PendingAction` is open and belongs to a rendered `Chats` thread (or main/global).
 pub fn is_visible_pending_action_for_host(
     snapshot: &Snapshot,
     operating_host: &str,
@@ -757,7 +763,13 @@ pub fn is_visible_pending_action(snapshot: &Snapshot, action: &PendingAction) ->
     is_visible_pending_action_for_host(snapshot, &op_host, action)
 }
 
-/// Count of open `PendingAction` records requiring human attention in rendered `Chats` threads for `operating_host`.
+/// Count of open `PendingAction` records requiring human attention across all hosts in rendered `Chats` threads.
+pub fn needs_you_count_all_hosts(snapshot: &Snapshot) -> usize {
+    let op_host = operating_host_id_from_snapshot(snapshot);
+    needs_you_count_for_host(snapshot, &op_host)
+}
+
+/// Count of open `PendingAction` records requiring human attention in rendered `Chats` threads.
 pub fn needs_you_count_for_host(snapshot: &Snapshot, operating_host: &str) -> usize {
     let rendered = rendered_chat_thread_ids(snapshot, operating_host);
     snapshot
@@ -769,8 +781,7 @@ pub fn needs_you_count_for_host(snapshot: &Snapshot, operating_host: &str) -> us
 
 /// Count of open `PendingAction` records requiring human attention in visible `Chats` threads.
 pub fn needs_you_count(snapshot: &Snapshot) -> usize {
-    let op_host = operating_host_id_from_snapshot(snapshot);
-    needs_you_count_for_host(snapshot, &op_host)
+    needs_you_count_all_hosts(snapshot)
 }
 
 /// 2-level `Machine -> Projects` section shared by Desktop, Mobile, and DST.
@@ -1106,6 +1117,610 @@ pub fn operating_host_id_from_snapshot(snapshot: &Snapshot) -> String {
 
 pub fn is_operating_host_main_bot(snapshot: &Snapshot, operating_host: &str, bot: &Bot) -> bool {
     is_main_bot(bot) && snapshot.host_of(&bot.id) == operating_host
+}
+
+/// Resolves human-readable machine display name for `host_id` from `hosts` / `snapshot.host_summaries`.
+pub fn resolve_host_display_name(
+    snapshot: &Snapshot,
+    hosts: &[HostSummary],
+    host_id: &str,
+) -> String {
+    resolve_machine_meta(snapshot, hosts, host_id).machine_name
+}
+
+/// Returns `true` when `host_id` is known offline in `hosts` or `snapshot.host_summaries`.
+pub fn is_host_offline(snapshot: &Snapshot, hosts: &[HostSummary], host_id: &str) -> bool {
+    resolve_machine_meta(snapshot, hosts, host_id).offline
+}
+
+/// Returns `true` when more than one distinct non-disabled host exists across `hosts`,
+/// `snapshot.host_summaries`, or `snapshot.bots`.
+pub fn is_multi_host_workspace(snapshot: &Snapshot, hosts: &[HostSummary]) -> bool {
+    let mut distinct: BTreeSet<&str> = BTreeSet::new();
+    for h in hosts {
+        let id = h.id.trim();
+        if !id.is_empty() && !is_disabled_host_connection(&h.connection) {
+            distinct.insert(id);
+        }
+    }
+    for id in snapshot.host_summaries.keys() {
+        let id = id.trim();
+        if !id.is_empty() {
+            distinct.insert(id);
+        }
+    }
+    for bot in &snapshot.bots {
+        let id = snapshot.host_of(&bot.id).trim();
+        if !id.is_empty() {
+            distinct.insert(id);
+        }
+    }
+    distinct.len() > 1
+}
+
+/// Returns all non-disabled candidate target hosts ordered consistently with `group_chat_machines`
+/// (local first, then remote hosts sorted alphabetically by display name, tie-breaking by host ID).
+pub fn ordered_target_hosts(snapshot: &Snapshot, hosts: &[HostSummary]) -> Vec<HostSummary> {
+    let mut by_id: BTreeMap<String, HostSummary> = BTreeMap::new();
+    for (id, summary) in &snapshot.host_summaries {
+        let id = id.trim();
+        if !id.is_empty() {
+            by_id.insert(id.to_owned(), summary.clone());
+        }
+    }
+    for h in hosts {
+        let id = h.id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if is_disabled_host_connection(&h.connection) && !snapshot.host_summaries.contains_key(id) {
+            continue;
+        }
+        by_id.insert(id.to_owned(), h.clone());
+    }
+    for bot in &snapshot.bots {
+        let hid = snapshot.host_of(&bot.id).trim();
+        if !hid.is_empty() && !by_id.contains_key(hid) {
+            let meta = resolve_machine_meta(snapshot, hosts, hid);
+            by_id.insert(
+                hid.to_owned(),
+                HostSummary {
+                    id: hid.to_owned(),
+                    name: meta.machine_name,
+                    is_local: meta.is_local,
+                    transport_label: if meta.is_local {
+                        "local".to_owned()
+                    } else {
+                        "remote".to_owned()
+                    },
+                    endpoint_label: String::new(),
+                    ssh_target: None,
+                    server_id: None,
+                    server_pubkey_fingerprint: None,
+                    connection: meta
+                        .offline_connection
+                        .unwrap_or(HostConnectionState::Connected {
+                            rtt_ms: 0,
+                            api_version: 0,
+                            version: String::new(),
+                            platform: String::new(),
+                        }),
+                    active_agents: 0,
+                    max_agents: 0,
+                    project_count: 0,
+                    reconnect_count: 0,
+                    last_synced_at: None,
+                    pending_mutations: 0,
+                    sync_conflicts: 0,
+                    next_retry_at: meta.next_retry_at,
+                },
+            );
+        }
+    }
+    if by_id.is_empty() {
+        let meta = resolve_machine_meta(snapshot, hosts, "local");
+        by_id.insert(
+            "local".to_owned(),
+            HostSummary {
+                id: "local".to_owned(),
+                name: meta.machine_name,
+                is_local: true,
+                transport_label: "local".to_owned(),
+                endpoint_label: String::new(),
+                ssh_target: None,
+                server_id: None,
+                server_pubkey_fingerprint: None,
+                connection: HostConnectionState::Connected {
+                    rtt_ms: 0,
+                    api_version: 0,
+                    version: String::new(),
+                    platform: String::new(),
+                },
+                active_agents: 0,
+                max_agents: 0,
+                project_count: 0,
+                reconnect_count: 0,
+                last_synced_at: None,
+                pending_mutations: 0,
+                sync_conflicts: 0,
+                next_retry_at: None,
+            },
+        );
+    }
+    let mut ordered: Vec<HostSummary> = by_id.into_values().collect();
+    ordered.sort_by(|a, b| {
+        let a_local = a.is_local || a.id == "local";
+        let b_local = b.is_local || b.id == "local";
+        (!a_local)
+            .cmp(&!b_local)
+            .then_with(|| {
+                a.name
+                    .trim()
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.trim().to_ascii_lowercase())
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    ordered
+}
+
+/// Returns `true` when `bot.name` has been customized beyond default names (`""`, `"Bot"`, `"Main"`,
+/// `"Mentat"`, `"Chief"`, case-insensitive, ignoring optional leading `"* "`).
+pub fn bot_has_custom_name(bot: &Bot) -> bool {
+    let raw = bot.name.trim();
+    let name = raw.strip_prefix("* ").map(str::trim).unwrap_or(raw);
+    !name.is_empty()
+        && !name.eq_ignore_ascii_case("bot")
+        && !name.eq_ignore_ascii_case("main")
+        && !name.eq_ignore_ascii_case("mentat")
+        && !name.eq_ignore_ascii_case("chief")
+}
+
+fn bot_id_matches_bare(candidate_bot_id: &str, bare_bot_id: &str) -> bool {
+    let cand_bare = strip_host_prefix(candidate_bot_id.trim());
+    let target_bare = strip_host_prefix(bare_bot_id.trim());
+    if cand_bare.is_empty() || target_bare.is_empty() {
+        return false;
+    }
+    cand_bare == target_bare || (is_main_bot_id(cand_bare) && is_main_bot_id(target_bare))
+}
+
+fn entity_host_with_fallback<'a>(
+    snapshot: &'a Snapshot,
+    entity_id: &str,
+    fallback_refs: &[&str],
+) -> &'a str {
+    let primary = snapshot.host_of(entity_id);
+    if primary != "local" || snapshot.entity_hosts.contains_key(entity_id) {
+        return primary;
+    }
+    for reference in fallback_refs {
+        let trimmed = reference.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let ref_host = snapshot.host_of(trimmed);
+        if ref_host != "local" {
+            return ref_host;
+        }
+    }
+    primary
+}
+
+/// Resolves the owning host ID of a `PendingAction` (preferring explicit non-local `action.host_id`,
+/// then `entity_hosts` / qualified prefix on `action.id`, `action.thread_id`, or `action.bot_id`).
+pub fn pending_action_host<'a>(snapshot: &'a Snapshot, action: &'a PendingAction) -> &'a str {
+    let explicit = action.host_id.trim();
+    if !explicit.is_empty() && explicit != "local" {
+        return explicit;
+    }
+    let by_id = snapshot.host_of(&action.id);
+    if by_id != "local" {
+        return by_id;
+    }
+    let tid = action.thread_id.trim();
+    if !tid.is_empty() {
+        let by_thread = snapshot.host_of(tid);
+        if by_thread != "local" {
+            return by_thread;
+        }
+    }
+    if let Some(bid) = action
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let by_bot = snapshot.host_of(bid);
+        if by_bot != "local" {
+            return by_bot;
+        }
+    }
+    if !explicit.is_empty() {
+        explicit
+    } else {
+        "local"
+    }
+}
+
+/// Host-scoped check: whether `account` belongs to `host_id`.
+pub fn channel_account_belongs_to_host(
+    snapshot: &Snapshot,
+    account: &canban_types::ChannelAccountSummary,
+    host_id: &str,
+) -> bool {
+    entity_host_with_fallback(snapshot, &account.id, &[&account.default_bot_id]) == host_id
+}
+
+/// Host-scoped check: whether `binding` belongs to `host_id`.
+pub fn channel_binding_belongs_to_host(
+    snapshot: &Snapshot,
+    binding: &canban_types::ChannelBinding,
+    host_id: &str,
+) -> bool {
+    entity_host_with_fallback(
+        snapshot,
+        &binding.id,
+        &[&binding.bot_id, &binding.account_id],
+    ) == host_id
+}
+
+/// Host-scoped check: whether `pairing` belongs to `host_id`.
+pub fn channel_pairing_belongs_to_host(
+    snapshot: &Snapshot,
+    pairing: &canban_types::PairingRequest,
+    host_id: &str,
+) -> bool {
+    entity_host_with_fallback(snapshot, &pairing.id, &[&pairing.account_id]) == host_id
+}
+
+/// Host-scoped check: whether `binding` targets `(host_id, bare_bot_id)` on that same host.
+pub fn channel_binding_matches_bot(
+    snapshot: &Snapshot,
+    binding: &canban_types::ChannelBinding,
+    host_id: &str,
+    bare_bot_id: &str,
+) -> bool {
+    channel_binding_belongs_to_host(snapshot, binding, host_id)
+        && bot_id_matches_bare(&binding.bot_id, bare_bot_id)
+}
+
+/// Host-scoped check: whether `account`'s `default_bot_id` targets `(host_id, bare_bot_id)` on that same host.
+pub fn channel_account_matches_bot(
+    snapshot: &Snapshot,
+    account: &canban_types::ChannelAccountSummary,
+    host_id: &str,
+    bare_bot_id: &str,
+) -> bool {
+    channel_account_belongs_to_host(snapshot, account, host_id)
+        && bot_id_matches_bare(&account.default_bot_id, bare_bot_id)
+}
+
+/// Host-scoped check: whether non-archived external channel `thread` is bound to `(host_id, bare_bot_id)` on that same host.
+pub fn external_thread_matches_bot(
+    snapshot: &Snapshot,
+    thread: &ChatThreadSummary,
+    host_id: &str,
+    bare_bot_id: &str,
+) -> bool {
+    if thread.archived {
+        return false;
+    }
+    let Some(ext) = thread.external_channel.as_ref() else {
+        return false;
+    };
+    let thread_host = entity_host_with_fallback(snapshot, &thread.id, &[&ext.bound_bot_id]);
+    thread_host == host_id && bot_id_matches_bare(&ext.bound_bot_id, bare_bot_id)
+}
+
+/// Host-scoped check: whether `schedule` belongs to `(host_id, bare_bot_id)` on that same host.
+pub fn bot_schedule_matches_bot(
+    snapshot: &Snapshot,
+    schedule: &canban_types::BotSchedule,
+    host_id: &str,
+    bare_bot_id: &str,
+) -> bool {
+    let sched_host = entity_host_with_fallback(snapshot, &schedule.id, &[&schedule.bot_id]);
+    sched_host == host_id && bot_id_matches_bare(&schedule.bot_id, bare_bot_id)
+}
+
+/// Host-scoped check: whether an open `PendingAction` belongs to the given bot on `host_id`.
+/// Prevents remote `"main"` approvals / `channel_pairing` actions from leaking onto `"local"`'s main bot (and vice versa).
+pub fn pending_action_matches_bot(
+    snapshot: &Snapshot,
+    action: &PendingAction,
+    host_id: &str,
+    bare_bot_id: &str,
+    bot_tid: &str,
+    is_main: bool,
+) -> bool {
+    if !action.status.is_open() {
+        return false;
+    }
+    if pending_action_host(snapshot, action) != host_id {
+        return false;
+    }
+    let tid = action.thread_id.trim();
+    if !tid.is_empty() && tid == bot_tid {
+        return true;
+    }
+    let targets_other_bot = action
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|bid| !bot_id_matches_bare(bid, bare_bot_id));
+    if targets_other_bot {
+        return false;
+    }
+    if is_main {
+        action.kind == "channel_pairing" || tid.is_empty() || is_main_thread_id(tid)
+    } else {
+        action
+            .bot_id
+            .as_deref()
+            .is_some_and(|bid| bot_id_matches_bare(bid, bare_bot_id))
+            && (tid.is_empty()
+                || strip_host_prefix(tid) == bot_thread_id(strip_host_prefix(bare_bot_id))
+                || action.kind == "channel_pairing")
+    }
+}
+
+/// Host-scoped check: whether `selected_thread` corresponds to the bot row `(bot_thread_id, bot_host, is_main)`.
+/// Selecting `"local"`'s main bot NEVER highlights a remote host's main bot (and vice versa).
+pub fn thread_matches_bot(
+    snapshot: &Snapshot,
+    selected_thread: &str,
+    bot_tid: &str,
+    bot_host: &str,
+    is_main: bool,
+) -> bool {
+    let selected = selected_thread.trim();
+    if selected.is_empty() {
+        return false;
+    }
+    if selected == bot_tid {
+        return true;
+    }
+    let selected_host = if let Some((h, _)) = canban_types::split_qualified_host_id(selected) {
+        h.to_owned()
+    } else if snapshot.entity_hosts.contains_key(selected)
+        || snapshot.chat_threads.iter().any(|t| t.id == selected)
+    {
+        snapshot.host_of(selected).to_owned()
+    } else {
+        operating_host_id_from_snapshot(snapshot)
+    };
+    if selected_host != bot_host {
+        return false;
+    }
+    if is_main {
+        is_main_thread_id(selected)
+    } else {
+        strip_host_prefix(selected) == strip_host_prefix(bot_tid)
+    }
+}
+
+/// Pure visibility & noise-reduction classifier for Option A (Top-level aggregated BOTS).
+///
+/// Always primary (`true`):
+/// 1. Operating host's `Main` bot.
+/// 2. Any non-builtin / custom bot on ANY host.
+/// 3. Any non-operating-host `Main` bot that is active/meaningful on that same host:
+///    - customized name,
+///    - enabled `ChannelBinding` or enabled `ChannelAccountSummary` (`default_bot_id`),
+///    - non-archived external channel thread bound to it,
+///    - enabled `BotSchedule`,
+///    - main thread has `last_message_at > 0`, `unread_count > 0`, `has_unread_error`, active `AcpSession` / orchestration, or an open `PendingAction`,
+///    - currently `selected_thread`.
+pub fn bot_is_primary_visible(
+    snapshot: &Snapshot,
+    operating_host: &str,
+    bot: &Bot,
+    selected_thread: &str,
+) -> bool {
+    let is_main = is_main_bot(bot);
+    let bot_host = snapshot.host_of(&bot.id);
+    if is_main && bot_host == operating_host {
+        return true;
+    }
+    if !bot.builtin && !is_main {
+        return true;
+    }
+    if bot_has_custom_name(bot) {
+        return true;
+    }
+    let bare_bot_id = strip_host_prefix(&bot.id);
+    let main_tid = find_bot_primary_thread_id(snapshot, bot);
+    if thread_matches_bot(snapshot, selected_thread, &main_tid, bot_host, is_main) {
+        return true;
+    }
+    if snapshot
+        .channel_bindings
+        .iter()
+        .any(|b| b.enabled && channel_binding_matches_bot(snapshot, b, bot_host, bare_bot_id))
+    {
+        return true;
+    }
+    if snapshot
+        .channel_accounts
+        .iter()
+        .any(|a| a.enabled && channel_account_matches_bot(snapshot, a, bot_host, bare_bot_id))
+    {
+        return true;
+    }
+    if snapshot
+        .chat_threads
+        .iter()
+        .any(|t| external_thread_matches_bot(snapshot, t, bot_host, bare_bot_id))
+    {
+        return true;
+    }
+    if snapshot
+        .bot_schedules
+        .iter()
+        .any(|sc| sc.enabled && bot_schedule_matches_bot(snapshot, sc, bot_host, bare_bot_id))
+    {
+        return true;
+    }
+    if let Some(t) = find_bot_primary_thread(snapshot, bot) {
+        let has_active_orch = t.active_orchestration.as_ref().is_some_and(|o| {
+            o.active_subagents > 0 || o.swarm_working > 0 || o.waiting_permission_count > 0
+        });
+        if t.last_message_at > 0
+            || t.unread_count > 0
+            || t.has_unread_error
+            || t.active_acp_state.is_some_and(AcpSessionState::is_active)
+            || has_active_orch
+        {
+            return true;
+        }
+    }
+    if snapshot
+        .acp_sessions
+        .iter()
+        .any(|s| s.thread_id == main_tid && s.state.is_active())
+    {
+        return true;
+    }
+    if snapshot
+        .pending_actions
+        .iter()
+        .any(|a| pending_action_matches_bot(snapshot, a, bot_host, bare_bot_id, &main_tid, is_main))
+    {
+        return true;
+    }
+    false
+}
+
+/// Shared multi-host projected Bot row consumed by Desktop sidebar, Mobile `BOTS` list, and DST.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectedBot {
+    pub bot: Bot,
+    pub bot_id: String,
+    pub bare_bot_id: String,
+    pub thread_id: String,
+    pub display_name: String,
+    pub is_main: bool,
+    pub is_operating_host: bool,
+    pub host_id: String,
+    pub host_name: String,
+    pub host_offline: bool,
+    pub primary: bool,
+}
+
+/// Aggregated multi-host Bot projection split into directly visible (`primary`) bots
+/// and collapsed idle remote default `Main` bots (`other_host_bots`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MultihostBotsProjection {
+    pub operating_host: String,
+    pub is_multi_host: bool,
+    pub primary: Vec<ProjectedBot>,
+    pub other_host_bots: Vec<ProjectedBot>,
+}
+
+/// Pure, deterministic collector projecting ALL bots across all hosts in `snapshot` + `hosts`
+/// into Option A (`primary` vs `other_host_bots`).
+pub fn collect_multihost_bots(
+    snapshot: &Snapshot,
+    hosts: &[HostSummary],
+    selected_thread: &str,
+) -> MultihostBotsProjection {
+    let operating_host = operating_host_id(hosts, snapshot);
+    let is_multi_host = is_multi_host_workspace(snapshot, hosts);
+
+    let mut primary: Vec<(bool, ProjectedBot)> = Vec::new();
+    let mut other_host_bots: Vec<(bool, ProjectedBot)> = Vec::new();
+
+    for bot in &snapshot.bots {
+        let host_id = snapshot.host_of(&bot.id).to_owned();
+        let meta = resolve_machine_meta(snapshot, hosts, &host_id);
+        let is_main = is_main_bot(bot);
+        let is_operating_host = host_id == operating_host;
+        let is_primary = bot_is_primary_visible(snapshot, &operating_host, bot, selected_thread);
+        let projected = ProjectedBot {
+            bot: bot.clone(),
+            bot_id: bot.id.clone(),
+            bare_bot_id: strip_host_prefix(&bot.id).to_owned(),
+            thread_id: find_bot_primary_thread_id(snapshot, bot),
+            display_name: bot_display_name(bot),
+            is_main,
+            is_operating_host,
+            host_id,
+            host_name: meta.machine_name,
+            host_offline: meta.offline,
+            primary: is_primary,
+        };
+        if is_primary {
+            primary.push((meta.is_local, projected));
+        } else {
+            other_host_bots.push((meta.is_local, projected));
+        }
+    }
+
+    primary.sort_by(|(a_local, a), (b_local, b)| {
+        let a_tier: u8 = if a.is_main && a.is_operating_host {
+            0
+        } else if a.is_main {
+            1
+        } else {
+            2
+        };
+        let b_tier: u8 = if b.is_main && b.is_operating_host {
+            0
+        } else if b.is_main {
+            1
+        } else {
+            2
+        };
+        a_tier
+            .cmp(&b_tier)
+            .then_with(|| {
+                if a_tier == 1 {
+                    // Promoted remote Main bots ordered deterministically by machine order.
+                    (!*a_local)
+                        .cmp(&!*b_local)
+                        .then_with(|| {
+                            a.host_name
+                                .to_ascii_lowercase()
+                                .cmp(&b.host_name.to_ascii_lowercase())
+                        })
+                        .then_with(|| a.host_id.cmp(&b.host_id))
+                } else {
+                    a.display_name
+                        .to_ascii_lowercase()
+                        .cmp(&b.display_name.to_ascii_lowercase())
+                        .then_with(|| a.bot.created_at.cmp(&b.bot.created_at))
+                        .then_with(|| (!*a_local).cmp(&!*b_local))
+                        .then_with(|| {
+                            a.host_name
+                                .to_ascii_lowercase()
+                                .cmp(&b.host_name.to_ascii_lowercase())
+                        })
+                        .then_with(|| a.host_id.cmp(&b.host_id))
+                }
+            })
+            .then_with(|| a.bot_id.cmp(&b.bot_id))
+    });
+
+    other_host_bots.sort_by(|(a_local, a), (b_local, b)| {
+        (!*a_local)
+            .cmp(&!*b_local)
+            .then_with(|| {
+                a.host_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.host_name.to_ascii_lowercase())
+            })
+            .then_with(|| a.host_id.cmp(&b.host_id))
+            .then_with(|| a.bot_id.cmp(&b.bot_id))
+    });
+
+    MultihostBotsProjection {
+        operating_host,
+        is_multi_host,
+        primary: primary.into_iter().map(|(_, p)| p).collect(),
+        other_host_bots: other_host_bots.into_iter().map(|(_, p)| p).collect(),
+    }
 }
 
 pub fn main_display_name(snapshot: &Snapshot) -> String {
@@ -1624,27 +2239,97 @@ pub fn has_available_acp_runtime(runtimes: &AcpRuntimesState, profiles: &[Runtim
     }
 }
 
-pub fn find_main_thread_id(snapshot: &Snapshot) -> String {
-    let op_host = operating_host_id_from_snapshot(snapshot);
+/// Resolves the primary `Main` bot thread ID for a specific `host_id`.
+/// Returns `"thread:bot:main"` for `"local"` or `<host_id>::thread:bot:main` / matching thread on that host.
+pub fn find_main_thread_id_for_host(snapshot: &Snapshot, host_id: &str) -> String {
+    let target_host = {
+        let h = host_id.trim();
+        if h.is_empty() { "local" } else { h }
+    };
     snapshot
         .chat_threads
         .iter()
         .find(|t| {
-            snapshot.host_of(&t.id) == op_host
-                && (t.bot_id.as_deref().is_some_and(is_main_bot_id) || is_main_thread_id(&t.id))
+            !t.archived
+                && t.external_channel.is_none()
+                && snapshot.host_of(&t.id) == target_host
+                && (is_main_thread_id(&t.id)
+                    || (matches!(t.owner, ThreadOwner::Bot { .. })
+                        && t.bot_id.as_deref().is_some_and(is_main_bot_id)))
+        })
+        .or_else(|| {
+            snapshot.chat_threads.iter().find(|t| {
+                t.external_channel.is_none()
+                    && snapshot.host_of(&t.id) == target_host
+                    && (t.bot_id.as_deref().is_some_and(is_main_bot_id) || is_main_thread_id(&t.id))
+            })
         })
         .map(|t| t.id.clone())
         .unwrap_or_else(|| {
-            if op_host == "local" {
+            if target_host == "local" {
                 MAIN_THREAD_ID.to_owned()
             } else {
-                canban_types::qualify_host_id(&op_host, MAIN_THREAD_ID)
+                canban_types::qualify_host_id(target_host, MAIN_THREAD_ID)
             }
         })
 }
 
+pub fn find_main_thread_id(snapshot: &Snapshot) -> String {
+    let op_host = operating_host_id_from_snapshot(snapshot);
+    find_main_thread_id_for_host(snapshot, &op_host)
+}
+
 pub fn find_chief_thread_id(snapshot: &Snapshot) -> String {
     find_main_thread_id(snapshot)
+}
+
+/// Finds the primary non-external `ChatThreadSummary` owned by `bot` strictly on `bot`'s host.
+pub fn find_bot_primary_thread<'a>(
+    snapshot: &'a Snapshot,
+    bot: &Bot,
+) -> Option<&'a ChatThreadSummary> {
+    let bot_host = snapshot.host_of(&bot.id);
+    if is_main_bot(bot) {
+        return snapshot.chat_threads.iter().find(|t| {
+            !t.archived
+                && t.external_channel.is_none()
+                && snapshot.host_of(&t.id) == bot_host
+                && (is_main_thread_id(&t.id)
+                    || (matches!(t.owner, ThreadOwner::Bot { .. })
+                        && t.bot_id.as_deref().is_some_and(is_main_bot_id)))
+        });
+    }
+    let bare_bot_id = strip_host_prefix(&bot.id);
+    let expected_tid = fallback_bot_thread_id(&bot.id);
+    let expected_bare_tid = bot_thread_id(bare_bot_id);
+    snapshot.chat_threads.iter().find(|t| {
+        !t.archived
+            && t.external_channel.is_none()
+            && snapshot.host_of(&t.id) == bot_host
+            && (t.id == expected_tid
+                || strip_host_prefix(&t.id) == expected_bare_tid
+                || t.bot_id
+                    .as_deref()
+                    .is_some_and(|bid| bid == bot.id || bot_id_matches_bare(bid, bare_bot_id))
+                || matches!(
+                    &t.owner,
+                    ThreadOwner::Bot { bot_id: bid }
+                        if bid == &bot.id || bot_id_matches_bare(bid, bare_bot_id)
+                ))
+    })
+}
+
+/// Resolves the primary thread ID for `bot` strictly on `bot`'s host, with deterministic fallback.
+pub fn find_bot_primary_thread_id(snapshot: &Snapshot, bot: &Bot) -> String {
+    if let Some(t) = find_bot_primary_thread(snapshot, bot) {
+        return t.id.clone();
+    }
+    let bot_host = snapshot.host_of(&bot.id);
+    if is_main_bot(bot) {
+        find_main_thread_id_for_host(snapshot, bot_host)
+    } else {
+        fallback_bot_thread_id(&bot.id)
+    }
 }
 
 pub fn strip_host_prefix(id: &str) -> &str {
@@ -1661,17 +2346,35 @@ pub fn fallback_bot_thread_id(bot_id: &str) -> String {
 
 pub fn bot_for_thread(snapshot: &Snapshot, thread_id: &str) -> Option<Bot> {
     if let Some(summary) = snapshot.chat_threads.iter().find(|t| t.id == thread_id) {
+        let thread_host = snapshot.host_of(&summary.id);
         if let Some(bot_id) = summary.bot_id.as_deref()
-            && let Some(bot) = snapshot.bots.iter().find(|b| b.id == bot_id)
+            && let Some(bot) = snapshot
+                .bots
+                .iter()
+                .find(|b| {
+                    snapshot.host_of(&b.id) == thread_host
+                        && (b.id == bot_id || bot_id_matches_bare(&b.id, bot_id))
+                })
+                .or_else(|| snapshot.bots.iter().find(|b| b.id == bot_id))
         {
             return Some(bot.clone());
         }
         if let Some(ext) = summary.external_channel.as_ref()
             && !ext.bound_bot_id.is_empty()
-            && let Some(bot) = snapshot.bots.iter().find(|b| {
-                b.id == ext.bound_bot_id
-                    || strip_host_prefix(&b.id) == strip_host_prefix(&ext.bound_bot_id)
-            })
+            && let Some(bot) = snapshot
+                .bots
+                .iter()
+                .find(|b| {
+                    snapshot.host_of(&b.id) == thread_host
+                        && (b.id == ext.bound_bot_id
+                            || bot_id_matches_bare(&b.id, &ext.bound_bot_id))
+                })
+                .or_else(|| {
+                    snapshot.bots.iter().find(|b| {
+                        b.id == ext.bound_bot_id
+                            || strip_host_prefix(&b.id) == strip_host_prefix(&ext.bound_bot_id)
+                    })
+                })
         {
             return Some(bot.clone());
         }
@@ -1679,7 +2382,14 @@ pub fn bot_for_thread(snapshot: &Snapshot, thread_id: &str) -> Option<Bot> {
     if is_main_thread_id(thread_id) {
         let target_host = canban_types::split_qualified_host_id(thread_id)
             .map(|(h, _)| h.to_owned())
-            .unwrap_or_else(|| operating_host_id_from_snapshot(snapshot));
+            .unwrap_or_else(|| {
+                let by_entity = snapshot.host_of(thread_id);
+                if by_entity != "local" || snapshot.entity_hosts.contains_key(thread_id) {
+                    by_entity.to_owned()
+                } else {
+                    operating_host_id_from_snapshot(snapshot)
+                }
+            });
         return snapshot
             .bots
             .iter()
@@ -1867,7 +2577,9 @@ pub fn open_main(ui: Ui) {
     let Some(snap) = ui.snapshot.try_get() else {
         return;
     };
-    let tid = find_main_thread_id(&snap);
+    let hosts = ui.hosts.get_untracked();
+    let op_host = operating_host_id(&hosts, &snap);
+    let tid = find_main_thread_id_for_host(&snap, &op_host);
     open_thread(ui, tid);
 }
 
@@ -1875,26 +2587,265 @@ pub fn open_chief(ui: Ui) {
     open_main(ui);
 }
 
-pub fn refresh_acp_runtimes(ui: Ui) {
+fn resolve_runtime_host_key(ui: Ui, host_id: &str) -> String {
+    let trimmed = host_id.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_owned();
+    }
+    let hosts = ui.hosts.get_untracked();
+    let op = ui.snapshot.with_untracked(|s| operating_host_id(&hosts, s));
+    if op.is_empty() {
+        "local".to_owned()
+    } else {
+        op
+    }
+}
+
+/// Reactively reads the cached `AcpRuntimesState` for `host_id` from `ui.chats.acp_runtimes_by_host`,
+/// falling back to `ui.chats.acp_runtimes` only when `host_id` is empty or matches `acp_runtimes`'s
+/// recorded owning host (or the current operating host when `acp_runtimes_owner_host` is unset).
+pub fn acp_runtimes_for_host(ui: Ui, host_id: &str) -> AcpRuntimesState {
+    let key = host_id.trim();
+    if !key.is_empty()
+        && let Some(st) = ui
+            .chats
+            .acp_runtimes_by_host
+            .with(|map| map.get(key).cloned())
+    {
+        return st;
+    }
+    if key.is_empty() {
+        return ui.chats.acp_runtimes.get();
+    }
+    let owner = ui.chats.acp_runtimes_owner_host.get();
+    match owner.as_deref() {
+        Some(owner_host) if owner_host == key => ui.chats.acp_runtimes.get(),
+        Some(_) => AcpRuntimesState::default(),
+        None => {
+            let op_host = ui
+                .hosts
+                .with(|hosts| ui.snapshot.with(|snap| operating_host_id(hosts, snap)));
+            if key == op_host {
+                ui.chats.acp_runtimes.get()
+            } else {
+                AcpRuntimesState::default()
+            }
+        }
+    }
+}
+
+/// Non-reactively reads the cached `AcpRuntimesState` for `host_id`.
+pub fn acp_runtimes_for_host_untracked(ui: Ui, host_id: &str) -> AcpRuntimesState {
+    let key = host_id.trim();
+    if !key.is_empty()
+        && let Some(st) = ui
+            .chats
+            .acp_runtimes_by_host
+            .with_untracked(|map| map.get(key).cloned())
+    {
+        return st;
+    }
+    if key.is_empty() {
+        return ui.chats.acp_runtimes.get_untracked();
+    }
+    let owner = ui.chats.acp_runtimes_owner_host.get_untracked();
+    match owner.as_deref() {
+        Some(owner_host) if owner_host == key => ui.chats.acp_runtimes.get_untracked(),
+        Some(_) => AcpRuntimesState::default(),
+        None => {
+            let hosts = ui.hosts.get_untracked();
+            let op_host = ui
+                .snapshot
+                .with_untracked(|snap| operating_host_id(&hosts, snap));
+            if key == op_host {
+                ui.chats.acp_runtimes.get_untracked()
+            } else {
+                AcpRuntimesState::default()
+            }
+        }
+    }
+}
+
+fn default_agent_from_runtimes(r: &AcpRuntimesState) -> String {
+    let def = r.default_acp_agent.trim();
+    if !def.is_empty() && r.runtime(def).is_none_or(|rt| rt.installed) {
+        return def.to_owned();
+    }
+    if let Some(rt) = r.runtimes.iter().find(|rt| rt.installed) {
+        return rt.id.clone();
+    }
+    if !def.is_empty() {
+        return def.to_owned();
+    }
+    r.runtimes
+        .first()
+        .map(|rt| rt.id.clone())
+        .unwrap_or_else(|| "agy".to_owned())
+}
+
+/// Pure reconciler adjusting a `BotSettingsDraft`'s `acp_agent`, `model`, `reasoning_effort`,
+/// and `orchestrator` against `rt` when switching target machines (or when a remote host's
+/// runtimes finish loading).
+pub fn reconcile_bot_settings_for_runtimes(draft: &mut BotSettingsDraft, rt: &AcpRuntimesState) {
+    if !rt.loaded {
+        return;
+    }
+    if draft.create_mode && !draft.acp_agent_dirty {
+        let host_default = default_agent_from_runtimes(rt);
+        if !draft.acp_agent.eq_ignore_ascii_case(&host_default) {
+            draft.acp_agent = host_default;
+            draft.model = None;
+            draft.reasoning_effort = None;
+            draft.orchestrator = None;
+            return;
+        }
+    }
+    let current_agent = draft.acp_agent.trim();
+    let agent_ok = !current_agent.is_empty()
+        && rt
+            .runtime(current_agent)
+            .is_some_and(|entry| entry.installed);
+    if !agent_ok {
+        draft.acp_agent = default_agent_from_runtimes(rt);
+        draft.model = None;
+        draft.reasoning_effort = None;
+        draft.orchestrator = None;
+        return;
+    }
+    let Some(entry) = rt.runtime(current_agent) else {
+        return;
+    };
+    if let Some(ref model_id) = draft.model {
+        let trimmed = model_id.trim();
+        if trimmed.is_empty() {
+            draft.model = None;
+        } else if is_orchestrator_model_id(trimmed) {
+            if !entry.supports_orchestrator {
+                draft.model = None;
+                draft.orchestrator = None;
+            }
+        } else if let Some(caps) = entry.capabilities.as_ref()
+            && !caps.models.is_empty()
+        {
+            let collapsed = collapse_acp_model_options(&caps.models);
+            let norm = normalize_selected_model_id(trimmed, &collapsed);
+            let model_supported = collapsed.iter().any(|m| m.id.eq_ignore_ascii_case(norm))
+                || caps
+                    .models
+                    .iter()
+                    .any(|m| m.id.eq_ignore_ascii_case(trimmed));
+            if !model_supported {
+                draft.model = None;
+            }
+        }
+    }
+    if let Some(ref eff) = draft.reasoning_effort {
+        let supported = supported_efforts_for_acp_model(entry, draft.model.as_deref());
+        if !is_effort_supported(&supported, Some(eff)) {
+            draft.reasoning_effort = None;
+        }
+    }
+}
+
+/// Ensures ACP runtimes for `host_id` have been requested if neither loaded nor already loading.
+/// Uses `acp_runtimes_by_host` as the sole authority so operating-host failover never skips
+/// fetching the newly active host's runtimes.
+pub fn ensure_acp_runtimes_for_host(ui: Ui, host_id: &str) {
+    let target_host = resolve_runtime_host_key(ui, host_id);
+    let already = ui
+        .chats
+        .acp_runtimes_by_host
+        .with_untracked(|m| m.get(&target_host).is_some_and(|s| s.loaded || s.loading));
+    if !already {
+        refresh_acp_runtimes_for_host(ui, &target_host);
+    }
+}
+
+/// Fetches `acp.runtimes.list` for a specific `host_id`, caching into `acp_runtimes_by_host`
+/// (and mirroring into `ui.chats.acp_runtimes` when `host_id` is the current operating host).
+/// Guards against duplicate in-flight requests and offline hosts gracefully.
+pub fn refresh_acp_runtimes_for_host(ui: Ui, host_id: &str) {
+    let target_host = resolve_runtime_host_key(ui, host_id);
+    let is_current_operating_host = |ui: Ui, host: &str| -> bool {
+        let hosts = ui.hosts.get_untracked();
+        let op_host = ui.snapshot.with_untracked(|s| operating_host_id(&hosts, s));
+        host == op_host
+    };
+    let mirror_default = is_current_operating_host(ui, &target_host);
+
     if !ui.has_rpc_dispatcher() {
-        let already_loaded = ui.chats.acp_runtimes.with_untracked(|s| s.loaded);
+        let already_loaded = ui
+            .chats
+            .acp_runtimes_by_host
+            .with_untracked(|m| m.get(&target_host).is_some_and(|s| s.loaded));
         if !already_loaded {
-            ui.chats
-                .acp_runtimes
-                .set(AcpRuntimesState::fallback_preview());
+            let preview = AcpRuntimesState::fallback_preview();
+            let target_key = target_host.clone();
+            ui.chats.acp_runtimes_by_host.update(|map| {
+                map.insert(target_key, preview.clone());
+            });
+            if mirror_default {
+                ui.chats.acp_runtimes_owner_host.set(Some(target_host));
+                ui.chats.acp_runtimes.set(preview);
+            }
         }
         return;
     }
-    let loading = ui.chats.acp_runtimes.with_untracked(|s| s.loading);
+
+    if let Some(offline_err) = offline_remote_host_error(ui, &target_host) {
+        let key = target_host.clone();
+        ui.chats.acp_runtimes_by_host.update(|map| {
+            let entry = map.entry(key).or_default();
+            entry.loading = false;
+            entry.error = offline_err.clone();
+        });
+        if mirror_default {
+            ui.chats.acp_runtimes_owner_host.set(Some(target_host));
+            ui.chats.acp_runtimes.update(|s| {
+                s.loading = false;
+                s.error = offline_err;
+            });
+        }
+        return;
+    }
+
+    let loading = ui
+        .chats
+        .acp_runtimes_by_host
+        .with_untracked(|m| m.get(&target_host).is_some_and(|s| s.loading));
     if loading {
         return;
     }
-    ui.chats.acp_runtimes.update(|s| {
-        s.loading = true;
-        s.error.clear();
+
+    let key = target_host.clone();
+    ui.chats.acp_runtimes_by_host.update(|map| {
+        let entry = map.entry(key).or_default();
+        entry.loading = true;
+        entry.error.clear();
     });
+    if mirror_default {
+        ui.chats
+            .acp_runtimes_owner_host
+            .set(Some(target_host.clone()));
+        ui.chats.acp_runtimes.update(|s| {
+            s.loading = true;
+            s.error.clear();
+        });
+    }
+
     ui.spawn(async move {
-        let res = ui.call_pane_rpc("acp.runtimes.list", json!({})).await;
+        let res = ui
+            .call_routed_async(
+                "acp.runtimes.list",
+                json!({ "host_id": target_host }),
+                Some(&target_host),
+            )
+            .await;
+        let still_operating = ui
+            .hosts
+            .try_get()
+            .zip(ui.snapshot.try_get())
+            .is_some_and(|(hosts, snap)| operating_host_id(&hosts, &snap) == target_host);
         match res {
             Ok(val) => {
                 let default_acp_agent = val["default_acp_agent"]
@@ -1903,23 +2854,68 @@ pub fn refresh_acp_runtimes(ui: Ui) {
                     .to_owned();
                 let runtimes: Vec<AcpRuntimeEntry> =
                     serde_json::from_value(val["runtimes"].clone()).unwrap_or_default();
-                let _ = ui.chats.acp_runtimes.try_set(AcpRuntimesState {
+                let next_state = AcpRuntimesState {
                     default_acp_agent,
                     runtimes,
                     loading: false,
                     loaded: true,
                     error: String::new(),
-                });
+                };
+                if let Some(mut map) = ui.chats.acp_runtimes_by_host.try_get() {
+                    map.insert(target_host.clone(), next_state.clone());
+                    let _ = ui.chats.acp_runtimes_by_host.try_set(map);
+                }
+                if still_operating {
+                    let _ = ui
+                        .chats
+                        .acp_runtimes_owner_host
+                        .try_set(Some(target_host.clone()));
+                    let _ = ui.chats.acp_runtimes.try_set(next_state.clone());
+                }
+                if let Some(mut draft) = ui.chats.bot_settings.try_get()
+                    && draft.create_mode
+                    && draft.target_host_id == target_host
+                {
+                    let before = (
+                        draft.acp_agent.clone(),
+                        draft.model.clone(),
+                        draft.reasoning_effort.clone(),
+                        draft.orchestrator.clone(),
+                    );
+                    reconcile_bot_settings_for_runtimes(&mut draft, &next_state);
+                    let after = (
+                        draft.acp_agent.clone(),
+                        draft.model.clone(),
+                        draft.reasoning_effort.clone(),
+                        draft.orchestrator.clone(),
+                    );
+                    if before != after {
+                        let _ = ui.chats.bot_settings.try_set(draft);
+                    }
+                }
             }
             Err(err) => {
-                if let Some(mut st) = ui.chats.acp_runtimes.try_get() {
+                let msg = err.to_string();
+                if let Some(mut map) = ui.chats.acp_runtimes_by_host.try_get() {
+                    let entry = map.entry(target_host.clone()).or_default();
+                    entry.loading = false;
+                    entry.error = msg.clone();
+                    let _ = ui.chats.acp_runtimes_by_host.try_set(map);
+                }
+                if still_operating && let Some(mut st) = ui.chats.acp_runtimes.try_get() {
                     st.loading = false;
-                    st.error = err.to_string();
+                    st.error = msg;
                     let _ = ui.chats.acp_runtimes.try_set(st);
                 }
             }
         }
     });
+}
+
+pub fn refresh_acp_runtimes(ui: Ui) {
+    let hosts = ui.hosts.get_untracked();
+    let op_host = ui.snapshot.with_untracked(|s| operating_host_id(&hosts, s));
+    refresh_acp_runtimes_for_host(ui, &op_host);
 }
 
 pub fn set_default_acp_runtime(ui: Ui, agent: String) {
@@ -1963,22 +2959,23 @@ pub fn update_bot_acp_config(
     if bot_id.is_empty() {
         return;
     }
-    let existing_bot = ui
-        .snapshot
-        .with_untracked(|s| s.bots.iter().find(|b| b.id == bot_id).cloned());
+    let (existing_bot, target_host) = ui.snapshot.with_untracked(|s| {
+        let bot = s.bots.iter().find(|b| b.id == bot_id).cloned();
+        let host = s.host_of(&bot_id).to_owned();
+        (bot, host)
+    });
+    let host_runtimes = acp_runtimes_for_host_untracked(ui, &target_host);
     let next_agent = acp_agent.clone().unwrap_or_else(|| {
-        ui.chats.acp_runtimes.with_untracked(|rt| {
-            existing_bot
-                .as_ref()
-                .map(|b| bot_effective_acp_agent(b, rt))
-                .unwrap_or_else(|| {
-                    if rt.default_acp_agent.trim().is_empty() {
-                        "agy".to_owned()
-                    } else {
-                        rt.default_acp_agent.clone()
-                    }
-                })
-        })
+        existing_bot
+            .as_ref()
+            .map(|b| bot_effective_acp_agent(b, &host_runtimes))
+            .unwrap_or_else(|| {
+                if host_runtimes.default_acp_agent.trim().is_empty() {
+                    "agy".to_owned()
+                } else {
+                    host_runtimes.default_acp_agent.clone()
+                }
+            })
     });
     let next_model: Option<String> = if let Some(ref m) = model {
         m.as_deref()
@@ -1995,12 +2992,10 @@ pub fn update_bot_acp_config(
         let current_eff = existing_bot
             .as_ref()
             .and_then(|b| b.reasoning_effort.as_deref());
-        let supported = ui.chats.acp_runtimes.with_untracked(|rt_state| {
-            rt_state
-                .runtime(&next_agent)
-                .map(|r| supported_efforts_for_acp_model(r, next_model.as_deref()))
-                .unwrap_or_default()
-        });
+        let supported = host_runtimes
+            .runtime(&next_agent)
+            .map(|r| supported_efforts_for_acp_model(r, next_model.as_deref()))
+            .unwrap_or_default();
         if !is_effort_supported(&supported, current_eff) {
             effective_effort_update = Some(None);
         }
@@ -2009,6 +3004,9 @@ pub fn update_bot_acp_config(
         || (model.is_some() && !next_model.as_deref().is_some_and(is_orchestrator_model_id));
 
     let mut params = json!({ "bot_id": bot_id });
+    if !target_host.is_empty() {
+        params["host_id"] = json!(&target_host);
+    }
     if let Some(ref agent) = acp_agent {
         params["acp_agent"] = json!(agent);
         if model.is_none() {
@@ -2136,11 +3134,12 @@ pub fn update_bot_acp_config(
         },
     );
     let bid_err = bot_id;
+    let host_cb = target_host;
     dispatch_complete(ui, "bot.update", params, move |res| match res {
         Ok(_) => {
             ui.finish_in_flight(op_id, true, None);
             ui.notify("Runtime updated");
-            refresh_acp_runtimes(ui);
+            refresh_acp_runtimes_for_host(ui, &host_cb);
         }
         Err(err) => {
             if let Some((prev_agent, prev_model, prev_eff, prev_orch)) = prev_settings
@@ -2173,13 +3172,19 @@ pub fn update_bot_orchestrator(ui: Ui, bot_id: String, orchestrator: Option<Orch
         return;
     }
     let normalized = orchestrator.and_then(OrchestratorConfig::into_non_empty);
-    let params = json!({
+    let target_host = ui
+        .snapshot
+        .with_untracked(|s| s.host_of(&bot_id).to_owned());
+    let mut params = json!({
         "bot_id": bot_id,
         "orchestrator": match normalized.as_ref() {
             Some(cfg) => json!(cfg),
             None => Value::Null,
         },
     });
+    if !target_host.is_empty() {
+        params["host_id"] = json!(&target_host);
+    }
     if !ui.has_rpc_dispatcher() {
         if let Some(mut snap) = ui.snapshot.try_get() {
             if let Some(b) = snap.bots.iter_mut().find(|b| b.id == bot_id) {
@@ -2911,6 +3916,10 @@ pub fn update_conversation(
         };
     }
 
+    let thread_host = remote_host_for_thread(ui, &thread_id).unwrap_or_else(|| {
+        ui.snapshot
+            .with_untracked(|s| s.host_of(&thread_id).to_owned())
+    });
     let (reset_effort, clear_orchestrator) = if acp_agent.is_some() || acp_model.is_some() {
         let (thread_snap, bot_snap) = ui.snapshot.with_untracked(|snap| {
             let th = snap
@@ -2921,27 +3930,26 @@ pub fn update_conversation(
             let b = bot_for_thread(snap, &thread_id);
             (th, b)
         });
-        let next_agent = ui.chats.acp_runtimes.with_untracked(|rt_state| {
-            if let Some(ref agent_opt) = acp_agent {
-                agent_opt
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| {
-                        bot_snap
-                            .as_ref()
-                            .map(|b| bot_effective_acp_agent(b, rt_state))
-                            .unwrap_or_else(|| "agy".to_owned())
-                    })
-            } else if let Some(ref th) = thread_snap {
-                thread_effective_acp_agent(th, bot_snap.as_ref(), rt_state)
-            } else if !rt_state.default_acp_agent.trim().is_empty() {
-                rt_state.default_acp_agent.clone()
-            } else {
-                "agy".to_owned()
-            }
-        });
+        let rt_state = acp_runtimes_for_host_untracked(ui, &thread_host);
+        let next_agent = if let Some(ref agent_opt) = acp_agent {
+            agent_opt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    bot_snap
+                        .as_ref()
+                        .map(|b| bot_effective_acp_agent(b, &rt_state))
+                        .unwrap_or_else(|| "agy".to_owned())
+                })
+        } else if let Some(ref th) = thread_snap {
+            thread_effective_acp_agent(th, bot_snap.as_ref(), &rt_state)
+        } else if !rt_state.default_acp_agent.trim().is_empty() {
+            rt_state.default_acp_agent.clone()
+        } else {
+            "agy".to_owned()
+        };
         let next_model: Option<String> = if let Some(ref model_opt) = acp_model {
             model_opt
                 .as_deref()
@@ -2958,12 +3966,10 @@ pub fn update_conversation(
         let current_eff = thread_snap
             .as_ref()
             .and_then(|th| th.reasoning_effort.as_deref());
-        let supported = ui.chats.acp_runtimes.with_untracked(|rt_state| {
-            rt_state
-                .runtime(&next_agent)
-                .map(|r| supported_efforts_for_acp_model(r, next_model.as_deref()))
-                .unwrap_or_default()
-        });
+        let supported = rt_state
+            .runtime(&next_agent)
+            .map(|r| supported_efforts_for_acp_model(r, next_model.as_deref()))
+            .unwrap_or_default();
         let reset_eff = !is_effort_supported(&supported, current_eff);
         let clear_orch = acp_agent.is_some()
             || (acp_model.is_some()
@@ -3125,7 +4131,7 @@ pub fn update_conversation(
             }
             ui.notify(toast_msg);
             if acp_agent.is_some() || acp_model.is_some() {
-                refresh_acp_runtimes(ui);
+                refresh_acp_runtimes_for_host(ui, &thread_host);
             }
         }
         Err(err) => {
@@ -3430,10 +4436,16 @@ pub fn init(ui: Ui) {
         let epoch_bumped = last_chat_epoch.replace(epoch) != epoch;
         let thread_valid = !tid.is_empty()
             && ui.snapshot.with_untracked(|s| {
-                s.chat_threads.iter().any(|t| t.id == tid) || card_for_thread(s, &tid).is_some()
+                s.chat_threads.iter().any(|t| t.id == tid)
+                    || card_for_thread(s, &tid).is_some()
+                    || bot_for_thread(s, &tid).is_some()
             });
         let resolved_tid = if !thread_valid {
-            let chief = ui.snapshot.with_untracked(find_chief_thread_id);
+            let hosts = ui.hosts.get_untracked();
+            let chief = ui.snapshot.with_untracked(|s| {
+                let op_host = operating_host_id(&hosts, s);
+                find_main_thread_id_for_host(s, &op_host)
+            });
             if chief != tid {
                 ui.chats.selected_thread.set(chief.clone());
             }
@@ -3442,15 +4454,17 @@ pub fn init(ui: Ui) {
             tid
         };
         if !resolved_tid.is_empty() {
+            let tid_host = ui
+                .snapshot
+                .with_untracked(|s| s.host_of(&resolved_tid).to_owned());
+            if !tid_host.is_empty() {
+                ensure_acp_runtimes_for_host(ui, &tid_host);
+            }
             load_thread_messages_inner(ui, resolved_tid, true, epoch_bumped);
         }
-        let loaded = ui
-            .chats
-            .acp_runtimes
-            .with_untracked(|s| s.loaded || s.loading);
-        if !loaded {
-            refresh_acp_runtimes(ui);
-        }
+        let hosts = ui.hosts.get_untracked();
+        let op_host = ui.snapshot.with_untracked(|s| operating_host_id(&hosts, s));
+        ensure_acp_runtimes_for_host(ui, &op_host);
     });
 
     // Listen for `bot_commands` push events so the active Bot's slash command list
@@ -4414,15 +5428,16 @@ pub fn handle_submit_shortcut(ui: Ui) {
     if !selected_bot_is_enabled(ui) {
         return;
     }
-    let available = ui.chats.acp_runtimes.with_untracked(|r| {
-        ui.runtimes
-            .with_untracked(|p| has_available_acp_runtime(r, p))
-    });
-    if !available {
-        return;
-    }
     let tid = ui.chats.selected_thread.get_untracked();
     if tid.is_empty() {
+        return;
+    }
+    let tid_host = ui.snapshot.with_untracked(|s| s.host_of(&tid).to_owned());
+    let host_rt = acp_runtimes_for_host_untracked(ui, &tid_host);
+    let available = ui
+        .runtimes
+        .with_untracked(|p| has_available_acp_runtime(&host_rt, p));
+    if !available {
         return;
     }
     let streaming = is_selected_thread_streaming(ui);
@@ -4456,10 +5471,12 @@ pub fn handle_steer_shortcut(ui: Ui) {
     if !selected_bot_is_enabled(ui) {
         return;
     }
-    let available = ui.chats.acp_runtimes.with_untracked(|r| {
-        ui.runtimes
-            .with_untracked(|p| has_available_acp_runtime(r, p))
-    });
+    let tid = ui.chats.selected_thread.get_untracked();
+    let tid_host = ui.snapshot.with_untracked(|s| s.host_of(&tid).to_owned());
+    let host_rt = acp_runtimes_for_host_untracked(ui, &tid_host);
+    let available = ui
+        .runtimes
+        .with_untracked(|p| has_available_acp_runtime(&host_rt, p));
     if !available {
         return;
     }
@@ -5346,8 +6363,15 @@ pub fn resolve_action(ui: Ui, action_id: String, option_id: String, decision_lab
         option_id.as_str(),
         "approve" | "allow" | "allow_once" | "allow_always" | "dispatch"
     );
+    let target_host = ui.snapshot.with_untracked(|s| {
+        s.pending_actions
+            .iter()
+            .find(|a| a.id == action_id)
+            .map(|a| pending_action_host(s, a).to_owned())
+            .unwrap_or_else(|| s.host_of(&action_id).to_owned())
+    });
     let aid_cb = action_id.clone();
-    let params = json!({
+    let mut params = json!({
         "action_id": action_id,
         "resolution_request_key": resolution_request_key,
         "option_id": option_id,
@@ -5355,15 +6379,21 @@ pub fn resolve_action(ui: Ui, action_id: String, option_id: String, decision_lab
         "choice": decision_label,
         "approved": approved,
     });
+    if !target_host.is_empty() {
+        params["host_id"] = json!(&target_host);
+    }
     ui.spawn(async move {
-        let res = ui.call_routed_async("action.resolve", params, None).await;
+        let host_opt = (!target_host.is_empty()).then_some(target_host.as_str());
+        let res = ui
+            .call_routed_async("action.resolve", params, host_opt)
+            .await;
         if let Some(mut s) = ui.chats.resolving_actions.try_get() {
             s.remove(&aid_cb);
             let _ = ui.chats.resolving_actions.try_set(s);
         }
         match res {
             Ok(val) => {
-                ui.record_committed_write("action.resolve", &val, "");
+                ui.record_committed_write("action.resolve", &val, &target_host);
                 ui.finish_in_flight(op_id, true, None);
                 let _ = ui.chats.resolution_keys.try_with(|map| {
                     map.remove(&key_pair);
@@ -5471,29 +6501,264 @@ pub fn toggle_thinking_expanded(ui: Ui, key: String) {
     });
 }
 
+fn default_create_bot_host(ui: Ui, requested: Option<String>) -> String {
+    if let Some(explicit) = requested
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return explicit.to_owned();
+    }
+    let hosts = ui.hosts.get_untracked();
+    if let Some(last) = ui
+        .chats
+        .last_created_bot_host
+        .get_untracked()
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let still_online = ui.snapshot.with_untracked(|snap| {
+            ordered_target_hosts(snap, &hosts)
+                .into_iter()
+                .any(|h| h.id == last && !h.is_offline())
+        });
+        if still_online {
+            return last.to_owned();
+        }
+    }
+    let op = ui.snapshot.with_untracked(|s| operating_host_id(&hosts, s));
+    if op.is_empty() {
+        "local".to_owned()
+    } else {
+        op
+    }
+}
+
+/// Qualifies a newly created entity ID returned from `bot.create` on `target_host` so it matches
+/// `MultiHostClient` / `Snapshot::merge_remote_snapshot` (qualifying only when already qualified
+/// in the snapshot or colliding with a different host's entity).
+pub(crate) fn resolve_created_remote_entity_id<'a>(
+    snap: &Snapshot,
+    target_host: &str,
+    raw_id: &str,
+    existing_ids: impl IntoIterator<Item = &'a str>,
+) -> String {
+    let trimmed = raw_id.trim();
+    if trimmed.is_empty()
+        || target_host.is_empty()
+        || target_host == "local"
+        || canban_types::split_qualified_host_id(trimmed).is_some()
+    {
+        return trimmed.to_owned();
+    }
+    let qualified = canban_types::qualify_host_id(target_host, trimmed);
+    if snap.entity_hosts.get(&qualified).map(String::as_str) == Some(target_host) {
+        return qualified;
+    }
+    let collides_other_host = snap
+        .entity_hosts
+        .get(trimmed)
+        .is_some_and(|owner| owner != target_host)
+        || existing_ids
+            .into_iter()
+            .any(|existing| existing == trimmed && snap.host_of(existing) != target_host);
+    if collides_other_host {
+        qualified
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Qualifies any colliding `bot`/`thread` IDs in a `bot.create` RPC response against `ui.snapshot`
+/// so both `CommittedWrites::record` and optimistic hydration match `MultiHostClient` / `merge_remote_snapshot`.
+pub fn qualify_created_bot_value(
+    ui: Ui,
+    val: &Value,
+    target_host: &str,
+) -> (Value, String, String) {
+    let mut qualified = val.clone();
+    let raw_bot_id = val["bot"]["id"].as_str().unwrap_or_default().to_owned();
+    let raw_thread_id = val["thread"]["id"].as_str().unwrap_or_default().to_owned();
+
+    let (resolved_bot_id, resolved_thread_id) = ui.snapshot.with_untracked(|snap| {
+        let bid = resolve_created_remote_entity_id(
+            snap,
+            target_host,
+            &raw_bot_id,
+            snap.bots.iter().map(|b| b.id.as_str()),
+        );
+        let tid = if !raw_thread_id.is_empty() {
+            resolve_created_remote_entity_id(
+                snap,
+                target_host,
+                &raw_thread_id,
+                snap.chat_threads.iter().map(|t| t.id.as_str()),
+            )
+        } else if bid.is_empty() {
+            find_main_thread_id_for_host(snap, target_host)
+        } else {
+            let expected = fallback_bot_thread_id(&bid);
+            resolve_created_remote_entity_id(
+                snap,
+                target_host,
+                &expected,
+                snap.chat_threads.iter().map(|t| t.id.as_str()),
+            )
+        };
+        (bid, tid)
+    });
+
+    if !resolved_bot_id.is_empty()
+        && let Some(bot_obj) = qualified.get_mut("bot").and_then(Value::as_object_mut)
+    {
+        bot_obj.insert("id".to_owned(), json!(&resolved_bot_id));
+    }
+    if let Some(thread_obj) = qualified.get_mut("thread").and_then(Value::as_object_mut) {
+        if !resolved_thread_id.is_empty() {
+            thread_obj.insert("id".to_owned(), json!(&resolved_thread_id));
+        }
+        if !resolved_bot_id.is_empty() {
+            thread_obj.insert("bot_id".to_owned(), json!(&resolved_bot_id));
+            if let Some(owner_obj) = thread_obj.get_mut("owner").and_then(Value::as_object_mut)
+                && owner_obj.contains_key("bot_id")
+            {
+                owner_obj.insert("bot_id".to_owned(), json!(&resolved_bot_id));
+            }
+        }
+    }
+
+    (qualified, resolved_bot_id, resolved_thread_id)
+}
+
+/// Optimistically hydrates a newly created `bot.create` response into `ui.snapshot` and returns
+/// `(resolved_bot_id, resolved_thread_id)` matching `MultiHostClient`'s host qualification rules.
+pub(crate) fn hydrate_created_bot_response(
+    ui: Ui,
+    val: &Value,
+    target_host: &str,
+) -> (String, String) {
+    let (qualified, resolved_bot_id, resolved_thread_id) =
+        qualify_created_bot_value(ui, val, target_host);
+    hydrate_qualified_bot_response(
+        ui,
+        &qualified,
+        target_host,
+        resolved_bot_id,
+        resolved_thread_id,
+    )
+}
+
+/// Qualifies any colliding IDs in a `bot.create` response, records the qualified payload into
+/// `CommittedWrites` (preventing cross-host clobber on overlay), and optimistically hydrates
+/// `ui.snapshot`, returning `(resolved_bot_id, resolved_thread_id)`.
+pub fn hydrate_and_record_created_bot(ui: Ui, val: &Value, target_host: &str) -> (String, String) {
+    let (qualified, resolved_bot_id, resolved_thread_id) =
+        qualify_created_bot_value(ui, val, target_host);
+    ui.record_committed_write("bot.create", &qualified, target_host);
+    hydrate_qualified_bot_response(
+        ui,
+        &qualified,
+        target_host,
+        resolved_bot_id,
+        resolved_thread_id,
+    )
+}
+
+fn hydrate_qualified_bot_response(
+    ui: Ui,
+    qualified: &Value,
+    target_host: &str,
+    resolved_bot_id: String,
+    resolved_thread_id: String,
+) -> (String, String) {
+    let mut created_bot = serde_json::from_value::<Bot>(qualified["bot"].clone()).ok();
+    let mut created_thread = serde_json::from_value::<ChatThread>(qualified["thread"].clone()).ok();
+
+    if let Some(ref mut bot) = created_bot
+        && !resolved_bot_id.is_empty()
+    {
+        bot.id = resolved_bot_id.clone();
+    }
+    if let Some(ref mut th) = created_thread {
+        if !resolved_thread_id.is_empty() {
+            th.id = resolved_thread_id.clone();
+        }
+        if !resolved_bot_id.is_empty() {
+            th.bot_id = Some(resolved_bot_id.clone());
+            if matches!(th.owner, ThreadOwner::Bot { .. }) {
+                th.owner = ThreadOwner::Bot {
+                    bot_id: resolved_bot_id.clone(),
+                };
+            }
+        }
+    }
+
+    if (created_bot.is_some() || created_thread.is_some())
+        && let Some(mut snap) = ui.snapshot.try_get()
+    {
+        if let Some(bot) = created_bot {
+            if !target_host.is_empty() {
+                snap.entity_hosts
+                    .entry(bot.id.clone())
+                    .or_insert_with(|| target_host.to_owned());
+            }
+            if !snap.bots.iter().any(|b| b.id == bot.id) {
+                snap.bots.push(bot);
+            }
+        }
+        if let Some(th) = created_thread {
+            if !target_host.is_empty() {
+                snap.entity_hosts
+                    .entry(th.id.clone())
+                    .or_insert_with(|| target_host.to_owned());
+            }
+            if !snap.chat_threads.iter().any(|t| t.id == th.id) {
+                snap.chat_threads.push(ChatThreadSummary {
+                    id: th.id,
+                    owner: th.owner,
+                    scope_id: th.scope_id,
+                    bot_id: th.bot_id,
+                    title: th.title,
+                    pinned: th.pinned,
+                    last_message_at: th.last_message_at,
+                    last_sequence: th.last_sequence,
+                    last_read_sequence: 0,
+                    unread_count: 0,
+                    has_unread_error: false,
+                    last_error: None,
+                    last_preview: None,
+                    active_acp_state: None,
+                    active_orchestration: None,
+                    acp_agent: th.acp_agent,
+                    acp_model: th.acp_model,
+                    reasoning_effort: th.reasoning_effort,
+                    orchestrator: th.orchestrator,
+                    archived: th.archived,
+                    external_channel: th.external_channel,
+                    created_at: th.created_at,
+                });
+            }
+        }
+        let _ = ui.snapshot.try_set(snap);
+    }
+
+    (resolved_bot_id, resolved_thread_id)
+}
+
 pub fn open_create_bot_drawer(ui: Ui) {
+    open_create_bot_drawer_for_host(ui, None);
+}
+
+pub fn open_create_bot_drawer_for_host(ui: Ui, host_id: Option<String>) {
     #[cfg(not(target_arch = "wasm32"))]
     let pane = ui.focused_pane();
     #[cfg(target_arch = "wasm32")]
     let pane = ui;
-    let loaded = pane
-        .chats
-        .acp_runtimes
-        .with_untracked(|s| s.loaded || s.loading);
-    if !loaded {
-        refresh_acp_runtimes(pane);
-    }
-    let default_agent = pane.chats.acp_runtimes.with_untracked(|r| {
-        if !r.default_acp_agent.trim().is_empty() {
-            r.default_acp_agent.clone()
-        } else {
-            r.runtimes
-                .iter()
-                .find(|rt| rt.installed)
-                .map(|rt| rt.id.clone())
-                .unwrap_or_else(|| "agy".to_owned())
-        }
-    });
+    let target_host_id = default_create_bot_host(pane, host_id);
+    ensure_acp_runtimes_for_host(pane, &target_host_id);
+    let host_rt = acp_runtimes_for_host_untracked(pane, &target_host_id);
+    let default_agent = default_agent_from_runtimes(&host_rt);
     batch(move || {
         if pane.page.get_untracked() != "chats" {
             pane.navigate("chats");
@@ -5513,6 +6778,7 @@ pub fn open_create_bot_drawer(ui: Ui) {
             .set(super::channel_state::ChannelBindDraft::default());
         pane.chats.bot_settings.set(BotSettingsDraft {
             create_mode: true,
+            target_host_id,
             bot_id: String::new(),
             slug: String::new(),
             is_main: false,
@@ -5520,6 +6786,7 @@ pub fn open_create_bot_drawer(ui: Ui) {
             enabled: true,
             name: String::new(),
             acp_agent: default_agent,
+            acp_agent_dirty: false,
             model: None,
             mode: None,
             reasoning_effort: None,
@@ -5538,6 +6805,27 @@ pub fn open_create_bot_drawer(ui: Ui) {
             schedule_error: String::new(),
             confirm_delete: false,
         });
+    });
+}
+
+/// Switches the target machine for a new Bot in Create mode, triggers per-host ACP runtime loading,
+/// and reconciles `acp_agent` / `model` / `reasoning_effort` / `orchestrator` against that host's
+/// installed runtimes.
+pub fn set_create_bot_host(ui: Ui, host_id: String) {
+    let target = host_id.trim().to_owned();
+    if target.is_empty() {
+        return;
+    }
+    ensure_acp_runtimes_for_host(ui, &target);
+    let host_rt = acp_runtimes_for_host_untracked(ui, &target);
+    ui.chats.bot_settings.update(|s| {
+        if !s.create_mode {
+            return;
+        }
+        s.target_host_id = target;
+        s.acp_agent_dirty = false;
+        s.error.clear();
+        reconcile_bot_settings_for_runtimes(s, &host_rt);
     });
 }
 
@@ -5563,16 +6851,14 @@ pub fn open_drawer(ui: Ui, tab: DrawerTab) {
 fn open_drawer_for_bot(ui: Ui, bot: Bot, tab: DrawerTab) {
     let is_main = is_main_bot(&bot);
     let builtin = bot.builtin || is_main;
-    let loaded = ui
-        .chats
-        .acp_runtimes
-        .with_untracked(|s| s.loaded || s.loading);
-    if !loaded {
-        refresh_acp_runtimes(ui);
-    }
-    let (acp_agent, draft_model, draft_effort) = ui.chats.acp_runtimes.with_untracked(|rt| {
-        let agent = bot_effective_acp_agent(&bot, rt);
-        let raw_models = rt
+    let target_host_id = ui
+        .snapshot
+        .with_untracked(|s| s.host_of(&bot.id).to_owned());
+    ensure_acp_runtimes_for_host(ui, &target_host_id);
+    let host_rt = acp_runtimes_for_host_untracked(ui, &target_host_id);
+    let (acp_agent, draft_model, draft_effort) = {
+        let agent = bot_effective_acp_agent(&bot, &host_rt);
+        let raw_models = host_rt
             .runtime(&agent)
             .and_then(|r| r.capabilities.as_ref())
             .map(|c| c.models.as_slice())
@@ -5590,7 +6876,7 @@ fn open_drawer_for_bot(ui: Ui, bot: Bot, tab: DrawerTab) {
         } else {
             (agent, bot.model.clone(), bot.reasoning_effort.clone())
         }
-    });
+    };
     let permission_tier =
         super::channel_state::BotPermissionTier::from_policy(&bot.permission_policy);
     batch(move || {
@@ -5613,6 +6899,7 @@ fn open_drawer_for_bot(ui: Ui, bot: Bot, tab: DrawerTab) {
             .set(super::channel_state::ChannelBindDraft::default());
         ui.chats.bot_settings.set(BotSettingsDraft {
             create_mode: false,
+            target_host_id,
             bot_id: bot.id.clone(),
             slug: bot.slug.clone(),
             is_main,
@@ -5620,6 +6907,7 @@ fn open_drawer_for_bot(ui: Ui, bot: Bot, tab: DrawerTab) {
             enabled: bot.enabled,
             name: bot.name.clone(),
             acp_agent,
+            acp_agent_dirty: false,
             model: draft_model,
             mode: bot.mode.clone(),
             reasoning_effort: draft_effort,
@@ -5642,33 +6930,15 @@ fn open_drawer_for_bot(ui: Ui, bot: Bot, tab: DrawerTab) {
 }
 
 pub fn open_new_bot_modal(ui: Ui, host_id: Option<String>) {
-    let loaded = ui
-        .chats
-        .acp_runtimes
-        .with_untracked(|s| s.loaded || s.loading);
-    if !loaded {
-        refresh_acp_runtimes(ui);
-    }
-    let default_agent = ui.chats.acp_runtimes.with_untracked(|r| {
-        if !r.default_acp_agent.trim().is_empty() {
-            r.default_acp_agent.clone()
-        } else {
-            r.runtimes
-                .iter()
-                .find(|rt| rt.installed)
-                .map(|rt| rt.id.clone())
-                .unwrap_or_else(|| "agy".to_owned())
-        }
-    });
-    let resolved_host = host_id.or_else(|| {
-        let hosts = ui.hosts.get_untracked();
-        Some(ui.snapshot.with_untracked(|s| operating_host_id(&hosts, s)))
-    });
+    let target_host = default_create_bot_host(ui, host_id);
+    ensure_acp_runtimes_for_host(ui, &target_host);
+    let host_rt = acp_runtimes_for_host_untracked(ui, &target_host);
+    let default_agent = default_agent_from_runtimes(&host_rt);
     batch(move || {
         ui.chats.new_bot.set(NewBotDraft {
             name: String::new(),
             slug: String::new(),
-            host_id: resolved_host,
+            host_id: Some(target_host),
             acp_agent: default_agent,
             model: None,
             mode: None,
@@ -5699,6 +6969,19 @@ pub fn create_new_bot(ui: Ui) {
         });
         return;
     }
+    let target_host = draft
+        .host_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| default_create_bot_host(ui, None));
+    if let Some(offline_err) = offline_remote_host_error(ui, &target_host) {
+        ui.chats.new_bot.update(|d| {
+            d.error = offline_err;
+        });
+        return;
+    }
     ui.chats.new_bot.update(|d| {
         d.saving = true;
         d.error.clear();
@@ -5709,16 +6992,6 @@ pub fn create_new_bot(ui: Ui) {
         "role_instruction": draft.role_instruction,
         "permission_mode": draft.permission_preset.as_str(),
     });
-    let target_host = draft
-        .host_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            let hosts = ui.hosts.get_untracked();
-            ui.snapshot.with_untracked(|s| operating_host_id(&hosts, s))
-        });
     if !target_host.is_empty() {
         params["host_id"] = json!(&target_host);
     }
@@ -5750,62 +7023,15 @@ pub fn create_new_bot(ui: Ui) {
                 let _ = ui.chats.new_bot.try_set(d);
             }
             let _ = ui.chats.new_bot_open.try_set(false);
-            // Optimistically hydrate the newly created bot & thread into `ui.snapshot`
-            // so `init()`'s thread-existence effect does not snap back to `Main` before
-            // the async snapshot refresh lands.
-            let created_bot = serde_json::from_value::<Bot>(val["bot"].clone()).ok();
-            let created_thread = serde_json::from_value::<ChatThread>(val["thread"].clone()).ok();
-            let target_tid = created_thread
-                .as_ref()
-                .map(|t| t.id.clone())
-                .or_else(|| val["thread"]["id"].as_str().map(str::to_owned));
-            if (created_bot.is_some() || created_thread.is_some())
-                && let Some(mut snap) = ui.snapshot.try_get()
-            {
-                if let Some(bot) = created_bot {
-                    snap.entity_hosts
-                        .entry(bot.id.clone())
-                        .or_insert_with(|| target_host.clone());
-                    if !snap.bots.iter().any(|b| b.id == bot.id) {
-                        snap.bots.push(bot);
-                    }
-                }
-                if let Some(th) = created_thread {
-                    snap.entity_hosts
-                        .entry(th.id.clone())
-                        .or_insert_with(|| target_host.clone());
-                    if !snap.chat_threads.iter().any(|t| t.id == th.id) {
-                        snap.chat_threads.push(ChatThreadSummary {
-                            id: th.id,
-                            owner: th.owner,
-                            scope_id: th.scope_id,
-                            bot_id: th.bot_id,
-                            title: th.title,
-                            pinned: th.pinned,
-                            last_message_at: th.last_message_at,
-                            last_sequence: th.last_sequence,
-                            last_read_sequence: 0,
-                            unread_count: 0,
-                            has_unread_error: false,
-                            last_error: None,
-                            last_preview: None,
-                            active_acp_state: None,
-                            active_orchestration: None,
-                            acp_agent: th.acp_agent,
-                            acp_model: th.acp_model,
-                            reasoning_effort: th.reasoning_effort,
-                            orchestrator: th.orchestrator,
-                            archived: th.archived,
-                            external_channel: th.external_channel,
-                            created_at: th.created_at,
-                        });
-                    }
-                }
-                let _ = ui.snapshot.try_set(snap);
-            }
+            let _ = ui
+                .chats
+                .last_created_bot_host
+                .try_set(Some(target_host.clone()));
+            let (_resolved_bot_id, target_tid) =
+                hydrate_created_bot_response(ui, &val, &target_host);
             ui.notify("Bot created");
-            if let Some(tid) = target_tid {
-                open_thread(ui, tid);
+            if !target_tid.is_empty() {
+                open_thread(ui, target_tid);
             } else if let Some(e) = ui.chats.epoch.try_get() {
                 let _ = ui.chats.epoch.try_set(e.wrapping_add(1));
             }
@@ -5822,6 +7048,77 @@ pub fn create_new_bot(ui: Ui) {
 
 pub fn switch_drawer_tab(ui: Ui, tab: DrawerTab) {
     ui.chats.drawer_tab.set(tab);
+}
+
+fn resolve_bot_target_host(ui: Ui, bot_id: &str, draft_target_host: &str) -> String {
+    let trimmed_bid = bot_id.trim();
+    if !trimmed_bid.is_empty() {
+        let from_snap = ui.snapshot.with_untracked(|s| {
+            let h = s.host_of(trimmed_bid);
+            if h != "local" || s.entity_hosts.contains_key(trimmed_bid) {
+                Some(h.to_owned())
+            } else {
+                None
+            }
+        });
+        if let Some(h) = from_snap {
+            return h;
+        }
+    }
+    let from_draft = draft_target_host.trim();
+    if !from_draft.is_empty() {
+        return from_draft.to_owned();
+    }
+    if !trimmed_bid.is_empty() {
+        let h = ui
+            .snapshot
+            .with_untracked(|s| s.host_of(trimmed_bid).to_owned());
+        if !h.is_empty() {
+            return h;
+        }
+    }
+    let hosts = ui.hosts.get_untracked();
+    let op = ui.snapshot.with_untracked(|s| operating_host_id(&hosts, s));
+    if op.is_empty() {
+        "local".to_owned()
+    } else {
+        op
+    }
+}
+
+fn resolve_schedule_target_host(ui: Ui, schedule_id: &str) -> String {
+    let trimmed = schedule_id.trim();
+    if !trimmed.is_empty() {
+        let from_snap = ui.snapshot.with_untracked(|s| {
+            if let Some(sc) = s.bot_schedules.iter().find(|sc| sc.id == trimmed) {
+                return entity_host_with_fallback(s, &sc.id, &[&sc.bot_id]).to_owned();
+            }
+            s.host_of(trimmed).to_owned()
+        });
+        if !from_snap.is_empty() && from_snap != "local" {
+            return from_snap;
+        }
+        if ui
+            .snapshot
+            .with_untracked(|s| s.entity_hosts.contains_key(trimmed))
+        {
+            return from_snap;
+        }
+    }
+    let draft_host = ui
+        .chats
+        .bot_settings
+        .with_untracked(|s| s.target_host_id.trim().to_owned());
+    if !draft_host.is_empty() {
+        return draft_host;
+    }
+    let hosts = ui.hosts.get_untracked();
+    let op = ui.snapshot.with_untracked(|s| operating_host_id(&hosts, s));
+    if op.is_empty() {
+        "local".to_owned()
+    } else {
+        op
+    }
 }
 
 pub fn load_bot_memory(ui: Ui, bot_id: String) {
@@ -5841,10 +7138,19 @@ pub fn load_bot_memory(ui: Ui, bot_id: String) {
         });
         return;
     }
-    let bid_cb = bot_id.clone();
+    let draft_host = ui
+        .chats
+        .bot_settings
+        .with_untracked(|s| s.target_host_id.clone());
+    let target_host = resolve_bot_target_host(ui, &bot_id, &draft_host);
+    let mut params = json!({ "bot_id": bot_id });
+    if !target_host.is_empty() {
+        params["host_id"] = json!(&target_host);
+    }
+    let bid_cb = bot_id;
     ui.spawn(async move {
         let res = ui
-            .call_pane_rpc("bot.memory.get", json!({ "bot_id": bot_id }))
+            .call_routed_async("bot.memory.get", params, Some(&target_host))
             .await;
         match res {
             Ok(val) => {
@@ -5884,6 +7190,22 @@ fn create_bot_from_draft(ui: Ui, draft: BotSettingsDraft) {
         });
         return;
     }
+    let target_host = {
+        let explicit = draft.target_host_id.trim();
+        if !explicit.is_empty() {
+            explicit.to_owned()
+        } else {
+            default_create_bot_host(ui, None)
+        }
+    };
+    if let Some(offline_err) = offline_remote_host_error(ui, &target_host) {
+        ui.chats.bot_settings.update(|s| {
+            s.saving = false;
+            s.error = offline_err.clone();
+        });
+        ui.notify_error(offline_err);
+        return;
+    }
     ui.chats.bot_settings.update(|s| {
         s.saving = true;
         s.error.clear();
@@ -5896,6 +7218,9 @@ fn create_bot_from_draft(ui: Ui, draft: BotSettingsDraft) {
         "role_instruction": draft.role_instruction,
         "permission_policy": policy,
     });
+    if !target_host.is_empty() {
+        params["host_id"] = json!(&target_host);
+    }
     let clean_model = draft
         .model
         .as_deref()
@@ -5916,35 +7241,23 @@ fn create_bot_from_draft(ui: Ui, draft: BotSettingsDraft) {
     } else if let Some(e) = draft.reasoning_effort.filter(|s| !s.trim().is_empty()) {
         params["reasoning_effort"] = json!(e);
     }
-    let hosts = ui.hosts.get_untracked();
-    let operating = ui.snapshot.with_untracked(|s| operating_host_id(&hosts, s));
-    let target_host = if !operating.is_empty() {
-        operating
-    } else {
-        "local".to_owned()
-    };
     ui.spawn(async move {
-        let res = ui.call_routed_async("bot.create", params, None).await;
+        let res = ui
+            .call_routed_async("bot.create", params, Some(&target_host))
+            .await;
         match res {
             Ok(val) => {
-                ui.record_committed_write("bot.create", &val, &target_host);
-                let bot_id = val["bot"]["id"].as_str().unwrap_or_default().to_owned();
-                let thread_id = val["thread"]["id"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| {
-                        if bot_id.is_empty() {
-                            MAIN_THREAD_ID.to_owned()
-                        } else {
-                            bot_thread_id(&bot_id)
-                        }
-                    });
+                let _ = ui
+                    .chats
+                    .last_created_bot_host
+                    .try_set(Some(target_host.clone()));
+                let (bot_id, thread_id) = hydrate_and_record_created_bot(ui, &val, &target_host);
                 crate::presenter::refresh(ui);
                 if let Some(mut s) = ui.chats.bot_settings.try_get() {
                     s.saving = false;
                     s.dirty = false;
                     s.create_mode = false;
+                    s.target_host_id = target_host.clone();
                     s.bot_id = bot_id.clone();
                     s.slug = val["bot"]["slug"].as_str().unwrap_or_default().to_owned();
                     s.builtin = false;
@@ -5989,6 +7302,7 @@ pub fn save_bot_settings(ui: Ui) {
     if ui.is_entity_pending_untracked(&draft.bot_id) || ui.is_method_pending("bot.update") {
         return;
     }
+    let target_host = resolve_bot_target_host(ui, &draft.bot_id, &draft.target_host_id);
     let is_orch = draft.model.as_deref().is_some_and(is_orchestrator_model_id);
     let effort_opt = if is_orch {
         None
@@ -6030,7 +7344,7 @@ pub fn save_bot_settings(ui: Ui) {
         s.dirty = false;
         s.error.clear();
     });
-    let params = json!({
+    let mut params = json!({
         "bot_id": draft.bot_id,
         "name": trimmed_name,
         "role_instruction": draft.role_instruction,
@@ -6038,6 +7352,9 @@ pub fn save_bot_settings(ui: Ui) {
         "reasoning_effort": effort_val,
         "orchestrator": orchestrator_val,
     });
+    if !target_host.is_empty() {
+        params["host_id"] = json!(&target_host);
+    }
     dispatch_complete(ui, "bot.update", params, move |res| match res {
         Ok(_) => {
             ui.finish_in_flight(op_id, true, None);
@@ -6069,31 +7386,31 @@ pub fn enable_bot(ui: Ui, bot_id: String) {
     if bot_id.is_empty() || ui.is_entity_pending_untracked(&bot_id) {
         return;
     }
+    let target_host = resolve_bot_target_host(ui, &bot_id, "");
     let op_id = ui.begin_in_flight(
         bot_id.clone(),
         InFlightMutationKind::BotToggle { enabled: true },
     );
     let bid = bot_id.clone();
-    dispatch_complete(
-        ui,
-        "bot.update",
-        json!({ "bot_id": bot_id, "enabled": true }),
-        move |res| match res {
-            Ok(_) => {
-                ui.finish_in_flight(op_id, true, None);
-                if let Some(mut s) = ui.chats.bot_settings.try_get()
-                    && s.bot_id == bid
-                {
-                    s.enabled = true;
-                    let _ = ui.chats.bot_settings.try_set(s);
-                }
-                ui.notify("Bot enabled");
+    let mut params = json!({ "bot_id": bot_id, "enabled": true });
+    if !target_host.is_empty() {
+        params["host_id"] = json!(&target_host);
+    }
+    dispatch_complete(ui, "bot.update", params, move |res| match res {
+        Ok(_) => {
+            ui.finish_in_flight(op_id, true, None);
+            if let Some(mut s) = ui.chats.bot_settings.try_get()
+                && s.bot_id == bid
+            {
+                s.enabled = true;
+                let _ = ui.chats.bot_settings.try_set(s);
             }
-            Err(err) => {
-                ui.finish_in_flight(op_id, false, Some(format!("Failed to enable Bot: {err}")));
-            }
-        },
-    );
+            ui.notify("Bot enabled");
+        }
+        Err(err) => {
+            ui.finish_in_flight(op_id, false, Some(format!("Failed to enable Bot: {err}")));
+        }
+    });
 }
 
 pub fn toggle_bot_enabled(ui: Ui) {
@@ -6105,6 +7422,7 @@ pub fn toggle_bot_enabled(ui: Ui) {
     {
         return;
     }
+    let target_host = resolve_bot_target_host(ui, &draft.bot_id, &draft.target_host_id);
     let next_enabled = !draft.enabled;
     let op_id = ui.begin_in_flight(
         draft.bot_id.clone(),
@@ -6117,35 +7435,34 @@ pub fn toggle_bot_enabled(ui: Ui) {
         s.enabled = next_enabled;
         s.error.clear();
     });
-    dispatch_complete(
-        ui,
-        "bot.update",
-        json!({ "bot_id": draft.bot_id, "enabled": next_enabled }),
-        move |res| match res {
-            Ok(_) => {
-                ui.finish_in_flight(op_id, true, None);
-                if let Some(mut s) = ui.chats.bot_settings.try_get() {
-                    s.saving = false;
-                    s.enabled = next_enabled;
-                    let _ = ui.chats.bot_settings.try_set(s);
-                }
-                ui.notify(if next_enabled {
-                    "Bot enabled"
-                } else {
-                    "Bot disabled"
-                });
+    let mut params = json!({ "bot_id": draft.bot_id, "enabled": next_enabled });
+    if !target_host.is_empty() {
+        params["host_id"] = json!(&target_host);
+    }
+    dispatch_complete(ui, "bot.update", params, move |res| match res {
+        Ok(_) => {
+            ui.finish_in_flight(op_id, true, None);
+            if let Some(mut s) = ui.chats.bot_settings.try_get() {
+                s.saving = false;
+                s.enabled = next_enabled;
+                let _ = ui.chats.bot_settings.try_set(s);
             }
-            Err(err) => {
-                ui.finish_in_flight(op_id, false, Some(format!("Failed to update Bot: {err}")));
-                if let Some(mut s) = ui.chats.bot_settings.try_get() {
-                    s.saving = false;
-                    s.enabled = !next_enabled;
-                    s.error = err;
-                    let _ = ui.chats.bot_settings.try_set(s);
-                }
+            ui.notify(if next_enabled {
+                "Bot enabled"
+            } else {
+                "Bot disabled"
+            });
+        }
+        Err(err) => {
+            ui.finish_in_flight(op_id, false, Some(format!("Failed to update Bot: {err}")));
+            if let Some(mut s) = ui.chats.bot_settings.try_get() {
+                s.saving = false;
+                s.enabled = !next_enabled;
+                s.error = err;
+                let _ = ui.chats.bot_settings.try_set(s);
             }
-        },
-    );
+        }
+    });
 }
 
 pub fn delete_bot(ui: Ui) {
@@ -6157,6 +7474,16 @@ pub fn delete_bot(ui: Ui) {
     {
         return;
     }
+    let target_host = resolve_bot_target_host(ui, &draft.bot_id, &draft.target_host_id);
+    if let Some(offline_err) = offline_remote_host_error(ui, &target_host) {
+        ui.chats.bot_settings.update(|s| {
+            s.saving = false;
+            s.confirm_delete = false;
+            s.error = offline_err.clone();
+        });
+        ui.notify_error(offline_err);
+        return;
+    }
     let op_id = ui.begin_in_flight(draft.bot_id.clone(), InFlightMutationKind::BotDelete);
     ui.chats.bot_settings.update(|s| {
         s.saving = true;
@@ -6164,31 +7491,30 @@ pub fn delete_bot(ui: Ui) {
     });
     let _ = ui.chats.drawer_open.try_set(false);
     open_main(ui);
-    dispatch_complete(
-        ui,
-        "bot.delete",
-        json!({ "bot_id": draft.bot_id }),
-        move |res| match res {
-            Ok(_) => {
-                ui.finish_in_flight(op_id, true, None);
-                if let Some(mut s) = ui.chats.bot_settings.try_get() {
-                    s.saving = false;
-                    s.confirm_delete = false;
-                    let _ = ui.chats.bot_settings.try_set(s);
-                }
-                ui.notify("Bot deleted");
+    let mut params = json!({ "bot_id": draft.bot_id });
+    if !target_host.is_empty() {
+        params["host_id"] = json!(&target_host);
+    }
+    dispatch_complete(ui, "bot.delete", params, move |res| match res {
+        Ok(_) => {
+            ui.finish_in_flight(op_id, true, None);
+            if let Some(mut s) = ui.chats.bot_settings.try_get() {
+                s.saving = false;
+                s.confirm_delete = false;
+                let _ = ui.chats.bot_settings.try_set(s);
             }
-            Err(err) => {
-                ui.finish_in_flight(op_id, false, Some(format!("Failed to delete Bot: {err}")));
-                if let Some(mut s) = ui.chats.bot_settings.try_get() {
-                    s.saving = false;
-                    s.confirm_delete = false;
-                    s.error = err;
-                    let _ = ui.chats.bot_settings.try_set(s);
-                }
+            ui.notify("Bot deleted");
+        }
+        Err(err) => {
+            ui.finish_in_flight(op_id, false, Some(format!("Failed to delete Bot: {err}")));
+            if let Some(mut s) = ui.chats.bot_settings.try_get() {
+                s.saving = false;
+                s.confirm_delete = false;
+                s.error = err;
+                let _ = ui.chats.bot_settings.try_set(s);
             }
-        },
-    );
+        }
+    });
 }
 
 pub fn create_bot_schedule(ui: Ui) {
@@ -6205,88 +7531,103 @@ pub fn create_bot_schedule(ui: Ui) {
         });
         return;
     }
+    let target_host = resolve_bot_target_host(ui, &draft.bot_id, &draft.target_host_id);
     ui.chats.bot_settings.update(|s| {
         s.schedule_busy = true;
         s.schedule_error.clear();
     });
-    dispatch_complete(
-        ui,
-        "bot.schedule.create",
-        json!({
-            "bot_id": draft.bot_id,
-            "name": name,
-            "cron": cron,
-            "prompt": prompt,
-            "enabled": true,
-        }),
-        move |res| match res {
-            Ok(_) => {
-                if let Some(mut s) = ui.chats.bot_settings.try_get() {
-                    s.schedule_busy = false;
-                    s.new_schedule_open = false;
-                    s.new_schedule_name.clear();
-                    s.new_schedule_cron = "0 9 * * *".to_owned();
-                    s.new_schedule_prompt.clear();
-                    s.schedule_error.clear();
-                    let _ = ui.chats.bot_settings.try_set(s);
-                }
-                ui.notify("Schedule created");
+    let mut params = json!({
+        "bot_id": draft.bot_id,
+        "name": name,
+        "cron": cron,
+        "prompt": prompt,
+        "enabled": true,
+    });
+    if !target_host.is_empty() {
+        params["host_id"] = json!(&target_host);
+    }
+    dispatch_complete(ui, "bot.schedule.create", params, move |res| match res {
+        Ok(_) => {
+            if let Some(mut s) = ui.chats.bot_settings.try_get() {
+                s.schedule_busy = false;
+                s.new_schedule_open = false;
+                s.new_schedule_name.clear();
+                s.new_schedule_cron = "0 9 * * *".to_owned();
+                s.new_schedule_prompt.clear();
+                s.schedule_error.clear();
+                let _ = ui.chats.bot_settings.try_set(s);
             }
-            Err(err) => {
-                if let Some(mut s) = ui.chats.bot_settings.try_get() {
-                    s.schedule_busy = false;
-                    s.schedule_error = err;
-                    let _ = ui.chats.bot_settings.try_set(s);
-                }
+            ui.notify("Schedule created");
+        }
+        Err(err) => {
+            if let Some(mut s) = ui.chats.bot_settings.try_get() {
+                s.schedule_busy = false;
+                s.schedule_error = err;
+                let _ = ui.chats.bot_settings.try_set(s);
             }
-        },
-    );
+        }
+    });
 }
 
 pub fn toggle_bot_schedule(ui: Ui, schedule_id: String, enabled: bool) {
     if schedule_id.is_empty() || ui.is_entity_pending_untracked(&schedule_id) {
         return;
     }
+    let target_host = resolve_schedule_target_host(ui, &schedule_id);
     let op_id = ui.begin_in_flight(
         schedule_id.clone(),
         InFlightMutationKind::BotScheduleToggle { enabled },
     );
-    dispatch_complete(
-        ui,
-        "bot.schedule.update",
-        json!({ "id": schedule_id, "enabled": enabled }),
-        move |res| match res {
-            Ok(_) => ui.finish_in_flight(op_id, true, None),
-            Err(err) => ui.finish_in_flight(
-                op_id,
-                false,
-                Some(format!("Failed to update schedule: {err}")),
-            ),
-        },
-    );
+    let mut params = json!({ "id": schedule_id, "enabled": enabled });
+    if !target_host.is_empty() {
+        params["host_id"] = json!(&target_host);
+    }
+    dispatch_complete(ui, "bot.schedule.update", params, move |res| match res {
+        Ok(_) => ui.finish_in_flight(op_id, true, None),
+        Err(err) => ui.finish_in_flight(
+            op_id,
+            false,
+            Some(format!("Failed to update schedule: {err}")),
+        ),
+    });
 }
 
 pub fn delete_bot_schedule(ui: Ui, schedule_id: String) {
     if schedule_id.is_empty() || ui.is_entity_pending_untracked(&schedule_id) {
         return;
     }
+    let target_host = resolve_schedule_target_host(ui, &schedule_id);
     let op_id = ui.begin_in_flight(schedule_id.clone(), InFlightMutationKind::BotScheduleDelete);
-    dispatch_complete(
-        ui,
-        "bot.schedule.delete",
-        json!({ "id": schedule_id }),
-        move |res| match res {
-            Ok(_) => {
-                ui.finish_in_flight(op_id, true, None);
-                ui.notify("Schedule deleted");
-            }
-            Err(err) => ui.finish_in_flight(
-                op_id,
-                false,
-                Some(format!("Failed to delete schedule: {err}")),
-            ),
-        },
-    );
+    let mut params = json!({ "id": schedule_id });
+    if !target_host.is_empty() {
+        params["host_id"] = json!(&target_host);
+    }
+    dispatch_complete(ui, "bot.schedule.delete", params, move |res| match res {
+        Ok(_) => {
+            ui.finish_in_flight(op_id, true, None);
+            ui.notify("Schedule deleted");
+        }
+        Err(err) => ui.finish_in_flight(
+            op_id,
+            false,
+            Some(format!("Failed to delete schedule: {err}")),
+        ),
+    });
+}
+
+pub fn run_bot_schedule(ui: Ui, schedule_id: String) {
+    if schedule_id.is_empty() || ui.is_entity_pending_untracked(&schedule_id) {
+        return;
+    }
+    let target_host = resolve_schedule_target_host(ui, &schedule_id);
+    let mut params = json!({ "id": schedule_id });
+    if !target_host.is_empty() {
+        params["host_id"] = json!(&target_host);
+    }
+    dispatch_complete(ui, "bot.schedule.trigger", params, move |res| match res {
+        Ok(_) => ui.notify("Schedule triggered"),
+        Err(err) => ui.notify_error(format!("Failed to trigger schedule: {err}")),
+    });
 }
 
 pub fn save_bot_memory(ui: Ui) {
@@ -6294,6 +7635,11 @@ pub fn save_bot_memory(ui: Ui) {
     if draft.bot_id.is_empty() || draft.saving {
         return;
     }
+    let draft_host = ui
+        .chats
+        .bot_settings
+        .with_untracked(|s| s.target_host_id.clone());
+    let target_host = resolve_bot_target_host(ui, &draft.bot_id, &draft_host);
     ui.chats.bot_memory.update(|m| {
         m.saving = true;
         m.error.clear();
@@ -6302,6 +7648,9 @@ pub fn save_bot_memory(ui: Ui) {
         "bot_id": draft.bot_id,
         "content": draft.content,
     });
+    if !target_host.is_empty() {
+        params["host_id"] = json!(&target_host);
+    }
     if draft.revision > 0 {
         params["expected_revision"] = json!(draft.revision);
     }
