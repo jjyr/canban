@@ -35,15 +35,15 @@ pub(crate) fn next_stage_for_ui(ui: Ui, card: &canban_types::Card) -> Option<can
 
 pub(crate) fn advance_stage(ui: Ui) {
     let Some(card) = ui.current_card() else {
-        ui.notify("Select a Card first");
+        ui.notify("Select a Task first");
         return;
     };
     if !card.active() {
-        ui.notify("Restore this Card before advancing its stage");
+        ui.notify("Restore this Task before advancing its stage");
         return;
     }
     if card.resolved() {
-        ui.notify("Current Card is already resolved");
+        ui.notify("Current Task is already resolved");
         return;
     }
     let project = ui
@@ -56,11 +56,11 @@ pub(crate) fn advance_stage(ui: Ui) {
         .merging_cards
         .with_untracked(|ids| ids.contains(&card.id));
     if snapshot_merging || ui_merging {
-        ui.notify("Current Card is currently merging");
+        ui.notify("Current Task is currently merging");
         return;
     }
     let Some(next) = next_stage_for_card(&card, project.as_ref(), false) else {
-        ui.notify("Current Card is already in the final stage");
+        ui.notify("Current Task is already in the final stage");
         return;
     };
     crate::presenter::move_card(ui, &card.id, &next.id);
@@ -1163,9 +1163,9 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                         let attachment_count = attachment_count_model.get();
                         (attachment_count > 0).then(|| {
                             canban_ui_kit::press_target()
-                                .h(px(24.))
+                                .h(px(26.))
                                 .px_2()
-                                .rounded(px(5.))
+                                .rounded(px(6.))
                                 .flex_row()
                                 .items_center()
                                 .gap_1()
@@ -1194,7 +1194,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                             canban_ui_kit::press_target()
                                 .h(px(26.))
                                 .px_2()
-                                .rounded(px(13.))
+                                .rounded(px(6.))
                                 .flex_row()
                                 .items_center()
                                 .gap_1p5()

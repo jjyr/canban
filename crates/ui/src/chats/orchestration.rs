@@ -289,9 +289,10 @@ pub fn classify_agent_run_enum(status: AgentRunStatus) -> AgentRunVisualState {
 pub fn agent_run_rail_color(state: AgentRunVisualState) -> ThemeColor {
     match state {
         AgentRunVisualState::Running => ACCENT,
-        AgentRunVisualState::Completed => SUCCESS,
-        AgentRunVisualState::WaitingPermission | AgentRunVisualState::Failed => ATTENTION,
-        AgentRunVisualState::Waiting
+        AgentRunVisualState::WaitingPermission => ATTENTION,
+        AgentRunVisualState::Failed => DANGER,
+        AgentRunVisualState::Completed
+        | AgentRunVisualState::Waiting
         | AgentRunVisualState::Stopped
         | AgentRunVisualState::Delegated
         | AgentRunVisualState::Cancelled => BORDER,
@@ -304,7 +305,7 @@ pub fn agent_run_glyph(state: AgentRunVisualState) -> (&'static str, ThemeColor)
         AgentRunVisualState::Waiting => ("◌", MUTED),
         AgentRunVisualState::WaitingPermission => ("◉", ATTENTION),
         AgentRunVisualState::Completed => ("✓", SUCCESS),
-        AgentRunVisualState::Failed => ("!", ATTENTION),
+        AgentRunVisualState::Failed => ("×", DANGER),
         AgentRunVisualState::Stopped => ("‖", MUTED),
         AgentRunVisualState::Delegated => ("→", MUTED),
         AgentRunVisualState::Cancelled => ("–", MUTED),
@@ -1760,63 +1761,89 @@ fn attention_chip(label_text: &'static str) -> View {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn resolve_inline_pending_action(ui: Ui, action: &PendingAction, approve: bool) {
-    let options: Vec<canban_types::ActionCardOption> = action
-        .payload
-        .get("options")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default();
-    let (option_id, decision_label) = if approve {
-        options
-            .iter()
-            .find(|o| {
-                let id = o.id.to_ascii_lowercase();
-                id.contains("allow") || id.contains("approve") || id == "yes"
-            })
-            .or_else(|| options.first())
-            .map(|o| (o.id.clone(), o.label.clone()))
-            .unwrap_or_else(|| ("approve".to_owned(), "Approve".to_owned()))
-    } else {
-        options
-            .iter()
-            .find(|o| {
-                let id = o.id.to_ascii_lowercase();
-                id.contains("deny") || id.contains("reject") || id.contains("cancel") || id == "no"
-            })
-            .or_else(|| options.last())
-            .map(|o| (o.id.clone(), o.label.clone()))
-            .unwrap_or_else(|| ("reject".to_owned(), "Reject".to_owned()))
-    };
-    state::resolve_action(ui, action.id.clone(), option_id, decision_label);
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 fn render_inline_approval_block(
     ui: Ui,
     action_id: String,
     pending_action: Option<PendingAction>,
 ) -> View {
-    let title = pending_action
+    let raw_title = pending_action
         .as_ref()
         .map(|a| a.title.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Approval required".to_owned());
-    let body: Option<String> = pending_action.as_ref().and_then(|a| {
-        a.payload
-            .get("body")
-            .or_else(|| a.payload.get("command"))
-            .or_else(|| a.payload.get("summary"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    });
-    let aid_approve = action_id.clone();
-    let aid_reject = action_id.clone();
-    let pa_approve = pending_action.clone();
-    let pa_reject = pending_action;
-    let aid_busy = action_id;
+    let title = super::view::clean_action_card_title(&raw_title);
+    let effective_status = pending_action
+        .as_ref()
+        .map(|a| a.status.as_str())
+        .unwrap_or("open");
+
+    if effective_status != "open" {
+        let (rail_color, glyph, status_label) =
+            super::view::action_terminal_presentation(effective_status);
+        return view()
+            .w_full()
+            .min_w(px(0.))
+            .pt_1()
+            .gap_1()
+            .child(hairline_sep())
+            .child(
+                view()
+                    .w_full()
+                    .pl_2()
+                    .border_l(px(2.))
+                    .border_color(rail_color)
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .min_w(px(0.))
+                    .child(
+                        text(glyph)
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rail_color)
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        muted(title)
+                            .text_size(px(11.5))
+                            .truncate()
+                            .min_w(px(0.))
+                            .flex_1(),
+                    )
+                    .child(muted(status_label).text_size(px(11.)).flex_shrink_0()),
+            );
+    }
+
+    let host_offline = pending_action.as_ref().is_some_and(|a| a.host_offline);
+    let preview: Option<String> = pending_action
+        .as_ref()
+        .and_then(|a| super::view::extract_action_card_preview("", &a.payload));
+    let options: Vec<canban_types::ActionCardOption> = pending_action
+        .as_ref()
+        .and_then(|a| a.payload.get("options"))
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let aid_busy = action_id.clone();
     let busy = computed(move || ui.chats.resolving_actions.with(|s| s.contains(&aid_busy)));
+
+    let mut header = view()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .min_w(px(0.))
+        .child(
+            label(title)
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(TEXT)
+                .truncate()
+                .min_w(px(0.))
+                .flex_1()
+                .select_text(),
+        );
+    if host_offline {
+        header = header.child(status("Offline", Tone::Neutral));
+    }
 
     let mut block = view()
         .w_full()
@@ -1824,56 +1851,47 @@ fn render_inline_approval_block(
         .pt_1()
         .gap_1p5()
         .child(hairline_sep())
-        .child(
-            label(title)
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(TEXT)
-                .select_text(),
-        );
-    if let Some(b) = body {
+        .child(header);
+    if let Some(p) = preview {
         block = block.child(
-            muted(truncate_inline(&b, 180))
+            muted(truncate_inline(&p, 180))
+                .font_family(MONO_FONT)
                 .text_size(px(11.5))
                 .select_text(),
         );
     }
-    block.child(
-        view()
-            .flex_row()
-            .items_center()
-            .gap_1p5()
-            .child(
-                compact_action("Approve", Variant::Primary, move |_| {
-                    if let Some(ref pa) = pa_approve {
-                        resolve_inline_pending_action(ui, pa, true);
-                    } else {
-                        state::resolve_action(
-                            ui,
-                            aid_approve.clone(),
-                            "approve".to_owned(),
-                            "Approve".to_owned(),
-                        );
-                    }
-                })
-                .disabled(move || busy.get()),
-            )
-            .child(
-                compact_action("Reject", Variant::Secondary, move |_| {
-                    if let Some(ref pa) = pa_reject {
-                        resolve_inline_pending_action(ui, pa, false);
-                    } else {
-                        state::resolve_action(
-                            ui,
-                            aid_reject.clone(),
-                            "reject".to_owned(),
-                            "Reject".to_owned(),
-                        );
-                    }
-                })
-                .disabled(move || busy.get()),
-            ),
-    )
+
+    let effective_options = if options.is_empty() {
+        vec![
+            canban_types::ActionCardOption {
+                id: "approve".into(),
+                label: "Approve".into(),
+                style: Some("primary".into()),
+            },
+            canban_types::ActionCardOption {
+                id: "reject".into(),
+                label: "Reject".into(),
+                style: Some("secondary".into()),
+            },
+        ]
+    } else {
+        options
+    };
+
+    let mut btn_row = view().flex_row().flex_wrap().items_center().gap_1p5();
+    for opt in effective_options {
+        let aid = action_id.clone();
+        let opt_id = opt.id.clone();
+        let opt_label = opt.label.clone();
+        let variant = super::view::action_option_variant(&opt);
+        btn_row = btn_row.child(
+            compact_action(opt.label, variant, move |_| {
+                state::resolve_action(ui, aid.clone(), opt_id.clone(), opt_label.clone());
+            })
+            .disabled(move || busy.get()),
+        );
+    }
+    block.child(btn_row)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2079,6 +2097,7 @@ pub(crate) fn render_single_subagent_row(
         (None, false)
     };
 
+    let row_hovered = signal(false);
     let mut header_press = press_target()
         .flex_1()
         .min_w(px(0.))
@@ -2102,12 +2121,6 @@ pub(crate) fn render_single_subagent_row(
                 .flex_shrink_0(),
         );
 
-    if let Some(m) = model_text {
-        header_press = header_press.child(inset_chip(m, MUTED));
-    }
-    if let Some(elapsed) = elapsed_el {
-        header_press = header_press.child(elapsed);
-    }
     if *nested_run_count > 0 {
         header_press = header_press.child(inset_chip(format!("+{nested_run_count} nested"), MUTED));
     }
@@ -2118,13 +2131,32 @@ pub(crate) fn render_single_subagent_row(
     if let Some(preview) = preview_text {
         let preview_label = label(preview)
             .text_size(px(11.5))
-            .text_color(if preview_is_error { ATTENTION } else { MUTED })
+            .text_color(if preview_is_error { DANGER } else { MUTED })
             .truncate()
             .min_w(px(0.))
             .flex_1();
         header_press = header_press.child(preview_label);
     } else {
         header_press = header_press.child(view().flex_1().min_w(px(0.)));
+    }
+
+    if model_text.is_some() || elapsed_el.is_some() {
+        let mut right_meta = view().flex_row().items_center().gap_1().flex_shrink_0();
+        if let Some(m) = model_text {
+            right_meta = right_meta.child(
+                muted(m)
+                    .font_family(MONO_FONT)
+                    .text_size(px(11.))
+                    .flex_shrink_0(),
+            );
+            if elapsed_el.is_some() {
+                right_meta = right_meta.child(muted("·").text_size(px(11.)).flex_shrink_0());
+            }
+        }
+        if let Some(elapsed) = elapsed_el {
+            right_meta = right_meta.child(elapsed);
+        }
+        header_press = header_press.child(right_meta);
     }
 
     header_press = header_press.child(
@@ -2139,6 +2171,8 @@ pub(crate) fn render_single_subagent_row(
         .flex_row()
         .items_center()
         .gap_1p5()
+        .on_mouse_enter(move |_: &MouseEvent| row_hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| row_hovered.set(false))
         .child(header_press);
 
     let canonical_run_id = run_id
@@ -2154,19 +2188,37 @@ pub(crate) fn render_single_subagent_row(
         let open_tid = thread_id.to_owned();
         let open_role = role_text.clone();
         let open_mid = (!msg_id.is_empty()).then(|| msg_id.to_owned());
-        header_row = header_row.child(compact_action(
-            "Transcript ↗",
-            Variant::Quiet,
-            move |_| {
-                open_subagent_inspector(
-                    ui,
-                    open_tid.clone(),
-                    rid.clone(),
-                    open_role.clone(),
-                    open_mid.clone(),
-                );
-            },
-        ));
+        header_row = header_row.child(
+            view()
+                .flex_shrink_0()
+                .opacity(move || {
+                    if row_hovered.get() || expanded.get() {
+                        1.0_f32
+                    } else {
+                        0.0_f32
+                    }
+                })
+                .pointer_events(move || {
+                    if row_hovered.get() || expanded.get() {
+                        PointerEvents::Auto
+                    } else {
+                        PointerEvents::None
+                    }
+                })
+                .child(compact_action(
+                    "Transcript ↗",
+                    Variant::Quiet,
+                    move |_| {
+                        open_subagent_inspector(
+                            ui,
+                            open_tid.clone(),
+                            rid.clone(),
+                            open_role.clone(),
+                            open_mid.clone(),
+                        );
+                    },
+                )),
+        );
     }
 
     if let Some(tid) = target_thread_id

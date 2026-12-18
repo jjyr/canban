@@ -203,7 +203,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                     idx.github_issue(&c.project_id, source.repository_id, source.issue_id)
                         .map(|issue| issue.body.clone())
                 });
-                Some((cached, !c.body.trim().is_empty()))
+                Some((cached, source.url.clone(), !c.body.trim().is_empty()))
             });
             let show_empty_body_prompt = computed(move || {
                 ui.current_card()
@@ -213,16 +213,27 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
             view()
                 .gap_2()
                 .child(dynamic(move || {
-                    let Some((cached, has_local_body)) = github_desc_model.get() else {
+                    let Some((cached, issue_url, has_local_body)) = github_desc_model.get() else {
                         return view().into_element();
                     };
                     let mut area = view().gap_2();
                     if let Some(issue_body) = cached {
                         area = area.child(super::markdown(ui, move || issue_body.clone()));
                     } else {
-                        area = area.child(muted(
-                            "GitHub description unavailable · Open in GitHub to view source",
-                        ));
+                        let mut fallback_row = view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(muted("GitHub description unavailable").text_size(px(12.5)));
+                        if !issue_url.trim().is_empty() {
+                            let url = issue_url.clone();
+                            fallback_row = fallback_row.child(compact_action(
+                                "Open in GitHub ↗",
+                                Variant::Quiet,
+                                move |_| crate::github::open_url(ui, url.clone()),
+                            ));
+                        }
+                        area = area.child(fallback_row);
                     }
                     if has_local_body {
                         area = area.child(muted("Local context"));
@@ -232,21 +243,17 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                 .child(dynamic(move || {
                     if show_empty_body_prompt.get() {
                         if archived.get() {
-                            return muted("No description").into_element();
+                            return muted("—").into_element();
                         }
-                        return canban_ui_kit::press_target()
-                            .self_start()
-                            .py_1()
-                            .px_2()
-                            .rounded(px(5.))
-                            .bg(CLEAR)
-                            .hover(|s| s.bg(INSET))
-                            .focus(|s| s.border_1().border_color(ACCENT))
-                            .child(muted("No description yet · Click to add context"))
-                            .on_press(move |_: &()| {
+                        return view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(muted("—"))
+                            .child(compact_action("+ Add", Variant::Quiet, move |_| {
                                 draft.update(|d| d.editing = true);
                                 reading.top();
-                            })
+                            }))
                             .into_element();
                     }
                     super::markdown(ui, move || card_body.get()).into_element()
@@ -260,9 +267,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                 view()
                     .gap_2()
                     .child(notice(move || draft.get().error, Tone::Danger))
-                    .child(muted(
-                        "Latest saved description · your draft is retained above",
-                    ))
+                    .child(muted("Saved remotely · local draft preserved"))
                     .child(
                         crate::editor::reader(ui, move || {
                             ui.current_card().map(|c| c.body).unwrap_or_default()

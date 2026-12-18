@@ -1179,6 +1179,7 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                 ));
                 if let Some(general) = machine.general {
                     let scope_conv = general.scope_id.clone();
+                    let general_creating = general.creating;
                     let actions = view()
                         .flex_row()
                         .items_center()
@@ -1193,7 +1194,13 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                             },
                         ));
 
-                    col = col.child(project_heading_row("General".to_owned(), false, actions));
+                    col = col.child(project_heading_row(
+                        "General".to_owned(),
+                        false,
+                        general_creating,
+                        actions,
+                        None,
+                    ));
 
                     if general.creating {
                         col = col.child(
@@ -1235,6 +1242,8 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                     let pid_conv = project.project_id.clone();
                     let proj_board_active = on_board && m.active_project == project.project_id;
                     let proj_diff_active = on_review && m.active_project == project.project_id;
+                    let pending = project.pending_review_count;
+                    let pin_actions = proj_board_active || proj_diff_active || project.creating;
 
                     let mut actions = view().flex_row().items_center().gap_0p5().flex_shrink_0();
                     actions = actions.child(mini_icon_btn(
@@ -1246,27 +1255,16 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                         },
                     ));
                     if project.repo_backed {
-                        let pending = project.pending_review_count;
-                        actions = actions.child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_0p5()
-                                .child(mini_icon_btn(
-                                    Icon::Compare,
-                                    format!("Open {} Git Diff", project.name),
-                                    proj_diff_active,
-                                    move || {
-                                        let pane = ui.focused_pane();
-                                        pane.project.set(pid_diff.clone());
-                                        crate::review::open_compare(pane);
-                                    },
-                                ))
-                                .children(
-                                    (pending > 0)
-                                        .then(|| status(pending.to_string(), Tone::Attention)),
-                                ),
-                        );
+                        actions = actions.child(mini_icon_btn(
+                            Icon::Compare,
+                            format!("Open {} Git Diff", project.name),
+                            proj_diff_active,
+                            move || {
+                                let pane = ui.focused_pane();
+                                pane.project.set(pid_diff.clone());
+                                crate::review::open_compare(pane);
+                            },
+                        ));
                     }
                     actions = actions.child(mini_create_conv_btn(
                         format!("New {} conversation", project.name),
@@ -1277,10 +1275,15 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                         },
                     ));
 
+                    let pinned_badge = (project.repo_backed && pending > 0)
+                        .then(|| reminder_count(move || pending, || true).into_element());
+
                     col = col.child(project_heading_row(
                         project.name,
                         proj_board_active || proj_diff_active,
+                        pin_actions,
                         actions,
+                        pinned_badge,
                     ));
 
                     if project.creating {
@@ -1608,7 +1611,7 @@ fn machine_heading(
         .w_full()
         .min_w(px(0.))
         .overflow_hidden()
-        .mt_2()
+        .mt_3()
         .pt_2p5()
         .pb_1()
         .pl_2()
@@ -1689,13 +1692,17 @@ fn empty_host_new_project_row(
 fn project_heading_row(
     title: String,
     highlighted: bool,
+    pin_actions: bool,
     actions: impl IntoElement,
+    pinned_badge: Option<AnyElement>,
 ) -> impl IntoElement {
+    let hovered = signal(false);
     view()
         .w_full()
         .min_w(px(0.))
         .overflow_hidden()
-        .pt_1p5()
+        .mt_2()
+        .pt_1()
         .pb_0p5()
         .pl_2p5()
         .pr_1()
@@ -1703,6 +1710,8 @@ fn project_heading_row(
         .items_center()
         .justify_between()
         .gap_1()
+        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         .child(
             view()
                 .flex_1()
@@ -1729,8 +1738,23 @@ fn project_heading_row(
             view()
                 .flex_row()
                 .items_center()
+                .gap_0p5()
                 .flex_shrink_0()
-                .child(actions),
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .flex_shrink_0()
+                        .opacity(move || {
+                            if pin_actions || hovered.get() {
+                                1.0_f32
+                            } else {
+                                0.35_f32
+                            }
+                        })
+                        .child(actions),
+                )
+                .children(pinned_badge),
         )
 }
 
@@ -1953,14 +1977,26 @@ fn bot_row_item(
         .flex_row()
         .items_center()
         .bg(move || {
-            if selected || hovered.get() {
-                INSET
+            if selected {
+                ELEVATED
+            } else if hovered.get() {
+                CARD_HOVER
             } else {
                 CLEAR
             }
         })
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
         .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+        .children(selected.then(|| {
+            view()
+                .absolute()
+                .left_0()
+                .top(px(5.))
+                .bottom(px(5.))
+                .w(px(2.))
+                .rounded(px(1.))
+                .bg(ACCENT)
+        }))
         .child(
             press_target()
                 .w_full()
@@ -2045,8 +2081,8 @@ fn external_group_item(
         .items_center()
         .justify_between()
         .gap_1p5()
-        .bg(if selected { INSET } else { CLEAR })
-        .hover(|s| s.bg(INSET))
+        .bg(if selected { ELEVATED } else { CLEAR })
+        .hover(move |s| s.bg(if selected { ELEVATED } else { CARD_HOVER }))
         .focus(|s| s.border_1().border_color(ACCENT))
         .tooltip(hint_tooltip(title.clone()).placement(Placement::Right))
         .on_press(on_click)
@@ -2172,14 +2208,26 @@ fn task_conversation_item(
         .items_center()
         .opacity(move || if pending.get() { 0.65_f32 } else { 1.0_f32 })
         .bg(move || {
-            if selected || hovered.get() {
-                INSET
+            if selected {
+                ELEVATED
+            } else if hovered.get() {
+                CARD_HOVER
             } else {
                 CLEAR
             }
         })
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
         .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+        .children(selected.then(|| {
+            view()
+                .absolute()
+                .left_0()
+                .top(px(4.))
+                .bottom(px(4.))
+                .w(px(2.))
+                .rounded(px(1.))
+                .bg(ACCENT)
+        }))
         .child(main_row)
         .child(
             view()
@@ -2305,14 +2353,26 @@ fn conversation_item(
         .items_center()
         .opacity(move || if pending.get() { 0.65_f32 } else { 1.0_f32 })
         .bg(move || {
-            if selected || hovered.get() {
-                INSET
+            if selected {
+                ELEVATED
+            } else if hovered.get() {
+                CARD_HOVER
             } else {
                 CLEAR
             }
         })
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
         .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+        .children(selected.then(|| {
+            view()
+                .absolute()
+                .left_0()
+                .top(px(4.))
+                .bottom(px(4.))
+                .w(px(2.))
+                .rounded(px(1.))
+                .bg(ACCENT)
+        }))
         .child(main_row)
         .child(
             view()
@@ -2445,14 +2505,26 @@ fn merge_batch_conversation_item(
         .items_center()
         .opacity(move || if pending.get() { 0.65_f32 } else { 1.0_f32 })
         .bg(move || {
-            if selected || hovered.get() {
-                INSET
+            if selected {
+                ELEVATED
+            } else if hovered.get() {
+                CARD_HOVER
             } else {
                 CLEAR
             }
         })
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
         .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+        .children(selected.then(|| {
+            view()
+                .absolute()
+                .left_0()
+                .top(px(4.))
+                .bottom(px(4.))
+                .w(px(2.))
+                .rounded(px(1.))
+                .bg(ACCENT)
+        }))
         .child(main_row)
         .child(
             view()

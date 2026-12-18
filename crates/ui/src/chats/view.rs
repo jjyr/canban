@@ -14,7 +14,7 @@ use nsh_core::{file_dialog::OpenDialog, prelude::*};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-const FEED_MAX_WIDTH: f32 = 780.;
+const FEED_MAX_WIDTH: f32 = 760.;
 const GROUP_WINDOW_MS: u64 = 300_000;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -81,6 +81,7 @@ struct FeedModel {
     is_main: bool,
     is_conversation: bool,
     bot_display_name: String,
+    empty_meta: String,
     bot_enabled: bool,
     bot_names: BTreeMap<String, String>,
     main_name: String,
@@ -99,6 +100,9 @@ struct FeedModel {
 #[derive(Clone, PartialEq, Eq)]
 struct ComposerFooterModel {
     thread_id: String,
+    host_id: String,
+    host_name: String,
+    host_offline: bool,
     bot_id: Option<String>,
     bot_enabled: bool,
     supports_image: bool,
@@ -159,14 +163,15 @@ fn build_header_model(ui: Ui) -> HeaderModel {
                 || bot.as_ref().is_some_and(state::is_main_bot));
         let has_bot = !is_conversation && !is_task_thread && (is_main || bot.is_some());
         let is_multi_host = state::is_multi_host_workspace(snap, &hosts);
-        let show_host_badge = is_multi_host
-            && !is_conversation
-            && !is_task_thread
-            && (has_bot || external_channel.is_some());
+        let host_offline = state::is_host_offline(snap, &hosts, &host_id);
+        let show_host_badge = host_offline
+            || (is_multi_host
+                && !is_conversation
+                && !is_task_thread
+                && (has_bot || external_channel.is_some()));
         let host_name = show_host_badge
             .then(|| state::resolve_host_display_name(snap, &hosts, &host_id))
             .filter(|s| !s.trim().is_empty());
-        let host_offline = state::is_host_offline(snap, &hosts, &host_id);
 
         let bound_bot_label = external_channel.as_ref().map(|ext| {
             if let Some(handle) = ext
@@ -428,6 +433,7 @@ fn streaming_indicator_footer(
         .child(
             text(move || elapsed_text.get())
                 .font_family(MONO_FONT)
+                .tabular_nums()
                 .text_size(px(11.))
                 .text_color(MUTED)
                 .opacity(0.75)
@@ -443,7 +449,7 @@ fn acp_runtime_dropdown_pill(
 ) -> impl IntoElement {
     let open = ui.chats.acp_picker_open;
     let trigger = press_target()
-        .h(px(24.))
+        .h(px(26.))
         .px_2()
         .rounded(px(6.))
         .bg(INSET)
@@ -557,9 +563,10 @@ fn acp_runtime_popover_body(
     let mut panel = view()
         .w(px(268.))
         .max_h(px(520.))
-        .bg(SURFACE)
+        .bg(ELEVATED)
         .border_1()
         .border_color(BORDER)
+        .shadow_lg()
         .rounded(px(8.))
         .overflow_hidden()
         .flex_col();
@@ -949,9 +956,10 @@ fn conversation_menu_button(ui: Ui, thread_id: String, conv_title: String) -> im
                 view()
                     .w(px(164.))
                     .p_1p5()
-                    .bg(SURFACE)
+                    .bg(ELEVATED)
                     .border_1()
                     .border_color(BORDER)
+                    .shadow_lg()
                     .rounded(px(8.))
                     .gap_0p5()
                     .child(
@@ -1346,9 +1354,9 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                             .child(chrome_title_label(h.title.clone()));
                         if !task.stage_name.is_empty() {
                             left = left.child(
-                                view()
-                                    .flex_shrink_0()
-                                    .child(status(task.stage_name, Tone::Neutral)),
+                                muted(format!("· {}", task.stage_name))
+                                    .text_size(px(11.5))
+                                    .flex_shrink_0(),
                             );
                         }
                         if let Some(tip) = task.attention_tooltip {
@@ -1359,10 +1367,15 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                         }
                         if let Some(pr) = task.pr_number {
                             left = left.child(
-                                view()
-                                    .flex_shrink_0()
-                                    .child(status(format!("PR #{pr}"), Tone::Info)),
+                                muted(format!("· PR #{pr}"))
+                                    .font_family(MONO_FONT)
+                                    .tabular_nums()
+                                    .text_size(px(11.5))
+                                    .flex_shrink_0(),
                             );
+                        }
+                        if let Some(host_name) = h.host_name {
+                            left = left.child(chrome_host_badge(host_name, h.host_offline));
                         }
                         if let Some(target) = h.picker_target {
                             left = left.child(view().flex_shrink_0().child(
@@ -1399,7 +1412,9 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                         );
                         if let Some(bot_lbl) = h.bound_bot_label {
                             left = left.child(
-                                view().flex_shrink_0().child(status(bot_lbl, Tone::Neutral)),
+                                muted(format!("· {bot_lbl}"))
+                                    .text_size(px(11.5))
+                                    .flex_shrink_0(),
                             );
                         }
                     } else {
@@ -1962,7 +1977,7 @@ fn message_feed(ui: Ui) -> impl IntoElement {
             .chats
             .pending_turns
             .with(|m| m.get(&thread_id).map(|p| p.started_at_ms));
-        let (has_streaming_msg, fallback_started_at, streaming_phase) =
+        let (has_streaming_msg, has_active_running_tool, fallback_started_at, streaming_phase) =
             ui.chats.threads.with(|m| {
                 let msgs = m
                     .get(&thread_id)
@@ -1972,17 +1987,31 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                     .iter()
                     .rev()
                     .find(|msg| msg.status == ChatMessageStatus::Streaming);
+                let active_tool = streaming_msg.is_some_and(|msg| {
+                    matches!(
+                        msg.parts.last(),
+                        Some(ChatContentPart::ToolCall { status, .. }) if !is_tool_done(status)
+                    )
+                });
                 let phase = ui
                     .snapshot
                     .with(|snap| state::streaming_phase_and_start(snap, &thread_id, msgs));
                 (
                     streaming_msg.is_some(),
+                    active_tool,
                     streaming_msg.map(|msg| msg.created_at).unwrap_or(0),
                     phase,
                 )
             });
         if has_streaming_msg {
-            Some(streaming_phase.unwrap_or_else(|| ("Thinking…".to_owned(), fallback_started_at)))
+            if has_active_running_tool {
+                None
+            } else {
+                Some(
+                    streaming_phase
+                        .unwrap_or_else(|| ("Thinking…".to_owned(), fallback_started_at)),
+                )
+            }
         } else {
             pending_started.map(|started_at| {
                 streaming_phase.unwrap_or_else(|| ("Thinking…".to_owned(), started_at))
@@ -1998,6 +2027,7 @@ fn message_feed(ui: Ui) -> impl IntoElement {
             .threads
             .with(|m| m.get(&thread_id).cloned().unwrap_or_default());
         let profiles = ui.runtimes.get();
+        let hosts = ui.hosts.get();
         let thread_host = ui.snapshot.with(|snap| {
             state::bot_for_thread(snap, &thread_id)
                 .map(|b| snap.host_of(&b.id).to_owned())
@@ -2008,10 +2038,15 @@ fn message_feed(ui: Ui) -> impl IntoElement {
         let installed_runtime_count = runtimes.installed_count();
         ui.snapshot.with(|snap| {
             let thread = snap.chat_threads.iter().find(|t| t.id == thread_id);
-            let is_conversation = thread.is_some_and(|t| t.owner.is_conversation())
-                || state::strip_host_prefix(&thread_id).starts_with("thread:conv-");
+            let task_card = state::card_for_thread(snap, &thread_id);
+            let is_task_thread =
+                task_card.is_some() || state::card_id_for_thread(snap, &thread_id).is_some();
+            let is_conversation = !is_task_thread
+                && (thread.is_some_and(|t| t.owner.is_conversation())
+                    || state::strip_host_prefix(&thread_id).starts_with("thread:conv-"));
             let bot = state::bot_for_thread(snap, &thread_id);
             let is_main = !is_conversation
+                && !is_task_thread
                 && (state::is_main_thread_id(&thread_id)
                     || bot.as_ref().is_some_and(state::is_main_bot));
             let main_name = snap
@@ -2020,7 +2055,20 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                 .find(|b| state::is_main_bot(b) && snap.host_of(&b.id) == thread_host)
                 .map(state::bot_display_name)
                 .unwrap_or_else(|| "Bot".to_owned());
-            let bot_display_name = if is_conversation {
+            let bot_display_name = if let Some(card) = task_card {
+                let title = if !card.title.trim().is_empty() {
+                    card.title.trim()
+                } else if let Some(t) = thread.filter(|t| !t.title.trim().is_empty()) {
+                    t.title.trim()
+                } else {
+                    "Task"
+                };
+                if card.number > 0 {
+                    format!("#{} {title}", card.number)
+                } else {
+                    title.to_owned()
+                }
+            } else if is_conversation {
                 thread
                     .map(|t| t.title.clone())
                     .filter(|s| !s.trim().is_empty())
@@ -2031,11 +2079,70 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                     .unwrap_or_else(|| {
                         if is_main {
                             main_name.clone()
+                        } else if let Some(t) = thread.filter(|t| !t.title.trim().is_empty()) {
+                            t.title.clone()
                         } else {
                             "Chats".to_owned()
                         }
                     })
             };
+            let is_multi_host = state::is_multi_host_workspace(snap, &hosts);
+            let host_label = is_multi_host
+                .then(|| state::resolve_host_display_name(snap, &hosts, &thread_host))
+                .filter(|s| !s.trim().is_empty());
+            let acp_label = if let Some(t) = thread {
+                state::thread_acp_pill_label(t, bot.as_ref(), &runtimes)
+            } else if let Some(b) = &bot {
+                state::bot_acp_pill_label(b, &runtimes)
+            } else {
+                String::new()
+            };
+            let mut meta_parts: Vec<String> = Vec::new();
+            if let Some(card) = task_card {
+                let stage_name = snap
+                    .projects
+                    .iter()
+                    .find(|p| p.id == card.project_id)
+                    .and_then(|p| p.workflow.stages.iter().find(|st| st.id == card.stage))
+                    .map(|st| st.name.clone())
+                    .unwrap_or_else(|| card.stage.clone());
+                if !stage_name.trim().is_empty() {
+                    meta_parts.push(stage_name);
+                }
+                if !acp_label.trim().is_empty() {
+                    meta_parts.push(acp_label);
+                }
+                if let Some(h) = host_label {
+                    meta_parts.push(h);
+                }
+            } else if is_conversation {
+                if let Some(t) = thread {
+                    let scope_label = match state::conversation_project_id(t) {
+                        Some(ref pid) if state::is_global_project(pid) => {
+                            state::general_display_name(snap, snap.host_of(&t.id))
+                        }
+                        Some(ref pid) => snap.project_display_name(pid),
+                        None => state::general_display_name(snap, snap.host_of(&t.id)),
+                    };
+                    if !scope_label.trim().is_empty() {
+                        meta_parts.push(scope_label);
+                    }
+                }
+                if !acp_label.trim().is_empty() {
+                    meta_parts.push(acp_label);
+                }
+                if let Some(h) = host_label {
+                    meta_parts.push(h);
+                }
+            } else if !is_main && bot.is_some() {
+                if !acp_label.trim().is_empty() {
+                    meta_parts.push(acp_label);
+                }
+                if let Some(h) = host_label {
+                    meta_parts.push(h);
+                }
+            }
+            let empty_meta = meta_parts.join(" · ");
             let mut bot_names: BTreeMap<String, String> = snap
                 .bots
                 .iter()
@@ -2081,6 +2188,7 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                 is_main,
                 is_conversation,
                 bot_display_name,
+                empty_meta,
                 bot_enabled,
                 bot_names,
                 main_name,
@@ -2135,8 +2243,9 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                             let mut container = view()
                                 .w_full()
                                 .max_w(px(FEED_MAX_WIDTH))
-                                .px_5()
-                                .py_4()
+                                .px_6()
+                                .pt_4()
+                                .pb_6()
                                 .gap_0()
                                 .min_w(px(0.));
 
@@ -2200,6 +2309,7 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                             } else {
                                 let now_ms = ui.now_ms();
                                 let mut last_user_text: Option<String> = None;
+                                let mut prev_rendered: Option<&ChatMessage> = None;
                                 for (msg_idx, msg) in f.messages.iter().enumerate() {
                                     if msg.sender_kind == ChatSenderKind::User {
                                         let text = state::extract_message_copy_text(msg);
@@ -2207,24 +2317,75 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                                             last_user_text = Some(text);
                                         }
                                     }
-                                    let retry_prompt = if f.bot_enabled {
+                                    let has_subsequent_user_turn = f.messages[msg_idx + 1..]
+                                        .iter()
+                                        .any(|m| m.sender_kind == ChatSenderKind::User);
+                                    let has_visible_content = message_has_visible_content(msg);
+
+                                    // 4-Tier Steer / Stop / Interrupted Rule:
+                                    // Case 1: Superseded Interrupted with ZERO visible content -> skip ghost row.
+                                    if msg.status == ChatMessageStatus::Interrupted
+                                        && msg.sender_kind != ChatSenderKind::User
+                                        && has_subsequent_user_turn
+                                        && !has_visible_content
+                                    {
+                                        continue;
+                                    }
+
+                                    let (retry_prompt, can_continue, pin_actions) = if f.bot_enabled
+                                    {
                                         match msg.status {
-                                            ChatMessageStatus::Failed
-                                            | ChatMessageStatus::Interrupted => {
-                                                if msg.sender_kind == ChatSenderKind::User {
+                                            ChatMessageStatus::Interrupted
+                                                if msg.sender_kind != ChatSenderKind::User =>
+                                            {
+                                                if has_subsequent_user_turn {
+                                                    // Case 2: Superseded Interrupted with partial content -> no Retry/Continue.
+                                                    (None, false, false)
+                                                } else if has_visible_content {
+                                                    // Case 3a: Latest Interrupted with content -> Continue only.
+                                                    (None, true, true)
+                                                } else {
+                                                    // Case 3b: Latest Interrupted without content -> Retry only.
+                                                    let rp = last_user_text
+                                                        .clone()
+                                                        .filter(|t| !t.trim().is_empty());
+                                                    let has_rp = rp.is_some();
+                                                    (rp, false, has_rp)
+                                                }
+                                            }
+                                            ChatMessageStatus::Failed => {
+                                                // Case 4: Failed -> pin Retry ONLY when latest (!has_subsequent_user_turn).
+                                                let rp = if msg.sender_kind == ChatSenderKind::User
+                                                {
                                                     Some(state::extract_message_copy_text(msg))
                                                 } else {
                                                     last_user_text.clone()
                                                 }
-                                                .filter(|t| !t.trim().is_empty())
+                                                .filter(|t| !t.trim().is_empty());
+                                                let pin = rp.is_some() && !has_subsequent_user_turn;
+                                                (rp, false, pin)
                                             }
-                                            _ => None,
+                                            ChatMessageStatus::Interrupted => {
+                                                let rp =
+                                                    Some(state::extract_message_copy_text(msg))
+                                                        .filter(|t| !t.trim().is_empty());
+                                                let pin = rp.is_some() && !has_subsequent_user_turn;
+                                                (rp, false, pin)
+                                            }
+                                            _ => (None, false, false),
                                         }
                                     } else {
-                                        None
+                                        (None, false, false)
                                     };
-                                    let grouped = msg_idx > 0
-                                        && is_grouped_with_prev(&f.messages[msg_idx - 1], msg);
+
+                                    let is_first = prev_rendered.is_none();
+                                    let grouped = prev_rendered
+                                        .is_some_and(|prev| is_grouped_with_prev(prev, msg));
+                                    let is_new_turn = prev_rendered.is_some_and(|prev| {
+                                        prev.sender_kind != ChatSenderKind::User
+                                            && msg.sender_kind == ChatSenderKind::User
+                                    });
+                                    prev_rendered = Some(msg);
                                     container = container.child(render_message(
                                         ui,
                                         &f.thread_id,
@@ -2235,9 +2396,12 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                                         &f.main_name,
                                         &f.pending_actions,
                                         retry_prompt,
+                                        can_continue,
+                                        pin_actions,
                                         now_ms,
-                                        msg_idx == 0,
+                                        is_first,
                                         grouped,
+                                        is_new_turn,
                                     ));
                                 }
                             }
@@ -2251,8 +2415,8 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                                     view()
                                         .w_full()
                                         .max_w(px(FEED_MAX_WIDTH))
-                                        .px_5()
-                                        .pb_4()
+                                        .px_6()
+                                        .pb_6()
                                         .min_w(px(0.))
                                         .child(streaming_indicator_footer(ui, streaming_state)),
                                 )
@@ -2378,11 +2542,42 @@ fn checklist_row(
 }
 
 fn empty_thread_state(ui: Ui, f: &FeedModel) -> impl IntoElement {
-    let root = view().w_full().py_8().items_center().gap_3().child(
+    let mut root = view().w_full().py_8().items_center().gap_2().child(
         label(f.bot_display_name.clone())
             .font_weight(FontWeight::SEMIBOLD)
             .text_size(px(16.)),
     );
+    if !f.empty_meta.is_empty() {
+        root = root.child(muted(f.empty_meta.clone()).text_size(px(12.)));
+    }
+
+    if let Some(cid) = f.task_card_id.clone() {
+        let chips = view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .child(
+                compact_action("Inspect diff", Variant::Secondary, move |_| {
+                    state::send_text_prompt(
+                        ui,
+                        "Inspect the current diff and summarize changes".to_owned(),
+                    );
+                })
+                .disabled(!f.bot_enabled),
+            )
+            .child(
+                compact_action("Run checks", Variant::Secondary, move |_| {
+                    state::send_text_prompt(ui, "Run checks and tests for this task".to_owned());
+                })
+                .disabled(!f.bot_enabled),
+            )
+            .child(compact_action("Open Task ↗", Variant::Quiet, move |_| {
+                ui.focused_pane().open_card(cid.clone());
+            }));
+        return root.child(view().pt_1().child(chips));
+    }
 
     if f.is_main {
         let mut chips = view()
@@ -2445,6 +2640,21 @@ fn empty_thread_state(ui: Ui, f: &FeedModel) -> impl IntoElement {
     root
 }
 
+fn message_has_visible_content(msg: &ChatMessage) -> bool {
+    msg.parts.iter().any(|part| match part {
+        ChatContentPart::Text { text } => !text.trim().is_empty(),
+        ChatContentPart::Thinking { text } => !text.trim().is_empty(),
+        ChatContentPart::ToolCall { .. }
+        | ChatContentPart::Subagent { .. }
+        | ChatContentPart::SwarmAnchor { .. }
+        | ChatContentPart::ActionCard(_)
+        | ChatContentPart::Image { .. }
+        | ChatContentPart::RichEmbed(_)
+        | ChatContentPart::Plan { .. }
+        | ChatContentPart::DiffSummary { .. } => true,
+    })
+}
+
 fn is_grouped_with_prev(prev: &ChatMessage, curr: &ChatMessage) -> bool {
     if prev.sender_kind != curr.sender_kind
         || prev.sender_id != curr.sender_id
@@ -2487,9 +2697,12 @@ fn render_message(
     main_name: &str,
     pending_actions: &[PendingAction],
     retry_prompt: Option<String>,
+    can_continue: bool,
+    always_show_retry: bool,
     now_ms: u64,
     is_first: bool,
     grouped: bool,
+    is_new_turn: bool,
 ) -> impl IntoElement {
     let is_user = msg.sender_kind == ChatSenderKind::User;
     let sender_label = match msg.sender_kind {
@@ -2522,7 +2735,6 @@ fn render_message(
     let copy_text = state::extract_message_copy_text(&msg);
 
     let hovered = signal(false);
-    let always_show_retry = retry_prompt.is_some();
 
     let mut right_actions = view()
         .flex_row()
@@ -2543,6 +2755,12 @@ fn render_message(
                 PointerEvents::None
             }
         });
+    if can_continue {
+        right_actions =
+            right_actions.child(compact_action("Continue", Variant::Primary, move |_| {
+                state::send_text_prompt(ui, "Continue.".to_owned());
+            }));
+    }
     if let Some(prompt) = retry_prompt {
         right_actions =
             right_actions.child(compact_action("Retry", Variant::Secondary, move |_| {
@@ -2578,7 +2796,18 @@ fn render_message(
                 .iter()
                 .any(|p| matches!(p, ChatContentPart::ToolCall { .. }))
             {
-                body_parts = body_parts.child(render_tool_call_group(ui, &msg.id, start, slice));
+                let active_started_at = if msg.status == ChatMessageStatus::Streaming {
+                    msg.created_at
+                } else {
+                    0
+                };
+                body_parts = body_parts.child(render_tool_call_group(
+                    ui,
+                    &msg.id,
+                    start,
+                    slice,
+                    active_started_at,
+                ));
                 has_body_children = true;
             } else {
                 for (offset, part) in slice.iter().enumerate() {
@@ -2647,12 +2876,14 @@ fn render_message(
         row.pt_0()
     } else if grouped {
         row.pt_1p5()
+    } else if is_new_turn {
+        row.pt_6()
     } else {
-        row.pt_3()
+        row.pt_3p5()
     };
 
-    if is_workflow_task_start_message(&msg) {
-        return row.child(render_workflow_task_start(ui, &msg, &timestamp));
+    if is_collapsible_system_brief(&msg) {
+        return row.child(render_collapsible_system_brief(ui, &msg, &timestamp));
     }
 
     if msg.sender_kind == ChatSenderKind::System
@@ -2688,18 +2919,29 @@ fn render_message(
             bubble = bubble.opacity(0.75);
         }
 
+        let inline_meta = is_pending_bubble || always_show_retry;
         let mut hover_meta = view()
             .flex_row()
             .items_center()
             .justify_end()
             .gap_1p5()
             .opacity(move || {
-                if is_pending_bubble || hovered.get() || always_show_retry {
+                if inline_meta || hovered.get() {
                     1.0_f32
                 } else {
                     0.0_f32
                 }
+            })
+            .pointer_events(move || {
+                if inline_meta || hovered.get() {
+                    PointerEvents::Auto
+                } else {
+                    PointerEvents::None
+                }
             });
+        if !inline_meta {
+            hover_meta = hover_meta.absolute().bottom(px(-20.)).right_0();
+        }
         if is_offline_queued {
             hover_meta = hover_meta.child(
                 view()
@@ -2719,7 +2961,7 @@ fn render_message(
                     .child(muted("Sending…").text_size(px(11.))),
             );
         } else if !timestamp.is_empty() {
-            hover_meta = hover_meta.child(muted(timestamp).text_size(px(11.)));
+            hover_meta = hover_meta.child(muted(timestamp).tabular_nums().text_size(px(11.)));
         }
         hover_meta = hover_meta.child(right_actions);
 
@@ -2764,10 +3006,8 @@ fn render_message(
 
         let status_el: Option<AnyElement> = match msg.status {
             ChatMessageStatus::Streaming => None,
-            ChatMessageStatus::Interrupted => {
-                Some(status("Interrupted", Tone::Attention).into_element())
-            }
-            ChatMessageStatus::Failed => Some(status("Failed", Tone::Attention).into_element()),
+            ChatMessageStatus::Interrupted => Some(status("Stopped", Tone::Neutral).into_element()),
+            ChatMessageStatus::Failed => Some(status("Failed", Tone::Danger).into_element()),
             ChatMessageStatus::Completed => None,
         };
 
@@ -2782,7 +3022,7 @@ fn render_message(
                 );
             }
             if is_external {
-                left_meta = left_meta.child(status("external", Tone::Neutral));
+                left_meta = left_meta.child(status("External", Tone::Neutral));
             }
             if let Some(el) = status_el {
                 left_meta = left_meta.child(el);
@@ -2790,16 +3030,30 @@ fn render_message(
             row = row.child(left_meta);
         }
 
-        let mut hover_meta = view().flex_row().items_center().gap_1p5().opacity(move || {
-            if hovered.get() || always_show_retry {
-                1.0_f32
-            } else {
-                0.0_f32
-            }
-        });
+        let mut hover_meta = view()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .opacity(move || {
+                if always_show_retry || hovered.get() {
+                    1.0_f32
+                } else {
+                    0.0_f32
+                }
+            })
+            .pointer_events(move || {
+                if always_show_retry || hovered.get() {
+                    PointerEvents::Auto
+                } else {
+                    PointerEvents::None
+                }
+            });
+        if !always_show_retry {
+            hover_meta = hover_meta.absolute().bottom(px(-20.)).left_0();
+        }
         hover_meta = hover_meta.child(right_actions);
         if !timestamp.is_empty() {
-            hover_meta = hover_meta.child(muted(timestamp).text_size(px(11.)));
+            hover_meta = hover_meta.child(muted(timestamp).tabular_nums().text_size(px(11.)));
         }
 
         row.children(has_body_children.then_some(body_parts))
@@ -2827,15 +3081,23 @@ fn is_outcome_report_tool(name: &str) -> bool {
         || trimmed.to_ascii_lowercase().ends_with("report_outcome")
 }
 
-fn is_workflow_task_start_message(msg: &ChatMessage) -> bool {
+fn is_collapsible_system_brief(msg: &ChatMessage) -> bool {
     if msg.sender_kind == ChatSenderKind::System {
-        let is_wf_sender = msg.sender_id.trim().starts_with("workflow:");
-        let is_wf_key = msg
+        let sender = state::strip_host_prefix(msg.sender_id.trim());
+        let is_brief_sender = sender.starts_with("workflow:")
+            || sender.starts_with("schedule:")
+            || sender.starts_with("merge_batch:");
+        let is_brief_key = msg
             .client_request_key
             .as_deref()
             .map(str::trim)
-            .is_some_and(|k| k.starts_with("wf:"));
-        if is_wf_sender || is_wf_key {
+            .is_some_and(|k| {
+                k.starts_with("wf:")
+                    || k.starts_with("schedule:")
+                    || k.starts_with("sched:")
+                    || k.starts_with("merge_batch:")
+            });
+        if is_brief_sender || is_brief_key {
             return true;
         }
     }
@@ -2984,7 +3246,7 @@ fn extract_workflow_brief_summary(raw: &str) -> String {
     "Workflow prompt".to_owned()
 }
 
-fn render_workflow_task_start(ui: Ui, msg: &ChatMessage, timestamp: &str) -> View {
+fn render_collapsible_system_brief(ui: Ui, msg: &ChatMessage, timestamp: &str) -> View {
     let embed_start = msg.parts.iter().find_map(|part| match part {
         ChatContentPart::RichEmbed(embed) if embed.kind.eq_ignore_ascii_case("task_step_start") => {
             Some(embed)
@@ -3015,6 +3277,18 @@ fn render_workflow_task_start(ui: Ui, msg: &ChatMessage, timestamp: &str) -> Vie
         }
     };
 
+    let sender_bare = state::strip_host_prefix(msg.sender_id.trim());
+    let req_key = msg
+        .client_request_key
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("");
+    let is_schedule = sender_bare.starts_with("schedule:")
+        || req_key.starts_with("schedule:")
+        || req_key.starts_with("sched:");
+    let is_merge_batch =
+        sender_bare.starts_with("merge_batch:") || req_key.starts_with("merge_batch:");
+
     let step_name = extract_workflow_step_label(msg.client_request_key.as_deref()).or_else(|| {
         embed_start.and_then(|e| {
             e.payload["step"]
@@ -3039,9 +3313,30 @@ fn render_workflow_task_start(ui: Ui, msg: &ChatMessage, timestamp: &str) -> Vie
         .map(|s| format!("@{s}"));
 
     let mut meta_parts: Vec<String> = Vec::new();
-    match step_name {
-        Some(step) => meta_parts.push(format!("Step · {step}")),
-        None => meta_parts.push("Workflow Step".to_owned()),
+    if is_schedule {
+        let sched_label = sender_bare
+            .strip_prefix("schedule:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.rsplit(':').next().unwrap_or(s));
+        match sched_label {
+            Some(name) if !name.is_empty() => meta_parts.push(format!("Schedule · {name}")),
+            _ => meta_parts.push("Schedule".to_owned()),
+        }
+    } else if is_merge_batch {
+        let batch_label = sender_bare
+            .strip_prefix("merge_batch:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match batch_label {
+            Some(name) => meta_parts.push(format!("Merge Batch · {name}")),
+            None => meta_parts.push("Merge Batch".to_owned()),
+        }
+    } else {
+        match step_name {
+            Some(step) => meta_parts.push(format!("Step · {step}")),
+            None => meta_parts.push("Workflow Step".to_owned()),
+        }
     }
     if let Some(agent) = agent_handle {
         meta_parts.push(agent);
@@ -3450,6 +3745,7 @@ fn render_tool_call_group(
     msg_id: &str,
     start_idx: usize,
     parts: &[ChatContentPart],
+    active_started_at: u64,
 ) -> AnyElement {
     let first_tool_id = parts.iter().find_map(|p| match p {
         ChatContentPart::ToolCall { id, .. } if !id.trim().is_empty() => Some(id.trim()),
@@ -3546,7 +3842,7 @@ fn render_tool_call_group(
             text("×")
                 .text_size(px(12.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(ATTENTION)
+                .text_color(DANGER)
                 .flex_shrink_0(),
         )
     } else {
@@ -3573,6 +3869,26 @@ fn render_tool_call_group(
             muted(count_text)
                 .text_size(px(12.))
                 .font_weight(FontWeight::MEDIUM)
+                .flex_shrink_0(),
+        );
+    }
+    if is_running && active_started_at > 0 {
+        let elapsed_text = signal(state::format_elapsed_streaming(
+            active_started_at,
+            ui.now_ms(),
+        ));
+        let elapsed_timer = set_interval(Duration::from_millis(200), move || {
+            let next = state::format_elapsed_streaming(active_started_at, ui.now_ms());
+            let _ = elapsed_text.try_set(next);
+        });
+        cleanup(move || drop(elapsed_timer));
+        summary_btn = summary_btn.child(
+            text(move || elapsed_text.get())
+                .font_family(MONO_FONT)
+                .tabular_nums()
+                .text_size(px(11.))
+                .text_color(MUTED)
+                .opacity(0.75)
                 .flex_shrink_0(),
         );
     }
@@ -3617,7 +3933,7 @@ fn render_tool_call_group(
                         .border_color(if is_running {
                             ACCENT
                         } else if any_failed {
-                            ATTENTION
+                            DANGER
                         } else {
                             BORDER
                         });
@@ -3716,6 +4032,88 @@ fn render_tool_call_group(
         .into_element()
 }
 
+fn format_tool_status(raw: &str) -> (&'static str, Tone) {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "running" | "in_progress" | "pending" | "started" => ("Running", Tone::Info),
+        "completed" | "ok" | "done" | "succeeded" => ("Completed", Tone::Success),
+        "failed" | "error" => ("Failed", Tone::Danger),
+        "cancelled" | "canceled" => ("Cancelled", Tone::Neutral),
+        _ => ("Running", Tone::Info),
+    }
+}
+
+fn extract_tool_inline_summary(arguments: &serde_json::Value) -> Option<String> {
+    let obj = arguments.as_object()?;
+    for key in [
+        "command",
+        "cmd",
+        "path",
+        "file_path",
+        "filePath",
+        "pattern",
+        "query",
+        "url",
+    ] {
+        if let Some(val) = obj.get(key).and_then(serde_json::Value::as_str) {
+            let norm = normalize_inline_text(val);
+            if !norm.is_empty() {
+                if norm.chars().count() > 80 {
+                    let head: String = norm.chars().take(79).collect();
+                    return Some(format!("{head}…"));
+                }
+                return Some(norm);
+            }
+        }
+    }
+    None
+}
+
+fn render_tool_status_glyph(raw: &str) -> AnyElement {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "running" | "in_progress" | "pending" | "started" => {
+            live_dot(ACCENT).flex_shrink_0().into_element()
+        }
+        "completed" | "ok" | "done" | "succeeded" => text("✓")
+            .text_size(px(11.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(SUCCESS)
+            .opacity(0.85)
+            .flex_shrink_0()
+            .into_element(),
+        "failed" | "error" => text("×")
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(DANGER)
+            .flex_shrink_0()
+            .into_element(),
+        _ => text("—")
+            .text_size(px(11.5))
+            .text_color(MUTED)
+            .flex_shrink_0()
+            .into_element(),
+    }
+}
+
+fn render_tool_mono_well(content: String, color: ThemeColor) -> View {
+    view()
+        .w_full()
+        .min_w(px(0.))
+        .rounded(px(6.))
+        .bg(INSET)
+        .overflow_hidden()
+        .child(
+            scroll().w_full().max_h(px(220.)).child(
+                view().w_full().px_2p5().py_2().child(
+                    label(content)
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.5))
+                        .text_color(color)
+                        .select_text(),
+                ),
+            ),
+        )
+}
+
 fn render_single_tool_details(part: &ChatContentPart) -> View {
     let ChatContentPart::ToolCall {
         arguments,
@@ -3733,16 +4131,7 @@ fn render_single_tool_details(part: &ChatContentPart) -> View {
         .map(state::format_json_compact)
         .unwrap_or_default();
     let err_text = error.clone().unwrap_or_default();
-    let tone = match status.as_str() {
-        "failed" | "error" => Tone::Attention,
-        "completed" | "ok" | "done" => Tone::Success,
-        _ => Tone::Info,
-    };
-    let status_text = if status.is_empty() {
-        "running".to_owned()
-    } else {
-        status.clone()
-    };
+    let (status_text, tone) = format_tool_status(status);
     let mut details = view()
         .w_full()
         .min_w(px(0.))
@@ -3758,20 +4147,15 @@ fn render_single_tool_details(part: &ChatContentPart) -> View {
     if !args_text.is_empty() {
         details = details
             .child(muted("Arguments").text_size(px(11.)))
-            .child(label(args_text).text_size(px(11.5)).select_text());
+            .child(render_tool_mono_well(args_text, TEXT));
     }
     if !out_text.is_empty() {
         details = details
             .child(muted("Output").text_size(px(11.)))
-            .child(label(out_text).text_size(px(11.5)).select_text());
+            .child(render_tool_mono_well(out_text, TEXT));
     }
     if !err_text.is_empty() {
-        details = details.child(
-            label(err_text)
-                .text_size(px(11.5))
-                .text_color(ATTENTION)
-                .select_text(),
-        );
+        details = details.child(render_tool_mono_well(err_text, DANGER));
     }
     details
 }
@@ -3801,53 +4185,68 @@ fn render_single_tool_row(ui: Ui, part_key: &str, part: &ChatContentPart) -> Any
         .map(state::format_json_compact)
         .unwrap_or_default();
     let err_text = error.clone().unwrap_or_default();
-    let tone = match status.as_str() {
-        "failed" | "error" => Tone::Attention,
-        "completed" | "ok" | "done" => Tone::Success,
-        _ => Tone::Info,
-    };
+    let (status_label, _) = format_tool_status(status);
     let tool_name = normalize_inline_text(name);
-    let status_text = if status.is_empty() {
-        "running".to_owned()
-    } else {
-        status.clone()
+    let inline_summary =
+        extract_tool_inline_summary(arguments).filter(|s| !tool_name.contains(s.as_str()));
+    let tooltip_text = match &inline_summary {
+        Some(s) => format!("{tool_name} · {s} ({status_label})"),
+        None => format!("{tool_name} ({status_label})"),
     };
+    let mut header_btn = press_target()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .py_0p5()
+        .px_1()
+        .rounded(px(4.))
+        .hover(|s| s.bg(INSET))
+        .tooltip(hint_tooltip(tooltip_text).placement(Placement::Top))
+        .on_press(move || state::toggle_tool_expanded(ui, toggle_key.clone()))
+        .child(render_tool_status_glyph(status));
+    if let Some(summary) = inline_summary {
+        header_btn = header_btn
+            .child(
+                label(tool_name)
+                    .font_family(MONO_FONT)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .flex_shrink_0(),
+            )
+            .child(
+                muted(summary)
+                    .font_family(MONO_FONT)
+                    .text_size(px(11.5))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate(),
+            );
+    } else {
+        header_btn = header_btn.child(
+            label(tool_name)
+                .font_family(MONO_FONT)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .flex_1()
+                .min_w(px(0.))
+                .truncate(),
+        );
+    }
+    header_btn = header_btn.child(
+        muted(move || if expanded.get() { "▾" } else { "▸" })
+            .text_size(px(11.))
+            .flex_shrink_0(),
+    );
     view()
         .w_full()
         .min_w(px(0.))
         .overflow_hidden()
         .py_0p5()
-        .px_1()
         .gap_1()
-        .child(
-            press_target()
-                .w_full()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .tooltip(hint_tooltip(tool_name.clone()).placement(Placement::Top))
-                .on_press(move || state::toggle_tool_expanded(ui, toggle_key.clone()))
-                .child(
-                    muted(move || if expanded.get() { "▾" } else { "▸" })
-                        .text_size(px(11.5))
-                        .flex_shrink_0(),
-                )
-                .child(
-                    label(tool_name)
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .flex_1()
-                        .min_w(px(0.))
-                        .truncate(),
-                )
-                .child(
-                    view()
-                        .flex_shrink_0()
-                        .child(canban_ui_kit::status(status_text, tone)),
-                ),
-        )
+        .child(header_btn)
         .child(when(
             move || expanded.get(),
             move || {
@@ -3861,20 +4260,15 @@ fn render_single_tool_row(ui: Ui, part_key: &str, part: &ChatContentPart) -> Any
                 if !args_text.is_empty() {
                     details = details
                         .child(muted("Arguments").text_size(px(11.)))
-                        .child(label(args_text.clone()).text_size(px(11.5)).select_text());
+                        .child(render_tool_mono_well(args_text.clone(), TEXT));
                 }
                 if !out_text.is_empty() {
                     details = details
                         .child(muted("Output").text_size(px(11.)))
-                        .child(label(out_text.clone()).text_size(px(11.5)).select_text());
+                        .child(render_tool_mono_well(out_text.clone(), TEXT));
                 }
                 if !err_text.is_empty() {
-                    details = details.child(
-                        label(err_text.clone())
-                            .text_size(px(11.5))
-                            .text_color(ATTENTION)
-                            .select_text(),
-                    );
+                    details = details.child(render_tool_mono_well(err_text.clone(), DANGER));
                 }
                 details
             },
@@ -4488,7 +4882,7 @@ fn render_worktree_embed(ui: Ui, embed: &RichEmbed) -> View {
         .py_2()
         .bg(INSET)
         .border_l(px(2.))
-        .border_color(ACCENT)
+        .border_color(BORDER)
         .flex_row()
         .items_center()
         .justify_between()
@@ -4504,12 +4898,19 @@ fn render_pr_embed(ui: Ui, embed: &RichEmbed) -> View {
         .filter(|s| !s.is_empty())
         .unwrap_or(embed.title.as_str())
         .to_owned();
-    let pr_status = embed.payload["status"]
+    let pr_status_raw = embed.payload["status"]
         .as_str()
         .filter(|s| !s.is_empty())
         .or(embed.status.as_deref())
-        .unwrap_or("open")
-        .to_owned();
+        .unwrap_or("open");
+    let pr_status_lower = pr_status_raw.trim().to_ascii_lowercase();
+    let pr_status = match pr_status_lower.as_str() {
+        "open" => "Open".to_owned(),
+        "merged" => "Merged".to_owned(),
+        "closed" => "Closed".to_owned(),
+        "draft" => "Draft".to_owned(),
+        _ => title_case_status(pr_status_raw),
+    };
     let url = embed.payload["url"]
         .as_str()
         .map(str::trim)
@@ -4522,9 +4923,10 @@ fn render_pr_embed(ui: Ui, embed: &RichEmbed) -> View {
     } else {
         title
     };
-    let status_tone = match pr_status.as_str() {
+    let status_tone = match pr_status_lower.as_str() {
         "merged" => Tone::Success,
         "closed" => Tone::Danger,
+        "draft" => Tone::Neutral,
         _ => Tone::Info,
     };
 
@@ -4547,7 +4949,7 @@ fn render_pr_embed(ui: Ui, embed: &RichEmbed) -> View {
         .py_2()
         .bg(INSET)
         .border_l(px(2.))
-        .border_color(ACCENT)
+        .border_color(BORDER)
         .flex_row()
         .items_center()
         .justify_between()
@@ -4722,7 +5124,7 @@ fn render_card_embed(ui: Ui, embed: &RichEmbed) -> View {
             .bg(INSET)
             .hover(|s| s.bg(SELECTED))
             .border_l(px(2.))
-            .border_color(ACCENT)
+            .border_color(BORDER)
             .flex_row()
             .items_center()
             .justify_between()
@@ -4828,7 +5230,12 @@ fn render_rich_embed(ui: Ui, embed: &RichEmbed) -> impl IntoElement {
                         .text_size(px(13.))
                         .truncate(),
                 )
-                .children(embed.status.as_ref().map(|s| status(s.clone(), Tone::Info))),
+                .children(
+                    embed
+                        .status
+                        .as_ref()
+                        .map(|s| status(title_case_status(s), embed_status_tone(s))),
+                ),
         );
     if let Some(res) = embed.resource_ref.clone() {
         header = header.child(compact_action("Open", Variant::Quiet, move |_| {
@@ -4841,7 +5248,7 @@ fn render_rich_embed(ui: Ui, embed: &RichEmbed) -> impl IntoElement {
         .py_2()
         .bg(INSET)
         .border_l(px(2.))
-        .border_color(ACCENT)
+        .border_color(BORDER)
         .gap_1()
         .child(header);
 
@@ -4863,6 +5270,136 @@ fn render_rich_embed(ui: Ui, embed: &RichEmbed) -> impl IntoElement {
     body
 }
 
+fn title_case_status(raw: &str) -> String {
+    let trimmed = raw.trim().replace('_', " ");
+    let mut chars = trimmed.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+fn embed_status_tone(raw: &str) -> Tone {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "failed" | "error" | "blocked" | "denied" | "rejected" | "closed" => Tone::Danger,
+        "completed" | "merged" | "succeeded" | "approved" | "done" | "ok" | "passed" => {
+            Tone::Success
+        }
+        "warning" | "attention" | "waiting" | "pending" | "interrupted" => Tone::Attention,
+        "cancelled" | "canceled" | "draft" | "skipped" | "offline" => Tone::Neutral,
+        _ => Tone::Info,
+    }
+}
+
+pub(super) fn action_terminal_presentation(status: &str) -> (ThemeColor, &'static str, String) {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "approved" | "completed" | "allowed" | "accepted" => (SUCCESS, "✓", "Approved".to_owned()),
+        "rejected" | "denied" | "declined" | "cancelled" | "canceled" => {
+            (DANGER, "×", "Denied".to_owned())
+        }
+        "superseded" => (MUTED, "—", "Superseded".to_owned()),
+        "expired" => (MUTED, "—", "Expired".to_owned()),
+        other => (MUTED, "—", title_case_status(other)),
+    }
+}
+
+pub(super) fn clean_action_card_title(raw: &str) -> String {
+    let trimmed = raw.trim();
+    for prefix in ["Permission required:", "Proposal:"] {
+        if let Some(rest) = trimmed
+            .get(..prefix.len())
+            .filter(|head| head.eq_ignore_ascii_case(prefix))
+            .map(|_| trimmed[prefix.len()..].trim())
+            .filter(|rest| !rest.is_empty())
+        {
+            return rest.to_owned();
+        }
+    }
+    trimmed.to_owned()
+}
+
+pub(super) fn extract_action_card_preview(
+    body: &str,
+    payload: &serde_json::Value,
+) -> Option<String> {
+    if !body.trim().is_empty() {
+        return None;
+    }
+    let pick_str = |obj: &serde_json::Map<String, serde_json::Value>, keys: &[&str]| {
+        keys.iter().find_map(|k| {
+            obj.get(*k)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+    };
+    if let Some(tc) = payload
+        .get("tool_call")
+        .and_then(serde_json::Value::as_object)
+    {
+        for nested_key in ["rawInput", "input", "arguments"] {
+            if let Some(nested) = tc.get(nested_key).and_then(serde_json::Value::as_object)
+                && let Some(found) =
+                    pick_str(nested, &["command", "cmd", "path", "file_path", "filePath"])
+            {
+                return Some(found);
+            }
+        }
+        if let Some(found) = pick_str(tc, &["command", "cmd", "path", "file_path", "filePath"]) {
+            return Some(found);
+        }
+        for nested_key in ["rawInput", "input", "arguments"] {
+            if let Some(nested) = tc.get(nested_key) {
+                let compact = state::format_json_compact(nested);
+                if !compact.is_empty() && compact != "{}" {
+                    return Some(compact);
+                }
+            }
+        }
+        if let Some(found) = pick_str(tc, &["title", "name"]) {
+            return Some(found);
+        }
+    }
+    if let Some(obj) = payload.as_object()
+        && let Some(found) = pick_str(
+            obj,
+            &[
+                "command",
+                "cmd",
+                "path",
+                "file_path",
+                "filePath",
+                "body",
+                "summary",
+            ],
+        )
+    {
+        return Some(found);
+    }
+    None
+}
+
+pub(super) fn action_option_variant(opt: &ActionCardOption) -> Variant {
+    match opt
+        .style
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("primary" | "allow_once" | "allow_always") => Variant::Primary,
+        Some("danger" | "reject_once" | "reject_always") => Variant::Danger,
+        Some("quiet") => Variant::Quiet,
+        Some("secondary") => Variant::Secondary,
+        _ => match opt.id.trim().to_ascii_lowercase().as_str() {
+            "allow_once" | "approve" => Variant::Primary,
+            "reject_once" | "reject_always" | "deny" => Variant::Danger,
+            "reject" | "cancel" => Variant::Quiet,
+            _ => Variant::Secondary,
+        },
+    }
+}
+
 fn render_action_card(ui: Ui, card: &ActionCard, live: Option<&PendingAction>) -> impl IntoElement {
     let host_offline = live.is_some_and(|a| a.host_offline);
     let effective_status = live.map(|a| a.status.as_str()).unwrap_or_else(|| {
@@ -4872,14 +5409,16 @@ fn render_action_card(ui: Ui, card: &ActionCard, live: Option<&PendingAction>) -
             card.status.as_str()
         }
     });
+    let display_title = clean_action_card_title(&card.title);
     let is_open = effective_status == "open";
     if !is_open {
+        let (rail_color, glyph, status_label) = action_terminal_presentation(effective_status);
         return view()
             .w_full()
             .pl_2p5()
             .py_1()
             .border_l(px(2.))
-            .border_color(SUCCESS)
+            .border_color(rail_color)
             .flex_row()
             .items_center()
             .justify_between()
@@ -4892,18 +5431,19 @@ fn render_action_card(ui: Ui, card: &ActionCard, live: Option<&PendingAction>) -
                     .min_w(px(0.))
                     .flex_1()
                     .child(
-                        text("✓")
+                        text(glyph)
                             .text_size(px(12.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(SUCCESS)
+                            .text_color(rail_color)
                             .flex_shrink_0(),
                     )
                     .child(
-                        muted(card.title.clone())
+                        muted(display_title)
                             .text_size(px(12.))
                             .truncate()
                             .min_w(px(0.)),
-                    ),
+                    )
+                    .child(muted(status_label).text_size(px(11.)).flex_shrink_0()),
             )
             .children(card.resource_ref.clone().map(|res| {
                 compact_action("Open", Variant::Quiet, move |_| {
@@ -4936,14 +5476,17 @@ fn render_action_card(ui: Ui, card: &ActionCard, live: Option<&PendingAction>) -
                     .min_w(px(0.))
                     .flex_1()
                     .child(
-                        label(card.title.clone())
+                        label(display_title)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_size(px(12.5))
                             .truncate()
                             .min_w(px(0.)),
                     )
-                    .child(status(effective_status.to_owned(), Tone::Attention))
-                    .children(host_offline.then(|| status("Offline", Tone::Neutral))),
+                    .child(if host_offline {
+                        status("Offline", Tone::Neutral)
+                    } else {
+                        status("Open", Tone::Attention)
+                    }),
             )
             .children(res_open.map(|res| {
                 compact_action("Task ↗", Variant::Quiet, move |_| {
@@ -4953,6 +5496,11 @@ fn render_action_card(ui: Ui, card: &ActionCard, live: Option<&PendingAction>) -
     }
 
     let action_id = card.action_id.clone();
+    let open_badge_label = if card.kind == "permission" {
+        "Approval"
+    } else {
+        "Open"
+    };
 
     let mut header = view()
         .flex_row()
@@ -4966,20 +5514,16 @@ fn render_action_card(ui: Ui, card: &ActionCard, live: Option<&PendingAction>) -
                 .gap_2()
                 .min_w(px(0.))
                 .child(
-                    label(card.title.clone())
+                    label(display_title)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(13.))
                         .truncate(),
                 )
-                .child(status(
-                    effective_status.to_owned(),
-                    if is_open {
-                        Tone::Attention
-                    } else {
-                        Tone::Success
-                    },
-                ))
-                .children(host_offline.then(|| status("Offline", Tone::Neutral))),
+                .child(if host_offline {
+                    status("Offline", Tone::Neutral)
+                } else {
+                    status(open_badge_label, Tone::Attention)
+                }),
         );
     if let Some(res) = card.resource_ref.clone() {
         header = header.child(compact_action("Open", Variant::Quiet, move |_| {
@@ -4993,18 +5537,23 @@ fn render_action_card(ui: Ui, card: &ActionCard, live: Option<&PendingAction>) -
         .py_2p5()
         .bg(INSET)
         .border_l(px(2.))
-        .border_color(if host_offline {
-            MUTED
-        } else if is_open {
-            ATTENTION
-        } else {
-            BORDER
-        })
+        .border_color(if host_offline { MUTED } else { ATTENTION })
         .gap_2()
         .child(header);
 
-    if !card.body.is_empty() {
+    if !card.body.trim().is_empty() {
         box_view = box_view.child(read_text(card.body.clone()));
+    } else {
+        let preview_payload = live.map(|a| &a.payload).unwrap_or(&card.payload);
+        if let Some(preview) = extract_action_card_preview(&card.body, preview_payload) {
+            box_view = box_view.child(
+                label(preview)
+                    .font_family(MONO_FONT)
+                    .text_size(px(11.5))
+                    .text_color(TEXT)
+                    .select_text(),
+            );
+        }
     }
 
     if is_open {
@@ -5030,12 +5579,7 @@ fn render_action_card(ui: Ui, card: &ActionCard, live: Option<&PendingAction>) -
             let aid_busy = action_id.clone();
             let opt_id = opt.id.clone();
             let opt_label = opt.label.clone();
-            let variant = match opt.style.as_deref() {
-                Some("primary") => Variant::Primary,
-                Some("danger") => Variant::Danger,
-                Some("quiet") => Variant::Quiet,
-                _ => Variant::Secondary,
-            };
+            let variant = action_option_variant(&opt);
             btn_row = btn_row.child(
                 compact_action(opt.label.clone(), variant, move |_| {
                     state::resolve_action(ui, aid.clone(), opt_id.clone(), opt_label.clone());
@@ -5218,6 +5762,16 @@ fn composer(ui: Ui) -> impl IntoElement {
 
     let composer_placeholder = computed(move || {
         let tid = ui.chats.selected_thread.get();
+        let hosts = ui.hosts.get();
+        let profiles = ui.runtimes.get();
+        let streaming = state::thread_is_streaming_reactive(ui, &tid);
+        let thread_host = ui.snapshot.with(|snap| {
+            state::bot_for_thread(snap, &tid)
+                .map(|b| snap.host_of(&b.id).to_owned())
+                .unwrap_or_else(|| snap.host_of(&tid).to_owned())
+        });
+        let runtimes = state::acp_runtimes_for_host(ui, &thread_host);
+        let has_acp_runtime = state::has_available_acp_runtime(&runtimes, &profiles);
         ui.snapshot.with(|snap| {
             let thread = snap.chat_threads.iter().find(|t| t.id == tid);
             if let Some(ext) = thread.and_then(|t| t.external_channel.as_ref()) {
@@ -5238,6 +5792,25 @@ fn composer(ui: Ui) -> impl IntoElement {
                     return format!("Reply as @{h} to {chat_title}…");
                 }
                 return format!("Reply to {chat_title}…");
+            }
+            let bot = state::bot_for_thread(snap, &tid);
+            if bot.as_ref().is_some_and(|b| !b.enabled) {
+                return "Bot disabled".to_owned();
+            }
+            if !has_acp_runtime {
+                return "No ACP runtime configured".to_owned();
+            }
+            if state::is_host_offline(snap, &hosts, &thread_host) {
+                if let Some(card) = state::card_for_thread(snap, &tid).filter(|c| c.number > 0) {
+                    return format!("Message #{} (queues offline)…", card.number);
+                }
+                return "Message (queues offline)…".to_owned();
+            }
+            if streaming {
+                return format!(
+                    "Queue follow-up, or {} to steer…",
+                    crate::commands::shortcuts::STEER_DISPLAY
+                );
             }
             "Message, #Task, #file, or /command…".to_owned()
         })
@@ -5360,6 +5933,7 @@ fn composer(ui: Ui) -> impl IntoElement {
     let footer_model = computed(move || {
         let thread_id = ui.chats.selected_thread.get();
         let profiles = ui.runtimes.get();
+        let hosts = ui.hosts.get();
         let thread_host = ui.snapshot.with(|snap| {
             state::bot_for_thread(snap, &thread_id)
                 .map(|b| snap.host_of(&b.id).to_owned())
@@ -5374,6 +5948,8 @@ fn composer(ui: Ui) -> impl IntoElement {
             .with(|s| s.contains(&thread_id));
         let streaming = state::thread_is_streaming_reactive(ui, &thread_id);
         ui.snapshot.with(|snap| {
+            let host_offline = state::is_host_offline(snap, &hosts, &thread_host);
+            let host_name = state::resolve_host_display_name(snap, &hosts, &thread_host);
             let thread = snap.chat_threads.iter().find(|t| t.id == thread_id);
             let bot = state::bot_for_thread(snap, &thread_id);
             let bot_id = bot.as_ref().map(|b| b.id.clone());
@@ -5381,6 +5957,9 @@ fn composer(ui: Ui) -> impl IntoElement {
             let supports_image = state::thread_supports_image(&runtimes, thread, bot.as_ref());
             ComposerFooterModel {
                 thread_id,
+                host_id: thread_host,
+                host_name,
+                host_offline,
                 bot_id,
                 bot_enabled,
                 supports_image,
@@ -5434,6 +6013,78 @@ fn composer(ui: Ui) -> impl IntoElement {
                 ui.files.sidebar_focused.set(false);
             }
         })
+        .child(when(
+            move || footer_model.with(|fm| fm.host_offline),
+            move || {
+                dynamic(move || {
+                    let fm = footer_model.get();
+                    if !fm.host_offline {
+                        return view().into_element();
+                    }
+                    let host_label = if fm.host_name.trim().is_empty() {
+                        "Host".to_owned()
+                    } else {
+                        format!("Host {}", fm.host_name.trim())
+                    };
+                    let hid = fm.host_id.clone();
+                    view()
+                        .w_full()
+                        .max_w(px(FEED_MAX_WIDTH))
+                        .pb_1p5()
+                        .child(
+                            view()
+                                .w_full()
+                                .py_1p5()
+                                .px_2()
+                                .border_b_1()
+                                .border_color(BORDER)
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .min_w(px(0.))
+                                        .flex_1()
+                                        .child(status_dot(ATTENTION))
+                                        .child(
+                                            muted(format!(
+                                                "{host_label} offline · messages queue locally"
+                                            ))
+                                            .text_size(px(12.))
+                                            .truncate()
+                                            .min_w(px(0.)),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .flex_shrink_0()
+                                        .child(compact_action(
+                                            "Reconnect",
+                                            Variant::Secondary,
+                                            move |_| {
+                                                crate::hosts::reconnect_host(ui, Some(hid.clone()));
+                                            },
+                                        ))
+                                        .child(compact_action(
+                                            "Hosts",
+                                            Variant::Quiet,
+                                            move |_| {
+                                                crate::hosts::toggle_popover(ui);
+                                            },
+                                        )),
+                                ),
+                        )
+                        .into_element()
+                })
+            },
+        ))
         .child(
             crate::components::composer::desktop_composer_card(editor)
                 .max_w(px(FEED_MAX_WIDTH))
@@ -5473,24 +6124,34 @@ fn composer(ui: Ui) -> impl IntoElement {
                     move || {
                         dynamic(move || {
                             let (tid, imgs) = images_for_thread.get();
-                            let mut row = view().flex_row().flex_wrap().items_center().gap_1p5();
+                            let mut row = view()
+                                .px_3()
+                                .pt_2()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1p5();
                             for img in imgs {
                                 let tid_rm = tid.clone();
                                 let img_id = img.id.clone();
+                                let thumb_uri =
+                                    format!("data:{};base64,{}", img.mime_type, img.data_base64);
                                 row = row.child(
                                     view()
                                         .flex_row()
                                         .items_center()
-                                        .gap_1()
-                                        .px_2()
+                                        .gap_1p5()
+                                        .pl_1()
+                                        .pr_1()
                                         .py_0p5()
                                         .rounded(px(6.))
                                         .bg(INSET)
                                         .max_w(px(220.))
                                         .child(
-                                            icon_tinted(Icon::Paperclip, MUTED)
-                                                .w(px(12.))
-                                                .h(px(12.))
+                                            image(thumb_uri)
+                                                .w(px(20.))
+                                                .h(px(20.))
+                                                .rounded(px(4.))
                                                 .flex_shrink_0(),
                                         )
                                         .child(
@@ -5500,16 +6161,28 @@ fn composer(ui: Ui) -> impl IntoElement {
                                                 .min_w(px(0.)),
                                         )
                                         .child(
-                                            compact_action("×", Variant::Quiet, move |_| {
-                                                state::remove_image_attachment(
-                                                    ui,
-                                                    tid_rm.clone(),
-                                                    img_id.clone(),
-                                                );
-                                            })
-                                            .accessibility_label(|| {
-                                                Some("Remove image attachment".into())
-                                            }),
+                                            press_target()
+                                                .w(px(18.))
+                                                .h(px(18.))
+                                                .rounded(px(4.))
+                                                .items_center()
+                                                .justify_center()
+                                                .hover(|s| s.bg(SELECTED))
+                                                .accessibility_label(|| {
+                                                    Some("Remove image attachment".into())
+                                                })
+                                                .on_press(move || {
+                                                    state::remove_image_attachment(
+                                                        ui,
+                                                        tid_rm.clone(),
+                                                        img_id.clone(),
+                                                    );
+                                                })
+                                                .child(
+                                                    icon_tinted(Icon::Close, MUTED)
+                                                        .w(px(11.))
+                                                        .h(px(11.)),
+                                                ),
                                         ),
                                 );
                             }
@@ -5520,35 +6193,72 @@ fn composer(ui: Ui) -> impl IntoElement {
                 .child(
                     view()
                         .w_full()
+                        .min_w(px(0.))
+                        .px_3()
+                        .pt_2p5()
+                        .pb_1()
+                        .child(editor.render_embedded(ui.chats.draft, source, true, max_height)),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .min_h(px(32.))
+                        .px_2p5()
+                        .pb_1p5()
                         .flex_row()
-                        .items_end()
+                        .items_center()
+                        .justify_between()
                         .gap_1p5()
-                        .child(when(
-                            move || footer_model.with(|fm| fm.supports_image),
-                            move || {
-                                chrome_button_disabled(
-                                    Icon::Paperclip,
-                                    "Attach images",
-                                    move || editor.held.get(),
-                                    move |_| {
-                                        editor.held.set(true);
-                                        picker_requested.set(true);
-                                        if let Some(api) =
-                                            editor.editor.api::<nsh_base::EditorApi>()
-                                        {
-                                            api.blur();
-                                        }
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .flex_shrink_0()
+                                .child(when(
+                                    move || footer_model.with(|fm| fm.supports_image),
+                                    move || {
+                                        view()
+                                            .flex_shrink_0()
+                                            .tooltip(
+                                                hint_tooltip("Attach images")
+                                                    .placement(Placement::Top),
+                                            )
+                                            .child(
+                                                press_target()
+                                                    .app_class(motion::CONTROL_TRANSITION)
+                                                    .w(px(28.))
+                                                    .h(px(28.))
+                                                    .rounded(px(6.))
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .hover(|s| s.bg(INSET))
+                                                    .focus(|s| s.border_1().border_color(ACCENT))
+                                                    .accessibility_label("Attach images")
+                                                    .disabled(move || editor.held.get())
+                                                    .on_press(move || {
+                                                        editor.held.set(true);
+                                                        picker_requested.set(true);
+                                                        if let Some(api) = editor
+                                                            .editor
+                                                            .api::<nsh_base::EditorApi>(
+                                                        ) {
+                                                            api.blur();
+                                                        }
+                                                    })
+                                                    .child(
+                                                        icon_tinted(Icon::Paperclip, MUTED)
+                                                            .w(px(14.))
+                                                            .h(px(14.)),
+                                                    ),
+                                            )
                                     },
-                                )
-                            },
-                        ))
-                        .child(view().flex_1().min_w(px(0.)).py(px(5.)).child(
-                            editor.render_embedded(ui.chats.draft, source, true, max_height),
-                        ))
+                                )),
+                        )
                         .child(dynamic(move || {
                             let fm = footer_model.get();
                             let mut right = view()
-                                .min_h(px(30.))
+                                .min_h(px(28.))
                                 .flex_row()
                                 .items_center()
                                 .gap_1p5()
@@ -5616,7 +6326,12 @@ fn composer(ui: Ui) -> impl IntoElement {
                 )
                 .child(when(
                     move || !reference_error.get().is_empty(),
-                    move || notice(move || reference_error.get(), Tone::Attention),
+                    move || {
+                        view()
+                            .px_3()
+                            .pb_2()
+                            .child(notice(move || reference_error.get(), Tone::Attention))
+                    },
                 )),
         )
 }

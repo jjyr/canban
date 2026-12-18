@@ -61,14 +61,12 @@ pub fn desktop_composer_card(editor: MarkdownInput) -> View {
     view()
         .w_full()
         .min_w(px(0.))
-        .rounded(px(10.))
+        .rounded(px(12.))
         .bg(SURFACE)
         .border_1()
         .border_color(move || if editor.focused.get() { ACCENT } else { BORDER })
+        .shadow_sm()
         .overflow_hidden()
-        .px_3()
-        .py_2()
-        .gap_1p5()
         .on_press_down(move || {
             if !editor.focused.get_untracked() && !editor.held.get_untracked() {
                 editor.focus();
@@ -76,15 +74,22 @@ pub fn desktop_composer_card(editor: MarkdownInput) -> View {
         })
 }
 
-/// Desktop `28×28` solid primary Send (`Icon::ArrowUp`) icon button with top shortcut tooltip.
+/// Desktop `28×28` circular Send (`Icon::ArrowUp`) icon button with top shortcut tooltip.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn desktop_send_button(
     note_mode: bool,
     disabled: impl Fn() -> bool + 'static,
     on_press: impl Fn(&()) + 'static,
 ) -> View {
-    let tip = send_tooltip(note_mode);
-    let a11y = tip.clone();
+    let tip = if note_mode {
+        "Add Note (Enter)"
+    } else {
+        "Send (Enter)"
+    };
+    let a11y = send_tooltip(note_mode);
+    let is_disabled = std::rc::Rc::new(disabled);
+    let bg_disabled = is_disabled.clone();
+    let icon_disabled = is_disabled.clone();
     view()
         .flex_shrink_0()
         .tooltip(hint_tooltip(tip).placement(Placement::Top))
@@ -93,29 +98,41 @@ pub fn desktop_send_button(
                 .app_class(motion::CONTROL_TRANSITION)
                 .w(px(28.))
                 .h(px(28.))
-                .rounded(px(6.))
+                .rounded_full()
                 .items_center()
                 .justify_center()
-                .bg(ACCENT_FILL)
+                .bg(move || if bg_disabled() { INSET } else { ACCENT_FILL })
                 .hover(|s| s.opacity(0.9))
                 .active(|s| s.opacity(0.6))
-                .disabled_style(|s| s.opacity(0.4))
                 .focus(|s| s.border_1().border_color(ACCENT))
                 .accessibility_label(a11y)
-                .disabled(disabled)
+                .disabled(move || is_disabled())
                 .on_press(on_press)
-                .child(icon_tinted(Icon::ArrowUp, ON_ACCENT).w(px(15.)).h(px(15.))),
+                .child(dynamic(move || {
+                    if icon_disabled() {
+                        icon_tinted(Icon::ArrowUp, MUTED)
+                            .w(px(15.))
+                            .h(px(15.))
+                            .opacity(0.6)
+                            .into_element()
+                    } else {
+                        icon_tinted(Icon::ArrowUp, ON_ACCENT)
+                            .w(px(15.))
+                            .h(px(15.))
+                            .into_element()
+                    }
+                })),
         )
 }
 
-/// Desktop `28×28` secondary outlined Queue (`Icon::ArrowUp`) icon button shown while streaming.
+/// Desktop `28×28` circular secondary outlined Queue (`Icon::ArrowUp`) icon button shown while streaming.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn desktop_queue_button(
     disabled: impl Fn() -> bool + 'static,
     on_press: impl Fn(&()) + 'static,
 ) -> View {
-    let tip = queue_tooltip();
-    let a11y = tip.clone();
+    let tip = "Queue (Enter)";
+    let a11y = queue_tooltip();
     view()
         .flex_shrink_0()
         .tooltip(hint_tooltip(tip).placement(Placement::Top))
@@ -124,7 +141,7 @@ pub fn desktop_queue_button(
                 .app_class(motion::CONTROL_TRANSITION)
                 .w(px(28.))
                 .h(px(28.))
-                .rounded(px(6.))
+                .rounded_full()
                 .items_center()
                 .justify_center()
                 .bg(INSET)
@@ -141,7 +158,7 @@ pub fn desktop_queue_button(
         )
 }
 
-/// Desktop `28×28` danger Stop (`Icon::Stop`) icon button shown while streaming.
+/// Desktop `28×28` circular danger Stop (`Icon::Stop`) icon button shown while streaming.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn desktop_stop_button(
     disabled: impl Fn() -> bool + 'static,
@@ -155,7 +172,7 @@ pub fn desktop_stop_button(
                 .app_class(motion::CONTROL_TRANSITION)
                 .w(px(28.))
                 .h(px(28.))
-                .rounded(px(6.))
+                .rounded_full()
                 .items_center()
                 .justify_center()
                 .bg(DANGER_FILL)
@@ -170,7 +187,7 @@ pub fn desktop_stop_button(
         )
 }
 
-/// Desktop anti-overflow Queue Bar with icon-only `Steer (⚡)`, `Edit`, and `Remove` actions.
+/// Desktop docked full-bleed anti-overflow Queue Bar with icon-only `Steer (⚡)`, `Edit`, and `Remove` actions.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn desktop_queue_bar(
     count: usize,
@@ -191,11 +208,11 @@ pub fn desktop_queue_bar(
         .w_full()
         .min_w(px(0.))
         .overflow_hidden()
-        .px_2p5()
+        .px_3()
         .py_1p5()
         .bg(INSET)
-        .border_l(px(2.))
-        .border_color(ACCENT)
+        .border_b_1()
+        .border_color(BORDER)
         .flex_row()
         .items_center()
         .justify_between()
@@ -227,7 +244,21 @@ pub fn desktop_queue_bar(
                         .flex_1()
                         .min_w(px(0.))
                         .truncate(),
-                ),
+                )
+                .children((count > 1).then(|| {
+                    view()
+                        .px_1p5()
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(SELECTED)
+                        .flex_shrink_0()
+                        .child(
+                            muted(format!("+{}", count - 1))
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .tabular_nums(),
+                        )
+                })),
         )
         .child(
             view()
@@ -244,10 +275,10 @@ pub fn desktop_queue_bar(
                                 .app_class(motion::CONTROL_TRANSITION)
                                 .w(px(24.))
                                 .h(px(24.))
-                                .rounded(px(5.))
+                                .rounded(px(6.))
                                 .items_center()
                                 .justify_center()
-                                .bg(ACCENT_FILL)
+                                .bg(SELECTED)
                                 .hover(|s| s.opacity(0.9))
                                 .active(|s| s.opacity(0.6))
                                 .disabled_style(|s| s.opacity(0.4))
@@ -255,7 +286,7 @@ pub fn desktop_queue_bar(
                                 .accessibility_label(steer_a11y)
                                 .disabled(steer_disabled)
                                 .on_press(on_steer)
-                                .child(icon_tinted(Icon::Zap, ON_ACCENT).w(px(13.)).h(px(13.))),
+                                .child(icon_tinted(Icon::Zap, ACCENT).w(px(13.)).h(px(13.))),
                         ),
                 )
                 .child(

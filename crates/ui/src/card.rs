@@ -142,7 +142,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
 fn screen_inner(ui: Ui, embedded: Option<EmbeddedHeader>) -> impl IntoElement {
     let is_embedded = embedded.is_some();
     let Some(card) = ui.current_card() else {
-        return view().child(muted("Select a Card")).into_element();
+        return view().child(muted("Select a Task")).into_element();
     };
     let id = card.id.clone();
     let key = format!("card:{id}");
@@ -378,7 +378,7 @@ fn screen_inner(ui: Ui, embedded: Option<EmbeddedHeader>) -> impl IntoElement {
             .min_w(px(0.))
             .min_h(px(0.))
             .overflow_hidden()
-            .bg(SURFACE)
+            .bg(BACKGROUND)
             .child(header_el)
             .child(
                 view()
@@ -422,9 +422,10 @@ fn screen_inner(ui: Ui, embedded: Option<EmbeddedHeader>) -> impl IntoElement {
                                     .w_full()
                                     .min_w(px(0.))
                                     .overflow_hidden()
-                                    .max_w(px(920.))
+                                    .max_w(px(820.))
                                     .self_center()
-                                    .p_3()
+                                    .px_6()
+                                    .py_4()
                                     .gap_3()
                                     .on_layout(move |_: &Bounds<Points>| {
                                         if reading.follow.get_untracked()
@@ -605,11 +606,13 @@ fn review_draft_banner(ui: Ui) -> impl IntoElement {
         let cid_discard = m.card_id.clone();
         let cid_open = m.card_id;
         let mut box_view = view()
-            .p_3()
-            .rounded(px(RADIUS))
-            .border_1()
+            .w_full()
+            .pl_3()
+            .pr_2p5()
+            .py_2p5()
+            .border_l(px(2.))
             .border_color(ACCENT)
-            .bg(SELECTED)
+            .bg(INSET)
             .gap_1p5()
             .child(
                 view()
@@ -626,7 +629,7 @@ fn review_draft_banner(ui: Ui) -> impl IntoElement {
                             .child(icon_tinted(Icon::Eye, ACCENT).w(px(14.)).h(px(14.)))
                             .child(
                                 label(format!(
-                                    "{} prepared a local PR review draft (unpublished{})",
+                                    "{} · local PR review draft{}",
                                     m.author, m.head_note
                                 ))
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -654,8 +657,11 @@ fn review_draft_banner(ui: Ui) -> impl IntoElement {
         if !m.summary_preview.is_empty() {
             box_view = box_view.child(muted(m.summary_preview).truncate());
         }
-        box_view
-            .child(muted(m.files_summary).text_size(px(11.5)))
+        view()
+            .w_full()
+            .border_b_1()
+            .border_color(BORDER)
+            .child(box_view.child(muted(m.files_summary).text_size(px(11.5))))
             .into_element()
     })
 }
