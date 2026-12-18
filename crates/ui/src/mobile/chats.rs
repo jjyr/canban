@@ -5827,8 +5827,7 @@ fn thread_view_inner(
                                                     });
                                                 if matches!(
                                                     msg.sender_kind,
-                                                    ChatSenderKind::User
-                                                        | ChatSenderKind::External
+                                                    ChatSenderKind::User | ChatSenderKind::External
                                                 ) {
                                                     let joined = msg
                                                         .parts
@@ -7635,9 +7634,7 @@ fn render_sticky_needs_you_row(ui: Ui, state: MobileState, act: &PendingAction) 
                 chat_state::resolve_action(ui, aid.clone(), opt_id.clone(), opt_label.clone());
             })
             .min_h(px(44.))
-            .disabled(move || {
-                host_offline || ui.chats.resolving_actions.with(|s| s.contains(&aid_busy))
-            }),
+            .disabled(move || ui.chats.resolving_actions.with(|s| s.contains(&aid_busy))),
         );
     }
     if let Some(res) = act.resource_ref.clone() {
@@ -9651,9 +9648,7 @@ pub(crate) fn render_mobile_action_card(
                 chat_state::resolve_action(ui, aid.clone(), opt_id.clone(), opt_label.clone());
             })
             .min_h(px(44.))
-            .disabled(move || {
-                host_offline || ui.chats.resolving_actions.with(|s| s.contains(&aid_busy))
-            }),
+            .disabled(move || ui.chats.resolving_actions.with(|s| s.contains(&aid_busy))),
         );
     }
     if let Some(res) = resource_ref {

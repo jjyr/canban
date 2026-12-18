@@ -2776,6 +2776,265 @@ pub fn run(seed: u64) -> Result<u64> {
             oracle.check_step_invariants(world)?;
         }
 
+        // 11. Backend ACP permission ActionCard UX regression:
+        //     - `extract_permission_body` populates command/path preview,
+        //     - strips `"Permission required:"` prefix from `title`,
+        //     - maps `allow_once`->`primary`, `allow_always`->`secondary`, `reject_*`->`danger`,
+        //     - NEVER leaks sensitive keys (`token`/`secret`/`password`/`api_key`) into `body`.
+        {
+            let perm_ux_tid = remote_call(
+                world,
+                "chat.thread.create",
+                json!({
+                    "scope_id": canban_types::GLOBAL_PROJECT_ID,
+                    "title": format!("Permission ActionCard UX {seed}"),
+                }),
+            )?["thread"]["id"]
+                .as_str()
+                .context("perm_ux thread missing id")?
+                .to_owned();
+            let raw_perm_ux_tid = unqualified_entity_id(&perm_ux_tid).to_owned();
+
+            // 11a. Command preview + title stripping + option styles.
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Command permission completed." }
+                })],
+                permission_request: Some(SimAcpPermissionSpec {
+                    tool_call: json!({
+                        "toolCallId": "tc-perm-cmd-1",
+                        "title": "Run workspace tests",
+                        "rawInput": { "command": "cargo test --workspace" }
+                    }),
+                    options: vec![
+                        canban_acp::AcpPermissionOption {
+                            option_id: "allow_once".to_owned(),
+                            name: "Allow once".to_owned(),
+                            kind: "allow_once".to_owned(),
+                        },
+                        canban_acp::AcpPermissionOption {
+                            option_id: "allow_always".to_owned(),
+                            name: "Always allow".to_owned(),
+                            kind: "allow_always".to_owned(),
+                        },
+                        canban_acp::AcpPermissionOption {
+                            option_id: "reject_once".to_owned(),
+                            name: "Reject".to_owned(),
+                            kind: "reject_once".to_owned(),
+                        },
+                    ],
+                }),
+                ..SimAcpScriptedTurn::default()
+            });
+            let cmd_send = remote_call(
+                world,
+                "chat.send",
+                json!({
+                    "thread_id": perm_ux_tid,
+                    "client_request_key": format!("perm-ux-cmd-{seed}"),
+                    "text": "Run workspace test suite",
+                }),
+            )?;
+            let raw_cmd_aid = unqualified_entity_id(
+                cmd_send["assistant_message_id"]
+                    .as_str()
+                    .context("perm-ux-cmd missing assistant_message_id")?,
+            )
+            .to_owned();
+            let mut cmd_card = None;
+            world.wait_until(10_000, |w| {
+                let srv = w.server(REMOTE_HOST).unwrap();
+                let list = srv.call(
+                    "chat.messages.list",
+                    json!({ "thread_id": raw_perm_ux_tid, "limit": 20 }),
+                )?;
+                let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+                for msg in &msgs {
+                    if msg.id == raw_cmd_aid {
+                        for part in &msg.parts {
+                            if let ChatContentPart::ActionCard(card) = part {
+                                cmd_card = Some(card.clone());
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+                Ok(false)
+            })?;
+            let cmd_card = cmd_card.context("missing command permission ActionCard")?;
+            ensure!(
+                cmd_card.title == "Run workspace tests"
+                    && !cmd_card.title.starts_with("Permission required:"),
+                "permission ActionCard title must strip 'Permission required:' prefix, got {:?}",
+                cmd_card.title
+            );
+            ensure!(
+                cmd_card.body == "cargo test --workspace",
+                "permission ActionCard body must extract command preview, got {:?}",
+                cmd_card.body
+            );
+            let style_of = |id: &str| -> Option<&str> {
+                cmd_card
+                    .options
+                    .iter()
+                    .find(|o| o.id == id)
+                    .and_then(|o| o.style.as_deref())
+            };
+            ensure!(
+                style_of("allow_once") == Some("primary")
+                    && style_of("allow_always") == Some("secondary")
+                    && style_of("reject_once") == Some("danger"),
+                "permission ActionCard option styles must map allow_once->primary, allow_always->secondary, reject_once->danger; got {:?}",
+                cmd_card.options
+            );
+            let cmd_action_id = cmd_card.action_id.clone();
+            remote_call(
+                world,
+                "action.resolve",
+                json!({
+                    "action_id": cmd_action_id,
+                    "decision": "approve",
+                    "option_id": "allow_once",
+                    "decision_label": "Allow once",
+                }),
+            )?;
+            world.wait_until(10_000, |w| {
+                let srv = w.server(REMOTE_HOST).unwrap();
+                let list = srv.call(
+                    "chat.messages.list",
+                    json!({ "thread_id": raw_perm_ux_tid, "limit": 20 }),
+                )?;
+                let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+                Ok(msgs
+                    .iter()
+                    .any(|m| m.id == raw_cmd_aid && m.status == ChatMessageStatus::Completed))
+            })?;
+
+            // 11b. Sensitive key redaction in `extract_permission_body`.
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Secret redaction turn completed." }
+                })],
+                permission_request: Some(SimAcpPermissionSpec {
+                    tool_call: json!({
+                        "toolCallId": "tc-perm-secret-1",
+                        "title": "Deploy service",
+                        "rawInput": {
+                            "token": "tok-super-secret-1",
+                            "secret": "sec-super-secret-2",
+                            "password": "pw-super-secret-3",
+                            "api_key": "sk-super-secret-4",
+                            "env": "staging"
+                        }
+                    }),
+                    options: vec![
+                        canban_acp::AcpPermissionOption {
+                            option_id: "allow_once".to_owned(),
+                            name: "Allow once".to_owned(),
+                            kind: "allow_once".to_owned(),
+                        },
+                        canban_acp::AcpPermissionOption {
+                            option_id: "reject_always".to_owned(),
+                            name: "Always deny".to_owned(),
+                            kind: "reject_always".to_owned(),
+                        },
+                    ],
+                }),
+                ..SimAcpScriptedTurn::default()
+            });
+            let sec_send = remote_call(
+                world,
+                "chat.send",
+                json!({
+                    "thread_id": perm_ux_tid,
+                    "client_request_key": format!("perm-ux-secret-{seed}"),
+                    "text": "Deploy to staging",
+                }),
+            )?;
+            let raw_sec_aid = unqualified_entity_id(
+                sec_send["assistant_message_id"]
+                    .as_str()
+                    .context("perm-ux-secret missing assistant_message_id")?,
+            )
+            .to_owned();
+            let mut sec_card = None;
+            world.wait_until(10_000, |w| {
+                let srv = w.server(REMOTE_HOST).unwrap();
+                let list = srv.call(
+                    "chat.messages.list",
+                    json!({ "thread_id": raw_perm_ux_tid, "limit": 20 }),
+                )?;
+                let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+                for msg in &msgs {
+                    if msg.id == raw_sec_aid {
+                        for part in &msg.parts {
+                            if let ChatContentPart::ActionCard(card) = part {
+                                sec_card = Some(card.clone());
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+                Ok(false)
+            })?;
+            let sec_card = sec_card.context("missing sensitive-redaction permission ActionCard")?;
+            ensure!(
+                sec_card.body.contains("env=staging"),
+                "permission ActionCard body must preserve non-sensitive fields (env=staging), got {:?}",
+                sec_card.body
+            );
+            for forbidden in [
+                "tok-super-secret-1",
+                "sec-super-secret-2",
+                "pw-super-secret-3",
+                "sk-super-secret-4",
+                "token",
+                "secret",
+                "password",
+                "api_key",
+            ] {
+                ensure!(
+                    !sec_card.body.to_ascii_lowercase().contains(forbidden),
+                    "permission ActionCard body MUST NEVER leak sensitive key/value {forbidden:?}: {:?}",
+                    sec_card.body
+                );
+            }
+            let sec_reject_style = sec_card
+                .options
+                .iter()
+                .find(|o| o.id == "reject_always")
+                .and_then(|o| o.style.as_deref());
+            ensure!(
+                sec_reject_style == Some("danger"),
+                "reject_always must map to 'danger', got {sec_reject_style:?}"
+            );
+            let sec_action_id = sec_card.action_id.clone();
+            remote_call(
+                world,
+                "action.resolve",
+                json!({
+                    "action_id": sec_action_id,
+                    "decision": "approve",
+                    "option_id": "allow_once",
+                    "decision_label": "Allow once",
+                }),
+            )?;
+            world.wait_until(10_000, |w| {
+                let srv = w.server(REMOTE_HOST).unwrap();
+                let list = srv.call(
+                    "chat.messages.list",
+                    json!({ "thread_id": raw_perm_ux_tid, "limit": 20 }),
+                )?;
+                let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+                Ok(msgs
+                    .iter()
+                    .any(|m| m.id == raw_sec_aid && m.status == ChatMessageStatus::Completed))
+            })?;
+            oracle.check_step_invariants(world)?;
+        }
+
         world.heal_and_quiesce(15_000)?;
         oracle.check_quiescent_invariants(world)?;
         Ok(finalize_digest(world))

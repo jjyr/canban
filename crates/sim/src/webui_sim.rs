@@ -1745,7 +1745,12 @@ impl WebUiSimSession {
     pub fn type_composer(&mut self, text: &str) -> Result<()> {
         let input = self
             .mounted
-            .input_by_placeholder("Message or /command…")
+            .input_by_placeholder("Message, #Task, @agent, /command…")
+            .or_else(|| self.mounted.input_by_placeholder("Queue follow-up…"))
+            .or_else(|| {
+                self.mounted
+                    .input_by_placeholder("Message (queues offline)…")
+            })
             .or_else(|| self.mounted.input_by_placeholder("Reply as @"))
             .context("missing mounted WebUI chat composer input")?;
         self.text_input_seq = self.text_input_seq.wrapping_add(1);

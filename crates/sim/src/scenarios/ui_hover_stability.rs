@@ -695,6 +695,7 @@ struct Node {
     ellipsize: Option<nsh_core::EllipsizeMode>,
     overflow_hidden: bool,
     hidden: bool,
+    opacity_zero: bool,
     events: EventMask,
     states: u16,
     selected: bool,
@@ -794,6 +795,7 @@ impl Mounted {
                         let node = self.nodes.entry(id).or_default();
                         node.overflow_hidden = style.overflow_hidden;
                         node.hidden = style.hidden;
+                        node.opacity_zero = style.opacity == 0.0;
                     }
                     MountItem::Text { id, text, .. } => {
                         let node = self.nodes.entry(id).or_default();
@@ -963,6 +965,9 @@ pub(super) fn run(seed: u64) -> Result<u64> {
     }
     if let Err(error) = verify_shortcuts_and_new_task_modal(now_ms, &mut trace) {
         setup_errors.push(format!("Shortcuts & New Task modal: {error:#}"));
+    }
+    if let Err(error) = verify_desktop_chat_ux_and_theme_invariants(seed, now_ms, &mut trace) {
+        setup_errors.push(format!("Desktop Chat UX & Theme invariants: {error:#}"));
     }
     if let Err(error) = verify_merge_batch_conv_and_activity_202(now_ms, &mut trace) {
         setup_errors.push(format!("Merge batch conv & Activity #202: {error:#}"));
@@ -1504,16 +1509,14 @@ fn verify_chat_running_command_geometry(now_ms: u64, trace: &mut EventTrace) -> 
         btn_rect.3
     );
 
-    let phase_id = mounted
-        .nodes
-        .iter()
-        .find_map(|(&id, node)| (node.text == expected_streaming_phase).then_some(id))
-        .context("missing streaming phase footer text for 200-char running command")?;
-    let phase_rect = check_bounded(phase_id, "streaming phase footer text")?;
+    // Duplicated `Running <cmd>…` streaming footer is intentionally suppressed
+    // while a running tool group already displays the active command.
     ensure!(
-        phase_rect.3 <= 24.0,
-        "streaming phase footer text must stay single-line (phase_h={})",
-        phase_rect.3
+        !mounted
+            .nodes
+            .values()
+            .any(|node| node.text == expected_streaming_phase),
+        "duplicated streaming phase footer {expected_streaming_phase:?} must NOT render while running tool group is visible"
     );
 
     let short_tool_id = mounted
@@ -1539,7 +1542,6 @@ fn verify_chat_running_command_geometry(now_ms: u64, trace: &mut EventTrace) -> 
             "summary_text_w": text_rect.2,
             "count_right": count_rect.0 + count_rect.2,
             "chevron_right": chevron_rect.0 + chevron_rect.2,
-            "phase_right": phase_rect.0 + phase_rect.2,
             "short_tool_w": short_rect.2,
         })
         .to_string(),
@@ -2319,16 +2321,15 @@ fn verify_chat_composer_height_geometry(now_ms: u64, trace: &mut EventTrace) -> 
             .iter()
             .find_map(|(&id, n)| (n.label.as_deref() == Some("Message")).then_some(id))
             .context("missing Message editor node in Chats composer")?;
-        // Ancestor chain:
+        // Ancestor chain for two-zone floating desktop composer:
         // depth 0: Message sink
         // depth 1: Editor outer view (grow_height = rows * 20.0)
         // depth 2: MarkdownInput::render_embedded wrapper
-        // depth 3: composer editor flex_1 wrapper (py(5.) -> rows * 20.0 + 10.0)
-        // depth 4: composer inline flex_row (items_end, beside Attach/Send/Stop)
-        // depth 5: composer outer rounded card (border_1 + py_2 -> inline_row + 18.0)
-        let mut ancestors = Vec::with_capacity(6);
+        // depth 3: top editor zone (pt_2p5 + pb_1 -> rows * 20.0 + 14.0)
+        // depth 4: composer outer rounded card (border_1 + editor zone + bottom action toolbar -> rows * 20.0 + 50.0)
+        let mut ancestors = Vec::with_capacity(5);
         let mut cur = Some(msg_id);
-        for _ in 0..6 {
+        for _ in 0..5 {
             let cid = cur.context("composer ancestor chain shorter than expected")?;
             let frame = mounted.nodes[&cid]
                 .frame
@@ -2337,12 +2338,12 @@ fn verify_chat_composer_height_geometry(now_ms: u64, trace: &mut EventTrace) -> 
             cur = mounted.nodes[&cid].parent;
         }
         let editor_frame = ancestors[1].1;
-        let inline_row_frame = ancestors[4].1;
-        let card_frame = ancestors[5].1;
+        let editor_zone_frame = ancestors[3].1;
+        let card_frame = ancestors[4].1;
 
         let expected_editor_h = (rows as f32) * 20.0;
-        let expected_inline_h = expected_editor_h + 10.0;
-        let expected_card_h = expected_inline_h + 18.0;
+        let expected_editor_zone_h = expected_editor_h + 14.0;
+        let expected_card_h = expected_editor_h + 50.0;
 
         ensure!(
             (editor_frame.size.height.0 - expected_editor_h).abs() < 0.5,
@@ -2350,39 +2351,44 @@ fn verify_chat_composer_height_geometry(now_ms: u64, trace: &mut EventTrace) -> 
             editor_frame.size.height.0
         );
         ensure!(
-            (inline_row_frame.size.height.0 - expected_inline_h).abs() < 0.5,
-            "step {idx} (draft={draft:?}): inline row height {} != expected {expected_inline_h}",
-            inline_row_frame.size.height.0
+            (editor_zone_frame.size.height.0 - expected_editor_zone_h).abs() < 0.5,
+            "step {idx} (draft={draft:?}): editor zone height {} != expected {expected_editor_zone_h}",
+            editor_zone_frame.size.height.0
         );
         ensure!(
             (card_frame.size.height.0 - expected_card_h).abs() < 0.5,
-            "step {idx} (draft={draft:?}): composer card height {} != expected {expected_card_h} (must not reserve an extra blank row underneath)",
+            "step {idx} (draft={draft:?}): composer card height {} != expected {expected_card_h} (two-zone floating composer: editor + bottom action bar)",
             card_frame.size.height.0
         );
 
         let send_label = canban_ui::components::composer::send_tooltip(false);
-        let action_btn_frame = mounted
+        let action_btn_id = mounted
             .nodes
-            .values()
-            .find_map(|n| {
+            .iter()
+            .find_map(|(&id, n)| {
                 (n.label.as_deref() == Some(send_label.as_str())
                     || n.label.as_deref() == Some(canban_ui::components::composer::STOP_TOOLTIP))
-                .then_some(n.frame)
-                .flatten()
+                .then_some(id)
             })
             .context("missing Send/Stop action button in Chats composer")?;
+        let action_btn_rect = mounted
+            .abs_rect(action_btn_id)
+            .context("missing absolute rect for Send/Stop action button")?;
+        let editor_abs_rect = mounted
+            .abs_rect(ancestors[1].0)
+            .context("missing absolute rect for composer editor")?;
         ensure!(
-            action_btn_frame.origin.y < editor_frame.origin.y + editor_frame.size.height,
-            "step {idx} (draft={draft:?}): Send/Stop button top ({}) must stay inline beside the editor (bottom {}), not stacked in a blank row below it",
-            action_btn_frame.origin.y.0,
-            (editor_frame.origin.y + editor_frame.size.height).0,
+            action_btn_rect.1 >= editor_abs_rect.1 + editor_abs_rect.3,
+            "step {idx} (draft={draft:?}): Send/Stop button top ({}) must sit in the bottom action toolbar below the editor (bottom {})",
+            action_btn_rect.1,
+            editor_abs_rect.1 + editor_abs_rect.3,
         );
 
         step_metrics.push(json!({
             "step": idx,
             "rows": rows,
             "editor_h": editor_frame.size.height.0,
-            "inline_h": inline_row_frame.size.height.0,
+            "editor_zone_h": editor_zone_frame.size.height.0,
             "card_h": card_frame.size.height.0,
         }));
     }
@@ -6735,5 +6741,625 @@ fn verify_sidebar_new_project_flow(now_ms: u64, trace: &mut EventTrace) -> Resul
         .to_string(),
     );
     record_coverage_hit(SIDEBAR_NEW_PROJECT_COVERAGE);
+    Ok(())
+}
+
+fn wcag_relative_luminance(rgb: u32) -> f64 {
+    let channel = |shift: u32| -> f64 {
+        let s = ((rgb >> shift) & 0xff) as f64 / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+
+fn wcag_contrast_ratio(a: u32, b: u32) -> f64 {
+    let la = wcag_relative_luminance(a);
+    let lb = wcag_relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+const DESKTOP_CHAT_UX_STEP_ACT: &str = "__desktop_chat_ux_step_act";
+
+type DesktopUiAct = Box<dyn FnOnce(Ui) + Send>;
+
+#[derive(Clone, Default)]
+struct DesktopChatUxDriver {
+    sent_rpcs: Arc<Mutex<Vec<(&'static str, Value)>>>,
+    messages: Arc<Mutex<Vec<ChatMessage>>>,
+    next_act: Arc<Mutex<Option<DesktopUiAct>>>,
+}
+
+impl PartialEq for DesktopChatUxDriver {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.sent_rpcs, &other.sent_rpcs)
+    }
+}
+
+impl Local for DesktopChatUxDriver {}
+
+impl JsValue for DesktopChatUxDriver {
+    fn ts_type(_: &mut TsTypes) -> String {
+        "never".into()
+    }
+    fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
+        Err(PropError("Rust-only simulation harness".into()))
+    }
+    fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
+        Err(PropError("Rust-only simulation harness".into()))
+    }
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct DesktopChatUxProps {
+    #[prop(default)]
+    seed: Prop<u64>,
+    #[prop(default)]
+    now_ms: Prop<u64>,
+    #[prop(default)]
+    driver: Prop<DesktopChatUxDriver>,
+}
+
+#[component]
+fn DesktopChatUxProbe(props: DesktopChatUxProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let seed = props.seed.get_untracked();
+    let now_ms = props.now_ms.get_untracked();
+    let driver = props.driver.get_untracked();
+    let ui = Ui::with_clock(move || now_ms);
+    let rpcs = driver.sent_rpcs.clone();
+    let msgs_for_rpc = driver.messages.clone();
+    ui.set_rpc_dispatcher(
+        canban_types::deterministic_id_gen(seed ^ 0x471e),
+        move |method, params, _project| {
+            rpcs.lock().unwrap().push((method, params));
+            let resp = if method == "chat.messages.list" {
+                let list = msgs_for_rpc.lock().unwrap().clone();
+                json!({ "messages": list, "has_more": false })
+            } else {
+                json!({ "ok": true })
+            };
+            async move { Ok(resp) }
+        },
+    );
+    ui.page.set("chats".into());
+    ui.project.set(PROJECT.into());
+    ui.onboarded.set(true);
+    ui.snapshot_ready.set(true);
+    ui.hosts.set(vec![host("local", "Desktop", now_ms)]);
+    ui.snapshot.set(snapshot(now_ms));
+    ui.chats.selected_thread.set(MAIN_THREAD_ID.into());
+
+    let act_queue = driver.next_act.clone();
+    view()
+        .w(px(900.))
+        .h(px(900.))
+        .child(
+            view()
+                .absolute()
+                .label(DESKTOP_CHAT_UX_STEP_ACT)
+                .on_press(move |_: &()| {
+                    if let Some(f) = act_queue.lock().unwrap().take() {
+                        f(ui);
+                    }
+                }),
+        )
+        .child(chats::screen(ui))
+}
+
+fn verify_desktop_chat_ux_and_theme_invariants(
+    seed: u64,
+    now_ms: u64,
+    trace: &mut EventTrace,
+) -> Result<()> {
+    // 1. Theme & Visual Craft WCAG AA contrast invariants across ALL built-in themes.
+    for theme in canban_themes::THEMES {
+        let code_bg = theme.code_bg();
+        for slot in 2..=5 {
+            let fg = theme.syntax_color(slot);
+            let ratio = wcag_contrast_ratio(fg, code_bg);
+            ensure!(
+                ratio >= 4.5,
+                "theme {:?} syntax_color({slot}) (#{fg:06x}) vs code_bg (#{code_bg:06x}) has WCAG contrast {ratio:.2} < 4.5",
+                theme.id
+            );
+        }
+    }
+    let paper = canban_themes::resolve("paper");
+    ensure!(paper.id == "paper", "expected Paper Light theme id 'paper'");
+    let paper_chrome = paper.chrome();
+    let paper_muted_vs_bg = wcag_contrast_ratio(paper_chrome[4], paper_chrome[0]);
+    let paper_muted_vs_inset = wcag_contrast_ratio(paper_chrome[4], paper_chrome[2]);
+    ensure!(
+        paper_muted_vs_bg >= 4.5 && paper_muted_vs_inset >= 4.5,
+        "Paper Light MUTED contrast must be >= 4.5 against BACKGROUND ({paper_muted_vs_bg:.2}) and INSET ({paper_muted_vs_inset:.2})"
+    );
+
+    let mut web_prefs = canban_ui::web_engine::WebPreferences::default();
+    web_prefs.device.theme = "paper".to_owned();
+    let light_payload = web_prefs.theme_sync_payload();
+    ensure!(
+        light_payload["dark"] == json!(false)
+            && light_payload["surface"]
+                .as_str()
+                .is_some_and(|s| s.starts_with('#'))
+            && light_payload["text"]
+                .as_str()
+                .is_some_and(|s| s.starts_with('#'))
+            && light_payload["accent"]
+                .as_str()
+                .is_some_and(|s| s.starts_with('#')),
+        "WebPreferences::theme_sync_payload() for Paper Light must emit dark=false + surface/text/accent, got {light_payload}"
+    );
+    web_prefs.device.theme = canban_themes::DEFAULT.to_owned();
+    let dark_payload = web_prefs.theme_sync_payload();
+    ensure!(
+        dark_payload["dark"] == json!(true)
+            && dark_payload["surface"]
+                .as_str()
+                .is_some_and(|s| s.starts_with('#'))
+            && dark_payload["text"]
+                .as_str()
+                .is_some_and(|s| s.starts_with('#'))
+            && dark_payload["accent"]
+                .as_str()
+                .is_some_and(|s| s.starts_with('#')),
+        "WebPreferences::theme_sync_payload() for Canban Dark must emit dark=true + surface/text/accent, got {dark_payload}"
+    );
+
+    // 2. Desktop mounted-UI 4-Tier Steer/Stop/Interrupted/Failed + ActionCard terminal states + system briefs.
+    let driver = DesktopChatUxDriver::default();
+    let driver_prop = driver.clone();
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(900.), px(900.)));
+    core.set_components(nsh_base::registry());
+    core.set_tree_order_tracking(true);
+    core.mount_root(&Root::new::<DesktopChatUxProbe>(move || {
+        DesktopChatUxProps {
+            seed: seed.into(),
+            now_ms: now_ms.into(),
+            driver: driver_prop.clone().into(),
+        }
+    }));
+    let mut mounted = Mounted::default();
+    mounted
+        .pump(&mut core, &clock)
+        .context("initial mount of DesktopChatUxProbe")?;
+
+    let act_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, n)| (n.label.as_deref() == Some(DESKTOP_CHAT_UX_STEP_ACT)).then_some(id))
+        .context("missing DesktopChatUxProbe step act node")?;
+
+    let apply_ui = |core: &mut Core<ApproxTextEngine>,
+                    mounted: &mut Mounted,
+                    f: Box<dyn FnOnce(Ui) + Send>|
+     -> Result<()> {
+        driver.next_act.lock().unwrap().replace(f);
+        ensure!(
+            core.component_event(act_id, EventKind::Press, &EventPayload::None),
+            "DesktopChatUxProbe act node rejected press"
+        );
+        mounted.pump(core, &clock)?;
+        Ok(())
+    };
+
+    let is_visible_text_node = |mounted: &Mounted, id: NodeId| -> bool {
+        let mut cur = Some(id);
+        while let Some(nid) = cur {
+            if let Some(n) = mounted.nodes.get(&nid) {
+                if n.hidden || n.opacity_zero {
+                    return false;
+                }
+                cur = n.parent;
+            } else {
+                break;
+            }
+        }
+        true
+    };
+    let count_visible_text = |mounted: &Mounted, needle: &str| -> usize {
+        mounted
+            .nodes
+            .iter()
+            .filter(|&(&id, n)| n.text.trim() == needle && is_visible_text_node(mounted, id))
+            .count()
+    };
+    let has_any_text = |mounted: &Mounted, needle: &str| -> bool {
+        mounted.nodes.values().any(|n| n.text.trim() == needle)
+    };
+    let find_button_by_text = |mounted: &Mounted, needle: &str| -> Option<NodeId> {
+        for (&id, n) in &mounted.nodes {
+            if n.text.trim() == needle && is_visible_text_node(mounted, id) {
+                let mut cur = Some(id);
+                while let Some(cid) = cur {
+                    if mounted
+                        .nodes
+                        .get(&cid)
+                        .is_some_and(|node| node.events.contains(EventKind::Press))
+                    {
+                        return Some(cid);
+                    }
+                    cur = mounted.nodes.get(&cid).and_then(|node| node.parent);
+                }
+            }
+        }
+        None
+    };
+
+    let make_msg = |seq: u64,
+                    sender: &str,
+                    sender_kind: ChatSenderKind,
+                    status: ChatMessageStatus,
+                    parts: Vec<ChatContentPart>|
+     -> ChatMessage {
+        ChatMessage {
+            id: format!("ux-msg-{seq}"),
+            thread_id: MAIN_THREAD_ID.to_owned(),
+            sequence: seq,
+            client_request_key: None,
+            sender_kind,
+            sender_id: sender.to_owned(),
+            profile_id: None,
+            external_sender: None,
+            parts,
+            status,
+            created_at: now_ms - (20 - seq) * 1_000,
+            updated_at: now_ms - (20 - seq) * 1_000,
+        }
+    };
+    let make_action_card = |id: &str, title: &str, status: &str| -> ChatContentPart {
+        ChatContentPart::ActionCard(canban_bots::ActionCard {
+            action_id: id.to_owned(),
+            kind: "permission".to_owned(),
+            title: title.to_owned(),
+            body: String::new(),
+            status: status.to_owned(),
+            options: Vec::new(),
+            resource_ref: None,
+            payload: json!({}),
+        })
+    };
+
+    // Step A: Case 1 (empty steered Interrupted omitted) + Case 2 (partial steered Interrupted -> Stopped only)
+    //         + ActionCard terminal states + collapsible schedule:/merge_batch: briefs + Case 3a (tail partial Interrupted -> Stopped + Continue).
+    let step_a_msgs = vec![
+        make_msg(
+            1,
+            "user",
+            ChatSenderKind::User,
+            ChatMessageStatus::Completed,
+            vec![ChatContentPart::Text {
+                text: "Initial prompt".to_owned(),
+            }],
+        ),
+        // Case 1: Superseded Interrupted with whitespace-only output -> MUST be omitted completely.
+        make_msg(
+            2,
+            "main",
+            ChatSenderKind::Bot,
+            ChatMessageStatus::Interrupted,
+            vec![ChatContentPart::Text {
+                text: "   \n\t  ".to_owned(),
+            }],
+        ),
+        make_msg(
+            3,
+            "user",
+            ChatSenderKind::User,
+            ChatMessageStatus::Completed,
+            vec![ChatContentPart::Text {
+                text: "Steer during empty thinking".to_owned(),
+            }],
+        ),
+        // Case 2: Superseded Interrupted with partial output -> partial content + quiet "Stopped", ZERO Retry/Continue.
+        make_msg(
+            4,
+            "main",
+            ChatSenderKind::Bot,
+            ChatMessageStatus::Interrupted,
+            vec![ChatContentPart::Text {
+                text: "Desktop partial before steer".to_owned(),
+            }],
+        ),
+        make_msg(
+            5,
+            "user",
+            ChatSenderKind::User,
+            ChatMessageStatus::Completed,
+            vec![ChatContentPart::Text {
+                text: "Steer after partial output".to_owned(),
+            }],
+        ),
+        // ActionCard terminal states: Approved, Denied, Superseded, Expired (ZERO "Resolved").
+        make_msg(
+            6,
+            "main",
+            ChatSenderKind::Bot,
+            ChatMessageStatus::Completed,
+            vec![
+                make_action_card("act-approved", "Run build", "approved"),
+                make_action_card("act-denied", "Delete prod", "denied"),
+                make_action_card("act-superseded", "Old check", "superseded"),
+                make_action_card("act-expired", "Timed out", "expired"),
+            ],
+        ),
+        // Collapsible schedule: and merge_batch: system briefs.
+        make_msg(
+            7,
+            "schedule:daily-audit",
+            ChatSenderKind::System,
+            ChatMessageStatus::Completed,
+            vec![ChatContentPart::Text {
+                text: "Daily audit summary\nRAW_SCHEDULE_BODY_HIDDEN_BY_DEFAULT".to_owned(),
+            }],
+        ),
+        make_msg(
+            8,
+            "merge_batch:mb-42",
+            ChatSenderKind::System,
+            ChatMessageStatus::Completed,
+            vec![ChatContentPart::Text {
+                text: "Merge batch #42\nRAW_MERGE_BATCH_BODY_HIDDEN_BY_DEFAULT".to_owned(),
+            }],
+        ),
+        // Case 3a: Tail Interrupted with partial content -> "Stopped" + "Continue", NO "Retry".
+        make_msg(
+            9,
+            "main",
+            ChatSenderKind::Bot,
+            ChatMessageStatus::Interrupted,
+            vec![ChatContentPart::Text {
+                text: "Desktop tail partial output".to_owned(),
+            }],
+        ),
+    ];
+    *driver.messages.lock().unwrap() = step_a_msgs.clone();
+    apply_ui(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui| {
+            ui.chats.draft.set("Keep desktop draft safe".to_owned());
+            ui.chats.threads.update(|map| {
+                map.insert(
+                    MAIN_THREAD_ID.to_owned(),
+                    chats::state::ThreadMessagesState {
+                        messages: step_a_msgs,
+                        loading: false,
+                        initialized: true,
+                        highwater_sequence: 9,
+                        error: String::new(),
+                    },
+                );
+            });
+        }),
+    )?;
+
+    ensure!(
+        !has_any_text(&mounted, "Interrupted"),
+        "Desktop MUST NEVER render legacy 'Interrupted' badge"
+    );
+    // Exactly 2 "Stopped" badges (Case 2 + Case 3a; Case 1 ghost row is omitted!).
+    let visible_texts: Vec<&str> = mounted
+        .nodes
+        .iter()
+        .filter(|&(&id, n)| !n.text.trim().is_empty() && is_visible_text_node(&mounted, id))
+        .map(|(_, n)| n.text.trim())
+        .collect();
+    ensure!(
+        count_visible_text(&mounted, "Stopped") == 2,
+        "Desktop Case 1+2+3a must render exactly 2 'Stopped' badges (Case 1 ghost omitted), got {} (visible_texts={visible_texts:?})",
+        count_visible_text(&mounted, "Stopped")
+    );
+    ensure!(
+        has_any_text(&mounted, "Desktop partial before steer")
+            && has_any_text(&mounted, "Desktop tail partial output"),
+        "Desktop Case 2 & 3a partial assistant text must be preserved"
+    );
+    ensure!(
+        count_visible_text(&mounted, "Continue") == 1 && count_visible_text(&mounted, "Retry") == 0,
+        "Desktop Case 3a must render exactly 1 visible 'Continue' and 0 'Retry' (continue={}, retry={})",
+        count_visible_text(&mounted, "Continue"),
+        count_visible_text(&mounted, "Retry")
+    );
+    for terminal_label in ["Approved", "Denied", "Superseded", "Expired"] {
+        ensure!(
+            count_visible_text(&mounted, terminal_label) >= 1,
+            "Desktop ActionCard missing accurate terminal state label {terminal_label:?}"
+        );
+    }
+    ensure!(
+        !has_any_text(&mounted, "Resolved"),
+        "Desktop ActionCard must NOT render generic 'Resolved' label for approved/denied/superseded/expired"
+    );
+    ensure!(
+        !has_any_text(&mounted, "RAW_SCHEDULE_BODY_HIDDEN_BY_DEFAULT")
+            && !has_any_text(&mounted, "RAW_MERGE_BATCH_BODY_HIDDEN_BY_DEFAULT"),
+        "Desktop schedule:/merge_batch: system briefs must render collapsed by default"
+    );
+
+    // Click "Continue" -> verify "Continue." dispatched without clobbering composer draft!
+    let continue_btn = find_button_by_text(&mounted, "Continue")
+        .context("missing clickable Desktop 'Continue' button")?;
+    driver.sent_rpcs.lock().unwrap().clear();
+    ensure!(
+        core.component_event(continue_btn, EventKind::Press, &EventPayload::None),
+        "Desktop 'Continue' button rejected press"
+    );
+    mounted.pump(&mut core, &clock)?;
+    let sent_continue = driver.sent_rpcs.lock().unwrap().iter().any(|(m, p)| {
+        *m == "chat.send" && p.get("text").and_then(Value::as_str) == Some("Continue.")
+    });
+    ensure!(
+        sent_continue,
+        "Clicking Desktop 'Continue' must dispatch chat.send with text='Continue.', got {:?}",
+        driver.sent_rpcs.lock().unwrap()
+    );
+    let draft_preserved = Arc::new(Mutex::new(String::new()));
+    let draft_out = draft_preserved.clone();
+    apply_ui(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui| {
+            *draft_out.lock().unwrap() = ui.chats.draft.get_untracked();
+        }),
+    )?;
+    ensure!(
+        *draft_preserved.lock().unwrap() == "Keep desktop draft safe",
+        "Clicking Desktop 'Continue' must NOT clobber composer draft, got {:?}",
+        *draft_preserved.lock().unwrap()
+    );
+
+    // Step B: Case 3b (tail Interrupted with ZERO content -> Stopped + Retry) -> then superseded by External turn.
+    let step_b_msgs = vec![
+        make_msg(
+            1,
+            "user",
+            ChatSenderKind::User,
+            ChatMessageStatus::Completed,
+            vec![ChatContentPart::Text {
+                text: "Run diagnostic".to_owned(),
+            }],
+        ),
+        make_msg(
+            2,
+            "main",
+            ChatSenderKind::Bot,
+            ChatMessageStatus::Interrupted,
+            Vec::new(),
+        ),
+    ];
+    apply_ui(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui| {
+            ui.chats.threads.update(|map| {
+                if let Some(t) = map.get_mut(MAIN_THREAD_ID) {
+                    t.messages = step_b_msgs;
+                    t.highwater_sequence = 2;
+                }
+            });
+        }),
+    )?;
+    ensure!(
+        count_visible_text(&mounted, "Stopped") == 1
+            && count_visible_text(&mounted, "Retry") == 1
+            && count_visible_text(&mounted, "Continue") == 0,
+        "Desktop Case 3b (empty tail Interrupted) must show Stopped + Retry (no Continue)"
+    );
+
+    // Append External turn -> ghost empty Interrupted row omitted & Retry disappears!
+    let ext_msg = make_msg(
+        3,
+        "telegram:alice",
+        ChatSenderKind::External,
+        ChatMessageStatus::Completed,
+        vec![ChatContentPart::Text {
+            text: "Follow up from Telegram".to_owned(),
+        }],
+    );
+    apply_ui(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui| {
+            ui.chats.threads.update(|map| {
+                if let Some(t) = map.get_mut(MAIN_THREAD_ID) {
+                    t.messages.push(ext_msg);
+                    t.highwater_sequence = 3;
+                }
+            });
+        }),
+    )?;
+    ensure!(
+        count_visible_text(&mounted, "Stopped") == 0
+            && count_visible_text(&mounted, "Retry") == 0
+            && count_visible_text(&mounted, "Continue") == 0,
+        "Desktop External follow-up turn must supersede empty Interrupted row and remove Retry/Continue"
+    );
+
+    // Step C: Case 4 (Failed tail -> pinned Retry visible; once superseded by User turn -> Retry hidden/hover-only).
+    let step_c_msgs = vec![
+        make_msg(
+            1,
+            "user",
+            ChatSenderKind::User,
+            ChatMessageStatus::Completed,
+            vec![ChatContentPart::Text {
+                text: "Trigger failing turn".to_owned(),
+            }],
+        ),
+        make_msg(
+            2,
+            "main",
+            ChatSenderKind::Bot,
+            ChatMessageStatus::Failed,
+            vec![ChatContentPart::Text {
+                text: "Upstream 502 error".to_owned(),
+            }],
+        ),
+    ];
+    apply_ui(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui| {
+            ui.chats.threads.update(|map| {
+                if let Some(t) = map.get_mut(MAIN_THREAD_ID) {
+                    t.messages = step_c_msgs;
+                    t.highwater_sequence = 2;
+                }
+            });
+        }),
+    )?;
+    ensure!(
+        count_visible_text(&mounted, "Failed") == 1 && count_visible_text(&mounted, "Retry") == 1,
+        "Desktop Case 4 tail Failed turn must render 'Failed' + pinned visible 'Retry'"
+    );
+    let follow_user = make_msg(
+        3,
+        "user",
+        ChatSenderKind::User,
+        ChatMessageStatus::Completed,
+        vec![ChatContentPart::Text {
+            text: "Trying again myself".to_owned(),
+        }],
+    );
+    apply_ui(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui| {
+            ui.chats.threads.update(|map| {
+                if let Some(t) = map.get_mut(MAIN_THREAD_ID) {
+                    t.messages.push(follow_user);
+                    t.highwater_sequence = 3;
+                }
+            });
+        }),
+    )?;
+    ensure!(
+        count_visible_text(&mounted, "Failed") == 1 && count_visible_text(&mounted, "Retry") == 0,
+        "Desktop Case 4 superseded Failed turn must unpin 'Retry' (hover-only, opacity=0 when not hovered)"
+    );
+
+    trace.record_actor(
+        108,
+        now_ms,
+        "DesktopUI",
+        "chat_ux_4tier_and_themes_verified",
+        json!({
+            "themes_checked": canban_themes::THEMES.len(),
+            "paper_muted_vs_bg": paper_muted_vs_bg,
+            "paper_muted_vs_inset": paper_muted_vs_inset,
+            "four_tier_cases": ["case1_omit", "case2_partial_stopped", "case3a_continue_preserves_draft", "case3b_external_supersede", "case4_failed_unpin"],
+            "action_card_terminal_states": ["Approved", "Denied", "Superseded", "Expired"],
+            "collapsible_briefs": ["schedule:", "merge_batch:"],
+        })
+        .to_string(),
+    );
     Ok(())
 }

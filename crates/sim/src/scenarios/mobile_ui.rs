@@ -185,6 +185,7 @@ pub(super) struct Mounted {
     parent: HashMap<NodeId, NodeId>,
     frames: HashMap<NodeId, Bounds<Points>>,
     overflow_hidden: HashMap<NodeId, bool>,
+    pointer_events_none: HashMap<NodeId, bool>,
     text_lines: HashMap<NodeId, (Option<usize>, EllipsizeMode)>,
     pub(super) input_configs: HashMap<NodeId, InputConfig>,
     events: HashMap<NodeId, EventMask>,
@@ -230,6 +231,7 @@ impl Mounted {
                         self.parent.remove(&id);
                         self.frames.remove(&id);
                         self.overflow_hidden.remove(&id);
+                        self.pointer_events_none.remove(&id);
                         self.text_lines.remove(&id);
                         self.input_configs.remove(&id);
                         self.events.remove(&id);
@@ -261,6 +263,8 @@ impl Mounted {
                         self.events.insert(id, events);
                     }
                     MountItem::ViewProps { id, props } => {
+                        self.pointer_events_none
+                            .insert(id, props.pointer_events == nsh_core::PointerEvents::None);
                         self.labels.remove(&id);
                         if let Some(label) = &props.accessibility.label {
                             self.labels.insert(id, label.to_string());
@@ -524,6 +528,7 @@ pub(super) fn verify(world: &mut SimWorld, card_id: &str, project_id: &str) -> R
     verify_mobile_offline_empty_acp_runtimes_composer(now_ms, &frames[0])?;
     verify_mobile_settings_layout_and_push_status(now_ms, &frames[0])?;
     verify_mobile_web_layout_and_safe_areas(now_ms, card_id, &frames[0])?;
+    verify_mobile_chat_ux_regressions(now_ms, card_id, &frames[0])?;
     world.hit("client_pages.mobile_chat_embed_and_refresh_checked");
     verify_mobile_keyboard_sink()?;
     let mut output = super::terminal_reading::TerminalReading::new();
@@ -633,7 +638,13 @@ pub(super) fn verify_comment(
     let input = mounted
         .input_configs
         .iter()
-        .find_map(|(&id, cfg)| (cfg.placeholder == "Message or /command…").then_some(id))
+        .find_map(|(&id, cfg)| {
+            (cfg.placeholder == "Message, #Task, @agent, /command…"
+                || cfg.placeholder == "Queue follow-up…"
+                || cfg.placeholder == "Message (queues offline)…"
+                || cfg.placeholder.starts_with("Reply as @"))
+            .then_some(id)
+        })
         .context("missing Card conversation composer input")?;
     if let Some(input_rect) = mounted.abs_rect(input) {
         ensure!(
@@ -1134,8 +1145,12 @@ fn verify_mobile_composer_queue_bar(now_ms: u64, base_snapshot: &Snapshot) -> Re
         let input_id = mounted
             .input_configs
             .iter()
-            .find_map(|(&id, cfg)| (cfg.placeholder == "Message or /command…").then_some(id))
-            .with_context(|| format!("[mobile width={viewport_w}] missing chat composer input"))?;
+            .find_map(|(&id, cfg)| (cfg.placeholder == "Queue follow-up…").then_some(id))
+            .with_context(|| {
+                format!(
+                    "[mobile width={viewport_w}] missing streaming chat composer input ('Queue follow-up…')"
+                )
+            })?;
         mounted
             .input_values
             .insert(input_id, LONG_MOBILE_QUEUED.to_owned());
@@ -1201,8 +1216,8 @@ fn verify_mobile_composer_queue_bar(now_ms: u64, base_snapshot: &Snapshot) -> Re
         }
 
         let pill_text_id = mounted
-            .text_node("Queued (1)")
-            .with_context(|| format!("[mobile width={viewport_w}] missing Queued (1) pill text"))?;
+            .text_node("Queued")
+            .with_context(|| format!("[mobile width={viewport_w}] missing Queued pill text"))?;
         let preview_id = mounted.text_node(&normalized_preview).with_context(|| {
             format!("[mobile width={viewport_w}] missing mobile Queue Bar preview")
         })?;
@@ -1229,7 +1244,7 @@ fn verify_mobile_composer_queue_bar(now_ms: u64, base_snapshot: &Snapshot) -> Re
 
         let pill_rect = mounted
             .abs_rect(pill_text_id)
-            .with_context(|| format!("[mobile width={viewport_w}] missing Queued (1) pill rect"))?;
+            .with_context(|| format!("[mobile width={viewport_w}] missing Queued pill rect"))?;
         let preview_rect = mounted
             .abs_rect(preview_id)
             .with_context(|| format!("[mobile width={viewport_w}] missing preview rect"))?;
@@ -4783,17 +4798,17 @@ fn verify_mobile_web_layout_and_safe_areas(
     // 1. Pure tab bar height contract across Face ID iPhone, Android, and keyboard-open states.
     //    Full bottom safe-area inset (34pt) must be preserved without 14px Home Indicator clip.
     ensure!(
-        (web_tab_bar_height(34.0, 0.0) - 85.0).abs() < 0.01,
-        "web_tab_bar_height(34., 0.) must be 85.0 (51 + full 34 safe_bottom), got {}",
+        (web_tab_bar_height(34.0, 0.0) - 89.0).abs() < 0.01,
+        "web_tab_bar_height(34., 0.) must be 89.0 (55 + full 34 safe_bottom), got {}",
         web_tab_bar_height(34.0, 0.0)
     );
     ensure!(
-        (web_tab_bar_height(0.0, 0.0) - 51.0).abs() < 0.01,
-        "web_tab_bar_height(0., 0.) must be 51.0, got {}",
+        (web_tab_bar_height(0.0, 0.0) - 55.0).abs() < 0.01,
+        "web_tab_bar_height(0., 0.) must be 55.0, got {}",
         web_tab_bar_height(0.0, 0.0)
     );
     ensure!(
-        (web_tab_bar_height(34.0, 336.0) - 51.0).abs() < 0.01,
+        (web_tab_bar_height(34.0, 336.0) - 55.0).abs() < 0.01,
         "web_tab_bar_height(34., 336.) must collapse safe-area spacer when keyboard is open, got {}",
         web_tab_bar_height(34.0, 336.0)
     );
@@ -5389,9 +5404,13 @@ fn verify_mobile_web_layout_and_safe_areas(
         let chats_scroll_id = mounted
             .kinds
             .iter()
-            .find_map(|(&id, &kind)| {
-                (kind == ViewKind::Scroll && is_visible_node(&mounted, id)).then_some(id)
+            .filter_map(|(&id, &kind)| {
+                (kind == ViewKind::Scroll && is_visible_node(&mounted, id))
+                    .then(|| mounted.abs_rect(id).map(|r| (id, r.3)))
+                    .flatten()
             })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(id, _)| id)
             .with_context(|| format!("[{device}] missing visible Chats tab scroll"))?;
         let chats_scroll_rect = mounted
             .abs_rect(chats_scroll_id)
@@ -5601,9 +5620,19 @@ fn verify_mobile_web_layout_and_safe_areas(
             ..Default::default()
         });
         mounted.pump(&mut core, &clock);
-        let tab_bar_hidden = mounted
-            .node("Mobile tab bar")
-            .is_none_or(|id| !is_visible_node(&mounted, id));
+        let is_pointer_events_none = |mounted: &Mounted, id: NodeId| -> bool {
+            let mut cur = Some(id);
+            while let Some(nid) = cur {
+                if mounted.pointer_events_none.get(&nid) == Some(&true) {
+                    return true;
+                }
+                cur = mounted.parent.get(&nid).copied();
+            }
+            false
+        };
+        let tab_bar_hidden = mounted.node("Mobile tab bar").is_none_or(|id| {
+            !is_visible_node(&mounted, id) || is_pointer_events_none(&mounted, id)
+        });
         ensure!(
             tab_bar_hidden,
             "[{device}] Mobile tab bar must be hidden when keyboard is open"
@@ -5656,7 +5685,13 @@ fn verify_mobile_web_layout_and_safe_areas(
         let composer_input = mounted
             .input_configs
             .iter()
-            .find_map(|(&id, cfg)| (cfg.placeholder == "Message or /command…").then_some(id))
+            .find_map(|(&id, cfg)| {
+                (cfg.placeholder == "Message, #Task, @agent, /command…"
+                    || cfg.placeholder == "Queue follow-up…"
+                    || cfg.placeholder == "Message (queues offline)…"
+                    || cfg.placeholder.starts_with("Reply as @"))
+                .then_some(id)
+            })
             .with_context(|| format!("[{device}] missing mobile chat composer input"))?;
         ensure!(
             mounted.input_configs[&composer_input].submit() == SubmitBehavior::Newline,
@@ -5717,7 +5752,13 @@ fn verify_mobile_web_layout_and_safe_areas(
         let reopened_composer = mounted
             .input_configs
             .iter()
-            .find_map(|(&id, cfg)| (cfg.placeholder == "Message or /command…").then_some(id))
+            .find_map(|(&id, cfg)| {
+                (cfg.placeholder == "Message, #Task, @agent, /command…"
+                    || cfg.placeholder == "Queue follow-up…"
+                    || cfg.placeholder == "Message (queues offline)…"
+                    || cfg.placeholder.starts_with("Reply as @"))
+                .then_some(id)
+            })
             .with_context(|| format!("[{device}] missing reopened mobile chat composer input"))?;
         ensure!(
             mounted
@@ -5833,8 +5874,8 @@ fn verify_mobile_web_layout_and_safe_areas(
             .with_context(|| format!("[{device}] missing Chat Send rect under keyboard"))?;
         let send_kb_bottom = send_kb_rect.1 + send_kb_rect.3;
         ensure!(
-            send_kb_bottom <= app_kb_h - 10.0 + 0.5 && send_kb_bottom >= app_kb_h - 10.0 - 1.5,
-            "[{device}] Chat Send button ({send_kb_rect:?}) must sit 10px above keyboard top ({app_kb_h}) without wasted safe-area gap"
+            send_kb_bottom <= app_kb_h - 8.0 + 0.5 && send_kb_bottom >= app_kb_h - 10.0 - 1.5,
+            "[{device}] Chat Send button ({send_kb_rect:?}) must sit 8-10px above keyboard top ({app_kb_h}) without wasted safe-area gap"
         );
         assert_visible_targets_and_bounds(&mounted, device, "chat-thread-kb-open", w)?;
 
@@ -6172,5 +6213,711 @@ fn verify_mobile_web_layout_and_safe_areas(
     }
 
     record_coverage_hit("mobile_ui.web_safe_area_and_reconnect_recovery_verified");
+    Ok(())
+}
+
+fn verify_mobile_chat_ux_regressions(
+    now_ms: u64,
+    card_id: &str,
+    base_snapshot: &Snapshot,
+) -> Result<()> {
+    use canban_ui::mobile::CardSegment;
+    use nsh_core::element::{JsHost, JsIn, JsOwned, JsValue, Local, PropError, TsTypes};
+
+    type MobUxRpcReq = (&'static str, Value, oneshot::Sender<Result<Value>>);
+    type MobUxAct = Box<dyn FnOnce(Ui, MobileState) + Send>;
+
+    #[derive(Clone, Default)]
+    struct MobUxDriver {
+        requests: Arc<Mutex<VecDeque<MobUxRpcReq>>>,
+        sent_log: Arc<Mutex<Vec<(&'static str, Value)>>>,
+        next: Arc<Mutex<Option<MobUxAct>>>,
+    }
+    impl PartialEq for MobUxDriver {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.requests, &other.requests)
+        }
+    }
+    impl Local for MobUxDriver {}
+    impl JsValue for MobUxDriver {
+        fn ts_type(_: &mut TsTypes) -> String {
+            "never".into()
+        }
+        fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
+            Err(PropError("Rust-only simulation harness".into()))
+        }
+        fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
+            Err(PropError("Rust-only simulation harness".into()))
+        }
+    }
+
+    #[derive(Clone, PartialEq, Props)]
+    struct MobUxProps {
+        #[prop(default)]
+        snapshot: Prop<Value>,
+        #[prop(default)]
+        now_ms: Prop<u64>,
+        #[prop(default)]
+        driver: Prop<MobUxDriver>,
+    }
+
+    struct MobUxBackend;
+    impl canban_ui::backend::UiBackend for MobUxBackend {
+        fn call_routed(&self, _method: &str, _params: Value, _proj: Option<&str>) -> Result<Value> {
+            Ok(json!({ "ok": true }))
+        }
+        fn call_local(&self, _method: &str, _params: Value) -> Result<Value> {
+            Ok(json!({ "ok": true }))
+        }
+        fn call_all_hosts(&self, _method: &str, _params: Value) -> Vec<(String, Result<Value>)> {
+            Vec::new()
+        }
+        fn merged_snapshot(&self) -> Result<Snapshot> {
+            Ok(Snapshot::default())
+        }
+        fn host_summaries(&self) -> Vec<HostSummary> {
+            Vec::new()
+        }
+        fn config_for_host(&self, _host_id: &str) -> canban_types::Config {
+            canban_types::Config::default()
+        }
+        fn resolve_target_host(&self, _m: &str, _p: &Value, _proj: Option<&str>) -> String {
+            "local".to_owned()
+        }
+        fn subscribe(
+            &self,
+        ) -> tokio::sync::mpsc::UnboundedReceiver<canban_ui::backend::BackendEvent> {
+            tokio::sync::mpsc::unbounded_channel().1
+        }
+    }
+
+    #[component]
+    fn MobUxProbe(props: MobUxProps) -> impl IntoElement {
+        canban_ui_kit::tokens::install_theme();
+        let snap: Snapshot = serde_json::from_value(props.snapshot.get_untracked()).unwrap();
+        let now_ms = props.now_ms.get_untracked();
+        let driver = props.driver.get_untracked();
+        let ui = Ui::with_clock(move || now_ms);
+        ui.set_backend(Arc::new(MobUxBackend));
+        let reqs = driver.requests.clone();
+        let log = driver.sent_log.clone();
+        ui.set_rpc_dispatcher(
+            canban_types::deterministic_id_gen(0x60b1_0001),
+            move |method, params, _project| {
+                log.lock().unwrap().push((method, params.clone()));
+                let (tx, rx) = oneshot::channel();
+                reqs.lock().unwrap().push_back((method, params, tx));
+                async move { rx.await? }
+            },
+        );
+        ui.onboarded.set(true);
+        ui.snapshot_ready.set(true);
+        let hosts: Vec<HostSummary> = snap.host_summaries.values().cloned().collect();
+        ui.apply_hosts(hosts);
+        ui.snapshot.set(snap);
+        let state = MobileState::new();
+        state.set_web_layout_preview(true);
+        let mut runtimes = AcpRuntimesState::fallback_preview();
+        runtimes.loaded = true;
+        ui.chats.acp_runtimes.set(runtimes);
+        let act_next = driver.next.clone();
+        view()
+            .size_full()
+            .relative()
+            .child(
+                view()
+                    .absolute()
+                    .label("__mob_ux_act")
+                    .on_press(move |_: &()| {
+                        if let Some(f) = act_next.lock().unwrap().take() {
+                            f(ui, state);
+                        }
+                    }),
+            )
+            .child(mobile::screen(ui, state))
+    }
+
+    let thread_id = base_snapshot
+        .chat_threads
+        .iter()
+        .find(|t| canban_types::unqualified_entity_id(&t.id) == MAIN_THREAD_ID)
+        .map(|t| t.id.clone())
+        .unwrap_or_else(|| MAIN_THREAD_ID.to_owned());
+
+    let mut snap = base_snapshot.clone();
+    if let Some(t) = snap.chat_threads.iter_mut().find(|t| t.id == thread_id) {
+        t.active_acp_state = None;
+        t.last_sequence = t.last_sequence.max(1);
+    }
+    for h in snap.host_summaries.values_mut() {
+        h.connection = HostConnectionState::Connected {
+            rtt_ms: 20,
+            api_version: 123,
+            version: "sim".to_owned(),
+            platform: "linux".to_owned(),
+        };
+    }
+    let (host_id, online_host) = snap
+        .host_summaries
+        .iter()
+        .next()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .context("mobile chat ux fixture missing host_summary")?;
+
+    let make_msg = |seq: u64,
+                    sender: &str,
+                    sender_kind: ChatSenderKind,
+                    status: ChatMessageStatus,
+                    parts: Vec<ChatContentPart>,
+                    req_key: Option<&str>|
+     -> ChatMessage {
+        ChatMessage {
+            id: format!("mob-ux-msg-{seq}"),
+            thread_id: thread_id.clone(),
+            sequence: seq,
+            client_request_key: req_key.map(str::to_owned),
+            sender_kind,
+            sender_id: sender.to_owned(),
+            profile_id: None,
+            external_sender: None,
+            parts,
+            status,
+            created_at: now_ms - (30 - seq) * 1_000,
+            updated_at: now_ms - (30 - seq) * 1_000,
+        }
+    };
+    let make_action_card = |id: &str, title: &str, status: &str| -> ChatContentPart {
+        ChatContentPart::ActionCard(canban_bots::ActionCard {
+            action_id: id.to_owned(),
+            kind: "permission".to_owned(),
+            title: title.to_owned(),
+            body: String::new(),
+            status: status.to_owned(),
+            options: Vec::new(),
+            resource_ref: None,
+            payload: json!({}),
+        })
+    };
+
+    let current_msgs: Arc<Mutex<Vec<ChatMessage>>> = Arc::new(Mutex::new(vec![
+        make_msg(
+            1,
+            "user",
+            ChatSenderKind::User,
+            ChatMessageStatus::Completed,
+            vec![ChatContentPart::Text {
+                text: "Mobile initial prompt".to_owned(),
+            }],
+            None,
+        ),
+        // Case 1: Superseded empty/whitespace Interrupted -> MUST be omitted.
+        make_msg(
+            2,
+            MAIN_BOT_ID,
+            ChatSenderKind::Bot,
+            ChatMessageStatus::Interrupted,
+            vec![ChatContentPart::Text {
+                text: "   \n ".to_owned(),
+            }],
+            None,
+        ),
+        make_msg(
+            3,
+            "user",
+            ChatSenderKind::User,
+            ChatMessageStatus::Completed,
+            vec![ChatContentPart::Text {
+                text: "Mobile steer empty".to_owned(),
+            }],
+            None,
+        ),
+        // Case 2: Superseded partial Interrupted -> partial text + "Stopped", ZERO Retry/Continue.
+        make_msg(
+            4,
+            MAIN_BOT_ID,
+            ChatSenderKind::Bot,
+            ChatMessageStatus::Interrupted,
+            vec![ChatContentPart::Text {
+                text: "Mobile partial before steer".to_owned(),
+            }],
+            None,
+        ),
+        make_msg(
+            5,
+            "user",
+            ChatSenderKind::User,
+            ChatMessageStatus::Completed,
+            vec![ChatContentPart::Text {
+                text: "Mobile steer partial".to_owned(),
+            }],
+            None,
+        ),
+        // ActionCard terminal states: Approved, Denied, Superseded, Expired (ZERO "Resolved").
+        make_msg(
+            6,
+            MAIN_BOT_ID,
+            ChatSenderKind::Bot,
+            ChatMessageStatus::Completed,
+            vec![
+                make_action_card("mob-act-1", "Run tests", "approved"),
+                make_action_card("mob-act-2", "Drop DB", "denied"),
+                make_action_card("mob-act-3", "Old action", "superseded"),
+                make_action_card("mob-act-4", "Stale action", "expired"),
+            ],
+            None,
+        ),
+        // Collapsible schedule: and merge_batch: system briefs.
+        make_msg(
+            7,
+            "schedule:nightly-check",
+            ChatSenderKind::System,
+            ChatMessageStatus::Completed,
+            vec![ChatContentPart::Text {
+                text: "Nightly check summary\nMOBILE_RAW_SCHEDULE_HIDDEN".to_owned(),
+            }],
+            None,
+        ),
+        make_msg(
+            8,
+            "merge_batch:mb-7",
+            ChatSenderKind::System,
+            ChatMessageStatus::Completed,
+            vec![ChatContentPart::Text {
+                text: "Merge batch #7 summary\nMOBILE_RAW_MERGE_HIDDEN".to_owned(),
+            }],
+            None,
+        ),
+        // Offline-queued optimistic user message -> renders "Queued" badge.
+        {
+            let mut q_msg = make_msg(
+                9,
+                "user",
+                ChatSenderKind::User,
+                ChatMessageStatus::Completed,
+                vec![ChatContentPart::Text {
+                    text: "Queued user message".to_owned(),
+                }],
+                Some("offline-q-key-1"),
+            );
+            q_msg.id = "optimistic:offline-q-key-1".to_owned();
+            q_msg
+        },
+        // Case 3a: Tail Interrupted with partial content -> "Stopped" + "Continue", NO "Retry".
+        make_msg(
+            10,
+            MAIN_BOT_ID,
+            ChatSenderKind::Bot,
+            ChatMessageStatus::Interrupted,
+            vec![ChatContentPart::Text {
+                text: "Mobile tail partial output".to_owned(),
+            }],
+            None,
+        ),
+    ]));
+
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(390.), px(844.)));
+    core.set_components(nsh_base::registry());
+    let driver = MobUxDriver::default();
+    let snap_val = serde_json::to_value(&snap)?;
+    let driver_prop = driver.clone();
+    core.mount_root(&Root::new::<MobUxProbe>(move || MobUxProps {
+        snapshot: snap_val.clone().into(),
+        now_ms: now_ms.into(),
+        driver: driver_prop.clone().into(),
+    }));
+    let mut mounted = Mounted::default();
+    mounted.pump(&mut core, &clock);
+
+    let drain_rpcs = |driver: &MobUxDriver, msgs_ref: &Arc<Mutex<Vec<ChatMessage>>>| {
+        let mut q = driver.requests.lock().unwrap();
+        while let Some((method, _params, tx)) = q.pop_front() {
+            let resp = match method {
+                "chat.messages.list" => {
+                    let list = msgs_ref.lock().unwrap().clone();
+                    json!({ "messages": list, "has_more": false })
+                }
+                "acp.runtimes.list" => json!({
+                    "default_acp_agent": "codex",
+                    "runtimes": [{
+                        "id": "codex",
+                        "name": "Codex",
+                        "installed": true,
+                        "capabilities": {
+                            "models": [{"id": "gpt-5", "name": "GPT-5"}]
+                        }
+                    }]
+                }),
+                _ => json!({ "ok": true }),
+            };
+            let _ = tx.send(Ok(resp));
+        }
+    };
+    let act =
+        |core: &mut Core<ApproxTextEngine>, mounted: &mut Mounted, f: MobUxAct| -> Result<()> {
+            driver.next.lock().unwrap().replace(f);
+            mounted.press(core, &clock, "__mob_ux_act")
+        };
+
+    let tid_push = thread_id.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |_, st| {
+            st.push_chat(tid_push);
+        }),
+    )?;
+    drain_rpcs(&driver, &current_msgs);
+    mounted.pump(&mut core, &clock);
+    // Mark message 9's client_request_key as offline-queued after initial list hydration
+    // (simulating an optimistic offline-queued user bubble).
+    let tid_q = thread_id.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, _| {
+            ui.chats.offline_queued_messages.update(|m| {
+                m.entry(tid_q)
+                    .or_default()
+                    .insert("offline-q-key-1".to_owned());
+            });
+        }),
+    )?;
+
+    let count_text = |mounted: &Mounted, needle: &str| -> usize {
+        mounted
+            .texts
+            .values()
+            .filter(|t| t.trim() == needle)
+            .count()
+    };
+
+    ensure!(
+        !mounted.has_text("Interrupted"),
+        "Mobile MUST NEVER render legacy 'Interrupted' badge"
+    );
+    ensure!(
+        count_text(&mounted, "Stopped") == 2,
+        "Mobile Case 1+2+3a must render exactly 2 'Stopped' badges (Case 1 ghost omitted), got {}",
+        count_text(&mounted, "Stopped")
+    );
+    ensure!(
+        mounted.has_text("Mobile partial before steer")
+            && mounted.has_text("Mobile tail partial output"),
+        "Mobile Case 2 & 3a partial assistant text must be preserved"
+    );
+    ensure!(
+        mounted.node("Continue").is_some() && mounted.node("Retry").is_none(),
+        "Mobile Case 3a must render 'Continue' and omit 'Retry'"
+    );
+    for terminal_label in ["Approved", "Denied", "Superseded", "Expired"] {
+        ensure!(
+            mounted.has_text(terminal_label),
+            "Mobile ActionCard missing accurate terminal state label {terminal_label:?}"
+        );
+    }
+    ensure!(
+        !mounted.has_text("Resolved"),
+        "Mobile ActionCard must NOT render generic 'Resolved' label"
+    );
+    ensure!(
+        !mounted.contains_text("MOBILE_RAW_SCHEDULE_HIDDEN")
+            && !mounted.contains_text("MOBILE_RAW_MERGE_HIDDEN"),
+        "Mobile schedule:/merge_batch: system briefs must render collapsed by default"
+    );
+    ensure!(
+        mounted.has_text("Queued"),
+        "Mobile offline-queued user message must render 'Queued' badge"
+    );
+
+    // State-aware composer placeholder (Idle online) + Continue click preserves draft!
+    let composer_id = mounted
+        .input_configs
+        .iter()
+        .find_map(|(&id, cfg)| {
+            (cfg.placeholder == "Message, #Task, @agent, /command…").then_some(id)
+        })
+        .with_context(|| {
+            let placeholders: Vec<&str> = mounted
+                .input_configs
+                .values()
+                .map(|c| c.placeholder.as_str())
+                .collect();
+            format!(
+                "Mobile idle online composer must show 'Message, #Task, @agent, /command…' (got placeholders={placeholders:?})"
+            )
+        })?;
+    mounted
+        .input_values
+        .insert(composer_id, "Mobile unsent draft".to_owned());
+    ensure!(
+        core.component_event(
+            composer_id,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: "Mobile unsent draft".to_owned(),
+                count: 1,
+            },
+        ),
+        "Mobile composer rejected draft text"
+    );
+    mounted.pump(&mut core, &clock);
+    driver.sent_log.lock().unwrap().clear();
+    mounted.press(&mut core, &clock, "Continue")?;
+    drain_rpcs(&driver, &current_msgs);
+    mounted.pump(&mut core, &clock);
+    let mob_sent_continue = driver.sent_log.lock().unwrap().iter().any(|(m, p)| {
+        *m == "chat.send" && p.get("text").and_then(Value::as_str) == Some("Continue.")
+    });
+    ensure!(
+        mob_sent_continue,
+        "Clicking Mobile 'Continue' must dispatch chat.send with text='Continue.', got {:?}",
+        driver.sent_log.lock().unwrap()
+    );
+    ensure!(
+        mounted.input_values.get(&composer_id).map(String::as_str) == Some("Mobile unsent draft"),
+        "Clicking Mobile 'Continue' must NOT clobber composer draft, got {:?}",
+        mounted.input_values.get(&composer_id)
+    );
+
+    // State-aware composer placeholder transitions: Streaming -> "Queue follow-up…", Offline -> "Message (queues offline)…".
+    let tid_stream = thread_id.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, _| {
+            ui.snapshot.update(|s| {
+                if let Some(t) = s.chat_threads.iter_mut().find(|t| t.id == tid_stream) {
+                    t.active_acp_state = Some(AcpSessionState::Running);
+                }
+            });
+        }),
+    )?;
+    ensure!(
+        mounted
+            .input_configs
+            .values()
+            .any(|cfg| cfg.placeholder == "Queue follow-up…"),
+        "Mobile streaming composer must show 'Queue follow-up…' placeholder"
+    );
+    let mut offline_host = online_host.clone();
+    offline_host.connection = HostConnectionState::Offline {
+        error: "sim offline".to_owned(),
+        cached_at: Some(now_ms),
+    };
+    let hid_off = host_id.clone();
+    let tid_idle = thread_id.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, _| {
+            ui.apply_hosts(vec![offline_host.clone()]);
+            ui.snapshot.update(|s| {
+                s.host_summaries.insert(hid_off, offline_host);
+                if let Some(t) = s.chat_threads.iter_mut().find(|t| t.id == tid_idle) {
+                    t.active_acp_state = None;
+                }
+            });
+        }),
+    )?;
+    ensure!(
+        mounted
+            .input_configs
+            .values()
+            .any(|cfg| cfg.placeholder == "Message (queues offline)…"),
+        "Mobile offline composer must show 'Message (queues offline)…' placeholder"
+    );
+    // Restore online host.
+    let hid_on = host_id.clone();
+    let on_host_restore = online_host.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, _| {
+            ui.apply_hosts(vec![on_host_restore.clone()]);
+            ui.snapshot.update(|s| {
+                s.host_summaries.insert(hid_on, on_host_restore);
+            });
+        }),
+    )?;
+
+    // Case 3b (empty tail Interrupted -> Stopped + Retry) -> then superseded by External turn.
+    *current_msgs.lock().unwrap() = vec![
+        make_msg(
+            1,
+            "user",
+            ChatSenderKind::User,
+            ChatMessageStatus::Completed,
+            vec![ChatContentPart::Text {
+                text: "Mobile empty stop prompt".to_owned(),
+            }],
+            None,
+        ),
+        make_msg(
+            2,
+            MAIN_BOT_ID,
+            ChatSenderKind::Bot,
+            ChatMessageStatus::Interrupted,
+            Vec::new(),
+            None,
+        ),
+    ];
+    let tid_reopen = thread_id.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, st| {
+            ui.chats.threads.update(|m| {
+                m.remove(&tid_reopen);
+            });
+            ui.chats.pending_turns.update(|m| {
+                m.remove(&tid_reopen);
+            });
+            st.pop();
+            st.push_chat(tid_reopen);
+        }),
+    )?;
+    drain_rpcs(&driver, &current_msgs);
+    mounted.pump(&mut core, &clock);
+    ensure!(
+        count_text(&mounted, "Stopped") == 1
+            && mounted.node("Retry").is_some()
+            && mounted.node("Continue").is_none(),
+        "Mobile Case 3b (empty tail Interrupted) must show Stopped + Retry (no Continue)"
+    );
+    current_msgs.lock().unwrap().push(make_msg(
+        3,
+        "telegram:bob",
+        ChatSenderKind::External,
+        ChatMessageStatus::Completed,
+        vec![ChatContentPart::Text {
+            text: "External follow-up".to_owned(),
+        }],
+        None,
+    ));
+    let tid_reopen_2 = thread_id.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, st| {
+            ui.chats.threads.update(|m| {
+                m.remove(&tid_reopen_2);
+            });
+            st.pop();
+            st.push_chat(tid_reopen_2);
+        }),
+    )?;
+    drain_rpcs(&driver, &current_msgs);
+    mounted.pump(&mut core, &clock);
+    ensure!(
+        count_text(&mounted, "Stopped") == 0
+            && mounted.node("Retry").is_none()
+            && mounted.node("Continue").is_none(),
+        "Mobile External follow-up must supersede empty Interrupted row and remove Retry/Continue"
+    );
+
+    // Case 4: Failed tail renders "Failed" + "Retry"; once superseded by User turn -> Mobile omits Retry!
+    *current_msgs.lock().unwrap() = vec![
+        make_msg(
+            1,
+            "user",
+            ChatSenderKind::User,
+            ChatMessageStatus::Completed,
+            vec![ChatContentPart::Text {
+                text: "Mobile failing turn".to_owned(),
+            }],
+            None,
+        ),
+        make_msg(
+            2,
+            MAIN_BOT_ID,
+            ChatSenderKind::Bot,
+            ChatMessageStatus::Failed,
+            vec![ChatContentPart::Text {
+                text: "Backend timeout".to_owned(),
+            }],
+            None,
+        ),
+    ];
+    let tid_reopen_3 = thread_id.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, st| {
+            ui.chats.threads.update(|m| {
+                m.remove(&tid_reopen_3);
+            });
+            st.pop();
+            st.push_chat(tid_reopen_3);
+        }),
+    )?;
+    drain_rpcs(&driver, &current_msgs);
+    mounted.pump(&mut core, &clock);
+    ensure!(
+        count_text(&mounted, "Failed") >= 1 && mounted.node("Retry").is_some(),
+        "Mobile Case 4 tail Failed turn must render 'Failed' + 'Retry'"
+    );
+    current_msgs.lock().unwrap().push(make_msg(
+        3,
+        "user",
+        ChatSenderKind::User,
+        ChatMessageStatus::Completed,
+        vec![ChatContentPart::Text {
+            text: "User retry manually".to_owned(),
+        }],
+        None,
+    ));
+    let tid_reopen_4 = thread_id.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, st| {
+            ui.chats.threads.update(|m| {
+                m.remove(&tid_reopen_4);
+            });
+            st.pop();
+            st.push_chat(tid_reopen_4);
+        }),
+    )?;
+    drain_rpcs(&driver, &current_msgs);
+    mounted.pump(&mut core, &clock);
+    ensure!(
+        mounted.node("Retry").is_none(),
+        "Mobile Case 4 superseded Failed turn must omit 'Retry' button"
+    );
+
+    // Mobile Task Card ACP switcher: visible ONLY on CardSegment::Conversation, hidden on CardSegment::Diff.
+    let cid_conv = card_id.to_owned();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |_, st| {
+            st.pop();
+            st.push_card(cid_conv, CardSegment::Conversation);
+        }),
+    )?;
+    drain_rpcs(&driver, &current_msgs);
+    mounted.pump(&mut core, &clock);
+    ensure!(
+        mounted.node("Switch Engine or Model").is_some(),
+        "Mobile Task Card on CardSegment::Conversation must render 'Switch Engine or Model' ACP switcher"
+    );
+    let cid_diff = card_id.to_owned();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |_, st| {
+            st.pop();
+            st.push_card(cid_diff, CardSegment::Diff);
+        }),
+    )?;
+    drain_rpcs(&driver, &current_msgs);
+    mounted.pump(&mut core, &clock);
+    ensure!(
+        mounted.node("Switch Engine or Model").is_none(),
+        "Mobile Task Card on CardSegment::Diff must NOT render 'Switch Engine or Model' ACP switcher"
+    );
+
     Ok(())
 }

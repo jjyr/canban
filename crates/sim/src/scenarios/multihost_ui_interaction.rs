@@ -1331,7 +1331,12 @@ impl MobileSimSession {
     fn type_composer(&mut self, text: &str) -> Result<()> {
         let input = self
             .mounted
-            .input_by_placeholder("Message or /command…")
+            .input_by_placeholder("Message, #Task, @agent, /command…")
+            .or_else(|| self.mounted.input_by_placeholder("Queue follow-up…"))
+            .or_else(|| {
+                self.mounted
+                    .input_by_placeholder("Message (queues offline)…")
+            })
             .or_else(|| self.mounted.input_by_placeholder("Reply as @"))
             .context("missing mounted Mobile chat composer input")?;
         self.text_input_seq = self.text_input_seq.wrapping_add(1);
@@ -3756,18 +3761,31 @@ pub fn run(seed: u64) -> Result<u64> {
         })?;
         let (mob_toast_stop, mob_op_err_stop) =
             ms.read(|ui, _| (ui.toast.get_untracked(), ui.operation_error.get_untracked()))?;
+        let stopping_btn = ms.mounted.node("Stopping").with_context(|| {
+            let labels: Vec<&str> = ms
+                .mounted
+                .attached
+                .iter()
+                .filter(|id| ms.mounted.visible(**id))
+                .filter_map(|id| ms.mounted.labels.get(id).map(String::as_str))
+                .collect();
+            format!(
+                "Issue 5d Mobile offline Stop must render disabled 'Stopping' button (visible labels={labels:?})"
+            )
+        })?;
         ensure!(
-            ms.mounted.text("Stop queued")
+            ms.mounted.is_disabled(stopping_btn)
                 && !mob_toast_stop.contains("Stop failed")
                 && mob_op_err_stop.is_empty(),
-            "Issue 5d Mobile offline Stop must show 'Stop queued' with no error (toast={mob_toast_stop:?}, err={mob_op_err_stop:?})"
+            "Issue 5d Mobile offline Stop must show disabled 'Stopping' with no error (disabled={}, toast={mob_toast_stop:?}, err={mob_op_err_stop:?})",
+            ms.mounted.is_disabled(stopping_btn)
         );
 
         // (iv) Send a message on Mobile while `"devpc"` is offline -> open/refresh thread ->
         //      assert NO `chat.mark_read` RPC ever sends `sequence == u64::MAX` (directly catches P0 #2!).
         ms.clear_rpc_log();
         ms.type_composer("Mobile offline send no max seq")?;
-        ms.press("Send")?;
+        ms.press("Queue")?;
         ms.pump_until(world, 5_000, false, |sess, w| {
             let queued = w
                 .client_sync_items()
