@@ -697,6 +697,7 @@ struct Node {
     hidden: bool,
     events: EventMask,
     states: u16,
+    selected: bool,
     parent: Option<NodeId>,
     frame: Option<nsh_core::geometry::Bounds<nsh_core::geometry::Points>>,
 }
@@ -769,9 +770,15 @@ impl Mounted {
                     MountItem::Events { id, events } => {
                         self.nodes.entry(id).or_default().events = events;
                     }
+                    MountItem::ProjectStates { id, states } => {
+                        self.nodes.entry(id).or_default().selected = states & state::SELECTED != 0;
+                    }
                     MountItem::ViewProps { id, props } => {
-                        self.nodes.entry(id).or_default().label =
-                            props.accessibility.label.as_ref().map(ToString::to_string);
+                        let node = self.nodes.entry(id).or_default();
+                        node.label = props.accessibility.label.as_ref().map(ToString::to_string);
+                        if props.accessibility.state.selected {
+                            node.selected = true;
+                        }
                     }
                     MountItem::AccessibilityLabel { id, label } => {
                         self.nodes.entry(id).or_default().label =
@@ -956,6 +963,9 @@ pub(super) fn run(seed: u64) -> Result<u64> {
     }
     if let Err(error) = verify_rail_single_slot_status_indicators(now_ms, &mut trace) {
         setup_errors.push(format!("Rail single-slot status indicators: {error:#}"));
+    }
+    if let Err(error) = verify_sidebar_new_project_flow(now_ms, &mut trace) {
+        setup_errors.push(format!("Sidebar New Project flow: {error:#}"));
     }
     ensure!(
         violations.is_empty() && setup_errors.is_empty(),
@@ -6095,6 +6105,7 @@ fn verify_rail_single_slot_status_indicators(now_ms: u64, trace: &mut EventTrace
     let mut core = Core::new(ApproxTextEngine, size(px(1440.), px(900.)));
     core.set_components(nsh_base::registry());
     core.set_tree_order_tracking(true);
+    core.set_projected_state_mounting(true);
     core.mount_root(&Root::new::<RailStatusIndicatorProbe>(move || {
         RailStatusProbeProps {
             now_ms: now_ms.into(),
@@ -6333,5 +6344,298 @@ fn verify_rail_single_slot_status_indicators(now_ms: u64, trace: &mut EventTrace
         .to_string(),
     );
     record_coverage_hit(RAIL_SINGLE_SLOT_STATUS_COVERAGE);
+    Ok(())
+}
+
+const SIDEBAR_NEW_PROJECT_COVERAGE: &str = "desktop_ui.sidebar_new_project_host_preselect_verified";
+const SIDEBAR_NEW_PROJ_GO_BOARD: &str = "__probe_sidebar_new_proj_go_board";
+const SIDEBAR_NEW_PROJ_GLOBAL_OPEN: &str = "__probe_sidebar_new_proj_global_open";
+
+#[derive(Clone, PartialEq, Props)]
+struct SidebarNewProjectProbeProps {
+    now_ms: u64,
+}
+
+#[component]
+fn SidebarNewProjectProbe(props: SidebarNewProjectProbeProps) -> impl IntoElement {
+    let now_ms = props.now_ms;
+    let ui = Ui::new();
+    ui.runtime_clock.set(now_ms);
+    ui.snapshot_ready.set(true);
+    ui.page.set("chats".into());
+    ui.project.set("canban".into());
+
+    let local_host = host("local", "This Mac", now_ms);
+    let mut devpc_host = host("devpc", "devpc", now_ms);
+    devpc_host.project_count = 0;
+    let mut gpu_box_host = host("gpu-box", "gpu-box", now_ms);
+    gpu_box_host.project_count = 0;
+    gpu_box_host.connection = HostConnectionState::Offline {
+        error: "connection refused".into(),
+        cached_at: Some(now_ms),
+    };
+    let mut build_box_host = host("build-box", "build-box", now_ms);
+    build_box_host.project_count = 0;
+    build_box_host.connection = HostConnectionState::Updating {
+        version: "0.9.0".into(),
+    };
+
+    let mut snap = Snapshot::default();
+    snap.host_summaries
+        .insert("local".into(), local_host.clone());
+    snap.host_summaries
+        .insert("devpc".into(), devpc_host.clone());
+    snap.host_summaries
+        .insert("gpu-box".into(), gpu_box_host.clone());
+    snap.host_summaries
+        .insert("build-box".into(), build_box_host.clone());
+    snap.projects.push(project("canban", "canban"));
+    ui.hosts
+        .set(vec![local_host, devpc_host, gpu_box_host, build_box_host]);
+    ui.accept_snapshot(snap);
+
+    view()
+        .w(px(1440.))
+        .h(px(900.))
+        .flex_col()
+        .child(
+            view()
+                .h(px(0.))
+                .overflow_hidden()
+                .child(text(move || {
+                    format!(
+                        "__probe_state:page={}|host={}|ret={}",
+                        ui.page.get(),
+                        ui.new_project_host.get().unwrap_or_default(),
+                        ui.new_project_return_page.get().unwrap_or_default(),
+                    )
+                }))
+                .child(
+                    view()
+                        .label(SIDEBAR_NEW_PROJ_GO_BOARD)
+                        .on_press(move |_: &()| ui.navigate("board")),
+                )
+                .child(
+                    view()
+                        .label(SIDEBAR_NEW_PROJ_GLOBAL_OPEN)
+                        .on_press(move |_: &()| ui.navigate("new-project")),
+                ),
+        )
+        .child(
+            view()
+                .flex_1()
+                .w_full()
+                .min_h(px(0.))
+                .child(frame::screen(ui)),
+        )
+}
+
+fn verify_sidebar_new_project_flow(now_ms: u64, trace: &mut EventTrace) -> Result<()> {
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(1440.), px(900.)));
+    core.set_components(nsh_base::registry());
+    core.set_tree_order_tracking(true);
+    core.set_projected_state_mounting(true);
+    core.mount_root(&Root::new::<SidebarNewProjectProbe>(move || {
+        SidebarNewProjectProbeProps { now_ms }
+    }));
+    let mut mounted = Mounted::default();
+    mounted
+        .pump_with_layout(&mut core, &clock)
+        .context("initial mount of SidebarNewProjectProbe")?;
+
+    let count_press_label = |mounted: &Mounted, lbl: &str| -> usize {
+        mounted
+            .nodes
+            .values()
+            .filter(|n| n.label.as_deref() == Some(lbl) && n.events.contains(EventKind::Press))
+            .count()
+    };
+    let press_by_label =
+        |core: &mut Core<ApproxTextEngine>, mounted: &Mounted, lbl: &str| -> Result<()> {
+            let id = mounted
+                .nodes
+                .iter()
+                .find_map(|(&id, n)| {
+                    (n.label.as_deref() == Some(lbl) && n.events.contains(EventKind::Press))
+                        .then_some(id)
+                })
+                .with_context(|| format!("missing press target with label {lbl:?}"))?;
+            ensure!(
+                core.component_event(id, EventKind::Press, &EventPayload::None),
+                "Press was not handled on label {lbl:?}"
+            );
+            Ok(())
+        };
+    let press_by_text =
+        |core: &mut Core<ApproxTextEngine>, mounted: &Mounted, txt: &str| -> Result<()> {
+            let text_id = mounted
+                .nodes
+                .iter()
+                .find_map(|(&id, n)| (n.text == txt).then_some(id))
+                .with_context(|| format!("missing text node {txt:?}"))?;
+            let mut cur = mounted.nodes[&text_id].parent;
+            let mut press_id = None;
+            while let Some(pid) = cur {
+                if let Some(pnode) = mounted.nodes.get(&pid) {
+                    if pnode.events.contains(EventKind::Press) {
+                        press_id = Some(pid);
+                        break;
+                    }
+                    cur = pnode.parent;
+                } else {
+                    break;
+                }
+            }
+            let press_id =
+                press_id.with_context(|| format!("missing press ancestor for text {txt:?}"))?;
+            ensure!(
+                core.component_event(press_id, EventKind::Press, &EventPayload::None),
+                "Press was not handled on text {txt:?}"
+            );
+            Ok(())
+        };
+    let probe_state = |mounted: &Mounted| -> String {
+        mounted
+            .nodes
+            .values()
+            .find_map(|n| n.text.strip_prefix("__probe_state:").map(str::to_owned))
+            .unwrap_or_default()
+    };
+    let is_host_segment_selected = |mounted: &Mounted, label: &str| -> bool {
+        mounted
+            .nodes
+            .values()
+            .any(|n| n.label.as_deref() == Some(label) && n.selected)
+    };
+
+    // 1. Online hosts render [📁+] with exact labels; offline and updating hosts do NOT.
+    ensure!(
+        count_press_label(&mounted, "New Project") == 1,
+        "online local host must render exactly 1 'New Project' header button"
+    );
+    ensure!(
+        count_press_label(&mounted, "New Project on devpc") == 1,
+        "online remote host devpc must render exactly 1 'New Project on devpc' header button"
+    );
+    ensure!(
+        count_press_label(&mounted, "New Project on gpu-box") == 0,
+        "offline host gpu-box must NOT render a New Project button"
+    );
+    ensure!(
+        count_press_label(&mounted, "New Project on build-box") == 0,
+        "updating host build-box must NOT render a New Project button"
+    );
+    ensure!(
+        mounted.nodes.values().any(|n| n.text == "Retry"),
+        "offline host gpu-box must preserve its Retry action"
+    );
+    ensure!(
+        mounted.nodes.values().any(|n| n.text == "New project"),
+        "online host with 0 projects (devpc) must render quiet 'New project' action row"
+    );
+
+    // 2. Clicking 'New Project on devpc' from Chats opens New Project pre-bound to devpc
+    //    with a '← Back' button that returns to Chats and clears pre-selection state.
+    press_by_label(&mut core, &mounted, "New Project on devpc")?;
+    mounted.pump_with_layout(&mut core, &clock)?;
+    ensure!(
+        probe_state(&mounted) == "page=new-project|host=|ret=chats",
+        "expected new-project with consumed host & return=chats, got {}",
+        probe_state(&mounted)
+    );
+    ensure!(
+        is_host_segment_selected(&mounted, "devpc")
+            && !is_host_segment_selected(&mounted, "This Mac"),
+        "new_project_host_picker must immediately select 'devpc' when opened from devpc header"
+    );
+    ensure!(
+        mounted.nodes.values().any(|n| n.text == "← Back"),
+        "header back button must show '← Back' when opened from Chats"
+    );
+    press_by_text(&mut core, &mounted, "← Back")?;
+    mounted.pump_with_layout(&mut core, &clock)?;
+    ensure!(
+        probe_state(&mounted) == "page=chats|host=|ret=",
+        "clicking '← Back' must return to Chats and clear return state, got {}",
+        probe_state(&mounted)
+    );
+
+    // 3. Opening from Board preserves '← Board', pre-selects local, and switching to devpc
+    //    while already on New Project updates the host picker without losing return=board.
+    press_by_label(&mut core, &mounted, SIDEBAR_NEW_PROJ_GO_BOARD)?;
+    mounted.pump_with_layout(&mut core, &clock)?;
+    press_by_label(&mut core, &mounted, "New Project")?;
+    mounted.pump_with_layout(&mut core, &clock)?;
+    ensure!(
+        probe_state(&mounted) == "page=new-project|host=|ret=board",
+        "expected new-project with return=board, got {}",
+        probe_state(&mounted)
+    );
+    ensure!(
+        is_host_segment_selected(&mounted, "This Mac")
+            && !is_host_segment_selected(&mounted, "devpc"),
+        "new_project_host_picker must select 'This Mac' when opened from local header"
+    );
+    ensure!(
+        mounted.nodes.values().any(|n| n.text == "← Board"),
+        "header back button must preserve '← Board' when opened from Board"
+    );
+
+    // Switch host via sidebar button while already on new-project.
+    press_by_label(&mut core, &mounted, "New Project on devpc")?;
+    mounted.pump_with_layout(&mut core, &clock)?;
+    ensure!(
+        is_host_segment_selected(&mounted, "devpc")
+            && !is_host_segment_selected(&mounted, "This Mac"),
+        "clicking another host's header button while on New Project must update target_host to devpc"
+    );
+    ensure!(
+        probe_state(&mounted) == "page=new-project|host=|ret=board",
+        "switching host while already on new-project must preserve return=board, got {}",
+        probe_state(&mounted)
+    );
+    press_by_text(&mut core, &mounted, "← Board")?;
+    mounted.pump_with_layout(&mut core, &clock)?;
+    ensure!(
+        probe_state(&mounted) == "page=board|host=|ret=",
+        "clicking '← Board' must return to Board and clear state, got {}",
+        probe_state(&mounted)
+    );
+
+    // 4. Subsequent global open (Command Palette / Board) defaults back to local (no stale devpc leak).
+    press_by_label(&mut core, &mounted, SIDEBAR_NEW_PROJ_GLOBAL_OPEN)?;
+    mounted.pump_with_layout(&mut core, &clock)?;
+    ensure!(
+        is_host_segment_selected(&mounted, "This Mac")
+            && !is_host_segment_selected(&mounted, "devpc"),
+        "global New Project open after remote open must default to 'This Mac' without stale devpc leak"
+    );
+    press_by_text(&mut core, &mounted, "Cancel")?;
+    mounted.pump_with_layout(&mut core, &clock)?;
+    ensure!(
+        probe_state(&mounted) == "page=board|host=|ret=",
+        "clicking Cancel must return to previous page (board), got {}",
+        probe_state(&mounted)
+    );
+
+    trace.record_actor(
+        107,
+        now_ms,
+        "DesktopUI",
+        "sidebar_new_project_host_preselect_verified",
+        json!({
+            "local_button": true,
+            "remote_devpc_button": true,
+            "offline_gpu_box_hidden": true,
+            "updating_build_box_hidden": true,
+            "back_to_chats": true,
+            "back_to_board": true,
+            "no_stale_host_leak": true,
+        })
+        .to_string(),
+    );
+    record_coverage_hit(SIDEBAR_NEW_PROJECT_COVERAGE);
     Ok(())
 }

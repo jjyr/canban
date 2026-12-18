@@ -1260,7 +1260,26 @@ pub fn new_project_form(
     let name = signal(String::new());
     let custom_name = signal(false);
     let directory = signal(initial_directory);
-    let target_host = signal("local".to_owned());
+    let initial_host = ui
+        .new_project_host
+        .get_untracked()
+        .filter(|h| !h.trim().is_empty())
+        .unwrap_or_else(|| "local".to_owned());
+    let target_host = signal(initial_host);
+    effect(move || {
+        if let Some(host) = ui.new_project_host.get() {
+            let normalized = if host.trim().is_empty() {
+                "local".to_owned()
+            } else {
+                host
+            };
+            if target_host.get_untracked() != normalized {
+                target_host.set(normalized);
+                directory.set(String::new());
+            }
+            ui.new_project_host.set(None);
+        }
+    });
     let workflow_expanded = signal(false);
     let workflow_choice = signal(WorkflowChoice::Default);
     let link_github = signal(true);
@@ -1446,7 +1465,8 @@ pub fn new_project_form(
                         .justify_end()
                         .gap_2()
                         .child(action("Cancel", Variant::Quiet, move |_| {
-                            ui.navigate("board")
+                            let dest = ui.new_project_return_destination();
+                            ui.navigate(&dest);
                         }))
                         .child(
                             action("Create Project", Variant::Primary, move |_| {

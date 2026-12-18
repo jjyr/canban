@@ -1163,9 +1163,12 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                 ));
             }
 
-            // 2. Machine -> General [+] + Projects [▦] [⑂] [+]
+            // 2. Machine [📁+] -> General [+] + Projects [▦] [⑂] [+]
             for machine in m.machines {
+                let machine_host_id = machine.host_id.clone();
                 let machine_name = machine.machine_name.clone();
+                let machine_offline = machine.offline;
+                let machine_has_projects = !machine.projects.is_empty();
                 col = col.child(machine_heading(
                     ui,
                     machine.host_id,
@@ -1214,6 +1217,12 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                                 .child(render_sidebar_conversation_row(ui, conv, selected)),
                         );
                     }
+                }
+                if !machine_offline && !machine_has_projects {
+                    let hid = machine_host_id.clone();
+                    col = col.child(empty_host_new_project_row(move || {
+                        ui.focused_pane().open_new_project(Some(hid.clone()));
+                    }));
                 }
                 for project in machine.projects {
                     let pid_board = project.project_id.clone();
@@ -1537,6 +1546,17 @@ fn machine_heading(
         && !offline_connection
             .as_ref()
             .is_some_and(state::is_disabled_host_connection);
+    let online_trailing = (!offline).then(|| {
+        let hid = host_id.clone();
+        let tip = if host_id == "local" {
+            "New Project".to_owned()
+        } else {
+            format!("New Project on {machine_name}")
+        };
+        mini_icon_btn(Icon::FolderPlus, tip, false, move || {
+            ui.focused_pane().open_new_project(Some(hid.clone()));
+        })
+    });
     let offline_trailing = offline.then(move || {
         let conn = offline_connection.unwrap_or_else(|| HostConnectionState::Offline {
             error: String::new(),
@@ -1577,45 +1597,75 @@ fn machine_heading(
             }))
     });
 
-    view()
+    let mut row = view()
         .w_full()
         .min_w(px(0.))
         .overflow_hidden()
         .mt_2()
         .pt_2p5()
         .pb_1()
-        .px_2()
+        .pl_2()
         .border_t_1()
         .border_color(BORDER)
         .flex_row()
         .items_center()
         .justify_between()
+        .gap_1p5();
+    row = if offline { row.pr_2() } else { row.pr_1() };
+    row.child(
+        view()
+            .flex_1()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .child(view().flex_shrink_0().child(status_dot(if !offline {
+                SUCCESS
+            } else if is_reconnecting {
+                ACCENT
+            } else {
+                MUTED
+            })))
+            .child(
+                muted(machine_name.to_uppercase())
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate(),
+            ),
+    )
+    .children(online_trailing)
+    .children(offline_trailing)
+}
+
+fn empty_host_new_project_row(on_click: impl Fn() + 'static) -> impl IntoElement {
+    press_target()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .min_h(px(26.))
+        .pl_2p5()
+        .pr_2()
+        .py_0p5()
+        .rounded(px(6.))
+        .flex_row()
+        .items_center()
         .gap_1p5()
+        .bg(CLEAR)
+        .hover(|s| s.bg(INSET))
+        .focus(|s| s.border_1().border_color(ACCENT))
+        .on_press(on_click)
+        .child(icon_tinted(Icon::Plus, MUTED).w(px(12.)).h(px(12.)))
         .child(
-            view()
+            muted("New project")
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
                 .flex_1()
                 .min_w(px(0.))
-                .overflow_hidden()
-                .flex_row()
-                .items_center()
-                .gap_1p5()
-                .child(view().flex_shrink_0().child(status_dot(if !offline {
-                    SUCCESS
-                } else if is_reconnecting {
-                    ACCENT
-                } else {
-                    MUTED
-                })))
-                .child(
-                    muted(machine_name.to_uppercase())
-                        .text_size(px(10.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .flex_1()
-                        .min_w(px(0.))
-                        .truncate(),
-                ),
+                .truncate(),
         )
-        .children(offline_trailing)
 }
 
 fn project_heading_row(

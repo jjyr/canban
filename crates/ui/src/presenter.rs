@@ -433,6 +433,8 @@ pub struct Ui {
     pub paired_devices_preview: Signal<Option<PairedDevicesPreview>>,
     pub sync_preview: Signal<Vec<SyncItemView>>,
     pub settings_host: Signal<String>,
+    pub new_project_host: Signal<Option<String>>,
+    pub new_project_return_page: Signal<Option<String>>,
     #[cfg(feature = "native-client")]
     pub installed_fonts: Signal<Option<canban_terminal::InstalledFonts>>,
     #[cfg(not(feature = "native-client"))]
@@ -808,6 +810,15 @@ impl Ui {
             if dest != "chats" {
                 self.chats.orchestration.close();
             }
+            if dest == "new-project" {
+                let current = self.page.get_untracked();
+                if current != "new-project" && !current.is_empty() {
+                    self.new_project_return_page.set(Some(current));
+                }
+            } else if self.page.get_untracked() == "new-project" {
+                self.new_project_host.set(None);
+                self.new_project_return_page.set(None);
+            }
             self.clear_output();
             self.review_request
                 .set(self.review_request.get_untracked() + 1);
@@ -820,6 +831,18 @@ impl Ui {
             self.settings_section.set(sec);
             self.navigate("settings");
         });
+    }
+    pub fn open_new_project(self, host_id: Option<String>) {
+        batch(move || {
+            self.new_project_host.set(host_id);
+            self.navigate("new-project");
+        });
+    }
+    pub fn new_project_return_destination(self) -> String {
+        self.new_project_return_page
+            .get_untracked()
+            .filter(|p| !p.is_empty() && p != "new-project")
+            .unwrap_or_else(|| "board".to_owned())
     }
     pub fn set_popover_open(self, open: bool) {
         untracked(|| {
@@ -1508,6 +1531,8 @@ impl Ui {
             paired_devices_preview: signal(None),
             sync_preview: signal(Vec::new()),
             settings_host: signal("local".into()),
+            new_project_host: signal(None),
+            new_project_return_page: signal(None),
             installed_fonts: {
                 #[cfg(feature = "native-client")]
                 {
@@ -1585,6 +1610,8 @@ impl Ui {
             archive_folds: signal(BTreeSet::new()),
             settings_section: signal(String::new()),
             settings_host: signal("local".into()),
+            new_project_host: signal(None),
+            new_project_return_page: signal(None),
             output: signal(String::new()),
             output_observed_at: signal(None),
             output_request: signal(0),

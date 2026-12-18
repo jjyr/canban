@@ -286,7 +286,45 @@ fn route_chrome(ui: Ui) -> impl IntoElement {
                 }
                 "drafts" => subpage_chrome(ui, Some(("← Board", "board")), "Drafts").into_element(),
                 "new-project" => {
-                    subpage_chrome(ui, Some(("← Board", "board")), "New Project").into_element()
+                    let back_label = move || match ui
+                        .new_project_return_page
+                        .get()
+                        .filter(|p| !p.is_empty() && p != "new-project")
+                        .as_deref()
+                    {
+                        Some("board") | None => "← Board",
+                        _ => "← Back",
+                    };
+                    view()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h_full()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .pl_2()
+                        .window_drag(true)
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .min_w(px(0.))
+                                .window_drag(false)
+                                .child(compact_action(back_label, Variant::Quiet, move |_| {
+                                    let dest = ui.new_project_return_destination();
+                                    ui.navigate(&dest);
+                                }))
+                                .child(
+                                    label("New Project")
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(px(13.5))
+                                        .truncate()
+                                        .min_w(px(0.)),
+                                ),
+                        )
+                        .child(view().flex_1().h_full().window_drag(true))
+                        .into_element()
                 }
                 "project-location" => subpage_chrome(ui, Some(("← Board", "board")), move || {
                     ui.current_project()
