@@ -339,11 +339,19 @@ impl Db<'_> {
         message_id: Option<&str>,
         correlation: &str,
     ) -> Result<Option<AgentRunRecord>> {
+        if let Some(msg_id) = message_id {
+            return self.query_optional_agent_run(
+                "thread_id = ?1 AND message_id = ?2 \
+                 AND (id = ?3 OR provider_run_key = ?3 OR provider_session_id = ?3) \
+                 ORDER BY updated_at DESC, id ASC LIMIT 1",
+                params![thread_id, msg_id, correlation],
+            );
+        }
         self.query_optional_agent_run(
-            "thread_id = ?1 AND (?2 IS NULL OR message_id = ?2) \
-             AND (id = ?3 OR provider_run_key = ?3 OR provider_session_id = ?3) \
+            "thread_id = ?1 \
+             AND (id = ?2 OR provider_run_key = ?2 OR provider_session_id = ?2) \
              ORDER BY updated_at DESC, id ASC LIMIT 1",
-            params![thread_id, message_id, correlation],
+            params![thread_id, correlation],
         )
     }
 

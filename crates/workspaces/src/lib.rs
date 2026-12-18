@@ -759,7 +759,7 @@ impl Ops {
     pub fn validate_branch_name(&self, branch: &str) -> Result<()> {
         let branch = branch.trim();
         ensure!(
-            !branch.is_empty() && !branch.starts_with('-'),
+            !branch.is_empty() && !branch.starts_with('-') && branch != "@",
             "Invalid branch name '{branch}'"
         );
         let out = self.host.run_env(
