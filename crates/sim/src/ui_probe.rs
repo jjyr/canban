@@ -119,6 +119,7 @@ pub struct SimNode {
     pub overflow_hidden: bool,
     pub hidden: bool,
     pub opacity_zero: bool,
+    pub opacity: Option<f32>,
     pub pointer_events_none: bool,
     pub events: EventMask,
     pub states: u16,
@@ -324,6 +325,7 @@ impl SimMountedTree {
                     node.overflow_hidden = style.overflow_hidden;
                     node.hidden = style.hidden;
                     node.opacity_zero = style.opacity == 0.0;
+                    node.opacity = Some(style.opacity);
                 }
                 MountItem::Text { id, text, .. } => {
                     counts.set_attrs += 1;

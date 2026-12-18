@@ -731,6 +731,13 @@ pub(super) fn run(seed: u64) -> Result<u64> {
     if let Err(error) = verify_rail_stable_order_and_task_archive(now_ms, &mut trace) {
         setup_errors.push(format!("Rail stable order & task archive: {error:#}"));
     }
+    if let Err(error) =
+        verify_remote_sidebar_task_passive_read_and_in_flight_guard(now_ms, &mut trace)
+    {
+        setup_errors.push(format!(
+            "Remote sidebar task passive read & InFlightGuard: {error:#}"
+        ));
+    }
     if let Err(error) = verify_branch_diff_summary_geometry(now_ms, &mut trace) {
         setup_errors.push(format!("Branch diff summary geometry: {error:#}"));
     }
@@ -3563,6 +3570,454 @@ fn verify_rail_stable_order_and_task_archive(now_ms: u64, trace: &mut EventTrace
     Ok(())
 }
 
+const REMOTE_SIDEBAR_PASSIVE_READ_COVERAGE: &str =
+    "desktop_ui.remote_sidebar_task_passive_read_and_in_flight_guard_verified";
+const REMOTE_DROP_READ_GUARD_TRIGGER: &str = "Drop Remote NotificationsRead InFlightGuard";
+const REMOTE_RAII_MUTATING_GUARD_CHECK_TRIGGER: &str = "Verify Mutating InFlightGuard RAII Drop";
+
+#[derive(Clone, PartialEq, Props)]
+struct RemoteSidebarTaskPassiveReadProps {
+    now_ms: Prop<u64>,
+    rpc: Prop<RailArchiveRpcQueue>,
+}
+
+#[component]
+fn RemoteSidebarTaskPassiveReadProbe(props: RemoteSidebarTaskPassiveReadProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let now_ms = props.now_ms.get_untracked();
+    let rpc = props.rpc.get_untracked();
+    let remote_proj_id = "host::devpc::proj-remote";
+    let remote_card_id = "host::devpc::card-remote-88";
+    let remote_thread_id = "host::devpc::thread:card:card-remote-88";
+    let remote_task_title = long_title_120("RemoteHostTaskPassiveReadClickabilityCheck-", 'R');
+
+    let ui = Ui::with_clock(move || now_ms);
+    ui.set_rpc_dispatcher(
+        canban_types::deterministic_id_gen(now_ms + 7),
+        move |method, params, _| {
+            let queue = rpc.0.clone();
+            async move {
+                if method == "card.archive" {
+                    let (response, receive) = oneshot::channel();
+                    queue.lock().unwrap().push_back(RailArchiveRpcRequest {
+                        method,
+                        params,
+                        response,
+                    });
+                    receive.await?
+                } else {
+                    Ok(json!({ "ok": true }))
+                }
+            }
+        },
+    );
+    ui.page.set("board".into());
+    ui.project.set(PROJECT.into());
+    ui.onboarded.set(true);
+    ui.snapshot_ready.set(true);
+    ui.hosts.set(vec![
+        host("local", "Desktop", now_ms),
+        host("devpc", "devpc", now_ms),
+    ]);
+
+    let mut snap = snapshot(now_ms);
+    snap.projects.push(project(remote_proj_id, "Remote Repo"));
+    snap.cards.push(fixture_card(
+        remote_card_id,
+        remote_proj_id,
+        88,
+        &remote_task_title,
+        "develop",
+        now_ms - 50_000,
+    ));
+    snap.chat_threads.push(ChatThreadSummary {
+        id: remote_thread_id.into(),
+        owner: ThreadOwner::Resource(ResourceRef::new(
+            "card",
+            remote_card_id,
+            Some(remote_proj_id.into()),
+        )),
+        scope_id: Some(remote_proj_id.into()),
+        bot_id: None,
+        title: remote_task_title,
+        acp_agent: None,
+        acp_model: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        pinned: false,
+        last_message_at: now_ms - 10_000,
+        last_sequence: 2,
+        last_read_sequence: 1,
+        unread_count: 1,
+        has_unread_error: false,
+        last_error: None,
+        last_preview: Some("Remote worker running".into()),
+        active_acp_state: Some(canban_types::AcpSessionState::Running),
+        active_orchestration: None,
+        archived: false,
+        external_channel: None,
+        created_at: now_ms - 50_000,
+    });
+    ui.snapshot.set(snap);
+    ui.chats.selected_thread.set(MAIN_THREAD_ID.into());
+
+    // Simulate an in-flight passive NotificationsRead RPC (e.g. remote WAN RTT)
+    // held by an RAII InFlightGuard on the remote task card.
+    let read_guard = stored(Some(ui.begin_in_flight_guard(
+        remote_card_id,
+        canban_ui::presenter::InFlightMutationKind::NotificationsRead {
+            project_id: remote_proj_id.into(),
+            sequence: 2,
+        },
+    )));
+    let raii_mutating_result = signal(String::from("pending"));
+
+    view()
+        .size_full()
+        .child(
+            view()
+                .absolute()
+                .label(REMOTE_DROP_READ_GUARD_TRIGGER)
+                .on_press(move |_: &()| {
+                    // Drop the InFlightGuard WITHOUT calling .finish(...) to verify RAII cleanup.
+                    let _ = read_guard.replace(None);
+                }),
+        )
+        .child(
+            view()
+                .absolute()
+                .label(REMOTE_RAII_MUTATING_GUARD_CHECK_TRIGGER)
+                .on_press(move |_: &()| {
+                    let sentinel_id = "host::devpc::card-raii-drop-check";
+                    let guard = ui.begin_in_flight_guard(
+                        sentinel_id,
+                        canban_ui::presenter::InFlightMutationKind::CardArchive {
+                            archived_at: now_ms,
+                        },
+                    );
+                    let active_pending = ui.is_entity_pending_untracked(sentinel_id);
+                    let active_mutating = ui.is_entity_mutating_untracked(sentinel_id);
+                    drop(guard);
+                    let after_pending = ui.is_entity_pending_untracked(sentinel_id);
+                    let after_mutating = ui.is_entity_mutating_untracked(sentinel_id);
+                    raii_mutating_result.set(format!(
+                        "active={active_pending}/{active_mutating}|after={after_pending}/{after_mutating}"
+                    ));
+                }),
+        )
+        .child(view().absolute().child(canban_ui_kit::label(move || {
+            format!(
+                "__remote_state__:sel={}|page={}|pending={}|mutating={}|count={}|raii={}",
+                ui.chats.selected_thread.get(),
+                ui.page.get(),
+                ui.is_entity_pending(remote_card_id),
+                ui.is_entity_mutating(remote_card_id),
+                ui.in_flight_mutation_count(),
+                raii_mutating_result.get(),
+            )
+        })))
+        .child(canban_ui::sidebar(ui))
+}
+
+fn verify_remote_sidebar_task_passive_read_and_in_flight_guard(
+    now_ms: u64,
+    trace: &mut EventTrace,
+) -> Result<()> {
+    let remote_card_id = "host::devpc::card-remote-88";
+    let remote_thread_id = "host::devpc::thread:card:card-remote-88";
+    let remote_task_title = long_title_120("RemoteHostTaskPassiveReadClickabilityCheck-", 'R');
+    ensure!(remote_task_title.len() == 120);
+
+    let rpc = RailArchiveRpcQueue::default();
+    let rpc_prop = rpc.clone();
+
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(1440.), px(1800.)));
+    core.set_components(nsh_base::registry());
+    core.set_tree_order_tracking(true);
+    core.mount_root(&Root::new::<RemoteSidebarTaskPassiveReadProbe>(move || {
+        RemoteSidebarTaskPassiveReadProps {
+            now_ms: now_ms.into(),
+            rpc: rpc_prop.clone().into(),
+        }
+    }));
+    let mut mounted = Mounted::default();
+    mounted
+        .pump(&mut core, &clock)
+        .context("initial mount of RemoteSidebarTaskPassiveReadProbe")?;
+
+    let sidebar_width = canban_ui::rail::WORKSPACE_SIDEBAR_WIDTH;
+    let sidebar_rect = mounted
+        .nodes
+        .keys()
+        .filter_map(|&id| mounted.abs_rect(id))
+        .find(|&(_, _, w, h)| (w - sidebar_width).abs() < 0.5 && h > 100.0)
+        .context("could not locate 240px workspace sidebar frame in remote task probe")?;
+    let sidebar_left = sidebar_rect.0;
+    let sidebar_right = sidebar_rect.0 + sidebar_rect.2;
+
+    // 1. Passive NotificationsRead is in flight: pending=true, mutating=false, count=1.
+    let initial_state = format!(
+        "__remote_state__:sel={MAIN_THREAD_ID}|page=board|pending=true|mutating=false|count=1|raii=pending"
+    );
+    ensure!(
+        mounted.has_text(&initial_state),
+        "expected remote card NotificationsRead in-flight state {initial_state:?}"
+    );
+
+    // 2. Locate the remote Task row (#88) and verify its press_target is NOT disabled and NOT dimmed.
+    let task_text_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.text == remote_task_title).then_some(id))
+        .context("missing rendered text node for remote #88 task conversation")?;
+    let mut press_row_id = None;
+    let mut hover_row_id = None;
+    let mut cur = mounted.nodes[&task_text_id].parent;
+    while let Some(pid) = cur {
+        if let Some(pnode) = mounted.nodes.get(&pid) {
+            if press_row_id.is_none() && pnode.events.contains(EventKind::Press) {
+                press_row_id = Some(pid);
+            }
+            if hover_row_id.is_none() && pnode.events.contains(EventKind::MouseEnter) {
+                hover_row_id = Some(pid);
+            }
+            if let Some(op) = pnode.opacity {
+                ensure!(
+                    op >= 0.99,
+                    "remote task row ancestor {pid:?} must NOT be dimmed while NotificationsRead is in flight (opacity={op})"
+                );
+            }
+            if press_row_id.is_some() && hover_row_id.is_some() {
+                break;
+            }
+            cur = pnode.parent;
+        } else {
+            break;
+        }
+    }
+    let press_row_id =
+        press_row_id.context("missing Press target ancestor for remote #88 task conversation")?;
+    let _hover_row_id =
+        hover_row_id.context("missing MouseEnter outer row ancestor for remote #88 task")?;
+    ensure!(
+        !mounted.nodes[&press_row_id].disabled,
+        "remote task row press_target must NOT be disabled while NotificationsRead is in flight"
+    );
+
+    // 3. Clicking the remote Task row while NotificationsRead is in flight dispatches open_thread
+    //    and switches selected_thread to the remote Task thread + page == "chats".
+    ensure!(
+        core.component_event(press_row_id, EventKind::Press, &EventPayload::None),
+        "remote task row press_target did not handle Press while NotificationsRead is in flight"
+    );
+    mounted
+        .pump(&mut core, &clock)
+        .context("pump after clicking remote task row during NotificationsRead")?;
+
+    let opened_state = format!(
+        "__remote_state__:sel={remote_thread_id}|page=chats|pending=true|mutating=false|count=1|raii=pending"
+    );
+    ensure!(
+        mounted.has_text(&opened_state),
+        "clicking remote task row while NotificationsRead is in flight must open remote thread on chats page (expected {opened_state:?})"
+    );
+
+    // 4. Hovering the remote Task row while NotificationsRead is in flight still reveals
+    //    'Archive task' inside 240px rail bounds with 0px text shift.
+    let task_text_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.text == remote_task_title).then_some(id))
+        .context("missing rendered text node for remote #88 task after selection")?;
+    let mut cur = mounted.nodes[&task_text_id].parent;
+    let mut hover_row_id = None;
+    while let Some(pid) = cur {
+        if let Some(pnode) = mounted.nodes.get(&pid) {
+            if pnode.events.contains(EventKind::MouseEnter) {
+                hover_row_id = Some(pid);
+                break;
+            }
+            cur = pnode.parent;
+        } else {
+            break;
+        }
+    }
+    let hover_row_id =
+        hover_row_id.context("missing MouseEnter outer row ancestor for remote #88 after click")?;
+    let row_before = mounted
+        .abs_rect(hover_row_id)
+        .context("missing frame before hover for remote #88 task")?;
+    let text_before = mounted
+        .abs_rect(task_text_id)
+        .context("missing text frame before hover for remote #88 task")?;
+
+    let mouse = EventPayload::Mouse(nsh_core::MouseEvent::new(
+        nsh_core::geometry::point(px(12.0), px(12.0)),
+        nsh_core::geometry::point(px(row_before.0 + 12.0), px(row_before.1 + 12.0)),
+        nsh_core::keymap::Modifiers::default(),
+        None,
+    ));
+    ensure!(
+        core.component_event(hover_row_id, EventKind::MouseEnter, &mouse),
+        "remote task row did not handle MouseEnter while NotificationsRead is in flight"
+    );
+    mounted
+        .pump(&mut core, &clock)
+        .context("pump after remote task row hover")?;
+
+    let text_after = mounted
+        .abs_rect(task_text_id)
+        .context("missing text frame after hover for remote #88 task")?;
+    ensure!(
+        (text_after.0 - text_before.0).abs() < 0.5 && (text_after.1 - text_before.1).abs() < 0.5,
+        "hovering remote #88 task row shifted title geometry: before={text_before:?}, after={text_after:?}"
+    );
+
+    let is_descendant_of = |mounted: &Mounted, mut id: NodeId, ancestor: NodeId| -> bool {
+        while let Some(pid) = mounted.nodes.get(&id).and_then(|n| n.parent) {
+            if pid == ancestor {
+                return true;
+            }
+            id = pid;
+        }
+        false
+    };
+    let archive_btn_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            (node.label.as_deref() == Some("Archive task")
+                && is_descendant_of(&mounted, id, hover_row_id))
+            .then_some(id)
+        })
+        .context("missing pinned 'Archive task' button on remote #88 task row")?;
+    ensure!(
+        !mounted.nodes[&archive_btn_id].disabled,
+        "'Archive task' button must NOT be disabled while only NotificationsRead is in flight"
+    );
+    let archive_btn_rect = mounted
+        .abs_rect(archive_btn_id)
+        .context("missing frame for remote 'Archive task' button")?;
+    ensure!(
+        archive_btn_rect.2 > 0.0
+            && archive_btn_rect.0 >= sidebar_left
+            && archive_btn_rect.0 + archive_btn_rect.2 <= sidebar_right + 1.0,
+        "remote 'Archive task' button rect {archive_btn_rect:?} escaped 240px sidebar [{sidebar_left}, {sidebar_right}]"
+    );
+
+    // 5. Clicking 'Archive task' while NotificationsRead is in flight is NOT dropped:
+    //    it dispatches card.archive and optimistically removes #88 at t=0ms.
+    ensure!(
+        core.component_event(archive_btn_id, EventKind::Press, &EventPayload::None),
+        "remote 'Archive task' button did not handle Press while NotificationsRead is in flight"
+    );
+    mounted
+        .pump(&mut core, &clock)
+        .context("pump after clicking remote 'Archive task' during NotificationsRead")?;
+
+    let req = rpc
+        .0
+        .lock()
+        .unwrap()
+        .pop_front()
+        .context("clicking remote 'Archive task' while NotificationsRead is in flight must dispatch card.archive RPC")?;
+    ensure!(
+        req.method == "card.archive" && req.params["card_id"].as_str() == Some(remote_card_id),
+        "unexpected remote card.archive RPC params: method={}, params={}",
+        req.method,
+        req.params
+    );
+    ensure!(
+        !mounted.has_text("#88") && !mounted.has_text(&remote_task_title),
+        "remote task #88 must disappear immediately from sidebar at t=0ms while card.archive is in flight"
+    );
+
+    // Finish card.archive RPC Ok so only the passive NotificationsRead guard remains.
+    let mut archived_card = fixture_card(
+        remote_card_id,
+        "host::devpc::proj-remote",
+        88,
+        &remote_task_title,
+        "develop",
+        now_ms - 50_000,
+    );
+    archived_card.archived_at = Some(now_ms);
+    archived_card.revision = 3;
+    let _ = req.response.send(Ok(serde_json::to_value(&archived_card)?));
+    mounted
+        .pump(&mut core, &clock)
+        .context("pump after remote card.archive RPC Ok completion")?;
+    ensure!(
+        !mounted.has_text("#88") && !mounted.has_text(&remote_task_title),
+        "remote task #88 must remain removed after card.archive RPC Ok"
+    );
+
+    // 6. Verify InFlightGuard RAII drop releases both passive and mutating entries without .finish().
+    let drop_read_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            (node.label.as_deref() == Some(REMOTE_DROP_READ_GUARD_TRIGGER)).then_some(id)
+        })
+        .context("missing REMOTE_DROP_READ_GUARD_TRIGGER")?;
+    ensure!(
+        core.component_event(drop_read_id, EventKind::Press, &EventPayload::None),
+        "REMOTE_DROP_READ_GUARD_TRIGGER did not handle Press"
+    );
+    mounted
+        .pump(&mut core, &clock)
+        .context("pump after dropping NotificationsRead InFlightGuard")?;
+    ensure!(
+        mounted.nodes.values().any(|n| n
+            .text
+            .contains("pending=false|mutating=false|count=0|raii=pending")),
+        "dropping NotificationsRead InFlightGuard without .finish() must immediately clear in_flight_entities and count"
+    );
+
+    let raii_mut_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            (node.label.as_deref() == Some(REMOTE_RAII_MUTATING_GUARD_CHECK_TRIGGER)).then_some(id)
+        })
+        .context("missing REMOTE_RAII_MUTATING_GUARD_CHECK_TRIGGER")?;
+    ensure!(
+        core.component_event(raii_mut_id, EventKind::Press, &EventPayload::None),
+        "REMOTE_RAII_MUTATING_GUARD_CHECK_TRIGGER did not handle Press"
+    );
+    mounted
+        .pump(&mut core, &clock)
+        .context("pump after verifying mutating InFlightGuard RAII drop")?;
+    ensure!(
+        mounted.nodes.values().any(|n| n
+            .text
+            .contains("count=0|raii=active=true/true|after=false/false")),
+        "dropping mutating InFlightGuard without .finish() must immediately clear both in_flight_entities and in_flight_mutating_entities"
+    );
+
+    trace.record_actor(
+        103,
+        now_ms,
+        "Rail",
+        "remote-task-passive-read-and-in-flight-guard",
+        json!({
+            "remote_card_id": remote_card_id,
+            "remote_thread_id": remote_thread_id,
+            "archive_btn_rect": [
+                archive_btn_rect.0,
+                archive_btn_rect.1,
+                archive_btn_rect.2,
+                archive_btn_rect.3,
+            ],
+        })
+        .to_string(),
+    );
+    record_coverage_hit(REMOTE_SIDEBAR_PASSIVE_READ_COVERAGE);
+    Ok(())
+}
+
 const BRANCH_DIFF_SUMMARY_COVERAGE: &str = "desktop_ui.branch_diff_summary_verified";
 
 const DIFF_WB_INSPECT: &str = "Inspect branch diff workbench state";
@@ -4839,9 +5294,10 @@ fn verify_shortcuts_and_new_task_modal(now_ms: u64, trace: &mut EventTrace) -> R
         );
     }
 
-    // 2. Verify New Task modal (#199) renders as a centered flat dialog decoupled
-    //    from the Right Workbench with zero overlap/clipping.
-    let (modal_rect, create_rect, discard_rect) = {
+    // 2. Verify New Task modal (#199 / #209) renders as a centered flat dialog decoupled
+    //    from the Right Workbench with zero overlap/clipping, no 'Create & Start' button,
+    //    stable ~620px height (no 360px collapse), and a visible unclipped Body editor.
+    let (modal_rect, body_rect, create_rect, discard_rect) = {
         let clock = Clock::manual(UNIX_EPOCH + Duration::from_secs(1_700_000_000));
         let _clock_guard = clock.enter();
         let viewport_w = 1440.0_f32;
@@ -4891,6 +5347,13 @@ fn verify_shortcuts_and_new_task_modal(now_ms: u64, trace: &mut EventTrace) -> R
             mounted.has_text("New Task"),
             "New Task modal must display strictly English title 'New Task'"
         );
+        ensure!(
+            !mounted
+                .nodes
+                .values()
+                .any(|n| n.text.contains("Create & Start")),
+            "New Task modal must NOT render any 'Create & Start' button (#209)"
+        );
 
         let modal_id = mounted
             .nodes
@@ -4907,8 +5370,8 @@ fn verify_shortcuts_and_new_task_modal(now_ms: u64, trace: &mut EventTrace) -> R
             "New Task modal width out of expected centered range: {modal_rect:?}"
         );
         ensure!(
-            modal_rect.3 >= 350.0 && modal_rect.3 <= viewport_h * 0.86 + 2.0,
-            "New Task modal height out of expected centered range: {modal_rect:?}"
+            modal_rect.3 >= 580.0 && modal_rect.3 <= 622.0,
+            "New Task modal height must stay near 620px on 1440x900 (must not collapse to 360px): {modal_rect:?}"
         );
         ensure!(
             (modal_cx - viewport_w / 2.0).abs() <= 4.0,
@@ -4952,6 +5415,69 @@ fn verify_shortcuts_and_new_task_modal(now_ms: u64, trace: &mut EventTrace) -> R
             );
         }
 
+        // Verify Body editor ('Task description') is genuinely visible and unclipped above the footer.
+        let is_hidden_in_tree = |mounted: &Mounted, mut id: NodeId| -> bool {
+            loop {
+                let Some(node) = mounted.nodes.get(&id) else {
+                    return true;
+                };
+                if node.hidden || node.opacity_zero {
+                    return true;
+                }
+                match node.parent {
+                    Some(pid) => id = pid,
+                    None => return false,
+                }
+            }
+        };
+        let body_id = mounted
+            .nodes
+            .iter()
+            .find_map(|(&id, node)| {
+                (node.label.as_deref() == Some("Task description")
+                    && !is_hidden_in_tree(&mounted, id))
+                .then_some(id)
+            })
+            .context("missing visible 'Task description' body editor inside New Task modal")?;
+        // Walk up from the inner 'Task description' editor node to the height-sized
+        // overflow_hidden body editor viewport container inside the modal.
+        let mut body_container_id = body_id;
+        let mut cur = mounted.nodes[&body_id].parent;
+        while let Some(pid) = cur {
+            if pid == modal_id {
+                break;
+            }
+            if let Some(pnode) = mounted.nodes.get(&pid) {
+                if pnode.overflow_hidden
+                    && mounted
+                        .abs_rect(pid)
+                        .is_some_and(|r| r.2 >= 400.0 && r.3 >= 100.0)
+                {
+                    body_container_id = pid;
+                    break;
+                }
+                cur = pnode.parent;
+            } else {
+                break;
+            }
+        }
+        let body_rect = mounted
+            .abs_rect(body_container_id)
+            .context("missing layout rect for 'Task description' body editor container")?;
+        ensure!(
+            body_rect.3 >= 220.0 && body_rect.2 >= 400.0,
+            "New Task modal body editor must be >= 220px tall and >= 400px wide (got {body_rect:?}, modal={modal_rect:?})"
+        );
+        ensure!(
+            body_rect.0 >= modal_rect.0 - 0.5
+                && body_rect.0 + body_rect.2 <= modal_rect.0 + modal_rect.2 + 0.5
+                && body_rect.1 >= modal_rect.1 - 0.5
+                && body_rect.1 + body_rect.3 <= create_rect.1 + 0.5
+                && body_rect.1 + body_rect.3 <= discard_rect.1 + 0.5
+                && body_rect.1 + body_rect.3 <= modal_rect.1 + modal_rect.3 + 0.5,
+            "New Task modal body editor rect {body_rect:?} clipped or overlapped footer (modal={modal_rect:?}, create={create_rect:?}, discard={discard_rect:?})"
+        );
+
         // Pressing the dimmed backdrop dismisses New Task while keeping Right Workbench open.
         let backdrop_id = mounted
             .nodes
@@ -4975,7 +5501,7 @@ fn verify_shortcuts_and_new_task_modal(now_ms: u64, trace: &mut EventTrace) -> R
             !mounted.has_text("New Task"),
             "New Task modal must unmount after backdrop dismiss"
         );
-        (modal_rect, create_rect, discard_rect)
+        (modal_rect, body_rect, create_rect, discard_rect)
     };
 
     trace.record_actor(
@@ -4985,6 +5511,7 @@ fn verify_shortcuts_and_new_task_modal(now_ms: u64, trace: &mut EventTrace) -> R
         "shortcuts_and_new_task_modal_verified",
         json!({
             "modal_rect": modal_rect,
+            "body_rect": body_rect,
             "create_rect": create_rect,
             "discard_rect": discard_rect,
         })
