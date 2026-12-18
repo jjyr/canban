@@ -1604,9 +1604,9 @@ pub(super) fn workbench_shell(ui: Ui) -> impl IntoElement {
                                 if let Some(ref target) = checkout
                                     && target.host_offline
                                 {
-                                    let host_label = ui
-                                        .snapshot
-                                        .with(|s| s.host_display_name(&target.host_id).to_owned());
+                                    let host_label = ui.snapshot.with_untracked(|s| {
+                                        s.host_display_name(&target.host_id).to_owned()
+                                    });
                                     return muted(format!("{host_label} offline")).into_element();
                                 }
                                 let checkout_key = checkout
