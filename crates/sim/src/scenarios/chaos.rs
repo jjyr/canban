@@ -604,8 +604,6 @@ impl ChaosProfile {
                 weights[32] += 14; // AgentSessionOp (agent.open/@mention/reply/interrupt/end/adopt)
                 weights[38] += 5; // DualWriteFailpoint (FP#1/FP#2)
                 weights[39] += 3; // ResolveReopenCard
-                weights[44] += 2; // BotChaos
-                weights[45] += 2; // RemoteHostReboot
                 weights[44] += 6; // BotChaos (Bots/Chat/ACP/MCP/PendingActions)
                 weights[45] += 2; // RemoteHostReboot
             }
@@ -655,11 +653,10 @@ impl ChaosProfile {
                 weights[37] += 2; // ProjectBundleOp
                 weights[38] += 3; // DualWriteFailpoint
                 weights[39] += 3; // ResolveReopenCard
-                weights[44] += 2; // BotChaos
-                weights[45] += 2; // RemoteHostReboot
                 weights[42] += 3; // AppFocus
                 weights[43] += 6; // GitHubPollingOp
                 weights[44] += 12; // BotChaos (Bots/Chat/ACP/MCP/PendingActions)
+                weights[45] += 2; // RemoteHostReboot
             }
         }
 

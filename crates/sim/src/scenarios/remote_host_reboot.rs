@@ -44,7 +44,8 @@
 use crate::{
     acp_fake::{SimAcpPermissionSpec, SimAcpScriptedTurn},
     exec::{SimGitRepo, SimShellOutcome},
-    oracle::InvariantOracle,
+    oracle::{InvariantOracle, assert_host_converged, assert_webui_snapshot_converged},
+    oracle_bots::assert_chat_messages_content_complete,
     scenarios::finalize_digest,
     webui_sim::{SimWebWsClient, SimWsInbound},
     world::{
@@ -61,7 +62,7 @@ use canban_bots::{
 use canban_types::{GLOBAL_PROJECT_ID, unqualified_entity_id};
 use canban_ui::web_sync::WebSyncEngine;
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::{collections::BTreeSet, path::Path, time::Duration};
 
 const TARGET_HOST: &str = "remote-a";
 const MOBILE_CLIENT: &str = "mobile-client";
@@ -704,9 +705,20 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         let drop_rec = telemetry_after_drop.last().unwrap();
         ensure!(
-            drop_rec.acp_session_id != pre_reboot_acp_sid,
-            "DropSessions (-32002) must fall back to a fresh session/new, got same id '{}'",
-            drop_rec.acp_session_id
+            drop_rec.acp_session_id != pre_reboot_acp_sid && drop_rec.turn_index == 0,
+            "DropSessions (-32002) must fall back to a fresh session/new (turn_index=0), got id='{}' turn_index={}",
+            drop_rec.acp_session_id,
+            drop_rec.turn_index
+        );
+        ensure!(
+            drop_rec.system_prompt_bytes > 0
+                || drop_rec
+                    .prompt_blocks
+                    .iter()
+                    .any(|b| b.contains("PHASE1_PARTIAL") || b.contains("Context")),
+            "DropSessions (-32002) fallback turn missing compacted/system context: sys_bytes={} blocks={:?}",
+            drop_rec.system_prompt_bytes,
+            drop_rec.prompt_blocks
         );
         let drop_msgs = list_thread_messages_desktop(world, MAIN_THREAD_ID)?;
         ensure!(
@@ -766,9 +778,20 @@ pub fn run(seed: u64) -> Result<u64> {
         let telemetry_after_unsup = acp.prompt_telemetry();
         let unsup_rec = telemetry_after_unsup.last().unwrap();
         ensure!(
-            unsup_rec.acp_session_id != drop_sid,
-            "RejectLoadUnsupported (-32601) must fall back to a fresh session/new, got same id '{}'",
-            unsup_rec.acp_session_id
+            unsup_rec.acp_session_id != drop_sid && unsup_rec.turn_index == 0,
+            "RejectLoadUnsupported (-32601) must fall back to a fresh session/new (turn_index=0), got id='{}' turn_index={}",
+            unsup_rec.acp_session_id,
+            unsup_rec.turn_index
+        );
+        ensure!(
+            unsup_rec.system_prompt_bytes > 0
+                || unsup_rec
+                    .prompt_blocks
+                    .iter()
+                    .any(|b| b.contains("PHASE1_DROP_FALLBACK_OK") || b.contains("Context")),
+            "RejectLoadUnsupported (-32601) fallback turn missing compacted/system context: sys_bytes={} blocks={:?}",
+            unsup_rec.system_prompt_bytes,
+            unsup_rec.prompt_blocks
         );
         let unsup_msgs = list_thread_messages_desktop(world, MAIN_THREAD_ID)?;
         ensure!(
@@ -864,6 +887,31 @@ pub fn run(seed: u64) -> Result<u64> {
                     && t.runtime
                         .as_ref()
                         .is_some_and(|r| r.connection == "connected")
+            }))
+        })?;
+
+        // 1b. Active `ConfigurationSession` (`configuration.open` via Desktop RPC) — directly
+        //     tests GAP 3 (must transition to `"failed"`, never `"unknown"`, with zero slot leak).
+        let cfg_open_resp = world.client_call(
+            "configuration.open",
+            json!({
+                "host_id": TARGET_HOST,
+                "project_id": pid,
+            }),
+            Some(&pid),
+        )?;
+        let cfg_session_id = unqualified_entity_id(
+            cfg_open_resp["terminal_id"]
+                .as_str()
+                .or_else(|| cfg_open_resp["id"].as_str())
+                .context("configuration.open missing terminal_id")?,
+        )
+        .to_owned();
+        world.wait_until(10_000, |w| {
+            let snap = w.server(TARGET_HOST).unwrap().snapshot()?;
+            Ok(snap.configuration_sessions.iter().any(|s| {
+                s.id == cfg_session_id
+                    && matches!(s.state.as_str(), "starting" | "running" | "working")
             }))
         })?;
 
@@ -1154,7 +1202,24 @@ pub fn run(seed: u64) -> Result<u64> {
             }))
         })?;
 
-        // Verify `waiting_script` exited cleanly (not stuck in `waiting_script`).
+        // Verify `ConfigurationSession` transitioned cleanly to `"failed"` (not `"unknown"` / `"running"`).
+        {
+            let snap = world.server(TARGET_HOST).unwrap().snapshot()?;
+            let cfg_sess = snap
+                .configuration_sessions
+                .iter()
+                .find(|s| s.id == cfg_session_id)
+                .context("pre-reboot ConfigurationSession missing from snapshot")?;
+            ensure!(
+                cfg_sess.state == "failed",
+                "expected pre-reboot ConfigurationSession '{}' to transition to 'failed' (GAP 3), got '{}'",
+                cfg_sess.id,
+                cfg_sess.state
+            );
+        }
+
+        // Verify `waiting_script` detected the Herdr Core identity change, recorded `outcome == "failed"`
+        // + error, and transitioned out of `waiting_script` into `waiting_approval` for human recovery.
         {
             let snap = world.server(TARGET_HOST).unwrap().snapshot()?;
             let script_wf = snap
@@ -1162,9 +1227,21 @@ pub fn run(seed: u64) -> Result<u64> {
                 .iter()
                 .find(|r| r.card_id.as_deref() == Some(raw_script_cid.as_str()))
                 .context("script workflow_run missing after reboot")?;
+            let step_outcome = script_wf
+                .outputs
+                .get("run_script")
+                .and_then(|o| o.get("outcome"))
+                .and_then(|v| v.as_str());
             ensure!(
-                script_wf.state != "waiting_script",
-                "waiting_script WorkflowRun remained stuck after herdr reboot: {script_wf:?}"
+                script_wf.state == "waiting_approval"
+                    && step_outcome == Some("failed")
+                    && script_wf
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("failed")),
+                "waiting_script WorkflowRun must exit with failed outcome into waiting_approval after herdr reboot, got state='{}' outcome={step_outcome:?} error={:?}",
+                script_wf.state,
+                script_wf.error
             );
         }
 
@@ -1440,6 +1517,32 @@ pub fn run(seed: u64) -> Result<u64> {
             },
         );
 
+        // Explicitly assert pre-reboot orchestration (subagent + permission badge) is ingested
+        // BEFORE reboot so post-reboot reconciliation assertions can NEVER pass vacuously!
+        world.wait_until(10_000, |w| {
+            let snap = w.server(TARGET_HOST).unwrap().snapshot()?;
+            let main_th = snap.chat_threads.iter().find(|t| t.id == MAIN_THREAD_ID);
+            Ok(main_th
+                .and_then(|t| t.active_orchestration.as_ref())
+                .is_some_and(|b| b.active_subagents >= 1))
+        })?;
+        let pre_p3_msgs = list_thread_messages_desktop(world, MAIN_THREAD_ID)?;
+        ensure!(
+            pre_p3_msgs.iter().any(|m| {
+                m.parts.iter().any(|p| {
+                    matches!(
+                        p,
+                        ChatContentPart::Subagent { status, .. }
+                            if matches!(
+                                status.as_str(),
+                                "running" | "pending_init" | "waiting" | "waiting_permission"
+                            )
+                    )
+                })
+            }),
+            "expected an active inline Subagent part on MAIN_THREAD_ID BEFORE Phase 3 reboot"
+        );
+
         // Push inbound Telegram message and wait for its slow ACP turn to start!
         acp.enqueue_turn(make_slow_permission_turn(
             "TG_REBOOT_TURN",
@@ -1485,7 +1588,8 @@ pub fn run(seed: u64) -> Result<u64> {
         let after_p3_boot_ms = world.server(TARGET_HOST).unwrap().now_ms();
         world.quiesce_natural(30_000)?;
 
-        // 1. Assert orchestration reconciled (`active_orchestration` cleared, no open permission).
+        // 1. Assert orchestration reconciled (`active_orchestration` cleared, no open permission,
+        //    and inline Subagent part transitioned to terminal with `pending_action_id == None`).
         {
             let snap = world.server(TARGET_HOST).unwrap().snapshot()?;
             let main_th = snap
@@ -1506,6 +1610,37 @@ pub fn run(seed: u64) -> Result<u64> {
                 "expected 0 open permission actions after Phase 3 reboot"
             );
         }
+        {
+            let post_p3_msgs = list_thread_messages_desktop(world, MAIN_THREAD_ID)?;
+            let mut saw_reconciled_subagent = false;
+            for m in &post_p3_msgs {
+                for p in &m.parts {
+                    if let ChatContentPart::Subagent {
+                        status,
+                        pending_action_id,
+                        ..
+                    } = p
+                    {
+                        ensure!(
+                            matches!(
+                                status.as_str(),
+                                "cancelled" | "stopped" | "failed" | "completed"
+                            ),
+                            "inline Subagent part remained non-terminal ('{status}') after reboot"
+                        );
+                        ensure!(
+                            pending_action_id.is_none(),
+                            "inline Subagent part retained stale pending_action_id={pending_action_id:?} after reboot"
+                        );
+                        saw_reconciled_subagent = true;
+                    }
+                }
+            }
+            ensure!(
+                saw_reconciled_subagent,
+                "expected reconciled inline Subagent part on MAIN_THREAD_ID after Phase 3 reboot"
+            );
+        }
 
         // 2. Assert `BotSchedule` advanced `next_run_at` past boot without a missed-cron storm!
         {
@@ -1521,6 +1656,15 @@ pub fn run(seed: u64) -> Result<u64> {
             ensure!(
                 next_run >= after_p3_boot_ms && next_run > before_p3_reboot_ms + 60_000,
                 "BotSchedule next_run_at ({next_run}) did not advance cleanly past 65s downtime boot ({after_p3_boot_ms})"
+            );
+            let post_p3_msgs = list_thread_messages_desktop(world, MAIN_THREAD_ID)?;
+            let schedule_trigger_count = post_p3_msgs
+                .iter()
+                .filter(|m| m.sender_id.starts_with("schedule:"))
+                .count();
+            ensure!(
+                schedule_trigger_count <= 1,
+                "BotSchedule missed-cron storm detected after 65s downtime: {schedule_trigger_count} schedule triggers"
             );
         }
 
@@ -1565,42 +1709,47 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // 4. Full Task/Conversation/Bot content parity across Desktop + Mobile + WebUI!
+        let server_snap = world.server(TARGET_HOST).unwrap().snapshot()?;
+        let server_msgs: Vec<ChatMessage> = serde_json::from_value(
+            world
+                .server(TARGET_HOST)
+                .unwrap()
+                .call(
+                    "chat.messages.list",
+                    json!({ "thread_id": MAIN_THREAD_ID, "limit": MAX_MESSAGES_PER_THREAD }),
+                )?
+                .get("messages")
+                .cloned()
+                .unwrap_or_else(|| json!([])),
+        )?;
         let final_desktop_msgs = list_thread_messages_desktop(world, MAIN_THREAD_ID)?;
         let final_mobile_msgs = list_thread_messages_mobile(world, MAIN_THREAD_ID)?;
         let final_web_msgs = list_thread_messages_web(world, &web_token, MAIN_THREAD_ID)?;
-        ensure!(
-            final_desktop_msgs.len() == final_mobile_msgs.len()
-                && final_desktop_msgs.len() == final_web_msgs.len(),
-            "Desktop ({}) / Mobile ({}) / WebUI ({}) message count mismatch after reboots",
-            final_desktop_msgs.len(),
-            final_mobile_msgs.len(),
-            final_web_msgs.len()
-        );
-        for ((d, m), w) in final_desktop_msgs
-            .iter()
-            .zip(final_mobile_msgs.iter())
-            .zip(final_web_msgs.iter())
-        {
-            ensure!(
-                d.id == m.id && d.id == w.id && d.status == m.status && d.status == w.status,
-                "message parity mismatch across Desktop/Mobile/WebUI: d={d:?} m={m:?} w={w:?}"
-            );
-        }
+        assert_chat_messages_content_complete(&server_msgs, &final_desktop_msgs, "desktop/main")?;
+        assert_chat_messages_content_complete(&server_msgs, &final_mobile_msgs, "mobile/main")?;
+        assert_chat_messages_content_complete(&server_msgs, &final_web_msgs, "webui/main")?;
 
-        // Verify Desktop & Mobile both converged on `remote-a` snapshots, plus WebUI `app.state`.
+        // Verify full Desktop, Mobile, and WebUI snapshot convergence against `remote-a`!
+        let desktop_merged = world.client_merged_snapshot()?;
+        let mobile_merged = world.client_merged_snapshot_on(MOBILE_CLIENT)?;
+        let no_conflicts = BTreeSet::new();
+        assert_host_converged(TARGET_HOST, &server_snap, &desktop_merged, &no_conflicts)?;
+        assert_host_converged(TARGET_HOST, &server_snap, &mobile_merged, &no_conflicts)?;
+
         let web_state = world.web_rpc(
             TARGET_HOST,
             &web_token,
             "app.state",
             json!({ "view": "mobile" }),
         )?;
+        let web_snap: canban_types::Snapshot =
+            serde_json::from_value(web_state["snapshot"].clone())
+                .context("deserialize final WebUI snapshot")?;
+        assert_webui_snapshot_converged(&server_snap, &web_snap, TARGET_HOST)?;
         ensure!(
-            web_state["snapshot"]["cards"].is_array() && web_state["snapshot"]["bots"].is_array(),
-            "WebUI app.state missing cards/bots after multi-reboot recovery: {web_state}"
-        );
-        ensure!(
-            world.clients.contains_key(PRIMARY_CLIENT) && world.clients.contains_key(MOBILE_CLIENT),
-            "Desktop and Mobile clients must remain connected"
+            world.clients[PRIMARY_CLIENT].client().is_some()
+                && world.clients[MOBILE_CLIENT].client().is_some(),
+            "Desktop and Mobile clients must remain live and connected"
         );
 
         oracle.check_final_invariants(world)?;
