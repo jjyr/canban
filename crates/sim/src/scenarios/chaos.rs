@@ -6399,17 +6399,32 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                         match kind {
                             0 => {
                                 if world.github.close_pr_unmerged(gh_repo, *pr_num) {
-                                    if can_drive && !srv_blocked {
-                                        let _ = check_expected_chaos_err(
+                                    let synced = if can_drive && !srv_blocked {
+                                        check_expected_chaos_err(
                                             "github.sync",
                                             world.client_call(
                                                 "github.sync",
                                                 json!({ "project_id": gh_pid }),
                                                 Some(&gh_pid),
                                             ),
-                                        )?;
+                                        )?
+                                        .is_some()
+                                    } else {
+                                        false
+                                    };
+                                    let server_observed_closed = synced
+                                        && world.server(server_key(&gh_host)).is_some_and(|s| {
+                                            s.snapshot().is_ok_and(|snap| {
+                                                snap.cards.iter().any(|c| {
+                                                    c.pull_request.as_ref().is_some_and(|pr| {
+                                                        pr.number == *pr_num && pr.state == "closed"
+                                                    })
+                                                })
+                                            })
+                                        });
+                                    if server_observed_closed {
+                                        oracle.record_closed_pr(world, gh_repo, *pr_num);
                                     }
-                                    oracle.record_closed_pr(world, gh_repo, *pr_num);
                                     world.hit("chaos.github_close_pr_unmerged");
                                 }
                             }
@@ -6583,16 +6598,23 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
 
         // 3. Disable cron schedules and flush pending GitHub cache updates via `MultiHostClient`
         //    so the convergence check sees stable authoritative state after the last generated op.
+        //    A previously half-open/RST yamux connection may surface on the first post-repair RPC
+        //    before `MultiHostClient` reconnects; retry once after reconnect so cleanup converges.
         for (sid, _) in &schedule_entries {
-            let _ = world.client_call(
-                "schedule.toggle",
-                json!({
-                    "host_id": wf_host,
-                    "schedule_id": sid,
-                    "enabled": false,
-                }),
-                Some(&wf_pid),
-            )?;
+            let toggle_params = json!({
+                "host_id": wf_host,
+                "schedule_id": sid,
+                "enabled": false,
+            });
+            if world
+                .client_call("schedule.toggle", toggle_params.clone(), Some(&wf_pid))
+                .is_err()
+            {
+                let _ = world.wait_until(2 * RPC_READ_TIMEOUT_MS, |w| {
+                    Ok(host_is_connected(w, PRIMARY_CLIENT, &wf_host))
+                });
+                let _ = world.client_call("schedule.toggle", toggle_params, Some(&wf_pid))?;
+            }
         }
         if (profile.enable_github_faults || profile.enable_review_pr)
             && world.server(server_key(&gh_host)).is_some()
@@ -6619,14 +6641,19 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
             )) = archive_proj
         {
             let srv_name = server_key(arch_host);
-            let _ = world.client_call(
-                "project.restore",
-                json!({
-                    "host_id": arch_host,
-                    "project_id": arch_q_pid,
-                }),
-                Some(arch_q_pid),
-            )?;
+            let restore_params = json!({
+                "host_id": arch_host,
+                "project_id": arch_q_pid,
+            });
+            if world
+                .client_call("project.restore", restore_params.clone(), Some(arch_q_pid))
+                .is_err()
+            {
+                let _ = world.wait_until(2 * RPC_READ_TIMEOUT_MS, |w| {
+                    Ok(host_is_connected(w, PRIMARY_CLIENT, arch_host))
+                });
+                let _ = world.client_call("project.restore", restore_params, Some(arch_q_pid))?;
+            }
             oracle.mark_project_restored(srv_name, arch_raw_pid);
             let snap = world.server(srv_name).unwrap().snapshot()?;
             ensure!(
