@@ -22,17 +22,6 @@ macro_rules! platform_str {
         {
             $mac
         }
-        #[cfg(target_os = "macos")]
-        {
-            on_key_with(
-                "mod+shift+j",
-                KeyOptions {
-                    when: When::Always,
-                    ..Default::default()
-                },
-                move |_| execute(ui.focused_pane(), "toggle-workbench-shell"),
-            );
-        }
         #[cfg(not(target_os = "macos"))]
         {
             $other
@@ -1647,8 +1636,9 @@ pub fn bindings(ui: Ui) {
                     && ui.files.sidebar_focused.get_untracked()
                     && ui.files.workbench_tab.get_untracked()
                         == crate::files::sidebar::WorkbenchTab::Files
+                    && ui.files.selected.with_untracked(Option::is_some)
                 {
-                    // Let Files editor's `mod+shift+s` (Save As) handle the shortcut when editing.
+                    // Let Files editor's `mod+shift+s` (Save As) handle the shortcut when a document is open.
                     return;
                 }
                 if command.id == "new-terminal"
@@ -1769,17 +1759,6 @@ mod tests {
                 .iter()
                 .any(|(k, _)| *k == shortcuts::NEW_TERMINAL_KEY)
         );
-        #[cfg(target_os = "macos")]
-        {
-            on_key_with(
-                "mod+shift+j",
-                KeyOptions {
-                    when: When::Always,
-                    ..Default::default()
-                },
-                move |_| execute(ui.focused_pane(), "toggle-workbench-shell"),
-            );
-        }
         #[cfg(not(target_os = "macos"))]
         {
             for cmd in CATALOG {

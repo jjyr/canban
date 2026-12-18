@@ -1780,12 +1780,6 @@ pub fn screen(ui: Ui) -> impl IntoElement {
         }
     });
 
-    effect(move || {
-        if st.compact.get() && st.refresh_pending.get() && !reads_busy(st) {
-            untracked(|| refresh(ui));
-        }
-    });
-
     view()
         .flex_1()
         .w_full()

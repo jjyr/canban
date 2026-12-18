@@ -1411,7 +1411,7 @@ pub(crate) fn chrome_scoped(ui: Ui, project_filter: Option<ProjectFileScope>) ->
         .map(|s| s.directory.clone())
         .unwrap_or_default();
     let tree_open = ui.files.tree_open;
-    let quick_open_hint = if apple_keys() { "⌘P" } else { "Ctrl+P" };
+    let quick_open_hint = crate::commands::shortcuts::OPEN_FILE_DISPLAY;
 
     view()
         .h_full()
@@ -2954,7 +2954,7 @@ pub(crate) fn screen_scoped(ui: Ui, project_filter: Option<ProjectFileScope>) ->
     let tree_filter_narrow = project_filter.clone();
     let tree_filter_wide = project_filter.clone();
     let panel_width = signal(0_f32);
-    let is_wide = computed(move || ui.files.workbench_wide.get() || panel_width.get() >= 560.0);
+    let is_wide = computed(move || panel_width.get() >= 560.0);
 
     let active = computed(move || {
         let selected = ui.files.selected.get();

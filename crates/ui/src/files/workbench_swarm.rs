@@ -206,12 +206,29 @@ pub(super) fn workbench_swarm(ui: Ui) -> impl IntoElement {
     let workspace_swarms: Memo<Vec<SwarmSwitcherEntry>> = computed(move || {
         let pane = ui.focused_pane();
         let _ = pane.chats.selected_thread.get();
-        let _ = pane.chats.orchestration.swarm_list.with(|l| l.swarms.len());
+        let _ = pane.chats.orchestration.swarm_list.with(|l| {
+            l.swarms
+                .iter()
+                .map(|s| {
+                    (
+                        s.id.clone(),
+                        s.status,
+                        s.updated_at,
+                        s.title.clone(),
+                        s.thread_id.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
         let _ = ui.snapshot.with(|s| {
             s.chat_threads
                 .iter()
-                .filter(|t| t.active_orchestration.is_some())
-                .count()
+                .filter_map(|t| {
+                    t.active_orchestration
+                        .as_ref()
+                        .map(|o| (t.id.clone(), t.title.clone(), o.clone()))
+                })
+                .collect::<Vec<_>>()
         });
         collect_switcher_swarms_untracked(pane)
     });
@@ -283,76 +300,89 @@ pub(super) fn workbench_swarm(ui: Ui) -> impl IntoElement {
                         item.status == SwarmStatus::Active,
                     );
 
-                    col =
-                        col.child(
-                            press_target()
-                                .w_full()
-                                .min_w(px(0.))
-                                .pl_2p5()
-                                .pr_3()
-                                .py_2()
-                                .border_l(px(2.))
-                                .border_color(rail_color)
-                                .border_b_1()
-                                .border_color(BORDER)
-                                .hover(|s| s.bg(INSET))
-                                .focus(|s| s.border_1().border_color(ACCENT))
-                                .flex_col()
-                                .gap_0p5()
-                                .on_press(move || {
-                                    let target_pane = ui.focused_pane();
-                                    open_swarm_inspector(
-                                        target_pane,
-                                        tid.clone(),
-                                        sid.clone(),
-                                        title.clone(),
-                                        InspectorTab::Board,
-                                        None,
-                                    );
-                                })
-                                .child(
-                                    view()
-                                        .w_full()
-                                        .min_w(px(0.))
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            view()
-                                                .flex_1()
-                                                .min_w(px(0.))
-                                                .flex_row()
-                                                .items_center()
-                                                .gap_1p5()
-                                                .child(dot_el)
-                                                .child(
-                                                    label(item.title)
-                                                        .text_size(px(12.5))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .truncate()
-                                                        .min_w(px(0.)),
-                                                ),
-                                        )
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap_1p5()
-                                                .flex_shrink_0()
-                                                .children(elapsed_el)
-                                                .children((!meta_right.is_empty()).then(|| {
-                                                    muted(meta_right)
-                                                        .font_family(MONO_FONT)
-                                                        .tabular_nums()
-                                                        .text_size(px(11.))
-                                                })),
-                                        ),
-                                )
-                                .children(subtitle.map(|sub| {
-                                    muted(sub).text_size(px(11.)).truncate().min_w(px(0.))
-                                })),
-                        );
+                    col = col.child(
+                        press_target()
+                            .w_full()
+                            .min_w(px(0.))
+                            .border_b_1()
+                            .border_color(BORDER)
+                            .hover(|s| s.bg(INSET))
+                            .focus(|s| s.border_1().border_color(ACCENT))
+                            .flex_row()
+                            .items_stretch()
+                            .on_press(move || {
+                                let target_pane = ui.focused_pane();
+                                open_swarm_inspector(
+                                    target_pane,
+                                    tid.clone(),
+                                    sid.clone(),
+                                    title.clone(),
+                                    InspectorTab::Board,
+                                    None,
+                                );
+                            })
+                            .child(
+                                view()
+                                    .w(px(2.))
+                                    .flex_shrink_0()
+                                    .self_stretch()
+                                    .bg(rail_color),
+                            )
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .pl_2p5()
+                                    .pr_3()
+                                    .py_2()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        view()
+                                            .w_full()
+                                            .min_w(px(0.))
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                view()
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(dot_el)
+                                                    .child(
+                                                        label(item.title)
+                                                            .text_size(px(12.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .truncate()
+                                                            .min_w(px(0.)),
+                                                    ),
+                                            )
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .flex_shrink_0()
+                                                    .children(elapsed_el)
+                                                    .children((!meta_right.is_empty()).then(
+                                                        || {
+                                                            muted(meta_right)
+                                                                .font_family(MONO_FONT)
+                                                                .tabular_nums()
+                                                                .text_size(px(11.))
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    .children(subtitle.map(|sub| {
+                                        muted(sub).text_size(px(11.)).truncate().min_w(px(0.))
+                                    })),
+                            ),
+                    );
                 }
                 scroll().flex_1().min_h(px(0.)).child(col).into_element()
             };

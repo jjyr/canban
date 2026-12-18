@@ -4171,16 +4171,12 @@ fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoElement {
             }
 
             if !approvals.is_empty() {
-                let mut approvals_sec = view()
-                    .w_full()
+                let mut approvals_body = view()
+                    .flex_1()
                     .min_w(px(0.))
                     .pl_2p5()
                     .pr_3()
                     .py_2()
-                    .border_l(px(2.))
-                    .border_color(ATTENTION)
-                    .border_b_1()
-                    .border_color(BORDER)
                     .gap_2()
                     .child(
                         text(format!("APPROVALS · {}", approvals.len()))
@@ -4190,12 +4186,28 @@ fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoElement {
                     );
                 for (idx, (worker_tag, aid, pa)) in approvals.into_iter().enumerate() {
                     if idx > 0 {
-                        approvals_sec = approvals_sec.child(hairline_sep());
+                        approvals_body = approvals_body.child(hairline_sep());
                     }
-                    approvals_sec =
-                        approvals_sec.child(render_roster_approval_row(ui, worker_tag, aid, pa));
+                    approvals_body =
+                        approvals_body.child(render_roster_approval_row(ui, worker_tag, aid, pa));
                 }
-                col = col.child(approvals_sec);
+                col = col.child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.))
+                        .flex_row()
+                        .items_stretch()
+                        .border_b_1()
+                        .border_color(BORDER)
+                        .child(
+                            view()
+                                .w(px(2.))
+                                .flex_shrink_0()
+                                .self_stretch()
+                                .bg(ATTENTION),
+                        )
+                        .child(approvals_body),
+                );
             }
 
             // 2. Flat High-Density Worker Rows (1px hairlines, 2px semantic left rails).
@@ -4481,16 +4493,12 @@ fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoElement {
                     actions_row = actions_row.child(render_worker_worktree_actions(ui, wt));
                 }
 
-                let mut worker_row = view()
-                    .w_full()
+                let mut worker_body = view()
+                    .flex_1()
                     .min_w(px(0.))
                     .pl_2p5()
                     .pr_3()
                     .py_2()
-                    .border_l(px(2.))
-                    .border_color(rail_color)
-                    .border_b_1()
-                    .border_color(BORDER)
                     .gap_1()
                     .child(line1)
                     .children(line2)
@@ -4504,7 +4512,7 @@ fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoElement {
                         orch.inline_steer_open
                             .with(|open| open.as_deref() == Some(rid_check.as_str()))
                     });
-                    worker_row = worker_row.child(when(
+                    worker_body = worker_body.child(when(
                         move || steer_open.get(),
                         move || {
                             let tid_submit = tid_send.clone();
@@ -4564,6 +4572,22 @@ fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoElement {
                         },
                     ));
                 }
+
+                let worker_row = view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .flex_row()
+                    .items_stretch()
+                    .border_b_1()
+                    .border_color(BORDER)
+                    .child(
+                        view()
+                            .w(px(2.))
+                            .flex_shrink_0()
+                            .self_stretch()
+                            .bg(rail_color),
+                    )
+                    .child(worker_body);
 
                 col = col.child(worker_row);
             }
@@ -5050,16 +5074,12 @@ fn render_inspector_board_tab(ui: Ui, thread_id: String) -> View {
                             .child(left_hdr)
                             .children(desktop_live_relative_time_el(ui, msg.created_at));
 
-                        let mut msg_row = view()
-                            .w_full()
+                        let mut msg_body = view()
+                            .flex_1()
                             .min_w(px(0.))
                             .pl_2p5()
                             .pr_3()
                             .py_2()
-                            .border_l(px(2.))
-                            .border_color(rail_color)
-                            .border_b_1()
-                            .border_color(BORDER)
                             .gap_1()
                             .child(header_row);
 
@@ -5112,12 +5132,28 @@ fn render_inspector_board_tab(ui: Ui, thread_id: String) -> View {
                                         ),
                                 );
                             }
-                            msg_row = msg_row.child(mentions_row);
+                            msg_body = msg_body.child(mentions_row);
                         }
 
-                        msg_row = msg_row
+                        msg_body = msg_body
                             .child(super::view::chat_rich_reader_pub(ui, &tid_feed, &msg.text));
-                        col = col.child(msg_row);
+                        col = col.child(
+                            view()
+                                .w_full()
+                                .min_w(px(0.))
+                                .flex_row()
+                                .items_stretch()
+                                .border_b_1()
+                                .border_color(BORDER)
+                                .child(
+                                    view()
+                                        .w(px(2.))
+                                        .flex_shrink_0()
+                                        .self_stretch()
+                                        .bg(rail_color),
+                                )
+                                .child(msg_body),
+                        );
                     }
                     col.into_element()
                 })),

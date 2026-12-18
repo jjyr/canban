@@ -544,6 +544,14 @@ pub(super) fn file_tree_view(
     let scope_toolbar_refresh = scope.clone();
     let scope_submit = scope.clone();
 
+    let filter_placeholder = if compact_width {
+        "Filter…".to_owned()
+    } else {
+        format!(
+            "Filter files ({})…",
+            crate::commands::shortcuts::OPEN_FILE_DISPLAY
+        )
+    };
     let toolbar = view()
         .w_full()
         .h(px(32.))
@@ -559,11 +567,7 @@ pub(super) fn file_tree_view(
             bound_field(
                 move || tree.filter.get(),
                 move |next| tree.filter.set(next.to_owned()),
-                if compact_width {
-                    "Filter…"
-                } else {
-                    "Filter files or ⌘P…"
-                },
+                &filter_placeholder,
             )
             .label("Filter files")
             .min_w(px(0.))
@@ -1244,7 +1248,7 @@ pub(super) fn file_tree_view(
                     view()
                         .px_2()
                         .py_1()
-                        .child(muted("List truncated — use filter or ⌘P").text_size(px(11.))),
+                        .child(muted("Truncated (1,000+)").text_size(px(11.))),
                 );
             }
             col.into_element()
@@ -1329,6 +1333,7 @@ pub(super) fn open_breadcrumb_dir_menu(
     let host = scope.host.clone();
     let directory = scope.directory.clone();
     let req_rel = norm.clone();
+    let epoch = ui.files.tree.list_epoch.get_untracked();
     ui.spawn(async move {
         let res = ui
             .call_pane_rpc(
@@ -1344,16 +1349,18 @@ pub(super) fn open_breadcrumb_dir_menu(
             .and_then(|value| Ok(serde_json::from_value::<WorkspaceDirList>(value)?));
         let entries = match res {
             Ok(listed) => {
-                insert_cached_dir(
-                    ui.files.tree,
-                    req_rel,
-                    CachedDir {
-                        entries: listed.entries.clone(),
-                        truncated: listed.truncated,
-                        loading: false,
-                        error: None,
-                    },
-                );
+                if ui.files.tree.list_epoch.try_get() == Some(epoch) {
+                    insert_cached_dir(
+                        ui.files.tree,
+                        req_rel,
+                        CachedDir {
+                            entries: listed.entries.clone(),
+                            truncated: listed.truncated,
+                            loading: false,
+                            error: None,
+                        },
+                    );
+                }
                 listed.entries
             }
             Err(_) => Vec::new(),

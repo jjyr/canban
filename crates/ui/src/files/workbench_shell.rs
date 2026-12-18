@@ -348,18 +348,60 @@ fn infer_origin_for_entry(ui: Ui, e: &crate::terminals::Entry) -> Option<ShellOr
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let project_id = e.project_id.clone().unwrap_or_default();
-    let cwd = dir.or_else(|| {
-        if project_id.is_empty() {
-            return None;
-        }
+    let cwd = if !project_id.is_empty() {
         ui.snapshot.with_untracked(|s| {
-            s.projects
+            let proj_dir = s
+                .projects
                 .iter()
                 .find(|p| p.id == project_id)
                 .map(|p| p.directory.clone())
-                .filter(|d| !d.trim().is_empty())
+                .filter(|d| !d.trim().is_empty());
+            // If this shell originated on a Card with a dedicated worktree, keep it anchored there.
+            let card_wt = e.saved.origin_card_id.as_deref().and_then(|cid| {
+                s.cards
+                    .iter()
+                    .find(|c| c.id == cid && c.removed_at.is_none())
+                    .and_then(|c| {
+                        c.worktree
+                            .as_deref()
+                            .filter(|p| !p.trim().is_empty())
+                            .or_else(|| c.workspace.as_ref().map(|w| w.path.as_str()))
+                            .filter(|p| !p.trim().is_empty())
+                            .map(str::to_owned)
+                    })
+            });
+            // Keep an observed dir only if it matches a known checkout (project root, managed worktree,
+            // or card worktree) for this project. If the user `cd`'d outside the project (e.g. `/tmp`)
+            // before an app restart, anchor back to the owning card worktree or project root so the tab
+            // never vanishes on reload.
+            if let Some(ref observed) = dir {
+                let obs_norm = normalize_dir_for_cmp(observed);
+                let known_in_project = proj_dir
+                    .as_deref()
+                    .is_some_and(|p| normalize_dir_for_cmp(p) == obs_norm)
+                    || s.worktrees.iter().any(|w| {
+                        w.project_id == project_id && normalize_dir_for_cmp(&w.path) == obs_norm
+                    })
+                    || s.cards.iter().any(|c| {
+                        c.project_id == project_id
+                            && c.removed_at.is_none()
+                            && (c
+                                .worktree
+                                .as_deref()
+                                .is_some_and(|p| normalize_dir_for_cmp(p) == obs_norm)
+                                || c.workspace
+                                    .as_ref()
+                                    .is_some_and(|w| normalize_dir_for_cmp(&w.path) == obs_norm))
+                    });
+                if known_in_project {
+                    return Some(observed.clone());
+                }
+            }
+            card_wt.or(proj_dir).or(dir)
         })
-    })?;
+    } else {
+        dir
+    }?;
     Some(ShellOriginCheckout {
         host_id: if e.host_id.is_empty() {
             "local".to_owned()
@@ -457,7 +499,7 @@ fn create_shell_in_target(
             *cur = None;
         }
     });
-    if !crate::backend::is_connected() {
+    if !ui.has_rpc_dispatcher() {
         crate::terminals::launch_custom(ui, params);
         let new_id = ui.files.shell_terminal_id.get_untracked();
         if !new_id.is_empty() {
@@ -512,7 +554,7 @@ fn create_shell_in_target(
 }
 
 fn clear_shell(ui: Ui, id: &str) {
-    if id.is_empty() || !crate::backend::is_connected() {
+    if id.is_empty() || !ui.has_rpc_dispatcher() {
         return;
     }
     dispatch(
@@ -528,7 +570,7 @@ fn clear_shell(ui: Ui, id: &str) {
 }
 
 fn interrupt_shell(ui: Ui, id: &str) {
-    if id.is_empty() || !crate::backend::is_connected() {
+    if id.is_empty() || !ui.has_rpc_dispatcher() {
         return;
     }
     dispatch(ui, "terminal.interrupt", json!({ "terminal_id": id }));
@@ -536,7 +578,7 @@ fn interrupt_shell(ui: Ui, id: &str) {
 }
 
 fn send_cd_back(ui: Ui, id: &str, checkout_root: &str) {
-    if id.is_empty() || checkout_root.trim().is_empty() || !crate::backend::is_connected() {
+    if id.is_empty() || checkout_root.trim().is_empty() || !ui.has_rpc_dispatcher() {
         return;
     }
     dispatch(
@@ -599,7 +641,7 @@ fn build_shell_tab_menu_items(ui: Ui, item: &ShellTabRow) -> Vec<MenuItem> {
     let int_id = item.id.clone();
     let restart_id = item.id.clone();
     let close_id = item.id.clone();
-    let writable = !item.ended && !item.read_only && crate::backend::is_connected();
+    let writable = !item.ended && !item.read_only && ui.has_rpc_dispatcher();
 
     vec![
         MenuItem::new("Rename…").on_select(move || {
@@ -1045,7 +1087,7 @@ pub(super) fn workbench_shell(ui: Ui) -> impl IntoElement {
     });
     let active_is_writable = computed(move || {
         !active_is_ended.get()
-            && crate::backend::is_connected()
+            && ui.has_rpc_dispatcher()
             && target.with(|t| t.as_ref().is_some_and(|(_, _, _, ro, _, _)| !*ro))
     });
     let active_command_running = computed(move || {
@@ -1101,7 +1143,7 @@ pub(super) fn workbench_shell(ui: Ui) -> impl IntoElement {
             && ui.files.workbench_tab.get() == WorkbenchTab::Shell
             && has_live_target.get()
             && !active_is_ended.get()
-            && !ui.quick_open.get()
+            && !ui.focused_pane().quick_open.get()
             && ui.utility_popup.get().is_empty()
             && !ui.native_modal.get(),
     };
@@ -1467,7 +1509,11 @@ pub(super) fn workbench_shell(ui: Ui) -> impl IntoElement {
                                 .hover(|s| s.bg(INSET))
                                 .focus(|s| s.border_1().border_color(ACCENT))
                                 .accessibility_label("Clear terminal")
-                                .tooltip(hint_tooltip("Clear (⌘K)"))
+                                .tooltip(hint_tooltip(if cfg!(target_os = "macos") {
+                                    "Clear (⌘K)"
+                                } else {
+                                    "Clear (Ctrl+L)"
+                                }))
                                 .disabled(move || !active_is_writable.get())
                                 .on_press(move |_: &()| {
                                     let id = selected_id.get_untracked();

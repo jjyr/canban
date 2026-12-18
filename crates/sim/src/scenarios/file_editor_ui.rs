@@ -1396,7 +1396,7 @@ fn verify_workbench(now: u64, seed: u64) -> Result<()> {
     wb.command("toggle-workbench-shell")?;
     ensure!(
         wb.mounted.node("Close Workbench").is_some()
-            && wb.mounted.has_text("+ Shell")
+            && wb.mounted.node("New shell").is_some()
             && !wb.mounted.has_text("New Shell"),
         "opening Workbench Shell must mount live auxiliary shell without empty overlay"
     );

@@ -339,31 +339,43 @@ pub fn parse_agy_members(raw: &str) -> Result<AgyMembersParseResult> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let raw_workspace_str = m
+            .workspace
+            .as_ref()
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let workspace_mode = m
             .workspace_mode
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                raw_workspace_str.filter(|s| {
+                    s.eq_ignore_ascii_case("inherit")
+                        || s.eq_ignore_ascii_case("share")
+                        || s.eq_ignore_ascii_case("branch")
+                })
+            })
             .map(str::to_owned);
         let workspace_path = m
             .workspace_path
             .as_deref()
             .or(m.worktree_path.as_deref())
+            .or_else(|| raw_workspace_str.filter(|s| std::path::Path::new(s).is_absolute()))
             .or_else(|| {
                 m.workspace.as_ref().and_then(|v| {
-                    v.as_str().or_else(|| {
-                        v.as_object().and_then(|obj| {
-                            obj.get("path")
-                                .or_else(|| obj.get("root"))
-                                .or_else(|| obj.get("directory"))
-                                .or_else(|| obj.get("dir"))
-                                .and_then(Value::as_str)
-                        })
+                    v.as_object().and_then(|obj| {
+                        obj.get("path")
+                            .or_else(|| obj.get("root"))
+                            .or_else(|| obj.get("directory"))
+                            .or_else(|| obj.get("dir"))
+                            .and_then(Value::as_str)
                     })
                 })
             })
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && std::path::Path::new(s).is_absolute())
             .map(str::to_owned);
         let has_transcript = child_session_id.is_some();
         members.push(ObservedSwarmMember {
@@ -1586,6 +1598,11 @@ impl SwarmObservationSource for AgySwarmObservationSource {
                         entries.insert(name.to_owned());
                     }
                 }
+                let exact_names: BTreeSet<String> = snap
+                    .members
+                    .iter()
+                    .map(|m| format!("swarm-{}", m.name))
+                    .collect();
                 for member in &mut snap.members {
                     if member.workspace_path.is_some() {
                         continue;
@@ -1598,10 +1615,17 @@ impl SwarmObservationSource for AgySwarmObservationSource {
                     }
                     let exact = format!("swarm-{}", member.name);
                     let prefix = format!("swarm-{}-", member.name);
-                    if let Some(dir_name) = entries
-                        .iter()
-                        .find(|n| **n == exact || n.starts_with(&prefix))
-                    {
+                    let found = entries.get(&exact).or_else(|| {
+                        entries.iter().find(|n| {
+                            n.starts_with(&prefix)
+                                && !exact_names.contains(*n)
+                                && n.strip_prefix(&prefix).is_some_and(|suffix| {
+                                    !suffix.is_empty()
+                                        && suffix.chars().all(|c| c.is_ascii_hexdigit())
+                                })
+                        })
+                    });
+                    if let Some(dir_name) = found {
                         let candidate = session_worktrees.join(dir_name);
                         if verify_contained_dir(&worktrees_root, &candidate).unwrap_or(false)
                             && let Some(path_str) = candidate.to_str()

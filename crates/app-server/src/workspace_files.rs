@@ -169,18 +169,15 @@ fn list_dir(directory: &str, raw_path: &str, include_hidden: bool) -> Result<Wor
     let canonical_target = if raw_path.is_empty() {
         canonical_root.clone()
     } else {
-        let is_relative = !Path::new(raw_path).is_absolute();
         let target = absolute_target(directory, raw_path)?;
         let resolved = target
             .canonicalize()
             .with_context(|| format!("Cannot open directory {raw_path}"))?;
         ensure!(resolved.is_dir(), "The path does not identify a directory");
-        if is_relative {
-            ensure!(
-                resolved.starts_with(&canonical_root),
-                "Directory path escapes the workspace root"
-            );
-        }
+        ensure!(
+            resolved.starts_with(&canonical_root),
+            "Directory path escapes the workspace root"
+        );
         resolved
     };
 
@@ -213,7 +210,13 @@ fn list_dir(directory: &str, raw_path: &str, include_hidden: bool) -> Result<Wor
         } else if kind.is_file() {
             (false, entry.metadata().map(|m| m.len()).unwrap_or(0))
         } else if kind.is_symlink() {
-            let Ok(meta) = fs::metadata(&entry_path) else {
+            let Ok(canonical_entry) = entry_path.canonicalize() else {
+                continue;
+            };
+            if !canonical_entry.starts_with(&canonical_root) {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(&canonical_entry) else {
                 continue;
             };
             if meta.is_dir() {

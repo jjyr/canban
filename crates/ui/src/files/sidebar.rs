@@ -568,8 +568,7 @@ pub fn workbench_panel(ui: Ui) -> impl IntoElement {
             }
         };
         if let Some(wt) = ui.files.workbench_worktree.get() {
-            let still_valid = active_pid.as_deref() == Some(wt.project_id.as_str())
-                && !wt.worktree_path.trim().is_empty()
+            let still_valid = !wt.worktree_path.trim().is_empty()
                 && ui.snapshot.with(|s| {
                     s.projects
                         .iter()
@@ -578,7 +577,10 @@ pub fn workbench_panel(ui: Ui) -> impl IntoElement {
                             normalize_dir_for_cmp(&wt.worktree_path)
                                 != normalize_dir_for_cmp(&p.directory)
                         })
-                });
+                })
+                && (active_pid.as_deref() == Some(wt.project_id.as_str())
+                    || ui.files.workbench_project.get_untracked().as_deref()
+                        == Some(wt.project_id.as_str()));
             if !still_valid {
                 let _ = ui.files.workbench_worktree.try_set(None);
             }
@@ -739,122 +741,126 @@ pub fn workbench_panel(ui: Ui) -> impl IntoElement {
         }
     });
 
-    let tabs = view()
+    let tabs = scroll()
+        .horizontal()
+        .scrollbar(false)
         .flex_1()
         .min_w(px(0.))
-        .overflow_hidden()
-        .flex_row()
-        .items_center()
-        .gap_0p5()
-        .child(workbench_tab_button(
-            ui,
-            WorkbenchTab::Board,
-            tab,
-            move || {
-                tasks_has_attention
-                    .get()
-                    .unwrap_or(false)
-                    .then(|| status_dot(ATTENTION).into_element())
-            },
-        ))
-        .child(when(
-            move || swarm_badge.with(|b| b.visible),
-            move || {
-                workbench_tab_button(ui, WorkbenchTab::Swarm, tab, move || {
-                    let b = swarm_badge.get();
-                    if b.waiting_permission > 0 {
-                        Some(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_0p5()
-                                .child(status_dot(ATTENTION))
-                                .child(
-                                    text(format!("{}", b.waiting_permission))
-                                        .font_family(MONO_FONT)
-                                        .tabular_nums()
-                                        .text_size(px(10.5))
-                                        .text_color(ATTENTION),
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_0p5()
+                .child(workbench_tab_button(
+                    ui,
+                    WorkbenchTab::Board,
+                    tab,
+                    move || {
+                        tasks_has_attention
+                            .get()
+                            .unwrap_or(false)
+                            .then(|| status_dot(ATTENTION).into_element())
+                    },
+                ))
+                .child(when(
+                    move || swarm_badge.with(|b| b.visible),
+                    move || {
+                        workbench_tab_button(ui, WorkbenchTab::Swarm, tab, move || {
+                            let b = swarm_badge.get();
+                            if b.waiting_permission > 0 {
+                                Some(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_0p5()
+                                        .child(status_dot(ATTENTION))
+                                        .child(
+                                            text(format!("{}", b.waiting_permission))
+                                                .font_family(MONO_FONT)
+                                                .tabular_nums()
+                                                .text_size(px(10.5))
+                                                .text_color(ATTENTION),
+                                        )
+                                        .into_element(),
                                 )
-                                .into_element(),
-                        )
-                    } else if b.total > 0 {
-                        let dot = if b.working > 0 { ACCENT } else { MUTED };
-                        Some(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_0p5()
-                                .child(status_dot(dot))
-                                .child(
-                                    muted(format!("{}/{}", b.working, b.total))
-                                        .font_family(MONO_FONT)
-                                        .tabular_nums()
-                                        .text_size(px(10.5)),
+                            } else if b.total > 0 {
+                                let dot = if b.working > 0 { ACCENT } else { MUTED };
+                                Some(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_0p5()
+                                        .child(status_dot(dot))
+                                        .child(
+                                            muted(format!("{}/{}", b.working, b.total))
+                                                .font_family(MONO_FONT)
+                                                .tabular_nums()
+                                                .text_size(px(10.5)),
+                                        )
+                                        .into_element(),
                                 )
-                                .into_element(),
-                        )
-                    } else if b.subagents > 0 {
-                        Some(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_0p5()
-                                .child(status_dot(ACCENT))
-                                .child(
-                                    muted(format!("{}", b.subagents))
-                                        .font_family(MONO_FONT)
-                                        .tabular_nums()
-                                        .text_size(px(10.5)),
+                            } else if b.subagents > 0 {
+                                Some(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_0p5()
+                                        .child(status_dot(ACCENT))
+                                        .child(
+                                            muted(format!("{}", b.subagents))
+                                                .font_family(MONO_FONT)
+                                                .tabular_nums()
+                                                .text_size(px(10.5)),
+                                        )
+                                        .into_element(),
                                 )
-                                .into_element(),
-                        )
-                    } else {
-                        None
-                    }
-                })
-            },
-        ))
-        .child(workbench_tab_button(
-            ui,
-            WorkbenchTab::Diff,
-            tab,
-            move || {
-                let count = diff_dirty_count.get().unwrap_or(0);
-                (count > 0).then(|| {
-                    muted(format!("· {count}"))
-                        .font_family(MONO_FONT)
-                        .tabular_nums()
-                        .text_size(px(10.5))
-                        .into_element()
-                })
-            },
-        ))
-        .child(workbench_tab_button(
-            ui,
-            WorkbenchTab::Files,
-            tab,
-            move || {
-                files_dirty
-                    .get()
-                    .then(|| status_dot(ATTENTION).into_element())
-            },
-        ))
-        .child(workbench_tab_button(
-            ui,
-            WorkbenchTab::Shell,
-            tab,
-            move || {
-                let count = shell_count.get();
-                (count > 0).then(|| {
-                    muted(format!("{count}"))
-                        .font_family(MONO_FONT)
-                        .tabular_nums()
-                        .text_size(px(10.5))
-                        .into_element()
-                })
-            },
-        ));
+                            } else {
+                                None
+                            }
+                        })
+                    },
+                ))
+                .child(workbench_tab_button(
+                    ui,
+                    WorkbenchTab::Diff,
+                    tab,
+                    move || {
+                        let count = diff_dirty_count.get().unwrap_or(0);
+                        (count > 0).then(|| {
+                            muted(format!("· {count}"))
+                                .font_family(MONO_FONT)
+                                .tabular_nums()
+                                .text_size(px(10.5))
+                                .into_element()
+                        })
+                    },
+                ))
+                .child(workbench_tab_button(
+                    ui,
+                    WorkbenchTab::Files,
+                    tab,
+                    move || {
+                        files_dirty
+                            .get()
+                            .then(|| status_dot(ATTENTION).into_element())
+                    },
+                ))
+                .child(workbench_tab_button(
+                    ui,
+                    WorkbenchTab::Shell,
+                    tab,
+                    move || {
+                        let count = shell_count.get();
+                        (count > 0).then(|| {
+                            muted(format!("{count}"))
+                                .font_family(MONO_FONT)
+                                .tabular_nums()
+                                .text_size(px(10.5))
+                                .into_element()
+                        })
+                    },
+                )),
+        );
 
     let wide = ui.files.workbench_wide;
     let width_toggle = view()
@@ -1037,7 +1043,7 @@ fn workbench_tab_button(
     let lbl = item.label();
     press_target()
         .h(px(28.))
-        .px_2()
+        .px_1p5()
         .rounded(px(6.))
         .flex_shrink_0()
         .flex_row()
@@ -1139,6 +1145,36 @@ pub(super) fn resolved_project_id_untracked(ui: Ui) -> Option<String> {
 pub(super) fn resolve_workbench_project(ui: Ui) -> WorkbenchProjectContext {
     let pane = ui.focused_pane();
     let page = pane.page.get();
+
+    // Explicit worktree or drilled card project override takes precedence so cross-project
+    // Task Diff/Shell jumps work even when the main pane is locked to another project.
+    let explicit_pid = ui
+        .files
+        .workbench_worktree
+        .get()
+        .map(|wt| wt.project_id)
+        .filter(|pid| !pid.is_empty())
+        .or_else(|| {
+            ui.files.drilled_card.get().and_then(|cid| {
+                ui.index
+                    .with(|idx| idx.cards.get(&cid).map(|c| c.project_id.clone()))
+            })
+        });
+    if let Some(pid) = explicit_pid {
+        let found = ui.snapshot.with(|s| {
+            s.projects
+                .iter()
+                .any(|p| p.id == pid)
+                .then(|| s.project_display_name(&pid))
+        });
+        if let Some(project_name) = found {
+            return WorkbenchProjectContext::Selected {
+                project_id: pid,
+                project_name,
+            };
+        }
+    }
+
     if page == "chats" {
         let tid = pane.chats.selected_thread.get();
         let scoped = ui
@@ -2451,15 +2487,17 @@ fn workbench_context_and_git_ribbon(
 
         if cur_tab == WorkbenchTab::Board {
             let pid_open = target.project_id.clone();
-            right_side = right_side.child(compact_icon_button(
-                Icon::Board,
-                "Open full board",
-                move || {
-                    let pane = ui.focused_pane();
-                    pane.project.set(pid_open.clone());
-                    pane.open_board();
-                },
-            ));
+            if !pid_open.is_empty() {
+                right_side = right_side.child(compact_icon_button(
+                    Icon::Board,
+                    "Open full board",
+                    move || {
+                        let pane = ui.focused_pane();
+                        pane.project.set(pid_open.clone());
+                        pane.open_board();
+                    },
+                ));
+            }
         } else {
             let expected_key = target.checkout_key();
             let current_git = git_status.with(|entry| {
@@ -2659,26 +2697,43 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
 
     effect(move || {
         let checkout = active_checkout.get();
-        let (next_pid, next_cwd) = match checkout {
+        let (next_pid, next_cwd, next_repo) = match checkout {
             Some(ref t) => {
-                let cwd = if t.using_card_worktree {
-                    t.cwd.clone()
+                if t.project_id.is_empty() && !t.cwd.is_empty() {
+                    (
+                        String::new(),
+                        t.cwd.clone(),
+                        Some(crate::review::RepositoryLocation {
+                            host_id: if t.host_id.is_empty() {
+                                "local".to_owned()
+                            } else {
+                                t.host_id.clone()
+                            },
+                            root: t.cwd.clone(),
+                        }),
+                    )
                 } else {
-                    String::new()
-                };
-                (t.project_id.clone(), cwd)
+                    let cwd = if t.using_card_worktree || t.worker_worktree.is_some() {
+                        t.cwd.clone()
+                    } else {
+                        String::new()
+                    };
+                    (t.project_id.clone(), cwd, None)
+                }
             }
-            None => (String::new(), String::new()),
+            None => (String::new(), String::new(), None),
         };
         let next_card = String::new();
+        let repo_changed = diff_ui.review_state.repository.get_untracked() != next_repo;
         let cwd_changed = diff_ui.review_state.checkout_cwd.get_untracked() != next_cwd;
         let proj_changed =
             diff_project.get_untracked() != next_pid || diff_card.get_untracked() != next_card;
-        if proj_changed || cwd_changed {
+        if proj_changed || cwd_changed || repo_changed {
+            crate::review::bind_repository(diff_ui, next_repo.clone());
             batch(move || {
                 let _ = diff_project.try_set(next_pid);
                 let _ = diff_card.try_set(next_card);
-                if proj_changed {
+                if proj_changed || repo_changed {
                     diff_ui.review_state.read_context.with(String::clear);
                     let _ = diff_ui.review_state.active_draft_scope.try_set(None);
                 }
@@ -2693,7 +2748,7 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
                 let _ = diff_ui.review_state.active_line.try_set(None);
                 let _ = diff_ui.review_state.error.try_set(String::new());
             });
-            if cwd_changed && !proj_changed && diff_ui.has_rpc_dispatcher() {
+            if (cwd_changed || repo_changed) && !proj_changed && diff_ui.has_rpc_dispatcher() {
                 crate::review::invalidate_reads(diff_ui);
                 crate::review::load_refs_and_compare(diff_ui, true);
             }
@@ -2711,10 +2766,15 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
         let rev = ui.files.workbench_git_revision.get();
         if last_git_rev.with(|prev| *prev != rev) {
             last_git_rev.replace(rev);
+            let has_target = !diff_project.get_untracked().is_empty()
+                || diff_ui
+                    .review_state
+                    .repository
+                    .with_untracked(Option::is_some);
             if ui.files.sidebar_open.get_untracked()
                 && ui.files.workbench_tab.get_untracked() == WorkbenchTab::Diff
                 && diff_ui.has_rpc_dispatcher()
-                && !diff_project.get_untracked().is_empty()
+                && has_target
             {
                 crate::review::invalidate_reads(diff_ui);
                 crate::review::load_refs_and_compare(diff_ui, false);
