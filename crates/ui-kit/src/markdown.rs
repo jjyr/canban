@@ -141,6 +141,7 @@ fn split_markdown_segments(source: &str) -> Vec<MarkdownSegment> {
 }
 
 const CODE_COLLAPSE_LINE_LIMIT: usize = 25;
+const MAX_SYNTAX_HIGHLIGHT_BYTES: usize = 32_768;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SyntaxLang {
@@ -186,7 +187,7 @@ enum SyntaxKind {
 }
 
 fn ansi_adaptive(slot: usize) -> nsh_core::element::AdaptiveColor {
-    let color = nsh_core::element::rgb(current_theme().ansi[slot]).to_hsla();
+    let color = nsh_core::element::rgb(current_theme().syntax_color(slot)).to_hsla();
     nsh_core::element::AdaptiveColor {
         light: color,
         dark: color,
@@ -694,6 +695,14 @@ fn tokenize_code(lang: SyntaxLang, source: &str) -> Vec<(SyntaxKind, usize, usiz
 }
 
 fn render_highlighted_code(lang: SyntaxLang, source: &str) -> Text {
+    if lang == SyntaxLang::Plain || source.len() > MAX_SYNTAX_HIGHLIGHT_BYTES {
+        return text(source.to_owned())
+            .font_family(MONO_FONT)
+            .text_size(px(12.5))
+            .line_height(px(19.5))
+            .text_color(TEXT)
+            .select_text();
+    }
     let mut root = text("")
         .font_family(MONO_FONT)
         .text_size(px(12.5))

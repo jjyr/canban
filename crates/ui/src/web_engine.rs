@@ -352,11 +352,14 @@ impl WebPreferences {
 
     pub fn theme_sync_payload(&self) -> Value {
         let theme = canban_themes::resolve(&self.device.theme);
-        let bg = theme.chrome()[0];
+        let chrome = theme.chrome();
         json!({
             "theme": theme.id,
-            "bg": format!("#{bg:06x}"),
-            "dark": true,
+            "bg": format!("#{:06x}", chrome[0]),
+            "surface": format!("#{:06x}", chrome[1]),
+            "text": format!("#{:06x}", chrome[3]),
+            "accent": format!("#{:06x}", chrome[6]),
+            "dark": !theme.is_light(),
         })
     }
 

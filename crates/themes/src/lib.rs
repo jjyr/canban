@@ -281,6 +281,19 @@ impl Theme {
         mix(self.background, self.foreground, 0.03)
     }
 
+    /// WCAG AA-readable syntax highlight color for an ANSI palette slot (`0..16`) on `code_bg()`.
+    /// On dark themes, prefers the bright ANSI slot (`slot + 8`) when chromatic and clamps
+    /// contrast against `self.code_bg()` to at least 4.5:1.
+    pub fn syntax_color(&self, ansi_slot: usize) -> u32 {
+        let idx = ansi_slot.min(15);
+        let raw = if !self.is_light() && idx < 8 {
+            chromatic_slot(self.ansi[idx + 8], self.ansi[idx])
+        } else {
+            self.ansi[idx]
+        };
+        readable(raw, self.code_bg())
+    }
+
     /// Solid destructive button fill with WCAG AA (>= 4.5:1) contrast against `ON_ACCENT`.
     pub fn danger_fill(&self) -> u32 {
         if self.id == DEFAULT {
