@@ -1,4 +1,5 @@
 //! Compact Card reader: two-row header, scrolling context and activity timeline.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod attachments;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod changes;
@@ -12,11 +13,14 @@ pub(crate) mod resolve;
 mod task;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod terminal;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod timeline;
 #[cfg(not(target_arch = "wasm32"))]
 mod workflow;
 
-use crate::{drafts::*, presenter::*};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::drafts::*;
+use crate::presenter::*;
 use canban_ui_kit::{tokens::*, *};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use header::{advance_stage, next_stage_for_ui};

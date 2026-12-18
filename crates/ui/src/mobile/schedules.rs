@@ -15,7 +15,7 @@ use canban_ui_kit::{tokens::*, *};
 use nsh_base::nav_page;
 use nsh_core::{Haptic, element::header::HeaderItem, prelude::*};
 use serde_json::json;
-use std::rc::Rc;
+use std::{collections::BTreeSet, rc::Rc};
 
 fn is_global_scope(scope_id: &str) -> bool {
     let bare = canban_types::unqualified_entity_id(scope_id.trim());
@@ -321,6 +321,7 @@ fn new_schedule_sheet_body(
     let prompt_sig = signal(String::new());
     let busy_sig = signal(false);
     let err_sig = signal(String::new());
+    let offline_note = signal(String::new());
 
     let submit = move || {
         let nm = name_sig.get_untracked().trim().to_owned();
@@ -338,8 +339,9 @@ fn new_schedule_sheet_body(
         }
         trigger_haptic(Haptic::Selection);
         err_sig.set(String::new());
+        offline_note.set(String::new());
 
-        if !crate::backend::is_connected() {
+        if !ui.has_rpc_dispatcher() {
             let now_ms = ui.now_ms();
             let sched = BotSchedule {
                 id: format!("bsched-local-{now_ms}"),
@@ -379,15 +381,18 @@ fn new_schedule_sheet_body(
         if !target_host.is_empty() {
             params["host_id"] = json!(&target_host);
         }
-        dispatch_complete(ui, "bot.schedule.create", params, move |res| {
+        dispatch_complete_concurrent(ui, "bot.schedule.create", params, move |res| {
             let _ = busy_sig.try_set(false);
             match res {
                 Ok(_) => {
                     let _ = open.try_set(false);
+                    crate::presenter::refresh(ui);
                     ui.notify("Schedule created");
                 }
                 Err(err) => {
-                    let _ = err_sig.try_set(err);
+                    if !err_sig.try_set(err.clone()) {
+                        ui.notify_error(format!("Failed to create schedule: {err}"));
+                    }
                 }
             }
         });
@@ -410,15 +415,18 @@ fn new_schedule_sheet_body(
                 let bid = opt.bot_id.clone();
                 let bid_cmp = opt.bot_id.clone();
                 let hid = opt.host_id.clone();
+                let label_offline = opt.label.clone();
                 let offline = opt.offline;
                 let mut chip = schedule_scope_chip(
                     opt.label,
                     move || bot_id_sig.with(|cur| cur == &bid_cmp),
                     move |_| {
+                        trigger_haptic(Haptic::Selection);
                         if offline {
+                            offline_note.set(format!("{label_offline} · Offline"));
                             return;
                         }
-                        trigger_haptic(Haptic::Selection);
+                        offline_note.set(String::new());
                         if bot_host_sig.get_untracked() != hid {
                             scope_sig.set(GLOBAL_PROJECT_ID.to_owned());
                         }
@@ -436,6 +444,10 @@ fn new_schedule_sheet_body(
                 .gap_1p5()
                 .child(section_header("BOT", None))
                 .child(chips)
+                .child(when(
+                    move || !offline_note.with(String::is_empty),
+                    move || notice(move || offline_note.get(), Tone::Attention),
+                ))
                 .into_element()
         }))
         .child(
@@ -640,6 +652,7 @@ fn screen_with_create(ui: Ui, state: MobileState, create_open: Signal<bool>) -> 
     let model = computed(move || build_schedules_model(ui));
     let scopes = computed(move || model.get().scopes);
     let bots = computed(move || model.get().bots);
+    let running_ids: Signal<BTreeSet<String>> = signal(BTreeSet::new());
 
     let list_view = scroll()
         .w_full()
@@ -683,6 +696,7 @@ fn screen_with_create(ui: Ui, state: MobileState, create_open: Signal<bool>) -> 
                             .into_iter()
                             .map(|row| {
                                 let sid = row.id.clone();
+                                let sid_dis = row.id.clone();
                                 let shost = row.host_id.clone();
                                 let meta = if is_multi_host && !row.host_name.trim().is_empty() {
                                     format!(
@@ -732,14 +746,44 @@ fn screen_with_create(ui: Ui, state: MobileState, create_open: Signal<bool>) -> 
                                     )
                                     .child(
                                         mobile_inline_button("Run", Variant::Quiet, move |_| {
+                                            if running_ids.with_untracked(|s| s.contains(&sid)) {
+                                                return;
+                                            }
                                             trigger_haptic(Haptic::Selection);
-                                            let mut params = json!({ "schedule_id": sid });
+                                            let run_sid = sid.clone();
+                                            running_ids.update(|s| {
+                                                s.insert(run_sid.clone());
+                                            });
+                                            let mut params = json!({ "schedule_id": run_sid });
                                             if !shost.is_empty() {
                                                 params["host_id"] = json!(&shost);
                                             }
-                                            dispatch(ui, "schedule.run", params);
+                                            dispatch_complete_concurrent(
+                                                ui,
+                                                "schedule.run",
+                                                params,
+                                                move |res| {
+                                                    if let Some(mut set) = running_ids.try_get() {
+                                                        set.remove(&run_sid);
+                                                        let _ = running_ids.try_set(set);
+                                                    }
+                                                    match res {
+                                                        Ok(_) => {
+                                                            ui.notify("Schedule triggered");
+                                                            crate::presenter::refresh(ui);
+                                                        }
+                                                        Err(err) => {
+                                                            ui.notify_error(format!(
+                                                                "Failed to run schedule: {err}"
+                                                            ));
+                                                        }
+                                                    }
+                                                },
+                                            );
                                         })
-                                        .disabled(move || ui.is_method_pending("schedule.run")),
+                                        .disabled(
+                                            move || running_ids.with(|s| s.contains(&sid_dis)),
+                                        ),
                                     )
                                     .into_element()
                             })

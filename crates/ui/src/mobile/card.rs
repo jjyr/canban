@@ -232,11 +232,15 @@ fn deliver_card(ui: Ui, card_id: &str, rev: u64, has_deliver_run: bool) {
         return;
     }
     if has_deliver_run {
+        ui.notify("Delivery started");
         dispatch_complete_concurrent(
             ui,
             "workflow.deliver",
             json!({"card_id": card_id, "revision": rev}),
-            |_| {},
+            move |res| match res {
+                Ok(_) => crate::presenter::refresh(ui),
+                Err(err) => ui.notify_error(format!("Failed to deliver Card: {err}")),
+            },
         );
     } else if let Some(card) = ui
         .snapshot
@@ -256,17 +260,6 @@ fn conversation_view(
         .snapshot
         .with_untracked(|s| crate::chats::state::resolve_card_thread_id(s, &card_id));
     let user_toggled_details = signal(Option::<bool>::None);
-    #[cfg(target_arch = "wasm32")]
-    let body_hydrated = {
-        let body_sig = signal(false);
-        let body_timer = set_timeout(std::time::Duration::from_millis(50), move || {
-            let _ = body_sig.try_set(true);
-        });
-        cleanup(move || drop(body_timer));
-        body_sig
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    let body_hydrated = signal(true);
 
     let details_open = computed(move || {
         user_toggled_details
@@ -362,6 +355,7 @@ fn conversation_view(
                             if is_deliver {
                                 deliver_card(ui, &cid_deliver, rev, true);
                             } else {
+                                ui.notify("Approved");
                                 dispatch_complete_concurrent(
                                     ui,
                                     "workflow.decide",
@@ -371,7 +365,12 @@ fn conversation_view(
                                         "revision": rev,
                                         "decision": "approve",
                                     }),
-                                    |_| {},
+                                    move |res| match res {
+                                        Ok(_) => crate::presenter::refresh(ui),
+                                        Err(err) => {
+                                            ui.notify_error(format!("Failed to approve: {err}"));
+                                        }
+                                    },
                                 );
                             }
                         },
@@ -493,7 +492,7 @@ fn conversation_view(
         );
         if has_body {
             ctx = ctx.child(when(
-                move || details_open.get() && body_hydrated.get(),
+                move || details_open.get(),
                 move || {
                     let body_md = context_body.clone();
                     view()
@@ -751,17 +750,6 @@ pub(crate) fn pushed_page(
         initial_segment
     };
     let segment_sig = signal(initial_segment);
-    #[cfg(target_arch = "wasm32")]
-    {
-        let cid_tl = card_id.clone();
-        let tl_fetch_timer = set_timeout(std::time::Duration::from_millis(80), move || {
-            ui.ensure_card_timeline(cid_tl.clone());
-        });
-        cleanup(move || {
-            drop(tl_fetch_timer);
-        });
-    }
-    #[cfg(not(target_arch = "wasm32"))]
     ui.ensure_card_timeline(card_id.clone());
 
     let cid_model = card_id.clone();
@@ -1184,7 +1172,6 @@ pub(crate) fn edit_card_sheet_body(
 
 pub(crate) fn rework_sheet_body(ui: Ui, state: MobileState, card_id: String) -> impl IntoElement {
     let feedback = signal(String::new());
-    let busy = signal(false);
     let cid_lookup = card_id.clone();
 
     let target = computed(move || {
@@ -1229,61 +1216,55 @@ pub(crate) fn rework_sheet_body(ui: Ui, state: MobileState, card_id: String) -> 
                     .text_color(TEXT)
                     .focus(|s| s.border_color(ACCENT)),
             )
-            .child(
-                mobile_button(
-                    move || if busy.get() { "Submitting…" } else { "Return for Rework" },
-                    Variant::Primary,
-                    move |_| {
-                        if busy.get_untracked() {
-                            return;
-                        }
-                        let note = feedback.get_untracked();
-                        if !crate::backend::is_connected() {
-                            ui.notify("Returned for rework");
-                            state.close_sheet();
-                            return;
-                        }
-                        if let Some((run_id, visit)) = &run_opt {
-                            state.close_sheet();
-                            dispatch_complete_concurrent(
-                                ui,
-                                "workflow.decide",
-                                json!({
-                                    "run_id": run_id,
-                                    "visit": visit,
-                                    "revision": rev,
-                                    "decision": "rework",
-                                    "feedback": note,
-                                }),
-                                move |res| {
-                                    let _ = busy.try_set(false);
-                                    if let Err(err) = res {
-                                        ui.notify_error(format!(
-                                            "Failed to return for rework: {err}"
-                                        ));
-                                    }
-                                },
-                            );
-                        } else if !note.trim().is_empty() {
-                            state.close_sheet();
-                            dispatch_complete_concurrent(
-                                ui,
-                                "comment.add",
-                                json!({"card_id": cid_submit, "body": format!("Return for rework:\n\n{note}")}),
-                                move |res| {
-                                    let _ = busy.try_set(false);
-                                    if let Err(err) = res {
-                                        ui.notify_error(format!("Failed to add comment: {err}"));
-                                    }
-                                },
-                            );
-                        } else {
-                            state.close_sheet();
-                        }
-                    },
-                )
-                .disabled(move || busy.get()),
-            )
+            .child(mobile_button(
+                "Return for Rework",
+                Variant::Primary,
+                move |_| {
+                    let note = feedback.get_untracked();
+                    if !crate::backend::is_connected() {
+                        ui.notify("Returned for rework");
+                        state.close_sheet();
+                        return;
+                    }
+                    if let Some((run_id, visit)) = &run_opt {
+                        state.close_sheet();
+                        ui.notify("Returned for rework");
+                        dispatch_complete_concurrent(
+                            ui,
+                            "workflow.decide",
+                            json!({
+                                "run_id": run_id,
+                                "visit": visit,
+                                "revision": rev,
+                                "decision": "rework",
+                                "feedback": note,
+                            }),
+                            move |res| match res {
+                                Ok(_) => crate::presenter::refresh(ui),
+                                Err(err) => ui.notify_error(format!(
+                                    "Failed to return for rework: {err}"
+                                )),
+                            },
+                        );
+                    } else if !note.trim().is_empty() {
+                        state.close_sheet();
+                        ui.notify("Returned for rework");
+                        dispatch_complete_concurrent(
+                            ui,
+                            "comment.add",
+                            json!({"card_id": cid_submit, "body": format!("Return for rework:\n\n{note}")}),
+                            move |res| match res {
+                                Ok(_) => crate::presenter::refresh(ui),
+                                Err(err) => {
+                                    ui.notify_error(format!("Failed to add comment: {err}"));
+                                }
+                            },
+                        );
+                    } else {
+                        state.close_sheet();
+                    }
+                },
+            ))
             .into_element()
     })
 }

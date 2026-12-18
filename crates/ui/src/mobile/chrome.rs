@@ -39,6 +39,66 @@ pub(crate) fn is_mobile_os() -> bool {
     is_ios()
 }
 
+/// Returns `true` on `wasm32` when the WebSocket transport is not currently `Connected`.
+pub(crate) fn is_web_offline() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::backend_web::ws_connection_state()
+            != crate::backend_web::WsConnectionState::Connected
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
+/// Debounces a text search `Signal<String>` by `delay_ms` milliseconds.
+/// Clearing the input to empty flushes immediately at `0ms`, and pending timers are cancelled
+/// on subsequent edits and scope cleanup.
+pub(crate) fn debounced_search_signal(raw: Signal<String>, delay_ms: u64) -> Signal<String> {
+    let debounced = signal(raw.get_untracked());
+    let pending_timer: std::rc::Rc<std::cell::RefCell<Option<Spawned<()>>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
+    let epoch = std::rc::Rc::new(std::cell::Cell::new(0_u64));
+    {
+        let pending_timer = std::rc::Rc::clone(&pending_timer);
+        let epoch = std::rc::Rc::clone(&epoch);
+        cleanup(move || {
+            epoch.set(epoch.get().wrapping_add(1));
+            if let Some(handle) = pending_timer.borrow_mut().take() {
+                handle.cancel();
+            }
+        });
+    }
+    effect(move || {
+        let next = raw.get();
+        if let Some(prev) = pending_timer.borrow_mut().take() {
+            prev.cancel();
+        }
+        let ticket = epoch.get().wrapping_add(1);
+        epoch.set(ticket);
+        if next.is_empty() || delay_ms == 0 {
+            if debounced.get_untracked() != next {
+                debounced.set(next);
+            }
+            return;
+        }
+        if debounced.get_untracked() == next {
+            return;
+        }
+        let epoch_cb = std::rc::Rc::clone(&epoch);
+        let timer_cb = std::rc::Rc::clone(&pending_timer);
+        let handle = set_timeout(std::time::Duration::from_millis(delay_ms), move || {
+            let _ = timer_cb.borrow_mut().take();
+            if epoch_cb.get() == ticket {
+                let _ = debounced.try_set(next);
+            }
+        });
+        *pending_timer.borrow_mut() = Some(handle);
+    });
+    debounced
+}
+
 #[cfg(target_arch = "wasm32")]
 mod web_kb {
     use nsh_core::prelude::*;
@@ -1751,6 +1811,7 @@ pub(crate) fn mobile_sheet(
             .child(header_bar);
         view()
             .w_full()
+            .max_w(px(720.))
             .flex_col()
             .app_class("canban-mobile-sheet")
             .label("Mobile sheet")
@@ -1803,6 +1864,7 @@ pub(crate) fn mobile_sheet(
             .child(header_bar);
         view()
             .w_full()
+            .max_w(px(720.))
             .flex_col()
             .app_class("canban-mobile-sheet")
             .label("Mobile sheet")
@@ -1831,6 +1893,7 @@ pub(crate) fn mobile_sheet(
     let sheet_overlay = view()
         .size_full()
         .flex_col()
+        .items_center()
         .justify_end()
         .app_class("canban-mobile-sheet-backdrop")
         .label("Mobile sheet backdrop")

@@ -33,6 +33,16 @@ pub const MAX_RETRY_BACKOFF_MS: u64 = 30_000;
 pub const MAX_CONCURRENT_OUTBOX_IN_FLIGHT: usize = 4;
 /// Storage key for the persisted compact server snapshot used for instant offline cold boot.
 pub const WEB_SNAPSHOT_STORAGE_KEY: &str = "canban_web_snapshot_v1";
+/// Storage key for persisted session-scoped chat & card drafts.
+pub const WEB_DRAFTS_STORAGE_KEY: &str = "canban_web_drafts_v1";
+/// Storage key for persisted session-scoped ACP runtimes metadata.
+pub const WEB_ACP_RUNTIMES_STORAGE_KEY: &str = "canban_web_acp_runtimes_v1";
+/// Maximum number of chat thread drafts persisted per session.
+pub const MAX_PERSISTED_CHAT_DRAFTS: usize = 64;
+/// Maximum number of card/new-card drafts persisted per session.
+pub const MAX_PERSISTED_CARD_DRAFTS: usize = 64;
+/// Maximum total serialized byte size for persisted web drafts (512 KiB).
+pub const MAX_PERSISTED_DRAFTS_BYTES: usize = 512 * 1024;
 /// EWMA RTT threshold (`ms`) above which WAN health is considered degraded.
 pub const DEGRADED_EWMA_RTT_MS: u64 = 2_500;
 /// Single in-flight RPC elapsed duration (`ms`) above which WAN health immediately reports degraded.
@@ -70,6 +80,30 @@ struct PersistedWebSnapshot {
     #[serde(default)]
     cached_at_ms: Option<u64>,
     snapshot: Snapshot,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedWebDraftsPayload {
+    pub version: u32,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub chat_drafts: BTreeMap<String, String>,
+    #[serde(default)]
+    pub card_drafts: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedWebAcpRuntimesPayload {
+    pub version: u32,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub primary: Option<Value>,
+    #[serde(default)]
+    pub owner_host: Option<String>,
+    #[serde(default)]
+    pub by_host: BTreeMap<String, Value>,
 }
 
 /// Deterministic quota-pressure eviction step returned by [`WebSyncEngine::evict_for_quota`].
@@ -266,6 +300,11 @@ pub struct WebSyncEngine {
     pub awaiting_post_reconnect_frame: bool,
     pub last_server_snapshot: Option<Snapshot>,
     pub snapshot_cached_at_ms: Option<u64>,
+    pub chat_drafts: BTreeMap<String, String>,
+    pub card_drafts: BTreeMap<String, Value>,
+    pub acp_runtimes_primary: Option<Value>,
+    pub acp_runtimes_owner_host: Option<String>,
+    pub acp_runtimes_by_host: BTreeMap<String, Value>,
     pub health: WebNetworkHealth,
     snapshot_persist_enabled: bool,
     expect_possible_seq_reset: bool,
@@ -301,6 +340,11 @@ impl WebSyncEngine {
             awaiting_post_reconnect_frame: false,
             last_server_snapshot: None,
             snapshot_cached_at_ms: None,
+            chat_drafts: BTreeMap::new(),
+            card_drafts: BTreeMap::new(),
+            acp_runtimes_primary: None,
+            acp_runtimes_owner_host: None,
+            acp_runtimes_by_host: BTreeMap::new(),
             health: WebNetworkHealth::new(),
             snapshot_persist_enabled: true,
             expect_possible_seq_reset: false,
@@ -324,6 +368,11 @@ impl WebSyncEngine {
         self.awaiting_post_reconnect_frame = false;
         self.last_server_snapshot = None;
         self.snapshot_cached_at_ms = None;
+        self.chat_drafts.clear();
+        self.card_drafts.clear();
+        self.acp_runtimes_primary = None;
+        self.acp_runtimes_owner_host = None;
+        self.acp_runtimes_by_host.clear();
         self.health.reset();
         self.snapshot_persist_enabled = true;
         self.expect_possible_seq_reset = false;
@@ -335,6 +384,59 @@ impl WebSyncEngine {
     /// Storage key used for persisting the compact server snapshot.
     pub fn snapshot_storage_key(&self) -> &'static str {
         WEB_SNAPSHOT_STORAGE_KEY
+    }
+
+    /// Storage key used for persisting session-scoped drafts.
+    pub fn drafts_storage_key(&self) -> &'static str {
+        WEB_DRAFTS_STORAGE_KEY
+    }
+
+    /// Storage key used for persisting session-scoped ACP runtimes metadata.
+    pub fn acp_runtimes_storage_key(&self) -> &'static str {
+        WEB_ACP_RUNTIMES_STORAGE_KEY
+    }
+
+    /// Replaces the cached drafts with bounded, non-empty session drafts, returning `true` when changed.
+    pub fn set_drafts(
+        &mut self,
+        mut chat_drafts: BTreeMap<String, String>,
+        mut card_drafts: BTreeMap<String, Value>,
+    ) -> bool {
+        let _ = cap_persisted_drafts(
+            &mut chat_drafts,
+            &mut card_drafts,
+            self.session_id.as_deref(),
+        );
+        if self.chat_drafts == chat_drafts && self.card_drafts == card_drafts {
+            return false;
+        }
+        self.chat_drafts = chat_drafts;
+        self.card_drafts = card_drafts;
+        true
+    }
+
+    /// Replaces the cached ACP runtimes payload, returning `true` when changed.
+    pub fn set_acp_runtimes(
+        &mut self,
+        primary: Option<Value>,
+        owner_host: Option<String>,
+        mut by_host: BTreeMap<String, Value>,
+    ) -> bool {
+        let primary = primary.filter(|v| !v.is_null());
+        let owner_host = owner_host
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        by_host.retain(|k, v| !k.trim().is_empty() && !v.is_null());
+        if self.acp_runtimes_primary == primary
+            && self.acp_runtimes_owner_host == owner_host
+            && self.acp_runtimes_by_host == by_host
+        {
+            return false;
+        }
+        self.acp_runtimes_primary = primary;
+        self.acp_runtimes_owner_host = owner_host;
+        self.acp_runtimes_by_host = by_host;
+        true
     }
 
     /// Stores the latest authoritative server snapshot (before local outbox projection).
@@ -1657,6 +1759,87 @@ impl WebSyncEngine {
         true
     }
 
+    /// Exports session-scoped drafts JSON capped at 64 threads, 64 cards, and 512 KiB total.
+    /// Returns `None` when both chat and card drafts are empty.
+    pub fn export_drafts_json(&self) -> Option<String> {
+        let mut chat = self.chat_drafts.clone();
+        let mut card = self.card_drafts.clone();
+        cap_persisted_drafts(&mut chat, &mut card, self.session_id.as_deref())
+    }
+
+    /// Imports session-scoped drafts JSON, strictly rejecting mismatched `version` or `session_id`,
+    /// merge-safely preserving any newer in-memory drafts, and enforcing the 64/64/512 KiB cap.
+    pub fn import_drafts_json(&mut self, raw: &str) -> bool {
+        let Ok(persisted) = serde_json::from_str::<PersistedWebDraftsPayload>(raw) else {
+            return false;
+        };
+        if persisted.version != PERSISTED_STORAGE_VERSION || persisted.session_id != self.session_id
+        {
+            return false;
+        }
+        for (tid, text) in persisted.chat_drafts {
+            if !tid.trim().is_empty() && !text.is_empty() {
+                self.chat_drafts.entry(tid).or_insert(text);
+            }
+        }
+        for (key, val) in persisted.card_drafts {
+            if !key.trim().is_empty() && !val.is_null() {
+                self.card_drafts.entry(key).or_insert(val);
+            }
+        }
+        let _ = cap_persisted_drafts(
+            &mut self.chat_drafts,
+            &mut self.card_drafts,
+            self.session_id.as_deref(),
+        );
+        true
+    }
+
+    /// Exports session-scoped ACP runtimes JSON for IndexedDB / `localStorage`,
+    /// returning `None` when no runtimes metadata is cached.
+    pub fn export_acp_runtimes_json(&self) -> Option<String> {
+        if self.acp_runtimes_primary.is_none() && self.acp_runtimes_by_host.is_empty() {
+            return None;
+        }
+        let wrapped = PersistedWebAcpRuntimesPayload {
+            version: PERSISTED_STORAGE_VERSION,
+            session_id: self.session_id.clone(),
+            primary: self.acp_runtimes_primary.clone(),
+            owner_host: self.acp_runtimes_owner_host.clone(),
+            by_host: self.acp_runtimes_by_host.clone(),
+        };
+        serde_json::to_string(&wrapped).ok()
+    }
+
+    /// Imports session-scoped ACP runtimes JSON, strictly rejecting mismatched `version` or
+    /// `session_id` and merge-safely preserving already-loaded live runtimes in memory.
+    pub fn import_acp_runtimes_json(&mut self, raw: &str) -> bool {
+        let Ok(persisted) = serde_json::from_str::<PersistedWebAcpRuntimesPayload>(raw) else {
+            return false;
+        };
+        if persisted.version != PERSISTED_STORAGE_VERSION || persisted.session_id != self.session_id
+        {
+            return false;
+        }
+        if self.acp_runtimes_primary.is_none()
+            && let Some(primary) = persisted.primary.filter(|v| !v.is_null())
+        {
+            self.acp_runtimes_primary = Some(primary);
+            if self.acp_runtimes_owner_host.is_none() {
+                self.acp_runtimes_owner_host = persisted
+                    .owner_host
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+            }
+        }
+        for (host, val) in persisted.by_host {
+            if !host.trim().is_empty() && !val.is_null() {
+                self.acp_runtimes_by_host.entry(host).or_insert(val);
+            }
+        }
+        true
+    }
+
     /// Deterministically evicts lower-priority cached data when browser storage reports
     /// `QuotaExceededError`.
     ///
@@ -1824,4 +2007,82 @@ fn merge_read_cache_snapshots(mut stored: Value, in_mem: Value) -> Value {
         "entries_meta": merged_meta,
         "payloads": merged_payloads,
     })
+}
+
+fn cap_persisted_drafts(
+    chat_drafts: &mut BTreeMap<String, String>,
+    card_drafts: &mut BTreeMap<String, Value>,
+    session_id: Option<&str>,
+) -> Option<String> {
+    chat_drafts.retain(|k, v| !k.trim().is_empty() && !v.is_empty());
+    card_drafts.retain(|k, v| !k.trim().is_empty() && !v.is_null());
+
+    if chat_drafts.len() > MAX_PERSISTED_CHAT_DRAFTS {
+        let drop_keys: Vec<String> = chat_drafts
+            .keys()
+            .skip(MAX_PERSISTED_CHAT_DRAFTS)
+            .cloned()
+            .collect();
+        for key in drop_keys {
+            chat_drafts.remove(&key);
+        }
+    }
+
+    if card_drafts.len() > MAX_PERSISTED_CARD_DRAFTS {
+        let mut ranked: Vec<(u64, String)> = card_drafts
+            .iter()
+            .map(|(k, v)| {
+                let updated_at = v.get("updated_at").and_then(Value::as_u64).unwrap_or(0);
+                (updated_at, k.clone())
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, key) in ranked.into_iter().skip(MAX_PERSISTED_CARD_DRAFTS) {
+            card_drafts.remove(&key);
+        }
+    }
+
+    loop {
+        if chat_drafts.is_empty() && card_drafts.is_empty() {
+            return None;
+        }
+        let payload = PersistedWebDraftsPayload {
+            version: PERSISTED_STORAGE_VERSION,
+            session_id: session_id.map(str::to_owned),
+            chat_drafts: chat_drafts.clone(),
+            card_drafts: card_drafts.clone(),
+        };
+        let encoded = serde_json::to_string(&payload).ok()?;
+        if encoded.len() <= MAX_PERSISTED_DRAFTS_BYTES {
+            return Some(encoded);
+        }
+        if !card_drafts.is_empty() {
+            // Deterministically evict oldest card draft first (tie-break by key ascending).
+            let victim = card_drafts
+                .iter()
+                .map(|(k, v)| {
+                    let updated_at = v.get("updated_at").and_then(Value::as_u64).unwrap_or(0);
+                    (updated_at, k.clone())
+                })
+                .min()
+                .map(|(_, k)| k);
+            if let Some(key) = victim {
+                card_drafts.remove(&key);
+                continue;
+            }
+        }
+        if !chat_drafts.is_empty() {
+            // Deterministically evict largest chat draft first (tie-break by key descending).
+            let victim = chat_drafts
+                .iter()
+                .map(|(k, v)| (v.len(), k.clone()))
+                .max()
+                .map(|(_, k)| k);
+            if let Some(key) = victim {
+                chat_drafts.remove(&key);
+                continue;
+            }
+        }
+        return None;
+    }
 }

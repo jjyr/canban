@@ -2,15 +2,19 @@
 //! automatic project naming until explicitly edited.
 pub mod selection;
 use crate::presenter::*;
+use canban_types::Project;
 #[cfg(not(target_arch = "wasm32"))]
-use canban_types::{DEFAULT_WORKFLOW_TEMPLATE_ID, DetectedGitHub, WorkflowTemplateFile};
-use canban_types::{Project, Snapshot};
+use canban_types::{DEFAULT_WORKFLOW_TEMPLATE_ID, DetectedGitHub, Snapshot, WorkflowTemplateFile};
+#[cfg(not(target_arch = "wasm32"))]
 use canban_ui_kit::{tokens::*, *};
 use nsh_core::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
 use serde_json::{Value, json};
 
+#[cfg(not(target_arch = "wasm32"))]
 const AUTO_TARGET_BRANCH_ID: &str = "__auto_target_branch__";
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn build_target_branch_options(refs: &Value, current: &str) -> Vec<PickerOption> {
     let current = current.trim();
     let default_branch = refs["default_branch"]
@@ -60,6 +64,7 @@ pub(crate) fn build_target_branch_options(refs: &Value, current: &str) -> Vec<Pi
     options
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn fixture_listing(host_id: &str, base_dir: &str) -> PathListing {
     let home = if host_id.is_empty() || host_id == "local" {
         "/Users/demo".to_owned()
@@ -128,6 +133,7 @@ fn fixture_listing(host_id: &str, base_dir: &str) -> PathListing {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn browse_directory(
     ui: Ui,
     host_id: Signal<String>,
@@ -219,6 +225,7 @@ fn browse_directory(
 
 /// Inline editable path combobox with live host-routed directory filtering,
 /// shared by New Project and Work location settings.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn directory_picker_for_host(
     ui: Ui,
     host_id: Signal<String>,
@@ -268,6 +275,7 @@ pub fn directory_picker_for_host(
     )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn project_location(ui: Ui) -> impl IntoElement {
     let p = ui.current_project();
     let initial = p.as_ref().map(|p| p.directory.clone()).unwrap_or_default();
@@ -483,6 +491,7 @@ pub struct ArchivedProjectSummary {
     pub secret_keys: Vec<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProjectArchiveBlockers {
     pub live_terminals: usize,
@@ -493,6 +502,7 @@ pub struct ProjectArchiveBlockers {
     pub active_agent_sessions: usize,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ProjectArchiveBlockers {
     pub fn total(&self) -> usize {
         self.live_terminals
@@ -563,6 +573,7 @@ impl ProjectArchiveBlockers {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn active_blockers(snapshot: &Snapshot, project_id: &str) -> ProjectArchiveBlockers {
     let project_host = snapshot.project_host(project_id);
     let raw_pid = canban_types::unqualified_entity_id(project_id);
@@ -715,6 +726,7 @@ pub fn after_archive(ui: Ui, archived_project_id: &str) {
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn archive_confirm_modal(ui: Ui) -> impl IntoElement {
     when(
         move || ui.project_archive_confirm.get().is_some(),
@@ -856,6 +868,7 @@ pub fn archive_confirm_modal(ui: Ui) -> impl IntoElement {
     )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn restore_project_modal(ui: Ui) -> impl IntoElement {
     when(
         move || ui.project_restore_modal.get().is_some(),

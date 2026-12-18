@@ -21,7 +21,7 @@ anyhow.workspace = true
 png.workspace = true
 serde_json.workspace = true
 nsh-core.workspace = true
-nsh-base.workspace = true
+nsh-base = { workspace = true, features = ["term"] }
 canban-exec = { workspace = true, optional = true }
 canban-pty = { workspace = true, optional = true }
 canban-transport.workspace = true

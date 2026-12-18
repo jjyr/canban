@@ -40,7 +40,8 @@ pub const WS_CLOSE_SESSION_REVOKED: u16 = 4401;
 pub const DEFAULT_WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
 
 const EMBEDDED_INDEX_HTML: &[u8] = include_bytes!("../assets/index.html");
-const EMBEDDED_NSH_JS: &[u8] = include_bytes!("../assets/nsh.js");
+const EMBEDDED_NSH_JS: &[u8] = include_bytes!("../assets/nsh.min.js");
+const EMBEDDED_NSH_JS_BR: &[u8] = include_bytes!("../assets/nsh.min.js.br");
 const EMBEDDED_MANIFEST: &[u8] = include_bytes!("../assets/manifest.webmanifest");
 const EMBEDDED_SW_JS: &[u8] = include_bytes!("../assets/sw.js");
 const EMBEDDED_ICON_SVG: &[u8] = include_bytes!("../assets/icon.svg");
@@ -1581,6 +1582,7 @@ fn load_cached_static_asset(
     expected_len: usize,
     modified: Option<SystemTime>,
     embedded: Option<&'static [u8]>,
+    embedded_br: Option<&'static [u8]>,
 ) -> Option<(Bytes, Option<Bytes>, Option<Bytes>, HeaderValue)> {
     let expected_br_modified = sibling_br_modified(source_path.as_deref(), expected_len, modified);
     if let Ok(guard) = cache.lock()
@@ -1607,7 +1609,15 @@ fn load_cached_static_asset(
     let gzip_bytes = gzip_compress_best(&raw_bytes)
         .filter(|gz| gz.len() < actual_len)
         .map(Bytes::from);
-    let (br_bytes, br_modified) = load_sibling_br(source_path.as_deref(), actual_len, modified);
+    let (br_bytes, br_modified) = match source_path.as_deref() {
+        Some(path) => load_sibling_br(Some(path), actual_len, modified),
+        None => (
+            embedded_br
+                .filter(|br| !br.is_empty() && br.len() < actual_len)
+                .map(Bytes::from_static),
+            None,
+        ),
+    };
 
     if let Ok(mut guard) = cache.lock() {
         *guard = Some(CachedStaticAsset {
@@ -1701,9 +1711,15 @@ fn serve_nsh_js_with_cache(
         meta.is_file()
             .then(|| (path, meta.len() as usize, meta.modified().ok()))
     });
-    let (source_path, expected_len, modified, embedded) = match disk_source {
-        Some((path, len, mtime)) => (Some(path), len, mtime, None),
-        None => (None, EMBEDDED_NSH_JS.len(), None, Some(EMBEDDED_NSH_JS)),
+    let (source_path, expected_len, modified, embedded, embedded_br) = match disk_source {
+        Some((path, len, mtime)) => (Some(path), len, mtime, None, None),
+        None => (
+            None,
+            EMBEDDED_NSH_JS.len(),
+            None,
+            Some(EMBEDDED_NSH_JS),
+            Some(EMBEDDED_NSH_JS_BR),
+        ),
     };
     let (raw_bytes, gzip_bytes, br_bytes, etag) = load_cached_static_asset(
         &state.nsh_js_cache,
@@ -1711,11 +1727,14 @@ fn serve_nsh_js_with_cache(
         expected_len,
         modified,
         embedded,
+        embedded_br,
     )
     .unwrap_or_else(|| {
         let raw = Bytes::from_static(EMBEDDED_NSH_JS);
         let tag = compute_asset_etag(&raw);
-        (raw, None, None, tag)
+        let br = (!EMBEDDED_NSH_JS_BR.is_empty() && EMBEDDED_NSH_JS_BR.len() < raw.len())
+            .then(|| Bytes::from_static(EMBEDDED_NSH_JS_BR));
+        (raw, None, br, tag)
     });
     build_precompressed_response(
         headers,
@@ -1777,6 +1796,7 @@ async fn serve_wasm_with_cache(
                     expected_len,
                     modified,
                     None,
+                    None,
                 )
             } else {
                 let state_bg = Arc::clone(&state);
@@ -1786,6 +1806,7 @@ async fn serve_wasm_with_cache(
                         Some(path),
                         expected_len,
                         modified,
+                        None,
                         None,
                     )
                 })

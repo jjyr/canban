@@ -43,7 +43,7 @@ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 tar = "0.4"
 zstd = "0.13"
 nsh-core = { git = "https://github.com/longbridge/nsh", rev = "79cdf201c902501d60cb01e786373207c05e33af" }
-nsh-base = { git = "https://github.com/longbridge/nsh", rev = "79cdf201c902501d60cb01e786373207c05e33af", default-features = false, features = ["editor", "highlight", "term"] }
+nsh-base = { git = "https://github.com/longbridge/nsh", rev = "79cdf201c902501d60cb01e786373207c05e33af", default-features = false }
 nsh-platform-macos = { git = "https://github.com/longbridge/nsh", rev = "79cdf201c902501d60cb01e786373207c05e33af", default-features = false }
 nsh-platform-linux = { git = "https://github.com/longbridge/nsh", rev = "79cdf201c902501d60cb01e786373207c05e33af", default-features = false, features = ["shader", "editor", "highlight", "term"] }
 nsh-platform-ios = { git = "https://github.com/longbridge/nsh", rev = "79cdf201c902501d60cb01e786373207c05e33af", default-features = false, features = ["editor", "highlight", "term", "svg"] }

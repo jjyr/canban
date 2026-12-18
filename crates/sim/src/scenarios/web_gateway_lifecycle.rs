@@ -1026,6 +1026,41 @@ fn verify_web_hashed_assets_and_chat_rpc(
         "GET {nsh_uri} missing mobile sheet swipe-down-to-dismiss handlers"
     );
 
+    // 4b. Precompressed Brotli nsh.js: Accept-Encoding: br serves embedded `.br` < 100 KB.
+    let resp_nsh_br = world.web_http_request(
+        HOST,
+        SimHttpRequest::get(&nsh_uri).with_header("Accept-Encoding", "br"),
+    )?;
+    ensure!(
+        resp_nsh_br.status == 200,
+        "GET {nsh_uri} (Accept-Encoding: br) expected 200 OK, got {}",
+        resp_nsh_br.status
+    );
+    ensure!(
+        resp_nsh_br.header("content-encoding") == Some("br"),
+        "GET {nsh_uri} with Accept-Encoding: br must return Content-Encoding: br, got {:?}",
+        resp_nsh_br.header("content-encoding")
+    );
+    ensure!(
+        resp_nsh_br.header("vary") == Some("Accept-Encoding"),
+        "GET {nsh_uri} (br) must include Vary: Accept-Encoding, got {:?}",
+        resp_nsh_br.header("vary")
+    );
+    let nsh_br_cc = resp_nsh_br.header("cache-control").unwrap_or_default();
+    ensure!(
+        nsh_br_cc.contains("immutable"),
+        "GET {nsh_uri} (br) expected immutable Cache-Control, got '{nsh_br_cc}'"
+    );
+    ensure!(
+        !resp_nsh_br.body.is_empty()
+            && resp_nsh_br.body.len() < 100_000
+            && resp_nsh_br.body.len() < nsh_body.len(),
+        "GET {nsh_uri} (br) expected precompressed Brotli body < 100_000 bytes (and smaller than raw {}), got {} bytes",
+        nsh_body.len(),
+        resp_nsh_br.body.len()
+    );
+    world.hit("web_gateway.nsh_js_brotli_precompressed");
+
     // Versioned PWA icons: 200 OK + image/png + opaque RGB PNG (color_type == 2) + immutable.
     for (name, w, h) in [
         ("apple-touch-icon.png", 180u32, 180u32),

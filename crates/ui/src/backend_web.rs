@@ -17,7 +17,8 @@ use crate::{
     },
     web_sync::{
         DEGRADED_IN_FLIGHT_MS, MAX_CONCURRENT_OUTBOX_IN_FLIGHT, PendingReplay, QuotaEvictionStep,
-        ReplayOutcome, WEB_SNAPSHOT_STORAGE_KEY, WebSyncEngine, WsReconnectPlan,
+        ReplayOutcome, WEB_ACP_RUNTIMES_STORAGE_KEY, WEB_DRAFTS_STORAGE_KEY,
+        WEB_SNAPSHOT_STORAGE_KEY, WebSyncEngine, WsReconnectPlan,
     },
 };
 use anyhow::{Context, Result, anyhow};
@@ -34,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     rc::Rc,
     time::Duration,
 };
@@ -46,6 +48,8 @@ const DEFAULT_ORIGIN: &str = "http://127.0.0.1:7421";
 const INITIAL_RECONNECT_MS: u64 = 500;
 const MAX_RECONNECT_MS: u64 = 15_000;
 const LOGOUT_HTTP_TIMEOUT_MS: u64 = 2_000;
+const DRAFTS_PERSIST_DEBOUNCE_MS: u64 = 300;
+const ACP_RUNTIMES_PERSIST_DEBOUNCE_MS: u64 = 300;
 const WEB_OUTBOX_STORAGE_KEY: &str = "canban_web_outbox_v2";
 const WEB_READ_CACHE_STORAGE_KEY: &str = "canban_web_read_cache_v2";
 const WEB_CACHED_SESSION_STORAGE_KEY: &str = "canban_web_cached_session_v1";
@@ -235,6 +239,38 @@ impl Drop for CacheLoadGuard {
     }
 }
 
+struct DraftsLoadGuard {
+    session_gen: u64,
+}
+
+impl Drop for DraftsLoadGuard {
+    fn drop(&mut self) {
+        let _ = STATE.try_with(|s| {
+            if let Ok(mut st) = s.try_borrow_mut()
+                && st.session_gen == self.session_gen
+            {
+                st.drafts_loading = false;
+            }
+        });
+    }
+}
+
+struct AcpRuntimesLoadGuard {
+    session_gen: u64,
+}
+
+impl Drop for AcpRuntimesLoadGuard {
+    fn drop(&mut self) {
+        let _ = STATE.try_with(|s| {
+            if let Ok(mut st) = s.try_borrow_mut()
+                && st.session_gen == self.session_gen
+            {
+                st.acp_runtimes_loading = false;
+            }
+        });
+    }
+}
+
 struct WebState {
     origin: Option<String>,
     authenticated: bool,
@@ -282,9 +318,19 @@ struct WebState {
     cache_loading: bool,
     snapshot_loaded: bool,
     snapshot_loading: bool,
+    drafts_loaded: bool,
+    drafts_loading: bool,
+    acp_runtimes_loaded: bool,
+    acp_runtimes_loading: bool,
     outbox_persist_dirty: bool,
     cache_persist_dirty: bool,
     snapshot_persist_dirty: bool,
+    drafts_persist_dirty: bool,
+    acp_runtimes_persist_dirty: bool,
+    drafts_persist_timer_gen: u64,
+    drafts_persist_timer: Option<CancelOnDrop>,
+    acp_runtimes_persist_timer_gen: u64,
+    acp_runtimes_persist_timer: Option<CancelOnDrop>,
     persist_worker_running: bool,
     flush_running: bool,
     flush_wake_tx: Option<UnboundedSender<FlushSignal>>,
@@ -352,9 +398,19 @@ impl Default for WebState {
             cache_loading: false,
             snapshot_loaded: false,
             snapshot_loading: false,
+            drafts_loaded: false,
+            drafts_loading: false,
+            acp_runtimes_loaded: false,
+            acp_runtimes_loading: false,
             outbox_persist_dirty: false,
             cache_persist_dirty: false,
             snapshot_persist_dirty: false,
+            drafts_persist_dirty: false,
+            acp_runtimes_persist_dirty: false,
+            drafts_persist_timer_gen: 0,
+            drafts_persist_timer: None,
+            acp_runtimes_persist_timer_gen: 0,
+            acp_runtimes_persist_timer: None,
             persist_worker_running: false,
             flush_running: false,
             flush_wake_tx: None,
@@ -541,12 +597,32 @@ fn mark_snapshot_persist_dirty_if_ready(st: &mut WebState) -> bool {
     true
 }
 
+fn mark_drafts_persist_dirty_if_ready(st: &mut WebState) -> bool {
+    if !st.authenticated || !st.drafts_loaded {
+        return false;
+    }
+    st.drafts_persist_dirty = true;
+    true
+}
+
+fn mark_acp_runtimes_persist_dirty_if_ready(st: &mut WebState) -> bool {
+    if !st.authenticated || !st.acp_runtimes_loaded {
+        return false;
+    }
+    st.acp_runtimes_persist_dirty = true;
+    true
+}
+
 fn kick_storage_persist() {
     let start_gen = STATE.with(|s| {
         let mut st = s.borrow_mut();
         if !st.authenticated
             || st.persist_worker_running
-            || !(st.outbox_persist_dirty || st.snapshot_persist_dirty || st.cache_persist_dirty)
+            || !(st.outbox_persist_dirty
+                || st.snapshot_persist_dirty
+                || (st.drafts_persist_dirty && st.drafts_loaded)
+                || (st.acp_runtimes_persist_dirty && st.acp_runtimes_loaded)
+                || (st.cache_persist_dirty && st.cache_loaded))
         {
             return None;
         }
@@ -565,6 +641,8 @@ fn kick_storage_persist() {
             enum PersistTask {
                 Outbox(Option<String>),
                 Snapshot(Option<String>),
+                Drafts(Option<String>),
+                AcpRuntimes(Option<String>),
                 Cache(Option<String>),
                 Done,
             }
@@ -581,6 +659,14 @@ fn kick_storage_persist() {
                 if st.snapshot_persist_dirty {
                     st.snapshot_persist_dirty = false;
                     return PersistTask::Snapshot(st.sync.export_snapshot_json());
+                }
+                if st.drafts_persist_dirty && st.drafts_loaded {
+                    st.drafts_persist_dirty = false;
+                    return PersistTask::Drafts(st.sync.export_drafts_json());
+                }
+                if st.acp_runtimes_persist_dirty && st.acp_runtimes_loaded {
+                    st.acp_runtimes_persist_dirty = false;
+                    return PersistTask::AcpRuntimes(st.sync.export_acp_runtimes_json());
                 }
                 if st.cache_persist_dirty && st.cache_loaded {
                     st.cache_persist_dirty = false;
@@ -710,6 +796,101 @@ fn kick_storage_persist() {
                         }
                     }
                 },
+                PersistTask::Drafts(None) => {
+                    idb_remove_key_for_session(WEB_DRAFTS_STORAGE_KEY, captured_session_gen).await;
+                }
+                PersistTask::Drafts(Some(raw)) => loop {
+                    if !is_session_gen_current(captured_session_gen) {
+                        break;
+                    }
+                    match idb_set_string(WEB_DRAFTS_STORAGE_KEY, &raw, captured_session_gen).await {
+                        StorageWriteResult::Ok | StorageWriteResult::Failed => break,
+                        StorageWriteResult::QuotaExceeded => {
+                            let next_cache = STATE.with(|s| {
+                                let mut st = s.borrow_mut();
+                                if st.session_gen != captured_session_gen
+                                    || !st.authenticated
+                                    || st.sync.reads.is_empty()
+                                {
+                                    return None;
+                                }
+                                Some(match st.sync.evict_for_quota() {
+                                    QuotaEvictionStep::EvictedReadCacheEntries { .. } => {
+                                        st.sync.export_cache_json()
+                                    }
+                                    _ => None,
+                                })
+                            });
+                            match next_cache {
+                                Some(Some(smaller)) => {
+                                    let _ = idb_set_string(
+                                        WEB_READ_CACHE_STORAGE_KEY,
+                                        &smaller,
+                                        captured_session_gen,
+                                    )
+                                    .await;
+                                }
+                                Some(None) => {
+                                    idb_remove_key_for_session(
+                                        WEB_READ_CACHE_STORAGE_KEY,
+                                        captured_session_gen,
+                                    )
+                                    .await;
+                                }
+                                None => break,
+                            }
+                        }
+                    }
+                },
+                PersistTask::AcpRuntimes(None) => {
+                    idb_remove_key_for_session(WEB_ACP_RUNTIMES_STORAGE_KEY, captured_session_gen)
+                        .await;
+                }
+                PersistTask::AcpRuntimes(Some(raw)) => loop {
+                    if !is_session_gen_current(captured_session_gen) {
+                        break;
+                    }
+                    match idb_set_string(WEB_ACP_RUNTIMES_STORAGE_KEY, &raw, captured_session_gen)
+                        .await
+                    {
+                        StorageWriteResult::Ok | StorageWriteResult::Failed => break,
+                        StorageWriteResult::QuotaExceeded => {
+                            let next_cache = STATE.with(|s| {
+                                let mut st = s.borrow_mut();
+                                if st.session_gen != captured_session_gen
+                                    || !st.authenticated
+                                    || st.sync.reads.is_empty()
+                                {
+                                    return None;
+                                }
+                                Some(match st.sync.evict_for_quota() {
+                                    QuotaEvictionStep::EvictedReadCacheEntries { .. } => {
+                                        st.sync.export_cache_json()
+                                    }
+                                    _ => None,
+                                })
+                            });
+                            match next_cache {
+                                Some(Some(smaller)) => {
+                                    let _ = idb_set_string(
+                                        WEB_READ_CACHE_STORAGE_KEY,
+                                        &smaller,
+                                        captured_session_gen,
+                                    )
+                                    .await;
+                                }
+                                Some(None) => {
+                                    idb_remove_key_for_session(
+                                        WEB_READ_CACHE_STORAGE_KEY,
+                                        captured_session_gen,
+                                    )
+                                    .await;
+                                }
+                                None => break,
+                            }
+                        }
+                    }
+                },
                 PersistTask::Cache(None) => {
                     idb_remove_key_for_session(WEB_READ_CACHE_STORAGE_KEY, captured_session_gen)
                         .await;
@@ -771,6 +952,177 @@ fn persist_cache_storage_if_ready(st: &mut WebState) -> bool {
 
 fn persist_snapshot_storage_if_ready(st: &mut WebState) -> bool {
     mark_snapshot_persist_dirty_if_ready(st)
+}
+
+fn persist_drafts_storage_if_ready(st: &mut WebState) -> bool {
+    mark_drafts_persist_dirty_if_ready(st)
+}
+
+fn persist_acp_runtimes_storage_if_ready(st: &mut WebState) -> bool {
+    mark_acp_runtimes_persist_dirty_if_ready(st)
+}
+
+/// Schedules a debounced (300ms) session-scoped IDB persist of chat and card drafts.
+pub fn schedule_drafts_persist(
+    chat_drafts: BTreeMap<String, String>,
+    card_drafts: BTreeMap<String, Value>,
+) {
+    let (schedule_meta, old_timer) = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if !st.authenticated {
+            return (None, None);
+        }
+        let changed = st.sync.set_drafts(chat_drafts, card_drafts);
+        if !changed && st.drafts_persist_timer.is_none() {
+            return (None, None);
+        }
+        st.drafts_persist_timer_gen = st.drafts_persist_timer_gen.wrapping_add(1).max(1);
+        let timer_gen = st.drafts_persist_timer_gen;
+        let session_gen = st.session_gen;
+        let old = st.drafts_persist_timer.take();
+        (Some((timer_gen, session_gen)), old)
+    });
+    drop(old_timer);
+    let Some((timer_gen, captured_session_gen)) = schedule_meta else {
+        return;
+    };
+    let handle = set_timeout_root(
+        Duration::from_millis(DRAFTS_PERSIST_DEBOUNCE_MS),
+        move || {
+            let (should_kick, done_timer) = STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                if st.session_gen != captured_session_gen
+                    || st.drafts_persist_timer_gen != timer_gen
+                    || !st.authenticated
+                {
+                    return (false, None);
+                }
+                let done = st.drafts_persist_timer.take();
+                let dirty = persist_drafts_storage_if_ready(&mut st);
+                (dirty, done)
+            });
+            drop(done_timer);
+            if should_kick {
+                kick_storage_persist();
+            }
+        },
+    );
+    let stale_timer = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if st.session_gen == captured_session_gen
+            && st.drafts_persist_timer_gen == timer_gen
+            && st.authenticated
+        {
+            st.drafts_persist_timer.replace(CancelOnDrop(Some(handle)))
+        } else {
+            Some(CancelOnDrop(Some(handle)))
+        }
+    });
+    drop(stale_timer);
+}
+
+/// Immediately flushes any pending debounced drafts persist through the serialized persist worker.
+pub fn flush_drafts_persist_now() {
+    let (should_kick, old_timer) = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.drafts_persist_timer_gen = st.drafts_persist_timer_gen.wrapping_add(1);
+        let had_pending = st.drafts_persist_timer.take();
+        if !st.authenticated {
+            return (false, had_pending);
+        }
+        let dirty = if had_pending.is_some() || st.drafts_persist_dirty {
+            persist_drafts_storage_if_ready(&mut st)
+        } else {
+            false
+        };
+        (dirty, had_pending)
+    });
+    drop(old_timer);
+    if should_kick {
+        kick_storage_persist();
+    }
+}
+
+/// Schedules a debounced (300ms) session-scoped IDB persist of loaded ACP runtimes metadata.
+pub fn schedule_acp_runtimes_persist(
+    primary: Option<Value>,
+    owner_host: Option<String>,
+    by_host: BTreeMap<String, Value>,
+) {
+    let (schedule_meta, old_timer) = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if !st.authenticated {
+            return (None, None);
+        }
+        let changed = st.sync.set_acp_runtimes(primary, owner_host, by_host);
+        if !changed && st.acp_runtimes_persist_timer.is_none() {
+            return (None, None);
+        }
+        st.acp_runtimes_persist_timer_gen =
+            st.acp_runtimes_persist_timer_gen.wrapping_add(1).max(1);
+        let timer_gen = st.acp_runtimes_persist_timer_gen;
+        let session_gen = st.session_gen;
+        let old = st.acp_runtimes_persist_timer.take();
+        (Some((timer_gen, session_gen)), old)
+    });
+    drop(old_timer);
+    let Some((timer_gen, captured_session_gen)) = schedule_meta else {
+        return;
+    };
+    let handle = set_timeout_root(
+        Duration::from_millis(ACP_RUNTIMES_PERSIST_DEBOUNCE_MS),
+        move || {
+            let (should_kick, done_timer) = STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                if st.session_gen != captured_session_gen
+                    || st.acp_runtimes_persist_timer_gen != timer_gen
+                    || !st.authenticated
+                {
+                    return (false, None);
+                }
+                let done = st.acp_runtimes_persist_timer.take();
+                let dirty = persist_acp_runtimes_storage_if_ready(&mut st);
+                (dirty, done)
+            });
+            drop(done_timer);
+            if should_kick {
+                kick_storage_persist();
+            }
+        },
+    );
+    let stale_timer = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if st.session_gen == captured_session_gen
+            && st.acp_runtimes_persist_timer_gen == timer_gen
+            && st.authenticated
+        {
+            st.acp_runtimes_persist_timer
+                .replace(CancelOnDrop(Some(handle)))
+        } else {
+            Some(CancelOnDrop(Some(handle)))
+        }
+    });
+    drop(stale_timer);
+}
+
+/// Returns the hydrated session-scoped chat & card drafts cached in `WebSyncEngine`.
+pub fn hydrated_drafts() -> (BTreeMap<String, String>, BTreeMap<String, Value>) {
+    STATE.with(|s| {
+        let st = s.borrow();
+        (st.sync.chat_drafts.clone(), st.sync.card_drafts.clone())
+    })
+}
+
+/// Returns the hydrated session-scoped ACP runtimes metadata cached in `WebSyncEngine`.
+pub fn hydrated_acp_runtimes() -> (Option<Value>, Option<String>, BTreeMap<String, Value>) {
+    STATE.with(|s| {
+        let st = s.borrow();
+        (
+            st.sync.acp_runtimes_primary.clone(),
+            st.sync.acp_runtimes_owner_host.clone(),
+            st.sync.acp_runtimes_by_host.clone(),
+        )
+    })
 }
 
 pub fn save_cached_session(session_id: &str, host_name: Option<&str>, verified_at_ms: u64) {
@@ -838,11 +1190,18 @@ fn clear_cached_state(st: &mut WebState) {
     st.vapid_prefetching = false;
 }
 
-fn reset_sync_for_session(st: &mut WebState, next_session: Option<String>) -> Option<CancelOnDrop> {
+fn reset_sync_for_session(
+    st: &mut WebState,
+    next_session: Option<String>,
+) -> [Option<CancelOnDrop>; 3] {
     st.session_gen = st.session_gen.wrapping_add(1);
     st.flush_gen = st.flush_gen.wrapping_add(1);
     st.ws_deferred_resync_timer_gen = st.ws_deferred_resync_timer_gen.wrapping_add(1);
     let (_, old_ping_timer) = cancel_ping_probe(st);
+    st.drafts_persist_timer_gen = st.drafts_persist_timer_gen.wrapping_add(1);
+    let old_drafts_timer = st.drafts_persist_timer.take();
+    st.acp_runtimes_persist_timer_gen = st.acp_runtimes_persist_timer_gen.wrapping_add(1);
+    let old_acp_timer = st.acp_runtimes_persist_timer.take();
     st.consecutive_ws_failures = 0;
     st.auth_checking = false;
     st.sync.reset_for_session(next_session);
@@ -855,9 +1214,15 @@ fn reset_sync_for_session(st: &mut WebState, next_session: Option<String>) -> Op
     st.cache_loading = false;
     st.snapshot_loaded = false;
     st.snapshot_loading = false;
+    st.drafts_loaded = false;
+    st.drafts_loading = false;
+    st.acp_runtimes_loaded = false;
+    st.acp_runtimes_loading = false;
     st.outbox_persist_dirty = false;
     st.cache_persist_dirty = false;
     st.snapshot_persist_dirty = false;
+    st.drafts_persist_dirty = false;
+    st.acp_runtimes_persist_dirty = false;
     st.persist_worker_running = false;
     st.flush_running = false;
     st.flush_wake_tx = None;
@@ -869,10 +1234,12 @@ fn reset_sync_for_session(st: &mut WebState, next_session: Option<String>) -> Op
     clear_storage_key(WEB_OUTBOX_STORAGE_KEY);
     clear_storage_key(WEB_READ_CACHE_STORAGE_KEY);
     clear_storage_key(WEB_SNAPSHOT_STORAGE_KEY);
+    clear_storage_key(WEB_DRAFTS_STORAGE_KEY);
+    clear_storage_key(WEB_ACP_RUNTIMES_STORAGE_KEY);
     clear_storage_key(WEB_CACHED_SESSION_STORAGE_KEY);
     clear_storage_key(LEGACY_CHAT_OUTBOX_STORAGE_KEY);
     clear_storage_key(LEGACY_CHAT_CACHE_STORAGE_KEY);
-    old_ping_timer
+    [old_ping_timer, old_drafts_timer, old_acp_timer]
 }
 
 pub fn revoke_local_session() {
@@ -911,9 +1278,9 @@ pub fn set_authenticated(status: &WebSessionStatus) {
         if auth_changed {
             clear_cached_state(&mut st);
         }
-        let mut old_timer = None;
+        let mut old_timers: [Option<CancelOnDrop>; 3] = [None, None, None];
         if !status.authenticated || session_switched {
-            old_timer = reset_sync_for_session(&mut st, next_session);
+            old_timers = reset_sync_for_session(&mut st, next_session);
         } else if auth_changed {
             st.session_gen = st.session_gen.wrapping_add(1);
             st.auth_checking = false;
@@ -922,6 +1289,8 @@ pub fn set_authenticated(status: &WebSessionStatus) {
             st.outbox_loading = false;
             st.cache_loading = false;
             st.snapshot_loading = false;
+            st.drafts_loading = false;
+            st.acp_runtimes_loading = false;
             for waiter in st.outbox_load_waiters.drain(..) {
                 let _ = waiter.send(());
             }
@@ -929,7 +1298,7 @@ pub fn set_authenticated(status: &WebSessionStatus) {
         if let Some(name) = status.host_name.clone().filter(|n| !n.trim().is_empty()) {
             st.sync.host_name = name;
         }
-        old_timer
+        old_timers
     });
     drop(old_timer);
     if status.authenticated {
@@ -961,6 +1330,8 @@ pub async fn bootstrap_cached_session() -> Option<(CachedWebSession, Option<Snap
         st.outbox_loading = true;
         st.cache_loading = true;
         st.snapshot_loading = true;
+        st.drafts_loading = true;
+        st.acp_runtimes_loading = true;
         st.session_gen
     });
 
@@ -973,11 +1344,19 @@ pub async fn bootstrap_cached_session() -> Option<(CachedWebSession, Option<Snap
     let _snap_guard = SnapshotLoadGuard {
         session_gen: captured_session_gen,
     };
+    let _drafts_guard = DraftsLoadGuard {
+        session_gen: captured_session_gen,
+    };
+    let _acp_guard = AcpRuntimesLoadGuard {
+        session_gen: captured_session_gen,
+    };
 
-    // Load outbox, persisted snapshot, and read cache concurrently from IDB/storage.
+    // Load outbox, persisted snapshot, read cache, drafts, and ACP runtimes concurrently from IDB/storage.
     let (outbox_tx, outbox_rx) = oneshot::channel();
     let (snap_tx, snap_rx) = oneshot::channel();
     let (cache_tx, cache_rx) = oneshot::channel();
+    let (drafts_tx, drafts_rx) = oneshot::channel();
+    let (acp_tx, acp_rx) = oneshot::channel();
     spawn_root(async move {
         let _ = outbox_tx.send(idb_get_string(WEB_OUTBOX_STORAGE_KEY).await);
     });
@@ -987,10 +1366,18 @@ pub async fn bootstrap_cached_session() -> Option<(CachedWebSession, Option<Snap
     spawn_root(async move {
         let _ = cache_tx.send(idb_get_string(WEB_READ_CACHE_STORAGE_KEY).await);
     });
+    spawn_root(async move {
+        let _ = drafts_tx.send(idb_get_string(WEB_DRAFTS_STORAGE_KEY).await);
+    });
+    spawn_root(async move {
+        let _ = acp_tx.send(idb_get_string(WEB_ACP_RUNTIMES_STORAGE_KEY).await);
+    });
 
     let outbox_raw = outbox_rx.await.ok().flatten();
     let snap_raw = snap_rx.await.ok().flatten();
     let cache_raw = cache_rx.await.ok().flatten();
+    let drafts_raw = drafts_rx.await.ok().flatten();
+    let acp_raw = acp_rx.await.ok().flatten();
     let now = now_ms();
 
     let (projected, needs_persist, hydrated_any) = STATE.with(|s| {
@@ -1007,6 +1394,10 @@ pub async fn bootstrap_cached_session() -> Option<(CachedWebSession, Option<Snap
         st.cache_loaded = true;
         st.snapshot_loading = false;
         st.snapshot_loaded = true;
+        st.drafts_loading = false;
+        st.drafts_loaded = true;
+        st.acp_runtimes_loading = false;
+        st.acp_runtimes_loaded = true;
 
         let mut needs_persist = false;
         let mut hydrated_any = false;
@@ -1035,6 +1426,26 @@ pub async fn bootstrap_cached_session() -> Option<(CachedWebSession, Option<Snap
                 }
             } else {
                 needs_persist |= persist_cache_storage_if_ready(&mut st);
+            }
+        }
+        if let Some(raw) = drafts_raw {
+            if st.sync.import_drafts_json(&raw) {
+                if !st.sync.chat_drafts.is_empty() || !st.sync.card_drafts.is_empty() {
+                    hydrated_any = true;
+                }
+            } else {
+                needs_persist |= persist_drafts_storage_if_ready(&mut st);
+            }
+        }
+        if let Some(raw) = acp_raw {
+            if st.sync.import_acp_runtimes_json(&raw) {
+                if st.sync.acp_runtimes_primary.is_some()
+                    || !st.sync.acp_runtimes_by_host.is_empty()
+                {
+                    hydrated_any = true;
+                }
+            } else {
+                needs_persist |= persist_acp_runtimes_storage_if_ready(&mut st);
             }
         }
 
@@ -1497,7 +1908,7 @@ async fn raw_rpc_call(method: &str, params: &Value) -> std::result::Result<Value
     }
     if !(200..300).contains(&status) {
         let msg = extract_error_message(&val, status);
-        if matches!(status, 502..=504) {
+        if matches!(status, 408 | 429 | 502..=504) {
             health_guard.settle();
             let trigger_ws_probe = STATE.with(|s| {
                 let mut st = s.borrow_mut();
@@ -3142,32 +3553,51 @@ pub fn on_foreground() {
 }
 
 fn init_sync_storage() {
-    let (load_outbox, load_cache, load_snapshot) = STATE.with(|s| {
-        let mut st = s.borrow_mut();
-        if !st.authenticated {
-            return (None, None, None);
-        }
-        let session_gen = st.session_gen;
-        let outbox_session = if !st.outbox_loaded && !st.outbox_loading {
-            st.outbox_loading = true;
-            Some((st.sync.session_id.clone(), session_gen))
-        } else {
-            None
-        };
-        let cache_session = if !st.cache_loaded && !st.cache_loading {
-            st.cache_loading = true;
-            Some((st.sync.session_id.clone(), session_gen))
-        } else {
-            None
-        };
-        let snapshot_session = if !st.snapshot_loaded && !st.snapshot_loading {
-            st.snapshot_loading = true;
-            Some((st.sync.session_id.clone(), session_gen))
-        } else {
-            None
-        };
-        (outbox_session, cache_session, snapshot_session)
-    });
+    let (load_outbox, load_cache, load_snapshot, load_drafts, load_acp_runtimes) =
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            if !st.authenticated {
+                return (None, None, None, None, None);
+            }
+            let session_gen = st.session_gen;
+            let outbox_session = if !st.outbox_loaded && !st.outbox_loading {
+                st.outbox_loading = true;
+                Some((st.sync.session_id.clone(), session_gen))
+            } else {
+                None
+            };
+            let cache_session = if !st.cache_loaded && !st.cache_loading {
+                st.cache_loading = true;
+                Some((st.sync.session_id.clone(), session_gen))
+            } else {
+                None
+            };
+            let snapshot_session = if !st.snapshot_loaded && !st.snapshot_loading {
+                st.snapshot_loading = true;
+                Some((st.sync.session_id.clone(), session_gen))
+            } else {
+                None
+            };
+            let drafts_session = if !st.drafts_loaded && !st.drafts_loading {
+                st.drafts_loading = true;
+                Some((st.sync.session_id.clone(), session_gen))
+            } else {
+                None
+            };
+            let acp_session = if !st.acp_runtimes_loaded && !st.acp_runtimes_loading {
+                st.acp_runtimes_loading = true;
+                Some((st.sync.session_id.clone(), session_gen))
+            } else {
+                None
+            };
+            (
+                outbox_session,
+                cache_session,
+                snapshot_session,
+                drafts_session,
+                acp_session,
+            )
+        });
 
     if let Some((expected_session, captured_session_gen)) = load_outbox {
         spawn_root(async move {
@@ -3323,6 +3753,92 @@ fn init_sync_storage() {
                     card_id: None,
                 }));
                 broadcast_event(BackendEvent::HostStatusChanged);
+            }
+        });
+    }
+
+    if let Some((expected_session, captured_session_gen)) = load_drafts {
+        spawn_root(async move {
+            let _drafts_guard = DraftsLoadGuard {
+                session_gen: captured_session_gen,
+            };
+            let raw_opt = idb_get_string(WEB_DRAFTS_STORAGE_KEY).await;
+
+            let (hydrated, needs_persist) = STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                if st.session_gen != captured_session_gen {
+                    return (false, false);
+                }
+                st.drafts_loading = false;
+                if !st.authenticated || st.sync.session_id != expected_session {
+                    return (false, false);
+                }
+                st.drafts_loaded = true;
+                let had_in_memory =
+                    !st.sync.chat_drafts.is_empty() || !st.sync.card_drafts.is_empty();
+                let mut hydrated = false;
+                let mut dirty = false;
+                if let Some(raw) = raw_opt {
+                    if st.sync.import_drafts_json(&raw) {
+                        hydrated =
+                            !st.sync.chat_drafts.is_empty() || !st.sync.card_drafts.is_empty();
+                    } else {
+                        dirty |= persist_drafts_storage_if_ready(&mut st);
+                    }
+                }
+                if had_in_memory || st.drafts_persist_dirty {
+                    dirty |= persist_drafts_storage_if_ready(&mut st);
+                }
+                (hydrated, dirty)
+            });
+            if needs_persist {
+                kick_storage_persist();
+            }
+            if hydrated {
+                bump_cache_hydrated_epoch();
+            }
+        });
+    }
+
+    if let Some((expected_session, captured_session_gen)) = load_acp_runtimes {
+        spawn_root(async move {
+            let _acp_guard = AcpRuntimesLoadGuard {
+                session_gen: captured_session_gen,
+            };
+            let raw_opt = idb_get_string(WEB_ACP_RUNTIMES_STORAGE_KEY).await;
+
+            let (hydrated, needs_persist) = STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                if st.session_gen != captured_session_gen {
+                    return (false, false);
+                }
+                st.acp_runtimes_loading = false;
+                if !st.authenticated || st.sync.session_id != expected_session {
+                    return (false, false);
+                }
+                st.acp_runtimes_loaded = true;
+                let had_in_memory = st.sync.acp_runtimes_primary.is_some()
+                    || !st.sync.acp_runtimes_by_host.is_empty();
+                let mut hydrated = false;
+                let mut dirty = false;
+                if let Some(raw) = raw_opt {
+                    if st.sync.import_acp_runtimes_json(&raw) {
+                        hydrated = st.sync.acp_runtimes_primary.is_some()
+                            || !st.sync.acp_runtimes_by_host.is_empty();
+                    } else {
+                        dirty |= persist_acp_runtimes_storage_if_ready(&mut st);
+                    }
+                }
+                if had_in_memory || st.acp_runtimes_persist_dirty {
+                    dirty |= persist_acp_runtimes_storage_if_ready(&mut st);
+                }
+                (hydrated, dirty)
+            });
+            if needs_persist {
+                kick_storage_persist();
+            }
+            if hydrated {
+                bump_cache_hydrated_epoch();
             }
         });
     }

@@ -79,12 +79,15 @@ impl AcpRuntimeEntry {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AcpRuntimesState {
     pub default_acp_agent: String,
     pub runtimes: Vec<AcpRuntimeEntry>,
+    #[serde(skip)]
     pub loading: bool,
     pub loaded: bool,
+    #[serde(skip)]
     pub error: String,
 }
 
@@ -3065,9 +3068,7 @@ pub fn update_bot_acp_config(
         params["orchestrator"] = Value::Null;
     }
 
-    if ui.has_rpc_dispatcher()
-        && (ui.is_method_pending("bot.update") || ui.is_entity_pending_untracked(&bot_id))
-    {
+    if ui.has_rpc_dispatcher() && ui.is_entity_pending_untracked(&bot_id) {
         return;
     }
 
@@ -3171,7 +3172,7 @@ pub fn update_bot_acp_config(
     );
     let bid_err = bot_id;
     let host_cb = target_host;
-    dispatch_complete(ui, "bot.update", params, move |res| match res {
+    dispatch_complete_concurrent(ui, "bot.update", params, move |res| match res {
         Ok(_) => {
             ui.finish_in_flight(op_id, true, None);
             ui.notify("Runtime updated");
@@ -3202,9 +3203,7 @@ pub fn update_bot_orchestrator(ui: Ui, bot_id: String, orchestrator: Option<Orch
     if bot_id.is_empty() {
         return;
     }
-    if ui.has_rpc_dispatcher()
-        && (ui.is_method_pending("bot.update") || ui.is_entity_pending_untracked(&bot_id))
-    {
+    if ui.has_rpc_dispatcher() && ui.is_entity_pending_untracked(&bot_id) {
         return;
     }
     let normalized = orchestrator.and_then(OrchestratorConfig::into_non_empty);
@@ -3257,7 +3256,7 @@ pub fn update_bot_orchestrator(ui: Ui, bot_id: String, orchestrator: Option<Orch
         },
     );
     let bid_err = bot_id;
-    dispatch_complete(ui, "bot.update", params, move |res| match res {
+    dispatch_complete_concurrent(ui, "bot.update", params, move |res| match res {
         Ok(_) => {
             ui.finish_in_flight(op_id, true, None);
             ui.notify("Orchestrator updated");
@@ -5491,8 +5490,19 @@ pub(crate) fn reconcile_settled_turns_with_snapshot(ui: Ui, snapshot: &Snapshot)
     }
     let before = map.len();
     map.retain(|tid, marker| {
-        thread_is_streaming(snapshot, tid, &[])
-            && snapshot_active_suppressed_by_settled(snapshot, tid, marker)
+        let snap_last_seq = snapshot
+            .chat_threads
+            .iter()
+            .find(|t| t.id == *tid)
+            .map_or(0, |t| t.last_sequence);
+        let snap_active = thread_is_streaming(snapshot, tid, &[]);
+        if marker.sequence == 0 {
+            snap_active
+        } else if snap_last_seq < marker.sequence {
+            true
+        } else {
+            snap_active && snap_last_seq <= marker.sequence
+        }
     });
     if map.len() != before {
         let _ = ui.chats.settled_turns.try_set(map);
@@ -7935,7 +7945,7 @@ pub fn save_bot_settings(ui: Ui) {
     if draft.bot_id.is_empty() {
         return;
     }
-    if ui.is_entity_pending_untracked(&draft.bot_id) || ui.is_method_pending("bot.update") {
+    if ui.is_entity_pending_untracked(&draft.bot_id) {
         return;
     }
     let target_host = resolve_bot_target_host(ui, &draft.bot_id, &draft.target_host_id);
@@ -7991,7 +8001,7 @@ pub fn save_bot_settings(ui: Ui) {
     if !target_host.is_empty() {
         params["host_id"] = json!(&target_host);
     }
-    dispatch_complete(ui, "bot.update", params, move |res| match res {
+    dispatch_complete_concurrent(ui, "bot.update", params, move |res| match res {
         Ok(_) => {
             ui.finish_in_flight(op_id, true, None);
             if let Some(mut s) = ui.chats.bot_settings.try_get() {
@@ -8032,7 +8042,7 @@ pub fn enable_bot(ui: Ui, bot_id: String) {
     if !target_host.is_empty() {
         params["host_id"] = json!(&target_host);
     }
-    dispatch_complete(ui, "bot.update", params, move |res| match res {
+    dispatch_complete_concurrent(ui, "bot.update", params, move |res| match res {
         Ok(_) => {
             ui.finish_in_flight(op_id, true, None);
             if let Some(mut s) = ui.chats.bot_settings.try_get()
@@ -8075,7 +8085,7 @@ pub fn toggle_bot_enabled(ui: Ui) {
     if !target_host.is_empty() {
         params["host_id"] = json!(&target_host);
     }
-    dispatch_complete(ui, "bot.update", params, move |res| match res {
+    dispatch_complete_concurrent(ui, "bot.update", params, move |res| match res {
         Ok(_) => {
             ui.finish_in_flight(op_id, true, None);
             if let Some(mut s) = ui.chats.bot_settings.try_get() {

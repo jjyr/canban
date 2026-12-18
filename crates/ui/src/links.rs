@@ -9,6 +9,306 @@ use serde_json::json;
 use std::rc::Rc;
 const NODE: &str = "canban-reference";
 
+/// Lightweight portable URL/query parser used on `wasm32` targets so `canban-ui`
+/// does not need to pull `url` + `idna` + `icu_*` Unicode tables into the WASM bundle.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) mod wasm_url {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct ParsedUrl {
+        serialized: String,
+        scheme: String,
+        username: String,
+        password: Option<String>,
+        host: Option<String>,
+        port: Option<u16>,
+        path: String,
+        query: Option<String>,
+        fragment: Option<String>,
+    }
+
+    fn hex_val(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn percent_decode_bytes(input: &[u8], plus_as_space: bool) -> String {
+        let mut out = Vec::with_capacity(input.len());
+        let mut i = 0;
+        while i < input.len() {
+            if plus_as_space && input[i] == b'+' {
+                out.push(b' ');
+                i += 1;
+            } else if input[i] == b'%'
+                && i + 2 < input.len()
+                && let (Some(hi), Some(lo)) = (hex_val(input[i + 1]), hex_val(input[i + 2]))
+            {
+                out.push((hi << 4) | lo);
+                i += 3;
+            } else {
+                out.push(input[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    pub(crate) fn parse_query_pairs(query: &str) -> Vec<(String, String)> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        query
+            .split('&')
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                let (k, v) = part.split_once('=').unwrap_or((part, ""));
+                (
+                    percent_decode_bytes(k.as_bytes(), true),
+                    percent_decode_bytes(v.as_bytes(), true),
+                )
+            })
+            .collect()
+    }
+
+    fn default_port(scheme: &str) -> Option<u16> {
+        match scheme {
+            "http" => Some(80),
+            "https" => Some(443),
+            _ => None,
+        }
+    }
+
+    fn is_valid_host(host: &str) -> bool {
+        if host.is_empty() {
+            return false;
+        }
+        if host.starts_with('[') {
+            return host.ends_with(']')
+                && host.len() > 2
+                && host[1..host.len() - 1]
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'));
+        }
+        !host.bytes().any(|b| {
+            b <= 0x20
+                || b == 0x7f
+                || matches!(
+                    b,
+                    b'/' | b'\\' | b'?' | b'#' | b'@' | b':' | b'[' | b']' | b'<' | b'>' | b'"'
+                )
+        })
+    }
+
+    impl ParsedUrl {
+        pub(crate) fn parse(raw: &str) -> Option<Self> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return None;
+            }
+            let (raw_scheme, rest) = trimmed.split_once("://")?;
+            let scheme = raw_scheme.to_ascii_lowercase();
+            if !matches!(scheme.as_str(), "http" | "https" | "file") {
+                return None;
+            }
+            let (before_frag, fragment) = match rest.split_once('#') {
+                Some((before, f)) => (before, Some(f.to_owned())),
+                None => (rest, None),
+            };
+            let (before_query, query) = match before_frag.split_once('?') {
+                Some((before, q)) => (before, Some(q.to_owned())),
+                None => (before_frag, None),
+            };
+            let (authority, raw_path) = match before_query.find(['/', '\\']) {
+                Some(idx) => {
+                    if before_query.as_bytes()[idx] == b'\\' {
+                        return None;
+                    }
+                    (&before_query[..idx], &before_query[idx..])
+                }
+                None => (before_query, ""),
+            };
+
+            let (userinfo, hostport) = match authority.rsplit_once('@') {
+                Some((ui, hp)) => (Some(ui), hp),
+                None => (None, authority),
+            };
+            let (username, password) = match userinfo {
+                Some(ui) => match ui.split_once(':') {
+                    Some((u, p)) => (u.to_owned(), Some(p.to_owned())),
+                    None => (ui.to_owned(), None),
+                },
+                None => (String::new(), None),
+            };
+
+            let (host, port) = if scheme == "file" && hostport.is_empty() {
+                (None, None)
+            } else if hostport.starts_with('[') {
+                let close = hostport.find(']')?;
+                let host_slice = &hostport[..=close];
+                let after = &hostport[close + 1..];
+                let port = if after.is_empty() {
+                    None
+                } else {
+                    let port_str = after.strip_prefix(':')?;
+                    if port_str.is_empty() {
+                        return None;
+                    }
+                    let parsed = port_str.parse::<u16>().ok()?;
+                    (default_port(&scheme) != Some(parsed)).then_some(parsed)
+                };
+                if !is_valid_host(host_slice) {
+                    return None;
+                }
+                (Some(host_slice.to_ascii_lowercase()), port)
+            } else if let Some((h, port_str)) = hostport.rsplit_once(':') {
+                if port_str.is_empty() {
+                    return None;
+                }
+                let parsed = port_str.parse::<u16>().ok()?;
+                let port = (default_port(&scheme) != Some(parsed)).then_some(parsed);
+                if !is_valid_host(h) {
+                    return None;
+                }
+                (Some(h.to_ascii_lowercase()), port)
+            } else {
+                if !is_valid_host(hostport) {
+                    return None;
+                }
+                (Some(hostport.to_ascii_lowercase()), None)
+            };
+
+            if matches!(scheme.as_str(), "http" | "https") && host.is_none() {
+                return None;
+            }
+            if scheme == "file" && raw_path.is_empty() {
+                return None;
+            }
+            let path = if raw_path.is_empty() {
+                "/".to_owned()
+            } else {
+                raw_path.to_owned()
+            };
+
+            let mut serialized = String::with_capacity(trimmed.len() + 2);
+            serialized.push_str(&scheme);
+            serialized.push_str("://");
+            if !username.is_empty() || password.is_some() {
+                serialized.push_str(&username);
+                if let Some(ref pass) = password {
+                    serialized.push(':');
+                    serialized.push_str(pass);
+                }
+                serialized.push('@');
+            }
+            if let Some(ref h) = host {
+                serialized.push_str(h);
+            }
+            if let Some(p) = port {
+                serialized.push(':');
+                serialized.push_str(&p.to_string());
+            }
+            serialized.push_str(&path);
+            if let Some(ref q) = query {
+                serialized.push('?');
+                serialized.push_str(q);
+            }
+            if let Some(ref f) = fragment {
+                serialized.push('#');
+                serialized.push_str(f);
+            }
+
+            Some(Self {
+                serialized,
+                scheme,
+                username,
+                password,
+                host,
+                port,
+                path,
+                query,
+                fragment,
+            })
+        }
+
+        pub(crate) fn scheme(&self) -> &str {
+            &self.scheme
+        }
+
+        pub(crate) fn username(&self) -> &str {
+            &self.username
+        }
+
+        pub(crate) fn password(&self) -> Option<&str> {
+            self.password.as_deref()
+        }
+
+        pub(crate) fn host_str(&self) -> Option<&str> {
+            self.host.as_deref()
+        }
+
+        pub(crate) fn port(&self) -> Option<u16> {
+            self.port
+        }
+
+        pub(crate) fn origin(&self) -> Option<String> {
+            if !matches!(self.scheme.as_str(), "http" | "https") {
+                return None;
+            }
+            let host = self.host.as_deref()?;
+            Some(match self.port {
+                Some(p) => format!("{}://{host}:{p}", self.scheme),
+                None => format!("{}://{host}", self.scheme),
+            })
+        }
+
+        pub(crate) fn path(&self) -> &str {
+            &self.path
+        }
+
+        pub(crate) fn path_segments(&self) -> Option<std::str::Split<'_, char>> {
+            self.path.strip_prefix('/').map(|rest| rest.split('/'))
+        }
+
+        pub(crate) fn query(&self) -> Option<&str> {
+            self.query.as_deref()
+        }
+
+        pub(crate) fn query_pairs(&self) -> Vec<(String, String)> {
+            self.query
+                .as_deref()
+                .map(parse_query_pairs)
+                .unwrap_or_default()
+        }
+
+        pub(crate) fn fragment(&self) -> Option<&str> {
+            self.fragment.as_deref()
+        }
+
+        pub(crate) fn as_str(&self) -> &str {
+            &self.serialized
+        }
+    }
+
+    impl From<ParsedUrl> for String {
+        fn from(url: ParsedUrl) -> Self {
+            url.serialized
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn parse_url_portable(raw: &str) -> Option<wasm_url::ParsedUrl> {
+    wasm_url::ParsedUrl::parse(raw)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_url_portable(raw: &str) -> Option<url::Url> {
+    url::Url::parse(raw).ok()
+}
+
 #[derive(Clone)]
 struct MobileCardOpener(Rc<dyn Fn(String)>);
 
@@ -72,7 +372,7 @@ fn destination(raw: &str) -> Destination {
     if let Some(id) = raw.strip_prefix("attachment:").filter(|id| !id.is_empty()) {
         return Destination::Attachment(id.into());
     }
-    if let Ok(url) = url::Url::parse(raw)
+    if let Some(url) = parse_url_portable(raw)
         && matches!(url.scheme(), "http" | "https")
         && url.host_str().is_some()
     {
@@ -81,7 +381,7 @@ fn destination(raw: &str) -> Destination {
     Destination::Other
 }
 fn github(raw: &str) -> Option<(String, u64, &'static str)> {
-    let url = url::Url::parse(raw).ok()?;
+    let url = parse_url_portable(raw)?;
     if url.scheme() != "https"
         || url.host_str()? != "github.com"
         || !url.username().is_empty()
@@ -221,7 +521,7 @@ fn local_preview(ui: Ui, url: &str, title: &str) -> Preview {
                         value.detail.push_str(&format!(" · {}", pr.state));
                         value.excerpt = excerpt(&pr.review_summary);
                     }
-                } else if let Ok(url) = url::Url::parse(web) {
+                } else if let Some(url) = parse_url_portable(web) {
                     value.detail = url.host_str().unwrap_or("Website").into();
                     value.excerpt = web.clone();
                 }
@@ -405,7 +705,7 @@ pub fn parse_chat_link(raw: &str) -> ChatLinkTarget {
         return ChatLinkTarget::Ignore;
     }
 
-    if let Ok(url) = url::Url::parse(trimmed)
+    if let Some(url) = parse_url_portable(trimmed)
         && matches!(url.scheme(), "http" | "https")
         && url.host_str().is_some()
     {
@@ -413,9 +713,7 @@ pub fn parse_chat_link(raw: &str) -> ChatLinkTarget {
     }
 
     if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
-        let parsed = url::Url::parse(trimmed)
-            .ok()
-            .filter(|url| url.scheme() == "file");
+        let parsed = parse_url_portable(trimmed).filter(|url| url.scheme() == "file");
         let (raw_host, raw_path, raw_fragment) = if let Some(ref url) = parsed {
             (
                 url.host_str().unwrap_or_default(),

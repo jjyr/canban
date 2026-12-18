@@ -26,7 +26,7 @@ use nsh_core::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{Arc, Mutex},
     time::{Duration, UNIX_EPOCH},
 };
@@ -521,6 +521,7 @@ pub(super) fn verify(world: &mut SimWorld, card_id: &str, project_id: &str) -> R
     verify_mobile_chats_hierarchy_layout(now_ms, template_project)?;
     verify_mobile_new_conversation_flow(now_ms, &frames[0])?;
     verify_mobile_create_card_flow(now_ms, &frames[0])?;
+    verify_mobile_offline_empty_acp_runtimes_composer(now_ms, &frames[0])?;
     verify_mobile_settings_layout_and_push_status(now_ms, &frames[0])?;
     verify_mobile_web_layout_and_safe_areas(now_ms, card_id, &frames[0])?;
     world.hit("client_pages.mobile_chat_embed_and_refresh_checked");
@@ -987,21 +988,33 @@ fn verify_mobile_chat_refresh_and_embeds(
         "mobile chat live RichEmbed(kind='card') did not update to 'Done' stage on snapshot transition"
     );
 
-    // 3. Issue 4 regression: top-right `...` ("Chat actions") and sub-bar `Bot Settings` gear
-    //    must be non-overlapping 44x44 touch targets inside the 412px viewport, and tapping `...`
-    //    must open the mobile Actions sheet (not a Web no-op MenuButton).
+    // 3. Round 2 collapsed single-header regression: no duplicate sub-bar `Bot Settings` gear;
+    //    center `"Switch Engine or Model"` (>= 44px touch target) and trailing `"Chat actions"`
+    //    (`...`, 44x44) must be non-overlapping inside the 412px viewport, and tapping `...`
+    //    must open the mobile Actions sheet containing `"Bot Settings"` and `"Switch Engine / Model"`.
+    ensure!(
+        mounted.node("Bot Settings").is_none(),
+        "mobile chat page must not render a duplicate sub-bar 'Bot Settings' gear button"
+    );
+    let switch_btn = mounted
+        .node("Switch Engine or Model")
+        .context("missing collapsed header 'Switch Engine or Model' button on mobile chat page")?;
     let actions_btn = mounted
         .node("Chat actions")
         .context("missing top-right 'Chat actions' (...) button on mobile chat page")?;
-    let settings_btn = mounted
-        .node("Bot Settings")
-        .context("missing sub-bar 'Bot Settings' gear button on mobile chat page")?;
+    let switch_rect = mounted
+        .abs_rect(switch_btn)
+        .context("missing rect for 'Switch Engine or Model'")?;
     let actions_rect = mounted
         .abs_rect(actions_btn)
         .context("missing rect for 'Chat actions'")?;
-    let settings_rect = mounted
-        .abs_rect(settings_btn)
-        .context("missing rect for 'Bot Settings'")?;
+    ensure!(
+        switch_rect.2 >= 43.5
+            && switch_rect.3 >= 43.5
+            && switch_rect.0 >= -0.5
+            && switch_rect.0 + switch_rect.2 <= 412.0 + 0.5,
+        "'Switch Engine or Model' header target must be >= 44px inside 412px viewport, got {switch_rect:?}"
+    );
     ensure!(
         (actions_rect.2 - 44.0).abs() < 0.5
             && (actions_rect.3 - 44.0).abs() < 0.5
@@ -1010,20 +1023,19 @@ fn verify_mobile_chat_refresh_and_embeds(
         "'Chat actions' (...) must be 44x44 inside 412px viewport, got {actions_rect:?}"
     );
     ensure!(
-        (settings_rect.2 - 44.0).abs() < 0.5
-            && (settings_rect.3 - 44.0).abs() < 0.5
-            && settings_rect.0 >= -0.5
-            && settings_rect.0 + settings_rect.2 <= 412.0 + 0.5,
-        "'Bot Settings' must be 44x44 inside 412px viewport, got {settings_rect:?}"
+        switch_rect.0 + switch_rect.2 <= actions_rect.0 + 0.5,
+        "'Switch Engine or Model' and 'Chat actions' (...) must not overlap horizontally: switch={switch_rect:?} actions={actions_rect:?}"
     );
     ensure!(
-        settings_rect.1 >= actions_rect.1 + actions_rect.3 - 0.5,
-        "'Chat actions' (...) and 'Bot Settings' must not overlap vertically: actions={actions_rect:?} settings={settings_rect:?}"
+        (switch_rect.1 - actions_rect.1).abs() <= 16.0,
+        "'Switch Engine or Model' and 'Chat actions' (...) must share the collapsed single header row: switch={switch_rect:?} actions={actions_rect:?}"
     );
     mounted.press(&mut core, &clock, "Chat actions")?;
     ensure!(
-        mounted.contains_text("Switch Engine / Model") && mounted.contains_text("Board"),
-        "tapping 'Chat actions' (...) must open the mobile Actions sheet"
+        mounted.contains_text("Bot Settings")
+            && mounted.contains_text("Switch Engine / Model")
+            && mounted.contains_text("Board"),
+        "tapping 'Chat actions' (...) must open the mobile Actions sheet with 'Bot Settings', 'Switch Engine / Model', and 'Board'"
     );
 
     Ok(())
@@ -2556,8 +2568,11 @@ fn verify_mobile_chats_hierarchy_layout(now_ms: u64, template_project: &Project)
         "Mobile tab bar ({tab_bar_rect:?}) must sit flush at viewport bottom (844.0), leaving 0px gap"
     );
 
-    // 8. Search by machine name (`devpc`) matches remote General conversation and omits This Mac.
+    // 8. Search by machine name (`devpc`) matches remote General conversation and omits This Mac
+    //    (after the 120ms debounce window elapses; clearing flushes immediately at 0ms).
     mounted.press(&mut core, &clock, MOBILE_CHATS_SEARCH_DEVPC)?;
+    clock.advance_to(clock.now() + Duration::from_millis(150));
+    mounted.pump(&mut core, &clock);
     ensure!(
         mounted.text_node("DEVPC").is_some()
             && mounted.text_node("General Sync Check").is_some()
@@ -2571,7 +2586,7 @@ fn verify_mobile_chats_hierarchy_layout(now_ms: u64, template_project: &Project)
     let devpc_gen_btn = canban_ui::chats::general_create_button_label("devpc");
     mounted.press(&mut core, &clock, &devpc_gen_btn)?;
     ensure!(
-        mounted.text_node("General · devpc").is_some(),
+        mounted.contains_text("General · devpc"),
         "non-RPC/Gallery remote General create must stamp entity_hosts='devpc' and show 'General · devpc'"
     );
 
@@ -2641,6 +2656,7 @@ struct MobileNewConvProbeProps {
 }
 
 const NEW_CONV_SWITCH_BOARD: &str = "New conv probe switch board";
+const NEW_CONV_SWITCH_CHATS: &str = "New conv probe switch chats";
 const NEW_CONV_POP: &str = "New conv probe pop";
 const NEW_CONV_CREATE_UNQUALIFIED_GLOBAL: &str = "New conv probe unqualified global";
 const NEW_CONV_CREATE_EMPTY_SCOPE: &str = "New conv probe empty scope";
@@ -2715,6 +2731,12 @@ fn MobileNewConvProbe(props: MobileNewConvProbeProps) -> impl IntoElement {
                 .absolute()
                 .label(NEW_CONV_SWITCH_BOARD)
                 .on_press(move |_: &()| state.select_tab(MobileTab::Board)),
+        )
+        .child(
+            view()
+                .absolute()
+                .label(NEW_CONV_SWITCH_CHATS)
+                .on_press(move |_: &()| state.select_tab(MobileTab::Chats)),
         )
         .child(
             view()
@@ -2925,8 +2947,9 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
         "completed unqualified GLOBAL_PROJECT_ID on remote-only client must NOT spawn phantom LOCAL machine"
     );
 
-    // 2. Tap operating machine General `+`, switch to Board mid-RPC, then resolve `chat.thread.create`:
-    //    must navigate to MobileRoute::Chat { thread_id } on MobileTab::Chats (not Board).
+    // 2. Tap operating machine General `+`: opens optimistic Chat immediately at t=0ms on
+    //    MobileTab::Chats (passing client-chosen `thread_id`), and switching to Board mid-RPC
+    //    must NOT yank the user back off Board or pollute Board's stack when the RPC resolves.
     mounted.press(&mut core, &clock, &primary_gen_btn)?;
     let call = driver
         .inner
@@ -2940,18 +2963,39 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
         "expected chat.thread.create RPC, got {}",
         call.method
     );
+    let client_bare_tid = call.params["thread_id"]
+        .as_str()
+        .context("tapping New conversation must pass client-chosen 'thread_id'")?
+        .to_owned();
     ensure!(
         call.params["project_id"] == json!(GLOBAL_PROJECT_ID)
-            && call.params["host_id"] == json!(op_host),
-        "expected project_id={GLOBAL_PROJECT_ID} + host_id={op_host}, got {}",
+            && call.params["host_id"] == json!(op_host)
+            && client_bare_tid.starts_with("thread:conv-"),
+        "expected project_id={GLOBAL_PROJECT_ID} + host_id={op_host} + thread_id='thread:conv-...', got {}",
         call.params
     );
+    let expected_opt_tid = qualify_host_id(&op_host, &client_bare_tid);
+    {
+        let st = driver.inner.lock().unwrap();
+        ensure!(
+            st.tab == MobileTab::Chats
+                && st.stack
+                    == vec![MobileRoute::Chat {
+                        thread_id: expected_opt_tid.clone()
+                    }],
+            "tapping General (+) must immediately navigate to optimistic Chat on MobileTab::Chats, got tab={:?} stack={:?}",
+            st.tab,
+            st.stack
+        );
+    }
 
     mounted.press(&mut core, &clock, NEW_CONV_SWITCH_BOARD)?;
-    let created_tid = "thread:conv-mobile-new-1".to_owned();
+    let conv_id = client_bare_tid
+        .strip_prefix("thread:")
+        .unwrap_or("conv-mobile-new-1");
     let created_thread = ChatThread {
-        id: created_tid.clone(),
-        owner: ThreadOwner::conversation("conv-mobile-new-1", GLOBAL_PROJECT_ID),
+        id: expected_opt_tid.clone(),
+        owner: ThreadOwner::conversation(conv_id, GLOBAL_PROJECT_ID),
         scope_id: Some(GLOBAL_PROJECT_ID.to_owned()),
         bot_id: Some(MAIN_BOT_ID.to_owned()),
         title: "New conversation".to_owned(),
@@ -2972,17 +3016,17 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
     {
         let st = driver.inner.lock().unwrap();
         ensure!(
-            st.tab == MobileTab::Chats,
-            "chat.thread.create completion must route to MobileTab::Chats even after mid-RPC tab switch, got {:?}",
+            st.tab == MobileTab::Board,
+            "chat.thread.create completion must NOT yank user away from MobileTab::Board after mid-RPC tab switch, got {:?}",
             st.tab
         );
         ensure!(
-            st.stack
+            st.tab_stacks[MobileTab::Chats.index() as usize]
                 == vec![MobileRoute::Chat {
-                    thread_id: created_tid.clone()
+                    thread_id: expected_opt_tid.clone()
                 }],
-            "expected MobileRoute::Chat on Chats stack, got {:?}",
-            st.stack
+            "expected MobileRoute::Chat preserved on Chats tab stack, got {:?}",
+            st.tab_stacks[MobileTab::Chats.index() as usize]
         );
         ensure!(
             st.tab_stacks[MobileTab::Board.index() as usize].is_empty(),
@@ -2996,7 +3040,8 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
         );
     }
 
-    // Pop back to Chats root before testing remote & error paths.
+    // Switch back to Chats and pop to Chats root before testing remote & error paths.
+    mounted.press(&mut core, &clock, NEW_CONV_SWITCH_CHATS)?;
     mounted.press(&mut core, &clock, NEW_CONV_POP)?;
 
     // 2b. Remote online empty machine General `+` sends project_id="__global" + host_id="z-empty-remote"
@@ -3041,7 +3086,7 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
         .send(Ok(json!({ "thread": remote_thread })));
     mounted.pump(&mut core, &clock);
     ensure!(
-        mounted.text_node("General · Remote Box").is_some(),
+        mounted.contains_text("General · Remote Box"),
         "remote General chat detail header must show 'General · Remote Box'"
     );
     ensure!(
@@ -3106,37 +3151,48 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
         );
     }
     ensure!(
-        mounted.text_node("General · Offline Box").is_some(),
+        mounted.contains_text("General · Offline Box"),
         "offline-queued remote General chat detail header must show 'General · Offline Box'"
     );
     mounted.press(&mut core, &clock, NEW_CONV_POP)?;
 
-    // 3. Missing `thread.id` in response must surface an error instead of failing silently.
+    // 3. Offline/minimal `Ok` response without replacement `thread.id` preserves the optimistic
+    //    client-ID Chat route cleanly without clobbering navigation or setting an error.
     mounted.press(&mut core, &clock, &primary_gen_btn)?;
-    let call_missing = driver
+    let call_minimal = driver
         .inner
         .lock()
         .unwrap()
         .requests
         .pop_front()
         .context("second New conversation tap must dispatch chat.thread.create")?;
-    let _ = call_missing.response.send(Ok(json!({ "thread": {} })));
+    let minimal_opt_tid = qualify_host_id(
+        &op_host,
+        call_minimal.params["thread_id"]
+            .as_str()
+            .context("second tap missing thread_id")?,
+    );
+    let _ = call_minimal.response.send(Ok(json!({ "thread": {} })));
     mounted.pump(&mut core, &clock);
     {
         let st = driver.inner.lock().unwrap();
         ensure!(
-            st.stack.is_empty(),
-            "missing thread.id response must not navigate, got {:?}",
+            st.stack
+                == vec![MobileRoute::Chat {
+                    thread_id: minimal_opt_tid
+                }],
+            "minimal Ok response without replacement thread.id must keep optimistic Chat open, got {:?}",
             st.stack
         );
         ensure!(
-            st.operation_error.contains("missing thread ID"),
-            "missing thread.id response must surface operation_error, got {:?}",
+            st.operation_error.is_empty(),
+            "minimal Ok response must not set operation_error, got {:?}",
             st.operation_error
         );
     }
+    mounted.press(&mut core, &clock, NEW_CONV_POP)?;
 
-    // 4. RPC error must surface in operation_error without navigating.
+    // 4. Genuine RPC error rolls back the empty optimistic thread, pops Chat route, and surfaces error.
     mounted.press(&mut core, &clock, &primary_gen_btn)?;
     let call_err = driver
         .inner
@@ -3145,6 +3201,14 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
         .requests
         .pop_front()
         .context("third New conversation tap must dispatch chat.thread.create")?;
+    {
+        let st = driver.inner.lock().unwrap();
+        ensure!(
+            matches!(st.stack.last(), Some(MobileRoute::Chat { .. })),
+            "tapping General (+) must optimistically open Chat before RPC settles, got {:?}",
+            st.stack
+        );
+    }
     let _ = call_err
         .response
         .send(Err(anyhow::anyhow!("simulated WAN timeout")));
@@ -3153,7 +3217,7 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
         let st = driver.inner.lock().unwrap();
         ensure!(
             st.stack.is_empty(),
-            "failed chat.thread.create must not navigate, got {:?}",
+            "failed chat.thread.create must roll back empty optimistic thread and pop Chat route, got {:?}",
             st.stack
         );
         ensure!(
@@ -3769,7 +3833,7 @@ fn verify_mobile_create_card_flow(now_ms: u64, base_snapshot: &Snapshot) -> Resu
         .cloned()
         .unwrap_or_else(|| "local".into());
     snap.entity_hosts.insert(proj_a.id.clone(), host_id.clone());
-    snap.entity_hosts.insert(proj_b.id.clone(), host_id);
+    snap.entity_hosts.insert(proj_b.id.clone(), host_id.clone());
 
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
     let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
@@ -4156,7 +4220,541 @@ fn verify_mobile_create_card_flow(now_ms: u64, base_snapshot: &Snapshot) -> Resu
         "cold-launch ?card= deep link must select card project_id & stage: proj={proj_dl:?} stage={stage_dl:?} tab={tab_dl:?} stack={stack_dl:?}"
     );
 
+    // 7. Round 2 client-chosen ID on CreateCard: tapping the optimistic card BEFORE the
+    //    `card.create` RPC resolves opens `MobileRoute::Card` immediately and stays valid
+    //    in place across server commit (same ID, zero duplicates, live server fields).
+    let pid_a_for_cid = pid_a.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, st| {
+            st.pop();
+            st.close_sheet();
+            ui.project.set(pid_a_for_cid);
+            st.board_stage.set("develop".into());
+            st.select_tab(MobileTab::Board);
+        }),
+    )?;
+    let _ = driver.requests.lock().unwrap().drain(..);
+
+    mounted.press(&mut core, &clock, "New Card")?;
+    let title_input_cid = mounted
+        .input_configs
+        .iter()
+        .find_map(|(&id, cfg)| (cfg.placeholder == "Card title").then_some(id))
+        .context("missing Card title input for client-chosen ID create check")?;
+    ensure!(
+        core.component_event(
+            title_input_cid,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: "Client ID Instant Open Card".into(),
+                count: 1,
+            },
+        ),
+        "client-ID Card title input rejected text"
+    );
+    mounted.pump(&mut core, &clock);
+    press_text_ancestor(&mut core, &mut mounted, "Create Card")?;
+
+    let cid_req = driver
+        .requests
+        .lock()
+        .unwrap()
+        .pop_front()
+        .context("expected card.create RPC for client-chosen ID check")?;
+    ensure!(
+        cid_req.0 == "card.create",
+        "expected card.create RPC, got {}",
+        cid_req.0
+    );
+    let raw_client_id = cid_req.1["id"]
+        .as_str()
+        .context("card.create must include client-chosen 'id' param")?
+        .to_owned();
+    ensure!(
+        !raw_client_id.is_empty() && !raw_client_id.starts_with("optimistic-card-"),
+        "card.create client-chosen id must be a real card ID (not optimistic-card-*), got {raw_client_id:?}"
+    );
+    let expected_card_id = if !host_id.is_empty() && host_id != "local" {
+        qualify_host_id(&host_id, &raw_client_id)
+    } else {
+        raw_client_id.clone()
+    };
+
+    // Tap the optimistic card immediately BEFORE `card.create` resolves.
+    ensure!(
+        mounted.has_text("Client ID Instant Open Card"),
+        "optimistic client-ID card must render on Board immediately at t=0ms"
+    );
+    press_text_ancestor(&mut core, &mut mounted, "Client ID Instant Open Card")?;
+    let (_, _, stack_pre_commit, _, _, _, _, _) = read_state(&mut core, &mut mounted)?;
+    ensure!(
+        matches!(
+            stack_pre_commit.last(),
+            Some(MobileRoute::Card { card_id, .. }) if card_id == &expected_card_id
+        ),
+        "tapping optimistic card before RPC commit must immediately open MobileRoute::Card {{ card_id: {expected_card_id:?} }}, got {stack_pre_commit:?}"
+    );
+    ensure!(
+        mounted.contains_text("Client ID Instant Open Card")
+            && !mounted.contains_text("Card not found"),
+        "optimistic MobileRoute::Card must render card title cleanly before server commit"
+    );
+
+    // Resolve `card.create` with the same client-chosen ID + server-assigned number/body.
+    let _ = cid_req.3.send(Ok(json!({
+        "id": expected_card_id,
+        "project_id": pid_a,
+        "number": 44,
+        "title": "Client ID Instant Open Card",
+        "body": "Server committed card body",
+        "stage": "develop",
+        "revision": 1,
+        "created_at": now_ms,
+    })));
+    mounted.pump(&mut core, &clock);
+
+    let (_, _, stack_post_commit, _, _, _, _, _) = read_state(&mut core, &mut mounted)?;
+    ensure!(
+        matches!(
+            stack_post_commit.last(),
+            Some(MobileRoute::Card { card_id, .. }) if card_id == &expected_card_id
+        ),
+        "open MobileRoute::Card must stay valid on the same card_id across server commit, got {stack_post_commit:?}"
+    );
+    ensure!(
+        mounted.contains_text("Client ID Instant Open Card")
+            && mounted.contains_text("#44")
+            && mounted.contains_text("Server committed card body")
+            && !mounted.contains_text("Card not found"),
+        "open MobileRoute::Card must seamlessly reflect server-committed #44 and body"
+    );
+    let matching_card_count = Arc::new(Mutex::new(0usize));
+    let count_slot = matching_card_count.clone();
+    let expected_card_id_check = expected_card_id.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, _| {
+            let count = ui.snapshot.with_untracked(|s| {
+                s.cards
+                    .iter()
+                    .filter(|c| c.id == expected_card_id_check && c.number == 44)
+                    .count()
+            });
+            *count_slot.lock().unwrap() = count;
+        }),
+    )?;
+    ensure!(
+        *matching_card_count.lock().unwrap() == 1,
+        "expected exactly 1 committed card with id={expected_card_id:?} and number=44 (zero duplicates)"
+    );
+
+    record_coverage_hit("mobile_ui.create_card_client_id_open_and_commit");
     record_coverage_hit("mobile_ui.create_card_stays_on_board_verified");
+    Ok(())
+}
+
+fn verify_mobile_offline_empty_acp_runtimes_composer(
+    now_ms: u64,
+    base_snapshot: &Snapshot,
+) -> Result<()> {
+    use canban_types::{SyncAction, SyncItemView};
+    use canban_ui::backend::{BackendEvent, UiBackend};
+    use nsh_core::element::{JsHost, JsIn, JsOwned, JsValue, Local, PropError, TsTypes};
+    use std::path::PathBuf;
+    use tokio::sync::mpsc;
+
+    struct OfflineComposerBackend;
+    impl UiBackend for OfflineComposerBackend {
+        fn call_routed(&self, method: &str, _params: Value, _proj: Option<&str>) -> Result<Value> {
+            Err(anyhow::anyhow!("host offline ({method})"))
+        }
+        fn call_local(&self, method: &str, params: Value) -> Result<Value> {
+            self.call_routed(method, params, None)
+        }
+        fn call_all_hosts(&self, _method: &str, _params: Value) -> Vec<(String, Result<Value>)> {
+            Vec::new()
+        }
+        fn merged_snapshot(&self) -> Result<Snapshot> {
+            Ok(Snapshot::default())
+        }
+        fn merged_runtime_state(&self) -> Result<Option<canban_types::RuntimeState>> {
+            Ok(None)
+        }
+        fn host_summaries(&self) -> Vec<HostSummary> {
+            Vec::new()
+        }
+        fn config_for_host(&self, _host_id: &str) -> canban_types::Config {
+            canban_types::Config::default()
+        }
+        fn resolve_target_host(
+            &self,
+            _method: &str,
+            _params: &Value,
+            _active_project_id: Option<&str>,
+        ) -> String {
+            "local".to_owned()
+        }
+        fn subscribe(&self) -> mpsc::UnboundedReceiver<BackendEvent> {
+            mpsc::unbounded_channel().1
+        }
+        fn home_for(&self, _host_id: &str) -> String {
+            String::new()
+        }
+        fn local_home(&self) -> Option<PathBuf> {
+            None
+        }
+        fn has_host_registry(&self) -> bool {
+            false
+        }
+        fn saved_hosts(&self) -> Vec<canban_types::SavedHost> {
+            Vec::new()
+        }
+        fn reconnect_host(&self, _host_id: Option<&str>) {}
+        fn poll_remotes_once(&self) {}
+        fn sync_items(&self) -> Vec<SyncItemView> {
+            Vec::new()
+        }
+        fn sync_action(
+            &self,
+            _host_id: &str,
+            _mutation_id: &str,
+            _action: SyncAction,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn capabilities(&self) -> canban_client::ClientCapabilities {
+            canban_client::ClientCapabilities::mobile()
+        }
+        fn on_foreground(&self) {}
+        fn remote_client(&self) -> Option<Arc<canban_client::RemoteClient>> {
+            None
+        }
+    }
+
+    type OfflineRpcReq = (&'static str, Value, String, oneshot::Sender<Result<Value>>);
+    type OfflineAction = Box<dyn FnOnce(Ui, MobileState) + Send>;
+
+    #[derive(Clone, Default)]
+    struct OfflineComposerDriver {
+        next: Arc<Mutex<Option<OfflineAction>>>,
+        requests: Arc<Mutex<VecDeque<OfflineRpcReq>>>,
+    }
+    impl PartialEq for OfflineComposerDriver {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.next, &other.next)
+        }
+    }
+    impl Local for OfflineComposerDriver {}
+    impl JsValue for OfflineComposerDriver {
+        fn ts_type(_: &mut TsTypes) -> String {
+            "never".into()
+        }
+        fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
+            Err(PropError("Rust-only mobile offline composer probe".into()))
+        }
+        fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
+            Err(PropError("Rust-only mobile offline composer probe".into()))
+        }
+    }
+
+    #[derive(Clone, PartialEq, Props)]
+    struct MobileOfflineComposerProbeProps {
+        #[prop(default)]
+        snapshot: Prop<Value>,
+        #[prop(default)]
+        now_ms: Prop<u64>,
+        #[prop(default)]
+        driver: Prop<OfflineComposerDriver>,
+    }
+
+    #[component]
+    fn MobileOfflineComposerProbe(props: MobileOfflineComposerProbeProps) -> impl IntoElement {
+        canban_ui_kit::tokens::install_theme();
+        let now_ms = props.now_ms.get_untracked();
+        let driver = props.driver.get_untracked();
+        let ui = Ui::with_clock(move || now_ms);
+        ui.set_backend(Arc::new(OfflineComposerBackend));
+        let state = MobileState::new();
+        let requests = driver.requests.clone();
+        ui.set_rpc_dispatcher(
+            canban_types::deterministic_id_gen(2026),
+            move |method, params, project| {
+                let (tx, rx) = oneshot::channel();
+                if method == "acp.runtimes.list" {
+                    let _ = tx.send(Err(anyhow::anyhow!("host offline")));
+                } else {
+                    requests
+                        .lock()
+                        .unwrap()
+                        .push_back((method, params, project, tx));
+                }
+                async move { rx.await? }
+            },
+        );
+        let snapshot: Snapshot =
+            serde_json::from_value(props.snapshot.get_untracked()).expect("offline composer snap");
+        let hosts = snapshot.host_summaries.values().cloned().collect();
+        batch(move || {
+            ui.runtime_clock.set(now_ms);
+            ui.runtimes.set(Vec::new());
+            ui.chats.acp_runtimes.set(AcpRuntimesState {
+                default_acp_agent: String::new(),
+                runtimes: Vec::new(),
+                loading: false,
+                loaded: true,
+                error: String::new(),
+            });
+            ui.chats.acp_runtimes_by_host.set(BTreeMap::new());
+            ui.apply_hosts(hosts);
+            ui.snapshot.set(snapshot);
+            ui.snapshot_ready.set(true);
+            ui.chats.threads.update(|map| {
+                map.insert(
+                    MAIN_THREAD_ID.to_owned(),
+                    ThreadMessagesState {
+                        messages: Vec::new(),
+                        loading: false,
+                        initialized: true,
+                        highwater_sequence: 0,
+                        error: String::new(),
+                    },
+                );
+            });
+            state.push_chat(MAIN_THREAD_ID.to_owned());
+        });
+
+        view()
+            .size_full()
+            .child(
+                view()
+                    .absolute()
+                    .label("__offline_composer_act")
+                    .on_press(move |_: &()| {
+                        let action = driver
+                            .next
+                            .lock()
+                            .unwrap()
+                            .take()
+                            .expect("queued offline composer action");
+                        action(ui, state);
+                    }),
+            )
+            .child(mobile::screen(ui, state))
+    }
+
+    let mut snap = base_snapshot.clone();
+    snap.host_summaries.clear();
+    let offline_local_host = HostSummary {
+        id: "local".into(),
+        name: "Local".into(),
+        is_local: true,
+        transport_label: "local".into(),
+        endpoint_label: "local".into(),
+        ssh_target: None,
+        server_id: None,
+        server_pubkey_fingerprint: None,
+        connection: HostConnectionState::Offline {
+            error: "network offline".into(),
+            cached_at: Some(now_ms),
+        },
+        active_agents: 0,
+        max_agents: 4,
+        project_count: snap.projects.len(),
+        reconnect_count: 1,
+        last_synced_at: Some(now_ms),
+        pending_mutations: 0,
+        sync_conflicts: 0,
+        next_retry_at: None,
+    };
+    snap.host_summaries
+        .insert("local".into(), offline_local_host.clone());
+    snap.entity_hosts
+        .insert(MAIN_THREAD_ID.to_owned(), "local".into());
+    snap.entity_hosts
+        .insert(MAIN_BOT_ID.to_owned(), "local".into());
+    if !snap.chat_threads.iter().any(|t| t.id == MAIN_THREAD_ID) {
+        snap.chat_threads.push(ChatThreadSummary {
+            id: MAIN_THREAD_ID.to_owned(),
+            owner: ThreadOwner::Bot {
+                bot_id: MAIN_BOT_ID.to_owned(),
+            },
+            scope_id: None,
+            bot_id: Some(MAIN_BOT_ID.to_owned()),
+            title: "Canban".to_owned(),
+            acp_agent: None,
+            acp_model: None,
+            reasoning_effort: None,
+            orchestrator: None,
+            pinned: true,
+            last_message_at: now_ms,
+            last_sequence: 0,
+            last_read_sequence: 0,
+            unread_count: 0,
+            has_unread_error: false,
+            last_error: None,
+            last_preview: None,
+            active_acp_state: None,
+            active_orchestration: None,
+            archived: false,
+            external_channel: None,
+            created_at: now_ms,
+        });
+    }
+    if let Some(main_bot) = snap.bots.iter_mut().find(|b| b.id == MAIN_BOT_ID) {
+        main_bot.enabled = true;
+    } else {
+        let main_bot: Bot = serde_json::from_value(json!({
+            "id": MAIN_BOT_ID,
+            "slug": "main",
+            "name": "Canban",
+            "scope": "global",
+            "enabled": true,
+            "created_at": now_ms,
+            "updated_at": now_ms,
+        }))?;
+        snap.bots.push(main_bot);
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+    let _time = clock.enter();
+    let _rt = runtime.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(412.), px(915.)));
+    core.set_components(nsh_base::registry());
+    let driver = OfflineComposerDriver::default();
+    let cap = driver.clone();
+    let snap_val = json!(snap);
+    core.mount_root(&Root::new::<MobileOfflineComposerProbe>(move || {
+        MobileOfflineComposerProbeProps {
+            snapshot: snap_val.clone().into(),
+            now_ms: now_ms.into(),
+            driver: cap.clone().into(),
+        }
+    }));
+    let mut mounted = Mounted::default();
+    mounted.pump(&mut core, &clock);
+
+    let act = |core: &mut Core<ApproxTextEngine>,
+               mounted: &mut Mounted,
+               f: OfflineAction|
+     -> Result<()> {
+        driver.next.lock().unwrap().replace(f);
+        mounted.press(core, &clock, "__offline_composer_act")
+    };
+
+    // Case 1: Host is Offline with empty `acp_runtimes` (loaded=true, runtimes=[]) ->
+    //         Chat composer MUST remain mounted and usable (NO "No ACP Runtime detected" block!).
+    let composer_root = mounted
+        .node("Chat composer")
+        .context("offline empty acp_runtimes must keep 'Chat composer' mounted")?;
+    ensure!(
+        !mounted.contains_text("No ACP Runtime detected"),
+        "offline empty acp_runtimes must keep Chat composer usable instead of showing 'No ACP Runtime detected'"
+    );
+    let composer_input = mounted
+        .input_configs
+        .keys()
+        .copied()
+        .find(|&id| {
+            let mut cur = Some(id);
+            while let Some(n) = cur {
+                if n == composer_root {
+                    return true;
+                }
+                cur = mounted.parent.get(&n).copied();
+            }
+            false
+        })
+        .context(
+            "missing composer text input under 'Chat composer' when offline with empty acp_runtimes",
+        )?;
+    ensure!(
+        core.component_event(
+            composer_input,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: "Offline draft with empty runtimes".into(),
+                count: 1,
+            },
+        ),
+        "offline composer input rejected text"
+    );
+    mounted.pump(&mut core, &clock);
+    let _ = driver.requests.lock().unwrap().drain(..);
+    mounted.press(&mut core, &clock, "Send")?;
+    let sent_chat_rpc = driver
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(m, params, _, _)| {
+            *m == "chat.send" && params["text"] == "Offline draft with empty runtimes"
+        });
+    ensure!(
+        sent_chat_rpc,
+        "pressing Send in offline empty-acp_runtimes composer must dispatch chat.send"
+    );
+
+    // Case 2: Online host with `loaded: false` (cold boot before acp.runtimes.list completes) ->
+    //         Chat composer MUST ALSO remain usable!
+    let mut online_local_host = offline_local_host;
+    online_local_host.connection = HostConnectionState::Connected {
+        rtt_ms: 15,
+        api_version: 1,
+        version: "0.1.0".into(),
+        platform: "linux".into(),
+    };
+    let online_host_for_case2 = online_local_host.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, _| {
+            ui.apply_hosts(vec![online_host_for_case2.clone()]);
+            ui.snapshot.update(|s| {
+                s.host_summaries
+                    .insert("local".into(), online_host_for_case2);
+            });
+            ui.chats.acp_runtimes.set(AcpRuntimesState {
+                default_acp_agent: String::new(),
+                runtimes: Vec::new(),
+                loading: false,
+                loaded: false,
+                error: String::new(),
+            });
+            ui.chats.acp_runtimes_by_host.set(BTreeMap::new());
+        }),
+    )?;
+    ensure!(
+        mounted.node("Chat composer").is_some()
+            && !mounted.contains_text("No ACP Runtime detected"),
+        "cold-boot unloaded acp_runtimes (loaded=false) must keep Chat composer usable"
+    );
+
+    // Case 3 (anti-vacuity contrast): Online host + `loaded: true` + genuinely empty runtimes ->
+    //         shows "No ACP Runtime detected" and hides composer, proving Case 1/2 are non-vacuous.
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, _| {
+            ui.chats.acp_runtimes.set(AcpRuntimesState {
+                default_acp_agent: String::new(),
+                runtimes: Vec::new(),
+                loading: false,
+                loaded: true,
+                error: String::new(),
+            });
+            ui.chats.acp_runtimes_by_host.set(BTreeMap::new());
+        }),
+    )?;
+    ensure!(
+        mounted.contains_text("No ACP Runtime detected") && mounted.node("Chat composer").is_none(),
+        "online host with loaded=true and genuinely empty acp_runtimes must show 'No ACP Runtime detected'"
+    );
+
+    record_coverage_hit("mobile_ui.offline_empty_acp_runtimes_composer_usable");
     Ok(())
 }
 

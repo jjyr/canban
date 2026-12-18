@@ -46,6 +46,9 @@ pub fn immediate(method: &str) -> bool {
             | "notifications.read_all"
             | "schedule.toggle"
             | "schedule.delete"
+            | "schedule.run"
+            | "workflow.decide"
+            | "workflow.deliver"
             | "github.issue.add"
             | "github.item.add"
             | "terminal.create"
@@ -1542,6 +1545,13 @@ pub enum InFlightMutationKind {
     ThreadEffort {
         reasoning_effort: Option<String>,
     },
+    ThreadSettingsUpdate {
+        title: Option<String>,
+        acp_agent: Option<String>,
+        acp_model: Option<Option<String>>,
+        reasoning_effort: Option<Option<String>>,
+        orchestrator: Option<Option<OrchestratorConfig>>,
+    },
     ActionResolve,
     BotToggle {
         enabled: bool,
@@ -1758,6 +1768,38 @@ impl InFlightMutations {
                         .find(|t| t.id == entry.entity_id)
                     {
                         thread.reasoning_effort = reasoning_effort.clone();
+                    }
+                }
+                InFlightMutationKind::ThreadSettingsUpdate {
+                    title,
+                    acp_agent,
+                    acp_model,
+                    reasoning_effort,
+                    orchestrator,
+                } => {
+                    if let Some(thread) = snapshot
+                        .chat_threads
+                        .iter_mut()
+                        .find(|t| t.id == entry.entity_id)
+                    {
+                        if let Some(t) = title {
+                            thread.title = t.clone();
+                        }
+                        if let Some(agent) = acp_agent {
+                            thread.acp_agent = Some(agent.clone());
+                            if acp_model.is_none() {
+                                thread.acp_model = None;
+                            }
+                        }
+                        if let Some(m) = acp_model {
+                            thread.acp_model = m.clone();
+                        }
+                        if let Some(eff) = reasoning_effort {
+                            thread.reasoning_effort = eff.clone();
+                        }
+                        if let Some(orch) = orchestrator {
+                            thread.orchestrator = orch.clone();
+                        }
                     }
                 }
                 InFlightMutationKind::ActionResolve => {

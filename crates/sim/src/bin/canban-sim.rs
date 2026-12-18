@@ -973,6 +973,8 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "mobile_ui.chat_draft_survives_nav",
     "mobile_ui.swarm_header_ambient_status",
     "mobile_ui.web_safe_area_and_reconnect_recovery_verified",
+    "mobile_ui.create_card_client_id_open_and_commit",
+    "mobile_ui.offline_empty_acp_runtimes_composer_usable",
     // Phase 2A: core RPC, schedule, workflow & configuration session migrations
     "review_events.comments_notes_tags",
     "review_events.git_client_rpcs",
@@ -1085,6 +1087,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "web_gateway.cloudflare_tunnel_lifecycle_and_recovery",
     "web_gateway.cloudflare_tunnel_vault_and_restart",
     "web_gateway.public_internet_security_hardening",
+    "web_gateway.nsh_js_brotli_precompressed",
     "web.wasm_brotli_and_etag_verified",
     "multi_host_web_payload.mobile_strip_verified",
     "multi_host_web_payload.if_none_match_verified",
@@ -1115,6 +1118,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "web_flaky.quota_eviction_preserves_outbox",
     "web_flaky.non_hol_per_entity_outbox",
     "web_flaky.network_health_degraded_and_watchdog",
+    "web_flaky.drafts_and_acp_runtimes_session_isolation",
     "multihost_ui.issue1_zero_lag_remote_chat_and_deltas",
     "multihost_ui.issue2_composer_input_history",
     "multihost_ui.issue3_offline_local_intent_and_fifo_replay",
@@ -1384,6 +1388,7 @@ const WEB_GATEWAY_LIFECYCLE_REQUIRED_COVERAGE: &[&str] = &[
     "web_gateway.cloudflare_tunnel_lifecycle_and_recovery",
     "web_gateway.cloudflare_tunnel_vault_and_restart",
     "web_gateway.public_internet_security_hardening",
+    "web_gateway.nsh_js_brotli_precompressed",
     "web.wasm_brotli_and_etag_verified",
 ];
 
@@ -1420,6 +1425,7 @@ const WEB_FLAKY_RECONNECT_AND_STREAM_REQUIRED_COVERAGE: &[&str] = &[
     "web_flaky.quota_eviction_preserves_outbox",
     "web_flaky.non_hol_per_entity_outbox",
     "web_flaky.network_health_degraded_and_watchdog",
+    "web_flaky.drafts_and_acp_runtimes_session_isolation",
 ];
 
 const CLIENT_PAGES_REQUIRED_COVERAGE: &[&str] = &[
@@ -1443,6 +1449,8 @@ const CLIENT_PAGES_REQUIRED_COVERAGE: &[&str] = &[
     "mobile_ui.chat_draft_survives_nav",
     "mobile_ui.swarm_header_ambient_status",
     "mobile_ui.web_safe_area_and_reconnect_recovery_verified",
+    "mobile_ui.create_card_client_id_open_and_commit",
+    "mobile_ui.offline_empty_acp_runtimes_composer_usable",
 ];
 
 const WORKFLOW_BOT_ACP_EXECUTION_REQUIRED_COVERAGE: &[&str] = &[
@@ -3066,8 +3074,8 @@ mod tests {
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(
             all.len(),
-            344,
-            "full suite coverage gate must require 344 properties"
+            349,
+            "full suite coverage gate must require 349 properties"
         );
         assert_eq!(
             unique.len(),

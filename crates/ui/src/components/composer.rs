@@ -325,7 +325,7 @@ pub fn mobile_send_button(
     on_press: impl Fn(&()) + 'static,
 ) -> nsh_base::ButtonElement {
     press_target()
-        .app_class(motion::CONTROL_TRANSITION)
+        .app_class(format!("{} canban-keep-focus", motion::CONTROL_TRANSITION))
         .w(px(44.))
         .h(px(44.))
         .rounded_full()
@@ -357,7 +357,7 @@ pub fn mobile_queue_button(
     on_press: impl Fn(&()) + 'static,
 ) -> nsh_base::ButtonElement {
     press_target()
-        .app_class(motion::CONTROL_TRANSITION)
+        .app_class(format!("{} canban-keep-focus", motion::CONTROL_TRANSITION))
         .w(px(44.))
         .h(px(44.))
         .rounded_full()

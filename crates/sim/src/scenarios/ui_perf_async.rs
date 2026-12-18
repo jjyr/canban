@@ -9,7 +9,7 @@ use crate::{
     oracle::InvariantOracle,
     world::{SimWorld, SimWorldConfig, run_with_world},
 };
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use canban_types::{
     Bot, BotSchedule, BotScope, Card, CardEventSummary, CardResolution, ChannelAccountStatus,
     ChannelAccountSummary, ChannelBinding, ChannelBindingKind, ChannelPlatform,
@@ -1576,6 +1576,7 @@ fn build_optimistic_fixture(now_ms: u64) -> Snapshot {
         mk_thread("thread-opt-read", "Unread thread", 5, 2, 3),
         mk_thread("thread-opt-orch", "Orchestrator thread", 1, 1, 0),
         mk_thread("thread-opt-effort", "Effort thread", 1, 1, 0),
+        mk_thread("thread-opt-settings", "Settings thread", 1, 1, 0),
     ];
 
     snap.pending_actions = vec![PendingAction {
@@ -1853,6 +1854,29 @@ fn assert_in_flight_kind_projected(
                 .is_some_and(|t| t.reasoning_effort == *reasoning_effort),
             "[{phase}] chat.thread.update(effort) not optimistically projected"
         ),
+        InFlightMutationKind::ThreadSettingsUpdate {
+            title,
+            acp_agent,
+            acp_model,
+            reasoning_effort,
+            orchestrator,
+        } => ensure!(
+            snap.chat_threads
+                .iter()
+                .find(|t| t.id == entity_id)
+                .is_some_and(|t| {
+                    title.as_ref().is_none_or(|v| t.title == *v)
+                        && acp_agent
+                            .as_ref()
+                            .is_none_or(|v| t.acp_agent.as_deref() == Some(v.as_str()))
+                        && acp_model.as_ref().is_none_or(|v| t.acp_model == *v)
+                        && reasoning_effort
+                            .as_ref()
+                            .is_none_or(|v| t.reasoning_effort == *v)
+                        && orchestrator.as_ref().is_none_or(|v| t.orchestrator == *v)
+                }),
+            "[{phase}] chat.thread.update(settings) not optimistically projected"
+        ),
         InFlightMutationKind::ActionResolve => ensure!(
             snap.pending_actions
                 .iter()
@@ -1997,6 +2021,9 @@ fn optimistic_ux_and_desktop_invariants(
         "channel.pairing.reject",
         "schedule.toggle",
         "schedule.delete",
+        "schedule.run",
+        "workflow.decide",
+        "workflow.deliver",
     ] {
         ensure!(
             submission::immediate(method),
@@ -2086,6 +2113,16 @@ fn optimistic_ux_and_desktop_invariants(
             "thread-opt-effort",
             InFlightMutationKind::ThreadEffort {
                 reasoning_effort: Some("high".into()),
+            },
+        ),
+        (
+            "thread-opt-settings",
+            InFlightMutationKind::ThreadSettingsUpdate {
+                title: Some("Updated Settings Thread".into()),
+                acp_agent: Some("codex".into()),
+                acp_model: Some(Some("gpt-5".into())),
+                reasoning_effort: Some(Some("medium".into())),
+                orchestrator: Some(None),
             },
         ),
         ("act-opt-1", InFlightMutationKind::ActionResolve),
@@ -2451,6 +2488,23 @@ fn optimistic_ux_and_desktop_invariants(
         ui.record_committed_write(
             "chat.thread.update",
             &json!({ "thread": effort_thread }),
+            "local",
+        );
+
+        let mut settings_thread = base_for_receipts
+            .chat_threads
+            .iter()
+            .find(|t| t.id == "thread-opt-settings")
+            .unwrap()
+            .clone();
+        settings_thread.title = "Updated Settings Thread".into();
+        settings_thread.acp_agent = Some("codex".into());
+        settings_thread.acp_model = Some("gpt-5".into());
+        settings_thread.reasoning_effort = Some("medium".into());
+        settings_thread.orchestrator = None;
+        ui.record_committed_write(
+            "chat.thread.update",
+            &json!({ "thread": settings_thread }),
             "local",
         );
 
@@ -6118,33 +6172,55 @@ fn mobile_conversation_create_feedback_and_concurrency(
     let mut ms = MobilePerfSession::new(now_ms, seed ^ 0xA0B1_1E01, snap)?;
     let _ = ms.requests();
 
-    // 1. Mobile remote create via real mounted button press -> immediate Creating… row & disabled button
+    // 1. Mobile remote create via real mounted `+` button press -> instant t=0ms optimistic
+    //    navigation into `MobileRoute::Chat { thread_id: "...thread:conv-..." }` with ZERO
+    //    `"Creating…"` spinner lock, and `"thread_id"` param passed to `chat.thread.create`.
     ms.press("New MobileRemote conversation")?;
-    let (creating_remote, pending_remote, op_err_remote) = {
+    let (creating_remote, op_err_remote, route_remote_t0, has_opt_remote, opt_remote_host) = {
         let rpid = remote_proj_id.clone();
-        ms.read(move |ui, _| {
+        ms.read(move |ui, st| {
+            let snap = ui.snapshot.get_untracked();
+            let route = st.stack.get_untracked().last().cloned();
+            let (has_opt, host) = match &route {
+                Some(mobile::MobileRoute::Chat { thread_id }) => (
+                    snap.chat_threads.iter().any(|t| t.id == *thread_id),
+                    snap.entity_hosts.get(thread_id).cloned(),
+                ),
+                _ => (false, None),
+            };
             (
                 ui.is_creating_conversation(&rpid),
-                ui.pending.get_untracked(),
                 ui.operation_error.get_untracked(),
+                route,
+                has_opt,
+                host,
             )
         })?
     };
+    let opt_remote_tid = match route_remote_t0 {
+        Some(mobile::MobileRoute::Chat { thread_id })
+            if canban_types::unqualified_entity_id(&thread_id).starts_with("thread:conv-") =>
+        {
+            thread_id
+        }
+        other => bail!(
+            "mobile remote create must immediately navigate at t=0ms to MobileRoute::Chat {{ thread_id: '...thread:conv-...' }}, got {other:?}"
+        ),
+    };
     ensure!(
-        creating_remote && pending_remote && op_err_remote.is_empty(),
-        "mobile create must enter creating=true, pending=true, empty error (got creating={creating_remote}, pending={pending_remote}, err={op_err_remote:?})"
+        !creating_remote
+            && op_err_remote.is_empty()
+            && has_opt_remote
+            && opt_remote_host.as_deref() == Some("devpc"),
+        "mobile remote optimistic create must not spinner-lock and must seed snapshot+devpc host (creating={creating_remote}, err={op_err_remote:?}, has={has_opt_remote}, host={opt_remote_host:?})"
     );
     ensure!(
-        ms.mounted.text("Creating…"),
-        "mobile chats list must render 'Creating…' row while creating"
-    );
-    let mobile_creating_btn = ms
-        .mounted
-        .node("Creating MobileRemote conversation")
-        .context("mobile must mount 'Creating MobileRemote conversation' button while in flight")?;
-    ensure!(
-        ms.mounted.is_disabled(mobile_creating_btn),
-        "mobile creating button must be disabled while in flight"
+        !ms.mounted.text("Creating…")
+            && ms
+                .mounted
+                .node("Creating MobileRemote conversation")
+                .is_none(),
+        "mobile create must NOT render 'Creating…' spinner lock"
     );
     let mut mobile_devpc_reqs: Vec<RpcRequest> = ms
         .requests()
@@ -6157,35 +6233,43 @@ fn mobile_conversation_create_feedback_and_concurrency(
         mobile_devpc_reqs.len()
     );
     let mobile_devpc_req = mobile_devpc_reqs.remove(0);
-
-    // Duplicate tap on the same mobile scope while in flight must be a silent no-op.
-    ms.press("Creating MobileRemote conversation")?;
-    let mobile_dup_rpcs: Vec<_> = ms
-        .requests()
-        .into_iter()
-        .filter(|r| r.method == "chat.thread.create")
-        .collect();
+    let remote_bare_tid = mobile_devpc_req.params["thread_id"]
+        .as_str()
+        .context("mobile remote chat.thread.create must pass 'thread_id' param")?
+        .to_owned();
     ensure!(
-        mobile_dup_rpcs.is_empty(),
-        "mobile duplicate tap must not dispatch a second chat.thread.create RPC (got {})",
-        mobile_dup_rpcs.len()
-    );
-    let mobile_dup_err = ms.read(|ui, _| ui.operation_error.get_untracked())?;
-    ensure!(
-        mobile_dup_err.is_empty(),
-        "mobile duplicate tap must keep operation_error empty, got {mobile_dup_err:?}"
+        remote_bare_tid.starts_with("thread:conv-")
+            && mobile_devpc_req.params["project_id"] == json!(remote_proj_id)
+            && mobile_devpc_req.params["host_id"] == json!("devpc")
+            && canban_types::qualify_host_id("devpc", &remote_bare_tid) == opt_remote_tid,
+        "mobile remote chat.thread.create params mismatch: params={} opt_tid={opt_remote_tid}",
+        mobile_devpc_req.params
     );
 
-    // 2. Concurrent local create on Mobile while devpc is still in flight
+    // 2. Concurrent local create on Mobile while devpc RPC is still in flight.
+    ms.act(|_, st| {
+        st.pop();
+        st.select_tab(MobileTab::Chats);
+    })?;
+    let _ = ms.requests();
     let local_mobile_label = format!("New {local_proj_name} conversation");
     let local_mobile_btn = ms.mounted.node(&local_mobile_label).with_context(|| {
         format!("mobile sibling button {local_mobile_label:?} must stay mounted")
     })?;
     ensure!(
         !ms.mounted.is_disabled(local_mobile_btn),
-        "mobile sibling local button must remain enabled while devpc is creating"
+        "mobile sibling local button must remain enabled while devpc is in flight"
     );
     ms.press(&local_mobile_label)?;
+    let route_local_t0 = ms.read(|_, st| st.stack.get_untracked().last().cloned())?;
+    let opt_local_tid = match route_local_t0 {
+        Some(mobile::MobileRoute::Chat { thread_id }) if thread_id.starts_with("thread:conv-") => {
+            thread_id
+        }
+        other => bail!(
+            "mobile local create must immediately navigate at t=0ms to MobileRoute::Chat {{ thread_id: 'thread:conv-...' }}, got {other:?}"
+        ),
+    };
     let mut mobile_local_reqs: Vec<RpcRequest> = ms
         .requests()
         .into_iter()
@@ -6197,9 +6281,19 @@ fn mobile_conversation_create_feedback_and_concurrency(
         mobile_local_reqs.len()
     );
     let mobile_local_req = mobile_local_reqs.remove(0);
+    ensure!(
+        mobile_local_req.params["thread_id"].as_str() == Some(opt_local_tid.as_str())
+            && mobile_local_req.params["project_id"] == json!(local_proj_id)
+            && mobile_local_req.params["host_id"] == json!("local"),
+        "mobile local chat.thread.create must pass matching client thread_id={opt_local_tid}: {}",
+        mobile_local_req.params
+    );
+    let local_conv_id = opt_local_tid
+        .strip_prefix("thread:")
+        .unwrap_or("conv-mobile-local");
     let local_thread = make_thread(
-        "thread-mobile-local",
-        "conv-mobile-local",
+        &opt_local_tid,
+        local_conv_id,
         &local_proj_id,
         "Mobile Local Chat",
     );
@@ -6207,26 +6301,38 @@ fn mobile_conversation_create_feedback_and_concurrency(
         .response
         .send(Ok(json!({ "thread": local_thread })));
     ms.pump()?;
-    let (creating_local_done, creating_remote_still, pending_still) = {
-        let rpid = remote_proj_id.clone();
-        let lpid = local_proj_id.clone();
-        ms.read(move |ui, _| {
+    let (local_committed_count, remote_still_in_snap, route_after_local) = {
+        let ltid = opt_local_tid.clone();
+        let rtid = opt_remote_tid.clone();
+        ms.read(move |ui, st| {
+            let snap = ui.snapshot.get_untracked();
             (
-                ui.is_creating_conversation(&lpid),
-                ui.is_creating_conversation(&rpid),
-                ui.pending.get_untracked(),
+                snap.chat_threads
+                    .iter()
+                    .filter(|t| t.id == ltid && t.title == "Mobile Local Chat")
+                    .count(),
+                snap.chat_threads.iter().any(|t| t.id == rtid),
+                st.stack.get_untracked().last().cloned(),
             )
         })?
     };
     ensure!(
-        !creating_local_done && creating_remote_still && pending_still,
-        "mobile local completion must not clear devpc creating state or ui.pending"
+        local_committed_count == 1
+            && remote_still_in_snap
+            && matches!(
+                route_after_local,
+                Some(mobile::MobileRoute::Chat { ref thread_id }) if thread_id == &opt_local_tid
+            ),
+        "mobile local commit must update thread in place without disturbing in-flight remote thread (count={local_committed_count}, remote={remote_still_in_snap}, route={route_after_local:?})"
     );
 
-    // 3. Resolve devpc RPC on Mobile
+    // 3. Resolve devpc RPC on Mobile (server echoes client-chosen ID -> updates in place with devpc host).
+    let remote_conv_id = remote_bare_tid
+        .strip_prefix("thread:")
+        .unwrap_or("conv-mobile-devpc");
     let devpc_thread = make_thread(
-        "thread-mobile-devpc",
-        "conv-mobile-devpc",
+        &opt_remote_tid,
+        remote_conv_id,
         &remote_proj_id,
         "Mobile Devpc Chat",
     );
@@ -6234,23 +6340,24 @@ fn mobile_conversation_create_feedback_and_concurrency(
         .response
         .send(Ok(json!({ "thread": devpc_thread })));
     ms.pump()?;
-    let (creating_done, pending_done, has_devpc, devpc_host) = {
+    let (creating_done, devpc_count, devpc_host) = {
         let rpid = remote_proj_id.clone();
+        let rtid = opt_remote_tid.clone();
         ms.read(move |ui, _| {
             let snap = ui.snapshot.get_untracked();
             (
                 ui.is_creating_conversation(&rpid),
-                ui.pending.get_untracked(),
                 snap.chat_threads
                     .iter()
-                    .any(|t| t.id == "thread-mobile-devpc"),
-                snap.entity_hosts.get("thread-mobile-devpc").cloned(),
+                    .filter(|t| t.id == rtid && t.title == "Mobile Devpc Chat")
+                    .count(),
+                snap.entity_hosts.get(&rtid).cloned(),
             )
         })?
     };
     ensure!(
-        !creating_done && !pending_done && has_devpc && devpc_host.as_deref() == Some("devpc"),
-        "mobile devpc create must complete cleanly with devpc entity_host (creating={creating_done}, pending={pending_done}, has={has_devpc}, host={devpc_host:?})"
+        !creating_done && devpc_count == 1 && devpc_host.as_deref() == Some("devpc"),
+        "mobile devpc create must complete cleanly with devpc entity_host (creating={creating_done}, count={devpc_count}, host={devpc_host:?})"
     );
 
     // Return to Mobile Chats list for failure rollback & offline fast-fail checks.
@@ -6261,16 +6368,30 @@ fn mobile_conversation_create_feedback_and_concurrency(
     })?;
     let _ = ms.requests();
 
-    // 4. Mobile mid-flight failure rollback
+    // 4. Mobile mid-flight genuine server `Err` rolls back empty optimistic thread + pops Chat route.
     ms.press("New MobileRemote conversation")?;
+    let fail_route_t0 = ms.read(|_, st| st.stack.get_untracked().last().cloned())?;
+    let fail_opt_tid = match fail_route_t0 {
+        Some(mobile::MobileRoute::Chat { thread_id })
+            if canban_types::unqualified_entity_id(&thread_id).starts_with("thread:conv-") =>
+        {
+            thread_id
+        }
+        other => bail!(
+            "mobile create before failure must optimistically navigate into Chat, got {other:?}"
+        ),
+    };
     let mut mobile_fail_reqs: Vec<RpcRequest> = ms
         .requests()
         .into_iter()
         .filter(|r| r.method == "chat.thread.create")
         .collect();
     ensure!(
-        mobile_fail_reqs.len() == 1,
-        "expected 1 mobile chat.thread.create RPC before failure, got {}",
+        mobile_fail_reqs.len() == 1
+            && mobile_fail_reqs[0].params["thread_id"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("thread:conv-")),
+        "expected 1 mobile chat.thread.create RPC with thread_id before failure, got {}",
         mobile_fail_reqs.len()
     );
     let _ = mobile_fail_reqs
@@ -6278,52 +6399,52 @@ fn mobile_conversation_create_feedback_and_concurrency(
         .response
         .send(Err(anyhow!("mobile devpc stream reset")));
     ms.pump()?;
-    let (creating_after_fail, pending_after_fail, err_after_fail) = {
-        let rpid = remote_proj_id.clone();
-        ms.read(move |ui, _| {
+    let (still_in_snap, still_in_hosts, stack_after_fail, err_after_fail) = {
+        let ftid = fail_opt_tid.clone();
+        ms.read(move |ui, st| {
+            let snap = ui.snapshot.get_untracked();
             (
-                ui.is_creating_conversation(&rpid),
-                ui.pending.get_untracked(),
+                snap.chat_threads.iter().any(|t| t.id == ftid),
+                snap.entity_hosts.contains_key(&ftid),
+                st.stack.get_untracked(),
                 ui.operation_error.get_untracked(),
             )
         })?
     };
     ensure!(
-        !creating_after_fail
-            && !pending_after_fail
+        !still_in_snap
+            && !still_in_hosts
+            && stack_after_fail.is_empty()
             && err_after_fail.contains("mobile devpc stream reset"),
-        "mobile mid-flight failure must clear creating & pending and set operation_error (got creating={creating_after_fail}, pending={pending_after_fail}, err={err_after_fail:?})"
+        "mobile mid-flight failure must roll back empty optimistic thread, pop Chat route, and set operation_error (in_snap={still_in_snap}, in_hosts={still_in_hosts}, stack={stack_after_fail:?}, err={err_after_fail:?})"
     );
     ensure!(
         !ms.mounted.text("Creating…"),
-        "mobile 'Creating…' row must clear after failure"
+        "mobile must never show 'Creating…' row"
     );
 
-    // 4b. Mobile per-machine General concurrency, dedup, and mid-flight failure rollback.
+    // 4b. Mobile per-machine General concurrency & mid-flight failure rollback.
+    ms.act(|ui, _| ui.operation_error.set(String::new()))?;
     let mobile_devpc_gen_btn = chats_state::general_create_button_label(&devpc_host_online.name);
-    let mobile_devpc_gen_creating_btn =
-        chats_state::general_creating_button_label(&devpc_host_online.name, false);
     let mobile_local_gen_btn = chats_state::general_create_button_label(&local_host.name);
     let mobile_devpc_gen_scope = chats_state::general_scope_for_host("devpc");
 
     let _ = ms.requests();
     ms.press(&mobile_devpc_gen_btn)?;
-    let (m_creating_devpc_gen, m_creating_local_gen) = {
-        let dgs = mobile_devpc_gen_scope.clone();
-        ms.read(move |ui, _| {
-            (
-                ui.is_creating_conversation(&dgs),
-                ui.is_creating_conversation(GLOBAL_PROJECT_ID),
-            )
-        })?
+    let m_devpc_gen_route = ms.read(|_, st| st.stack.get_untracked().last().cloned())?;
+    let m_devpc_gen_opt_tid = match m_devpc_gen_route {
+        Some(mobile::MobileRoute::Chat { thread_id })
+            if canban_types::unqualified_entity_id(&thread_id).starts_with("thread:conv-") =>
+        {
+            thread_id
+        }
+        other => {
+            bail!("mobile devpc General (+) must optimistically open Chat at t=0ms, got {other:?}")
+        }
     };
     ensure!(
-        m_creating_devpc_gen && !m_creating_local_gen,
-        "mobile devpc General create must spin devpc General without affecting local General"
-    );
-    ensure!(
-        ms.mounted.node(&mobile_devpc_gen_creating_btn).is_some(),
-        "mobile devpc General button must switch to '{mobile_devpc_gen_creating_btn}' while in flight"
+        !ms.mounted.text("Creating…"),
+        "mobile devpc General (+) must NOT render 'Creating…' spinner lock"
     );
     let mut m_devpc_gen_reqs: Vec<RpcRequest> = ms
         .requests()
@@ -6333,8 +6454,11 @@ fn mobile_conversation_create_feedback_and_concurrency(
     ensure!(
         m_devpc_gen_reqs.len() == 1
             && m_devpc_gen_reqs[0].params["project_id"] == json!(GLOBAL_PROJECT_ID)
-            && m_devpc_gen_reqs[0].params["host_id"] == json!("devpc"),
-        "mobile devpc General create must dispatch project_id=__global + host_id=devpc, got {:?}",
+            && m_devpc_gen_reqs[0].params["host_id"] == json!("devpc")
+            && m_devpc_gen_reqs[0].params["thread_id"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("thread:conv-")),
+        "mobile devpc General create must dispatch project_id=__global + host_id=devpc + thread_id, got {:?}",
         m_devpc_gen_reqs
             .iter()
             .map(|r| &r.params)
@@ -6342,17 +6466,22 @@ fn mobile_conversation_create_feedback_and_concurrency(
     );
     let m_devpc_gen_req = m_devpc_gen_reqs.remove(0);
 
-    // Duplicate tap on in-flight mobile devpc General must dedup silently.
-    ms.press(&mobile_devpc_gen_creating_btn)?;
-    ensure!(
-        ms.requests()
-            .into_iter()
-            .all(|r| r.method != "chat.thread.create"),
-        "mobile duplicate tap on devpc General must not dispatch a second RPC"
-    );
-
-    // Concurrently tap local General on Mobile while devpc General is in flight.
+    // Pop back to Chats and concurrently tap local General on Mobile while devpc General is in flight.
+    ms.act(|_, st| {
+        st.pop();
+        st.select_tab(MobileTab::Chats);
+    })?;
+    let _ = ms.requests();
     ms.press(&mobile_local_gen_btn)?;
+    let m_local_gen_route = ms.read(|_, st| st.stack.get_untracked().last().cloned())?;
+    let m_local_gen_opt_tid = match m_local_gen_route {
+        Some(mobile::MobileRoute::Chat { thread_id }) if thread_id.starts_with("thread:conv-") => {
+            thread_id
+        }
+        other => {
+            bail!("mobile local General (+) must optimistically open Chat at t=0ms, got {other:?}")
+        }
+    };
     let mut m_local_gen_reqs: Vec<RpcRequest> = ms
         .requests()
         .into_iter()
@@ -6361,13 +6490,18 @@ fn mobile_conversation_create_feedback_and_concurrency(
     ensure!(
         m_local_gen_reqs.len() == 1
             && m_local_gen_reqs[0].params["project_id"] == json!(GLOBAL_PROJECT_ID)
-            && m_local_gen_reqs[0].params["host_id"] == json!("local"),
-        "mobile concurrent local General create must dispatch project_id=__global + host_id=local"
+            && m_local_gen_reqs[0].params["host_id"] == json!("local")
+            && m_local_gen_reqs[0].params["thread_id"].as_str()
+                == Some(m_local_gen_opt_tid.as_str()),
+        "mobile concurrent local General create must dispatch project_id=__global + host_id=local + thread_id"
     );
     let m_local_gen_req = m_local_gen_reqs.remove(0);
+    let m_local_gen_conv = m_local_gen_opt_tid
+        .strip_prefix("thread:")
+        .unwrap_or("conv-mobile-local-gen-1");
     let m_local_gen_thread = make_thread(
-        "thread-mobile-local-gen-1",
-        "conv-mobile-local-gen-1",
+        &m_local_gen_opt_tid,
+        m_local_gen_conv,
         GLOBAL_PROJECT_ID,
         "Mobile Local General",
     );
@@ -6375,41 +6509,56 @@ fn mobile_conversation_create_feedback_and_concurrency(
         .response
         .send(Ok(json!({ "thread": m_local_gen_thread })));
     ms.pump()?;
-    ms.act(|_, st| {
-        st.pop();
-    })?;
-    let (m_local_gen_done, m_devpc_gen_still) = {
-        let dgs = mobile_devpc_gen_scope.clone();
+    let (m_local_gen_present, m_devpc_gen_present) = {
+        let ltid = m_local_gen_opt_tid.clone();
+        let rtid = m_devpc_gen_opt_tid.clone();
         ms.read(move |ui, _| {
+            let snap = ui.snapshot.get_untracked();
             (
-                !ui.is_creating_conversation(GLOBAL_PROJECT_ID),
-                ui.is_creating_conversation(&dgs),
+                snap.chat_threads
+                    .iter()
+                    .any(|t| t.id == ltid && t.title == "Mobile Local General"),
+                snap.chat_threads.iter().any(|t| t.id == rtid),
             )
         })?
     };
     ensure!(
-        m_local_gen_done && m_devpc_gen_still,
-        "mobile local General completion must NOT clear in-flight devpc General spinner"
+        m_local_gen_present && m_devpc_gen_present,
+        "mobile local General completion must preserve both local General and in-flight devpc General threads"
     );
 
-    // Inject mid-flight failure on mobile devpc General and confirm rollback clears spinner.
+    // Inject mid-flight failure on mobile devpc General -> rolls back devpc optimistic thread
+    // without touching local General thread (which stays open on stack), and reports error.
     let _ = m_devpc_gen_req
         .response
         .send(Err(anyhow!("mobile devpc general timeout")));
     ms.pump()?;
-    let (m_devpc_gen_cleared, m_devpc_gen_err) = {
-        let dgs = mobile_devpc_gen_scope.clone();
-        ms.read(move |ui, _| {
+    let (m_devpc_gen_removed, m_local_still_open, m_devpc_gen_err) = {
+        let rtid = m_devpc_gen_opt_tid.clone();
+        let ltid = m_local_gen_opt_tid.clone();
+        ms.read(move |ui, st| {
+            let snap = ui.snapshot.get_untracked();
             (
-                !ui.is_creating_conversation(&dgs),
+                !snap.chat_threads.iter().any(|t| t.id == rtid)
+                    && !snap.entity_hosts.contains_key(&rtid),
+                matches!(
+                    st.stack.get_untracked().last(),
+                    Some(mobile::MobileRoute::Chat { thread_id }) if thread_id == &ltid
+                ),
                 ui.operation_error.get_untracked(),
             )
         })?
     };
     ensure!(
-        m_devpc_gen_cleared && m_devpc_gen_err.contains("mobile devpc general timeout"),
-        "mobile devpc General mid-flight failure must clear spinner and report error (cleared={m_devpc_gen_cleared}, err={m_devpc_gen_err:?})"
+        m_devpc_gen_removed
+            && m_local_still_open
+            && m_devpc_gen_err.contains("mobile devpc general timeout"),
+        "mobile devpc General mid-flight failure must roll back devpc optimistic thread, keep local chat open, and report error (removed={m_devpc_gen_removed}, local_open={m_local_still_open}, err={m_devpc_gen_err:?})"
     );
+    ms.act(|_, st| {
+        st.pop();
+        st.select_tab(MobileTab::Chats);
+    })?;
 
     // 5. Mobile offline local-intent queuing (no hard offline rejection)
     let mut devpc_offline = devpc_host_online;

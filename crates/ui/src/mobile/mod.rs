@@ -1226,144 +1226,165 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
     #[cfg(target_arch = "wasm32")]
     let shell_child: AnyElement = main_shell.into_element();
 
-    view()
-        .size_full()
-        .relative()
-        .overflow_hidden()
-        .bg(BACKGROUND)
-        .child(shell_child)
-        .child(dynamic(move || {
-            if let Some(active) = state.sheet.get() {
-                render_sheet_modal(ui, state, active)
-            } else {
-                view().hidden().into_element()
-            }
-        }))
-        .child(when(
-            move || !ui.operation_error.with(String::is_empty),
-            move || {
-                view()
-                    .absolute()
-                    .top(move || {
-                        px(if chrome::is_mobile_os() {
-                            safe_area().top.0 + 8.0
-                        } else {
-                            8.0
-                        })
-                    })
-                    .left(px(16.))
-                    .right(px(16.))
-                    .child(
-                        view()
-                            .w_full()
-                            .max_h(px(260.))
-                            .overflow_hidden()
-                            .rounded(px(12.))
-                            .p_3()
-                            .bg(DANGER_SURFACE)
-                            .flex_row()
-                            .items_start()
-                            .justify_between()
-                            .gap_2p5()
-                            .child(
-                                scroll().flex_1().min_w(px(0.)).max_h(px(236.)).child(
-                                    text(move || {
-                                        canban_types::sanitize_error_message(
-                                            &ui.operation_error.get(),
-                                            canban_types::MAX_ERROR_MESSAGE_BYTES,
-                                        )
-                                    })
-                                    .text_size(px(13.5))
-                                    .line_height(px(18.))
-                                    .text_color(DANGER)
-                                    .select_text()
-                                    .w_full()
-                                    .min_w(px(0.)),
-                                ),
-                            )
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1()
-                                    .flex_shrink_0()
-                                    .child(copy_icon_button(
-                                        "Copy error message",
-                                        "Copy error",
-                                        44.,
-                                        16.,
-                                        CARD_HOVER,
-                                        Placement::Bottom,
-                                        move || {
-                                            let msg = ui.operation_error.get_untracked();
-                                            if !msg.is_empty() {
-                                                drop(set_clipboard_text(&msg));
-                                                ui.status.set("Copied error to clipboard".into());
-                                            }
-                                        },
-                                    ))
-                                    .child(
-                                        press_target()
-                                            .min_h(px(44.))
-                                            .min_w(px(44.))
-                                            .px_2p5()
-                                            .rounded(px(8.))
-                                            .items_center()
-                                            .justify_center()
-                                            .active(|s| s.opacity(0.65))
-                                            .child(
-                                                text("Dismiss")
-                                                    .text_size(px(13.))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(DANGER),
-                                            )
-                                            .on_press(move |_: &()| {
-                                                ui.clear_operation_error();
-                                            }),
-                                    ),
-                            ),
-                    )
-            },
-        ))
-        .child(when(
-            move || !ui.toast.with(String::is_empty),
-            move || {
-                view()
-                    .absolute()
-                    .bottom(move || {
-                        px(if chrome::is_mobile_os() {
-                            safe_area().bottom.0 + 76.0
-                        } else if state.is_web_layout() {
-                            if chrome::effective_keyboard_height() > 0.0 {
-                                72.0
+    let app_column = {
+        let col = view()
+            .relative()
+            .overflow_hidden()
+            .bg(BACKGROUND)
+            .child(shell_child)
+            .child(when(
+                move || !ui.operation_error.with(String::is_empty),
+                move || {
+                    view()
+                        .absolute()
+                        .top(move || {
+                            px(if chrome::is_mobile_os() {
+                                safe_area().top.0 + 8.0
                             } else {
-                                safe_area().bottom.0 + 76.0
-                            }
-                        } else {
-                            72.0
+                                8.0
+                            })
                         })
-                    })
-                    .left(px(16.))
-                    .right(px(16.))
-                    .pointer_events(PointerEvents::None)
-                    .items_center()
-                    .child(
-                        view()
-                            .px_4()
-                            .py_2p5()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(BORDER)
-                            .bg(SURFACE)
-                            .child(
-                                text(move || ui.toast.get())
-                                    .text_size(px(13.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(TEXT),
-                            ),
-                    )
-            },
-        ))
+                        .left(px(16.))
+                        .right(px(16.))
+                        .child(
+                            view()
+                                .w_full()
+                                .max_h(px(260.))
+                                .overflow_hidden()
+                                .rounded(px(12.))
+                                .p_3()
+                                .bg(DANGER_SURFACE)
+                                .flex_row()
+                                .items_start()
+                                .justify_between()
+                                .gap_2p5()
+                                .child(
+                                    scroll().flex_1().min_w(px(0.)).max_h(px(236.)).child(
+                                        text(move || {
+                                            canban_types::sanitize_error_message(
+                                                &ui.operation_error.get(),
+                                                canban_types::MAX_ERROR_MESSAGE_BYTES,
+                                            )
+                                        })
+                                        .text_size(px(13.5))
+                                        .line_height(px(18.))
+                                        .text_color(DANGER)
+                                        .select_text()
+                                        .w_full()
+                                        .min_w(px(0.)),
+                                    ),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .flex_shrink_0()
+                                        .child(copy_icon_button(
+                                            "Copy error message",
+                                            "Copy error",
+                                            44.,
+                                            16.,
+                                            CARD_HOVER,
+                                            Placement::Bottom,
+                                            move || {
+                                                let msg = ui.operation_error.get_untracked();
+                                                if !msg.is_empty() {
+                                                    drop(set_clipboard_text(&msg));
+                                                    ui.status
+                                                        .set("Copied error to clipboard".into());
+                                                }
+                                            },
+                                        ))
+                                        .child(
+                                            press_target()
+                                                .min_h(px(44.))
+                                                .min_w(px(44.))
+                                                .px_2p5()
+                                                .rounded(px(8.))
+                                                .items_center()
+                                                .justify_center()
+                                                .active(|s| s.opacity(0.65))
+                                                .child(
+                                                    text("Dismiss")
+                                                        .text_size(px(13.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(DANGER),
+                                                )
+                                                .on_press(move |_: &()| {
+                                                    ui.clear_operation_error();
+                                                }),
+                                        ),
+                                ),
+                        )
+                },
+            ))
+            .child(when(
+                move || !ui.toast.with(String::is_empty),
+                move || {
+                    view()
+                        .absolute()
+                        .bottom(move || {
+                            px(if chrome::is_mobile_os() {
+                                safe_area().bottom.0 + 76.0
+                            } else if state.is_web_layout() {
+                                if chrome::effective_keyboard_height() > 0.0 {
+                                    72.0
+                                } else {
+                                    safe_area().bottom.0 + 76.0
+                                }
+                            } else {
+                                72.0
+                            })
+                        })
+                        .left(px(16.))
+                        .right(px(16.))
+                        .pointer_events(PointerEvents::None)
+                        .items_center()
+                        .child(
+                            view()
+                                .px_4()
+                                .py_2p5()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(BORDER)
+                                .bg(SURFACE)
+                                .child(
+                                    text(move || ui.toast.get())
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(TEXT),
+                                ),
+                        )
+                },
+            ));
+        if is_web_layout {
+            col.w_full().max_w(px(720.)).h_full().min_h(px(0.))
+        } else {
+            col.size_full()
+        }
+    };
+
+    let sheet_layer = dynamic(move || {
+        if let Some(active) = state.sheet.get() {
+            render_sheet_modal(ui, state, active)
+        } else {
+            view().hidden().into_element()
+        }
+    });
+
+    if is_web_layout {
+        view()
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .bg(BACKGROUND)
+            .items_center()
+            .child(app_column)
+            .child(sheet_layer)
+    } else {
+        app_column.child(sheet_layer)
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

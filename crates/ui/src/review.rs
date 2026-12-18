@@ -3,8 +3,11 @@
 //! - Opens directly from Local Cards (worktree/branch) and GitHub PR Cards (zero-clone remote PR diff).
 //! - Supports inline line-by-line review comments + batch dispatch to @Agent (Terminals or Card) or GitHub PR.
 pub mod cache;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod context;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod diff;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod git_ops;
 pub mod model;
 #[cfg(not(target_arch = "wasm32"))]
@@ -18,14 +21,18 @@ pub use model::{
 };
 
 use crate::presenter::*;
-use canban_types::{Card, ReviewPreview};
+use canban_types::Card;
+#[cfg(not(target_arch = "wasm32"))]
+use canban_types::ReviewPreview;
 #[cfg(not(target_arch = "wasm32"))]
 use canban_ui_kit::tokens::*;
 #[cfg(not(target_arch = "wasm32"))]
 use canban_ui_kit::*;
+#[cfg(not(target_arch = "wasm32"))]
 use nsh_core::prelude::*;
 use serde_json::{Value, json};
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileDiff {
     path: String,
@@ -34,6 +41,7 @@ struct FileDiff {
     patch: String,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_patch(patch: &str, files: &[String]) -> Vec<FileDiff> {
     let mut chunks = Vec::new();
     let mut current_path = String::new();
@@ -105,6 +113,7 @@ fn parse_patch(patch: &str, files: &[String]) -> Vec<FileDiff> {
     chunks
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn preview_to_compare_json(p: &ReviewPreview) -> Value {
     let parsed = parse_patch(&p.patch, &p.files);
     let mut total_add = 0usize;
@@ -214,6 +223,7 @@ pub fn start_agent_review(
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn git_scope(ui: Ui) -> (String, String) {
     if let Some(repository) = ui.review_state.repository.get_untracked() {
         (repository.host_id, String::new())
@@ -222,6 +232,7 @@ pub(crate) fn git_scope(ui: Ui) -> (String, String) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn git_host(ui: Ui) -> String {
     ui.review_state
         .repository
@@ -229,6 +240,7 @@ pub(crate) fn git_host(ui: Ui) -> String {
         .map_or_else(|| ui.active_project_host(), |repository| repository.host_id)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn git_host_offline(ui: Ui) -> bool {
     ui.review_state.repository.get().map_or_else(
         || ui.is_active_project_offline(),
@@ -236,6 +248,7 @@ pub(crate) fn git_host_offline(ui: Ui) -> bool {
     )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn checkout_params(ui: Ui, mut params: Value) -> Option<Value> {
     if let Some(repository) = ui.review_state.repository.get_untracked() {
         params["host_id"] = json!(repository.host_id);
@@ -250,6 +263,7 @@ fn checkout_params(ui: Ui, mut params: Value) -> Option<Value> {
     Some(params)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn bind_repository(ui: Ui, repository: Option<RepositoryLocation>) {
     let st = ui.review_state;
     if st.repository.get_untracked() == repository {
@@ -268,8 +282,8 @@ pub(crate) fn bind_repository(ui: Ui, repository: Option<RepositoryLocation>) {
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn open_repository(ui: Ui, repository: RepositoryLocation) {
-    #[cfg(not(target_arch = "wasm32"))]
     crate::navigation::checkpoint(ui);
     batch(|| {
         ui.card.set(String::new());
@@ -281,11 +295,11 @@ pub(crate) fn open_repository(ui: Ui, repository: RepositoryLocation) {
         select_git_pair(ui, "HEAD", "UNCOMMITTED");
         ui.navigate("review");
     });
-    #[cfg(not(target_arch = "wasm32"))]
     crate::navigation::checkpoint(ui);
     load_refs_and_compare(ui, false);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn project_directory_untracked(ui: Ui, project_id: &str) -> Option<String> {
     if project_id.is_empty() {
         return None;
@@ -298,6 +312,7 @@ fn project_directory_untracked(ui: Ui, project_id: &str) -> Option<String> {
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn card_host_project_untracked(ui: Ui, card_id: &str) -> Option<(String, String)> {
     if card_id.is_empty() {
         return None;
@@ -308,6 +323,7 @@ fn card_host_project_untracked(ui: Ui, card_id: &str) -> Option<(String, String)
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn current_draft_scope(ui: Ui) -> model::ReviewDraftScope {
     let st = ui.review_state;
     if let Some(repository) = st.repository.get_untracked() {
@@ -354,6 +370,7 @@ pub(crate) fn current_draft_scope(ui: Ui) -> model::ReviewDraftScope {
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn read_live_draft_snapshot(st: State) -> model::ReviewDraftSnapshot {
     model::ReviewDraftSnapshot {
         pending_comments: st.pending_comments.get_untracked(),
@@ -365,6 +382,7 @@ fn read_live_draft_snapshot(st: State) -> model::ReviewDraftSnapshot {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn apply_live_draft_snapshot(st: State, snap: model::ReviewDraftSnapshot) {
     st.pending_comments.set(snap.pending_comments);
     st.submit_summary.set(snap.submit_summary);
@@ -374,6 +392,7 @@ fn apply_live_draft_snapshot(st: State, snap: model::ReviewDraftSnapshot) {
     st.loaded_draft_key.replace(snap.loaded_draft_key);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn reset_transient_review_inputs(st: State) {
     st.active_line.set(None);
     st.line_draft.set(String::new());
@@ -386,6 +405,7 @@ fn reset_transient_review_inputs(st: State) {
     st.remote_delete_error.set(String::new());
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn sync_draft_scope(ui: Ui) {
     let st = ui.review_state;
     let next = current_draft_scope(ui);
@@ -423,6 +443,7 @@ pub(crate) fn sync_draft_scope(ui: Ui) {
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn ensure_active_draft_scope(ui: Ui) {
     if ui
         .review_state
@@ -433,6 +454,7 @@ pub(crate) fn ensure_active_draft_scope(ui: Ui) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn clear_draft_for_scope(ui: Ui, scope: &model::ReviewDraftScope) {
     let st = ui.review_state;
     let is_active = st
@@ -449,6 +471,7 @@ pub(crate) fn clear_draft_for_scope(ui: Ui, scope: &model::ReviewDraftScope) {
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn clear_card_draft(ui: Ui, card_id: &str) {
     let st = ui.review_state;
     let is_active = st
@@ -464,6 +487,7 @@ pub(crate) fn clear_card_draft(ui: Ui, card_id: &str) {
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn rail_pending_comment_count(ui: Ui) -> usize {
     let st = ui.review_state;
     let project_id = ui.project.get();
@@ -497,6 +521,7 @@ pub fn rail_pending_comment_count(ui: Ui) -> usize {
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn open_standalone_pr(ui: Ui, repository: String, number: u64, url: String) {
     bind_repository(ui, None);
     let st = ui.review_state;
@@ -519,6 +544,7 @@ pub fn open_standalone_pr(ui: Ui, repository: String, number: u64, url: String) 
     refresh_active_diff(ui, false);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn discard_review_draft(ui: Ui, card_id: &str) {
     if !ui.has_rpc_dispatcher() {
         let cid = card_id.to_owned();
@@ -541,6 +567,7 @@ pub fn discard_review_draft(ui: Ui, card_id: &str) {
     );
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn sync_pending_draft_to_server(ui: Ui) {
     if !ui.has_rpc_dispatcher() {
         return;
@@ -589,6 +616,7 @@ pub fn sync_pending_draft_to_server(ui: Ui) {
     dispatch_complete(ui, "review.draft.set", payload, |_| {});
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn hydrate_card_review_draft(ui: Ui, card_id: &str, force: bool) {
     let st = ui.review_state;
     let draft_opt = ui
@@ -635,6 +663,7 @@ pub fn hydrate_card_review_draft(ui: Ui, card_id: &str, force: bool) {
 }
 
 /// Re-entering Git retains this Project's selected checkout and comparison.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn open_compare(ui: Ui) {
     let st = ui.review_state;
     if let Some(project) = ui.navigation_project() {
@@ -682,6 +711,7 @@ pub fn open_compare(ui: Ui) {
     ui.navigate("review");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn reset_git_selection(ui: Ui) {
     let st = ui.review_state;
     reset_pull_refresh(st);
@@ -719,6 +749,7 @@ fn reset_git_selection(ui: Ui) {
 }
 
 /// A history destination keeps its Project; only foreign Git selections expire.
+#[cfg(not(target_arch = "wasm32"))]
 fn clear_foreign_project_selection(ui: Ui) {
     let host = ui.active_project_host();
     let project = ui.project.get_untracked();
@@ -749,6 +780,10 @@ pub(crate) fn card_compare_params(card: &Card, target: &str) -> Value {
     json!({"card_id":card.id, "cwd":card.worktree, "use_card_worktree":true, "target_branch":target, "three_dot":true})
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn open_card_pr(_ui: Ui, _card_id: &str) {}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn open_card_pr(ui: Ui, card_id: &str) {
     let Some(card) = ui
         .snapshot
@@ -791,6 +826,7 @@ pub fn open_card_pr(ui: Ui, card_id: &str) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn open_card(ui: Ui, card_id: &str) {
     let Some(card) = ui
         .snapshot
@@ -865,6 +901,7 @@ pub fn open_card(ui: Ui, card_id: &str) {
 }
 
 /// Card hints come only from the selected checkout's host-resolved path match.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn related_card(ui: Ui) -> Option<Card> {
     let id = ui
         .review_state
@@ -882,12 +919,14 @@ pub fn related_card(ui: Ui) -> Option<Card> {
             .cloned()
     })
 }
+#[cfg(not(target_arch = "wasm32"))]
 pub fn open_related_card(ui: Ui) {
     if let Some(card) = related_card(ui) {
         ui.open_card(card.id);
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn toggle_file(ui: Ui, key: String) {
     ui.review_state.collapsed_files.update(|files| {
         if !files.remove(&key) {
@@ -897,6 +936,7 @@ pub fn toggle_file(ui: Ui, key: String) {
 }
 
 /// Reveal a file in the continuous Changes view without filtering out its peers.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn focus_file(ui: Ui, key: String) {
     let st = ui.review_state;
     let matched = st.compare_data.with_untracked(|v| {
@@ -967,6 +1007,7 @@ pub fn focus_file(ui: Ui, key: String) {
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn show_all_files(ui: Ui) {
     ui.review_state.selected_file.set(String::new());
     if let Some(viewport) = ui.review_state.viewport.with(|v| *v) {
@@ -976,6 +1017,7 @@ pub fn show_all_files(ui: Ui) {
 
 /// Invalidate results and tickets together so requests predating a Git change
 /// cannot update the screen or refill the cache.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn invalidate_reads(ui: Ui) {
     let st = ui.review_state;
     let (host, project) = git_scope(ui);
@@ -992,6 +1034,7 @@ pub fn invalidate_reads(ui: Ui) {
     cancel_reads(st);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn clear_context_expansion(st: State) {
     if st.file_lines_cache.with(|c| !c.is_empty()) {
         st.file_lines_cache.with(cache::FileLinesCache::clear);
@@ -1011,6 +1054,7 @@ fn clear_context_expansion(st: State) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn cancel_reads(st: State) {
     st.refresh_pending.set(false);
     st.refs_ticket.update(|n| *n += 1);
@@ -1024,14 +1068,17 @@ fn cancel_reads(st: State) {
     maybe_finish_pull_refresh(st);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const MIN_PULL_REFRESH_HOLD: std::time::Duration = std::time::Duration::from_millis(450);
 
+#[cfg(not(target_arch = "wasm32"))]
 fn reads_busy_untracked(st: State) -> bool {
     st.refs_loading.get_untracked()
         || st.log_loading.get_untracked()
         || st.compare_loading.get_untracked()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn maybe_finish_pull_refresh(st: State) {
     if reads_busy_untracked(st) {
         return;
@@ -1047,6 +1094,7 @@ pub(crate) fn maybe_finish_pull_refresh(st: State) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn reset_pull_refresh(st: State) {
     for target in [
         PullRefreshTarget::Commits,
@@ -1060,6 +1108,7 @@ pub(crate) fn reset_pull_refresh(st: State) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn prepare_context(ui: Ui) {
     sync_draft_scope(ui);
     if !ui.has_rpc_dispatcher() {
@@ -1147,6 +1196,7 @@ pub(crate) async fn cached_read(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn apply_compare(ui: Ui, value: &cache::ReadValue) {
     let st = ui.review_state;
     let mut newly_auto_folded = Vec::new();
@@ -1177,6 +1227,7 @@ pub fn apply_compare(ui: Ui, value: &cache::ReadValue) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn show_more_files(ui: Ui) {
     let st = ui.review_state;
     let total = st
@@ -1189,6 +1240,7 @@ pub fn show_more_files(ui: Ui) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn refresh(ui: Ui) {
     prepare_context(ui);
     let st = ui.review_state;
@@ -1211,11 +1263,13 @@ pub fn refresh(ui: Ui) {
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn reads_busy(st: State) -> bool {
     st.refs_loading.get() || st.log_loading.get() || st.compare_loading.get()
 }
 
 /// One trailing refresh for a burst; reads already running are allowed to finish.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn init(ui: Ui) {
     effect(move || {
         if ui.page.get() == "review"
@@ -1227,6 +1281,7 @@ pub(crate) fn init(ui: Ui) {
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn handle_host_events(ui: Ui, events: &[crate::backend::BackendEvent]) {
     let (host, project) = git_scope(ui);
     let mut active_changed = false;
@@ -1276,10 +1331,12 @@ pub(crate) fn handle_host_events(ui: Ui, events: &[crate::backend::BackendEvent]
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn load_refs(ui: Ui) {
     load_refs_impl(ui, None);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn load_refs_and_compare(ui: Ui, choose_smart_default: bool) {
     if !choose_smart_default
         && !ui.review_state.base_ref.get_untracked().is_empty()
@@ -1293,6 +1350,7 @@ pub fn load_refs_and_compare(ui: Ui, choose_smart_default: bool) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn sync_log_commits_from_refs(st: State, val: &Value, current: &str) {
     let log = st.log_branch.get_untracked();
     if (log.is_empty() || log == current)
@@ -1323,6 +1381,7 @@ pub(crate) fn sync_log_commits_from_refs(st: State, val: &Value, current: &str) 
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn load_refs_impl(ui: Ui, compare: Option<bool>) {
     let st = ui.review_state;
     let Some(req) = checkout_params(ui, json!({})) else {
@@ -1398,6 +1457,7 @@ fn load_refs_impl(ui: Ui, compare: Option<bool>) {
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn refresh_active_diff(ui: Ui, force_remote_refresh: bool) {
     if force_remote_refresh {
         refresh(ui);
@@ -1406,6 +1466,7 @@ pub fn refresh_active_diff(ui: Ui, force_remote_refresh: bool) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn load_active_diff(ui: Ui, force_remote_refresh: bool) {
     let st = ui.review_state;
     if !ui.has_rpc_dispatcher() {
@@ -1549,6 +1610,7 @@ fn load_active_diff(ui: Ui, force_remote_refresh: bool) {
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn select_git_pair(ui: Ui, base: impl Into<String>, compare: impl Into<String>) {
     let st = ui.review_state;
     batch(move || {
@@ -1732,6 +1794,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
         )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn toggle_comparison(ui: Ui) {
     ui.review_state.compare_open.update(|open| *open = !*open);
 }

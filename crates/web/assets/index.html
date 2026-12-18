@@ -167,7 +167,6 @@
   const BOOT_MAX_RETRIES = 4;
   const BOOT_STALL_TIMEOUT_MS = 45000;
   const STATUS_REVEAL_DELAY_MS = 150;
-  const FAST_WASM_HEADER_MS = 150;
   const STALE_HASH_RELOAD_KEY = "canban_stale_hash_reload";
   const ASSET_HASH = "{{ASSET_HASH}}";
   const IDB_NAME = "canban_web_cache_v1";
@@ -361,6 +360,13 @@
     window.visualViewport.addEventListener("scroll", syncVisualViewport);
     window.addEventListener("resize", syncVisualViewport);
     syncVisualViewport();
+  }
+  for (const evt of ["pointerdown", "mousedown"]) {
+    document.addEventListener(evt, (e) => {
+      if (e.target instanceof Element && e.target.closest(".canban-keep-focus") && document.activeElement?.closest?.(".canban-composer-ta")) {
+        e.preventDefault();
+      }
+    }, true);
   }
 
   function applyThemeBg(bg, dark) {
@@ -1171,6 +1177,9 @@
       }
     };
     armStallTimer();
+    const swCacheHitPromise = typeof caches !== "undefined"
+      ? caches.match(url).then(Boolean).catch(() => false)
+      : Promise.resolve(false);
     let resp;
     try {
       resp = await fetch(url, abortCtrl ? { signal: abortCtrl.signal } : undefined);
@@ -1179,11 +1188,13 @@
       throw err;
     }
     const headerMs = performance.now() - t0;
+    const fromSwCache = await swCacheHitPromise;
     logBoot(
       `response ${resp.status} ${resp.headers.get("content-type") || ""} ` +
       `enc=${resp.headers.get("content-encoding") || "none"} ` +
       `len=${resp.headers.get("content-length") || "?"} ` +
       `raw=${resp.headers.get("x-canban-raw-size") || "?"} ` +
+      `cache=${fromSwCache ? "sw" : "net"} ` +
       `ttfb=${Math.round(headerMs)}ms`
     );
     if (!resp.ok) {
@@ -1192,9 +1203,10 @@
       err.httpStatus = resp.status;
       throw err;
     }
-    // Preserve the untouched Response for fast/cached fetches so WebAssembly.compileStreaming
-    // hits the browser's zero-copy bytecode cache without a JS ReadableStream copy loop.
-    if (headerMs < FAST_WASM_HEADER_MS || !resp.body || typeof ReadableStream === "undefined") {
+    // Preserve the untouched Response on SW cache hits so WebAssembly.compileStreaming
+    // hits the browser's zero-copy bytecode cache, while fast-TTFB/slow-body CDNs still
+    // stream byte/speed progress instead of stalling at "Compiling WebAssembly… 90%".
+    if (fromSwCache || !resp.body || typeof ReadableStream === "undefined") {
       armStallTimer(BOOT_STALL_TIMEOUT_MS * 2);
       setProgress("Compiling WebAssembly…", "", 90);
       return { response: resp, cleanup: clearStallTimer };
@@ -1258,11 +1270,12 @@
   }
 
   async function importRuntimeWithRetry() {
-    const url = "{{ASSET_BASE}}/nsh.js";
+    const baseUrl = "{{ASSET_BASE}}/nsh.js";
     let delayMs = 500;
     for (let attempt = 0; attempt <= BOOT_MAX_RETRIES; attempt++) {
+      const url = attempt === 0 ? baseUrl : `${baseUrl}?retry=${attempt}`;
       try {
-        setProgress("Loading runtime…", attempt === 0 ? url : `Retrying (${attempt}/${BOOT_MAX_RETRIES})…`, 2);
+        setProgress("Loading runtime…", attempt === 0 ? baseUrl : `Retrying (${attempt}/${BOOT_MAX_RETRIES})…`, 2);
         return await withTimeout(import(url), BOOT_STALL_TIMEOUT_MS, `Timed out loading ${url}`);
       } catch (err) {
         if (tryReloadOnStaleHash(err)) {

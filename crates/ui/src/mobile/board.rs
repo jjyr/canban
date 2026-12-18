@@ -4,10 +4,10 @@
 use super::{
     CardSegment, MobileRoute, MobileSheet, MobileState,
     chrome::{
-        MOBILE_BODY, MOBILE_CAPTION, MOBILE_FOOTNOTE, disclosure_chevron, empty_state,
-        hairline_divider_inset, hairline_list_inset, is_mobile_os, mobile_button, mobile_field,
-        mobile_footnote, mobile_inline_button, mobile_sheet, mobile_subhead, mobile_title,
-        section_header, tab_scroll_bottom_pad, trigger_haptic,
+        MOBILE_BODY, MOBILE_CAPTION, MOBILE_FOOTNOTE, debounced_search_signal, disclosure_chevron,
+        empty_state, hairline_divider_inset, hairline_list_inset, is_mobile_os, mobile_button,
+        mobile_field, mobile_footnote, mobile_inline_button, mobile_sheet, mobile_subhead,
+        mobile_title, section_header, tab_scroll_bottom_pad, trigger_haptic,
     },
     mobile_hosts,
 };
@@ -1130,6 +1130,7 @@ fn archive_sheet_body(
     archive_open: Signal<bool>,
 ) -> impl IntoElement {
     let query = signal(String::new());
+    let debounced_query = debounced_search_signal(query, 120);
 
     view()
         .w_full()
@@ -1141,7 +1142,7 @@ fn archive_sheet_body(
                 return empty_state(Icon::Archive, Tone::Neutral, "No archived cards", "", None)
                     .into_element();
             }
-            let needle = query.get().trim().to_lowercase();
+            let needle = debounced_query.get().trim().to_lowercase();
             let filtered: Vec<Card> = cards
                 .into_iter()
                 .filter(|c| {
@@ -1863,9 +1864,17 @@ pub(crate) fn create_card_sheet_body(
                 let next_stage = st.clone();
                 let asg = assignee.get_untracked();
                 let now_ms = ui.now_ms();
-                let temp_id = format!("optimistic-card-{}", canban_types::id());
+                let raw_card_id = ui.next_id();
+                let target_host = ui
+                    .snapshot
+                    .with_untracked(|s| s.project_host(&project_id).to_owned());
+                let card_id = if !target_host.is_empty() && target_host != "local" {
+                    canban_types::qualify_host_id(&target_host, &raw_card_id)
+                } else {
+                    raw_card_id.clone()
+                };
                 let optimistic_card: Card = serde_json::from_value(json!({
-                    "id": temp_id,
+                    "id": card_id,
                     "project_id": project_id,
                     "number": if ui.has_rpc_dispatcher() { 0 } else { 99 },
                     "title": t,
@@ -1876,7 +1885,12 @@ pub(crate) fn create_card_sheet_body(
                     "created_at": now_ms,
                 }))
                 .unwrap();
-                ui.snapshot.update(|s| s.cards.push(optimistic_card));
+                ui.snapshot.update(|s| {
+                    if !target_host.is_empty() && target_host != "local" {
+                        s.entity_hosts.insert(card_id.clone(), target_host.clone());
+                    }
+                    s.cards.push(optimistic_card);
+                });
                 batch(move || {
                     state.board_stage.set(st.clone());
                     state.recent_created_stage.set(Some(st.clone()));
@@ -1891,23 +1905,37 @@ pub(crate) fn create_card_sheet_body(
                     return;
                 }
                 let pid = project_id.clone();
-                let mut params =
-                    json!({"project_id": pid, "title": t, "body": b, "stage": next_stage});
+                let mut params = json!({
+                    "id": raw_card_id,
+                    "project_id": pid,
+                    "title": t,
+                    "body": b,
+                    "stage": next_stage,
+                });
                 if let Some(a) = asg {
                     params["assignee"] = json!(a);
                 }
-                let temp_id_cb = temp_id;
-                dispatch_complete_concurrent(ui, "card.create", params, move |res| {
-                    ui.snapshot.update(|s| {
-                        s.cards.retain(|c| c.id != temp_id_cb);
-                        if let Ok(val) = &res
-                            && let Ok(created) = serde_json::from_value::<Card>(val.clone())
-                            && !s.cards.iter().any(|c| c.id == created.id)
-                        {
-                            s.cards.push(created);
+                let card_id_cb = card_id;
+                dispatch_complete_concurrent(ui, "card.create", params, move |res| match res {
+                    Ok(val) => {
+                        if let Ok(created) = serde_json::from_value::<Card>(val) {
+                            ui.snapshot.update(|s| {
+                                if let Some(existing) = s
+                                    .cards
+                                    .iter_mut()
+                                    .find(|c| c.id == card_id_cb || c.id == created.id)
+                                {
+                                    *existing = created;
+                                } else {
+                                    s.cards.push(created);
+                                }
+                            });
                         }
-                    });
-                    if let Err(err) = res {
+                    }
+                    Err(err) => {
+                        ui.snapshot.update(|s| {
+                            s.cards.retain(|c| c.id != card_id_cb);
+                        });
                         ui.notify_error(format!("Failed to create Card: {err}"));
                     }
                 });
@@ -1918,11 +1946,12 @@ pub(crate) fn create_card_sheet_body(
 
 pub(crate) fn project_picker_sheet_body(ui: Ui, state: MobileState) -> impl IntoElement {
     let query = signal(String::new());
+    let debounced_query = debounced_search_signal(query, 120);
 
     let grouped = computed(move || {
         let hosts = mobile_hosts(ui);
         let active_pid = ui.project.get();
-        let needle = query.get().trim().to_lowercase();
+        let needle = debounced_query.get().trim().to_lowercase();
         ui.snapshot.with(|s| {
             let count_active = |pid: &str| {
                 s.cards

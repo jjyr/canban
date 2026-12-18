@@ -28,6 +28,16 @@ pub fn reader(body: impl Fn() -> String + 'static) -> TextViewElement {
         .min_w(px(0.))
 }
 
+/// Read-only Markdown rendered from a pre-parsed [`nsh_base::text_view::Document`].
+pub fn reader_doc(doc: nsh_base::text_view::Document) -> TextViewElement {
+    nsh_base::text_view()
+        .document(move || Some(doc.clone()))
+        .selectable(true)
+        .text_size(px(13.))
+        .text_color(TEXT)
+        .min_w(px(0.))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum MarkdownSegment {
     Prose(String),

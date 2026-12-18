@@ -1,8 +1,10 @@
 //! Drafts and scroll positions outlive individual route/component owners.
+#[cfg(not(target_arch = "wasm32"))]
 mod list;
 pub mod persistence;
 use crate::presenter::*;
 use canban_types::Card;
+#[cfg(not(target_arch = "wasm32"))]
 pub use list::screen;
 use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -35,6 +37,7 @@ pub struct Draft {
     pub recipients: Vec<String>,
     #[serde(default)]
     pub suppressed_recipients: Vec<String>,
+    #[cfg(not(target_arch = "wasm32"))]
     #[serde(skip)]
     pub uploads: Vec<crate::card::attachments::Upload>,
     pub base_title: String,
@@ -153,6 +156,7 @@ pub fn save(ui: Ui, key: String, draft: Signal<Draft>, method: &'static str, par
                 value.error.clear();
                 if !value.dirty() && method == "card.update" {
                     value.editing = false;
+                    #[cfg(not(target_arch = "wasm32"))]
                     value.uploads.retain(|a| a.is_comment());
                 }
             }
@@ -208,10 +212,11 @@ pub fn capture_scroll(ui: Ui, key: String, e: &ScrollEvent) {
 }
 pub fn save_card(ui: Ui, id: String, draft: Signal<Draft>) {
     let value = draft.get_untracked();
-    if ui.is_entity_pending_untracked(&id)
-        || value.title.trim().is_empty()
-        || crate::card::attachments::busy(draft, false)
-    {
+    #[cfg(not(target_arch = "wasm32"))]
+    let uploads_busy = crate::card::attachments::busy(draft, false);
+    #[cfg(target_arch = "wasm32")]
+    let uploads_busy = false;
+    if ui.is_entity_pending_untracked(&id) || value.title.trim().is_empty() || uploads_busy {
         return;
     }
     save(

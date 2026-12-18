@@ -13,7 +13,7 @@ use crate::{
 };
 use canban_ui_kit::{tokens::*, *};
 use nsh_core::{platform::Lifecycle, prelude::*};
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 use tokio::sync::mpsc::unbounded_channel;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,8 +79,127 @@ pub fn CanbanWeb() -> impl IntoElement {
         });
     };
 
+    let collect_persistable_card_drafts = move || -> BTreeMap<String, serde_json::Value> {
+        ui.drafts.with(|all| {
+            all.iter()
+                .filter(|(k, d)| {
+                    (k.starts_with("card:") || k.starts_with("new-card:")) && d.has_content(k)
+                })
+                .filter_map(|(k, d)| serde_json::to_value(d).ok().map(|v| (k.clone(), v)))
+                .collect()
+        })
+    };
+
+    let hydrate_cached_drafts_and_runtimes = move || {
+        let (chat_drafts, card_drafts) = backend_web::hydrated_drafts();
+        let (primary_val, owner_host, by_host_vals) = backend_web::hydrated_acp_runtimes();
+        batch(move || {
+            if !chat_drafts.is_empty() {
+                let selected_tid = ui.chats.selected_thread.get_untracked();
+                let mut restored_selected_draft: Option<String> = None;
+                let mut chat_changed = false;
+                let mut current_map = ui.chats.drafts_by_thread.get_untracked();
+                for (tid, text) in chat_drafts {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    // Merge-safe: never clobber text the user already started typing on frame 0.
+                    let existing_non_empty = current_map.get(&tid).is_some_and(|s| !s.is_empty());
+                    if !existing_non_empty {
+                        if tid == selected_tid && ui.chats.draft.get_untracked().is_empty() {
+                            restored_selected_draft = Some(text.clone());
+                        }
+                        current_map.insert(tid, text);
+                        chat_changed = true;
+                    }
+                }
+                if chat_changed {
+                    let _ = ui.chats.drafts_by_thread.try_set(current_map);
+                }
+                if let Some(text) = restored_selected_draft
+                    && ui.chats.draft.get_untracked().is_empty()
+                {
+                    let _ = ui.chats.draft.try_set(text);
+                }
+            }
+
+            if !card_drafts.is_empty() {
+                let mut card_changed = false;
+                let _ = ui.drafts.try_with(|all| {
+                    for (key, val) in card_drafts {
+                        let Ok(draft) = serde_json::from_value::<crate::drafts::Draft>(val) else {
+                            continue;
+                        };
+                        if !draft.has_content(&key) {
+                            continue;
+                        }
+                        let existing_has_content =
+                            all.get(&key).is_some_and(|cur| cur.has_content(&key));
+                        if !existing_has_content {
+                            all.insert(key, draft);
+                            card_changed = true;
+                        }
+                    }
+                });
+                if card_changed && let Some(n) = ui.draft_epoch.try_get() {
+                    let _ = ui.draft_epoch.try_set(n.wrapping_add(1));
+                }
+            }
+
+            if !by_host_vals.is_empty() {
+                let mut by_host_changed = false;
+                let mut cur_by_host = ui.chats.acp_runtimes_by_host.get_untracked();
+                for (host, val) in by_host_vals {
+                    let Ok(mut parsed) =
+                        serde_json::from_value::<crate::chats::state::AcpRuntimesState>(val)
+                    else {
+                        continue;
+                    };
+                    if !parsed.loaded || parsed.runtimes.is_empty() {
+                        continue;
+                    }
+                    parsed.loading = false;
+                    parsed.error.clear();
+                    // Merge-safe: never clobber live loaded runtimes.
+                    let already_live = cur_by_host
+                        .get(&host)
+                        .is_some_and(|cur| cur.loaded && cur.error.is_empty());
+                    if !already_live {
+                        cur_by_host.insert(host, parsed);
+                        by_host_changed = true;
+                    }
+                }
+                if by_host_changed {
+                    let _ = ui.chats.acp_runtimes_by_host.try_set(cur_by_host);
+                }
+            }
+
+            if let Some(val) = primary_val
+                && let Ok(mut parsed) =
+                    serde_json::from_value::<crate::chats::state::AcpRuntimesState>(val)
+                && parsed.loaded
+                && !parsed.runtimes.is_empty()
+            {
+                parsed.loading = false;
+                parsed.error.clear();
+                let already_live = ui
+                    .chats
+                    .acp_runtimes
+                    .with_untracked(|cur| cur.loaded && cur.error.is_empty());
+                if !already_live {
+                    if ui.chats.acp_runtimes_owner_host.get_untracked().is_none()
+                        && owner_host.is_some()
+                    {
+                        let _ = ui.chats.acp_runtimes_owner_host.try_set(owner_host);
+                    }
+                    let _ = ui.chats.acp_runtimes.try_set(parsed);
+                }
+            }
+        });
+    };
+
     // Hydrate already-mounted Chat/Card/Diff views immediately when async IndexedDB / storage
-    // finishes loading `read_cache` or `last_server_snapshot`.
+    // finishes loading `read_cache`, `last_server_snapshot`, drafts, or `acp_runtimes`.
     let last_cache_hydrated_epoch = stored(untracked(backend_web::cache_hydrated_epoch));
     effect(move || {
         let cur = backend_web::cache_hydrated_epoch();
@@ -95,12 +214,58 @@ pub fn CanbanWeb() -> impl IntoElement {
         {
             hydrate_cached_snapshot(snap);
         }
+        hydrate_cached_drafts_and_runtimes();
         ui.chats.epoch.update(|v| *v = v.wrapping_add(1));
         ui.review_request.update(|v| *v = v.wrapping_add(1));
         let open_card = ui.card.get_untracked();
         if !open_card.is_empty() {
             ui.ensure_card_timeline(open_card);
         }
+    });
+
+    // Debounced (300ms) session-scoped persistence for chat & card drafts.
+    effect(move || {
+        let raw_chat = ui.chats.drafts_by_thread.get();
+        let _draft_epoch = ui.draft_epoch.get();
+        if phase.get() != AuthPhase::Authenticated {
+            return;
+        }
+        let chat_drafts: BTreeMap<String, String> = raw_chat
+            .into_iter()
+            .filter(|(k, v)| !k.trim().is_empty() && !v.is_empty())
+            .collect();
+        let card_drafts = collect_persistable_card_drafts();
+        backend_web::schedule_drafts_persist(chat_drafts, card_drafts);
+    });
+
+    // Debounced (300ms) session-scoped persistence for loaded ACP runtimes metadata.
+    effect(move || {
+        let primary = ui.chats.acp_runtimes.get();
+        let owner_host = ui.chats.acp_runtimes_owner_host.get();
+        let by_host = ui.chats.acp_runtimes_by_host.get();
+        if phase.get() != AuthPhase::Authenticated {
+            return;
+        }
+        let primary_val =
+            if primary.loaded && primary.error.is_empty() && !primary.runtimes.is_empty() {
+                serde_json::to_value(&primary).ok()
+            } else {
+                None
+            };
+        let mut by_host_vals = BTreeMap::new();
+        for (host, rt) in &by_host {
+            if rt.loaded
+                && rt.error.is_empty()
+                && !rt.runtimes.is_empty()
+                && let Ok(val) = serde_json::to_value(rt)
+            {
+                by_host_vals.insert(host.clone(), val);
+            }
+        }
+        if primary_val.is_none() && by_host_vals.is_empty() {
+            return;
+        }
+        backend_web::schedule_acp_runtimes_persist(primary_val, owner_host, by_host_vals);
     });
 
     // Pre-load device-local web preferences immediately on mount so even the Pairing
@@ -119,6 +284,18 @@ pub fn CanbanWeb() -> impl IntoElement {
         let _ = ui.snapshot_ready.try_set(false);
         ui.pending_remote_project.replace(None);
         let _ = state.board_stage.try_set(String::new());
+        let _ = ui.chats.draft.try_set(String::new());
+        let _ = ui.chats.drafts_by_thread.try_set(BTreeMap::new());
+        let _ = ui.drafts.try_with(|all| all.clear());
+        if let Some(n) = ui.draft_epoch.try_get() {
+            let _ = ui.draft_epoch.try_set(n.wrapping_add(1));
+        }
+        let _ = ui
+            .chats
+            .acp_runtimes
+            .try_set(crate::chats::state::AcpRuntimesState::default());
+        let _ = ui.chats.acp_runtimes_owner_host.try_set(None);
+        let _ = ui.chats.acp_runtimes_by_host.try_set(BTreeMap::new());
     });
 
     // Live ServiceWorker push notification deep-link navigation (`canban:navigate`).
@@ -203,6 +380,16 @@ pub fn CanbanWeb() -> impl IntoElement {
             // once connectivity is live rather than firing a doomed immediate HTTP refresh.
             backend_web::on_foreground();
         } else if !active && was == Lifecycle::Active {
+            let chat_drafts: BTreeMap<String, String> = ui
+                .chats
+                .drafts_by_thread
+                .get_untracked()
+                .into_iter()
+                .filter(|(k, v)| !k.trim().is_empty() && !v.is_empty())
+                .collect();
+            let card_drafts = collect_persistable_card_drafts();
+            backend_web::schedule_drafts_persist(chat_drafts, card_drafts);
+            backend_web::flush_drafts_persist_now();
             backend_web::send_presence(false);
         }
     });
@@ -249,6 +436,7 @@ pub fn CanbanWeb() -> impl IntoElement {
             if let Some(snap) = cached_snapshot {
                 hydrate_cached_snapshot(snap);
             }
+            hydrate_cached_drafts_and_runtimes();
             enter_authenticated();
 
             let mut machine = StartupAuthMachine::new(backend_web::now_ms());

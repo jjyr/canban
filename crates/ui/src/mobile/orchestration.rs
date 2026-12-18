@@ -156,46 +156,87 @@ fn render_mobile_inline_approval(
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     });
-    let aid_approve = action_id.clone();
-    let aid_reject = action_id.clone();
-    let aid_busy = action_id;
-    let pa_approve = pending_action.clone();
-    let pa_reject = pending_action;
+    let had_snapshot_action = pending_action.is_some();
+    let locally_resolved = signal(false);
+    let aid_open = action_id.clone();
+    let is_open = computed(move || {
+        let snap_open = ui.snapshot.with(|s| {
+            s.pending_actions
+                .iter()
+                .find(|a| a.id == aid_open)
+                .map(|a| a.status.is_open())
+        });
+        match snap_open {
+            Some(open) => open,
+            None => !had_snapshot_action && !locally_resolved.get(),
+        }
+    });
+    let aid_busy = action_id.clone();
     let busy = computed(move || ui.chats.resolving_actions.with(|s| s.contains(&aid_busy)));
 
-    let mut block = view()
-        .w_full()
-        .min_w(px(0.))
-        .pt_1()
-        .gap_1p5()
-        .child(hairline_divider())
-        .child(
-            text(title)
-                .text_size(px(13.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(TEXT),
-        );
-    if let Some(b) = body {
-        block = block.child(mobile_footnote(truncate_inline(&b, 140)));
-    }
-    block.child(
-        view()
-            .flex_row()
-            .items_center()
-            .gap_2()
+    view().w_full().min_w(px(0.)).child(dynamic(move || {
+        if !is_open.get() {
+            return view()
+                .w_full()
+                .min_w(px(0.))
+                .pt_1()
+                .gap_1p5()
+                .child(hairline_divider())
+                .child(status("Resolved", Tone::Success))
+                .into_element();
+        }
+        let aid_approve = action_id.clone();
+        let aid_reject = action_id.clone();
+        let pa_approve = pending_action.clone();
+        let pa_reject = pending_action.clone();
+        let mut block = view()
+            .w_full()
+            .min_w(px(0.))
+            .pt_1()
+            .gap_1p5()
+            .child(hairline_divider())
             .child(
-                mobile_inline_button("Approve", Variant::Primary, move |_| {
-                    resolve_mobile_pending_action(ui, pa_approve.as_ref(), &aid_approve, true);
-                })
-                .disabled(move || busy.get()),
+                text(title.clone())
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(TEXT),
+            );
+        if let Some(ref b) = body {
+            block = block.child(mobile_footnote(truncate_inline(b, 140)));
+        }
+        block
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        mobile_inline_button("Approve", Variant::Primary, move |_| {
+                            locally_resolved.set(true);
+                            resolve_mobile_pending_action(
+                                ui,
+                                pa_approve.as_ref(),
+                                &aid_approve,
+                                true,
+                            );
+                        })
+                        .disabled(move || busy.get()),
+                    )
+                    .child(
+                        mobile_inline_button("Reject", Variant::Secondary, move |_| {
+                            locally_resolved.set(true);
+                            resolve_mobile_pending_action(
+                                ui,
+                                pa_reject.as_ref(),
+                                &aid_reject,
+                                false,
+                            );
+                        })
+                        .disabled(move || busy.get()),
+                    ),
             )
-            .child(
-                mobile_inline_button("Reject", Variant::Secondary, move |_| {
-                    resolve_mobile_pending_action(ui, pa_reject.as_ref(), &aid_reject, false);
-                })
-                .disabled(move || busy.get()),
-            ),
-    )
+            .into_element()
+    }))
 }
 
 // ---------------------------------------------------------------------------

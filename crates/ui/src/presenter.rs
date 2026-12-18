@@ -1029,6 +1029,15 @@ impl Ui {
         }));
     }
 
+    /// Generate a client-side entity ID using the injected deterministic [`IdGen`] when a
+    /// window-scoped RPC dispatcher is installed (DST), falling back to [`canban_types::id`].
+    pub fn next_id(self) -> String {
+        self.rpc_dispatcher
+            .try_with(|slot| slot.as_ref().map(|w| w.ids.next_id()))
+            .flatten()
+            .unwrap_or_else(canban_types::id)
+    }
+
     /// Install a `Ui`-scoped [`crate::backend::UiBackend`] (for per-seed DST isolation
     /// without touching the process-global `BACKEND` singleton).
     pub fn set_backend(self, backend: Arc<dyn crate::backend::UiBackend>) {

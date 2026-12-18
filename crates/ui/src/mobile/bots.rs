@@ -2321,14 +2321,6 @@ pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElem
             return;
         }
         let target_host_id = target_host.get_untracked().trim().to_owned();
-        let hosts = ui.hosts.get_untracked();
-        let host_offline = ui.snapshot.with_untracked(|s| {
-            !target_host_id.is_empty() && chat_state::is_host_offline(s, &hosts, &target_host_id)
-        });
-        if host_offline {
-            error.set("Selected machine is offline".to_owned());
-            return;
-        }
         saving.set(true);
         error.set(String::new());
 
@@ -2429,6 +2421,9 @@ pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElem
                 return view().into_element();
             }
             let cur_host = target_host.get();
+            let cur_offline = hosts
+                .iter()
+                .any(|(hid, _, offline)| hid == &cur_host && *offline);
             let mut chips = view()
                 .w_full()
                 .min_w(px(0.))
@@ -2473,11 +2468,8 @@ pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElem
                             } else {
                                 TEXT
                             }),
-                    );
-                if offline {
-                    chip = chip.opacity(0.55);
-                } else {
-                    chip = chip.on_press(move |_: &()| {
+                    )
+                    .on_press(move |_: &()| {
                         trigger_haptic(Haptic::Selection);
                         if target_host.get_untracked() != hid_click {
                             agent_dirty.set(false);
@@ -2499,6 +2491,8 @@ pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElem
                             );
                         }
                     });
+                if offline {
+                    chip = chip.opacity(0.72);
                 }
                 chips = chips.child(chip);
             }
@@ -2506,7 +2500,16 @@ pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElem
                 .w_full()
                 .min_w(px(0.))
                 .gap_1p5()
-                .child(form_label("Machine"))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(form_label("Machine"))
+                        .children(cur_offline.then(|| status("Offline", Tone::Attention))),
+                )
                 .child(chips)
                 .into_element()
         }))
@@ -2790,9 +2793,7 @@ pub(crate) fn bot_settings_sheet_body(
             .map(|b| permission_tier_from_policy(&b.permission_policy))
             .unwrap_or(2),
     );
-    let saving = signal(false);
     let deleting = signal(false);
-    let busy_ids: Signal<BTreeSet<String>> = signal(BTreeSet::new());
     let error = signal(String::new());
 
     // Retry loading ACP runtimes when the owning host reconnects, and reconcile inherited
@@ -2894,15 +2895,11 @@ pub(crate) fn bot_settings_sheet_body(
     let bid_save = resolved_bot_id.clone();
     let bot_host_save = bot_host.clone();
     let on_save = move |_: &()| {
-        if saving.get_untracked() {
-            return;
-        }
         let trimmed_name = name.get_untracked().trim().to_owned();
         if trimmed_name.is_empty() {
             error.set("Bot name is required".to_owned());
             return;
         }
-        saving.set(true);
         error.set(String::new());
         let policy = permission_policy_for_tier(perm_tier.get_untracked());
         let agent = acp_agent.get_untracked().trim().to_owned();
@@ -2968,7 +2965,6 @@ pub(crate) fn bot_settings_sheet_body(
                 orchestrator: Some(orch_val),
             },
         );
-        let _ = saving.try_set(false);
         state.close_sheet();
         ui.spawn(async move {
             let route_host = (!target_host.is_empty()).then_some(target_host.as_str());
@@ -3284,9 +3280,6 @@ pub(crate) fn bot_settings_sheet_body(
                                     if ui.is_entity_pending_untracked(&bid) {
                                         return;
                                     }
-                                    busy_ids.update(|s| {
-                                        s.insert(bid.clone());
-                                    });
                                     let op_id = ui.begin_in_flight(
                                         bid.clone(),
                                         InFlightMutationKind::ChannelBindingDelete,
@@ -3310,10 +3303,6 @@ pub(crate) fn bot_settings_sheet_body(
                                                 route_host,
                                             )
                                             .await;
-                                        if let Some(mut s) = busy_ids.try_get() {
-                                            s.remove(&bid);
-                                            let _ = busy_ids.try_set(s);
-                                        }
                                         match res {
                                             Ok(val) => {
                                                 ui.record_committed_write(
@@ -3341,7 +3330,7 @@ pub(crate) fn bot_settings_sheet_body(
                                 .min_h(px(44.))
                                 .min_w(px(44.))
                                 .flex_shrink_0()
-                                .disabled(move || busy_ids.with(|s| s.contains(&binding_id_busy))),
+                                .disabled(move || ui.is_entity_pending(&binding_id_busy)),
                             );
                         col = col.child(row);
                         if idx + 1 < total {
@@ -3420,9 +3409,6 @@ pub(crate) fn bot_settings_sheet_body(
                                     if ui.is_entity_pending_untracked(&id) {
                                         return;
                                     }
-                                    busy_ids.update(|s| {
-                                        s.insert(id.clone());
-                                    });
                                     let op_id = ui.begin_in_flight(
                                         id.clone(),
                                         InFlightMutationKind::PairingResolve { approved: true },
@@ -3446,10 +3432,6 @@ pub(crate) fn bot_settings_sheet_body(
                                                 route_host,
                                             )
                                             .await;
-                                        if let Some(mut s) = busy_ids.try_get() {
-                                            s.remove(&id);
-                                            let _ = busy_ids.try_set(s);
-                                        }
                                         match res {
                                             Ok(val) => {
                                                 ui.record_committed_write(
@@ -3477,7 +3459,7 @@ pub(crate) fn bot_settings_sheet_body(
                                 .min_h(px(44.))
                                 .min_w(px(44.))
                                 .flex_1()
-                                .disabled(move || busy_ids.with(|s| s.contains(&pid_busy_a))),
+                                .disabled(move || ui.is_entity_pending(&pid_busy_a)),
                             )
                             .child(
                                 mobile_inline_button("Reject", Variant::Danger, move |_| {
@@ -3485,9 +3467,6 @@ pub(crate) fn bot_settings_sheet_body(
                                     if ui.is_entity_pending_untracked(&id) {
                                         return;
                                     }
-                                    busy_ids.update(|s| {
-                                        s.insert(id.clone());
-                                    });
                                     let op_id = ui.begin_in_flight(
                                         id.clone(),
                                         InFlightMutationKind::PairingResolve { approved: false },
@@ -3511,10 +3490,6 @@ pub(crate) fn bot_settings_sheet_body(
                                                 route_host,
                                             )
                                             .await;
-                                        if let Some(mut s) = busy_ids.try_get() {
-                                            s.remove(&id);
-                                            let _ = busy_ids.try_set(s);
-                                        }
                                         match res {
                                             Ok(val) => {
                                                 ui.record_committed_write(
@@ -3542,7 +3517,7 @@ pub(crate) fn bot_settings_sheet_body(
                                 .min_h(px(44.))
                                 .min_w(px(44.))
                                 .flex_1()
-                                .disabled(move || busy_ids.with(|s| s.contains(&pid_busy_r))),
+                                .disabled(move || ui.is_entity_pending(&pid_busy_r)),
                             ),
                     );
                 col = col.child(row);
@@ -3587,19 +3562,15 @@ pub(crate) fn bot_settings_sheet_body(
                     .min_h(px(44.))
                     .min_w(px(44.))
                     .flex_1()
-                    .disabled(move || deleting.get() || saving.get()),
+                    .disabled(move || deleting.get()),
                 );
             }
             footer.child(
-                mobile_inline_button(
-                    move || if saving.get() { "Saving…" } else { "Save" },
-                    Variant::Primary,
-                    save_cb,
-                )
-                .min_h(px(44.))
-                .min_w(px(44.))
-                .flex_1()
-                .disabled(move || saving.get() || deleting.get()),
+                mobile_inline_button("Save", Variant::Primary, save_cb)
+                    .min_h(px(44.))
+                    .min_w(px(44.))
+                    .flex_1()
+                    .disabled(move || deleting.get()),
             )
         }))
 }

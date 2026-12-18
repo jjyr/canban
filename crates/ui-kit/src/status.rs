@@ -311,8 +311,6 @@ pub fn loading_panel(
         .p_4()
         .gap_2p5()
         .bg(INSET)
-        .border_1()
-        .border_color(BORDER)
         .min_w(px(0.))
         .child(
             view()

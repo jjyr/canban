@@ -51,7 +51,8 @@ use canban_ui::{
     web_sync::{
         DEGRADED_EWMA_RTT_MS, DEGRADED_IN_FLIGHT_MS, MAX_ADAPTIVE_PING_TIMEOUT_MS,
         MAX_CONCURRENT_OUTBOX_IN_FLIGHT, MIN_ADAPTIVE_PING_TIMEOUT_MS, QuotaEvictionStep,
-        ReplayOutcome, WEB_SNAPSHOT_STORAGE_KEY, WS_SILENCE_PROBE_MS, WebSyncEngine,
+        ReplayOutcome, WEB_ACP_RUNTIMES_STORAGE_KEY, WEB_DRAFTS_STORAGE_KEY,
+        WEB_SNAPSHOT_STORAGE_KEY, WS_SILENCE_PROBE_MS, WebSyncEngine,
     },
 };
 use serde_json::{Value, json};
@@ -2072,6 +2073,13 @@ pub fn run(seed: u64) -> Result<u64> {
         // =====================================================================
         verify_web_sync_engine_round1_resilience(world, seed, &session_id)?;
 
+        // =====================================================================
+        // Test 9: Round 2 `WebSyncEngine` Session-Scoped Drafts & ACP Runtimes
+        //         Cold-Boot Reload Hydration + Strict Session Isolation/Wipe
+        // =====================================================================
+        verify_web_sync_drafts_and_acp_runtimes_session_isolation(world, seed, &session_id)?;
+
+        world.heal_and_quiesce(10_000)?;
         oracle.check_quiescent_invariants(world)?;
         Ok(finalize_digest(world))
     })
@@ -2702,6 +2710,217 @@ fn verify_web_sync_engine_round1_resilience(
     );
     world.hit("web_flaky.network_health_degraded_and_watchdog");
 
+    Ok(())
+}
+
+fn verify_web_sync_drafts_and_acp_runtimes_session_isolation(
+    world: &mut crate::world::SimWorld,
+    seed: u64,
+    session_id: &str,
+) -> Result<()> {
+    let mut eng1 = WebSyncEngine::new();
+    eng1.reset_for_session(Some(session_id.to_owned()));
+    ensure!(
+        eng1.drafts_storage_key() == WEB_DRAFTS_STORAGE_KEY
+            && eng1.acp_runtimes_storage_key() == WEB_ACP_RUNTIMES_STORAGE_KEY,
+        "Test 9 unexpected storage keys: drafts={} acp_runtimes={}",
+        eng1.drafts_storage_key(),
+        eng1.acp_runtimes_storage_key()
+    );
+    ensure!(
+        eng1.export_drafts_json().is_none() && eng1.export_acp_runtimes_json().is_none(),
+        "Test 9 empty engine must export None for drafts and acp_runtimes"
+    );
+
+    // Populate session-scoped chat & card drafts + primary/per-host ACP runtimes.
+    let mut chat_drafts = BTreeMap::new();
+    chat_drafts.insert(
+        MAIN_THREAD_ID.to_owned(),
+        format!("Unsent main chat draft across cold boot (seed={seed})"),
+    );
+    chat_drafts.insert(
+        format!("thread:conv-draft-{seed}"),
+        "Follow-up conversation draft".to_owned(),
+    );
+    let mut card_drafts = BTreeMap::new();
+    card_drafts.insert(
+        format!("new-card:{GLOBAL_PROJECT_ID}"),
+        json!({
+            "title": format!("Offline draft card {seed}"),
+            "body": "Persisted across browser reload",
+            "updated_at": world.now_ms(),
+        }),
+    );
+    card_drafts.insert(
+        format!("card:edit-{seed}"),
+        json!({
+            "title": "Edited card draft",
+            "updated_at": world.now_ms() + 5,
+        }),
+    );
+    ensure!(
+        eng1.set_drafts(chat_drafts.clone(), card_drafts.clone()),
+        "Test 9 initial set_drafts must report changed=true"
+    );
+    ensure!(
+        !eng1.set_drafts(chat_drafts.clone(), card_drafts.clone()),
+        "Test 9 identical set_drafts must be idempotent (changed=false)"
+    );
+
+    let local_runtimes = world.server_call("local-server", "acp.runtimes.list", json!({}))?;
+    let remote_runtimes = json!({
+        "default_acp_agent": "codex",
+        "runtimes": [{
+            "id": "codex",
+            "name": "Codex (remote)",
+            "installed": true,
+            "capabilities": { "models": ["gpt-5"] },
+        }],
+    });
+    let mut by_host = BTreeMap::new();
+    by_host.insert("local".to_owned(), local_runtimes.clone());
+    by_host.insert("devpc".to_owned(), remote_runtimes.clone());
+    ensure!(
+        eng1.set_acp_runtimes(
+            Some(local_runtimes.clone()),
+            Some("local".to_owned()),
+            by_host.clone(),
+        ),
+        "Test 9 initial set_acp_runtimes must report changed=true"
+    );
+    ensure!(
+        !eng1.set_acp_runtimes(
+            Some(local_runtimes.clone()),
+            Some("local".to_owned()),
+            by_host.clone(),
+        ),
+        "Test 9 identical set_acp_runtimes must be idempotent (changed=false)"
+    );
+
+    let drafts_json = eng1
+        .export_drafts_json()
+        .context("Test 9 export_drafts_json returned None")?;
+    let runtimes_json = eng1
+        .export_acp_runtimes_json()
+        .context("Test 9 export_acp_runtimes_json returned None")?;
+
+    // 1. Offline cold-boot reload hydration (matching session_id, zero network RPCs).
+    let mut cold = WebSyncEngine::new();
+    cold.reset_for_session(Some(session_id.to_owned()));
+    ensure!(
+        cold.import_drafts_json(&drafts_json),
+        "Test 9 cold-boot import_drafts_json failed for matching session_id"
+    );
+    ensure!(
+        cold.import_acp_runtimes_json(&runtimes_json),
+        "Test 9 cold-boot import_acp_runtimes_json failed for matching session_id"
+    );
+    ensure!(
+        cold.chat_drafts == chat_drafts && cold.card_drafts == card_drafts,
+        "Test 9 cold-boot hydrated drafts diverged from exported drafts"
+    );
+    ensure!(
+        cold.acp_runtimes_primary.as_ref() == Some(&local_runtimes)
+            && cold.acp_runtimes_owner_host.as_deref() == Some("local")
+            && cold.acp_runtimes_by_host == by_host,
+        "Test 9 cold-boot hydrated acp_runtimes diverged from exported metadata"
+    );
+
+    // 2. Merge-safety: pre-existing live in-memory drafts/runtimes are preserved when older
+    //    persisted blobs arrive asynchronously after cold boot.
+    let mut live_merge = WebSyncEngine::new();
+    live_merge.reset_for_session(Some(session_id.to_owned()));
+    let newer_main_draft = format!("Newer live typed draft (seed={seed})");
+    let mut live_chat = BTreeMap::new();
+    live_chat.insert(MAIN_THREAD_ID.to_owned(), newer_main_draft.clone());
+    live_merge.set_drafts(live_chat, BTreeMap::new());
+    let newer_primary = json!({ "default_acp_agent": "claude", "runtimes": [] });
+    let mut live_hosts = BTreeMap::new();
+    live_hosts.insert("devpc".to_owned(), newer_primary.clone());
+    live_merge.set_acp_runtimes(
+        Some(newer_primary.clone()),
+        Some("devpc".to_owned()),
+        live_hosts,
+    );
+    ensure!(
+        live_merge.import_drafts_json(&drafts_json)
+            && live_merge.import_acp_runtimes_json(&runtimes_json),
+        "Test 9 merge import failed on matching session_id"
+    );
+    ensure!(
+        live_merge
+            .chat_drafts
+            .get(MAIN_THREAD_ID)
+            .map(String::as_str)
+            == Some(newer_main_draft.as_str())
+            && live_merge
+                .chat_drafts
+                .contains_key(&format!("thread:conv-draft-{seed}"))
+            && live_merge.card_drafts == card_drafts,
+        "Test 9 import_drafts_json must preserve live in-memory drafts while hydrating missing keys"
+    );
+    ensure!(
+        live_merge.acp_runtimes_primary.as_ref() == Some(&newer_primary)
+            && live_merge.acp_runtimes_owner_host.as_deref() == Some("devpc")
+            && live_merge.acp_runtimes_by_host.get("devpc") == Some(&newer_primary)
+            && live_merge.acp_runtimes_by_host.get("local") == Some(&local_runtimes),
+        "Test 9 import_acp_runtimes_json must preserve live runtimes while hydrating missing hosts"
+    );
+
+    // 3. Strict rejection on mismatched session_id, unauthenticated (None) session, wrong version,
+    //    and corrupt JSON.
+    let mut wrong_sess = WebSyncEngine::new();
+    wrong_sess.reset_for_session(Some(format!("mismatched-session-{seed}")));
+    ensure!(
+        !wrong_sess.import_drafts_json(&drafts_json)
+            && !wrong_sess.import_acp_runtimes_json(&runtimes_json)
+            && wrong_sess.chat_drafts.is_empty()
+            && wrong_sess.card_drafts.is_empty()
+            && wrong_sess.acp_runtimes_primary.is_none()
+            && wrong_sess.acp_runtimes_by_host.is_empty(),
+        "Test 9 mismatched session_id MUST reject both drafts and acp_runtimes without mutating state"
+    );
+
+    let mut no_sess = WebSyncEngine::new();
+    no_sess.reset_for_session(None);
+    ensure!(
+        !no_sess.import_drafts_json(&drafts_json)
+            && !no_sess.import_acp_runtimes_json(&runtimes_json),
+        "Test 9 None session MUST reject session-scoped drafts and acp_runtimes"
+    );
+
+    let mut bad_ver_drafts: Value = serde_json::from_str(&drafts_json)?;
+    bad_ver_drafts["version"] = json!(999);
+    let mut bad_ver_rt: Value = serde_json::from_str(&runtimes_json)?;
+    bad_ver_rt["version"] = json!(999);
+    let mut ver_check = WebSyncEngine::new();
+    ver_check.reset_for_session(Some(session_id.to_owned()));
+    ensure!(
+        !ver_check.import_drafts_json(&bad_ver_drafts.to_string())
+            && !ver_check.import_acp_runtimes_json(&bad_ver_rt.to_string())
+            && !ver_check.import_drafts_json("{corrupt")
+            && !ver_check.import_acp_runtimes_json("{corrupt"),
+        "Test 9 wrong version or corrupt JSON MUST be rejected cleanly"
+    );
+
+    // 4. Strict wipe on `reset_for_session` (session switch / sign-out / 401/4401).
+    cold.reset_for_session(Some(format!("rotated-session-{seed}")));
+    ensure!(
+        cold.chat_drafts.is_empty()
+            && cold.card_drafts.is_empty()
+            && cold.acp_runtimes_primary.is_none()
+            && cold.acp_runtimes_owner_host.is_none()
+            && cold.acp_runtimes_by_host.is_empty()
+            && cold.export_drafts_json().is_none()
+            && cold.export_acp_runtimes_json().is_none(),
+        "Test 9 reset_for_session MUST wipe all cached drafts and acp_runtimes"
+    );
+    ensure!(
+        !cold.import_drafts_json(&drafts_json) && !cold.import_acp_runtimes_json(&runtimes_json),
+        "Test 9 post-reset engine MUST reject previous session's persisted blobs"
+    );
+
+    world.hit("web_flaky.drafts_and_acp_runtimes_session_isolation");
     Ok(())
 }
 

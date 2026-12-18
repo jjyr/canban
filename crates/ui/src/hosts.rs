@@ -2,11 +2,17 @@
 //! `Settings -> Hosts` management surface, `+ New Project` host selector, and offline banner.
 use crate::presenter::*;
 use canban_types::*;
-use canban_ui_kit::{tokens::*, *};
-use nsh_core::{element::ImageSrc, keymap::When, prelude::*};
+#[cfg(not(target_arch = "wasm32"))]
+use canban_ui_kit::tokens::*;
+use canban_ui_kit::*;
+use nsh_core::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
+use nsh_core::{element::ImageSrc, keymap::When};
+#[cfg(not(target_arch = "wasm32"))]
 use serde_json::json;
 use std::time::Duration;
 
+#[cfg(not(target_arch = "wasm32"))]
 fn sanitize_host_id(raw: &str) -> String {
     let mut slug: String = raw
         .trim()
@@ -41,6 +47,7 @@ pub(crate) fn sync_chip_spec(mark: SyncMark) -> (&'static str, Tone) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn format_sync_counts(pending: usize, conflicts: usize) -> String {
     match (pending, conflicts) {
         (0, 0) => String::new(),
@@ -55,6 +62,7 @@ fn format_sync_counts(pending: usize, conflicts: usize) -> String {
 
 /// Effective list of `HostSummary` rows (`This Mac` first, followed by saved remote hosts),
 /// supporting both live `HostRegistry` sessions and deterministic Gallery fixtures.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn effective_hosts(ui: Ui) -> Vec<HostSummary> {
     let direct = ui.hosts.get();
     if !direct.is_empty() {
@@ -115,19 +123,23 @@ pub fn host_name(ui: Ui, host_id: &str) -> String {
         .with(|s| s.host_display_name(host_id).to_owned())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn toggle_popover(ui: Ui) {
     crate::utilities::open(ui, "hosts");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn open_connect_modal(ui: Ui) {
     refresh_discovery(ui);
     crate::utilities::open(ui, "connect-host");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn open_sync_modal(ui: Ui) {
     crate::utilities::open(ui, "sync");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn close_overlays(ui: Ui) {
     let cur = ui.utility_popup.get_untracked();
     if cur == "hosts" || cur == "connect-host" || cur == "sync" {
@@ -136,6 +148,7 @@ pub fn close_overlays(ui: Ui) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn refresh_discovery(ui: Ui) {
     #[cfg(feature = "native-client")]
     {
@@ -199,6 +212,7 @@ pub fn reconnect_host(ui: Ui, host_id: Option<String>) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn infer_ssh_target_for_host(summary: &HostSummary) -> Option<String> {
     if let Some(t) = summary
         .ssh_target
@@ -222,6 +236,7 @@ fn infer_ssh_target_for_host(summary: &HostSummary) -> Option<String> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn mark_host_connection(ui: Ui, host_id: &str, next: HostConnectionState) {
     let cur_list = untracked(|| effective_hosts(ui));
     ui.apply_hosts(
@@ -242,6 +257,7 @@ fn mark_host_connection(ui: Ui, host_id: &str, next: HostConnectionState) {
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn update_host_daemon(ui: Ui, summary: HostSummary) {
     if summary.is_local || summary.is_updating() {
         return;
@@ -371,6 +387,7 @@ pub fn open_host_terminal(ui: Ui, host_id: String) {
 #[cfg(target_arch = "wasm32")]
 pub fn open_host_terminal(_ui: Ui, _host_id: String) {}
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn open_host_settings(ui: Ui, host_id: String, section: &'static str) {
     close_overlays(ui);
     ui.settings_host.set(host_id);
@@ -410,6 +427,7 @@ fn spawn_ssh_bootstrap_terminal(ui: Ui, ssh_target: &str, prefer_tailscale: bool
     ));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn status_tone(summary: &HostSummary) -> Tone {
     if summary.is_connected() {
         Tone::Success
@@ -499,6 +517,7 @@ pub(crate) fn live_offline_status_text(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn host_status_badge(summary: &HostSummary) -> View {
     let tone = status_tone(summary);
     let label = summary.connection.short_status();
@@ -509,6 +528,7 @@ pub(crate) fn host_status_badge(summary: &HostSummary) -> View {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn host_status_badge_live(ui: Ui, summary: &HostSummary) -> View {
     let tone = status_tone(summary);
     if summary.is_updating() {
@@ -529,6 +549,7 @@ pub(crate) fn host_status_badge_live(ui: Ui, summary: &HostSummary) -> View {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn dot_color_for_tone(tone: Tone) -> ThemeColor {
     match tone {
         Tone::Success => SUCCESS,
@@ -541,6 +562,7 @@ pub(crate) fn dot_color_for_tone(tone: Tone) -> ThemeColor {
 }
 
 /// Top-chrome status pill for connected hosts.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn trigger_pill(ui: Ui) -> impl IntoElement {
     let hosts_memo = computed(move || effective_hosts(ui));
     let pill_summary = computed(move || {
@@ -807,6 +829,7 @@ pub fn trigger_pill(ui: Ui) -> impl IntoElement {
         )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 struct PopoverHostRow {
     summary: HostSummary,
@@ -819,6 +842,7 @@ struct PopoverHostRow {
     needs_attn: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl PopoverHostRow {
     fn from_summary(summary: HostSummary) -> Self {
         let err_opt = summary.connection.error_detail().map(str::to_owned);
@@ -845,6 +869,7 @@ impl PopoverHostRow {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl PartialEq for PopoverHostRow {
     fn eq(&self, other: &Self) -> bool {
         self.summary.id == other.summary.id
@@ -868,6 +893,7 @@ impl PartialEq for PopoverHostRow {
 }
 
 /// Top-right anchored `Hosts` quick popover (`popup == "hosts"`).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn popover(ui: Ui) -> impl IntoElement {
     let rows_memo = computed(move || {
         effective_hosts(ui)
@@ -1292,6 +1318,7 @@ pub fn popover(ui: Ui) -> impl IntoElement {
 }
 
 /// `+ New Project` host selector (`This Mac` vs connected remote `canband` hosts).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn new_project_host_picker(
     ui: Ui,
     target_host: Signal<String>,
@@ -1378,6 +1405,7 @@ pub fn new_project_host_picker(
 }
 
 /// Calm read-only banner shown at the top of `Board` / `Card` when viewing an offline cached remote Project.
+#[cfg(not(target_arch = "wasm32"))]
 fn finish_host_registration(
     ui: Ui,
     saved: SavedHost,
@@ -1457,13 +1485,13 @@ fn finish_host_registration(
 }
 
 /// Modal wizard for discovering, bootstrapping, and pairing a remote `canband` (`popup == "connect-host"`).
-#[cfg(not(feature = "native-client"))]
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "native-client")))]
 pub fn connect_modal(_ui: Ui) -> impl IntoElement {
     view()
 }
 
 /// Modal wizard for discovering, bootstrapping, and pairing a remote `canband` (`popup == "connect-host"`).
-#[cfg(feature = "native-client")]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-client"))]
 pub fn connect_modal(ui: Ui) -> impl IntoElement {
     let caps = crate::backend::capabilities();
     let initial_tab = if caps.local_tailscale_discovery {
@@ -2307,6 +2335,7 @@ fn connect_uri_tab(
 }
 
 /// Sync queue & conflict resolution modal (`popup == "sync"`).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn sync_modal(ui: Ui) -> impl IntoElement {
     let refresh = signal(0u64);
     let items = signal(if ui.is_backend_connected() {
@@ -2788,6 +2817,7 @@ pub fn sync_modal(ui: Ui) -> impl IntoElement {
         )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn format_relative_age(ts_ms: u64) -> String {
     let delta_secs = canban_types::now().saturating_sub(ts_ms) / 1000;
     if delta_secs < 60 {
@@ -2801,6 +2831,7 @@ fn format_relative_age(ts_ms: u64) -> String {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn update_paired_devices(
     live: Signal<PairedDevicesPreview>,
     update: impl FnOnce(&mut PairedDevicesPreview),
@@ -2811,6 +2842,7 @@ fn update_paired_devices(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn run_device_rpc(
     ui: Ui,
     busy: Signal<bool>,
@@ -2838,6 +2870,7 @@ fn run_device_rpc(
 
 /// `Settings -> Hosts` section: manage connected `canband` machines (Rename, Enable/Disable, Reconnect, Remove)
 /// and per-device incoming pairing tokens on this daemon.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn settings_section_view(ui: Ui) -> impl IntoElement {
     let renaming_id = signal(Option::<String>::None);
     let rename_draft = signal(String::new());
@@ -3699,6 +3732,7 @@ pub fn settings_section_view(ui: Ui) -> impl IntoElement {
     }))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct WebPairCodeState {
     code: String,
@@ -3706,6 +3740,7 @@ struct WebPairCodeState {
     created_at_host_ms: u64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn format_web_pair_code(code: &str) -> String {
     let clean: String = code
         .chars()
@@ -3718,6 +3753,7 @@ fn format_web_pair_code(code: &str) -> String {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn format_expiry_countdown(expires_at: u64, now_ms: u64) -> String {
     if expires_at <= now_ms {
         return "Expired".to_owned();
@@ -3730,18 +3766,23 @@ fn format_expiry_countdown(expires_at: u64, now_ms: u64) -> String {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 const CF_SETUP_GUIDE_URL: &str =
     "https://github.com/jjyr/canban/blob/main/docs/cloudflare-tunnel.md";
+#[cfg(not(target_arch = "wasm32"))]
 const CF_INSTALL_URL: &str =
     "https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/";
+#[cfg(not(target_arch = "wasm32"))]
 const CF_DASHBOARD_URL: &str = "https://one.dash.cloudflare.com/";
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WebUrlSource {
     Cloudflare,
     Tailscale,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn open_external_url(ui: Ui, url: &'static str) {
     if !ui.has_external_url_opener() && !crate::backend::is_connected() {
         ui.notify(format!("Fixture: opens {url}"));
@@ -3750,6 +3791,7 @@ fn open_external_url(ui: Ui, url: &'static str) {
     ui.open_external_url_with_error(url.to_owned(), "Could not open link in browser");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn validate_cloudflare_public_url(raw: &str) -> Result<String, &'static str> {
     if raw.chars().any(char::is_control) {
         return Err("Public URL must not contain control characters");
@@ -3779,6 +3821,7 @@ fn validate_cloudflare_public_url(raw: &str) -> Result<String, &'static str> {
     Ok(format!("https://{}", authority.to_ascii_lowercase()))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn active_cf_url(status: &WebServerStatus) -> Option<&str> {
     status
         .cloudflare_tunnel
@@ -3792,6 +3835,7 @@ fn active_cf_url(status: &WebServerStatus) -> Option<&str> {
         .flatten()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn active_ts_url(status: &WebServerStatus) -> Option<&str> {
     status
         .tailscale_serve
@@ -3805,6 +3849,7 @@ fn active_ts_url(status: &WebServerStatus) -> Option<&str> {
         .flatten()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn web_pair_base_url(status: &WebServerStatus, preferred: WebUrlSource) -> String {
     let chosen = match (active_cf_url(status), active_ts_url(status)) {
         (Some(cf_url), Some(ts_url)) => match preferred {
@@ -3855,6 +3900,7 @@ fn qr_svg_markup(_data: &str) -> Option<String> {
     None
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn default_web_server_status() -> WebServerStatus {
     WebServerStatus {
         running: false,
@@ -3870,6 +3916,7 @@ fn default_web_server_status() -> WebServerStatus {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(not(target_arch = "wasm32"))]
 fn run_host_web_rpc(
     ui: Ui,
     host_id: String,
@@ -3904,6 +3951,7 @@ fn run_host_web_rpc(
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
     let selected_host = signal("local".to_owned());
     let request_epoch = signal(0_u64);

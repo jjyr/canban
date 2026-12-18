@@ -519,6 +519,7 @@ pub(crate) fn bind_channel_sheet_body(
     let selected_account_id = signal(initial_selected);
     let platform = signal(ChannelPlatform::Telegram);
     let creds = ChannelCredSignals::new();
+    cleanup(move || creds.scrub());
     let verifying = signal(false);
     let verified_handle: Signal<Option<String>> = signal(None);
     let verified_name: Signal<Option<String>> = signal(None);
@@ -679,8 +680,6 @@ pub(crate) fn bind_channel_sheet_body(
                 create_map.insert("host_id".to_owned(), json!(&target_host));
             }
 
-            // Scrub secret inputs immediately on submit.
-            creds.scrub();
             submitting.set(true);
             submit_error.set(String::new());
             ui.spawn(async move {
@@ -694,6 +693,7 @@ pub(crate) fn bind_channel_sheet_body(
                     .await;
                 match create_res {
                     Ok(val) => {
+                        creds.scrub();
                         ui.record_committed_write("channel.account.create", &val, &target_host);
                         let Some(account_id) = val["account"]["id"].as_str().map(str::to_owned)
                         else {
@@ -1160,6 +1160,10 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
     let editing_account_id: Signal<Option<String>> = signal(None);
     let edit_platform = signal(ChannelPlatform::Telegram);
     let edit_creds = ChannelCredSignals::new();
+    cleanup(move || {
+        add_creds.scrub();
+        edit_creds.scrub();
+    });
     let edit_busy = signal(false);
     let edit_error = signal(String::new());
 
@@ -1230,14 +1234,6 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             }
         };
         let target_host = add_host.get_untracked().trim().to_owned();
-        let hosts = ui.hosts.get_untracked();
-        let offline = ui.snapshot.with_untracked(|s| {
-            !target_host.is_empty() && crate::chats::state::is_host_offline(s, &hosts, &target_host)
-        });
-        if offline {
-            add_error.set("Selected machine is offline".to_owned());
-            return;
-        }
         let account_name = verified_handle
             .get_untracked()
             .map(|h| format!("@{}", h.trim_start_matches('@')))
@@ -1250,8 +1246,6 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             create_map.insert("host_id".to_owned(), json!(&target_host));
         }
 
-        // Scrub secret inputs immediately on submit.
-        add_creds.scrub();
         add_busy.set(true);
         add_error.set(String::new());
         ui.spawn(async move {
@@ -1266,6 +1260,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             let _ = add_busy.try_set(false);
             match res {
                 Ok(val) => {
+                    add_creds.scrub();
                     ui.record_committed_write("channel.account.create", &val, &target_host);
                     let _ = verified_handle.try_set(None);
                     let _ = verified_name.try_set(None);
@@ -1296,8 +1291,6 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                 return;
             }
         };
-        // Scrub secret inputs immediately on submit.
-        edit_creds.scrub();
         edit_busy.set(true);
         edit_error.set(String::new());
         let target_host = resolve_target_host(ui, Some(&aid));
@@ -1316,6 +1309,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             let _ = edit_busy.try_set(false);
             match res {
                 Ok(val) => {
+                    edit_creds.scrub();
                     ui.record_committed_write("channel.account.update", &val, &target_host);
                     let _ = editing_account_id.try_set(None);
                     crate::presenter::refresh(ui);
@@ -1394,6 +1388,9 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                         return view().into_element();
                                     }
                                     let cur = add_host.get();
+                                    let cur_offline = hosts
+                                        .iter()
+                                        .any(|(hid, _, offline)| hid == &cur && *offline);
                                     let mut chips = view()
                                         .w_full()
                                         .min_w(px(0.))
@@ -1438,15 +1435,14 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                     } else {
                                                         TEXT
                                                     }),
-                                            );
-                                        if offline {
-                                            chip = chip.opacity(0.55);
-                                        } else {
-                                            chip = chip.on_press(move |_: &()| {
+                                            )
+                                            .on_press(move |_: &()| {
                                                 trigger_haptic(Haptic::Selection);
                                                 add_host.set(hid_click.clone());
                                                 add_error.set(String::new());
                                             });
+                                        if offline {
+                                            chip = chip.opacity(0.72);
                                         }
                                         chips = chips.child(chip);
                                     }
@@ -1454,7 +1450,19 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                         .w_full()
                                         .min_w(px(0.))
                                         .gap_1p5()
-                                        .child(cred_label("Machine"))
+                                        .child(
+                                            view()
+                                                .w_full()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(cred_label("Machine"))
+                                                .children(
+                                                    cur_offline
+                                                        .then(|| status("Offline", Tone::Attention)),
+                                                ),
+                                        )
                                         .child(chips)
                                         .into_element()
                                 }))
@@ -1958,9 +1966,6 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                                         return;
                                                                     }
                                                                     action_error.set(String::new());
-                                                                    busy_ids.update(|s| {
-                                                                        s.insert(id_req.clone());
-                                                                    });
                                                                     let op_id = ui.begin_in_flight(
                                                                         id_req.clone(),
                                                                         InFlightMutationKind::ChannelAccountDelete,
@@ -1984,13 +1989,6 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                                                 route_host,
                                                                             )
                                                                             .await;
-                                                                        if let Some(mut s) =
-                                                                            busy_ids.try_get()
-                                                                        {
-                                                                            s.remove(&id_req);
-                                                                            let _ =
-                                                                                busy_ids.try_set(s);
-                                                                        }
                                                                         match res {
                                                                             Ok(val) => {
                                                                                 ui.record_committed_write(
@@ -2026,7 +2024,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                     .min_h(px(44.))
                                                     .min_w(px(44.))
                                                     .disabled(move || {
-                                                        busy_ids.with(|s| s.contains(&aid_busy_d))
+                                                        ui.is_entity_pending(&aid_busy_d)
                                                     }),
                                                 ),
                                         )
@@ -2120,9 +2118,6 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                                 return;
                                                             }
                                                             action_error.set(String::new());
-                                                            busy_ids.update(|s| {
-                                                                s.insert(id.clone());
-                                                            });
                                                             let op_id = ui.begin_in_flight(
                                                                 id.clone(),
                                                                 InFlightMutationKind::PairingResolve {
@@ -2150,12 +2145,6 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                                         route_host,
                                                                     )
                                                                     .await;
-                                                                if let Some(mut s) =
-                                                                    busy_ids.try_get()
-                                                                {
-                                                                    s.remove(&id);
-                                                                    let _ = busy_ids.try_set(s);
-                                                                }
                                                                 match res {
                                                                     Ok(val) => {
                                                                         ui.record_committed_write(
@@ -2190,7 +2179,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                     .min_w(px(44.))
                                                     .flex_1()
                                                     .disabled(move || {
-                                                        busy_ids.with(|s| s.contains(&pid_busy_a))
+                                                        ui.is_entity_pending(&pid_busy_a)
                                                     }),
                                                 )
                                                 .child(
@@ -2203,9 +2192,6 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                                 return;
                                                             }
                                                             action_error.set(String::new());
-                                                            busy_ids.update(|s| {
-                                                                s.insert(id.clone());
-                                                            });
                                                             let op_id = ui.begin_in_flight(
                                                                 id.clone(),
                                                                 InFlightMutationKind::PairingResolve {
@@ -2233,12 +2219,6 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                                         route_host,
                                                                     )
                                                                     .await;
-                                                                if let Some(mut s) =
-                                                                    busy_ids.try_get()
-                                                                {
-                                                                    s.remove(&id);
-                                                                    let _ = busy_ids.try_set(s);
-                                                                }
                                                                 match res {
                                                                     Ok(val) => {
                                                                         ui.record_committed_write(
@@ -2273,7 +2253,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                     .min_w(px(44.))
                                                     .flex_1()
                                                     .disabled(move || {
-                                                        busy_ids.with(|s| s.contains(&pid_busy_r))
+                                                        ui.is_entity_pending(&pid_busy_r)
                                                     }),
                                                 ),
                                         )

@@ -301,7 +301,6 @@ fn current_theme_name(ui: Ui) -> String {
 }
 
 pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
-    #[cfg(not(target_arch = "wasm32"))]
     effect(move || {
         let loaded = ui
             .chats
@@ -313,26 +312,8 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
     });
 
     #[cfg(target_arch = "wasm32")]
-    let hydrate_stage = signal(0_u8);
-    #[cfg(target_arch = "wasm32")]
-    let _hydrate_timers = stored(vec![
-        set_timeout(std::time::Duration::from_millis(16), move || {
-            let _ = hydrate_stage.try_set(1);
-        }),
-        set_timeout(std::time::Duration::from_millis(48), move || {
-            let _ = hydrate_stage.try_set(2);
-            let loaded = ui
-                .chats
-                .acp_runtimes
-                .with_untracked(|s| s.loaded || s.loading);
-            if !loaded {
-                crate::chats::state::refresh_acp_runtimes(ui);
-            }
-        }),
-    ]);
-    #[cfg(target_arch = "wasm32")]
     effect(move || {
-        if state.tab.get() == super::MobileTab::Settings && hydrate_stage.get() >= 2 {
+        if state.tab.get() == super::MobileTab::Settings {
             crate::backend_web::request_push_status();
         }
     });
@@ -1185,13 +1166,10 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         .w_full()
         .gap_6()
         .child(hosts_section)
-        .child(when(move || hydrate_stage.get() >= 1, acp_runtimes_section))
+        .child(acp_runtimes_section())
         .child(prefs_section)
         .child(sync_section)
-        .child(when(
-            move || hydrate_stage.get() >= 2,
-            notifications_and_account,
-        ));
+        .child(notifications_and_account());
 
     #[cfg(not(target_arch = "wasm32"))]
     let body = view()

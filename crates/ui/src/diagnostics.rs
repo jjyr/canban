@@ -1,11 +1,15 @@
 //! Dedicated `Settings -> Diagnostics` view inspecting connection transport, daemon & SQLite health,
 //! built-in PTY runtime, toolchain / Agent binaries, and live `server.log` / `updater.log` tails.
 use crate::presenter::*;
+#[cfg(not(target_arch = "wasm32"))]
 use canban_types::*;
+#[cfg(not(target_arch = "wasm32"))]
 use canban_ui_kit::{tokens::*, *};
+#[cfg(not(target_arch = "wasm32"))]
 use nsh_core::prelude::*;
 use serde_json::{Value, json};
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn format_bytes(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
@@ -16,6 +20,7 @@ pub(crate) fn format_bytes(bytes: u64) -> String {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn format_uptime(ms: u64) -> String {
     let secs = ms / 1000;
     let mins = secs / 60;
@@ -195,6 +200,7 @@ pub fn refresh_diagnostics(ui: Ui) {
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn mono_val(val: impl Into<String>) -> Text {
     label(val.into())
         .font_family(MONO_FONT)
@@ -202,6 +208,7 @@ fn mono_val(val: impl Into<String>) -> Text {
         .truncate()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn section_view(ui: Ui) -> impl IntoElement {
     let last_inspected = stored(ui.settings_host.get_untracked());
     effect(move || {

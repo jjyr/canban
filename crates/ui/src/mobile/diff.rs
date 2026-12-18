@@ -3,8 +3,8 @@
 use super::{
     MobileSheet, MobileState,
     chrome::{
-        MOBILE_CODE, effective_keyboard_height, is_mobile_os, mobile_button, mobile_footnote,
-        mobile_subhead, trigger_haptic,
+        MOBILE_CODE, effective_keyboard_height, is_mobile_os, is_web_offline, mobile_button,
+        mobile_footnote, mobile_subhead, trigger_haptic,
     },
 };
 use crate::{
@@ -102,18 +102,6 @@ fn render_diff_line(line: DiffLine, wrap: bool) -> AnyElement {
             code.flex_shrink_0().into_element()
         })
         .into_element()
-}
-
-fn is_web_offline() -> bool {
-    #[cfg(target_arch = "wasm32")]
-    {
-        crate::backend_web::ws_connection_state()
-            != crate::backend_web::WsConnectionState::Connected
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        false
-    }
 }
 
 pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl IntoElement {

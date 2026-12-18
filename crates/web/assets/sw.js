@@ -164,12 +164,14 @@ self.addEventListener("fetch", (event) => {
               event.waitUntil(revalidate);
               return cached;
             }
-            return fetch(req).then((resp) => {
-              if (resp && resp.status === 200) {
-                cache.put(req, resp.clone()).catch(() => {});
-              }
-              return resp;
-            });
+            return fetch(req)
+              .then((resp) => {
+                if (resp && resp.status === 200) {
+                  cache.put(req, resp.clone()).catch(() => {});
+                }
+                return resp;
+              })
+              .catch(() => new Response("Offline", { status: 503 }));
           })
       )
     );
