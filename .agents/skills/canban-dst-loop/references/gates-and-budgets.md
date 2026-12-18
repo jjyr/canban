@@ -4,17 +4,22 @@ Concrete commands, budgets, telemetry redlines, and file-ownership rules for `ca
 
 ---
 
-## 1. External State, Shared Build Cache & Upfront Build
+## 1. External State, Smart `TMPDIR`, Shared Build Cache & Checkpoint Continuity
 
-Keep all temporary artifacts and Cargo/DST build caches outside the repository so parallel `share` worktrees share compiled dependencies without polluting `git status`:
+Keep all temporary artifacts and Cargo/DST build caches outside the repository on a **non-tmpfs** filesystem with `>= 20 GiB` free space (prefer `/var/tmp` over `/tmp` tmpfs to avoid `os error 122` disk-quota exhaustion during parallel builds and WASM compilation):
 
 ```bash
-export TMP_ROOT="${TMPDIR:-/tmp}/canban-dst-loop"
-export CARGO_TARGET_DIR="${TMPDIR:-/tmp}/canban-dst-target"
+# Prefer /var/tmp if non-tmpfs and >= 20 GiB free; otherwise pick another non-tmpfs volume
+df -T -BG /var/tmp /tmp
+BASE_TMP="/var/tmp"
+export TMP_ROOT="${BASE_TMP}/canban-dst-loop"
+export CARGO_TARGET_DIR="${BASE_TMP}/canban-dst-target"
 export CANBAN_UPDATES_DISABLED=1
 export CANBAN_GH_BIN=/usr/bin/false
 mkdir -p "$TMP_ROOT" "$CARGO_TARGET_DIR"
 ```
+
+**Checkpoint Continuity (`$TMP_ROOT/round-<N>/checkpoint.md`)**: Initialize at Step 0 and update after every Step/Phase transition with `base_sha`, active track branches/worktrees, Phase 1 / Phase 1.5 Red-Team verdicts, Holdout `--master-seed`, and evaluator scores. On quota switch or mid-run interruption, resume directly from the latest recorded phase without re-running completed gates.
 
 > **Important `CARGO_TARGET_DIR` scoping**: Keep external `CARGO_TARGET_DIR` scoped strictly to Cargo/DST commands (`cargo build/check/tree`, `mise run check/lint/test`, `canban-sim`). Because `mise.toml` (`wasm-opt`/`brotli`) and `scripts/package.py` hardcode repo-local `target/...`, always prefix `env -u CARGO_TARGET_DIR` for `mise run build-web-wasm`, `mise run dev`, and `eval_desktop_ui.py --launch-dev`.
 
@@ -43,9 +48,17 @@ mise run check
 # Workspace format + Clippy (-D warnings, enforces no std::process::Command::new)
 mise run lint
 
-# Fast WASM compile gate (Mobile WebUI)
+# Fast Dual-Target WASM compile gate (Sync + Web App + UI web-client)
 RUSTFLAGS='--cfg getrandom_backend="custom"' \
-  cargo check -p canban-web-app --target wasm32-unknown-unknown --locked
+  cargo check -p canban-sync -p canban-web-app --target wasm32-unknown-unknown --locked
+RUSTFLAGS='--cfg getrandom_backend="custom"' \
+  cargo check -p canban-ui --no-default-features --features web-client --target wasm32-unknown-unknown --locked
+
+# WASM Clippy (-D warnings) — mandatory whenever crates/ui, crates/sync, or crates/web-app change
+RUSTFLAGS='--cfg getrandom_backend="custom"' \
+  cargo clippy -p canban-sync -p canban-web-app --target wasm32-unknown-unknown --locked -- -D warnings
+RUSTFLAGS='--cfg getrandom_backend="custom"' \
+  cargo clippy -p canban-ui --no-default-features --features web-client --target wasm32-unknown-unknown --locked -- -D warnings
 
 # WASM isolation check: canban-web-app MUST NOT link canban-bot-connector (must exit 0)
 ! cargo tree -p canban-web-app --target wasm32-unknown-unknown --locked | grep -q 'canban-bot-connector'
@@ -53,6 +66,8 @@ RUSTFLAGS='--cfg getrandom_backend="custom"' \
 # Retained UI presenter/projection tests (do NOT add new unit tests)
 mise run test -- -E 'package(canban-ui)'
 ```
+
+> **Pre-Existing Host-OS Lint Triage Rule**: Every crate touched by the round MUST pass `cargo clippy -p <crate> --all-targets --locked -- -D warnings` with zero warnings. If workspace-wide `mise run lint` fails solely on an untouched, host-OS-specific crate (e.g., Linux-only warnings in `crates/pty/src/local_pty.rs`), verify all touched crates explicitly with `-D warnings` and log the untouched host-OS lint to the `Pre-Existing Watchlist` rather than blocking the round or silently skipping touched crates.
 
 **Release WASM bundle build** (run **only** after Phase 1 `@red-team-impl` + `@red-team-dst` return `PASS` and Mobile/Web files changed):
 
@@ -104,6 +119,16 @@ Always pick a **fresh** `--master-seed` never used in prior rounds (e.g., `$(dat
     --trace-dir "$OUT/holdout-deep-traces" \
     --report-json "$OUT/holdout-deep.json"
   ```
+
+### Heavy-Seed (`> 10s` Wall-Clock) Double-Run Determinism Gate (Phase 2)
+
+Any scenario or chaos seed whose wall-clock runtime exceeds `10s` (where third-party wall-clock timers such as `yamux`-style 10s timeouts or `spawn_blocking` thread-pool jitter can surface) MUST be executed twice with identical arguments and verified for identical pass/fail + coverage telemetry:
+
+```bash
+"$SIM_BIN" run --scenario <heavy_scenario> --seed <SEED> --report-json "$OUT/det-run1.json"
+"$SIM_BIN" run --scenario <heavy_scenario> --seed <SEED> --report-json "$OUT/det-run2.json"
+# Confirm identical pass/fail outcomes and coverage hit counts across both runs
+```
 
 ### Scoped Fast Local Checks & Shrinker (Step 3 Worker Loop)
 
@@ -163,20 +188,46 @@ Every Phase 2 verification and `@evaluator` check enforces these concrete redlin
    - `coverage.never_gate_passed == true` and `coverage.never_violations == []` (e.g. `exec.blocked_command == 0`).
    - `coverage.vacuous_faults == []` (zero `armed > 0 && fired == 0` theater faults).
    - Non-zero `coverage.highlights` (`delivery_batch_entered`, `shell_executed`, `read_your_writes_checked`, `at_most_once_checked`, `committed_durability_checked`, `natural_quiesce_recovered`) on full/chaos runs; track `cold_top_10` across rounds.
-2. **ACP Payload Dedup**: `check_acp_payload_invariants` (`oracle.acp_payload_invariants_checked`) enforces wire payload deduplication and incremental warm-turn payloads across ACP lifecycles (`acp_lifecycle_recovery`, `workflow_bot_acp_execution`).
-3. **512 KiB `Snapshot` Ceiling**: `MAX_SIM_SNAPSHOT_JSON_BYTES = 512 * 1024` in `crates/sim/src/oracle.rs` — every live server `Snapshot` serialized JSON must stay `<= 512 KiB`; never embed unbounded timelines/histories in `app.state`.
-4. **`CommittedWrites` Quiescence Drain**: `shadow_ui_writes` (`canban_ui::presenter::CommittedWrites`) must preserve monotonic `Card.revision` across mid-RTT polls, reconcile cleanly to empty at quiescence, and match `SnapshotIndex::reuse_or_build` generation reuse parity.
-5. **Desktop LRU Memory Bounds** (`crates/ui/src/chats/state.rs`):
-   - `DESKTOP_CHAT_CACHE_MAX_THREADS = 24`
-   - `DESKTOP_CHAT_CACHE_MAX_MESSAGES_PER_THREAD = 300`
-   - `DESKTOP_CHAT_EXPANDED_UI_MAX_ENTRIES = 256`
-   - `evict_chat_thread_cache_lru` must keep cached thread maps and expanded UI maps strictly bounded.
-6. **Desktop Hover Stability**: `ui_hover_stability` must remain green (zero layout jitter or hover-state loss on Inbox, utility chips, and schedule controls during unrelated runtime updates).
-7. **3s–30s Virtual WAN RTT**: `InteractiveLatencyBudgetOracle` (`oracle.interactive_latency_budget_checked`) enforces 1-RTT non-blocking fast-path receipts under 3,000ms–30,000ms virtual `SimNet` RTT (`multihost_chat_fastpath`, `ui_perf_async`, `chaos`).
-8. **Multi-Platform Channels (Telegram, Discord, Slack, Feishu)**: `channel_telegram_lifecycle`, `channel_security_and_formatting`, and `channel_multiplatform_and_acp_mode` enforce pairing approve/reject, mention triggers, per-platform wire limits & `parse_mode` (Telegram `<= 4096` UTF-16 balanced HTML or plain fallback; Discord `<= 2000`, Slack `<= 3900`, Feishu `<= 3500` chars with `parse_mode == None`), zero secret leakage, and zero duplicate outbound non-edit delivery (`check_channel_protocol_invariants` / `oracle.channel_protocol_invariants_checked`, `channel.protocol_and_dedup_verified`, and `Channel Outbound Telemetry`).
-9. **Valid vs Invalid DST Perf Optimizations**:
-   - **Valid**: Single upfront build + shared `CARGO_TARGET_DIR`, parallel `--jobs` sweeps, eliminating redundant SQLite/JSON clones in hot oracle loops, faster shrinker pruning, cutting duplicate baseline runs via code-tree SHA caching.
-   - **Invalid (FORBIDDEN)**: Lowering `--seeds`/`--ops`, weakening oracle assertions, skipping `--assert-coverage`, relaxing latency/size budgets, or bypassing real production wiring with mocks.
+2. **Zero Network-Bypass & Real Turmoil Wire Fidelity**:
+   - Mechanical Step 1 & `@red-team-dst` audit over `crates/sim/src/`:
+     ```bash
+     rg -n 'server_call\(|oneshot\(|tokio::io::duplex|tokio::net::|std::thread::scope|subscribe_push\(|framed_local_transport:\s*false' crates/sim/src/
+     ```
+     Every match MUST sit inside an explicitly annotated `[B-ORACLE]`, `[B-SETUP]`, `[B-WORKER]`, `[B-ADMIN]`, `[B-PEER-FAULT]`, or `[B-INTERNAL]` helper; zero unannotated user-facing RPC, HTTP/WS, or peer-forward bypasses.
+   - All WAN latency & offline simulation (`WebUiSimSession::set_wan_latency`, `set_offline`, chaos WAN ops) MUST drive real Turmoil topology (`world.set_link_latency`, `world.partition`, `world.repair`) rather than software-only delay queues or boolean gates.
+   - New scenarios and fault paths MUST report positive `WireDedupAudit` / `WebWireLog` frame counts proving traffic traversed the real framed transport & Turmoil wire.
+3. **Third-Party & Runtime Determinism Scan**:
+   - Mechanical Step 1 scan for stray wall-clock or blocking-pool nondeterminism in runtime/sim-reachable crates & transport deps:
+     ```bash
+     rg -n 'spawn_blocking|std::time::Instant|web_time::Instant' crates/app-server/src crates/client/src crates/transport/src crates/sync/src crates/sim/src
+     ```
+     Audit every match to ensure sim-reachable code never depends on real wall-clock timers (`yamux`-style 10s timers) or OS thread-pool scheduling order.
+4. **Universal Wire-Level Zero-Duplicate Transmission & ACP Dedup**:
+   - `WireDedupAudit::assert_all_clean()` MUST report `0` violations across `ChatDelta`, `FullMessage`, `StateChanged`, `list_rpc`, `app.state`, and `304` `if_none_match` reuse (any violation is `AUTOMATIC FAIL (NO-GO)`).
+   - `check_acp_payload_invariants` (`oracle.acp_payload_invariants_checked`) enforces wire payload deduplication and incremental warm-turn payloads across ACP lifecycles (`acp_lifecycle_recovery`, `workflow_bot_acp_execution`).
+5. **Bidirectional Deep Quiescent Parity (Desktop, Mobile & WebUI)**:
+   - Enforce `assert_host_converged`, `assert_webui_snapshot_converged`, `assert_bots_snapshot_parity`, `assert_chat_messages_content_complete`, and `assert_task_timeline_events_parity` — catching BOTH missing rows and ghost deletions across Desktop, Mobile, AND WebUI (`WebSyncEngine` + `ReadCache`).
+6. **Full Remote OS Reboot (`SimWorld::reboot_host` / `remote_host_reboot` / `ChaosOp::RemoteHostReboot`)**:
+   - Distinct from AppServer-only `bounce_server`: must wipe `SimHerdr` state + generate a fresh `core_id`, exercise all 3 `AcpDiskSessionSurvival` modes (`Preserve`, `DropSessions`, `RejectLoadUnsupported`) across non-zero downtime, and assert universal reboot invariants (`oracle.reboot_zero_streaming_and_active_acp_checked`, `oracle.reboot_terminal_core_id_checked`, `oracle.reboot_zero_slot_leak_checked`, plus inline `ActionCard` <-> `PendingAction` status parity).
+7. **Warm-Session Continuity & Destructive-Teardown Eviction**:
+   - Non-destructive `session/cancel` / `chat.steer` MUST preserve warm ACP processes and MCP tokens within bounded virtual settle timeout (zero spurious cold respawn or `server restart`).
+   - Destructive lifecycle teardowns (`chief.import`, thread delete/archive, bot delete/disable, `chat.new_context`, merge-batch close) MUST explicitly call `evict_live_session`.
+8. **Mounted Reactive UI Stream-Fault & Terminal Liveness (`multihost_ui_interaction` Phases 9–10)**:
+   - Verify `broadcast::RecvError::Lagged` (`push_tx` / `MultiHostClient`) -> forced resync recovery, `delta_log` 256-entry rollover & `ReadCache` sequence-gap recovery, non-tail `Streaming` message cursor rewind (`incremental_fetch_cursor` + full-page limit fallback), `AppClient::map_push_event_topic` topic completeness, Desktop split-pane (`other_visible_pane`), and `settled_turns` `schedule:` non-suppression.
+   - **Terminal UI Liveness**: Zero transient UI indicators (`"Writing…"`, spinner, pending badge, `InFlightMutations`/`CommittedWrites`) may remain active after server turn settlement + quiescent resync on Desktop, Mobile, or WebUI.
+9. **512 KiB `Snapshot` Ceiling**: `MAX_SIM_SNAPSHOT_JSON_BYTES = 512 * 1024` in `crates/sim/src/oracle.rs` — every live server `Snapshot` serialized JSON must stay `<= 512 KiB`; never embed unbounded timelines/histories in `app.state`.
+10. **`CommittedWrites` Quiescence Drain**: `shadow_ui_writes` (`canban_ui::presenter::CommittedWrites`) must preserve monotonic `Card.revision` across mid-RTT polls, reconcile cleanly to empty at quiescence, and match `SnapshotIndex::reuse_or_build` generation reuse parity.
+11. **Desktop LRU Memory Bounds** (`crates/ui/src/chats/state.rs`):
+    - `DESKTOP_CHAT_CACHE_MAX_THREADS = 24`
+    - `DESKTOP_CHAT_CACHE_MAX_MESSAGES_PER_THREAD = 300`
+    - `DESKTOP_CHAT_EXPANDED_UI_MAX_ENTRIES = 256`
+    - `evict_chat_thread_cache_lru` must keep cached thread maps and expanded UI maps strictly bounded.
+12. **Desktop Hover Stability**: `ui_hover_stability` must remain green (zero layout jitter or hover-state loss on Inbox, utility chips, and schedule controls during unrelated runtime updates).
+13. **3s–30s Virtual WAN RTT**: `InteractiveLatencyBudgetOracle` (`oracle.interactive_latency_budget_checked`) enforces 1-RTT non-blocking fast-path receipts under 3,000ms–30,000ms virtual `SimNet` RTT (`multihost_chat_fastpath`, `ui_perf_async`, `chaos`).
+14. **Multi-Platform Channels (Telegram, Discord, Slack, Feishu)**: `channel_telegram_lifecycle`, `channel_security_and_formatting`, and `channel_multiplatform_and_acp_mode` enforce pairing approve/reject, mention triggers, per-platform wire limits & `parse_mode` (Telegram `<= 4096` UTF-16 balanced HTML or plain fallback; Discord `<= 2000`, Slack `<= 3900`, Feishu `<= 3500` chars with `parse_mode == None`), zero secret leakage, and zero duplicate outbound non-edit delivery (`check_channel_protocol_invariants` / `oracle.channel_protocol_invariants_checked`, `channel.protocol_and_dedup_verified`, and `Channel Outbound Telemetry`).
+15. **Valid vs Invalid DST Perf Optimizations**:
+    - **Valid**: Single upfront build + shared `CARGO_TARGET_DIR`, parallel `--jobs` sweeps, eliminating redundant SQLite/JSON clones in hot oracle loops, faster shrinker pruning, cutting duplicate baseline runs via code-tree SHA caching.
+    - **Invalid (FORBIDDEN)**: Lowering `--seeds`/`--ops`, weakening oracle assertions, skipping `--assert-coverage`, relaxing latency/size budgets, or bypassing real production wiring with mocks.
 
 ---
 
@@ -189,9 +240,17 @@ Never assign two parallel `share` tracks to edit the same file below. Serialize 
 | `crates/ui/src/presenter.rs` | Core UI state & write-overlay hub | Max 1 track per round |
 | `crates/ui/src/presenter/submission.rs` | `InFlightMutations` & `CommittedWrites` | Pair with `presenter.rs` owner |
 | `crates/ui/src/chats/state.rs` | Desktop chat cache, LRU eviction & streaming | Max 1 track per round |
+| `crates/ui/src/mobile/chats.rs` | Mobile chat reactive state, `delta_log` & streaming | Max 1 track per round |
 | `crates/ui/src/rail.rs` | Sidebar layout, per-item signals & hover state | Max 1 track per round |
+| `crates/app-server/src/acp_runtime.rs` | ACP live session lifecycle, warm continuity & eviction | Max 1 track per round |
+| `crates/client/src/multi_host.rs` | Multi-host routing, push fan-out & reconnect | Max 1 track per round |
 | `crates/sim/src/oracle.rs` | Universal invariant oracle (5.5k+ lines) | Max 1 DST track per round |
-| `crates/sim/src/world.rs` | `SimWorld` topology, `SimClock`, `SimNet`, fakes | Max 1 DST track per round |
+| `crates/sim/src/oracle_bots.rs` | Bot/chat/WebUI bidirectional parity oracles | Max 1 DST track per round |
+| `crates/sim/src/world.rs` | `SimWorld` topology, `SimClock`, `SimNet`, `reboot_host`, fakes | Max 1 DST track per round |
+| `crates/sim/src/webui_sim.rs` | Mounted WebUI harness (`WebUiSimSession`) & Turmoil WAN | Max 1 DST track per round |
+| `crates/sim/src/wire_telemetry.rs` | `WireDedupAudit` & wire-level frame telemetry | Max 1 DST track per round |
+| `crates/sim/src/scenarios/multihost_ui_interaction.rs` | Mounted reactive UI & stream-fault Phases 9–10 | Max 1 DST track per round |
+| `crates/sim/src/scenarios/chaos.rs` | Randomized swarm chaos ops & weights | Max 1 DST track per round |
 | `crates/sim/src/bin/canban-sim.rs` | CLI runner, coverage gates & JSON report schema | Serialize or integration-only |
 | `crates/sim/corpus/regressions.txt` | Shared append-only regression seed list | Append during integration only |
 | `crates/updater/src/lib.rs` | `DESKTOP_API` compatibility version bump | Single contract owner |
@@ -211,3 +270,7 @@ Never assign two parallel `share` tracks to edit the same file below. Serialize 
 8. **Web Modal & Viewport Geometry**: Respect `nsh.js` `placeContent` padding, `.nsh-modal` scrim/detent dismiss geometry, and `visualViewport` zoom guard (`vv.scale <= 1.01`).
 9. **Phase 1 Before Heavy Builds**: Never run `mise run build-web-wasm` or full Holdout sweeps before Phase 1 Red-Team returns `PASS` — avoids multi-minute wasted rebuilds on static blockers.
 10. **Isolate Browser Perf Evals from Heavy CPU Loads**: Never run `eval_mobile_webui.mjs` concurrently with `canban-sim --jobs N` or release builds — host CPU contention on top of 4× Playwright CPU throttle inflates interaction Long Tasks artificially. Run `eval_mobile_webui.mjs` standalone for unbiased INP/Long Task metrics.
+11. **Never Swallow `RecvError::Lagged`**: Any `broadcast::RecvError::Lagged` on `push_tx` or `MultiHostClient` MUST trigger a forced resync (never silently continue), otherwise mounted UIs miss terminal turn settlements or state transitions.
+12. **Non-Tail `Streaming` Cursor Rewind**: Never rewind incremental chat fetches strictly from `highwater - 1` when an earlier (non-tail) message is still `Streaming`; always use `incremental_fetch_cursor` with full-page limit fallback so in-flight non-tail messages settle cleanly.
+13. **`settled_turns` & Split-Pane Scope Safety**: Never let `settled_turns` suppress post-settlement `schedule:`/`System` triggers, and never panic on disposed split-pane (`other_visible_pane`) reactive scopes.
+14. **No `RefCell` Borrows Across Reactive/WASM Callbacks**: Never hold a `RefCell` `borrow()`/`borrow_mut()` guard across reactive signal updates, closures, or WASM callbacks — clone/extract needed state and drop the guard before invoking callbacks to avoid runtime re-entrancy panics.
