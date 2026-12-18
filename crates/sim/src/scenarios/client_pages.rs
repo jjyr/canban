@@ -42,7 +42,9 @@ use canban_ui::{
         apply_tail_page, confirmed_max_sequence, parse_timeline_page, submission,
     },
     projects::selection::{PendingRemoteRestore, restore as restore_project_selection},
-    utilities::{should_apply_usage_push, should_apply_utilities_push},
+    utilities::{
+        should_apply_usage_push, should_apply_usage_response, should_apply_utilities_push,
+    },
     with_ui_projection,
 };
 use serde_json::{Value, json};
@@ -1995,6 +1997,65 @@ pub fn run(seed: u64) -> Result<u64> {
         ])));
         ensure!(should_apply_usage_push("local", "local"));
         ensure!(!should_apply_usage_push("local", "other-host"));
+        ensure!(!should_apply_usage_push("", ""));
+        ensure!(
+            !should_apply_usage_response(
+                &json!({"host_id": "remote-a", "readings": [{"provider": "codex"}, {"provider": "agy"}], "updated_at": 2000, "busy": false}),
+                &json!({"host_id": "remote-a", "readings": [], "updated_at": null, "busy": true}),
+                "remote-a",
+                "remote-a",
+            ),
+            "in-flight busy-empty response must not clobber populated usage readings"
+        );
+        ensure!(
+            !should_apply_usage_response(
+                &json!({"host_id": "remote-a", "readings": [{"provider": "codex"}], "updated_at": 2000, "busy": false}),
+                &json!({"host_id": "remote-a", "readings": [], "updated_at": 1500, "busy": false}),
+                "remote-a",
+                "remote-a",
+            ),
+            "older updated_at payload must not overwrite newer usage readings"
+        );
+        ensure!(
+            should_apply_usage_response(
+                &json!({"host_id": "remote-a", "readings": [{"provider": "codex"}], "updated_at": 2000, "busy": false}),
+                &json!({"host_id": "remote-a", "readings": [], "updated_at": 3000, "busy": false}),
+                "remote-a",
+                "remote-a",
+            ),
+            "newer completed empty probe (signed out) must clear prior usage readings"
+        );
+        let resync_plan = plan_backend_events(
+            vec![
+                BackendEvent::Host {
+                    host_id: "local".into(),
+                    event: AppEvent::Changed {
+                        topic: "resync",
+                        card_id: None,
+                    },
+                },
+                BackendEvent::Host {
+                    host_id: "remote-a".into(),
+                    event: AppEvent::Changed {
+                        topic: "resync",
+                        card_id: None,
+                    },
+                },
+                BackendEvent::Host {
+                    host_id: "remote-a".into(),
+                    event: AppEvent::Changed {
+                        topic: "resync",
+                        card_id: None,
+                    },
+                },
+            ],
+            true,
+        );
+        ensure!(
+            resync_plan.usage_resync_hosts == vec!["local".to_owned(), "remote-a".to_owned()],
+            "resync events must collect deduplicated usage_resync_hosts for local and remote hosts: {:?}",
+            resync_plan.usage_resync_hosts
+        );
 
         // Deterministic end-to-end `usage.refresh` probe via SimExec covering Codex/Claude +
         // `agy usage --json` (Gemini weekly summary, disabled 3p-5h bucket, stale timeout, logout,
@@ -3374,6 +3435,11 @@ steps:
             // error suppression + reconnect retry, and permanent error reporting.
             verify_selection_remember_coalescing(world.now_ms(), seed, &merged_snap)?;
 
+            // Headless `utilities::init(ui)` + `handle_backend_events` DST regression:
+            // reactive host tracking across project switches & snapshot arrival, cross-host
+            // push filtering, push-vs-RPC race immunity, and active-host `resync` recovery.
+            verify_usage_lifecycle_ui(world.now_ms(), seed, &merged_snap)?;
+
             // Cross-host archive blocker scoping: a remote configuration/merge/scheduled terminal
             // sharing the same raw project ID as a local project must ONLY block the remote host's
             // qualified project, never the local project.
@@ -4696,5 +4762,705 @@ fn verify_selection_remember_coalescing(
         err_msg.contains("403") && !is_transient,
         "permanent utilities.configure failure must populate operation_error with transient=false, got err={err_msg:?} transient={is_transient}"
     );
+    Ok(())
+}
+
+fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -> Result<()> {
+    use nsh_core::{
+        ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId,
+        element::{JsHost, JsIn, JsOwned, JsValue, Local, PropError, Root, TsTypes},
+        geometry::size,
+        prelude::*,
+        time::Clock,
+    };
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, Mutex},
+        time::UNIX_EPOCH,
+    };
+    use tokio::sync::oneshot;
+
+    type UsageReq = (&'static str, Value, oneshot::Sender<Result<Value>>);
+    type UsageAction = Box<dyn FnOnce(canban_ui::presenter::Ui) + Send>;
+
+    #[derive(Clone, Default)]
+    struct UsageDriver {
+        next: Arc<Mutex<Option<UsageAction>>>,
+        requests: Arc<Mutex<VecDeque<UsageReq>>>,
+    }
+    impl PartialEq for UsageDriver {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.next, &other.next)
+        }
+    }
+    impl Local for UsageDriver {}
+    impl JsValue for UsageDriver {
+        fn ts_type(_: &mut TsTypes) -> String {
+            "never".into()
+        }
+        fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
+            Err(PropError("Rust-only usage probe".into()))
+        }
+        fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
+            Err(PropError("Rust-only usage probe".into()))
+        }
+    }
+
+    #[derive(Clone, PartialEq, Props)]
+    struct UsageProbeProps {
+        #[prop(default)]
+        snapshot: Prop<Value>,
+        #[prop(default)]
+        now_ms: Prop<u64>,
+        #[prop(default)]
+        seed: Prop<u64>,
+        #[prop(default)]
+        driver: Prop<UsageDriver>,
+    }
+
+    #[component]
+    fn UsageProbe(props: UsageProbeProps) -> impl IntoElement {
+        canban_ui_kit::tokens::install_theme();
+        let now_ms = props.now_ms.get_untracked();
+        let driver = props.driver.get_untracked();
+        let ui = canban_ui::presenter::Ui::with_clock(move || now_ms);
+        let requests = driver.requests.clone();
+        ui.set_rpc_dispatcher(
+            canban_types::deterministic_id_gen(props.seed.get_untracked()),
+            move |method, params, _project| {
+                let (tx, rx) = oneshot::channel();
+                requests.lock().unwrap().push_back((method, params, tx));
+                async move { rx.await? }
+            },
+        );
+        let snapshot: Snapshot =
+            serde_json::from_value(props.snapshot.get_untracked()).expect("usage snapshot");
+        batch(move || {
+            ui.snapshot.set(snapshot);
+            ui.snapshot_ready.set(true);
+        });
+        canban_ui::utilities::init(ui);
+        view()
+            .size_full()
+            .child(canban_ui::utilities::bar(ui))
+            .child(
+                view()
+                    .absolute()
+                    .label("__usage_act")
+                    .on_press(move |_: &()| {
+                        let action = driver
+                            .next
+                            .lock()
+                            .unwrap()
+                            .take()
+                            .expect("queued usage action");
+                        action(ui);
+                    }),
+            )
+    }
+
+    let mut snap = base_snapshot.clone();
+    let template = snap
+        .projects
+        .first()
+        .context("base snapshot must contain at least one project")?
+        .clone();
+    snap.projects.clear();
+    snap.entity_hosts.clear();
+    snap.host_summaries.retain(|k, _| k == "local");
+
+    let mut local_proj = template.clone();
+    local_proj.id = "local-proj".into();
+    local_proj.name = "Local Proj".into();
+    snap.projects.push(local_proj);
+    snap.entity_hosts
+        .insert("local-proj".into(), "local".into());
+
+    let remote_a_id = canban_types::qualify_host_id("remote-a", "proj-a");
+    let mut remote_a_proj = template.clone();
+    remote_a_proj.id = remote_a_id.clone();
+    remote_a_proj.name = "Remote A Proj".into();
+    snap.projects.push(remote_a_proj);
+    snap.entity_hosts
+        .insert(remote_a_id.clone(), "remote-a".into());
+    snap.host_summaries.insert(
+        "remote-a".into(),
+        canban_types::HostSummary {
+            id: "remote-a".into(),
+            name: "Remote A".into(),
+            is_local: false,
+            transport_label: "tcp".into(),
+            endpoint_label: "remote-a".into(),
+            ssh_target: None,
+            server_id: Some("srv-remote-a".into()),
+            server_pubkey_fingerprint: None,
+            connection: HostConnectionState::Connected {
+                rtt_ms: 12,
+                api_version: 1,
+                version: "0.1.0".into(),
+                platform: "linux".into(),
+            },
+            active_agents: 0,
+            max_agents: 4,
+            project_count: 1,
+            reconnect_count: 0,
+            last_synced_at: Some(now_ms),
+            pending_mutations: 0,
+            sync_conflicts: 0,
+            next_retry_at: None,
+        },
+    );
+
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+    let _time = clock.enter();
+    let _rt = runtime.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(400.), px(300.)));
+    core.set_components(nsh_base::registry());
+    let driver = UsageDriver::default();
+    let cap = driver.clone();
+    let snap_val = serde_json::to_value(&snap)?;
+    core.mount_root(&Root::new::<UsageProbe>(move || UsageProbeProps {
+        snapshot: snap_val.clone().into(),
+        now_ms: now_ms.into(),
+        seed: seed.into(),
+        driver: cap.clone().into(),
+    }));
+
+    let mut act_node: Option<NodeId> = None;
+    let seen_labels: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
+    let seen_labels_pump = seen_labels.clone();
+    let pump = |core: &mut Core<ApproxTextEngine>, act_slot: &mut Option<NodeId>| {
+        let mut quiet = 0;
+        for _ in 0..24 {
+            clock.advance_to(clock.now() + Duration::from_millis(16));
+            core.run_frame(clock.now());
+            core.run_component_tasks();
+            let Some(batch) = core.commit() else {
+                quiet += 1;
+                if quiet >= 3 && !core.wants_frame() {
+                    return;
+                }
+                continue;
+            };
+            quiet = 0;
+            for item in batch.items {
+                match item {
+                    MountItem::ViewProps { id, props } => {
+                        if let Some(lbl) = props.accessibility.label.as_deref() {
+                            seen_labels_pump.lock().unwrap().insert(lbl.to_owned());
+                            if lbl == "__usage_act" {
+                                *act_slot = Some(id);
+                            }
+                        }
+                    }
+                    MountItem::AccessibilityLabel { id, label } => {
+                        if let Some(lbl) = label.as_deref() {
+                            seen_labels_pump.lock().unwrap().insert(lbl.to_owned());
+                            if lbl == "__usage_act" {
+                                *act_slot = Some(id);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    };
+    pump(&mut core, &mut act_node);
+    let act_id = act_node.context("missing usage probe action node")?;
+    let run_act = |core: &mut Core<ApproxTextEngine>, action: UsageAction| -> Result<()> {
+        driver.next.lock().unwrap().replace(action);
+        ensure!(
+            core.component_event(act_id, EventKind::Press, &EventPayload::None),
+            "usage probe action press failed"
+        );
+        let mut ignored = None;
+        pump(core, &mut ignored);
+        Ok(())
+    };
+    let read_usage = |core: &mut Core<ApproxTextEngine>| -> Result<Value> {
+        let out = Arc::new(Mutex::new(Value::Null));
+        let slot = out.clone();
+        run_act(
+            core,
+            Box::new(move |ui| {
+                *slot.lock().unwrap() = ui.usage.get_untracked();
+            }),
+        )?;
+        let val = out.lock().unwrap().clone();
+        Ok(val)
+    };
+
+    // 1. Cold boot with empty project must request `usage.status` for "local".
+    let local_req = driver
+        .requests
+        .lock()
+        .unwrap()
+        .pop_front()
+        .context("expected initial usage.status for local on mount")?;
+    ensure!(
+        local_req.0 == "usage.status" && local_req.1["host_id"] == "local",
+        "unexpected initial usage RPC: {} {}",
+        local_req.0,
+        local_req.1
+    );
+
+    // 2. Switching active project to a remote host must reactively trigger `usage.status` for that host.
+    let remote_a_for_switch = remote_a_id.clone();
+    run_act(
+        &mut core,
+        Box::new(move |ui| {
+            ui.project.set(remote_a_for_switch);
+        }),
+    )?;
+    let remote_a_req = driver.requests.lock().unwrap().pop_front().context(
+        "switching to remote-a project must reactively request usage.status for remote-a",
+    )?;
+    ensure!(
+        remote_a_req.0 == "usage.status" && remote_a_req.1["host_id"] == "remote-a",
+        "unexpected remote-a usage RPC: {} {}",
+        remote_a_req.0,
+        remote_a_req.1
+    );
+
+    // 3. Cross-host push isolation + push-arrives-before-RPC race:
+    //    - A late push from "local" must be dropped while active host is "remote-a".
+    //    - A push from "remote-a" populates codex + agy readings.
+    //    - Resolving the in-flight RPCs with `{busy: true, readings: []}` must NOT overwrite them.
+    let populated_readings = json!([
+        {
+            "provider": "codex",
+            "account": "eng@example.com",
+            "auth": "present",
+            "windows": [{"name": "Session", "used": 0.0, "remaining": 100.0, "resets_at": null}],
+            "error": null
+        },
+        {
+            "provider": "agy",
+            "account": "Current account",
+            "auth": "present",
+            "windows": [{"id": "gemini-weekly", "name": "Gemini · Weekly", "used": 92.0, "remaining": 8.0, "summary": true, "resets_at": null}],
+            "error": null
+        }
+    ]);
+    let pushed_state = json!({
+        "readings": populated_readings,
+        "busy": false,
+        "updated_at": 2000,
+        "error": null
+    });
+    let pushed_for_remote = pushed_state.clone();
+    run_act(
+        &mut core,
+        Box::new(move |ui| {
+            canban_ui::handle_backend_events(
+                ui,
+                vec![
+                    BackendEvent::UsageChanged {
+                        host_id: "local".into(),
+                        state: json!({
+                            "readings": [{"provider": "claude", "auth": "present", "windows": []}],
+                            "busy": false,
+                            "updated_at": 2100,
+                            "error": null
+                        }),
+                    },
+                    BackendEvent::UsageChanged {
+                        host_id: "remote-a".into(),
+                        state: pushed_for_remote,
+                    },
+                ],
+            );
+        }),
+    )?;
+    let _ = local_req.2.send(Ok(json!({
+        "readings": [{"provider": "claude", "auth": "present", "windows": []}],
+        "busy": false,
+        "updated_at": 2200,
+        "error": null
+    })));
+    let _ = remote_a_req.2.send(Ok(json!({
+        "readings": [],
+        "busy": true,
+        "updated_at": null,
+        "error": null
+    })));
+    pump(&mut core, &mut None);
+    let after_race = read_usage(&mut core)?;
+    let providers: Vec<&str> = after_race["readings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r["provider"].as_str())
+        .collect();
+    ensure!(
+        after_race["host_id"] == "remote-a" && providers == vec!["codex", "agy"],
+        "push-vs-RPC race or cross-host push corrupted usage readings: {after_race:?}"
+    );
+
+    // 4. Stale older push is rejected; newer signed-out empty push clears readings.
+    run_act(
+        &mut core,
+        Box::new(|ui| {
+            canban_ui::handle_backend_events(
+                ui,
+                vec![BackendEvent::UsageChanged {
+                    host_id: "remote-a".into(),
+                    state: json!({
+                        "readings": [],
+                        "busy": false,
+                        "updated_at": 1500,
+                        "error": null
+                    }),
+                }],
+            );
+        }),
+    )?;
+    let after_stale = read_usage(&mut core)?;
+    ensure!(
+        after_stale["readings"]
+            .as_array()
+            .is_some_and(|rows| rows.len() == 2),
+        "older usage push must not overwrite newer readings: {after_stale:?}"
+    );
+    run_act(
+        &mut core,
+        Box::new(|ui| {
+            canban_ui::handle_backend_events(
+                ui,
+                vec![BackendEvent::UsageChanged {
+                    host_id: "remote-a".into(),
+                    state: json!({
+                        "readings": [],
+                        "busy": false,
+                        "updated_at": 3000,
+                        "error": null
+                    }),
+                }],
+            );
+        }),
+    )?;
+    let after_logout = read_usage(&mut core)?;
+    ensure!(
+        after_logout["readings"]
+            .as_array()
+            .is_some_and(|rows| rows.is_empty()),
+        "newer empty usage push must clear signed-out readings: {after_logout:?}"
+    );
+
+    // 5. `resync` event refreshes usage ONLY when it matches the active usage host.
+    run_act(
+        &mut core,
+        Box::new(|ui| {
+            canban_ui::handle_backend_events(
+                ui,
+                vec![BackendEvent::Host {
+                    host_id: "remote-b".into(),
+                    event: AppEvent::Changed {
+                        topic: "resync",
+                        card_id: None,
+                    },
+                }],
+            );
+        }),
+    )?;
+    ensure!(
+        driver.requests.lock().unwrap().is_empty(),
+        "resync for inactive host remote-b must not trigger usage.status"
+    );
+    run_act(
+        &mut core,
+        Box::new(|ui| {
+            canban_ui::handle_backend_events(
+                ui,
+                vec![BackendEvent::Host {
+                    host_id: "remote-a".into(),
+                    event: AppEvent::Changed {
+                        topic: "resync",
+                        card_id: None,
+                    },
+                }],
+            );
+        }),
+    )?;
+    let resync_req = driver
+        .requests
+        .lock()
+        .unwrap()
+        .pop_front()
+        .context("resync for active host remote-a must trigger usage.status")?;
+    ensure!(
+        resync_req.0 == "usage.status" && resync_req.1["host_id"] == "remote-a",
+        "unexpected resync usage RPC: {} {}",
+        resync_req.0,
+        resync_req.1
+    );
+    let _ = resync_req.2.send(Ok(json!({
+        "readings": populated_readings,
+        "busy": false,
+        "updated_at": 4000,
+        "error": null
+    })));
+    pump(&mut core, &mut None);
+    let after_resync = read_usage(&mut core)?;
+    let resync_providers: Vec<&str> = after_resync["readings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r["provider"].as_str())
+        .collect();
+    ensure!(
+        resync_providers == vec!["codex", "agy"],
+        "resync recovery must restore codex and agy readings: {after_resync:?}"
+    );
+    {
+        let labels = seen_labels.lock().unwrap();
+        ensure!(
+            labels.contains("Refresh Codex subscription usage")
+                && labels.contains("Refresh Antigravity subscription usage"),
+            "utilities::bar must render both Codex and Antigravity usage chips once populated; seen={labels:?}"
+        );
+    }
+
+    // 5b. Unrelated snapshot update on the same host must NOT over-invalidate `target` or emit new RPCs.
+    run_act(
+        &mut core,
+        Box::new(|ui| {
+            ui.snapshot.update(|s| {
+                if let Some(proj) = s.projects.first_mut() {
+                    proj.name.push_str(" (updated)");
+                }
+            });
+        }),
+    )?;
+    ensure!(
+        driver.requests.lock().unwrap().is_empty(),
+        "unrelated snapshot mutation on the same host must not trigger redundant usage.status RPC"
+    );
+
+    // 5c. Direct RPC-response `should_apply_usage_response` guard + `usage_resync` superseding an
+    //     in-flight hung poll (`usage_loading == true`):
+    //     - Start a hung poll (usage_loading becomes true).
+    //     - Deliver `resync` for active host remote-a -> MUST bypass `usage_loading` and dispatch a fresh RPC.
+    //     - Resolve the fresh RPC with `{busy: true, readings: []}` (no preceding push!) -> MUST NOT
+    //       clobber existing codex + agy readings, and `usage_loading` must clear back to false.
+    //     - Resolving the earlier hung poll afterwards with empty readings is ignored via epoch.
+    run_act(
+        &mut core,
+        Box::new(|ui| {
+            canban_ui::utilities::usage(ui, "remote-a".into(), false);
+        }),
+    )?;
+    let hung_poll = driver
+        .requests
+        .lock()
+        .unwrap()
+        .pop_front()
+        .context("expected in-flight poll usage.status for remote-a")?;
+    run_act(
+        &mut core,
+        Box::new(|ui| {
+            canban_ui::handle_backend_events(
+                ui,
+                vec![BackendEvent::Host {
+                    host_id: "remote-a".into(),
+                    event: AppEvent::Changed {
+                        topic: "resync",
+                        card_id: None,
+                    },
+                }],
+            );
+        }),
+    )?;
+    let superseding_resync = driver.requests.lock().unwrap().pop_front().context(
+        "resync must supersede an in-flight hung usage_loading poll for the active host",
+    )?;
+    ensure!(
+        superseding_resync.0 == "usage.status" && superseding_resync.1["host_id"] == "remote-a",
+        "unexpected superseding resync RPC: {} {}",
+        superseding_resync.0,
+        superseding_resync.1
+    );
+    let _ = superseding_resync.2.send(Ok(json!({
+        "readings": [],
+        "busy": true,
+        "updated_at": null,
+        "error": null
+    })));
+    let _ = hung_poll.2.send(Ok(json!({
+        "readings": [],
+        "busy": false,
+        "updated_at": 9999,
+        "error": null
+    })));
+    pump(&mut core, &mut None);
+    let (after_busy_rpc, loading_after_busy_rpc) = {
+        let out = Arc::new(Mutex::new((Value::Null, true)));
+        let slot = out.clone();
+        run_act(
+            &mut core,
+            Box::new(move |ui| {
+                *slot.lock().unwrap() =
+                    (ui.usage.get_untracked(), ui.usage_loading.get_untracked());
+            }),
+        )?;
+        out.lock().unwrap().clone()
+    };
+    let busy_rpc_providers: Vec<&str> = after_busy_rpc["readings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r["provider"].as_str())
+        .collect();
+    ensure!(
+        !loading_after_busy_rpc && busy_rpc_providers == vec!["codex", "agy"],
+        "busy-empty RPC response must preserve existing readings and clear usage_loading: loading={loading_after_busy_rpc} state={after_busy_rpc:?}"
+    );
+
+    // 5d. Manual `force = true` refresh resets `updated_at` baseline so a backwards host clock step
+    //     is accepted instead of pinning stale readings forever.
+    run_act(
+        &mut core,
+        Box::new(|ui| {
+            canban_ui::utilities::usage(ui, "remote-a".into(), true);
+        }),
+    )?;
+    let manual_req = driver
+        .requests
+        .lock()
+        .unwrap()
+        .pop_front()
+        .context("expected manual usage.refresh for remote-a")?;
+    ensure!(
+        manual_req.0 == "usage.refresh" && manual_req.1["host_id"] == "remote-a",
+        "unexpected manual usage RPC: {} {}",
+        manual_req.0,
+        manual_req.1
+    );
+    let _ = manual_req.2.send(Ok(json!({
+        "readings": [
+            {
+                "provider": "codex",
+                "account": "eng@example.com",
+                "auth": "present",
+                "windows": [{"name": "Session", "used": 10.0, "remaining": 90.0, "resets_at": null}],
+                "error": null
+            }
+        ],
+        "busy": false,
+        "updated_at": 3500,
+        "error": null
+    })));
+    pump(&mut core, &mut None);
+    let after_clock_step = read_usage(&mut core)?;
+    ensure!(
+        after_clock_step["updated_at"] == 3500
+            && after_clock_step["readings"][0]["windows"][0]["remaining"] == 90.0,
+        "manual refresh must accept backwards clock step updated_at=3500: {after_clock_step:?}"
+    );
+
+    // 5e. Empty `host_id` (e.g. unpairing last remote host on pure-remote mobile) must clear stale
+    //     readings, reset `usage_loading`, and bump `usage_epoch`.
+    run_act(
+        &mut core,
+        Box::new(|ui| {
+            canban_ui::utilities::usage(ui, String::new(), false);
+        }),
+    )?;
+    let after_empty_host = read_usage(&mut core)?;
+    ensure!(
+        after_empty_host["readings"]
+            .as_array()
+            .is_some_and(|rows| rows.is_empty())
+            && after_empty_host.get("host_id").is_none(),
+        "empty host_id must clear stale usage state: {after_empty_host:?}"
+    );
+
+    // 6. Snapshot arrival populating a previously unknown remote host triggers reactive usage fetch.
+    let remote_b_id = canban_types::qualify_host_id("remote-b", "proj-b");
+    let remote_b_for_switch = remote_b_id.clone();
+    run_act(
+        &mut core,
+        Box::new(move |ui| {
+            ui.project.set(remote_b_for_switch);
+        }),
+    )?;
+    // Before snapshot knows about `remote-b`, `project_host` falls back to `"local"`.
+    let fallback_req = driver
+        .requests
+        .lock()
+        .unwrap()
+        .pop_front()
+        .context("expected fallback local usage.status before remote-b snapshot arrives")?;
+    ensure!(
+        fallback_req.0 == "usage.status" && fallback_req.1["host_id"] == "local",
+        "unexpected pre-snapshot fallback usage RPC: {} {}",
+        fallback_req.0,
+        fallback_req.1
+    );
+    let _ = fallback_req.2.send(Ok(json!({
+        "readings": [],
+        "busy": false,
+        "updated_at": 4100,
+        "error": null
+    })));
+    let remote_b_for_snap = remote_b_id.clone();
+    let template_for_b = template.clone();
+    run_act(
+        &mut core,
+        Box::new(move |ui| {
+            ui.snapshot.update(|s| {
+                let mut proj = template_for_b;
+                proj.id = remote_b_for_snap.clone();
+                proj.name = "Remote B Proj".into();
+                s.projects.push(proj);
+                s.entity_hosts.insert(remote_b_for_snap, "remote-b".into());
+                s.host_summaries.insert(
+                    "remote-b".into(),
+                    canban_types::HostSummary {
+                        id: "remote-b".into(),
+                        name: "Remote B".into(),
+                        is_local: false,
+                        transport_label: "tcp".into(),
+                        endpoint_label: "remote-b".into(),
+                        ssh_target: None,
+                        server_id: Some("srv-remote-b".into()),
+                        server_pubkey_fingerprint: None,
+                        connection: HostConnectionState::Connected {
+                            rtt_ms: 15,
+                            api_version: 1,
+                            version: "0.1.0".into(),
+                            platform: "linux".into(),
+                        },
+                        active_agents: 0,
+                        max_agents: 4,
+                        project_count: 1,
+                        reconnect_count: 0,
+                        last_synced_at: Some(now_ms),
+                        pending_mutations: 0,
+                        sync_conflicts: 0,
+                        next_retry_at: None,
+                    },
+                );
+            });
+        }),
+    )?;
+    let remote_b_req = driver.requests.lock().unwrap().pop_front().context(
+        "snapshot arrival for remote-b must reactively trigger usage.status for remote-b",
+    )?;
+    ensure!(
+        remote_b_req.0 == "usage.status" && remote_b_req.1["host_id"] == "remote-b",
+        "unexpected post-snapshot remote-b usage RPC: {} {}",
+        remote_b_req.0,
+        remote_b_req.1
+    );
+    let _ = remote_b_req.2.send(Ok(json!({
+        "readings": [],
+        "busy": false,
+        "updated_at": 4200,
+        "error": null
+    })));
+    pump(&mut core, &mut None);
     Ok(())
 }

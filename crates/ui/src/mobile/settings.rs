@@ -353,7 +353,7 @@ fn usage_summary_window<'a>(rows: &'a [Value], provider: &str) -> Option<&'a Val
 fn usage_quota_section(ui: Ui) -> impl IntoElement {
     let usage_model = computed(move || {
         let now_secs = ui.utility_clock.get();
-        let loading = ui.usage_loading.get();
+        let loading = ui.usage_loading.get() || ui.usage.with(|v| v["busy"] == true);
         let all_readings = ui.usage.with(crate::utilities::readings);
         let providers = [
             ("agy", "Antigravity", Icon::Agy),

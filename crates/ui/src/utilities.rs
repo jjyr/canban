@@ -33,7 +33,7 @@ pub fn host(ui: Ui) -> String {
     if !pinned.is_empty() {
         return pinned;
     }
-    ui.active_project_host()
+    ui.active_project_host_tracked()
 }
 pub fn init(ui: Ui) {
     ensure_fonts_loaded(ui);
@@ -85,7 +85,40 @@ pub fn should_apply_utilities_push(
 }
 
 pub fn should_apply_usage_push(active_host: &str, event_host: &str) -> bool {
-    active_host == event_host
+    !active_host.is_empty() && active_host == event_host
+}
+
+/// Guards usage updates (both RPC responses and `UsageChanged` pushes) against wrong-host
+/// cross-talk, stale `updated_at` regressions, and in-flight `{busy: true, readings: []}`
+/// snapshots clobbering already-received readings for the same host.
+pub fn should_apply_usage_response(
+    current: &Value,
+    incoming: &Value,
+    active_host: &str,
+    response_host: &str,
+) -> bool {
+    if !should_apply_usage_push(active_host, response_host) {
+        return false;
+    }
+    if current["host_id"].as_str() == Some(response_host) {
+        let cur_has_readings = current["readings"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty());
+        let inc_empty = incoming["readings"]
+            .as_array()
+            .is_none_or(|rows| rows.is_empty());
+        if incoming["busy"] == true && inc_empty && cur_has_readings {
+            return false;
+        }
+        if let (Some(cur_ts), Some(inc_ts)) = (
+            current["updated_at"].as_u64(),
+            incoming["updated_at"].as_u64(),
+        ) && inc_ts < cur_ts
+        {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) fn apply_push(ui: Ui, v: Value) {
@@ -104,12 +137,19 @@ pub(crate) fn apply_usage_push(ui: Ui, host_id: &str, mut v: Value) {
     if ui.snapshot_ready.try_get().is_none() {
         return;
     }
-    if !should_apply_usage_push(&untracked(|| host(ui)), host_id) {
+    let active_host = untracked(|| host(ui));
+    v["host_id"] = json!(host_id);
+    let Some(cur) = ui.usage.try_get() else {
+        return;
+    };
+    if !should_apply_usage_response(&cur, &v, &active_host, host_id) {
         return;
     }
-    v["host_id"] = json!(host_id);
+    if let Some(n) = ui.usage_epoch.try_get() {
+        let _ = ui.usage_epoch.try_set(n.wrapping_add(1));
+    }
     let _ = ui.usage_loading.try_set(false);
-    if ui.usage.try_get().is_some_and(|cur| cur != v) {
+    if cur != v {
         let _ = ui.usage.try_set(v);
     }
 }
@@ -445,14 +485,50 @@ pub(crate) fn terminal_appearance_group(ui: Ui) -> impl IntoElement {
 pub fn terminal_settings(ui: Ui) -> impl IntoElement {
     settings_section("Terminal", "").child(terminal_appearance_group(ui))
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UsageTrigger {
+    Poll,
+    Recovery,
+    ManualRefresh,
+}
+
 pub fn usage(ui: Ui, host_id: String, force: bool) {
-    if !crate::backend::is_connected() {
+    request_usage(
+        ui,
+        host_id,
+        if force {
+            UsageTrigger::ManualRefresh
+        } else {
+            UsageTrigger::Poll
+        },
+    );
+}
+
+/// Superseding recovery fetch used after reconnect/`resync`, auth completion, or mobile
+/// foreground resume. Bypasses `usage_loading` coalescing so a hung pre-reconnect RPC
+/// cannot swallow the post-recovery `usage.status` check.
+pub fn usage_resync(ui: Ui, host_id: String) {
+    request_usage(ui, host_id, UsageTrigger::Recovery);
+}
+
+fn request_usage(ui: Ui, host_id: String, trigger: UsageTrigger) {
+    let force = trigger == UsageTrigger::ManualRefresh;
+    if host_id.trim().is_empty() {
+        ui.usage_epoch.update(|n| *n = n.wrapping_add(1));
+        ui.usage_loading.set(false);
+        let empty = json!({"readings": []});
+        if ui.usage.with_untracked(|cur| *cur != empty) {
+            ui.usage.set(empty);
+        }
+        return;
+    }
+    if !ui.has_rpc_dispatcher() {
         if force {
             ui.notify("Subscription usage refreshed");
         }
         return;
     }
-    if !force
+    if trigger == UsageTrigger::Poll
         && ui.usage_loading.get_untracked()
         && ui.usage.with_untracked(|v| v["host_id"] == host_id)
     {
@@ -460,41 +536,58 @@ pub fn usage(ui: Ui, host_id: String, force: bool) {
     }
     if ui.usage.with_untracked(|v| v["host_id"] != host_id) {
         ui.usage.set(json!({"host_id":host_id,"readings":[]}));
+    } else if force {
+        // Clear any prior `updated_at` baseline on explicit manual refresh so a backwards host
+        // clock step (NTP/VM snapshot restore) cannot pin stale readings forever.
+        ui.usage.update(|v| {
+            if let Some(obj) = v.as_object_mut() {
+                obj.remove("updated_at");
+            }
+        });
     }
     if force {
         ui.notify("Refreshing subscription usage…");
     }
     ui.usage_loading.set(true);
-    ui.usage_epoch.update(|n| *n += 1);
+    ui.usage_epoch.update(|n| *n = n.wrapping_add(1));
     let epoch = ui.usage_epoch.get_untracked();
     let req_host = host_id.clone();
     ui.spawn(async move {
-        let r: Result<anyhow::Result<Value>, &'static str> = Ok(crate::backend::call_routed_async(
-            if force {
-                "usage.refresh"
-            } else {
-                "usage.status"
-            },
-            json!({"host_id":req_host}),
-            None,
-        )
-        .await);
-        if ui.usage_epoch.get_untracked() != epoch {
+        let r: Result<anyhow::Result<Value>, &'static str> = Ok(ui
+            .call_routed_async(
+                if force {
+                    "usage.refresh"
+                } else {
+                    "usage.status"
+                },
+                json!({"host_id":req_host}),
+                None,
+            )
+            .await);
+        if ui.usage_epoch.try_get() != Some(epoch) {
             return;
         }
-        ui.usage_loading.set(false);
+        let _ = ui.usage_loading.try_set(false);
+        let active_host = untracked(|| host(ui));
         match r {
             Ok(Ok(mut v)) => {
                 v["host_id"] = json!(host_id);
-                if v != ui.usage.get_untracked() {
-                    ui.usage.set(v);
+                if let Some(cur) = ui.usage.try_get()
+                    && should_apply_usage_response(&cur, &v, &active_host, &host_id)
+                    && cur != v
+                {
+                    let _ = ui.usage.try_set(v);
                 }
                 if force {
                     ui.notify("Subscription usage refreshed");
                 }
             }
-            Ok(Err(e)) if force => ui.operation_error.set(format!("{e:#}")),
-            Err(e) if force => ui.operation_error.set(e.to_string()),
+            Ok(Err(e)) if force => {
+                let _ = ui.operation_error.try_set(format!("{e:#}"));
+            }
+            Err(e) if force => {
+                let _ = ui.operation_error.try_set(e.to_string());
+            }
             _ => {}
         }
     });

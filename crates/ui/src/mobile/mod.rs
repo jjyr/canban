@@ -2149,6 +2149,7 @@ pub fn CanbanMobile() -> impl IntoElement {
             ui.on_foreground();
             if has_configured_host(ui) {
                 crate::presenter::refresh(ui);
+                crate::utilities::usage_resync(ui, untracked(|| crate::utilities::host(ui)));
             }
         }
     });

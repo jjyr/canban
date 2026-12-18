@@ -321,6 +321,7 @@ pub struct BackendEventPlan {
     pub refresh_hosts: bool,
     pub notification_resync: bool,
     pub refresh_local_side_channels: bool,
+    pub usage_resync_hosts: Vec<String>,
     pub bump_github_epoch: bool,
     pub bump_chat_epoch: bool,
     pub bump_env_sync_epoch: bool,
@@ -421,6 +422,20 @@ pub fn plan_backend_events(
                 })
             )
     });
+    for e in &plan.host_events {
+        if matches!(
+            e.app_event(),
+            Some(canban_types::AppEvent::Changed {
+                topic: "resync",
+                ..
+            })
+        ) {
+            let hid = e.host_id();
+            if !hid.is_empty() && !plan.usage_resync_hosts.iter().any(|h| h == hid) {
+                plan.usage_resync_hosts.push(hid.to_owned());
+            }
+        }
+    }
     plan.bump_github_epoch = plan.host_events.iter().any(|e| {
         matches!(
             e.app_event(),
@@ -479,6 +494,12 @@ pub fn handle_backend_events(ui: Ui, events: Vec<backend::BackendEvent>) {
     for state in plan.local_utility_pushes {
         utilities::apply_push(ui, state);
     }
+    if plan.refresh_hosts {
+        let summaries = ui.host_summaries();
+        if !summaries.is_empty() {
+            ui.apply_hosts(summaries);
+        }
+    }
     for (host_id, state) in plan.usage_pushes {
         utilities::apply_usage_push(ui, &host_id, state);
     }
@@ -514,12 +535,6 @@ pub fn handle_backend_events(ui: Ui, events: Vec<backend::BackendEvent>) {
             );
         }
     }
-    if plan.refresh_hosts {
-        let summaries = ui.host_summaries();
-        if !summaries.is_empty() {
-            ui.apply_hosts(summaries);
-        }
-    }
     if plan.host_events.is_empty() {
         return;
     }
@@ -530,6 +545,16 @@ pub fn handle_backend_events(ui: Ui, events: Vec<backend::BackendEvent>) {
         #[cfg(not(target_arch = "wasm32"))]
         updates::refresh(ui);
         utilities::refresh(ui);
+    }
+    if !plan.usage_resync_hosts.is_empty() {
+        let active_usage_host = untracked(|| utilities::host(ui));
+        if plan
+            .usage_resync_hosts
+            .iter()
+            .any(|h| utilities::should_apply_usage_push(&active_usage_host, h))
+        {
+            utilities::usage_resync(ui, active_usage_host);
+        }
     }
     if plan.bump_github_epoch {
         ui.github.epoch.update(|v| *v += 1);

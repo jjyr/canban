@@ -57,6 +57,26 @@ pub fn CanbanWeb() -> impl IntoElement {
         }
     });
 
+    // Recover from cold-boot WS handshake race: if initial `usage.status` returned
+    // `{busy: true, readings: []}` before `/api/events` finished connecting (dropping the
+    // first `UsageChanged` push), re-query once the WebSocket reaches `Connected`.
+    let prev_ws_state = stored(untracked(backend_web::ws_connection_state));
+    effect(move || {
+        let cur = backend_web::ws_connection_state();
+        let was = prev_ws_state.replace(cur);
+        if cur == crate::web_engine::WsConnectionState::Connected
+            && was != crate::web_engine::WsConnectionState::Connected
+            && phase.get_untracked() == AuthPhase::Authenticated
+        {
+            let needs_usage = ui.usage.with_untracked(|v| {
+                v["busy"] == true || v["readings"].as_array().is_none_or(|rows| rows.is_empty())
+            });
+            if needs_usage {
+                crate::utilities::usage_resync(ui, untracked(|| crate::utilities::host(ui)));
+            }
+        }
+    });
+
     let hydrate_cached_snapshot = move |snapshot: canban_types::Snapshot| {
         let saved_project = ui
             .utility
@@ -284,6 +304,11 @@ pub fn CanbanWeb() -> impl IntoElement {
         let _ = busy.try_set(false);
         let _ = ui.project.try_set(String::new());
         let _ = ui.snapshot_ready.try_set(false);
+        if let Some(n) = ui.usage_epoch.try_get() {
+            let _ = ui.usage_epoch.try_set(n.wrapping_add(1));
+        }
+        let _ = ui.usage_loading.try_set(false);
+        let _ = ui.usage.try_set(serde_json::json!({"readings": []}));
         ui.pending_remote_project.replace(None);
         let _ = state.board_stage.try_set(String::new());
         let _ = ui.chats.draft.try_set(String::new());
@@ -440,6 +465,7 @@ pub fn CanbanWeb() -> impl IntoElement {
         backend_web::connect_events();
         backend_web::request_push_status();
         crate::utilities::refresh(ui);
+        crate::utilities::usage_resync(ui, untracked(|| crate::utilities::host(ui)));
         crate::presenter::refresh(ui);
     };
 
@@ -493,6 +519,10 @@ pub fn CanbanWeb() -> impl IntoElement {
                             backend_web::clear_pair_query_param();
                         }
                         backend_web::flush_outbox();
+                        crate::utilities::usage_resync(
+                            ui,
+                            untracked(|| crate::utilities::host(ui)),
+                        );
                         crate::presenter::refresh(ui);
                         return;
                     }

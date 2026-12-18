@@ -730,6 +730,39 @@ impl Ui {
         self.snapshot
             .with_untracked(|s| s.project_host(&pid).to_owned())
     }
+    /// Reactive counterpart to [`Self::active_project_host`] that subscribes to project,
+    /// snapshot, and (on pure-remote mobile) host-list updates.
+    pub fn active_project_host_tracked(self) -> String {
+        let pid = self.project.get();
+        #[cfg(not(target_arch = "wasm32"))]
+        let pure_remote = self.backend().is_some_and(|b| b.remote_client().is_some());
+        #[cfg(target_arch = "wasm32")]
+        let pure_remote = false;
+
+        if !pid.is_empty() {
+            let resolved = self.snapshot.with(|s| s.project_host(&pid).to_owned());
+            if !pure_remote || resolved != "local" {
+                return resolved;
+            }
+            if let Some((h, _)) = canban_types::split_qualified_host_id(&pid)
+                && h != "local"
+                && self.hosts.with(|hosts| hosts.iter().any(|x| x.id == h))
+            {
+                return h.to_owned();
+            }
+        }
+        if pure_remote {
+            return self.hosts.with(|hosts| {
+                hosts
+                    .iter()
+                    .find(|h| !h.is_local && h.is_connected())
+                    .or_else(|| hosts.iter().find(|h| !h.is_local))
+                    .map(|h| h.id.clone())
+                    .unwrap_or_default()
+            });
+        }
+        "local".into()
+    }
     pub fn is_active_project_offline(self) -> bool {
         let pid = self.project.get();
         if pid.is_empty() {
