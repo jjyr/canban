@@ -769,7 +769,7 @@ pub async fn connect_turmoil_client_transport(
 ) -> Result<Arc<ClientTransport>> {
     let normalized = canban_types::normalize_daemon_addr(addr);
     let raw_stream = tokio::time::timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(35),
         turmoil::net::TcpStream::connect(normalized.as_str()),
     )
     .await

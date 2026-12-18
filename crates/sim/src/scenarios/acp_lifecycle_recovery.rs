@@ -934,6 +934,18 @@ pub fn run(seed: u64) -> Result<u64> {
                     .any(|(mime, data)| mime == "image/png" && data == TEST_PNG_B64),
                 "codex app-server turn/start must deliver image input block"
             );
+            // Verify Codex `turn/start` populates `_meta.canban` so global zero-dup oracle is
+            // strictly enforced for Codex turns too (Item #4/#5).
+            let codex_tel = st
+                .prompt_telemetry
+                .iter()
+                .rev()
+                .find(|t| t.thread_id.as_deref() == Some(codex_thread_id.as_str()))
+                .context("codex turn/start must populate _meta.canban.thread_id in SimAcpPromptTelemetry")?;
+            ensure!(
+                codex_tel.trigger_message_id.is_some() && codex_tel.client_request_key.is_some(),
+                "codex turn/start must populate _meta.canban.trigger_message_id and client_request_key: {codex_tel:?}"
+            );
         }
         let codex_msgs: Vec<ChatMessage> = serde_json::from_value(
             world.server_call(
@@ -1597,6 +1609,433 @@ pub fn run(seed: u64) -> Result<u64> {
             "expected pure ChatDelta batch to yield BackendRefreshAction::None, got {:?}",
             delta_plan.refresh_action
         );
+
+        // =====================================================================
+        // Item #4 Lifecycle & Race Verification:
+        // 1. Mid-handshake `initialize`/`session_new` cancel & steer race -> ZERO zombie/overlapping `session/prompt`
+        // 2. Offline `chat.steer` -> offline `chat.cancel` suppresses `trigger_turn` on replay
+        // 3. Offline multi-send (`k1`, `k2`) replay on same thread never strands Turn #2
+        // 4. Archive thread mid-stream cancels active ACP turn & rejects new sends (409 / archived)
+        // 5. `chat.new_context` on virtual `thread:card:<id>` persists generation cleanly
+        // =====================================================================
+        {
+            // (1a) Mid-handshake `chat.cancel` race during delayed `initialize`/`session/new`:
+            let hs_cancel_tid = world.server_call(
+                "local-server",
+                "chat.thread.create",
+                json!({
+                    "scope_id": canban_types::GLOBAL_PROJECT_ID,
+                    "title": "Mid-handshake cancel race",
+                }),
+            )?["thread"]["id"]
+                .as_str()
+                .context("mid-handshake cancel thread missing id")?
+                .to_owned();
+            acp.set_handshake_delay_ms(400);
+            let prompts_before_hs_cancel = acp
+                .prompt_telemetry()
+                .into_iter()
+                .filter(|t| t.thread_id.as_deref() == Some(hs_cancel_tid.as_str()))
+                .count();
+            let hs_send = world.server_call(
+                "local-server",
+                "chat.send",
+                json!({
+                    "thread_id": hs_cancel_tid,
+                    "client_request_key": format!("hs-cancel-{seed}"),
+                    "text": "Cancel me while still in initialize/session_new",
+                    "trigger_turn": true,
+                }),
+            )?;
+            let hs_aid = hs_send["assistant_message_id"]
+                .as_str()
+                .context("hs_send missing assistant_message_id")?
+                .to_owned();
+            // Advance 100ms (strictly inside the 400ms handshake delay!), then cancel!
+            world.advance(Duration::from_millis(100))?;
+            let _ = world.server_call(
+                "local-server",
+                "chat.cancel",
+                json!({ "thread_id": hs_cancel_tid }),
+            )?;
+            world.wait_until(5_000, |w| {
+                let srv = w.server("local-server").unwrap();
+                let list = srv.call(
+                    "chat.messages.list",
+                    json!({ "thread_id": hs_cancel_tid, "limit": 20 }),
+                )?;
+                let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+                Ok(msgs
+                    .iter()
+                    .any(|m| m.id == hs_aid && m.status != ChatMessageStatus::Streaming))
+            })?;
+            // Advance past handshake delay to ensure no zombie `session/prompt` arrives late!
+            world.advance(Duration::from_millis(900))?;
+            let prompts_after_hs_cancel = acp
+                .prompt_telemetry()
+                .into_iter()
+                .filter(|t| t.thread_id.as_deref() == Some(hs_cancel_tid.as_str()))
+                .count();
+            ensure!(
+                prompts_after_hs_cancel == prompts_before_hs_cancel,
+                "mid-handshake chat.cancel produced a zombie session/prompt delivery! before={prompts_before_hs_cancel}, after={prompts_after_hs_cancel}"
+            );
+
+            // (1b) Mid-handshake `chat.steer` race during delayed `initialize`/`session/new`:
+            let hs_steer_tid = world.server_call(
+                "local-server",
+                "chat.thread.create",
+                json!({
+                    "scope_id": canban_types::GLOBAL_PROJECT_ID,
+                    "title": "Mid-handshake steer race",
+                }),
+            )?["thread"]["id"]
+                .as_str()
+                .context("mid-handshake steer thread missing id")?
+                .to_owned();
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Steered post-handshake reply OK." }
+                })],
+                ..SimAcpScriptedTurn::default()
+            });
+            let _ = world.server_call(
+                "local-server",
+                "chat.send",
+                json!({
+                    "thread_id": hs_steer_tid,
+                    "client_request_key": format!("hs-steer-1-{seed}"),
+                    "text": "Initial turn still handshaking",
+                    "trigger_turn": true,
+                }),
+            )?;
+            world.advance(Duration::from_millis(100))?;
+            let hs_steer_resp = world.server_call(
+                "local-server",
+                "chat.steer",
+                json!({
+                    "thread_id": hs_steer_tid,
+                    "client_request_key": format!("hs-steer-2-{seed}"),
+                    "text": "Steer while initial handshake in flight",
+                }),
+            )?;
+            let hs_steer_aid = hs_steer_resp["assistant_message_id"]
+                .as_str()
+                .context("hs_steer missing assistant_message_id")?
+                .to_owned();
+            acp.set_handshake_delay_ms(0);
+            world.wait_until(8_000, |w| {
+                let srv = w.server("local-server").unwrap();
+                let list = srv.call(
+                    "chat.messages.list",
+                    json!({ "thread_id": hs_steer_tid, "limit": 20 }),
+                )?;
+                let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+                Ok(msgs
+                    .iter()
+                    .any(|m| m.id == hs_steer_aid && m.status == ChatMessageStatus::Completed))
+            })?;
+            let max_conc = acp
+                .max_concurrent_prompts_by_thread()
+                .get(&hs_steer_tid)
+                .copied()
+                .unwrap_or(0);
+            ensure!(
+                max_conc <= 1,
+                "mid-handshake steer produced overlapping session/prompt (max_concurrent={max_conc})"
+            );
+            world.hit("acp.mid_handshake_cancel_steer_zero_zombie");
+
+            // (2) Offline `chat.steer` -> offline `chat.cancel` via `WebSyncEngine` suppresses
+            //     `trigger_turn` on reconnect replay!
+            let suppress_tid = world.server_call(
+                "local-server",
+                "chat.thread.create",
+                json!({
+                    "scope_id": canban_types::GLOBAL_PROJECT_ID,
+                    "title": "Offline steer-then-cancel suppression",
+                }),
+            )?["thread"]["id"]
+                .as_str()
+                .context("suppress thread missing id")?
+                .to_owned();
+            let mut web_eng = canban_ui::web_sync::WebSyncEngine::new();
+            web_eng.update_server_snapshot(world.server("local-server").unwrap().snapshot()?);
+            let t_off = world.now_ms();
+            let _ = web_eng
+                .try_enqueue_offline(
+                    "chat.steer",
+                    &json!({
+                        "thread_id": suppress_tid,
+                        "client_request_key": format!("off-steer-cancel-{seed}"),
+                        "text": "Steered while offline then cancelled before reconnect",
+                    }),
+                    t_off,
+                )
+                .context("chat.steer must queue offline")??;
+            let _ = web_eng
+                .try_enqueue_offline(
+                    "chat.cancel",
+                    &json!({ "thread_id": suppress_tid }),
+                    t_off + 10,
+                )
+                .context("chat.cancel must queue offline")??;
+            let prompts_before_suppress = acp
+                .prompt_telemetry()
+                .into_iter()
+                .filter(|t| t.thread_id.as_deref() == Some(suppress_tid.as_str()))
+                .count();
+            while let Some(replay) = web_eng.next_ready_replay(world.now_ms()) {
+                let resp = world.server_call("local-server", replay.method, replay.params)?;
+                let _ = web_eng.record_replay_ok(&replay.mutation_id, &resp, world.now_ms());
+            }
+            world.advance(Duration::from_millis(300))?;
+            let prompts_after_suppress = acp
+                .prompt_telemetry()
+                .into_iter()
+                .filter(|t| t.thread_id.as_deref() == Some(suppress_tid.as_str()))
+                .count();
+            ensure!(
+                prompts_after_suppress == prompts_before_suppress,
+                "offline chat.steer followed by offline chat.cancel MUST suppress trigger_turn on replay (before={prompts_before_suppress}, after={prompts_after_suppress})"
+            );
+
+            // (3) Offline multi-send (`k1`, `k2`) replay on same thread never strands Turn #2!
+            let multi_tid = world.server_call(
+                "local-server",
+                "chat.thread.create",
+                json!({
+                    "scope_id": canban_types::GLOBAL_PROJECT_ID,
+                    "title": "Offline multi-send never strands turn 2",
+                }),
+            )?["thread"]["id"]
+                .as_str()
+                .context("multi_tid missing id")?
+                .to_owned();
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Multi-send reply 1." }
+                })],
+                inter_chunk_delay_ms: 80,
+                ..SimAcpScriptedTurn::default()
+            });
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Multi-send reply 2." }
+                })],
+                ..SimAcpScriptedTurn::default()
+            });
+            let mut multi_eng = canban_ui::web_sync::WebSyncEngine::new();
+            multi_eng.update_server_snapshot(world.server("local-server").unwrap().snapshot()?);
+            let k1 = format!("off-multi-k1-{seed}");
+            let k2 = format!("off-multi-k2-{seed}");
+            let _ = multi_eng
+                .try_enqueue_offline(
+                    "chat.send",
+                    &json!({
+                        "thread_id": multi_tid,
+                        "client_request_key": k1,
+                        "text": "Offline turn 1",
+                        "trigger_turn": true,
+                    }),
+                    world.now_ms(),
+                )
+                .context("k1 must queue offline")??;
+            let _ = multi_eng
+                .try_enqueue_offline(
+                    "chat.send",
+                    &json!({
+                        "thread_id": multi_tid,
+                        "client_request_key": k2,
+                        "text": "Offline turn 2",
+                        "trigger_turn": true,
+                    }),
+                    world.now_ms() + 5,
+                )
+                .context("k2 must queue offline")??;
+            // Replay FIFO through `WebSyncEngine` (handling transient retry if Turn #1 is active):
+            let mut replayed_k2_ok = false;
+            world.wait_until(10_000, |w| {
+                if !multi_eng.has_queued_ops() {
+                    return Ok(true);
+                }
+                if let Some(replay) = multi_eng.next_ready_replay(w.now_ms()) {
+                    match w
+                        .server("local-server")
+                        .unwrap()
+                        .call(replay.method, replay.params)
+                    {
+                        Ok(resp) => {
+                            if replay.mutation_id == k2 {
+                                replayed_k2_ok = true;
+                            }
+                            let _ =
+                                multi_eng.record_replay_ok(&replay.mutation_id, &resp, w.now_ms());
+                        }
+                        Err(err) => {
+                            let _ = multi_eng.record_replay_err(
+                                &replay.mutation_id,
+                                &err.to_string(),
+                                false,
+                                w.now_ms(),
+                            );
+                        }
+                    }
+                }
+                Ok(!multi_eng.has_queued_ops())
+            })?;
+            ensure!(replayed_k2_ok, "k2 failed to replay cleanly");
+            world.wait_until(10_000, |w| {
+                let srv = w.server("local-server").unwrap();
+                let list = srv.call(
+                    "chat.messages.list",
+                    json!({ "thread_id": multi_tid, "limit": 20 }),
+                )?;
+                let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+                let completed_bot_replies = msgs
+                    .iter()
+                    .filter(|m| {
+                        m.sender_kind == canban_bots::ChatSenderKind::Bot
+                            && m.status == ChatMessageStatus::Completed
+                    })
+                    .count();
+                let any_streaming = msgs
+                    .iter()
+                    .any(|m| m.status == ChatMessageStatus::Streaming);
+                Ok(completed_bot_replies >= 2 && !any_streaming)
+            })?;
+            world.hit("acp.offline_multi_send_and_steer_cancel_verified");
+
+            // (4) Archiving a thread mid-stream cancels active ACP turn & rejects new sends (409 / archived)!
+            let arch_tid = world.server_call(
+                "local-server",
+                "chat.thread.create",
+                json!({
+                    "scope_id": canban_types::GLOBAL_PROJECT_ID,
+                    "title": "Archive mid-stream thread",
+                }),
+            )?["thread"]["id"]
+                .as_str()
+                .context("arch_tid missing id")?
+                .to_owned();
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "Chunk before archive..." }
+                    }),
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "Should not finish after archive" }
+                    }),
+                ],
+                permission_request: Some(SimAcpPermissionSpec::default()),
+                ..SimAcpScriptedTurn::default()
+            });
+            let arch_send = world.server_call(
+                "local-server",
+                "chat.send",
+                json!({
+                    "thread_id": arch_tid,
+                    "client_request_key": format!("arch-stream-{seed}"),
+                    "text": "Start streaming before archive",
+                    "trigger_turn": true,
+                }),
+            )?;
+            let arch_aid = arch_send["assistant_message_id"]
+                .as_str()
+                .context("arch_send missing assistant_message_id")?
+                .to_owned();
+            world.wait_until(5_000, |w| {
+                let snap = w.server("local-server").unwrap().snapshot()?;
+                Ok(snap
+                    .acp_sessions
+                    .iter()
+                    .any(|s| s.thread_id == arch_tid && s.state.is_active()))
+            })?;
+            let _ = world.server_call(
+                "local-server",
+                "chat.thread.update",
+                json!({ "thread_id": arch_tid, "archived": true }),
+            )?;
+            world.wait_until(5_000, |w| {
+                let srv = w.server("local-server").unwrap();
+                let snap = srv.snapshot()?;
+                let inactive = !snap
+                    .acp_sessions
+                    .iter()
+                    .any(|s| s.thread_id == arch_tid && s.state.is_active());
+                let list = srv.call(
+                    "chat.messages.list",
+                    json!({ "thread_id": arch_tid, "limit": 20 }),
+                )?;
+                let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+                let settled = msgs
+                    .iter()
+                    .any(|m| m.id == arch_aid && m.status != ChatMessageStatus::Streaming);
+                Ok(inactive && settled)
+            })?;
+            let rejected_err = world
+                .server_call(
+                    "local-server",
+                    "chat.send",
+                    json!({
+                        "thread_id": arch_tid,
+                        "client_request_key": format!("arch-rejected-{seed}"),
+                        "text": "Must be rejected on archived thread",
+                    }),
+                )
+                .expect_err("chat.send on archived thread MUST be rejected")
+                .to_string();
+            ensure!(
+                rejected_err.to_ascii_lowercase().contains("archived")
+                    || rejected_err.contains("409"),
+                "expected archived/409 rejection error, got: {rejected_err}"
+            );
+            world.hit("acp.archive_mid_stream_cancels_and_rejects");
+
+            // (5) `chat.new_context` on virtual `thread:card:<id>` persists generation cleanly!
+            let vcard = world.server_call(
+                "local-server",
+                "card.create",
+                json!({
+                    "project_id": canban_types::GLOBAL_PROJECT_ID,
+                    "title": format!("Virtual Card NewContext {seed}"),
+                    "body": "Card body",
+                }),
+            )?;
+            let vcard_id = vcard["id"].as_str().context("vcard missing id")?.to_owned();
+            let vcard_tid = format!("thread:card:{vcard_id}");
+            let nc_res = world.server_call(
+                "local-server",
+                "chat.new_context",
+                json!({ "thread_id": vcard_tid }),
+            )?;
+            let gen_after = nc_res["generation"].as_u64().unwrap_or(0);
+            ensure!(
+                gen_after >= 2,
+                "chat.new_context on virtual thread:card:<id> must increment generation >= 2: {nc_res}"
+            );
+            let nc_res_2 = world.server_call(
+                "local-server",
+                "chat.new_context",
+                json!({ "thread_id": vcard_tid }),
+            )?;
+            let gen_after_2 = nc_res_2["generation"].as_u64().unwrap_or(0);
+            ensure!(
+                gen_after_2 == gen_after + 1,
+                "second chat.new_context on virtual thread:card:<id> must persist & increment generation (first={gen_after}, second={gen_after_2}): {nc_res_2}"
+            );
+            let snap_after_nc = world.server("local-server").unwrap().snapshot()?;
+            ensure!(
+                snap_after_nc.chat_threads.iter().any(|t| t.id == vcard_tid),
+                "virtual card thread '{vcard_tid}' must be materialized and persisted after chat.new_context"
+            );
+            world.hit("acp.card_thread_new_context_persisted");
+        }
 
         world.heal_and_quiesce(15_000)?;
         oracle.check_quiescent_invariants(world)?;

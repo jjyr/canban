@@ -999,6 +999,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.bots_action_card_sync_checked",
     "oracle.bots_card_embed_checked",
     "oracle.acp_payload_invariants_checked",
+    "oracle.acp_zero_duplicate_delivery_checked",
     "oracle.channel_protocol_invariants_checked",
     "desktop_live_chat.chat_topic_preserved",
     "desktop_live_chat.chat_delta_streamed",
@@ -1013,6 +1014,10 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "acp.agy_profile_resolution_no_fallback",
     "acp.codex_app_server_framing",
     "acp.subagent_lifecycle_verified",
+    "acp.mid_handshake_cancel_steer_zero_zombie",
+    "acp.offline_multi_send_and_steer_cancel_verified",
+    "acp.archive_mid_stream_cancels_and_rejects",
+    "acp.card_thread_new_context_persisted",
     "mcp.sock_isolation_verified",
     "mcp.token_forged_expired_revoked_rejected",
     "mcp.auto_vs_require_approval_verified",
@@ -1089,11 +1094,19 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "web_flaky.chat_cache_eviction_and_corrupt_recovery_verified",
     "web_flaky.offline_outbox_reconnect_cache_parity_verified",
     "web_flaky.chat_load_error_retry_recovery_verified",
+    "web_flaky.streaming_zero_state_changed_storm",
+    "web_flaky.web_sync_engine_outbox_and_sync_actions",
+    "web_flaky.web_sync_engine_monotonic_read_cache",
     "multihost_ui.issue1_zero_lag_remote_chat_and_deltas",
     "multihost_ui.issue2_composer_input_history",
     "multihost_ui.issue3_offline_local_intent_and_fifo_replay",
     "multihost_ui.issue4_cache_first_instant_switching",
     "multihost_ui.issue5_no_banners_and_compact_reconnect_status",
+    "multihost_ui.webui_mounted_sync_engine_and_wan_bounds",
+    "multihost_ui.item4_lifecycle_queue_drain_and_dedup",
+    "multihost_ui.item6_wan_jitter_and_monotonic_sync",
+    "multihost_ui.item7_idle_zero_rpc_and_streaming_efficiency",
+    "multihost_ui.item8_strict_virtual_clock_bounds",
     "workflow_bot_acp.completed_verified",
     "workflow_bot_acp.retry_verified",
     "workflow_bot_acp.cancel_verified",
@@ -1199,15 +1212,22 @@ const MULTIHOST_CHAT_FASTPATH_REQUIRED_COVERAGE: &[&str] = &[
     "multihost_chat_fastpath.wan_handshake_subscribe_under_high_rtt",
     "multihost_chat_fastpath.next_retry_at_lifecycle",
     "multihost_chat_fastpath.remote_channel_rpc_routing",
+    "multihost_chat_fastpath.agent_received_zero_extra_delay",
 ];
 
 const MULTIHOST_UI_INTERACTION_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.bots_invariants_checked",
+    "oracle.acp_zero_duplicate_delivery_checked",
     "multihost_ui.issue1_zero_lag_remote_chat_and_deltas",
     "multihost_ui.issue2_composer_input_history",
     "multihost_ui.issue3_offline_local_intent_and_fifo_replay",
     "multihost_ui.issue4_cache_first_instant_switching",
     "multihost_ui.issue5_no_banners_and_compact_reconnect_status",
+    "multihost_ui.webui_mounted_sync_engine_and_wan_bounds",
+    "multihost_ui.item4_lifecycle_queue_drain_and_dedup",
+    "multihost_ui.item6_wan_jitter_and_monotonic_sync",
+    "multihost_ui.item7_idle_zero_rpc_and_streaming_efficiency",
+    "multihost_ui.item8_strict_virtual_clock_bounds",
 ];
 
 fn full_suite_required_coverage() -> Vec<&'static str> {
@@ -1222,6 +1242,7 @@ fn full_suite_required_coverage() -> Vec<&'static str> {
 const ACP_LIFECYCLE_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.bots_invariants_checked",
     "oracle.acp_payload_invariants_checked",
+    "oracle.acp_zero_duplicate_delivery_checked",
     "desktop_live_chat.chat_topic_preserved",
     "desktop_live_chat.chat_delta_streamed",
     "acp.partial_chunks_and_tool_call",
@@ -1235,6 +1256,10 @@ const ACP_LIFECYCLE_REQUIRED_COVERAGE: &[&str] = &[
     "acp.agy_profile_resolution_no_fallback",
     "acp.codex_app_server_framing",
     "acp.subagent_lifecycle_verified",
+    "acp.mid_handshake_cancel_steer_zero_zombie",
+    "acp.offline_multi_send_and_steer_cancel_verified",
+    "acp.archive_mid_stream_cancels_and_rejects",
+    "acp.card_thread_new_context_persisted",
 ];
 
 const ACP_SUBAGENT_PROTOCOLS_REQUIRED_COVERAGE: &[&str] = &[
@@ -1359,6 +1384,9 @@ const WEB_FLAKY_RECONNECT_AND_STREAM_REQUIRED_COVERAGE: &[&str] = &[
     "web_flaky.chat_cache_eviction_and_corrupt_recovery_verified",
     "web_flaky.offline_outbox_reconnect_cache_parity_verified",
     "web_flaky.chat_load_error_retry_recovery_verified",
+    "web_flaky.streaming_zero_state_changed_storm",
+    "web_flaky.web_sync_engine_outbox_and_sync_actions",
+    "web_flaky.web_sync_engine_monotonic_read_cache",
 ];
 
 const WORKFLOW_BOT_ACP_EXECUTION_REQUIRED_COVERAGE: &[&str] = &[
@@ -1461,6 +1489,7 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.bots_invariants_checked",
     "oracle.bots_client_server_parity_checked",
     "oracle.acp_payload_invariants_checked",
+    "oracle.acp_zero_duplicate_delivery_checked",
     "oracle.channel_protocol_invariants_checked",
     "oracle.interactive_latency_budget_checked",
     "oracle.interactive_latency_budget_verified",
@@ -1522,6 +1551,11 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "chaos.card_resolve_reopen",
     "chaos.ranked_card_move",
     "chaos.natural_quiesce_recovered",
+    "chaos.ui_wan_swarm.desktop",
+    "chaos.ui_wan_swarm.mobile",
+    "chaos.ui_wan_swarm.webui",
+    "chaos.wan.asymmetric_jitter_spike",
+    "chaos.wire_and_app_state_budget_checked",
 ];
 
 const CHAOS_SWARM_PROFILE_REQUIRED_COVERAGE: &[&str] = &[
@@ -2975,8 +3009,8 @@ mod tests {
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(
             all.len(),
-            284,
-            "full suite coverage gate must require 284 properties"
+            325,
+            "full suite coverage gate must require 325 properties"
         );
         assert_eq!(
             unique.len(),
@@ -3032,8 +3066,8 @@ mod tests {
         let chaos_unique: BTreeSet<&str> = chaos_all.iter().copied().collect();
         assert_eq!(
             chaos_all.len(),
-            85,
-            "chaos random coverage gate must require 85 properties"
+            92,
+            "chaos random coverage gate must require 92 properties"
         );
         assert_eq!(
             chaos_unique.len(),
@@ -3049,8 +3083,8 @@ mod tests {
         let chaos_24_unique: BTreeSet<&str> = chaos_24_all.iter().copied().collect();
         assert_eq!(
             chaos_24_all.len(),
-            91,
-            "chaos 24-seed coverage gate must require 91 properties"
+            98,
+            "chaos 24-seed coverage gate must require 98 properties"
         );
         assert_eq!(
             chaos_24_unique.len(),

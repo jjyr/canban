@@ -40,6 +40,7 @@ pub(crate) fn check_bots_invariants_cached(
     cache: &StepSnapshotCache,
 ) -> Result<()> {
     check_untrusted_hard_wall_policy()?;
+    check_global_acp_zero_duplicate_delivery(world)?;
 
     for (host_name, handle) in &world.servers {
         let Some(server) = handle.server() else {
@@ -769,6 +770,68 @@ pub(crate) fn check_bots_client_server_parity_cached(
     }
 
     world.hit("oracle.bots_client_server_parity_checked");
+    Ok(())
+}
+
+/// Global ACP zero-duplicate & zero-overlap delivery invariant checked across every live host
+/// in `world` on every step and at quiescence:
+/// 1. At most 1 `session/prompt` / `turn/start` delivered per `(thread_id, trigger_message_id)`
+///    and per `(thread_id, client_request_key)`.
+/// 2. At most 1 `turn/steer` delivered per `(child_session_id, client_request_key)`.
+/// 3. Zero overlapping concurrent `session/prompt` executions on the same `thread_id`
+///    (`max_concurrent_prompts_by_thread <= 1`).
+fn check_global_acp_zero_duplicate_delivery(world: &SimWorld) -> Result<()> {
+    let mut checked_any = false;
+    for (host_name, handle) in &world.servers {
+        let prompts = handle.acp.prompt_telemetry();
+        let mut seen_trigger_ids: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut seen_request_keys: BTreeSet<(String, String)> = BTreeSet::new();
+        for rec in &prompts {
+            checked_any = true;
+            let thread_key = rec
+                .thread_id
+                .clone()
+                .unwrap_or_else(|| rec.session_id.clone());
+            if let Some(ref trig) = rec.trigger_message_id {
+                ensure!(
+                    seen_trigger_ids.insert((thread_key.clone(), trig.clone())),
+                    "[{host_name}] GLOBAL ACP DUPLICATE DELIVERY VIOLATION: trigger_message_id='{trig}' delivered >1 time for thread='{thread_key}' (acp_session_id='{}')",
+                    rec.acp_session_id
+                );
+            }
+            if let Some(ref req_key) = rec.client_request_key {
+                ensure!(
+                    seen_request_keys.insert((thread_key.clone(), req_key.clone())),
+                    "[{host_name}] GLOBAL ACP DUPLICATE DELIVERY VIOLATION: client_request_key='{req_key}' delivered >1 time for thread='{thread_key}' (acp_session_id='{}')",
+                    rec.acp_session_id
+                );
+            }
+        }
+
+        let steers = handle.acp.steer_telemetry();
+        let mut seen_steer_keys: BTreeSet<(String, String)> = BTreeSet::new();
+        for rec in &steers {
+            checked_any = true;
+            if let Some(ref req_key) = rec.client_request_key {
+                ensure!(
+                    seen_steer_keys.insert((rec.child_session_id.clone(), req_key.clone())),
+                    "[{host_name}] GLOBAL ACP DUPLICATE STEER VIOLATION: client_request_key='{req_key}' delivered >1 time to child_session_id='{}'",
+                    rec.child_session_id
+                );
+            }
+        }
+
+        for (thread_key, max_conc) in handle.acp.max_concurrent_prompts_by_thread() {
+            checked_any = true;
+            ensure!(
+                max_conc <= 1,
+                "[{host_name}] GLOBAL ACP OVERLAPPING CONCURRENT PROMPT VIOLATION: thread='{thread_key}' had max_concurrent_prompts={max_conc} (> 1)"
+            );
+        }
+    }
+    if checked_any {
+        world.hit("oracle.acp_zero_duplicate_delivery_checked");
+    }
     Ok(())
 }
 

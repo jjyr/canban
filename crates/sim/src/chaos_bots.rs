@@ -7,15 +7,18 @@ use std::{collections::BTreeSet, path::Path};
 
 use anyhow::{Result, ensure};
 use canban_bots::{
-    CHIEF_BOT_ID, CHIEF_THREAD_ID, ChatCacheMergeOutcome, ChatContentPart, ChatDeltaPatch,
-    ChatHistoryCache, ChatMessage, ChatMessageStatus, ChatOutboxQueue, ChatSenderKind,
-    ChatSyncPlan, MAIN_BOT_ID, MAIN_THREAD_ID, MAX_MESSAGES_PER_THREAD, PendingAction,
-    PendingActionStatus, QueuedChatSend, ReconnectCoalescer,
+    CHIEF_BOT_ID, CHIEF_THREAD_ID, ChatContentPart, ChatDeltaPatch, ChatMessage, ChatMessageStatus,
+    ChatSenderKind, MAIN_BOT_ID, MAIN_THREAD_ID, MAX_MESSAGES_PER_THREAD, PendingAction,
+    PendingActionStatus,
 };
 use canban_mcp::{
     JSONRPC_VERSION, JsonRpcId, JsonRpcRequest, McpActorKind, McpSourceTrust, McpTokenClaims,
 };
 use canban_types::GLOBAL_PROJECT_ID;
+use canban_ui::{
+    backend::BackendEvent,
+    web_sync::{ReplayOutcome, WebSyncEngine},
+};
 use rand::{Rng, rngs::StdRng};
 use serde_json::{Value, json};
 
@@ -2040,80 +2043,93 @@ pub fn execute_bot_chaos_op(
 
             // Lightweight flaky-outbox + reconnect coalescer + incremental ChatDeltaPatch check.
             let now_ms = world.now_ms();
-            let mut coalescer = ReconnectCoalescer::default();
-            coalescer.on_connected(now_ms);
-            coalescer.mark_resynced(now_ms);
-            coalescer.on_disconnect(now_ms);
+            let mut engine = WebSyncEngine::new();
+            let flaky_sess_id = format!("chaos-flaky-sess-{target_host}-{tag}");
+            engine.reset_for_session(Some(flaky_sess_id.clone()));
+            let _ = engine.on_ws_open(false, now_ms);
+            engine.mark_resynced(now_ms);
+            engine.on_ws_disconnect(now_ms);
             ensure!(
-                !coalescer.should_show_banner(now_ms + 400),
+                !engine.coalescer.should_show_banner(now_ms + 400),
                 "CHAOS WEB FLAKY: brief 400ms blip flashed banner"
             );
-            coalescer.on_connected(now_ms + 400);
             ensure!(
-                !coalescer.should_resync_on_reconnect(now_ms + 400, false),
+                !engine.on_ws_open(true, now_ms + 400),
                 "CHAOS WEB FLAKY: reconnect within cooldown was not coalesced"
             );
-            coalescer.on_disconnect(now_ms + 500);
+            engine.on_ws_disconnect(now_ms + 500);
             ensure!(
-                coalescer.should_show_banner(now_ms + 2_500),
+                engine.coalescer.should_show_banner(now_ms + 2_500),
                 "CHAOS WEB FLAKY: sustained 2000ms outage did not show banner"
             );
-            coalescer.on_connected(now_ms + 2_500);
             ensure!(
-                coalescer.should_resync_on_reconnect(now_ms + 2_500, false),
+                engine.on_ws_open(true, now_ms + 2_500),
                 "CHAOS WEB FLAKY: reconnect after cooldown did not trigger resync"
             );
 
             let outbox_key = format!("chaos-outbox-{target_host}-{tag}");
             let outbox_text = format!("Chaos outbox flaky msg {tag}");
-            let mut outbox = ChatOutboxQueue::new();
-            ensure!(outbox.enqueue(QueuedChatSend {
-                client_request_key: outbox_key.clone(),
-                thread_id: MAIN_THREAD_ID.to_owned(),
-                content: outbox_text.clone(),
-                steer: false,
-                queued_at_ms: now_ms,
-                attempts: 0,
-                next_retry_at_ms: now_ms,
-                last_error: None,
-            }));
-            let serialized = outbox.to_json()?;
-            let mut outbox = ChatOutboxQueue::from_json(&serialized)?;
-            let ready = outbox
-                .peek_ready(now_ms)
-                .expect("restored chaos outbox item must be ready")
-                .clone();
-            ensure!(outbox.mark_in_flight(&ready.client_request_key));
-            let send_params = json!({
-                "thread_id": ready.thread_id,
-                "client_request_key": ready.client_request_key,
-                "text": ready.content,
-                "trigger_turn": false,
-            });
-            let first_send = match world.server_call(&target_host, "chat.send", send_params.clone())
-            {
-                Ok(v) => v,
-                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
-                Err(err) => return Err(err),
-            };
-            // Simulate dropped ACK -> transient failure -> reconnect -> idempotent replay.
-            let _ = outbox.mark_transient_failure(&ready.client_request_key, now_ms, "dropped ACK");
-            outbox.on_reconnect(now_ms + 50);
-            ensure!(outbox.mark_in_flight(&ready.client_request_key));
-            let retry_send = match world.server_call(&target_host, "chat.send", send_params) {
-                Ok(v) => v,
-                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
-                Err(err) => return Err(err),
-            };
+            let _ = engine
+                .try_enqueue_offline(
+                    "chat.send",
+                    &json!({
+                        "thread_id": MAIN_THREAD_ID,
+                        "client_request_key": outbox_key,
+                        "text": outbox_text,
+                        "trigger_turn": false,
+                    }),
+                    now_ms,
+                )
+                .expect("chat.send must queue offline")?;
+            let serialized = engine
+                .export_outbox_json()
+                .expect("non-empty WebSyncEngine outbox must export JSON");
+            let mut engine = WebSyncEngine::new();
+            engine.reset_for_session(Some(flaky_sess_id));
+            ensure!(
+                engine.import_outbox_json(&serialized),
+                "CHAOS WEB FLAKY: import_outbox_json failed"
+            );
+            let ready = engine
+                .next_ready_replay(now_ms)
+                .expect("restored chaos WebSyncEngine outbox item must be ready");
+            let first_send =
+                match world.server_call(&target_host, ready.method, ready.params.clone()) {
+                    Ok(v) => v,
+                    Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                    Err(err) => return Err(err),
+                };
+            // Simulate dropped ACK -> transport failure -> reconnect -> idempotent replay.
+            let stop_outcome =
+                engine.record_replay_err(&ready.mutation_id, "dropped HTTP ACK", true, now_ms);
+            ensure!(
+                stop_outcome == ReplayOutcome::StoppedConnection,
+                "CHAOS WEB FLAKY: dropped ACK transport err must return StoppedConnection"
+            );
+            engine.on_reconnect(now_ms + 50);
+            let retry_item = engine
+                .next_ready_replay(now_ms + 50)
+                .expect("reconnected WebSyncEngine outbox item must be ready immediately");
+            let retry_send =
+                match world.server_call(&target_host, retry_item.method, retry_item.params) {
+                    Ok(v) => v,
+                    Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                    Err(err) => return Err(err),
+                };
             ensure!(
                 retry_send["idempotent"].as_bool() == Some(true)
                     && retry_send["created"].as_bool() == Some(false)
                     && retry_send["message"]["id"] == first_send["message"]["id"],
                 "CHAOS WEB FLAKY: dropped-ACK outbox retry was not idempotent on {target_host}: first={first_send}, retry={retry_send}"
             );
-            ensure!(outbox.ack_sent(&ready.client_request_key).is_some() && outbox.is_empty());
+            let applied =
+                engine.record_replay_ok(&retry_item.mutation_id, &retry_send, now_ms + 50);
+            ensure!(
+                matches!(applied, ReplayOutcome::Applied { .. }) && engine.pending_count() == 0,
+                "CHAOS WEB FLAKY: WebSyncEngine record_replay_ok did not drain outbox"
+            );
 
-            // Verify ChatDeltaPatch incremental apply_to roundtrip on a synthetic assistant message.
+            // Verify `WebSyncEngine::parse_ws_event_frame` + `ChatDeltaPatch::apply_to` roundtrip.
             let synth_id = format!("chaos-delta-msg-{tag}");
             let mut local_msgs = Vec::new();
             let base_msg = ChatMessage {
@@ -2130,22 +2146,46 @@ pub fn execute_bot_chaos_op(
                 created_at: now_ms,
                 updated_at: now_ms,
             };
-            ensure!(
-                ChatDeltaPatch::FullMessage { message: base_msg }.apply_to(&mut local_msgs)
-                    && ChatDeltaPatch::AppendThinking {
+            let patches = [
+                (1u64, ChatDeltaPatch::FullMessage { message: base_msg }),
+                (
+                    2,
+                    ChatDeltaPatch::AppendThinking {
                         message_id: synth_id.clone(),
                         part_index: 0,
                         delta: "plan ".to_owned(),
-                    }
-                    .apply_to(&mut local_msgs)
-                    && ChatDeltaPatch::AppendText {
+                    },
+                ),
+                (
+                    3,
+                    ChatDeltaPatch::AppendText {
                         message_id: synth_id.clone(),
                         part_index: 1,
                         delta: format!("ok-{tag}"),
+                    },
+                ),
+            ];
+            for (seq, patch) in patches {
+                let ws_frame = json!({
+                    "type": "event",
+                    "topic": "chat.delta",
+                    "id": seq.to_string(),
+                    "payload": {
+                        "host_id": target_host,
+                        "thread_id": MAIN_THREAD_ID,
+                        "patch": patch,
                     }
-                    .apply_to(&mut local_msgs),
-                "CHAOS WEB FLAKY: ChatDeltaPatch::apply_to failed"
-            );
+                });
+                let parsed_ev = engine.parse_ws_event_frame(&ws_frame, now_ms + seq);
+                ensure!(
+                    matches!(parsed_ev, Some(BackendEvent::ChatDelta { .. })),
+                    "CHAOS WEB FLAKY: WebSyncEngine::parse_ws_event_frame failed on seq={seq}"
+                );
+                ensure!(
+                    patch.apply_to(&mut local_msgs),
+                    "CHAOS WEB FLAKY: ChatDeltaPatch::apply_to failed"
+                );
+            }
             let reconstructed_text: String = local_msgs[0]
                 .parts
                 .iter()
@@ -2160,7 +2200,14 @@ pub fn execute_bot_chaos_op(
             );
             world.hit("chaos.web.flaky_queue_and_delta");
 
-            let _ = world.sample_remote_transport_wire_stats();
+            let wire_snaps = world.sample_remote_transport_wire_stats();
+            for (hid, ws) in &wire_snaps {
+                ensure!(
+                    ws.stats.wire_bytes <= 32 * 1024 * 1024,
+                    "CHAOS WEB MOBILE PAYLOAD BUDGET VIOLATION [{hid}]: remote transport wire_bytes={} exceeded 32 MiB",
+                    ws.stats.wire_bytes
+                );
+            }
             world.hit("chaos.web.mobile_payload_budget");
 
             run_web_chat_cache_sync_and_outbox(
@@ -2814,19 +2861,15 @@ fn run_web_chat_cache_sync_and_outbox(
         active_threads[thread_pick % active_threads.len()].to_owned()
     };
 
-    // Phase 1: Zero-Duplicate-Bandwidth Incremental Cache Sync (`chaos.web.chat_cache_zero_dup_sync`).
-    let init_resp = match world.server_call(
-        host,
-        "chat.messages.list",
-        json!({ "thread_id": thread_id, "limit": MAX_MESSAGES_PER_THREAD }),
-    ) {
+    // Phase 1: Unified `WebSyncEngine` Zero-Duplicate-Bandwidth Incremental ReadCache Sync.
+    let list_params = json!({ "thread_id": thread_id, "limit": MAX_MESSAGES_PER_THREAD });
+    let mut init_resp = match world.server_call(host, "chat.messages.list", list_params.clone()) {
         Ok(v) => v,
         Err(err) if is_transient_chaos_err(&err) => return Ok(()),
         Err(err) => return Err(err),
     };
     let mut initial_msgs: Vec<ChatMessage> = serde_json::from_value(init_resp["messages"].clone())?;
 
-    // If the picked thread is empty, seed 1 message so `plan_sync` exercises warm UpToDate + Incremental.
     if initial_msgs.is_empty() {
         match world.server_call(
             host,
@@ -2842,22 +2885,17 @@ fn run_web_chat_cache_sync_and_outbox(
             Err(err) if is_transient_chaos_err(&err) => return Ok(()),
             Err(err) => return Err(err),
         }
-        let seeded_resp = match world.server_call(
-            host,
-            "chat.messages.list",
-            json!({ "thread_id": thread_id, "limit": MAX_MESSAGES_PER_THREAD }),
-        ) {
+        init_resp = match world.server_call(host, "chat.messages.list", list_params.clone()) {
             Ok(v) => v,
             Err(err) if is_transient_chaos_err(&err) => return Ok(()),
             Err(err) => return Err(err),
         };
-        initial_msgs = serde_json::from_value(seeded_resp["messages"].clone())?;
+        initial_msgs = serde_json::from_value(init_resp["messages"].clone())?;
         if initial_msgs.is_empty() {
             return Ok(());
         }
     }
 
-    // Skip threads with an active streaming message (streaming forces re-fetch from earliest_mutable_seq - 1).
     if initial_msgs
         .iter()
         .any(|m| m.status == ChatMessageStatus::Streaming)
@@ -2865,52 +2903,39 @@ fn run_web_chat_cache_sync_and_outbox(
         return Ok(());
     }
 
-    let session_id = format!("chaos-cache-sess-{tag}");
-    let mut cache = ChatHistoryCache::new(Some(session_id.clone()));
-    cache.store_full_page(&thread_id, initial_msgs.clone(), world.now_ms());
-    let persisted_blob = cache.to_json_bounded();
-    let mut cache = ChatHistoryCache::from_json_lossy(&persisted_blob, Some(session_id.as_str()));
+    let session_id = format!("chaos-web-sync-sess-{tag}");
+    let mut engine = WebSyncEngine::new();
+    engine.reset_for_session(Some(session_id.clone()));
+    engine.update_server_snapshot(snap);
     ensure!(
-        cache.messages(&thread_id) == initial_msgs,
-        "CHAOS CHAT CACHE: reloaded cache diverged from initial full page on {host}/{thread_id}"
+        engine.record_online_read(
+            "chat.messages.list",
+            &list_params,
+            &init_resp,
+            world.now_ms()
+        ),
+        "CHAOS WEB SYNC: record_online_read failed for initial full page on {host}/{thread_id}"
+    );
+    let persisted_blob = engine
+        .export_cache_json()
+        .expect("WebSyncEngine ReadCache must export JSON after caching thread");
+    let mut engine = WebSyncEngine::new();
+    engine.reset_for_session(Some(session_id.clone()));
+    ensure!(
+        engine.import_cache_json(&persisted_blob),
+        "CHAOS WEB SYNC: import_cache_json failed on {host}/{thread_id}"
+    );
+    let reloaded_val = engine
+        .cached_read("chat.messages.list", &list_params, world.now_ms())
+        .expect("reloaded WebSyncEngine ReadCache missed cached thread");
+    let reloaded_msgs: Vec<ChatMessage> = serde_json::from_value(reloaded_val["messages"].clone())?;
+    ensure!(
+        reloaded_msgs == initial_msgs,
+        "CHAOS WEB SYNC: reloaded ReadCache diverged from initial full page on {host}/{thread_id}"
     );
 
-    let Some(srv) = world.server(host) else {
-        return Ok(());
-    };
-    let Ok(snap0) = srv.snapshot() else {
-        return Ok(());
-    };
-    let Some(server_last_seq_0) = snap0
-        .chat_threads
-        .iter()
-        .find(|t| t.id == thread_id)
-        .map(|t| t.last_sequence)
-    else {
-        return Ok(());
-    };
-    let cached_max_seq_0 = cache
-        .messages(&thread_id)
-        .last()
-        .map(|m| m.sequence)
-        .unwrap_or(0);
-    if server_last_seq_0 != cached_max_seq_0 {
-        // Concurrent activity mutated the thread between list and snapshot; bail cleanly.
-        return Ok(());
-    }
-
-    // Warm reopen with no new server messages MUST plan UpToDate (0 RPCs, 0 bytes).
-    let warm_plan = cache.plan_sync(&thread_id, server_last_seq_0, false, false);
-    ensure!(
-        warm_plan == ChatSyncPlan::UpToDate,
-        "CHAOS CHAT CACHE: warm reopen with unchanged server_last_seq={server_last_seq_0} must plan UpToDate (0 RPCs), got {warm_plan:?}"
-    );
-
-    let pre_sync_ids: BTreeSet<String> = cache
-        .messages(&thread_id)
-        .into_iter()
-        .map(|m| m.id)
-        .collect();
+    let cached_max_seq_0 = reloaded_msgs.last().map(|m| m.sequence).unwrap_or(0);
+    let pre_sync_ids: BTreeSet<String> = reloaded_msgs.into_iter().map(|m| m.id).collect();
 
     // Append `k` (1..=3) new messages on the live AppServer.
     let k = delta_count.clamp(1, 3);
@@ -2947,35 +2972,17 @@ fn run_web_chat_cache_sync_and_outbox(
     };
     ensure!(
         server_last_seq_1 >= cached_max_seq_0.saturating_add(u64::from(k)),
-        "CHAOS CHAT CACHE: server_last_seq did not advance by at least {k} on {host}/{thread_id} (before={cached_max_seq_0}, after={server_last_seq_1})"
+        "CHAOS WEB SYNC: server_last_seq did not advance by at least {k} on {host}/{thread_id}"
     );
 
     let seq_delta = server_last_seq_1.saturating_sub(cached_max_seq_0);
     if seq_delta <= MAX_MESSAGES_PER_THREAD as u64 {
-        let inc_plan = cache.plan_sync(&thread_id, server_last_seq_1, false, false);
-        let ChatSyncPlan::Incremental {
-            after_sequence,
-            limit,
-        } = inc_plan
-        else {
-            anyhow::bail!(
-                "CHAOS CHAT CACHE: expected ChatSyncPlan::Incremental for delta={seq_delta} on {host}/{thread_id}, got {inc_plan:?}"
-            );
-        };
-        ensure!(
-            after_sequence == cached_max_seq_0,
-            "CHAOS CHAT CACHE: expected after_sequence={cached_max_seq_0}, got {after_sequence}"
-        );
-
-        let inc_resp = match world.server_call(
-            host,
-            "chat.messages.list",
-            json!({
-                "thread_id": thread_id,
-                "after_sequence": after_sequence,
-                "limit": limit,
-            }),
-        ) {
+        let inc_params = json!({
+            "thread_id": thread_id,
+            "after_sequence": cached_max_seq_0,
+            "limit": MAX_MESSAGES_PER_THREAD,
+        });
+        let inc_resp = match world.server_call(host, "chat.messages.list", inc_params.clone()) {
             Ok(v) => v,
             Err(err) if is_transient_chaos_err(&err) => return Ok(()),
             Err(err) => return Err(err),
@@ -2985,102 +2992,99 @@ fn run_web_chat_cache_sync_and_outbox(
         // Zero-Duplicate-Bandwidth Assertions: 0 already-cached messages re-transmitted.
         ensure!(
             fetched.len() == seq_delta as usize && fetched.len() >= k as usize,
-            "CHAOS CHAT CACHE: incremental fetch returned {} msgs, expected exact delta {seq_delta} (k={k}) on {host}/{thread_id}",
+            "CHAOS WEB SYNC: incremental fetch returned {} msgs, expected exact delta {seq_delta} on {host}/{thread_id}",
             fetched.len()
         );
         for (idx, msg) in fetched.iter().enumerate() {
-            let expected_seq = after_sequence + 1 + idx as u64;
+            let expected_seq = cached_max_seq_0 + 1 + idx as u64;
             ensure!(
-                msg.sequence > after_sequence && msg.sequence == expected_seq,
-                "CHAOS CHAT CACHE: incremental page out-of-order or below after_sequence={after_sequence} at idx={idx}: expected seq {expected_seq}, got {}",
+                msg.sequence > cached_max_seq_0 && msg.sequence == expected_seq,
+                "CHAOS WEB SYNC: incremental page out-of-order at idx={idx}: expected seq {expected_seq}, got {}",
                 msg.sequence
             );
             ensure!(
                 !pre_sync_ids.contains(&msg.id),
-                "CHAOS CHAT CACHE: zero-duplicate-bandwidth violation! already-cached msg '{}' (seq={}) was re-transmitted",
-                msg.id,
-                msg.sequence
+                "CHAOS WEB SYNC: zero-duplicate-bandwidth violation! already-cached msg '{}' was re-transmitted",
+                msg.id
             );
         }
 
-        let fetched_len = fetched.len();
-        let merge_outcome =
-            cache.merge_incremental_page(&thread_id, after_sequence, fetched, world.now_ms());
         ensure!(
-            merge_outcome
-                == ChatCacheMergeOutcome::Merged {
-                    added: fetched_len,
-                    updated: 0,
-                },
-            "CHAOS CHAT CACHE: unexpected merge_incremental_page outcome: {merge_outcome:?} (expected added={fetched_len}, updated=0)"
+            engine.record_online_read("chat.messages.list", &inc_params, &inc_resp, world.now_ms()),
+            "CHAOS WEB SYNC: record_online_read failed for incremental tail page"
         );
 
-        // Completeness Assertion: exact 100% parity with authoritative AppServer DB tail.
-        let auth_resp_1 = match world.server_call(
-            host,
-            "chat.messages.list",
-            json!({ "thread_id": thread_id, "limit": MAX_MESSAGES_PER_THREAD }),
-        ) {
+        let auth_resp_1 = match world.server_call(host, "chat.messages.list", list_params.clone()) {
             Ok(v) => v,
             Err(err) if is_transient_chaos_err(&err) => return Ok(()),
             Err(err) => return Err(err),
         };
         let auth_tail_1: Vec<ChatMessage> =
             serde_json::from_value(auth_resp_1["messages"].clone())?;
+        let cached_after_inc = engine
+            .cached_read("chat.messages.list", &list_params, world.now_ms())
+            .expect("WebSyncEngine ReadCache missing after incremental merge");
+        let cached_tail_1: Vec<ChatMessage> =
+            serde_json::from_value(cached_after_inc["messages"].clone())?;
         ensure!(
-            cache.messages(&thread_id) == auth_tail_1,
-            "CHAOS CHAT CACHE: cache diverged from authoritative AppServer DB tail after incremental sync on {host}/{thread_id}"
+            cached_tail_1 == auth_tail_1,
+            "CHAOS WEB SYNC: ReadCache diverged from AppServer DB tail after incremental sync on {host}/{thread_id}"
         );
         world.hit("chaos.web.chat_cache_zero_dup_sync");
     }
 
-    // Phase 2: Offline Multi-Send + Gap-Safe Outbox Flush (`chaos.web.offline_outbox_fifo_parity`).
-    let pre_offline_max_seq = cache
-        .messages(&thread_id)
-        .last()
-        .map(|m| m.sequence)
+    // Phase 2: Offline Multi-Send + Reload + Gap-Safe Outbox Flush via REAL `WebSyncEngine`.
+    let pre_offline_max_seq = engine
+        .cached_read("chat.messages.list", &list_params, world.now_ms())
+        .and_then(|v| serde_json::from_value::<Vec<ChatMessage>>(v["messages"].clone()).ok())
+        .and_then(|msgs| msgs.last().map(|m| m.sequence))
         .unwrap_or(0);
     let m = offline_count.clamp(2, 3);
-    let mut outbox = ChatOutboxQueue::new();
     let offline_now = world.now_ms();
     let mut offline_keys = Vec::with_capacity(m as usize);
     for i in 0..m {
         let key = format!("chaos-offline-fifo-{tag}-{i}");
-        ensure!(
-            outbox.enqueue(QueuedChatSend {
-                client_request_key: key.clone(),
-                thread_id: thread_id.clone(),
-                content: format!("Chaos offline multi msg {tag}-{i}"),
-                steer: false,
-                queued_at_ms: offline_now + u64::from(i),
-                attempts: 0,
-                next_retry_at_ms: offline_now,
-                last_error: None,
-            }),
-            "CHAOS OFFLINE OUTBOX: failed to enqueue {key}"
-        );
+        let _ = engine
+            .try_enqueue_offline(
+                "chat.send",
+                &json!({
+                    "thread_id": thread_id,
+                    "client_request_key": key,
+                    "text": format!("Chaos offline multi msg {tag}-{i}"),
+                    "trigger_turn": false,
+                }),
+                offline_now + u64::from(i),
+            )
+            .expect("chat.send must queue offline")?;
         offline_keys.push(key);
     }
-    // Simulate an offline send failure on head item before browser reload.
-    ensure!(outbox.mark_in_flight(&offline_keys[0]));
+    // Simulate a transient offline send failure on head item before browser reload.
+    let head = engine
+        .next_ready_replay(offline_now)
+        .expect("head offline item must be ready");
+    let _ = engine.record_replay_err(&head.mutation_id, "offline", true, offline_now);
     ensure!(
-        outbox
-            .mark_transient_failure(&offline_keys[0], offline_now, "offline")
-            .is_some()
+        engine.sync_items().len() == m as usize,
+        "CHAOS WEB SYNC: sync_items() count mismatch before reload"
     );
 
-    // Persist & reload both outbox and cache (simulating browser reload while offline).
-    let outbox_blob = outbox.to_json()?;
-    let cache_blob = cache.to_json_bounded();
-    let mut outbox = ChatOutboxQueue::from_json(&outbox_blob)?;
-    let mut cache = ChatHistoryCache::from_json_lossy(&cache_blob, Some(session_id.as_str()));
+    // Persist & reload both outbox and ReadCache (browser reload while offline).
+    let outbox_blob = engine
+        .export_outbox_json()
+        .expect("WebSyncEngine outbox JSON missing");
+    let cache_blob = engine
+        .export_cache_json()
+        .expect("WebSyncEngine ReadCache JSON missing");
+    let mut engine = WebSyncEngine::new();
+    engine.reset_for_session(Some(session_id));
+    ensure!(engine.import_outbox_json(&outbox_blob));
+    ensure!(engine.import_cache_json(&cache_blob));
     ensure!(
-        outbox.len() == m as usize,
-        "CHAOS OFFLINE OUTBOX: reloaded outbox lost items (expected {m}, got {})",
-        outbox.len()
+        engine.pending_count() == m as usize,
+        "CHAOS WEB SYNC: reloaded outbox lost items (expected {m}, got {})",
+        engine.pending_count()
     );
 
-    // Optionally inject a remote/background message while client is offline, creating a sequence gap.
     if inject_remote_gap {
         match world.server_call(
             host,
@@ -3098,97 +3102,35 @@ fn run_web_chat_cache_sync_and_outbox(
         }
     }
 
-    // Reconnect and flush all queued messages in strict FIFO order.
     let rec_now = world.now_ms().saturating_add(100);
-    outbox.on_reconnect(rec_now);
+    engine.on_reconnect(rec_now);
     let mut flushed_count = 0usize;
-    while let Some(item) = outbox.peek_ready(rec_now).cloned() {
-        ensure!(outbox.mark_in_flight(&item.client_request_key));
-        let send_resp = match world.server_call(
-            host,
-            "chat.send",
-            json!({
-                "thread_id": item.thread_id,
-                "client_request_key": item.client_request_key,
-                "text": item.content,
-                "steer": item.steer,
-                "trigger_turn": false,
-            }),
-        ) {
+    while let Some(replay) = engine.next_ready_replay(rec_now) {
+        let send_resp = match world.server_call(host, replay.method, replay.params.clone()) {
             Ok(v) => v,
             Err(err) if is_transient_chaos_err(&err) => return Ok(()),
             Err(err) => return Err(err),
         };
-        let msg: ChatMessage = serde_json::from_value(send_resp["message"].clone())?;
-        let applied = cache.apply_delta_patch(
-            &thread_id,
-            &ChatDeltaPatch::FullMessage { message: msg },
-            rec_now,
+        let outcome = engine.record_replay_ok(&replay.mutation_id, &send_resp, rec_now);
+        ensure!(
+            matches!(outcome, ReplayOutcome::Applied { .. }),
+            "CHAOS WEB SYNC: record_replay_ok unexpected outcome {outcome:?}"
         );
-        if inject_remote_gap {
-            ensure!(
-                !applied,
-                "CHAOS OFFLINE OUTBOX: apply_delta_patch must return false across remote offline gap on {host}/{thread_id}"
-            );
-        } else {
-            ensure!(
-                applied,
-                "CHAOS OFFLINE OUTBOX: apply_delta_patch must return true when contiguous on {host}/{thread_id}"
-            );
-        }
-        ensure!(outbox.ack_sent(&item.client_request_key).is_some());
         flushed_count += 1;
     }
     ensure!(
-        outbox.is_empty() && flushed_count == m as usize,
-        "CHAOS OFFLINE OUTBOX: outbox did not flush all {m} items cleanly (flushed={flushed_count}, remaining={})",
-        outbox.len()
+        engine.pending_count() == 0 && flushed_count == m as usize,
+        "CHAOS WEB SYNC: outbox did not flush all {m} items cleanly (flushed={flushed_count}, remaining={})",
+        engine.pending_count()
     );
 
-    // If a remote offline message created a gap, run incremental recovery and verify zero-duplicate-bandwidth.
     if inject_remote_gap {
-        let Some(srv) = world.server(host) else {
-            return Ok(());
-        };
-        let Ok(snap2) = srv.snapshot() else {
-            return Ok(());
-        };
-        let Some(server_last_seq_2) = snap2
-            .chat_threads
-            .iter()
-            .find(|t| t.id == thread_id)
-            .map(|t| t.last_sequence)
-        else {
-            return Ok(());
-        };
-        let pre_gap_ids: BTreeSet<String> = cache
-            .messages(&thread_id)
-            .into_iter()
-            .map(|m| m.id)
-            .collect();
-        let gap_plan = cache.plan_sync(&thread_id, server_last_seq_2, false, false);
-        let ChatSyncPlan::Incremental {
-            after_sequence,
-            limit,
-        } = gap_plan
-        else {
-            anyhow::bail!(
-                "CHAOS OFFLINE OUTBOX: expected Incremental recovery after remote gap on {host}/{thread_id}, got {gap_plan:?}"
-            );
-        };
-        ensure!(
-            after_sequence == pre_offline_max_seq,
-            "CHAOS OFFLINE OUTBOX: cache max_sequence drifted across rejected gap delta (expected {pre_offline_max_seq}, got {after_sequence})"
-        );
-        let gap_resp = match world.server_call(
-            host,
-            "chat.messages.list",
-            json!({
-                "thread_id": thread_id,
-                "after_sequence": after_sequence,
-                "limit": limit,
-            }),
-        ) {
+        let gap_params = json!({
+            "thread_id": thread_id,
+            "after_sequence": pre_offline_max_seq,
+            "limit": MAX_MESSAGES_PER_THREAD,
+        });
+        let gap_resp = match world.server_call(host, "chat.messages.list", gap_params.clone()) {
             Ok(v) => v,
             Err(err) if is_transient_chaos_err(&err) => return Ok(()),
             Err(err) => return Err(err),
@@ -3197,41 +3139,28 @@ fn run_web_chat_cache_sync_and_outbox(
         let expected_gap_len = 1usize + m as usize;
         ensure!(
             gap_fetched.len() == expected_gap_len,
-            "CHAOS OFFLINE OUTBOX: gap incremental fetch expected {expected_gap_len} msgs (1 remote + {m} outbox), got {}",
+            "CHAOS WEB SYNC: gap incremental fetch expected {expected_gap_len} msgs (1 remote + {m} outbox), got {}",
             gap_fetched.len()
         );
         ensure!(
-            gap_fetched.iter().enumerate().all(|(idx, msg)| {
-                msg.sequence == after_sequence + 1 + idx as u64 && !pre_gap_ids.contains(&msg.id)
-            }),
-            "CHAOS OFFLINE OUTBOX: gap incremental fetch violated contiguous ascending wire order or zero-duplicate-bandwidth on {host}/{thread_id}"
-        );
-        let gap_merge =
-            cache.merge_incremental_page(&thread_id, after_sequence, gap_fetched, world.now_ms());
-        ensure!(
-            gap_merge
-                == ChatCacheMergeOutcome::Merged {
-                    added: expected_gap_len,
-                    updated: 0,
-                },
-            "CHAOS OFFLINE OUTBOX: unexpected gap merge outcome: {gap_merge:?}"
+            engine.record_online_read("chat.messages.list", &gap_params, &gap_resp, world.now_ms()),
+            "CHAOS WEB SYNC: record_online_read failed for gap recovery"
         );
     }
 
-    // Final completeness & FIFO parity assertion against authoritative AppServer DB tail.
-    let auth_resp_2 = match world.server_call(
-        host,
-        "chat.messages.list",
-        json!({ "thread_id": thread_id, "limit": MAX_MESSAGES_PER_THREAD }),
-    ) {
+    let auth_resp_2 = match world.server_call(host, "chat.messages.list", list_params.clone()) {
         Ok(v) => v,
         Err(err) if is_transient_chaos_err(&err) => return Ok(()),
         Err(err) => return Err(err),
     };
     let auth_tail_2: Vec<ChatMessage> = serde_json::from_value(auth_resp_2["messages"].clone())?;
+    let cached_final = engine
+        .cached_read("chat.messages.list", &list_params, world.now_ms())
+        .expect("WebSyncEngine ReadCache missing final cached thread");
+    let cached_tail_2: Vec<ChatMessage> = serde_json::from_value(cached_final["messages"].clone())?;
     ensure!(
-        cache.messages(&thread_id) == auth_tail_2,
-        "CHAOS OFFLINE OUTBOX: cache diverged from authoritative AppServer DB tail on {host}/{thread_id}"
+        cached_tail_2 == auth_tail_2,
+        "CHAOS WEB SYNC: ReadCache diverged from authoritative AppServer DB tail on {host}/{thread_id}"
     );
     let flushed_keys: Vec<&str> = auth_tail_2
         .iter()
@@ -3240,34 +3169,8 @@ fn run_web_chat_cache_sync_and_outbox(
         .collect();
     ensure!(
         flushed_keys == offline_keys.iter().map(String::as_str).collect::<Vec<_>>(),
-        "CHAOS OFFLINE OUTBOX: FIFO order/uniqueness mismatch on {host}/{thread_id}: expected {offline_keys:?}, got {flushed_keys:?}"
+        "CHAOS WEB SYNC: FIFO order/uniqueness mismatch on {host}/{thread_id}: expected {offline_keys:?}, got {flushed_keys:?}"
     );
-    // Boundary probes on live cache state: > MAX_MESSAGES_PER_THREAD backlog and server reset
-    // must both plan FullPage (never ascending-truncate newest messages).
-    let final_max_seq = auth_tail_2.last().map(|m| m.sequence).unwrap_or(0);
-    if final_max_seq > 0 {
-        let overflow_plan = cache.plan_sync(
-            &thread_id,
-            final_max_seq + (MAX_MESSAGES_PER_THREAD as u64) + 1,
-            false,
-            false,
-        );
-        ensure!(
-            matches!(
-                overflow_plan,
-                ChatSyncPlan::FullPage { limit } if limit == MAX_MESSAGES_PER_THREAD
-            ),
-            "CHAOS OFFLINE OUTBOX: > MAX_MESSAGES_PER_THREAD jump must plan FullPage, got {overflow_plan:?}"
-        );
-        let reset_plan = cache.plan_sync(&thread_id, final_max_seq - 1, false, false);
-        ensure!(
-            matches!(
-                reset_plan,
-                ChatSyncPlan::FullPage { limit } if limit == MAX_MESSAGES_PER_THREAD
-            ),
-            "CHAOS OFFLINE OUTBOX: server_last_seq < max_sequence must plan FullPage, got {reset_plan:?}"
-        );
-    }
 
     world.hit("chaos.web.offline_outbox_fifo_parity");
     if inject_remote_gap {

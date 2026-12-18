@@ -5021,7 +5021,29 @@ pub fn check_acp_payload_invariants(world: &SimWorld) -> Result<()> {
 
         for (session_id, turns) in by_session {
             let mut prior_user_prompts: Vec<String> = Vec::new();
+            let mut seen_trigger_ids: std::collections::BTreeSet<&str> =
+                std::collections::BTreeSet::new();
+            let mut seen_request_keys: std::collections::BTreeSet<&str> =
+                std::collections::BTreeSet::new();
             for rec in turns {
+                if let Some(trig) = rec.trigger_message_id.as_deref() {
+                    ensure!(
+                        seen_trigger_ids.insert(trig),
+                        "[{host_name}] ACP DUPLICATE PROMPT DELIVERY (trigger_message_id): session={session_id} thread={:?} turn_index={} re-delivered trigger_message_id='{}'",
+                        rec.thread_id,
+                        rec.turn_index,
+                        trig
+                    );
+                }
+                if let Some(req_key) = rec.client_request_key.as_deref() {
+                    ensure!(
+                        seen_request_keys.insert(req_key),
+                        "[{host_name}] ACP DUPLICATE PROMPT DELIVERY (client_request_key): session={session_id} thread={:?} turn_index={} re-delivered client_request_key='{}'",
+                        rec.thread_id,
+                        rec.turn_index,
+                        req_key
+                    );
+                }
                 let user_text = rec
                     .prompt_blocks
                     .iter()
@@ -5064,12 +5086,21 @@ pub fn check_acp_payload_invariants(world: &SimWorld) -> Result<()> {
                             block.len()
                         );
                     }
-                    let is_workflow_rework_prompt = user_text.starts_with("Card #")
+                    let is_workflow_rework_or_retry_prompt = user_text.starts_with("Card #")
                         && (user_text.contains("\n\nHuman rework feedback for this visit:")
-                            || user_text.contains("\n\nEarlier workflow step outputs:"));
+                            || user_text.contains("\n\nEarlier workflow step outputs:")
+                            || (rec.thread_id.is_none()
+                                && rec.trigger_message_id.is_none()
+                                && rec.client_request_key.is_none()));
+                    // Only allow identical user_text when distinct trigger/request keys prove it
+                    // was a genuinely distinct user message (duplicate trigger/request keys were
+                    // already rejected above).
+                    let has_distinct_delivery_key =
+                        rec.trigger_message_id.is_some() || rec.client_request_key.is_some();
                     if !user_text.is_empty()
-                        && !is_workflow_rework_prompt
-                        && !prior_user_prompts.iter().any(|prior| prior == &user_text)
+                        && !is_workflow_rework_or_retry_prompt
+                        && !(has_distinct_delivery_key
+                            && prior_user_prompts.iter().any(|prior| prior == &user_text))
                     {
                         for prior in &prior_user_prompts {
                             if prior.len() >= 8 {

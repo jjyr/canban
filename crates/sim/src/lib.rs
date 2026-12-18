@@ -15,6 +15,7 @@ pub mod swarm_fake;
 pub mod trace;
 pub mod web_push_fake;
 pub mod web_sim;
+pub mod webui_sim;
 pub mod wire_telemetry;
 pub mod world;
 

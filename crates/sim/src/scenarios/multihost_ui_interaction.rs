@@ -34,7 +34,8 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use canban_app_server::PushEvent;
 use canban_types::{
     ChatMessage, ChatMessageStatus, HostConnectionState, HostSummary, Snapshot, SyncAction,
     SyncItemView,
@@ -66,9 +67,11 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     acp_fake::{SimAcpPermissionSpec, SimAcpScriptedTurn},
+    net::StreamFaultConfig,
     oracle::InvariantOracle,
     oracle_bots::check_bots_invariants,
     scenarios::finalize_digest,
+    webui_sim::{WebUiSimSession, web_msg_text},
     world::{ClientCallHandle, PRIMARY_CLIENT, SimWorld, SimWorldConfig, run_with_world},
 };
 
@@ -416,6 +419,52 @@ impl MountedTree {
         })
     }
 
+    fn is_disabled(&self, mut id: NodeId) -> bool {
+        loop {
+            if self.disabled.get(&id) == Some(&true) {
+                return true;
+            }
+            let Some(parent) = self.parents.get(&id) else {
+                return false;
+            };
+            id = *parent;
+        }
+    }
+
+    /// Finds a visible pressable button matching either accessibility label or inner text `label`.
+    fn find_button(&self, label: &str) -> Option<NodeId> {
+        if let Some(id) = self.node(label)
+            && self
+                .events
+                .get(&id)
+                .is_some_and(|m| m.contains(EventKind::Press))
+        {
+            return Some(id);
+        }
+        for &id in &self.attached {
+            if !self.visible(id) {
+                continue;
+            }
+            if self.texts.get(&id).is_some_and(|t| t.trim() == label) {
+                let mut cur = id;
+                loop {
+                    if self
+                        .events
+                        .get(&cur)
+                        .is_some_and(|m| m.contains(EventKind::Press))
+                    {
+                        return Some(cur);
+                    }
+                    let Some(&p) = self.parents.get(&cur) else {
+                        break;
+                    };
+                    cur = p;
+                }
+            }
+        }
+        None
+    }
+
     fn text(&self, needle: &str) -> bool {
         self.attached
             .iter()
@@ -593,6 +642,8 @@ struct DesktopSimSession {
     rpc_log: Vec<RecordedRpc>,
     completed_rpcs: Vec<CompletedRpc>,
     chat_deltas_delivered: usize,
+    stale_chat_list_override: Option<Value>,
+    drop_next_chat_send_ack: bool,
 }
 
 impl DesktopSimSession {
@@ -635,6 +686,8 @@ impl DesktopSimSession {
             rpc_log: Vec::new(),
             completed_rpcs: Vec::new(),
             chat_deltas_delivered: 0,
+            stale_chat_list_override: None,
+            drop_next_chat_send_ack: false,
         })
     }
 
@@ -688,6 +741,18 @@ impl DesktopSimSession {
             .mounted
             .node_prefix(prefix)
             .with_context(|| format!("missing desktop control prefix {prefix:?}"))?;
+        self.event(node, EventKind::Press, &EventPayload::None)
+    }
+
+    fn press_enabled_button(&mut self, label: &str) -> Result<()> {
+        let node = self
+            .mounted
+            .find_button(label)
+            .with_context(|| format!("missing mounted desktop button {label:?}"))?;
+        ensure!(
+            !self.mounted.is_disabled(node),
+            "mounted desktop button {label:?} is disabled (expected enabled)"
+        );
         self.event(node, EventKind::Press, &EventPayload::None)
     }
 
@@ -799,12 +864,20 @@ impl DesktopSimSession {
         let queued: Vec<RpcRequest> = self.driver.requests.lock().unwrap().drain(..).collect();
         let count = queued.len();
         let now_ms = world.now_ms();
+        let mut delivered_override = false;
         for req in queued {
             self.rpc_log.push(RecordedRpc {
                 method: req.method,
                 params: req.params.clone(),
             });
             let active = (!req.project.is_empty()).then_some(req.project.as_str());
+            if req.method == "chat.messages.list"
+                && let Some(stale) = self.stale_chat_list_override.take()
+            {
+                let _ = req.response.send(Ok(stale));
+                delivered_override = true;
+                continue;
+            }
             let projected = canban_ui::with_ui_projection(req.method, req.params);
             let handle = world.client_spawn(req.method, projected, active)?;
             self.in_flight.push(InFlightRpc {
@@ -813,6 +886,9 @@ impl DesktopSimSession {
                 handle,
                 response: req.response,
             });
+        }
+        if delivered_override {
+            self.pump()?;
         }
         Ok(count)
     }
@@ -886,7 +962,15 @@ impl DesktopSimSession {
                     method: item.method,
                     elapsed_ms: now_ms.saturating_sub(item.started_at_ms),
                 });
-                completed.push((item.response, res));
+                let delivered = if item.method == "chat.send" && self.drop_next_chat_send_ack {
+                    self.drop_next_chat_send_ack = false;
+                    Err(anyhow!(
+                        "simulated dropped chat.send ACK after server commit"
+                    ))
+                } else {
+                    res
+                };
+                completed.push((item.response, delivered));
             } else {
                 remaining.push(item);
             }
@@ -1072,6 +1156,7 @@ struct MobileSimSession {
     completed_rpcs: Vec<&'static str>,
     chat_deltas_delivered: usize,
     text_input_seq: u32,
+    stale_chat_list_override: Option<Value>,
 }
 
 impl MobileSimSession {
@@ -1115,6 +1200,7 @@ impl MobileSimSession {
             completed_rpcs: Vec::new(),
             chat_deltas_delivered: 0,
             text_input_seq: 0,
+            stale_chat_list_override: None,
         })
     }
 
@@ -1160,6 +1246,18 @@ impl MobileSimSession {
             .mounted
             .node(label)
             .with_context(|| format!("missing mobile control {label:?}"))?;
+        self.event(node, EventKind::Press, &EventPayload::None)
+    }
+
+    fn press_enabled_button(&mut self, label: &str) -> Result<()> {
+        let node = self
+            .mounted
+            .find_button(label)
+            .with_context(|| format!("missing mounted mobile button {label:?}"))?;
+        ensure!(
+            !self.mounted.is_disabled(node),
+            "mounted mobile button {label:?} is disabled (expected enabled)"
+        );
         self.event(node, EventKind::Press, &EventPayload::None)
     }
 
@@ -1243,12 +1341,20 @@ impl MobileSimSession {
         let queued: Vec<RpcRequest> = self.driver.requests.lock().unwrap().drain(..).collect();
         let count = queued.len();
         let now_ms = world.now_ms();
+        let mut delivered_override = false;
         for req in queued {
             self.rpc_log.push(RecordedRpc {
                 method: req.method,
                 params: req.params.clone(),
             });
             let active = (!req.project.is_empty()).then_some(req.project.as_str());
+            if req.method == "chat.messages.list"
+                && let Some(stale) = self.stale_chat_list_override.take()
+            {
+                let _ = req.response.send(Ok(stale));
+                delivered_override = true;
+                continue;
+            }
             let projected = canban_ui::with_ui_projection(req.method, req.params);
             let handle = world.client_spawn(req.method, projected, active)?;
             self.in_flight.push(InFlightRpc {
@@ -1257,6 +1363,9 @@ impl MobileSimSession {
                 handle,
                 response: req.response,
             });
+        }
+        if delivered_override {
+            self.pump()?;
         }
         Ok(count)
     }
@@ -1405,7 +1514,7 @@ fn wait_reconnect_recorded(
 
 pub fn run(seed: u64) -> Result<u64> {
     let mut cfg = SimWorldConfig::desktop_default(seed, "multihost_ui_interaction");
-    cfg.remote_hosts = vec!["devpc".into()];
+    cfg.remote_hosts = vec!["devpc".into(), "remote-b".into()];
     cfg.min_latency_ms = 2;
     cfg.max_latency_ms = 10;
 
@@ -3235,7 +3344,13 @@ pub fn run(seed: u64) -> Result<u64> {
             "Issue 5 Mobile healthy state must return None (hidden)"
         );
 
-        // 5c. Mounted Mobile `mobile::screen(ui, state)` while `devpc` is Offline/Reconnecting!
+        // 5c. Mounted Mobile `mobile::screen(ui, state)` while ONLY `devpc` is Offline/Reconnecting
+        //     (wait for unpartitioned `remote-b` to finish connecting after `bounce_client()`).
+        world.wait_until(10_000, |w| {
+            Ok(w.client_host_summaries()
+                .into_iter()
+                .any(|h| h.id == "remote-b" && h.is_connected()))
+        })?;
         let mut ms = MobileSimSession::new(world, seed ^ 0x207_A0B1)?;
         // Assert NO legacy body banners (`offline_sync_banner` / `ws_reconnect_banner`).
         ensure!(
@@ -3589,10 +3704,2504 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         world.hit("multihost_ui.issue5_no_banners_and_compact_reconnect_status");
 
+        // =====================================================================
+        // PHASE 6 (Items #2, #3, #8): Mounted Mobile WebUI (`WebUiSimSession`:
+        //   REAL `mobile::screen` + `WebSyncEngine` + REAL `canban-web` gateway
+        //   HTTP `/api/rpc` + WS `/api/events`) under WAN Latency & Offline Reload
+        // =====================================================================
+        let web_one_way_ms = 750 + (seed % 3) * 350;
+        let web_tid = world.server_call(
+            "local-server",
+            "chat.thread.create",
+            json!({
+                "scope_id": canban_types::GLOBAL_PROJECT_ID,
+                "title": "Mounted WebUI WAN Thread",
+            }),
+        )?["thread"]["id"]
+            .as_str()
+            .context("web_tid missing id")?
+            .to_owned();
+        let web_card = world.server_call(
+            "local-server",
+            "card.create",
+            json!({
+                "project_id": canban_types::GLOBAL_PROJECT_ID,
+                "title": format!("WebUI Offline Card {seed}"),
+                "body": "WebUI card body",
+            }),
+        )?;
+        let web_card_id = web_card["id"]
+            .as_str()
+            .context("web_card missing id")?
+            .to_owned();
+        let web_card_rev = web_card["revision"].as_u64().unwrap_or(1);
+
+        let mut web = WebUiSimSession::new(world, "local-server", seed, 20, 20)?;
+        {
+            let tid = web_tid.clone();
+            web.act(move |_, st| st.push_chat(tid))?;
+        }
+        web.pump_until(world, 5_000, true, |sess, _| {
+            Ok(!sess.has_in_flight_or_pending())
+        })?;
+
+        // Set WAN latency (`web_one_way_ms` in 750..=2250ms) and enqueue a 3-chunk turn!
+        web.set_wan_latency(web_one_way_ms, web_one_way_ms);
+        if let Some(acp) = world.acp("local-server") {
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "WebChunkOne-" }
+                    }),
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "WebChunkTwo-" }
+                    }),
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "WebChunkFinal" }
+                    }),
+                ],
+                inter_chunk_delay_ms: 140,
+                ..SimAcpScriptedTurn::default()
+            });
+        }
+        let t_web_send = world.now_ms();
+        web.type_composer("Hello mounted WebUI under WAN latency")?;
+        web.press("Send")?;
+        // Item #8 Bound 1: `t_user_ui_feedback - t_user_send == 0ms`!
+        ensure!(
+            world.now_ms() == t_web_send,
+            "Phase 6 WebUI Bound 1: virtual clock advanced during Send"
+        );
+        let web_pending_t0 = {
+            let tid = web_tid.clone();
+            web.read(move |ui, _| {
+                ui.chats
+                    .pending_turns
+                    .with_untracked(|m| m.contains_key(&tid))
+            })?
+        };
+        ensure!(
+            web_pending_t0 && web.mounted.node(composer_ui::STOP_TOOLTIP).is_some(),
+            "Phase 6 WebUI Bound 1: expected Stop button & pending_turns at t=0ms"
+        );
+
+        let mut t_web_c1: Option<u64> = None;
+        let mut t_web_c2: Option<u64> = None;
+        let mut t_web_c3: Option<u64> = None;
+        let mut t_web_stop_to_send: Option<u64> = None;
+        let mut ws_sc_at_c1: Option<usize> = None;
+        let mut ws_sc_at_c2: Option<usize> = None;
+        let mut ws_sc_at_c3: Option<usize> = None;
+        web.pump_until(world, 25_000, true, |sess, w| {
+            let now = w.now_ms();
+            if t_web_c1.is_none() && sess.mounted.text("WebChunkOne-") {
+                t_web_c1 = Some(now);
+                ws_sc_at_c1 = Some(sess.ws_state_changed_delivered);
+            }
+            if t_web_c2.is_none() && sess.mounted.text("WebChunkTwo-") {
+                t_web_c2 = Some(now);
+                ws_sc_at_c2 = Some(sess.ws_state_changed_delivered);
+            }
+            if t_web_c3.is_none() && sess.mounted.text("WebChunkFinal") {
+                t_web_c3 = Some(now);
+                ws_sc_at_c3 = Some(sess.ws_state_changed_delivered);
+            }
+            let tid = web_tid.clone();
+            let pending_cleared = sess.read(move |ui, _| {
+                ui.chats
+                    .pending_turns
+                    .with_untracked(|m| !m.contains_key(&tid))
+            })?;
+            if t_web_c3.is_some()
+                && t_web_stop_to_send.is_none()
+                && pending_cleared
+                && sess.mounted.node(composer_ui::STOP_TOOLTIP).is_none()
+            {
+                t_web_stop_to_send = Some(now);
+            }
+            Ok(t_web_stop_to_send.is_some())
+        })?;
+        // Strictly mid-stream (between chunk 1 and chunk 2) ZERO StateChanged frames may arrive;
+        // at chunk 3, turn completion happens at the same virtual timestamp (<= 1 completion frame).
+        let ws_sc_mid_stream = ws_sc_at_c2
+            .unwrap_or(0)
+            .saturating_sub(ws_sc_at_c1.unwrap_or(0));
+        let ws_sc_through_c3 = ws_sc_at_c3
+            .unwrap_or(0)
+            .saturating_sub(ws_sc_at_c1.unwrap_or(0));
+        ensure!(
+            ws_sc_mid_stream == 0 && ws_sc_through_c3 <= 1,
+            "Phase 6 WebUI P7A VIOLATION: WS StateChanged frames during streaming (mid={ws_sc_mid_stream}, through_c3={ws_sc_through_c3}, expected 0 mid-stream and <=1 through completion)"
+        );
+
+        let web_tel = world
+            .acp("local-server")
+            .context("local-server acp missing")?
+            .prompt_telemetry()
+            .into_iter()
+            .rev()
+            .find(|t| t.thread_id.as_deref() == Some(web_tid.as_str()))
+            .context("Phase 6 WebUI: missing SimAcpPromptTelemetry for web_tid")?;
+        ensure!(
+            web_tel.chunk_emitted_at_ms.len() == 3 && web_tel.completed_at_ms.is_some(),
+            "Phase 6 WebUI: expected 3 emitted chunk timestamps and completed_at_ms: {web_tel:?}"
+        );
+        // Item #8 Bounds 2, 3, 4 for Mounted WebUI (`include_host_events = true`):
+        let web_c1_ts = t_web_c1.unwrap();
+        let web_c2_ts = t_web_c2.unwrap();
+        let web_c3_ts = t_web_c3.unwrap();
+        let web_stop_ts = t_web_stop_to_send.unwrap();
+        let web_completed_ts = web_tel.completed_at_ms.unwrap();
+        let web_agent_delay = web_tel.prompt_received_at_ms.saturating_sub(t_web_send);
+        let web_c1_delay = web_c1_ts.saturating_sub(web_tel.chunk_emitted_at_ms[0]);
+        let web_c2_delay = web_c2_ts.saturating_sub(web_tel.chunk_emitted_at_ms[1]);
+        let web_c3_delay = web_c3_ts.saturating_sub(web_tel.chunk_emitted_at_ms[2]);
+        let web_settle_delay = web_stop_ts.saturating_sub(web_completed_ts);
+        ensure!(
+            web_tel.prompt_received_at_ms >= t_web_send
+                && web_agent_delay >= web_one_way_ms
+                && web_agent_delay <= web_one_way_ms + 50,
+            "Phase 6 WebUI Bound 2 VIOLATION: t_agent_received - t_user_send = {web_agent_delay}ms (expected {}..={})",
+            web_one_way_ms,
+            web_one_way_ms + 50
+        );
+        ensure!(
+            web_c1_ts >= web_tel.chunk_emitted_at_ms[0]
+                && web_c2_ts >= web_tel.chunk_emitted_at_ms[1]
+                && web_c3_ts >= web_tel.chunk_emitted_at_ms[2]
+                && web_c1_delay >= web_one_way_ms
+                && web_c2_delay >= web_one_way_ms
+                && web_c3_delay >= web_one_way_ms
+                && web_c1_delay <= web_one_way_ms + 50
+                && web_c2_delay <= web_one_way_ms + 50
+                && web_c3_delay <= web_one_way_ms + 50,
+            "Phase 6 WebUI Bound 3 VIOLATION: chunk delays ({web_c1_delay}ms, {web_c2_delay}ms, {web_c3_delay}ms) outside {}..={}",
+            web_one_way_ms,
+            web_one_way_ms + 50
+        );
+        ensure!(
+            web_stop_ts >= web_completed_ts
+                && web_settle_delay >= web_one_way_ms
+                && web_settle_delay <= web_one_way_ms + 50,
+            "Phase 6 WebUI Bound 4 VIOLATION: t_stop_becomes_send - t_agent_done = {web_settle_delay}ms (expected {}..={})",
+            web_one_way_ms,
+            web_one_way_ms + 50
+        );
+
+        // Phase 6a-2: Verify `if_none_match` (`unchanged: true`, `<= 160B`) on WebUI reconnect
+        // through real `POST /api/rpc app.state` (kills Sabotage P7B in `multihost_ui_interaction`!).
+        web.set_wan_latency(20, 20);
+        web.pump_until(world, 5_000, true, |sess, _| {
+            Ok(!sess.has_in_flight_or_pending())
+        })?;
+        web.refresh_server_snapshot(world.now_ms())?;
+        let (web_inm_unchanged, web_inm_bytes) =
+            web.refresh_server_snapshot_if_changed(world.now_ms())?;
+        ensure!(
+            web_inm_unchanged && web_inm_bytes <= 160,
+            "Phase 6a-2 WebUI P7B VIOLATION: if_none_match expected unchanged=true & <=160B, got unchanged={web_inm_unchanged}, bytes={web_inm_bytes}"
+        );
+
+        // Phase 6a-3: Mounted WebUI concurrent entity edits (`dispatch_complete_concurrent`) over
+        // 1.5s WAN RTT -> Card B mutation starts while Card A mutation is STILL in flight with
+        // ZERO `"already in progress"` rejection!
+        {
+            let web_conc_a = world.server_call(
+                "local-server",
+                "card.create",
+                json!({
+                    "project_id": canban_types::GLOBAL_PROJECT_ID,
+                    "title": format!("WebUI Concurrent Card A {seed}"),
+                }),
+            )?["id"]
+                .as_str()
+                .context("web_conc_a id missing")?
+                .to_owned();
+            let web_conc_b = world.server_call(
+                "local-server",
+                "card.create",
+                json!({
+                    "project_id": canban_types::GLOBAL_PROJECT_ID,
+                    "title": format!("WebUI Concurrent Card B {seed}"),
+                }),
+            )?["id"]
+                .as_str()
+                .context("web_conc_b id missing")?
+                .to_owned();
+            web.refresh_server_snapshot(world.now_ms())?;
+            web.set_wan_latency(1_500, 1_500);
+            {
+                let cid_a = web_conc_a.clone();
+                web.act(move |ui, _| canban_ui::presenter::move_card(ui, &cid_a, "review"))?;
+            }
+            web.step_world(world, false)?;
+            ensure!(
+                web.in_flight_count() >= 1,
+                "Phase 6a-3 WebUI: expected Card A card.move in flight over 1.5s WAN"
+            );
+            {
+                let cid_b = web_conc_b.clone();
+                web.act(move |ui, _| {
+                    canban_ui::presenter::move_card(ui, &cid_b, "review");
+                })?;
+            }
+            web.step_world(world, false)?;
+            let web_conc_err = web.read(|ui, _| ui.operation_error.get_untracked())?;
+            ensure!(
+                web_conc_err.is_empty() && web.in_flight_count() >= 2,
+                "Phase 6a-3 WebUI concurrent edit VIOLATION: err={web_conc_err:?}, in_flight={}",
+                web.in_flight_count()
+            );
+            web.pump_until(world, 10_000, true, |sess, _| {
+                Ok(!sess.has_in_flight_or_pending())
+            })?;
+            let snap_conc = world.server("local-server").unwrap().snapshot()?;
+            ensure!(
+                snap_conc
+                    .cards
+                    .iter()
+                    .any(|c| c.id == web_conc_a && c.stage == "review")
+                    && snap_conc
+                        .cards
+                        .iter()
+                        .any(|c| c.id == web_conc_b && c.stage == "review"),
+                "Phase 6a-3 WebUI concurrent card moves did not both commit on local-server"
+            );
+        }
+
+        // Phase 6b: WebUI Offline Queuing (`chat.cancel`, `chat.send`, `chat.steer`,
+        // `chat.thread.create`, `card.move`, and REAL mounted-button `action.resolve`) +
+        // JSON `localStorage` Reload + FIFO Reconnect Flush with 0 Duplicates & 0 Spurious Turns!
+        let web_perm_tid = world.server_call(
+            "local-server",
+            "chat.thread.create",
+            json!({
+                "scope_id": canban_types::GLOBAL_PROJECT_ID,
+                "title": "WebUI Offline Action Resolve Thread",
+            }),
+        )?["thread"]["id"]
+            .as_str()
+            .context("web_perm_tid missing")?
+            .to_owned();
+        if let Some(acp) = world.acp("local-server") {
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Permission approved via WebUI offline outbox!" }
+                })],
+                permission_request: Some(SimAcpPermissionSpec::default()),
+                ..SimAcpScriptedTurn::default()
+            });
+        }
+        let _ = world.server_call(
+            "local-server",
+            "chat.send",
+            json!({
+                "thread_id": web_perm_tid,
+                "client_request_key": format!("web-perm-trigger-{seed}"),
+                "text": "Request permission for offline resolve",
+                "trigger_turn": true,
+            }),
+        )?;
+        let web_action_id = {
+            let mut found = None;
+            world.wait_until(5_000, |w| {
+                let snap = w.server("local-server").unwrap().snapshot()?;
+                if let Some(pa) = snap
+                    .pending_actions
+                    .iter()
+                    .find(|a| a.thread_id == web_perm_tid && a.status.is_open())
+                {
+                    found = Some(pa.id.clone());
+                    return Ok(true);
+                }
+                Ok(false)
+            })?;
+            found.context("web_action_id missing")?
+        };
+        web.set_wan_latency(20, 20);
+        web.refresh_server_snapshot(world.now_ms())?;
+        // Navigate mounted WebUI to `web_perm_tid` so the REAL `"Allow once"` button is mounted,
+        // then go offline and click the REAL mounted `"Allow once"` button (verifying #84-2!).
+        {
+            let tid = web_perm_tid.clone();
+            web.act(move |_, st| {
+                st.pop();
+                st.push_chat(tid);
+            })?;
+        }
+        web.pump_until(world, 5_000, true, |sess, _| {
+            Ok(
+                !sess.has_in_flight_or_pending()
+                    && sess.mounted.find_button("Allow once").is_some(),
+            )
+        })?;
+        web.set_offline(world, true)?;
+        let t_web_off = world.now_ms();
+        // Click REAL mounted `"Allow once"` button while offline (asserts NOT disabled!).
+        web.press_enabled_button("Allow once")?;
+        web.step_world(world, false)?;
+        let web_off_tid = format!("thread:conv-webui-offline-{seed}");
+        {
+            let mut eng = web.engine().lock().unwrap();
+            let _ = eng
+                .try_enqueue_offline(
+                    "chat.thread.create",
+                    &json!({
+                        "thread_id": web_off_tid,
+                        "scope_id": canban_types::GLOBAL_PROJECT_ID,
+                        "title": "WebUI Offline Created Thread",
+                    }),
+                    t_web_off + 1,
+                )
+                .context("chat.thread.create must queue offline")??;
+            let _ = eng
+                .try_enqueue_offline(
+                    "chat.send",
+                    &json!({
+                        "thread_id": web_off_tid,
+                        "client_request_key": format!("webui-off-send-{seed}"),
+                        "text": "WebUI offline send msg",
+                        "trigger_turn": false,
+                    }),
+                    t_web_off + 2,
+                )
+                .context("chat.send must queue offline")??;
+            let _ = eng
+                .try_enqueue_offline(
+                    "chat.steer",
+                    &json!({
+                        "thread_id": web_off_tid,
+                        "client_request_key": format!("webui-off-steer-{seed}"),
+                        "text": "WebUI offline steer msg",
+                    }),
+                    t_web_off + 3,
+                )
+                .context("chat.steer must queue offline")??;
+            let _ = eng
+                .try_enqueue_offline(
+                    "chat.cancel",
+                    &json!({ "thread_id": web_off_tid }),
+                    t_web_off + 4,
+                )
+                .context("chat.cancel must queue offline")??;
+            let _ = eng
+                .try_enqueue_offline(
+                    "card.move",
+                    &json!({
+                        "card_id": web_card_id,
+                        "stage": "review",
+                        "revision": web_card_rev,
+                    }),
+                    t_web_off + 5,
+                )
+                .context("card.move must queue offline")??;
+            // Verify `ChatCancel` suppressed `trigger_turn` on the queued `ChatSteer` op (P4A)!
+            let outbox_raw = eng
+                .export_outbox_json()
+                .context("Phase 6b export_outbox_json missing")?;
+            let outbox_val: Value = serde_json::from_str(&outbox_raw)?;
+            let steer_suppressed = outbox_val["outbox"]["ops"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|op| {
+                    op["kind"].as_str() == Some("chat_steer")
+                        && op["params"]["thread_id"].as_str() == Some(web_off_tid.as_str())
+                        && op["params"]["trigger_turn"].as_bool() == Some(false)
+                });
+            ensure!(
+                steer_suppressed,
+                "Phase 6b P4A VIOLATION: queued chat.steer for {web_off_tid} must have trigger_turn=false after chat.cancel! outbox={outbox_val}"
+            );
+        }
+        web.push_projected_snapshot_to_ui(world.now_ms())?;
+        // Assert t=0ms optimistic projection in `ui.snapshot` AND server STILL holds action Open while offline!
+        let (off_thread_projected, off_card_moved, off_err) = {
+            let tid = web_off_tid.clone();
+            let cid = web_card_id.clone();
+            web.read(move |ui, _| {
+                let snap = ui.snapshot.get_untracked();
+                (
+                    snap.chat_threads.iter().any(|t| t.id == tid),
+                    snap.cards
+                        .iter()
+                        .any(|c| c.id == cid && c.stage == "review"),
+                    ui.operation_error.get_untracked(),
+                )
+            })?
+        };
+        ensure!(
+            off_thread_projected && off_card_moved && off_err.is_empty(),
+            "Phase 6b WebUI offline optimistic projection failed: thread={off_thread_projected}, card={off_card_moved}, err={off_err:?}"
+        );
+        ensure!(
+            world
+                .server("local-server")
+                .unwrap()
+                .snapshot()?
+                .pending_actions
+                .iter()
+                .any(|a| a.id == web_action_id && a.status.is_open()),
+            "Phase 6b WebUI: offline action.resolve MUST NOT fake-resolve on server before reconnect"
+        );
+        // Simulate browser reload (`localStorage` JSON export/import)!
+        let (restored_outbox, restored_cache) = web.simulate_browser_reload(world.now_ms())?;
+        ensure!(
+            restored_outbox && restored_cache && web.engine().lock().unwrap().pending_count() == 6,
+            "Phase 6b WebUI reload lost outbox/cache: outbox={restored_outbox}, cache={restored_cache}, pending={}",
+            web.engine().lock().unwrap().pending_count()
+        );
+        // Record ACP telemetry count BEFORE healing partition so we assert 0 new ACP turns
+        // spawned on `web_off_tid` (kills Sabotage P4A!).
+        let prompts_before_web_off_flush =
+            world.acp("local-server").unwrap().prompt_telemetry().len();
+        // Reconnect and flush all 6 offline mutations FIFO through real `canban-web` `/api/rpc`!
+        web.set_offline(world, false)?;
+        web.pump_until(world, 10_000, true, |sess, _| {
+            Ok(!sess.has_in_flight_or_pending())
+        })?;
+        world.heal_and_quiesce(10_000)?;
+        let prompts_after_web_off_flush = world.acp("local-server").unwrap().prompt_telemetry();
+        let web_off_turns_spawned = prompts_after_web_off_flush
+            .iter()
+            .filter(|t| t.thread_id.as_deref() == Some(web_off_tid.as_str()))
+            .count();
+        ensure!(
+            web_off_turns_spawned == 0
+                && prompts_after_web_off_flush.len() == prompts_before_web_off_flush,
+            "Phase 6b P4A VIOLATION: offline chat.steer + chat.cancel spawned {web_off_turns_spawned} ACP turns for {web_off_tid} (before={prompts_before_web_off_flush}, after={})",
+            prompts_after_web_off_flush.len()
+        );
+        // Return mounted WebUI back to `web_tid` for Phase 8b monotonic merge testing.
+        {
+            let tid = web_tid.clone();
+            web.act(move |_, st| {
+                st.pop();
+                st.push_chat(tid);
+            })?;
+        }
+        web.pump_until(world, 5_000, true, |sess, _| {
+            Ok(!sess.has_in_flight_or_pending())
+        })?;
+        let srv_snap_after_web = world.server("local-server").unwrap().snapshot()?;
+        ensure!(
+            srv_snap_after_web
+                .cards
+                .iter()
+                .any(|c| c.id == web_card_id && c.stage == "review")
+                && srv_snap_after_web
+                    .chat_threads
+                    .iter()
+                    .any(|t| t.id == web_off_tid)
+                && !srv_snap_after_web
+                    .pending_actions
+                    .iter()
+                    .any(|a| a.id == web_action_id && a.status.is_open()),
+            "Phase 6b WebUI: offline mutations (card.move, thread.create, action.resolve) did not land cleanly after reconnect"
+        );
+        world.hit("multihost_ui.webui_mounted_sync_engine_and_wan_bounds");
+
+        // =====================================================================
+        // PHASE 7 (Items #4 & #8): Strict Zero-Extra-Delay Virtual-Clock Bounds
+        //   on Desktop & Native Mobile (`include_host_events = true`) +
+        //   Queue Auto-Drain, Stop-Suppresses-Drain, Dropped-ACK Dedup,
+        //   Mobile Re-Entry Unique Key, & Offline `action.resolve`
+        // =====================================================================
+        let phase7_one_way = 750 + (seed % 3) * 250;
+        let phase7_tid = world.client_call(
+            "chat.thread.create",
+            json!({
+                "host_id": "devpc",
+                "scope_id": devpc_proj,
+                "title": "Phase 7 Strict Timing Thread",
+            }),
+            Some(&local_proj),
+        )?["thread"]["id"]
+            .as_str()
+            .context("phase7_tid missing")?
+            .to_owned();
+        world.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(5));
+        world.heal_and_quiesce(10_000)?;
+        s.sync_world_snapshot(world)?;
+        ms.sync_world_snapshot(world)?;
+
+        // Open `phase7_tid` on Desktop and drain initial load.
+        {
+            let tid = phase7_tid.clone();
+            s.act(move |ui| chats_state::open_thread(ui, tid))?;
+        }
+        s.pump_until(world, 10_000, true, |sess, _| {
+            let tid = phase7_tid.clone();
+            sess.read(move |ui| {
+                ui.chats
+                    .threads
+                    .with_untracked(|m| m.get(&tid).is_some_and(|st| st.initialized))
+            })
+        })?;
+        s.clear_rpc_log();
+
+        // Set WAN latency (`phase7_one_way` in 750..=1750ms) and enqueue Turn 1 (3 chunks) + Turn 2 (queued follow-up)!
+        world.set_link_latency(
+            PRIMARY_CLIENT,
+            "devpc",
+            Duration::from_millis(phase7_one_way),
+        );
+        if let Some(acp) = world.acp("devpc") {
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "DeskBoundChunk1-" }
+                    }),
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "DeskBoundChunk2-" }
+                    }),
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "DeskBoundChunk3" }
+                    }),
+                ],
+                inter_chunk_delay_ms: 140,
+                ..SimAcpScriptedTurn::default()
+            });
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "DeskQueuedAutoDrainedOK" }
+                })],
+                ..SimAcpScriptedTurn::default()
+            });
+        }
+        let t_desk_send = world.now_ms();
+        s.act(|ui| {
+            ui.chats
+                .draft
+                .set("Desktop Turn 1 for strict bounds".into());
+            chats_state::send_message(ui);
+        })?;
+        ensure!(
+            world.now_ms() == t_desk_send && s.mounted.node(composer_ui::STOP_TOOLTIP).is_some(),
+            "Phase 7 Desktop Bound 1: Stop button must appear at t=0ms"
+        );
+        // Queue a follow-up message immediately at t=0ms!
+        s.act(|ui| {
+            ui.chats
+                .draft
+                .set("Desktop queued auto-drain followup".into());
+        })?;
+        s.press_prefix("Queue (")?;
+        ensure!(
+            world.now_ms() == t_desk_send,
+            "Phase 7 Desktop Bound 1: Queue must complete at t=0ms"
+        );
+
+        let mut t_dc1: Option<u64> = None;
+        let mut t_dc2: Option<u64> = None;
+        let mut t_dc3: Option<u64> = None;
+        let mut t_followup_dispatched: Option<u64> = None;
+        let sends_before_drain = s.rpc_count("chat.send") + s.queued_rpc_count("chat.send");
+        s.pump_until(world, 30_000, true, |sess, w| {
+            let now = w.now_ms();
+            if t_dc1.is_none() && sess.mounted.text("DeskBoundChunk1-") {
+                t_dc1 = Some(now);
+            }
+            if t_dc2.is_none() && sess.mounted.text("DeskBoundChunk2-") {
+                t_dc2 = Some(now);
+            }
+            if t_dc3.is_none() && sess.mounted.text("DeskBoundChunk3") {
+                t_dc3 = Some(now);
+            }
+            let total_sends = sess.rpc_count("chat.send") + sess.queued_rpc_count("chat.send");
+            if t_followup_dispatched.is_none() && total_sends > sends_before_drain {
+                t_followup_dispatched = Some(now);
+            }
+            Ok(sess.mounted.text("DeskQueuedAutoDrainedOK"))
+        })?;
+        let devpc_tels: Vec<_> = world
+            .acp("devpc")
+            .context("devpc acp missing")?
+            .prompt_telemetry()
+            .into_iter()
+            .filter(|t| t.thread_id.as_deref() == Some(phase7_tid.as_str()))
+            .collect();
+        ensure!(
+            devpc_tels.len() >= 2,
+            "Phase 7 Desktop: expected >= 2 ACP prompt telemetry records (Turn 1 + auto-drained Turn 2), got {}",
+            devpc_tels.len()
+        );
+        let dtel1 = &devpc_tels[0];
+        let desk_agent_delay = dtel1.prompt_received_at_ms.saturating_sub(t_desk_send);
+        let dc1_delay = t_dc1.unwrap().saturating_sub(dtel1.chunk_emitted_at_ms[0]);
+        let dc2_delay = t_dc2.unwrap().saturating_sub(dtel1.chunk_emitted_at_ms[1]);
+        let dc3_delay = t_dc3.unwrap().saturating_sub(dtel1.chunk_emitted_at_ms[2]);
+        let drain_delay = t_followup_dispatched
+            .context("Desktop queued follow-up did not auto-dispatch on turn settle")?
+            .saturating_sub(dtel1.completed_at_ms.unwrap());
+        ensure!(
+            desk_agent_delay <= phase7_one_way + 50,
+            "Phase 7 Desktop Bound 2 VIOLATION: t_agent_received - t_user_send = {desk_agent_delay}ms > {}",
+            phase7_one_way + 50
+        );
+        ensure!(
+            dc1_delay <= phase7_one_way + 50
+                && dc2_delay <= phase7_one_way + 50
+                && dc3_delay <= phase7_one_way + 50,
+            "Phase 7 Desktop Bound 3 VIOLATION: chunk delays ({dc1_delay}ms, {dc2_delay}ms, {dc3_delay}ms) > {}",
+            phase7_one_way + 50
+        );
+        ensure!(
+            drain_delay <= phase7_one_way + 50,
+            "Phase 7 Desktop Bound 4 VIOLATION: t_queued_followup_dispatched - t_agent_done = {drain_delay}ms > {}",
+            phase7_one_way + 50
+        );
+
+        // Phase 7b: 1-RTT Stop window MUST NOT fire queued auto-drain!
+        world.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(200));
+        if let Some(acp) = world.acp("devpc") {
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "StopWindowTurnRunning..." }
+                })],
+                permission_request: Some(SimAcpPermissionSpec::default()),
+                ..SimAcpScriptedTurn::default()
+            });
+        }
+        s.act(|ui| {
+            ui.chats
+                .draft
+                .set("Turn to cancel while followup queued".into());
+            chats_state::send_message(ui);
+        })?;
+        s.pump_until(world, 5_000, true, |sess, _| {
+            Ok(sess.mounted.text("StopWindowTurnRunning..."))
+        })?;
+        s.act(|ui| {
+            ui.chats.draft.set("Must NOT auto-drain after Stop".into());
+        })?;
+        s.press_prefix("Queue (")?;
+        let prompts_at_stop = world.acp("devpc").unwrap().prompt_telemetry().len();
+        s.press(composer_ui::STOP_TOOLTIP)?;
+        s.pump_until(world, 10_000, true, |_, w| {
+            let snap = w.server("devpc").unwrap().snapshot()?;
+            Ok(!snap
+                .acp_sessions
+                .iter()
+                .any(|sess| sess.thread_id == phase7_tid && sess.state.is_active()))
+        })?;
+        for _ in 0..20 {
+            s.step_world(world, true)?;
+        }
+        let (remaining_q_len, prompts_after_stop) = {
+            let tid = phase7_tid.clone();
+            let q = s.read(move |ui| {
+                ui.chats
+                    .queued_messages
+                    .with_untracked(|m| m.get(&tid).map_or(0, Vec::len))
+            })?;
+            (q, world.acp("devpc").unwrap().prompt_telemetry().len())
+        };
+        ensure!(
+            remaining_q_len == 1 && prompts_after_stop == prompts_at_stop,
+            "Phase 7b VIOLATION: Stop window auto-drained queued follow-up! queued={remaining_q_len}, prompts_before={prompts_at_stop}, prompts_after={prompts_after_stop}"
+        );
+        {
+            let tid = phase7_tid.clone();
+            s.act(move |ui| chats_state::remove_queued_head(ui, tid))?;
+        }
+
+        // Phase 7c: Mounted Desktop `queued_messages` dropped-ACK retry (`queue_items_request_key`
+        // reuse + 0 duplicate ACP prompts — kills Sabotage P5B!) AND `#85-8` content-fingerprint reset!
+        world.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(20));
+        if let Some(acp) = world.acp("devpc") {
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "QueueDropAckBaseTurnDone" }
+                })],
+                inter_chunk_delay_ms: 80,
+                ..SimAcpScriptedTurn::default()
+            });
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "QueueDropAckFollowupCommittedOnce" }
+                })],
+                ..SimAcpScriptedTurn::default()
+            });
+        }
+        let prompts_before_7c = world.acp("devpc").unwrap().prompt_telemetry().len();
+        s.clear_rpc_log();
+        s.act(|ui| {
+            ui.chats
+                .draft
+                .set("Base turn before queued drop-ACK".into());
+            chats_state::send_message(ui);
+        })?;
+        s.act(|ui| {
+            ui.chats
+                .draft
+                .set("Queued follow-up with dropped ACK".into());
+        })?;
+        s.press_prefix("Queue (")?;
+        // Wait until the first `chat.send` (base turn) completes so `drop_next_chat_send_ack`
+        // specifically drops the ACK of the auto-drained queued follow-up!
+        s.pump_until(world, 5_000, true, |sess, _| {
+            Ok(sess.completed_rpcs.iter().any(|r| r.method == "chat.send"))
+        })?;
+        s.drop_next_chat_send_ack = true;
+        // Wait until the auto-drained queued `chat.send` suffers the dropped ACK, Desktop restores
+        // the queued item, and either Desktop auto-drain retries it or we trigger `steer_queue`!
+        let mut saw_restored_or_retried = false;
+        s.pump_until(world, 10_000, true, |sess, _| {
+            let queued_sends = sess
+                .rpc_log
+                .iter()
+                .filter(|r| {
+                    matches!(r.method, "chat.send" | "chat.steer")
+                        && r.params["text"].as_str() == Some("Queued follow-up with dropped ACK")
+                })
+                .count();
+            let tid = phase7_tid.clone();
+            let q_len = sess.read(move |ui| {
+                ui.chats
+                    .queued_messages
+                    .with_untracked(|m| m.get(&tid).map_or(0, Vec::len))
+            })?;
+            if queued_sends >= 2 && q_len == 0 && sess.in_flight.is_empty() {
+                saw_restored_or_retried = true;
+                return Ok(true);
+            }
+            Ok(!sess.drop_next_chat_send_ack
+                && queued_sends == 1
+                && q_len == 1
+                && sess.mounted.text("QueueDropAckFollowupCommittedOnce")
+                && sess.in_flight.is_empty())
+        })?;
+        if !saw_restored_or_retried {
+            let tid = phase7_tid.clone();
+            s.act(move |ui| chats_state::steer_queue(ui, tid))?;
+            s.pump_until(world, 10_000, true, |sess, _| {
+                let tid = phase7_tid.clone();
+                let q_len = sess.read(move |ui| {
+                    ui.chats
+                        .queued_messages
+                        .with_untracked(|m| m.get(&tid).map_or(0, Vec::len))
+                })?;
+                Ok(q_len == 0
+                    && sess.in_flight.is_empty()
+                    && sess.driver.requests.lock().unwrap().is_empty())
+            })?;
+        }
+        let queued_keys: Vec<String> = s
+            .rpc_log
+            .iter()
+            .filter(|r| {
+                matches!(r.method, "chat.send" | "chat.steer")
+                    && r.params["text"].as_str() == Some("Queued follow-up with dropped ACK")
+            })
+            .filter_map(|r| r.params["client_request_key"].as_str().map(str::to_owned))
+            .collect();
+        let prompts_after_7c = world.acp("devpc").unwrap().prompt_telemetry().len();
+        ensure!(
+            queued_keys.len() >= 2
+                && queued_keys[0] == queued_keys[1]
+                && prompts_after_7c == prompts_before_7c + 2,
+            "Phase 7c P5B VIOLATION: mounted Desktop queued retry minted new key or spawned duplicate ACP prompt! keys={queued_keys:?}, prompts={prompts_before_7c}->{prompts_after_7c} (expected +2)"
+        );
+
+        // Phase 7c-2 (#85-8): Content-fingerprint reset after dropped ACK!
+        // Drop ACK on `"Hello fingerprint draft"` -> Desktop restores draft -> user edits draft to
+        // `"Different prompt after dropped ACK"` -> MUST mint a NEW `client_request_key` and NOT
+        // silently drop the new prompt as idempotent!
+        if let Some(acp) = world.acp("devpc") {
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "HelloFingerprintCommitted" }
+                })],
+                ..SimAcpScriptedTurn::default()
+            });
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "DifferentPromptDeliveredOK" }
+                })],
+                ..SimAcpScriptedTurn::default()
+            });
+        }
+        s.drop_next_chat_send_ack = true;
+        s.act(|ui| {
+            ui.chats.draft.set("Hello fingerprint draft".into());
+            chats_state::send_message(ui);
+        })?;
+        s.pump_until(world, 10_000, true, |sess, _| {
+            let draft_now = sess.read(|ui| ui.chats.draft.get_untracked())?;
+            Ok(!sess.drop_next_chat_send_ack
+                && draft_now == "Hello fingerprint draft"
+                && sess.mounted.text("HelloFingerprintCommitted"))
+        })?;
+        let key_hello = s
+            .rpc_log
+            .iter()
+            .rev()
+            .find(|r| {
+                r.method == "chat.send"
+                    && r.params["text"].as_str() == Some("Hello fingerprint draft")
+            })
+            .and_then(|r| r.params["client_request_key"].as_str())
+            .context("Phase 7c-2: Hello send missing client_request_key")?
+            .to_owned();
+        // Edit draft to a different prompt and send -> MUST mint a fresh key and execute!
+        s.act(|ui| {
+            ui.chats
+                .draft
+                .set("Different prompt after dropped ACK".into());
+            chats_state::send_message(ui);
+        })?;
+        s.pump_until(world, 10_000, true, |sess, _| {
+            Ok(sess.mounted.text("DifferentPromptDeliveredOK"))
+        })?;
+        let key_different = s
+            .rpc_log
+            .iter()
+            .rev()
+            .find(|r| {
+                r.method == "chat.send"
+                    && r.params["text"].as_str() == Some("Different prompt after dropped ACK")
+            })
+            .and_then(|r| r.params["client_request_key"].as_str())
+            .context("Phase 7c-2: Different prompt send missing client_request_key")?
+            .to_owned();
+        ensure!(
+            key_different != key_hello,
+            "Phase 7c-2 (#85-8) VIOLATION: editing draft after dropped ACK reused stale client_request_key '{key_hello}'"
+        );
+
+        // Phase 7d: Desktop AND Native Mobile REAL mounted-control offline `action.resolve`
+        // (proving #84-2 buttons remain enabled while `host_offline` and enqueue into Outbox!).
+        let desk_perm_tid = world.client_call(
+            "chat.thread.create",
+            json!({
+                "host_id": "devpc",
+                "scope_id": devpc_proj,
+                "title": "Desktop Offline Action Resolve Thread",
+            }),
+            Some(&local_proj),
+        )?["thread"]["id"]
+            .as_str()
+            .context("desk_perm_tid missing")?
+            .to_owned();
+        if let Some(acp) = world.acp("devpc") {
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Desktop offline action resolved cleanly!" }
+                })],
+                permission_request: Some(SimAcpPermissionSpec::default()),
+                ..SimAcpScriptedTurn::default()
+            });
+        }
+        let _ = world.client_call(
+            "chat.send",
+            json!({
+                "thread_id": desk_perm_tid,
+                "client_request_key": format!("desk-perm-trigger-{seed}"),
+                "text": "Trigger permission on devpc",
+                "trigger_turn": true,
+            }),
+            Some(&local_proj),
+        )?;
+        let devpc_action_id = {
+            let mut found = None;
+            world.wait_until(10_000, |w| {
+                let snap = w.server("devpc").unwrap().snapshot()?;
+                if let Some(pa) = snap
+                    .pending_actions
+                    .iter()
+                    .find(|a| a.thread_id == desk_perm_tid && a.status.is_open())
+                {
+                    found = Some(pa.id.clone());
+                    return Ok(true);
+                }
+                Ok(false)
+            })?;
+            found.context("devpc_action_id missing")?
+        };
+        world.heal_and_quiesce(10_000)?;
+        s.sync_world_snapshot(world)?;
+        {
+            let tid = desk_perm_tid.clone();
+            s.act(move |ui| chats_state::open_thread(ui, tid))?;
+        }
+        s.pump_until(world, 5_000, true, |sess, _| {
+            Ok(sess.in_flight.is_empty()
+                && sess.driver.requests.lock().unwrap().is_empty()
+                && sess.mounted.find_button("Allow once").is_some())
+        })?;
+        world.partition(PRIMARY_CLIENT, "devpc");
+        world.client_reconnect(Some("devpc"))?;
+        world.wait_until(10_000, |w| {
+            Ok(w.client_host_summaries()
+                .into_iter()
+                .any(|h| h.id == "devpc" && !h.is_connected()))
+        })?;
+        s.sync_world_snapshot(world)?;
+        // Click REAL mounted Desktop `"Allow once"` button while `devpc` is `host_offline`!
+        s.press_enabled_button("Allow once")?;
+        s.pump_until(world, 5_000, false, |sess, w| {
+            Ok(sess.in_flight.is_empty()
+                && sess.driver.requests.lock().unwrap().is_empty()
+                && w.client_sync_items()
+                    .iter()
+                    .any(|it| it.host_id == "devpc" && it.card_id == devpc_action_id))
+        })?;
+        ensure!(
+            world
+                .server("devpc")
+                .unwrap()
+                .snapshot()?
+                .pending_actions
+                .iter()
+                .any(|a| a.id == devpc_action_id && a.status.is_open()),
+            "Phase 7d: offline Desktop action.resolve MUST remain Open on devpc until reconnect"
+        );
+        world.repair(PRIMARY_CLIENT, "devpc");
+        world.heal_and_quiesce(20_000)?;
+        ensure!(
+            !world
+                .server("devpc")
+                .unwrap()
+                .snapshot()?
+                .pending_actions
+                .iter()
+                .any(|a| a.id == devpc_action_id && a.status.is_open()),
+            "Phase 7d: Desktop offline action.resolve did not resolve on devpc after reconnect"
+        );
+        // Restore Desktop back to `phase7_tid` for subsequent phases.
+        {
+            let tid = phase7_tid.clone();
+            s.act(move |ui| chats_state::open_thread(ui, tid))?;
+        }
+        s.pump_until(world, 5_000, true, |sess, _| {
+            Ok(sess.in_flight.is_empty() && sess.driver.requests.lock().unwrap().is_empty())
+        })?;
+
+        // Phase 7d-2: Native Mobile REAL mounted-control offline `action.resolve`!
+        {
+            let mob_perm_tid = world.client_call(
+                "chat.thread.create",
+                json!({
+                    "host_id": "devpc",
+                    "scope_id": devpc_proj,
+                    "title": "Mobile Offline Action Resolve Thread",
+                }),
+                Some(&local_proj),
+            )?["thread"]["id"]
+                .as_str()
+                .context("mob_perm_tid missing")?
+                .to_owned();
+            if let Some(acp) = world.acp("devpc") {
+                acp.enqueue_turn(SimAcpScriptedTurn {
+                    updates: vec![json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "Mobile offline action resolved cleanly!" }
+                    })],
+                    permission_request: Some(SimAcpPermissionSpec::default()),
+                    ..SimAcpScriptedTurn::default()
+                });
+            }
+            let _ = world.client_call(
+                "chat.send",
+                json!({
+                    "thread_id": mob_perm_tid,
+                    "client_request_key": format!("mob-perm-trigger-{seed}"),
+                    "text": "Trigger permission on devpc for Mobile",
+                    "trigger_turn": true,
+                }),
+                Some(&local_proj),
+            )?;
+            let mob_action_id = {
+                let mut found = None;
+                world.wait_until(10_000, |w| {
+                    let snap = w.server("devpc").unwrap().snapshot()?;
+                    if let Some(pa) = snap
+                        .pending_actions
+                        .iter()
+                        .find(|a| a.thread_id == mob_perm_tid && a.status.is_open())
+                    {
+                        found = Some(pa.id.clone());
+                        return Ok(true);
+                    }
+                    Ok(false)
+                })?;
+                found.context("mob_action_id missing")?
+            };
+            world.heal_and_quiesce(10_000)?;
+            ms.sync_world_snapshot(world)?;
+            {
+                let tid = mob_perm_tid.clone();
+                ms.act(move |_, st| {
+                    st.pop();
+                    st.push_chat(tid);
+                })?;
+            }
+            ms.pump_until(world, 5_000, true, |sess, _| {
+                Ok(sess.in_flight.is_empty()
+                    && sess.driver.requests.lock().unwrap().is_empty()
+                    && sess.mounted.find_button("Allow once").is_some())
+            })?;
+            world.partition(PRIMARY_CLIENT, "devpc");
+            world.client_reconnect(Some("devpc"))?;
+            world.wait_until(10_000, |w| {
+                Ok(w.client_host_summaries()
+                    .into_iter()
+                    .any(|h| h.id == "devpc" && !h.is_connected()))
+            })?;
+            ms.sync_world_snapshot(world)?;
+            // Click REAL mounted Native Mobile `"Allow once"` button while `host_offline`!
+            ms.press_enabled_button("Allow once")?;
+            ms.pump_until(world, 5_000, false, |sess, w| {
+                Ok(sess.in_flight.is_empty()
+                    && sess.driver.requests.lock().unwrap().is_empty()
+                    && w.client_sync_items()
+                        .iter()
+                        .any(|it| it.host_id == "devpc" && it.card_id == mob_action_id))
+            })?;
+            ensure!(
+                world
+                    .server("devpc")
+                    .unwrap()
+                    .snapshot()?
+                    .pending_actions
+                    .iter()
+                    .any(|a| a.id == mob_action_id && a.status.is_open()),
+                "Phase 7d-2: offline Mobile action.resolve MUST remain Open on devpc until reconnect"
+            );
+            world.repair(PRIMARY_CLIENT, "devpc");
+            world.heal_and_quiesce(20_000)?;
+            ensure!(
+                !world
+                    .server("devpc")
+                    .unwrap()
+                    .snapshot()?
+                    .pending_actions
+                    .iter()
+                    .any(|a| a.id == mob_action_id && a.status.is_open()),
+                "Phase 7d-2: Mobile offline action.resolve did not resolve on devpc after reconnect"
+            );
+        }
+
+        // Phase 7d-3: Mounted concurrent entity edits (`dispatch_complete_concurrent`) on Desktop
+        // AND Native Mobile over 1.5s WAN!
+        {
+            let conc_card_a = world.client_call(
+                "card.create",
+                json!({
+                    "host_id": "devpc",
+                    "project_id": canban_types::GLOBAL_PROJECT_ID,
+                    "title": format!("Concurrent Desk/Mob Card A {seed}"),
+                }),
+                None,
+            )?["id"]
+                .as_str()
+                .context("conc_card_a id missing")?
+                .to_owned();
+            let conc_card_b = world.client_call(
+                "card.create",
+                json!({
+                    "host_id": "devpc",
+                    "project_id": canban_types::GLOBAL_PROJECT_ID,
+                    "title": format!("Concurrent Desk/Mob Card B {seed}"),
+                }),
+                None,
+            )?["id"]
+                .as_str()
+                .context("conc_card_b id missing")?
+                .to_owned();
+            world.heal_and_quiesce(10_000)?;
+            s.sync_world_snapshot(world)?;
+            ms.sync_world_snapshot(world)?;
+            world.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(1_500));
+
+            // Desktop concurrent `card.move` (Card A) + `card.update` (Card B) simultaneously in flight!
+            {
+                let cid_a = conc_card_a.clone();
+                s.act(move |ui| canban_ui::presenter::move_card(ui, &cid_a, "review"))?;
+            }
+            s.step_world(world, false)?;
+            ensure!(
+                !s.in_flight.is_empty(),
+                "Phase 7d-3 Desktop: expected Card A card.move in flight over 1.5s WAN"
+            );
+            {
+                let cid_b = conc_card_b.clone();
+                s.act(move |ui| canban_ui::presenter::assign_card(ui, &cid_b, Some("main")))?;
+            }
+            s.step_world(world, false)?;
+            let desk_conc_err = s.read(|ui| ui.operation_error.get_untracked())?;
+            ensure!(
+                desk_conc_err.is_empty() && s.in_flight.len() >= 2,
+                "Phase 7d-3 Desktop concurrent edit VIOLATION: err={desk_conc_err:?}, in_flight={}",
+                s.in_flight.len()
+            );
+            s.pump_until(world, 15_000, true, |sess, _| {
+                Ok(sess.in_flight.is_empty() && sess.driver.requests.lock().unwrap().is_empty())
+            })?;
+            // Let `ui-client`'s merged snapshot catch up to Desktop's updated revisions (`rev=2`)
+            // before testing Mobile concurrent edits on the same cards!
+            world.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(5));
+            world.heal_and_quiesce(10_000)?;
+            world.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(1_500));
+
+            // Native Mobile concurrent `card.move` (Card B) + `card.update` (Card A) simultaneously in flight!
+            ms.sync_world_snapshot(world)?;
+            {
+                let cid_b = conc_card_b.clone();
+                ms.act(move |ui, _| canban_ui::presenter::move_card(ui, &cid_b, "review"))?;
+            }
+            ms.step_world(world, false)?;
+            ensure!(
+                !ms.in_flight.is_empty(),
+                "Phase 7d-3 Mobile: expected Card B card.move in flight over 1.5s WAN"
+            );
+            {
+                let cid_a = conc_card_a.clone();
+                ms.act(move |ui, _| canban_ui::presenter::assign_card(ui, &cid_a, Some("main")))?;
+            }
+            ms.step_world(world, false)?;
+            let mob_conc_err = ms.read(|ui, _| ui.operation_error.get_untracked())?;
+            ensure!(
+                mob_conc_err.is_empty() && ms.in_flight.len() >= 2,
+                "Phase 7d-3 Mobile concurrent edit VIOLATION: err={mob_conc_err:?}, in_flight={}",
+                ms.in_flight.len()
+            );
+            ms.pump_until(world, 15_000, true, |sess, _| {
+                Ok(sess.in_flight.is_empty() && sess.driver.requests.lock().unwrap().is_empty())
+            })?;
+            world.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(5));
+            world.heal_and_quiesce(10_000)?;
+            let raw_a = canban_types::unqualified_entity_id(&conc_card_a);
+            let raw_b = canban_types::unqualified_entity_id(&conc_card_b);
+            let devpc_conc_snap = world.server("devpc").unwrap().snapshot()?;
+            ensure!(
+                devpc_conc_snap
+                    .cards
+                    .iter()
+                    .any(|c| c.id == raw_a && c.stage == "review" && c.assignee.is_some())
+                    && devpc_conc_snap
+                        .cards
+                        .iter()
+                        .any(|c| c.id == raw_b && c.stage == "review" && c.assignee.is_some()),
+                "Phase 7d-3 Desktop/Mobile concurrent edits did not all commit on devpc: {:?}",
+                devpc_conc_snap
+                    .cards
+                    .iter()
+                    .filter(|c| c.id == raw_a || c.id == raw_b)
+                    .map(|c| (&c.id, &c.stage, &c.assignee, c.revision))
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        // Phase 7e: Native Mobile (`MobileSimSession`) strict virtual-clock bounds (Item #8)
+        // + Mobile thread leave + re-entry + send unique `client_request_key` (Item #4)!
+        world.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(5));
+        world.heal_and_quiesce(10_000)?;
+        ms.sync_world_snapshot(world)?;
+        {
+            let tid = phase7_tid.clone();
+            ms.act(move |_, st| {
+                st.pop();
+                st.push_chat(tid);
+            })?;
+        }
+        ms.pump_until(world, 10_000, true, |sess, _| {
+            Ok(sess.in_flight.is_empty() && sess.driver.requests.lock().unwrap().is_empty())
+        })?;
+        ms.clear_rpc_log();
+
+        world.set_link_latency(
+            PRIMARY_CLIENT,
+            "devpc",
+            Duration::from_millis(phase7_one_way),
+        );
+        if let Some(acp) = world.acp("devpc") {
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "MobBoundChunk1-" }
+                    }),
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "MobBoundChunk2-" }
+                    }),
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "MobBoundChunk3" }
+                    }),
+                ],
+                inter_chunk_delay_ms: 140,
+                ..SimAcpScriptedTurn::default()
+            });
+        }
+        let t_mob7_send = world.now_ms();
+        ms.type_composer("Native Mobile strict virtual-clock send")?;
+        ms.press("Send")?;
+        ensure!(
+            world.now_ms() == t_mob7_send && ms.mounted.node(composer_ui::STOP_TOOLTIP).is_some(),
+            "Phase 7e Mobile Bound 1: expected Stop button at t=0ms"
+        );
+        let mut t_mc1: Option<u64> = None;
+        let mut t_mc2: Option<u64> = None;
+        let mut t_mc3: Option<u64> = None;
+        let mut t_mob_stop_to_send: Option<u64> = None;
+        ms.pump_until(world, 25_000, true, |sess, w| {
+            let now = w.now_ms();
+            if t_mc1.is_none() && sess.mounted.text("MobBoundChunk1-") {
+                t_mc1 = Some(now);
+            }
+            if t_mc2.is_none() && sess.mounted.text("MobBoundChunk2-") {
+                t_mc2 = Some(now);
+            }
+            if t_mc3.is_none() && sess.mounted.text("MobBoundChunk3") {
+                t_mc3 = Some(now);
+            }
+            if t_mc3.is_some()
+                && t_mob_stop_to_send.is_none()
+                && sess.mounted.node(composer_ui::STOP_TOOLTIP).is_none()
+            {
+                t_mob_stop_to_send = Some(now);
+            }
+            Ok(t_mob_stop_to_send.is_some())
+        })?;
+        let mob_tel = world
+            .acp("devpc")
+            .unwrap()
+            .prompt_telemetry()
+            .into_iter()
+            .rev()
+            .find(|t| t.thread_id.as_deref() == Some(phase7_tid.as_str()))
+            .context("Phase 7e Mobile: missing SimAcpPromptTelemetry")?;
+        let mob_agent_delay = mob_tel.prompt_received_at_ms.saturating_sub(t_mob7_send);
+        let mc1_delay = t_mc1
+            .unwrap()
+            .saturating_sub(mob_tel.chunk_emitted_at_ms[0]);
+        let mc2_delay = t_mc2
+            .unwrap()
+            .saturating_sub(mob_tel.chunk_emitted_at_ms[1]);
+        let mc3_delay = t_mc3
+            .unwrap()
+            .saturating_sub(mob_tel.chunk_emitted_at_ms[2]);
+        let mob_settle_delay = t_mob_stop_to_send
+            .unwrap()
+            .saturating_sub(mob_tel.completed_at_ms.unwrap());
+        ensure!(
+            mob_agent_delay <= phase7_one_way + 50,
+            "Phase 7e Mobile Bound 2 VIOLATION: t_agent_received - t_user_send = {mob_agent_delay}ms > {}",
+            phase7_one_way + 50
+        );
+        ensure!(
+            mc1_delay <= phase7_one_way + 50
+                && mc2_delay <= phase7_one_way + 50
+                && mc3_delay <= phase7_one_way + 50,
+            "Phase 7e Mobile Bound 3 VIOLATION: chunk delays ({mc1_delay}ms, {mc2_delay}ms, {mc3_delay}ms) > {}",
+            phase7_one_way + 50
+        );
+        ensure!(
+            mob_settle_delay <= phase7_one_way + 50,
+            "Phase 7e Mobile Bound 4 VIOLATION: t_stop_becomes_send - t_agent_done = {mob_settle_delay}ms > {}",
+            phase7_one_way + 50
+        );
+
+        // Mobile thread leave + re-entry + send -> MUST produce a strictly unique `client_request_key` (zero silent drop!)
+        let first_mob_key = ms
+            .rpc_log
+            .iter()
+            .rev()
+            .find(|r| r.method == "chat.send")
+            .and_then(|r| r.params.get("client_request_key"))
+            .and_then(Value::as_str)
+            .context("Phase 7e: first Mobile send missing client_request_key")?
+            .to_owned();
+        world.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(5));
+        if let Some(acp) = world.acp("devpc") {
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "MobileReentryDeliveredOK" }
+                })],
+                ..SimAcpScriptedTurn::default()
+            });
+        }
+        {
+            let tid = phase7_tid.clone();
+            ms.act(move |_, st| {
+                st.pop();
+                st.push_chat(tid);
+            })?;
+        }
+        ms.pump_until(world, 10_000, true, |sess, _| {
+            Ok(sess.in_flight.is_empty() && sess.driver.requests.lock().unwrap().is_empty())
+        })?;
+        ms.type_composer("Mobile re-entry unique key send")?;
+        ms.press("Send")?;
+        ms.pump_until(world, 10_000, true, |sess, _| {
+            Ok(sess.mounted.text("MobileReentryDeliveredOK"))
+        })?;
+        let second_mob_key = ms
+            .rpc_log
+            .iter()
+            .rev()
+            .find(|r| r.method == "chat.send")
+            .and_then(|r| r.params.get("client_request_key"))
+            .and_then(Value::as_str)
+            .context("Phase 7e: second Mobile send missing client_request_key")?
+            .to_owned();
+        ensure!(
+            second_mob_key != first_mob_key,
+            "Phase 7e VIOLATION: Mobile leave + re-entry reused client_request_key '{first_mob_key}'!"
+        );
+        world.hit("multihost_ui.item4_lifecycle_queue_drain_and_dedup");
+        world.hit("multihost_ui.item8_strict_virtual_clock_bounds");
+
+        // =====================================================================
+        // PHASE 8 (Items #6 & #7): Randomized Asymmetric WAN Jitter, Delayed
+        //   Stale `chat.messages.list` Monotonic Sync (Desktop + Mobile + WebUI),
+        //   50-Chunk Streaming Efficiency, & 60s Virtual Idle Zero-RPC Oracle
+        // =====================================================================
+        world.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(120));
+        world.set_link_max_message_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(360));
+        world.stream_fault_policy().set_for_host(
+            "devpc",
+            StreamFaultConfig {
+                extra_read_latency_ms: 80,
+                extra_write_latency_ms: 25,
+                ..StreamFaultConfig::default()
+            },
+        );
+        if let Some(acp) = world.acp("devpc") {
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "AsymmetricWanPart1-" }
+                    }),
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "AsymmetricWanPart2" }
+                    }),
+                ],
+                inter_chunk_delay_ms: 100,
+                ..SimAcpScriptedTurn::default()
+            });
+        }
+        s.act(|ui| {
+            ui.chats
+                .draft
+                .set("Test asymmetric WAN jitter & spike".into());
+            chats_state::send_message(ui);
+        })?;
+        let mut spiked = false;
+        s.pump_until(world, 25_000, true, |sess, w| {
+            if !spiked && sess.mounted.text("AsymmetricWanPart1-") {
+                spiked = true;
+                w.stream_fault_policy().set_for_host(
+                    "devpc",
+                    StreamFaultConfig {
+                        extra_read_latency_ms: 180,
+                        extra_write_latency_ms: 40,
+                        ..StreamFaultConfig::default()
+                    },
+                );
+            }
+            Ok(sess.mounted.text("AsymmetricWanPart2"))
+        })?;
+        ensure!(spiked, "Phase 8a: mid-stream latency spike did not fire");
+        world.stream_fault_policy().clear_for_host("devpc");
+        world.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(5));
+        world.set_link_max_message_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(10));
+        world.heal_and_quiesce(10_000)?;
+
+        // 8b. Delayed out-of-order stale `chat.messages.list` arriving AFTER newer `Completed`
+        //     `ChatDelta` MUST NEVER truncate text or rewind status back to `Streaming` across
+        //     Desktop, Native Mobile, AND WebUI (`WebSyncEngine` + `ReadCache`)!
+        let raw_phase7_tid = canban_types::unqualified_entity_id(&phase7_tid).to_owned();
+        world.wait_until(10_000, |w| {
+            let list = w.server("devpc").unwrap().call(
+                "chat.messages.list",
+                json!({ "thread_id": raw_phase7_tid, "limit": 100 }),
+            )?;
+            let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+            Ok(msgs.iter().any(|m| {
+                m.sender_kind != canban_bots::ChatSenderKind::User
+                    && m.status == ChatMessageStatus::Completed
+                    && msg_text(m).contains("AsymmetricWanPart2")
+            }))
+        })?;
+        let devpc_auth_list = world.server_call(
+            "devpc",
+            "chat.messages.list",
+            json!({ "thread_id": raw_phase7_tid, "limit": 100 }),
+        )?;
+        let latest_devpc_bot =
+            serde_json::from_value::<Vec<ChatMessage>>(devpc_auth_list["messages"].clone())?
+                .into_iter()
+                .rev()
+                .find(|m| {
+                    m.sender_kind != canban_bots::ChatSenderKind::User
+                        && m.status == ChatMessageStatus::Completed
+                        && msg_text(m).contains("AsymmetricWanPart2")
+                })
+                .context("Phase 8b: expected completed AsymmetricWanPart2 message on devpc")?;
+        let mut stale_devpc_list = devpc_auth_list.clone();
+        if let Some(arr) = stale_devpc_list["messages"].as_array_mut()
+            && let Some(entry) = arr
+                .iter_mut()
+                .find(|v| v["id"].as_str() == Some(latest_devpc_bot.id.as_str()))
+        {
+            entry["status"] = json!("streaming");
+            entry["parts"] = json!([{ "type": "text", "text": "AsymmetricWan" }]);
+        }
+        // Ensure Desktop holds the Completed `AsymmetricWanPart2` message and has no in-flight
+        // fetches BEFORE injecting `stale_chat_list_override`.
+        s.pump_until(world, 5_000, true, |sess, _| {
+            let tid = phase7_tid.clone();
+            let mid = latest_devpc_bot.id.clone();
+            let ready = sess.read(move |ui| {
+                let syncing = ui
+                    .chats
+                    .syncing_threads
+                    .with_untracked(|set| set.contains(&tid));
+                let loaded = ui.chats.threads.with_untracked(|m| {
+                    m.get(&tid).is_some_and(|st| {
+                        !st.loading
+                            && st.messages.iter().any(|msg| {
+                                msg.id == mid
+                                    && msg.status == ChatMessageStatus::Completed
+                                    && msg_text(msg).contains("AsymmetricWanPart2")
+                            })
+                    })
+                });
+                loaded && !syncing
+            })?;
+            Ok(ready
+                && sess.in_flight.is_empty()
+                && sess.driver.requests.lock().unwrap().is_empty())
+        })?;
+        let desk_list_before_8b = s.rpc_count("chat.messages.list");
+        s.stale_chat_list_override = Some(stale_devpc_list.clone());
+        {
+            let tid = phase7_tid.clone();
+            s.act(move |ui| {
+                ui.chats.threads.update(|m| {
+                    if let Some(entry) = m.get_mut(&tid) {
+                        entry.highwater_sequence = 0;
+                    }
+                });
+                chats_state::load_thread_messages(ui, tid, false);
+            })?;
+        }
+        s.pump_until(world, 5_000, false, |sess, _| {
+            let tid = phase7_tid.clone();
+            let (loading, syncing) = sess.read(move |ui| {
+                let loading = ui
+                    .chats
+                    .threads
+                    .with_untracked(|m| m.get(&tid).is_some_and(|st| st.loading));
+                let syncing = ui
+                    .chats
+                    .syncing_threads
+                    .with_untracked(|set| set.contains(&tid));
+                (loading, syncing)
+            })?;
+            Ok(sess.stale_chat_list_override.is_none()
+                && !loading
+                && !syncing
+                && sess.in_flight.is_empty()
+                && sess.driver.requests.lock().unwrap().is_empty())
+        })?;
+        let desk_list_delta_8b = s
+            .rpc_count("chat.messages.list")
+            .saturating_sub(desk_list_before_8b);
+        ensure!(
+            desk_list_delta_8b == 1,
+            "Phase 8b Desktop MONOTONIC SYNC harness VIOLATION: expected exactly 1 chat.messages.list RPC, got {desk_list_delta_8b}"
+        );
+        let desk_monotonic_ok = {
+            let tid = phase7_tid.clone();
+            let mid = latest_devpc_bot.id.clone();
+            s.read(move |ui| {
+                ui.chats.threads.with_untracked(|m| {
+                    m.get(&tid).is_some_and(|st| {
+                        st.messages.iter().any(|msg| {
+                            msg.id == mid
+                                && msg.status == ChatMessageStatus::Completed
+                                && msg_text(msg).contains("AsymmetricWanPart2")
+                        })
+                    })
+                })
+            })?
+        };
+        ensure!(
+            desk_monotonic_ok,
+            "Phase 8b Desktop MONOTONIC SYNC VIOLATION: delayed stale chat.messages.list truncated or rewound Completed message"
+        );
+        // First ensure Mobile already holds the completed `AsymmetricWanPart2` message (and assert
+        // it explicitly BEFORE injecting `stale_chat_list_override`!), then bump epoch so Mobile
+        // issues a `chat.messages.list` RPC intercepted with the delayed stale/truncated payload!
+        ms.sync_world_snapshot(world)?;
+        {
+            let tid = phase7_tid.clone();
+            ms.act(move |ui, st| {
+                st.pop();
+                st.push_chat(tid);
+                ui.chats.epoch.update(|e| *e = e.wrapping_add(1));
+            })?;
+        }
+        ms.pump_until(world, 5_000, true, |sess, _| {
+            let tid = phase7_tid.clone();
+            let mid = latest_devpc_bot.id.clone();
+            let loaded = sess.read(move |ui, _| {
+                ui.chats.threads.with_untracked(|m| {
+                    m.get(&tid).is_some_and(|st| {
+                        !st.loading
+                            && st.messages.iter().any(|msg| {
+                                msg.id == mid
+                                    && msg.status == ChatMessageStatus::Completed
+                                    && msg_text(msg).contains("AsymmetricWanPart2")
+                            })
+                    })
+                })
+            })?;
+            Ok(loaded
+                && sess.in_flight.is_empty()
+                && sess.driver.requests.lock().unwrap().is_empty())
+        })?;
+        // Explicit pre-override assertion on Mobile!
+        let mob_pre_override_loaded = {
+            let tid = phase7_tid.clone();
+            let mid = latest_devpc_bot.id.clone();
+            ms.read(move |ui, _| {
+                ui.chats.threads.with_untracked(|m| {
+                    m.get(&tid).is_some_and(|st| {
+                        st.messages.iter().any(|msg| {
+                            msg.id == mid
+                                && msg.status == ChatMessageStatus::Completed
+                                && msg_text(msg).contains("AsymmetricWanPart2")
+                        })
+                    })
+                })
+            })?
+        };
+        ensure!(
+            mob_pre_override_loaded,
+            "Phase 8b Mobile pre-override check failed: AsymmetricWanPart2 not loaded before stale injection"
+        );
+        ms.stale_chat_list_override = Some(stale_devpc_list);
+        {
+            let tid = phase7_tid.clone();
+            ms.act(move |ui, st| {
+                // Force a full-page `chat.messages.list` refetch while preserving all loaded
+                // `Completed` messages in `ui.chats.threads[tid].messages`.
+                ui.chats.threads.update(|m| {
+                    if let Some(entry) = m.get_mut(&tid) {
+                        entry.highwater_sequence = 0;
+                    }
+                });
+                st.pop();
+                st.push_chat(tid);
+                ui.chats.epoch.update(|e| *e = e.wrapping_add(1));
+            })?;
+        }
+        ms.pump_until(world, 5_000, false, |sess, _| {
+            let tid = phase7_tid.clone();
+            let loading = sess.read(move |ui, _| {
+                ui.chats
+                    .threads
+                    .with_untracked(|m| m.get(&tid).is_some_and(|st| st.loading))
+            })?;
+            Ok(sess.stale_chat_list_override.is_none()
+                && !loading
+                && sess.in_flight.is_empty()
+                && sess.driver.requests.lock().unwrap().is_empty())
+        })?;
+        let mob_monotonic_ok = {
+            let tid = phase7_tid.clone();
+            let mid = latest_devpc_bot.id.clone();
+            ms.read(move |ui, _| {
+                ui.chats.threads.with_untracked(|m| {
+                    m.get(&tid).is_some_and(|st| {
+                        st.messages.iter().any(|msg| {
+                            msg.id == mid
+                                && msg.status == ChatMessageStatus::Completed
+                                && msg_text(msg).contains("AsymmetricWanPart2")
+                        })
+                    })
+                })
+            })?
+        };
+        ensure!(
+            mob_monotonic_ok,
+            "Phase 8b Mobile MONOTONIC SYNC VIOLATION: delayed stale chat.messages.list truncated or rewound Completed message"
+        );
+        // Phase 8b WebUI: intercept a REAL mounted `mobile::screen` `chat.messages.list` RPC
+        // (NOT direct `eng.record_online_read(...)`) and verify monotonic merge in BOTH mounted UI
+        // state AND `WebSyncEngine`'s `ReadCache`!
+        {
+            let web_list_params = json!({ "thread_id": web_tid, "limit": 100 });
+            let web_auth = world.server_call(
+                "local-server",
+                "chat.messages.list",
+                web_list_params.clone(),
+            )?;
+            let web_bot = serde_json::from_value::<Vec<ChatMessage>>(web_auth["messages"].clone())?
+                .into_iter()
+                .rev()
+                .find(|m| web_msg_text(m).contains("WebChunkFinal"))
+                .context("Phase 8b: WebChunkFinal missing")?;
+            let mut web_stale = web_auth;
+            if let Some(arr) = web_stale["messages"].as_array_mut()
+                && let Some(entry) = arr
+                    .iter_mut()
+                    .find(|v| v["id"].as_str() == Some(web_bot.id.as_str()))
+            {
+                entry["status"] = json!("streaming");
+                entry["parts"] = json!([{ "type": "text", "text": "WebChunk" }]);
+            }
+            // Pre-assert mounted WebUI already holds Completed `WebChunkFinal`.
+            let web_pre_loaded = {
+                let tid = web_tid.clone();
+                let mid = web_bot.id.clone();
+                web.read(move |ui, _| {
+                    ui.chats.threads.with_untracked(|m| {
+                        m.get(&tid).is_some_and(|st| {
+                            st.messages.iter().any(|msg| {
+                                msg.id == mid
+                                    && msg.status == ChatMessageStatus::Completed
+                                    && web_msg_text(msg).contains("WebChunkFinal")
+                            })
+                        })
+                    })
+                })?
+            };
+            ensure!(
+                web_pre_loaded,
+                "Phase 8b WebUI pre-override check failed: WebChunkFinal not loaded on mounted WebUI"
+            );
+            web.stale_chat_list_override = Some(web_stale);
+            {
+                let tid = web_tid.clone();
+                web.act(move |ui, st| {
+                    // Force a full-page `chat.messages.list` refetch while preserving all loaded
+                    // `Completed` messages in `ui.chats.threads[tid].messages`.
+                    ui.chats.threads.update(|m| {
+                        if let Some(entry) = m.get_mut(&tid) {
+                            entry.highwater_sequence = 0;
+                        }
+                    });
+                    st.pop();
+                    st.push_chat(tid);
+                    ui.chats.epoch.update(|e| *e = e.wrapping_add(1));
+                })?;
+            }
+            web.pump_until(world, 5_000, false, |sess, _| {
+                let tid = web_tid.clone();
+                let loading = sess.read(move |ui, _| {
+                    ui.chats
+                        .threads
+                        .with_untracked(|m| m.get(&tid).is_some_and(|st| st.loading))
+                })?;
+                Ok(sess.stale_chat_list_override.is_none()
+                    && !loading
+                    && !sess.has_in_flight_or_pending())
+            })?;
+            let web_ui_ok = {
+                let tid = web_tid.clone();
+                let mid = web_bot.id.clone();
+                web.read(move |ui, _| {
+                    ui.chats.threads.with_untracked(|m| {
+                        m.get(&tid).is_some_and(|st| {
+                            st.messages.iter().any(|msg| {
+                                msg.id == mid
+                                    && msg.status == ChatMessageStatus::Completed
+                                    && web_msg_text(msg).contains("WebChunkFinal")
+                            })
+                        })
+                    })
+                })?
+            };
+            let web_cache_ok = {
+                let mut eng = web.engine().lock().unwrap();
+                let cached = eng
+                    .cached_read("chat.messages.list", &web_list_params, world.now_ms())
+                    .context("Phase 8b WebUI cached_read missing")?;
+                let cached_msgs: Vec<ChatMessage> =
+                    serde_json::from_value(cached["messages"].clone())?;
+                cached_msgs.iter().any(|m| {
+                    m.id == web_bot.id
+                        && m.status == ChatMessageStatus::Completed
+                        && web_msg_text(m).contains("WebChunkFinal")
+                })
+            };
+            ensure!(
+                web_ui_ok && web_cache_ok,
+                "Phase 8b WebUI MONOTONIC SYNC VIOLATION: delayed stale chat.messages.list truncated or rewound Completed message (ui_ok={web_ui_ok}, cache_ok={web_cache_ok})"
+            );
+        }
+        world.hit("multihost_ui.item6_wan_jitter_and_monotonic_sync");
+
+        // 8c. 50-chunk streaming turn (`inter_chunk_delay_ms = 40`) with `include_host_events = true`
+        //     on already-open Desktop thread -> assert **0 `PushEvent::StateChanged` frames** during
+        //     streaming (kills Sabotage P7A!), `<= 1` `devpc.app_state_call_count()` delta, `0`
+        //     `chat.messages.list` RPCs, AND `if_none_match` (`unchanged: true`, `<= 160B`) on `devpc`
+        //     (kills Sabotage P7B!).
+        s.pump_until(world, 5_000, true, |sess, _| {
+            Ok(sess.in_flight.is_empty() && sess.driver.requests.lock().unwrap().is_empty())
+        })?;
+        for _ in 0..3 {
+            s.step_world(world, true)?;
+        }
+        let mut fifty_updates = Vec::with_capacity(50);
+        for i in 0..50 {
+            fifty_updates.push(json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": format!("F{i:02}-") }
+            }));
+        }
+        if let Some(acp) = world.acp("devpc") {
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: fifty_updates,
+                inter_chunk_delay_ms: 40,
+                ..SimAcpScriptedTurn::default()
+            });
+        }
+        s.clear_rpc_log();
+        let mut devpc_push_rx = world.server("devpc").unwrap().subscribe_push();
+        let devpc_app_state_before_50 = world.server("devpc").unwrap().app_state_call_count();
+        s.act(|ui| {
+            ui.chats.draft.set("Run 50-chunk efficiency turn".into());
+            chats_state::send_message(ui);
+        })?;
+        let mut seen_inc_chunks = 0usize;
+        let mut state_changed_during_50 = 0usize;
+        let mut turn50_done = false;
+        let mut list_rpcs_at_c2: Option<usize> = None;
+        s.pump_until(world, 25_000, true, |sess, _| {
+            while let Ok(ev) = devpc_push_rx.try_recv() {
+                match ev {
+                    PushEvent::ChatDelta {
+                        thread_id,
+                        patch: Some(patch_val),
+                        ..
+                    } if thread_id == raw_phase7_tid => {
+                        if let Ok(parsed) =
+                            serde_json::from_value::<canban_bots::ChatDeltaPatch>(patch_val)
+                        {
+                            match parsed {
+                                canban_bots::ChatDeltaPatch::AppendText { .. }
+                                | canban_bots::ChatDeltaPatch::AppendThinking { .. }
+                                | canban_bots::ChatDeltaPatch::UpsertPart { .. } => {
+                                    seen_inc_chunks += 1;
+                                }
+                                canban_bots::ChatDeltaPatch::FullMessage { message } => {
+                                    if message.status == ChatMessageStatus::Completed
+                                        && seen_inc_chunks > 0
+                                    {
+                                        turn50_done = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    PushEvent::StateChanged { .. }
+                        if seen_inc_chunks > 0 && seen_inc_chunks < 50 && !turn50_done =>
+                    {
+                        state_changed_during_50 += 1;
+                    }
+                    _ => {}
+                }
+            }
+            if list_rpcs_at_c2.is_none() && sess.mounted.text("F05-") {
+                list_rpcs_at_c2 = Some(sess.rpc_count("chat.messages.list"));
+            }
+            Ok(sess.mounted.text("F49-"))
+        })?;
+        let devpc_app_state_after_50 = world.server("devpc").unwrap().app_state_call_count();
+        let app_state_delta_50 = devpc_app_state_after_50.saturating_sub(devpc_app_state_before_50);
+        let list_rpcs_during_50 = s.rpc_count("chat.messages.list");
+        let list_rpcs_mid_stream = list_rpcs_during_50.saturating_sub(list_rpcs_at_c2.unwrap_or(0));
+        ensure!(
+            state_changed_during_50 == 0,
+            "Phase 8c P7A VIOLATION: 50-chunk turn emitted {state_changed_during_50} PushEvent::StateChanged frames during streaming (expected 0)"
+        );
+        ensure!(
+            app_state_delta_50 <= 1,
+            "Phase 8c EFFICIENCY VIOLATION: 50-chunk turn triggered {app_state_delta_50} app.state calls on devpc (expected <= 1)"
+        );
+        ensure!(
+            list_rpcs_during_50 <= 1 && list_rpcs_mid_stream == 0,
+            "Phase 8c EFFICIENCY VIOLATION: 50-chunk turn triggered {list_rpcs_during_50} chat.messages.list RPCs total ({list_rpcs_mid_stream} mid-stream) on already-open Desktop thread (expected <=1 total, 0 mid-stream)"
+        );
+        // Verify `if_none_match` (`unchanged: true`, `<= 160B`) on `devpc` too (P7B)!
+        {
+            let s1 = world.server_call("devpc", "app.state", json!({ "view": "mobile" }))?;
+            let etag = s1["snapshot"]["state_hash"]
+                .as_str()
+                .or_else(|| s1["state_hash"].as_str())
+                .context("Phase 8c: devpc app.state missing state_hash")?
+                .to_owned();
+            let s2 = world.server_call(
+                "devpc",
+                "app.state",
+                json!({ "view": "mobile", "if_none_match": etag }),
+            )?;
+            let s2_bytes = serde_json::to_vec(&s2)?.len();
+            ensure!(
+                s2["unchanged"].as_bool() == Some(true) && s2_bytes <= 160,
+                "Phase 8c P7B VIOLATION: devpc if_none_match expected unchanged=true & <=160B, got bytes={s2_bytes}, resp={s2}"
+            );
+        }
+
+        // 8d. 60s virtual idle across ALL 3 hosts (`local-server`, `devpc`, `remote-b`) with
+        //     periodic UI ticks every 10s -> assert **0** `app.state` RPCs and **0** `chat.messages.list` RPCs!
+        world.heal_and_quiesce(10_000)?;
+        for _ in 0..4 {
+            s.step_world(world, true)?;
+            ms.step_world(world, true)?;
+            web.step_world(world, true)?;
+        }
+        s.pump_until(world, 5_000, true, |sess, _| {
+            Ok(sess.in_flight.is_empty() && sess.driver.requests.lock().unwrap().is_empty())
+        })?;
+        ms.pump_until(world, 5_000, true, |sess, _| {
+            Ok(sess.in_flight.is_empty() && sess.driver.requests.lock().unwrap().is_empty())
+        })?;
+        web.pump_until(world, 5_000, true, |sess, _| {
+            Ok(!sess.has_in_flight_or_pending())
+        })?;
+        world.heal_and_quiesce(5_000)?;
+        let local_as_idle_before = world.server("local-server").unwrap().app_state_call_count();
+        let devpc_as_idle_before = world.server("devpc").unwrap().app_state_call_count();
+        let remoteb_as_idle_before = world.server("remote-b").unwrap().app_state_call_count();
+        s.clear_rpc_log();
+        ms.clear_rpc_log();
+        web.rpc_log.clear();
+        for _ in 0..6 {
+            world.advance(Duration::from_secs(10))?;
+            s.step_world(world, true)?;
+            ms.step_world(world, true)?;
+            web.step_world(world, true)?;
+        }
+        let local_as_idle_delta = world
+            .server("local-server")
+            .unwrap()
+            .app_state_call_count()
+            .saturating_sub(local_as_idle_before);
+        let devpc_as_idle_delta = world
+            .server("devpc")
+            .unwrap()
+            .app_state_call_count()
+            .saturating_sub(devpc_as_idle_before);
+        let remoteb_as_idle_delta = world
+            .server("remote-b")
+            .unwrap()
+            .app_state_call_count()
+            .saturating_sub(remoteb_as_idle_before);
+        let idle_list_rpcs = s.rpc_count("chat.messages.list")
+            + ms.rpc_count("chat.messages.list")
+            + web
+                .rpc_log
+                .iter()
+                .filter(|r| r.method == "chat.messages.list")
+                .count();
+        ensure!(
+            local_as_idle_delta == 0 && devpc_as_idle_delta == 0 && remoteb_as_idle_delta == 0,
+            "Phase 8d 3-host 60s IDLE VIOLATION: app.state RPCs fired during 60s idle (local={local_as_idle_delta}, devpc={devpc_as_idle_delta}, remote-b={remoteb_as_idle_delta})"
+        );
+        ensure!(
+            idle_list_rpcs == 0,
+            "Phase 8d 3-host 60s IDLE VIOLATION: {idle_list_rpcs} chat.messages.list RPCs fired during 60s idle"
+        );
+        world.hit("multihost_ui.item7_idle_zero_rpc_and_streaming_efficiency");
+
         // Final full quiescence & universal invariants check!
         oracle.check_quiescent_invariants(world)?;
         check_bots_invariants(world)?;
 
         Ok(finalize_digest(world))
     })
+}
+
+/// Randomized Swarm UI/WebUI Chaos Driver wired into `chaos.rs` (Item #3).
+///
+/// Deterministically drives randomized sequences of Desktop (`frame::screen`), Native Mobile
+/// (`mobile::screen` + `ClientBackend`), and WebUI (`WebUiSimSession`: `mobile::screen` +
+/// `WebSyncEngine` + real `canban-web` gateway) interactions (send, queue, steer, stop, switch
+/// thread, card move/update, action.resolve, offline/reload/reconnect) under randomized WAN
+/// latency and faults, asserting `t=0ms` non-blocking optimistic TTFF and global zero-duplicate
+/// ACP delivery.
+pub(crate) fn run_ui_wan_swarm_chaos_slice(
+    world: &mut SimWorld,
+    seed: u64,
+    desktop_local: bool,
+    target_remote: Option<&str>,
+) -> Result<()> {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+
+    let mut rng = StdRng::seed_from_u64(seed ^ 0x8B1A_77E5_C0DE_51A9);
+    let wan_up_ms = rng.random_range(100..=600);
+    let wan_down_ms = rng.random_range(150..=900);
+
+    // Register simulated ACP binaries on all chaos servers so host-scoped `acp.runtimes.list`
+    // (introduced by Multi-Host Bots) reports installed runtimes matching `SimAcpTransport`.
+    let server_names: Vec<String> = world.servers.keys().cloned().collect();
+    for host_name in &server_names {
+        if let Some(exec) = world.exec_runner(host_name) {
+            exec.register_executable("agy", "/sim/bin/agy");
+        }
+    }
+
+    // Pick a live server host for mounted WebUI (`WebSyncEngine` + real `canban-web` gateway),
+    // preferring a host with no active workflow runs so `max_agents` is free.
+    let web_host = if desktop_local && world.server("local-server").is_some() {
+        "local-server".to_owned()
+    } else if let Some(idle_srv) = world.servers.keys().find(|h| {
+        world
+            .server(h)
+            .and_then(|s| s.snapshot().ok())
+            .is_some_and(|snap| snap.workflow_runs.is_empty())
+    }) {
+        idle_srv.clone()
+    } else if let Some(rem) = target_remote.filter(|r| world.server(r).is_some()) {
+        rem.to_owned()
+    } else {
+        let Some(first) = world.servers.keys().next().cloned() else {
+            return Ok(());
+        };
+        first
+    };
+    // Ensure the selected host has agent concurrency headroom above any running workflows/terminals.
+    let _ = world.server_call(
+        &web_host,
+        "scheduler.configure",
+        json!({ "max_agents": 64 }),
+    );
+
+    // 1. Mounted WebUI (`mobile::screen` + `WebSyncEngine` + real `canban-web` `/api/rpc` + WS `/api/events`):
+    if world.server(&web_host).is_some() {
+        let web_tid = match world.server_call(
+            &web_host,
+            "chat.thread.create",
+            json!({
+                "scope_id": canban_types::GLOBAL_PROJECT_ID,
+                "title": format!("Chaos WebUI Swarm Thread {seed}"),
+            }),
+        ) {
+            Ok(v) => v["thread"]["id"].as_str().map(str::to_owned),
+            Err(_) => None,
+        };
+        if let Some(web_tid) = web_tid {
+            let mut web =
+                WebUiSimSession::new(world, &web_host, seed, 20, 20).with_context(|| {
+                    format!("CHAOS UI SWARM: WebUiSimSession::new({web_host}) failed")
+                })?;
+            {
+                let tid = web_tid.clone();
+                web.act(move |_, st| st.push_chat(tid))?;
+            }
+            web.pump_until(world, 3_000, true, |sess, _| {
+                Ok(!sess.has_in_flight_or_pending())
+            })?;
+            web.set_wan_latency(wan_up_ms, wan_down_ms);
+
+            // Clear any leftover scripted turns or transient failpoints from earlier chaos ops
+            // so this mounted UI slice deterministically consumes its own scripted turn.
+            if let Some(acp) = world.acp(&web_host) {
+                acp.failpoints().clear();
+                let mut st = acp.state().lock().unwrap();
+                st.scripted_turns.clear();
+                st.hold_merge_queue_turns = false;
+                st.handshake_delay_ms = 0;
+                drop(st);
+                acp.enqueue_turn(SimAcpScriptedTurn {
+                    updates: vec![json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": format!("ChaosWebReply-{seed}") }
+                    })],
+                    inter_chunk_delay_ms: 40,
+                    ..SimAcpScriptedTurn::default()
+                });
+            }
+            let t0 = world.now_ms();
+            web.type_composer(&format!("Chaos WebUI send {seed}"))?;
+            web.press("Send")?;
+            ensure!(
+                world.now_ms() == t0 && web.mounted.node(composer_ui::STOP_TOOLTIP).is_some(),
+                "CHAOS UI SWARM (WebUI): Send did not provide t=0ms Stop feedback"
+            );
+            web.pump_until(world, 20_000, true, |sess, _| {
+                Ok(sess.mounted.text(&format!("ChaosWebReply-{seed}")))
+            })?;
+
+            // Create a card + open permission action on `web_host` so chaos WebUI exercises
+            // REAL mounted `card.move`, `card.update`, and `action.resolve` offline + reload + flush!
+            let chaos_card = world.server_call(
+                &web_host,
+                "card.create",
+                json!({
+                    "project_id": canban_types::GLOBAL_PROJECT_ID,
+                    "title": format!("Chaos WebUI Card {seed}"),
+                }),
+            )?;
+            let chaos_card_id = chaos_card["id"]
+                .as_str()
+                .context("chaos_card id missing")?
+                .to_owned();
+            let chaos_perm_tid = world.server_call(
+                &web_host,
+                "chat.thread.create",
+                json!({
+                    "scope_id": canban_types::GLOBAL_PROJECT_ID,
+                    "title": format!("Chaos WebUI Perm Thread {seed}"),
+                }),
+            )?["thread"]["id"]
+                .as_str()
+                .context("chaos_perm_tid missing")?
+                .to_owned();
+            if let Some(acp) = world.acp(&web_host) {
+                acp.enqueue_turn(SimAcpScriptedTurn {
+                    updates: vec![json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": format!("ChaosWebPermOK-{seed}") }
+                    })],
+                    permission_request: Some(SimAcpPermissionSpec::default()),
+                    ..SimAcpScriptedTurn::default()
+                });
+            }
+            let _ = world.server_call(
+                &web_host,
+                "chat.send",
+                json!({
+                    "thread_id": chaos_perm_tid,
+                    "client_request_key": format!("chaos-web-perm-{seed}"),
+                    "text": "Trigger chaos WebUI permission action",
+                    "trigger_turn": true,
+                }),
+            )?;
+            let chaos_action_id = {
+                let mut found = None;
+                world.wait_until(8_000, |w| {
+                    let snap = w.server(&web_host).unwrap().snapshot()?;
+                    if let Some(pa) = snap
+                        .pending_actions
+                        .iter()
+                        .find(|a| a.thread_id == chaos_perm_tid && a.status.is_open())
+                    {
+                        found = Some(pa.id.clone());
+                        return Ok(true);
+                    }
+                    Ok(false)
+                })?;
+                found.context("chaos_action_id missing")?
+            };
+
+            // Randomized offline burst: mounted `card.move`, `card.update`, `action.resolve` +
+            // offline `chat.thread.create`/`send`/`steer`/`cancel` -> browser JSON reload -> reconnect FIFO drain!
+            web.set_wan_latency(20, 20);
+            web.refresh_server_snapshot(world.now_ms())?;
+            {
+                let tid = chaos_perm_tid.clone();
+                web.act(move |_, st| {
+                    st.pop();
+                    st.push_chat(tid);
+                })?;
+            }
+            web.pump_until(world, 5_000, true, |sess, _| {
+                Ok(!sess.has_in_flight_or_pending()
+                    && sess.mounted.find_button("Allow once").is_some())
+            })?;
+            web.set_offline(world, true)?;
+            // Drive REAL mounted controls offline: `action.resolve`, `card.move`, `card.update`!
+            web.press_enabled_button("Allow once")?;
+            {
+                let cid = chaos_card_id.clone();
+                web.act(move |ui, _| {
+                    canban_ui::presenter::move_card(ui, &cid, "review");
+                    canban_ui::presenter::assign_card(ui, &cid, Some("main"));
+                })?;
+            }
+            web.step_world(world, false)?;
+            let off_now = world.now_ms();
+            let off_tid = format!("thread:conv-chaos-web-{seed}");
+            let mut queued_ops = 3usize;
+            {
+                let mut eng = web.engine().lock().unwrap();
+                let _ = eng
+                    .try_enqueue_offline(
+                        "chat.thread.create",
+                        &json!({
+                            "thread_id": off_tid,
+                            "scope_id": canban_types::GLOBAL_PROJECT_ID,
+                            "title": format!("Chaos WebUI Offline Thread {seed}"),
+                        }),
+                        off_now,
+                    )
+                    .context("chat.thread.create must queue offline")??;
+                queued_ops += 1;
+                let op_count = rng.random_range(2..=4);
+                for i in 0..op_count {
+                    match rng.random_range(0..3) {
+                        0 => {
+                            let _ = eng
+                                .try_enqueue_offline(
+                                    "chat.send",
+                                    &json!({
+                                        "thread_id": off_tid,
+                                        "client_request_key": format!("chaos-web-off-s-{seed}-{i}"),
+                                        "text": format!("Chaos web offline send {i}"),
+                                        "trigger_turn": false,
+                                    }),
+                                    off_now + 1 + i as u64,
+                                )
+                                .context("chat.send must queue offline")??;
+                            queued_ops += 1;
+                        }
+                        1 => {
+                            let _ = eng
+                                .try_enqueue_offline(
+                                    "chat.steer",
+                                    &json!({
+                                        "thread_id": off_tid,
+                                        "client_request_key": format!("chaos-web-off-st-{seed}-{i}"),
+                                        "text": format!("Chaos web offline steer {i}"),
+                                    }),
+                                    off_now + 1 + i as u64,
+                                )
+                                .context("chat.steer must queue offline")??;
+                            queued_ops += 1;
+                        }
+                        _ => {
+                            let _ = eng
+                                .try_enqueue_offline(
+                                    "chat.cancel",
+                                    &json!({ "thread_id": off_tid }),
+                                    off_now + 1 + i as u64,
+                                )
+                                .context("chat.cancel must queue offline")??;
+                            queued_ops += 1;
+                        }
+                    }
+                }
+            }
+            web.push_projected_snapshot_to_ui(world.now_ms())?;
+            let expected_pending = web.engine().lock().unwrap().pending_count();
+            ensure!(
+                expected_pending >= 1 && expected_pending <= queued_ops,
+                "CHAOS UI SWARM (WebUI): unexpected offline outbox count {expected_pending} (queued {queued_ops})"
+            );
+            let (reloaded_ob, _) = web.simulate_browser_reload(world.now_ms())?;
+            ensure!(
+                reloaded_ob && web.engine().lock().unwrap().pending_count() == expected_pending,
+                "CHAOS UI SWARM (WebUI): browser reload lost offline outbox ops (expected {expected_pending}, got {})",
+                web.engine().lock().unwrap().pending_count()
+            );
+            web.set_offline(world, false)?;
+            web.pump_until(world, 15_000, true, |sess, _| {
+                Ok(!sess.has_in_flight_or_pending())
+            })?;
+            let snap_after_chaos_web = world.server(&web_host).unwrap().snapshot()?;
+            ensure!(
+                snap_after_chaos_web
+                    .cards
+                    .iter()
+                    .any(|c| c.id == chaos_card_id && c.stage == "review")
+                    && !snap_after_chaos_web
+                        .pending_actions
+                        .iter()
+                        .any(|a| a.id == chaos_action_id && a.status.is_open()),
+                "CHAOS UI SWARM (WebUI): offline mounted card.move / action.resolve did not commit on {web_host}"
+            );
+            world.hit("chaos.ui_wan_swarm.webui");
+        }
+    }
+
+    // 2. Mounted Desktop (`frame::screen`) OR Native Mobile (`mobile::screen` + `ClientBackend`)
+    //    operating against a live host under randomized WAN latency (prefer an idle remote
+    //    without active workflow runs when available):
+    let idle_remote = world
+        .servers
+        .keys()
+        .find(|h| {
+            h.as_str() != "local-server"
+                && world
+                    .server(h)
+                    .and_then(|s| s.snapshot().ok())
+                    .is_some_and(|snap| snap.workflow_runs.is_empty())
+        })
+        .cloned();
+    let client_host = if let Some(rem) = idle_remote {
+        rem
+    } else if let Some(rem) = target_remote.filter(|r| world.server(r).is_some()) {
+        rem.to_owned()
+    } else if desktop_local {
+        "local".to_owned()
+    } else {
+        return Ok(());
+    };
+    let ui_thread_title = format!("Chaos UI Swarm Thread {seed}");
+    let created_tid = match world.client_call(
+        "chat.thread.create",
+        json!({
+            "host_id": client_host,
+            "scope_id": canban_types::GLOBAL_PROJECT_ID,
+            "title": ui_thread_title,
+        }),
+        None,
+    ) {
+        Ok(v) => v["thread"]["id"].as_str().map(str::to_owned),
+        Err(_) => None,
+    };
+    let Some(created_tid) = created_tid else {
+        return Ok(());
+    };
+    // Ensure PRIMARY_CLIENT's merged snapshot & entity_hosts include the new remote thread
+    // before mounting Desktop/Mobile UI and injecting WAN latency.
+    world.heal_and_quiesce(10_000)?;
+    let ui_tid = world
+        .client_merged_snapshot()?
+        .chat_threads
+        .iter()
+        .find(|t| t.title == ui_thread_title)
+        .map(|t| t.id.clone())
+        .unwrap_or(created_tid);
+    let acp_server_key = if client_host == "local" {
+        "local-server"
+    } else {
+        client_host.as_str()
+    };
+    let _ = world.server_call(
+        acp_server_key,
+        "scheduler.configure",
+        json!({ "max_agents": 64 }),
+    );
+    if client_host != "local" {
+        let wan_base_ms = rng.random_range(500..=1_400);
+        let wan_max_ms = wan_base_ms + rng.random_range(300..=1_200);
+        let asym_read_ms = rng.random_range(30..=90);
+        let asym_write_ms = rng.random_range(10..=35);
+        world.set_link_latency(
+            PRIMARY_CLIENT,
+            &client_host,
+            Duration::from_millis(wan_base_ms),
+        );
+        world.set_link_max_message_latency(
+            PRIMARY_CLIENT,
+            &client_host,
+            Duration::from_millis(wan_max_ms),
+        );
+        world.stream_fault_policy().set_for_host(
+            client_host.clone(),
+            StreamFaultConfig {
+                extra_read_latency_ms: asym_read_ms,
+                extra_write_latency_ms: asym_write_ms,
+                ..StreamFaultConfig::default()
+            },
+        );
+    }
+
+    let mut mid_stream_spiked = false;
+    if desktop_local {
+        let mut desk = DesktopSimSession::new(world, seed ^ 0xD35E)?;
+        {
+            let tid = ui_tid.clone();
+            desk.act(move |ui| chats_state::open_thread(ui, tid))?;
+        }
+        desk.pump_until(world, 8_000, true, |sess, _| {
+            let tid = ui_tid.clone();
+            sess.read(move |ui| {
+                ui.chats
+                    .threads
+                    .with_untracked(|m| m.get(&tid).is_some_and(|st| st.initialized))
+            })
+        })?;
+        if let Some(acp) = world.acp(acp_server_key) {
+            acp.failpoints().clear();
+            let mut st = acp.state().lock().unwrap();
+            st.scripted_turns.clear();
+            st.hold_merge_queue_turns = false;
+            st.handshake_delay_ms = 0;
+            drop(st);
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": format!("ChaosDeskPart1-{seed}-") }
+                    }),
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": format!("ChaosDeskReply-{seed}") }
+                    }),
+                ],
+                inter_chunk_delay_ms: 140,
+                ..SimAcpScriptedTurn::default()
+            });
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": format!("ChaosDeskPart1-{seed}-") }
+                    }),
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": format!("ChaosDeskFollowup-{seed}") }
+                    }),
+                ],
+                inter_chunk_delay_ms: 140,
+                ..SimAcpScriptedTurn::default()
+            });
+        }
+        let t_send = world.now_ms();
+        desk.act(move |ui| {
+            ui.chats.draft.set(format!("Chaos desktop prompt {seed}"));
+            chats_state::send_message(ui);
+        })?;
+        ensure!(
+            world.now_ms() == t_send && desk.mounted.node(composer_ui::STOP_TOOLTIP).is_some(),
+            "CHAOS UI SWARM (Desktop): Send did not produce t=0ms Stop button"
+        );
+        // Randomly queue a follow-up or inject a mid-stream latency spike + press Stop/complete!
+        let do_stop = rng.random_bool(0.35);
+        if do_stop {
+            let p1 = format!("ChaosDeskPart1-{seed}-");
+            let spike_host = client_host.clone();
+            desk.pump_until(world, 15_000, true, |sess, w| {
+                if !mid_stream_spiked && sess.mounted.text(&p1) {
+                    mid_stream_spiked = true;
+                    if spike_host != "local" {
+                        w.stream_fault_policy().set_for_host(
+                            spike_host.clone(),
+                            StreamFaultConfig {
+                                extra_read_latency_ms: 180,
+                                extra_write_latency_ms: 50,
+                                ..StreamFaultConfig::default()
+                            },
+                        );
+                    }
+                    return Ok(true);
+                }
+                Ok(false)
+            })?;
+            desk.press(composer_ui::STOP_TOOLTIP)?;
+            desk.pump_until(world, 15_000, true, |sess, _| {
+                Ok(sess.in_flight.is_empty() && sess.driver.requests.lock().unwrap().is_empty())
+            })?;
+        } else {
+            desk.act(move |ui| {
+                ui.chats.draft.set(format!("Chaos desktop queued {seed}"));
+            })?;
+            desk.press_prefix("Queue (")?;
+            let p1 = format!("ChaosDeskPart1-{seed}-");
+            let followup = format!("ChaosDeskFollowup-{seed}");
+            let spike_host = client_host.clone();
+            desk.pump_until(world, 30_000, true, |sess, w| {
+                if !mid_stream_spiked && sess.mounted.text(&p1) {
+                    mid_stream_spiked = true;
+                    if spike_host != "local" {
+                        w.stream_fault_policy().set_for_host(
+                            spike_host.clone(),
+                            StreamFaultConfig {
+                                extra_read_latency_ms: 180,
+                                extra_write_latency_ms: 50,
+                                ..StreamFaultConfig::default()
+                            },
+                        );
+                    }
+                }
+                Ok(sess.mounted.text(&followup))
+            })?;
+        }
+        if let Some(acp) = world.acp(acp_server_key) {
+            acp.state().lock().unwrap().scripted_turns.clear();
+        }
+        world.hit("chaos.ui_wan_swarm.desktop");
+    } else {
+        let mut mob = MobileSimSession::new(world, seed ^ 0xA0B1)?;
+        {
+            let tid = ui_tid.clone();
+            mob.act(move |_, st| st.push_chat(tid))?;
+        }
+        mob.pump_until(world, 8_000, true, |sess, _| {
+            Ok(sess.in_flight.is_empty() && sess.driver.requests.lock().unwrap().is_empty())
+        })?;
+        if let Some(acp) = world.acp(acp_server_key) {
+            acp.failpoints().clear();
+            let mut st = acp.state().lock().unwrap();
+            st.scripted_turns.clear();
+            st.hold_merge_queue_turns = false;
+            st.handshake_delay_ms = 0;
+            drop(st);
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": format!("ChaosMobPart1-{seed}-") }
+                    }),
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": format!("ChaosMobReply-{seed}") }
+                    }),
+                ],
+                inter_chunk_delay_ms: 80,
+                ..SimAcpScriptedTurn::default()
+            });
+        }
+        let t_send = world.now_ms();
+        mob.type_composer(&format!("Chaos mobile prompt {seed}"))?;
+        mob.press("Send")?;
+        ensure!(
+            world.now_ms() == t_send && mob.mounted.node(composer_ui::STOP_TOOLTIP).is_some(),
+            "CHAOS UI SWARM (Mobile): Send did not produce t=0ms Stop button"
+        );
+        let p1 = format!("ChaosMobPart1-{seed}-");
+        let reply = format!("ChaosMobReply-{seed}");
+        let spike_host = client_host.clone();
+        mob.pump_until(world, 25_000, true, |sess, w| {
+            if !mid_stream_spiked && sess.mounted.text(&p1) {
+                mid_stream_spiked = true;
+                if spike_host != "local" {
+                    w.stream_fault_policy().set_for_host(
+                        spike_host.clone(),
+                        StreamFaultConfig {
+                            extra_read_latency_ms: 180,
+                            extra_write_latency_ms: 50,
+                            ..StreamFaultConfig::default()
+                        },
+                    );
+                }
+            }
+            Ok(sess.mounted.text(&reply))
+        })?;
+        world.hit("chaos.ui_wan_swarm.mobile");
+    }
+
+    if client_host != "local" {
+        ensure!(
+            mid_stream_spiked,
+            "CHAOS UI SWARM: mid-stream WAN latency spike did not fire on {client_host}"
+        );
+        world.stream_fault_policy().clear_for_host(&client_host);
+        world.set_link_latency(PRIMARY_CLIENT, &client_host, Duration::from_millis(5));
+        world.set_link_max_message_latency(PRIMARY_CLIENT, &client_host, Duration::from_millis(20));
+    }
+    check_bots_invariants(world)?;
+    if client_host != "local" {
+        world.hit("chaos.wan.asymmetric_jitter_spike");
+    }
+    Ok(())
 }

@@ -253,14 +253,35 @@ fn hold_next_bot_turn(world: &SimWorld, host: &str) {
 }
 
 fn wait_bot_turn_paused(world: &mut SimWorld, host: &str, raw_cid: &str) -> Result<String> {
-    world.wait_until(12_000, |w| {
+    if let Err(err) = world.wait_until(12_000, |w| {
         let snap = w.server(host).unwrap().snapshot()?;
         Ok(snap.workflow_runs.iter().any(|r| {
             r.card_id.as_deref() == Some(raw_cid)
                 && r.state == "waiting_agent"
                 && r.inputs.get("bot_dispatch").is_some()
         }) && !snap.pending_actions.is_empty())
-    })?;
+    }) {
+        let snap = world.server(host).unwrap().snapshot()?;
+        anyhow::bail!(
+            "{err:#} | raw_cid={raw_cid} | wf_runs={:?} | acp_sessions={:?} | pending_actions={:?} | merge_batches={:?}",
+            snap.workflow_runs
+                .iter()
+                .map(|r| (&r.id, &r.card_id, &r.state, &r.step, &r.error))
+                .collect::<Vec<_>>(),
+            snap.acp_sessions
+                .iter()
+                .map(|s| (&s.id, &s.thread_id, &s.state))
+                .collect::<Vec<_>>(),
+            snap.pending_actions
+                .iter()
+                .map(|a| (&a.id, &a.thread_id, &a.status))
+                .collect::<Vec<_>>(),
+            snap.merge_batches
+                .iter()
+                .map(|b| (&b.id, &b.state, &b.failure_kind))
+                .collect::<Vec<_>>(),
+        );
+    }
     let snap = world.server(host).unwrap().snapshot()?;
     let action_id = snap
         .pending_actions
@@ -692,6 +713,40 @@ pub fn run(seed: u64) -> Result<u64> {
         // (c) Card 2 was admitted through `admit_slot`, runs `implement` in its own worktree,
         //     enters `ship` -> HELD safely by `hold_auto_merge` -> released -> merges cleanly!
         // ---------------------------------------------------------------------
+        // If Card 2 had already entered `waiting_agent` before `bounce_server("remote-a")`,
+        // startup reconciliation (`reconcile_startup_db`) intentionally marks the interrupted
+        // Bot ACP turn `"failed"` with `"Interrupted by server restart"` and supersedes its
+        // orphaned permission action; resume it via `card.continue` (matching `workflow_faults`).
+        {
+            let snap = world.server("remote-a").unwrap().snapshot()?;
+            if let Some(wf2) = snap
+                .workflow_runs
+                .iter()
+                .find(|r| r.card_id.as_deref() == Some(raw_cid2.as_str()) && r.state == "failed")
+            {
+                ensure!(
+                    wf2.error.as_deref() == Some("Interrupted by server restart"),
+                    "Unexpected Card 2 workflow failure after bounce: {:?}",
+                    wf2.error
+                );
+                let rev2 = snap
+                    .cards
+                    .iter()
+                    .find(|c| c.id == raw_cid2)
+                    .unwrap()
+                    .revision;
+                hold_next_bot_turn(world, "remote-a");
+                let _ = world.client_call(
+                    "card.continue",
+                    json!({
+                        "card_id": cid2,
+                        "revision": rev2,
+                        "request_key": format!("ws-c2-continue-{seed}"),
+                    }),
+                    Some(&pid),
+                )?;
+            }
+        }
         let c2_action_id = wait_bot_turn_paused(world, "remote-a", &raw_cid2)?;
         let wt2_path = {
             let snap = world.server("remote-a").unwrap().snapshot()?;
@@ -1123,6 +1178,132 @@ pub fn run(seed: u64) -> Result<u64> {
             main_after_c4 != main_after_c3,
             "Expected main HEAD to advance after reworked Card 4 merged"
         );
+
+        // ---------------------------------------------------------------------
+        // (d2) Regression #85-1: Archiving an active `MergeBatch` thread via
+        //      `chat.thread.update { archived: true }` MUST NOT deadlock on re-entrant
+        //      `thread_lock` and MUST cleanly cancel the active `MergeBatch` & ACP turn!
+        // ---------------------------------------------------------------------
+        {
+            let c5 = world.client_call(
+                "card.create",
+                json!({ "project_id": pid, "title": format!("Archive Active MergeBatch Card 5 ({seed})") }),
+                Some(&pid),
+            )?;
+            let cid5 = c5["id"].as_str().unwrap().to_owned();
+            let raw_cid5 = strip_host(&cid5);
+
+            world
+                .acp("remote-a")
+                .unwrap()
+                .set_hold_merge_queue_turns(true);
+            exec.enqueue_shell_outcomes(
+                "sim-cargo-test",
+                [SimShellOutcome::fail(
+                    1,
+                    "running batch tests\n",
+                    "simulated test failure to trigger active MergeBatch @merger\n",
+                )],
+            );
+            hold_next_bot_turn(world, "remote-a");
+            let _ = world.client_call(
+                "workflow.start",
+                json!({
+                    "workflow_id": "ws-delivery-flow",
+                    "card_id": cid5,
+                    "entry": "start",
+                    "request_key": format!("ws-c5-start-{seed}"),
+                }),
+                Some(&pid),
+            )?;
+            let c5_action_id = wait_bot_turn_paused(world, "remote-a", &raw_cid5)?;
+            let wt5_path = world
+                .server("remote-a")
+                .unwrap()
+                .snapshot()?
+                .cards
+                .into_iter()
+                .find(|c| c.id == raw_cid5)
+                .and_then(|c| c.worktree)
+                .context("Card 5 worktree missing")?;
+            let _c5_commit = exec.commit_in_worktree(&wt5_path, "feat: card 5 for archive test")?;
+            release_bot_turn(
+                world,
+                "remote-a",
+                &c5_action_id,
+                &format!("ws-c5-impl-done-{seed}"),
+            )?;
+
+            // Wait until Card 5 enters an active `MergeBatch` with an active ACP session on its thread!
+            let (arch_batch_id, arch_batch_tid) = {
+                let mut found: Option<(String, String)> = None;
+                world.wait_until(15_000, |w| {
+                    let snap = w.server("remote-a").unwrap().snapshot()?;
+                    if let Some(b) = snap.merge_batches.iter().find(|b| {
+                        b.active()
+                            && b.items.iter().any(|it| it.card_id == raw_cid5)
+                            && b.thread_id.as_deref().is_some_and(|tid| {
+                                snap.acp_sessions
+                                    .iter()
+                                    .any(|s| s.thread_id == tid && s.state.is_active())
+                            })
+                    }) {
+                        found = Some((b.id.clone(), b.thread_id.clone().unwrap()));
+                        return Ok(true);
+                    }
+                    Ok(false)
+                })?;
+                found.context("Card 5 active MergeBatch with active ACP session missing")?
+            };
+
+            // Archive the active `MergeBatch` thread directly — previously deadlocked on re-entrant
+            // `std::sync::Mutex` `thread_lock`!
+            let arch_res = world.server_call(
+                "remote-a",
+                "chat.thread.update",
+                json!({
+                    "thread_id": arch_batch_tid,
+                    "archived": true,
+                }),
+            )?;
+            ensure!(
+                arch_res["thread"]["archived"].as_bool() == Some(true),
+                "REGRESSION #85-1: chat.thread.update archive did not mark MergeBatch thread archived: {arch_res}"
+            );
+            if let Err(err) = world.wait_until(10_000, |w| {
+                let snap = w.server("remote-a").unwrap().snapshot()?;
+                let batch_closed = snap.merge_batches.iter().any(|b| {
+                    b.id == arch_batch_id
+                        && !b.active()
+                        && matches!(b.state.as_str(), "cancelled" | "failed")
+                });
+                let acp_stopped = !snap
+                    .acp_sessions
+                    .iter()
+                    .any(|s| s.thread_id == arch_batch_tid && s.state.is_active());
+                Ok(batch_closed && acp_stopped)
+            }) {
+                let snap = world.server("remote-a").unwrap().snapshot()?;
+                let b_state = snap
+                    .merge_batches
+                    .iter()
+                    .find(|b| b.id == arch_batch_id)
+                    .map(|b| b.state.clone());
+                let acp_states: Vec<_> = snap
+                    .acp_sessions
+                    .iter()
+                    .filter(|s| s.thread_id == arch_batch_tid)
+                    .map(|s| (&s.id, &s.state))
+                    .collect();
+                anyhow::bail!(
+                    "REGRESSION #85-1 timeout: {err:#} | batch={arch_batch_id} state={b_state:?} | acp_sessions={acp_states:?}"
+                );
+            }
+            world
+                .acp("remote-a")
+                .unwrap()
+                .set_hold_merge_queue_turns(false);
+        }
 
         // ---------------------------------------------------------------------
         // (e) `remote-b` (`ScriptExecutionMode::Herdr`): REAL `pump_scripts_herdr()` PTY script

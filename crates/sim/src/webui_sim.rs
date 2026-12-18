@@ -1,0 +1,2046 @@
+//! Deterministic Mounted Mobile WebUI DST Harness (`WebUiSimSession`).
+//!
+//! Mounts REAL `canban_ui::mobile::screen(ui, state)` on top of:
+//! - REAL `canban_ui::web_sync::WebSyncEngine` (`canban-sync` `Outbox` + `ReadCache` +
+//!   `ReconnectCoalescer` + `parse_ws_event_frame`)
+//! - REAL `canban_web::router(GatewayBackend::InProcess(server), None)` (`POST /api/rpc` with
+//!   authenticated session cookie + `GET /api/events` auth guard)
+//! - Deterministic virtual-clock WAN HTTP & WebSocket `/api/events` delay queues (supporting
+//!   symmetric/asymmetric uplink/downlink latency, offline/reconnect transitions, and simulated
+//!   browser `localStorage` JSON reload).
+//!
+//! Zero OS sockets, zero wall-clock sleeps, zero `HashMap` iteration order hazards, and zero
+//! `OnceLock` global backend usage.
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::PathBuf,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{Duration, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    extract::ConnectInfo,
+    http::{Method, Request, StatusCode, header},
+};
+use canban_types::{
+    ChatMessage, HostConnectionState, HostSummary, Snapshot, SyncAction, SyncItemView,
+};
+use canban_ui::{
+    backend::{BackendEvent, UiBackend},
+    chats::state::{self as chats_state, AcpRuntimesState},
+    mobile::{self, MobileState, MobileTab},
+    navigation,
+    presenter::Ui,
+    terminals,
+    web_sync::{PendingReplay, ReplayOutcome, WebSyncEngine},
+};
+use canban_web::{GatewayBackend, SESSION_COOKIE_NAME};
+use nsh_core::{
+    ApproxTextEngine, Core, EventKind, EventMask, EventPayload, InputConfig, MountItem, NodeId,
+    ViewKind,
+    element::{JsEvent, JsHost, JsIn, JsOwned, JsValue, Local, PropError, Root, TsTypes},
+    geometry::size,
+    prelude::*,
+    time::Clock,
+};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
+    sync::{mpsc, oneshot},
+};
+use tower::ServiceExt as _;
+
+use crate::world::{SIM_WEB_PORT, SimWorld};
+
+/// Inbound frame or lifecycle event received over a REAL RFC 6455 WebSocket connection to
+/// `canban_web::router`'s `GET /api/events` endpoint running inside `turmoil`.
+#[derive(Debug, Clone)]
+pub enum SimWsInbound {
+    Frame { received_at_ms: u64, frame: Value },
+    Closed(Option<u16>),
+}
+
+/// Real RFC 6455 WebSocket client connected over `turmoil::net::TcpStream` to `canban-web`'s
+/// `GET /api/events` handler (`events_ws_handler` -> `handle_events_socket` -> `item_from_push_event`).
+pub struct SimWebWsClient {
+    inbound_rx: mpsc::UnboundedReceiver<SimWsInbound>,
+    close_tx: Option<oneshot::Sender<()>>,
+}
+
+impl SimWebWsClient {
+    /// Connects to `host_name`'s `canban_web::router` (`GET /api/events`) inside `turmoil`'s
+    /// virtual-clock runtime and deterministically steps `world` until HTTP 101 Switching Protocols
+    /// completes.
+    pub fn connect(world: &mut SimWorld, host_name: &str, session_token: &str) -> Result<Self> {
+        let rt = world
+            .server_rt_handle(host_name)
+            .with_context(|| format!("SimWebWsClient: server '{host_name}' runtime missing"))?;
+        let clock_ms = world.shared_elapsed_ms();
+        let token = session_token.to_owned();
+        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+        let (ready_tx, mut ready_rx) = oneshot::channel::<Result<()>>();
+        let (close_tx, close_rx) = oneshot::channel::<()>();
+
+        rt.spawn(async move {
+            let connect_res =
+                run_rfc6455_events_client(token, clock_ms, inbound_tx, ready_tx, close_rx).await;
+            let _ = connect_res;
+        });
+
+        // Deterministically step `turmoil` until the real `events_ws_handler` 101 upgrade completes.
+        for _ in 0..400 {
+            match ready_rx.try_recv() {
+                Ok(Ok(())) => {
+                    return Ok(Self {
+                        inbound_rx,
+                        close_tx: Some(close_tx),
+                    });
+                }
+                Ok(Err(err)) => return Err(err),
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    bail!(
+                        "SimWebWsClient handshake task exited unexpectedly for host '{host_name}'"
+                    );
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {
+                    world.step_once()?;
+                }
+            }
+        }
+        bail!("SimWebWsClient timed out waiting for HTTP 101 upgrade on host '{host_name}'")
+    }
+
+    /// Verifies `GET /api/events` rejects unauthenticated (`401`) and bad-origin (`403`) upgrades
+    /// directly through `canban_web::router`'s `events_ws_handler` over `turmoil::net::TcpStream`.
+    pub fn assert_events_guards(
+        world: &mut SimWorld,
+        host_name: &str,
+        session_token: &str,
+    ) -> Result<()> {
+        let rt = world
+            .server_rt_handle(host_name)
+            .with_context(|| format!("SimWebWsClient: server '{host_name}' runtime missing"))?;
+        let token = session_token.to_owned();
+        let (done_tx, mut done_rx) = oneshot::channel::<Result<()>>();
+        rt.spawn(async move {
+            let res = async {
+                // 1. Missing cookie -> 401 Unauthorized.
+                let status_no_cookie = raw_ws_upgrade_status(
+                    "http://127.0.0.1:4000",
+                    None,
+                )
+                .await?;
+                ensure!(
+                    status_no_cookie == 401,
+                    "GET /api/events without session cookie must return 401, got {status_no_cookie}"
+                );
+                // 2. Cross-origin request -> 403 Forbidden.
+                let status_bad_origin = raw_ws_upgrade_status(
+                    "https://evil.example",
+                    Some(&token),
+                )
+                .await?;
+                ensure!(
+                    status_bad_origin == 403,
+                    "GET /api/events with cross-origin header must return 403, got {status_bad_origin}"
+                );
+                Ok(())
+            }
+            .await;
+            let _ = done_tx.send(res);
+        });
+        for _ in 0..400 {
+            match done_rx.try_recv() {
+                Ok(res) => return res,
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    bail!("assert_events_guards task exited unexpectedly");
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {
+                    world.step_once()?;
+                }
+            }
+        }
+        bail!("assert_events_guards timed out on host '{host_name}'")
+    }
+
+    pub fn try_recv(&mut self) -> Option<SimWsInbound> {
+        self.inbound_rx.try_recv().ok()
+    }
+
+    pub fn close(&mut self) {
+        if let Some(tx) = self.close_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for SimWebWsClient {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+async fn raw_ws_upgrade_status(origin: &str, token: Option<&str>) -> Result<u16> {
+    let mut stream = turmoil::net::TcpStream::connect(("127.0.0.1", SIM_WEB_PORT))
+        .await
+        .context("connect turmoil TcpStream to SIM_WEB_PORT for guard check")?;
+    let mut req = format!(
+        "GET /api/events HTTP/1.1\r\n\
+         Host: 127.0.0.1:4000\r\n\
+         Origin: {origin}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n"
+    );
+    if let Some(tok) = token {
+        req.push_str(&format!("Cookie: {SESSION_COOKIE_NAME}={tok}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await?;
+    stream.flush().await?;
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).await?;
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .with_context(|| format!("invalid HTTP status line from /api/events: {status_line:?}"))?;
+    Ok(code)
+}
+
+async fn write_masked_ws_frame<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    opcode: u8,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    let mask = [0x12u8, 0x34, 0x56, 0x78];
+    let mut hdr = Vec::with_capacity(14 + payload.len());
+    hdr.push(0x80 | (opcode & 0x0f));
+    let len = payload.len();
+    if len < 126 {
+        hdr.push(0x80 | (len as u8));
+    } else if len <= u16::MAX as usize {
+        hdr.push(0x80 | 126);
+        hdr.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        hdr.push(0x80 | 127);
+        hdr.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    hdr.extend_from_slice(&mask);
+    for (i, b) in payload.iter().enumerate() {
+        hdr.push(b ^ mask[i % 4]);
+    }
+    writer.write_all(&hdr).await?;
+    writer.flush().await
+}
+
+async fn read_rfc6455_frame<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<Option<(bool, u8, Vec<u8>)>> {
+    let mut first2 = [0u8; 2];
+    match reader.read_exact(&mut first2).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let fin = (first2[0] & 0x80) != 0;
+    let opcode = first2[0] & 0x0f;
+    let masked = (first2[1] & 0x80) != 0;
+    let len7 = first2[1] & 0x7f;
+    let payload_len: usize = match len7 {
+        0..=125 => usize::from(len7),
+        126 => {
+            let mut ext = [0u8; 2];
+            reader.read_exact(&mut ext).await?;
+            usize::from(u16::from_be_bytes(ext))
+        }
+        _ => {
+            let mut ext = [0u8; 8];
+            reader.read_exact(&mut ext).await?;
+            usize::try_from(u64::from_be_bytes(ext)).unwrap_or(0)
+        }
+    };
+    let mask_key = if masked {
+        let mut m = [0u8; 4];
+        reader.read_exact(&mut m).await?;
+        Some(m)
+    } else {
+        None
+    };
+    let mut payload = vec![0u8; payload_len];
+    if payload_len > 0 {
+        reader.read_exact(&mut payload).await?;
+    }
+    if let Some(m) = mask_key {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= m[i % 4];
+        }
+    }
+    Ok(Some((fin, opcode, payload)))
+}
+
+async fn run_rfc6455_events_client(
+    token: String,
+    clock_ms: Arc<AtomicU64>,
+    inbound_tx: mpsc::UnboundedSender<SimWsInbound>,
+    ready_tx: oneshot::Sender<Result<()>>,
+    mut close_rx: oneshot::Receiver<()>,
+) -> Result<()> {
+    let stream = match turmoil::net::TcpStream::connect(("127.0.0.1", SIM_WEB_PORT)).await {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = ready_tx.send(Err(anyhow!("connect SIM_WEB_PORT failed: {err}")));
+            return Ok(());
+        }
+    };
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read_half);
+
+    let req = format!(
+        "GET /api/events HTTP/1.1\r\n\
+         Host: 127.0.0.1:4000\r\n\
+         Origin: http://127.0.0.1:4000\r\n\
+         Cookie: {SESSION_COOKIE_NAME}={token}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         \r\n"
+    );
+    if let Err(err) = write_half.write_all(req.as_bytes()).await {
+        let _ = ready_tx.send(Err(anyhow!("write WS upgrade request failed: {err}")));
+        return Ok(());
+    }
+    let _ = write_half.flush().await;
+
+    let mut status_line = String::new();
+    if let Err(err) = reader.read_line(&mut status_line).await {
+        let _ = ready_tx.send(Err(anyhow!("read WS upgrade status failed: {err}")));
+        return Ok(());
+    }
+    if !status_line.contains(" 101 ") {
+        let _ = ready_tx.send(Err(anyhow!(
+            "GET /api/events expected 101 Switching Protocols, got: {}",
+            status_line.trim()
+        )));
+        return Ok(());
+    }
+    // Drain response headers up to the blank CRLF line.
+    loop {
+        let mut line = String::new();
+        if let Err(err) = reader.read_line(&mut line).await {
+            let _ = ready_tx.send(Err(anyhow!("read WS upgrade header failed: {err}")));
+            return Ok(());
+        }
+        if line == "\r\n" || line == "\n" || line.is_empty() {
+            break;
+        }
+    }
+    let _ = ready_tx.send(Ok(()));
+
+    let sim_now_ms = || {
+        let elapsed_ms = turmoil::sim_elapsed()
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or_else(|| clock_ms.load(Ordering::SeqCst));
+        crate::clock::SIM_EPOCH_BASE_MS.saturating_add(elapsed_ms)
+    };
+    let mut frag_buf: Vec<u8> = Vec::new();
+    let mut in_text_frag = false;
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut close_rx => {
+                let _ = write_masked_ws_frame(&mut write_half, 0x8, &1000u16.to_be_bytes()).await;
+                break;
+            }
+            frame_res = read_rfc6455_frame(&mut reader) => {
+                match frame_res {
+                    Ok(Some((fin, opcode, payload))) => match opcode {
+                        0x1 => {
+                            if fin {
+                                if let Ok(val) = serde_json::from_slice::<Value>(&payload) {
+                                    let _ = inbound_tx.send(SimWsInbound::Frame {
+                                        received_at_ms: sim_now_ms(),
+                                        frame: val,
+                                    });
+                                }
+                            } else {
+                                frag_buf.clear();
+                                frag_buf.extend_from_slice(&payload);
+                                in_text_frag = true;
+                            }
+                        }
+                        0x0 => {
+                            if in_text_frag {
+                                frag_buf.extend_from_slice(&payload);
+                                if fin {
+                                    in_text_frag = false;
+                                    if let Ok(val) = serde_json::from_slice::<Value>(&frag_buf) {
+                                        let _ = inbound_tx.send(SimWsInbound::Frame {
+                                            received_at_ms: sim_now_ms(),
+                                            frame: val,
+                                        });
+                                    }
+                                    frag_buf.clear();
+                                }
+                            }
+                        }
+                        0x9 => {
+                            // Keepalive Ping -> reply immediately with masked Pong.
+                            let _ = write_masked_ws_frame(&mut write_half, 0xA, &payload).await;
+                        }
+                        0xA => {}
+                        0x8 => {
+                            let code = if payload.len() >= 2 {
+                                Some(u16::from_be_bytes([payload[0], payload[1]]))
+                            } else {
+                                None
+                            };
+                            let _ = inbound_tx.send(SimWsInbound::Closed(code));
+                            break;
+                        }
+                        _ => {}
+                    },
+                    Ok(None) | Err(_) => {
+                        let _ = inbound_tx.send(SimWsInbound::Closed(None));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+const WEBUI_ACT_CONTROL: &str = "__webui_sim_control";
+
+#[derive(Debug)]
+struct WebRpcRequest {
+    method: &'static str,
+    params: Value,
+    response: oneshot::Sender<Result<Value>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct WebRecordedRpc {
+    pub method: &'static str,
+    pub params: Value,
+    pub queued_offline: bool,
+}
+
+enum InFlightWebRpc {
+    WaitingUplink {
+        method: &'static str,
+        params: Value,
+        exec_at_ms: u64,
+        downlink_ms: u64,
+        response: oneshot::Sender<Result<Value>>,
+        outbox_op_id: Option<String>,
+        is_snapshot_refresh: bool,
+    },
+    WaitingDownlink {
+        method: &'static str,
+        params: Value,
+        reply_at_ms: u64,
+        result: Result<Value>,
+        response: Option<oneshot::Sender<Result<Value>>>,
+        outbox_op_id: Option<String>,
+        is_snapshot_refresh: bool,
+    },
+}
+
+struct PendingWsFrame {
+    deliver_at_ms: u64,
+    frame: Value,
+}
+
+/// Deterministic `UiBackend` backed by REAL `canban_ui::web_sync::WebSyncEngine` and
+/// authenticated `canban_web::router` (`POST /api/rpc`).
+struct SimWebUiBackend {
+    engine: Arc<Mutex<WebSyncEngine>>,
+    last_state_hash: Mutex<Option<String>>,
+    refresh_requested: Arc<AtomicBool>,
+    world_now_ms: Arc<AtomicU64>,
+    backend_tx: mpsc::UnboundedSender<BackendEvent>,
+    backend_rx: Mutex<Option<mpsc::UnboundedReceiver<BackendEvent>>>,
+    offline: Arc<Mutex<bool>>,
+    host_id: String,
+    host_name: String,
+    blocking_done: Arc<(Mutex<u64>, Condvar)>,
+}
+
+impl SimWebUiBackend {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        engine: Arc<Mutex<WebSyncEngine>>,
+        initial_state_hash: Option<String>,
+        refresh_requested: Arc<AtomicBool>,
+        world_now_ms: Arc<AtomicU64>,
+        offline: Arc<Mutex<bool>>,
+        host_id: String,
+        host_name: String,
+    ) -> Self {
+        let (backend_tx, backend_rx) = mpsc::unbounded_channel();
+        Self {
+            engine,
+            last_state_hash: Mutex::new(initial_state_hash),
+            refresh_requested,
+            world_now_ms,
+            backend_tx,
+            backend_rx: Mutex::new(Some(backend_rx)),
+            offline,
+            host_id,
+            host_name,
+            blocking_done: Arc::new((Mutex::new(0), Condvar::new())),
+        }
+    }
+
+    fn set_state_hash(&self, hash: Option<String>) {
+        *self.last_state_hash.lock().unwrap() = hash;
+    }
+
+    fn last_state_hash(&self) -> Option<String> {
+        self.last_state_hash.lock().unwrap().clone()
+    }
+
+    fn project_cached_snapshot(&self) -> Snapshot {
+        let eng = self.engine.lock().unwrap();
+        let base = eng.last_server_snapshot.clone().unwrap_or_default();
+        eng.project_snapshot(&base)
+    }
+
+    fn blocking_epoch(&self) -> u64 {
+        *self.blocking_done.0.lock().unwrap()
+    }
+
+    fn notify_blocking_done(&self) {
+        let mut epoch = self.blocking_done.0.lock().unwrap();
+        *epoch = epoch.wrapping_add(1);
+        self.blocking_done.1.notify_all();
+    }
+
+    fn wait_blocking_tick(&self, seen: &mut u64, wait: Duration) {
+        let guard = self.blocking_done.0.lock().unwrap();
+        if *guard != *seen {
+            *seen = *guard;
+            return;
+        }
+        let (next, _) = self.blocking_done.1.wait_timeout(guard, wait).unwrap();
+        *seen = *next;
+    }
+
+    fn push_event(&self, ev: BackendEvent) {
+        let _ = self.backend_tx.send(ev);
+    }
+
+    fn current_host_summaries(&self) -> Vec<HostSummary> {
+        let eng = self.engine.lock().unwrap();
+        let is_offline = *self.offline.lock().unwrap();
+        let now_ms = self.world_now_ms.load(Ordering::SeqCst);
+        vec![HostSummary {
+            id: self.host_id.clone(),
+            name: self.host_name.clone(),
+            is_local: false,
+            transport_label: "web".to_owned(),
+            endpoint_label: "http://127.0.0.1:4000".to_owned(),
+            ssh_target: None,
+            server_id: None,
+            server_pubkey_fingerprint: None,
+            connection: if is_offline {
+                HostConnectionState::Offline {
+                    error: "WebSocket disconnected".to_owned(),
+                    cached_at: Some(now_ms),
+                }
+            } else {
+                HostConnectionState::Connected {
+                    rtt_ms: 0,
+                    api_version: 123,
+                    version: "sim-web".to_owned(),
+                    platform: "wasm".to_owned(),
+                }
+            },
+            active_agents: 0,
+            max_agents: 4,
+            project_count: eng
+                .last_server_snapshot
+                .as_ref()
+                .map_or(0, |s| s.projects.len()),
+            reconnect_count: 0,
+            last_synced_at: Some(now_ms),
+            pending_mutations: eng.pending_count(),
+            sync_conflicts: eng.conflict_count(),
+            next_retry_at: None,
+        }]
+    }
+}
+
+impl UiBackend for SimWebUiBackend {
+    fn call_routed(
+        &self,
+        method: &str,
+        params: Value,
+        _active_project_id: Option<&str>,
+    ) -> Result<Value> {
+        let now_ms = self.world_now_ms.load(Ordering::SeqCst);
+        let mut eng = self.engine.lock().unwrap();
+        if let Some(cached) = eng.cached_read(method, &params, now_ms) {
+            return Ok(cached);
+        }
+        if *self.offline.lock().unwrap()
+            && let Some(res) = eng.try_enqueue_offline(method, &params, now_ms)
+        {
+            return res;
+        }
+        Err(anyhow!(
+            "synchronous call_routed unsupported in WebUiSimSession for {method}"
+        ))
+    }
+
+    fn call_local(&self, method: &str, params: Value) -> Result<Value> {
+        self.call_routed(method, params, None)
+    }
+
+    fn call_all_hosts(&self, _method: &str, _params: Value) -> Vec<(String, Result<Value>)> {
+        Vec::new()
+    }
+
+    fn merged_snapshot(&self) -> Result<Snapshot> {
+        if !*self.offline.lock().unwrap() {
+            // Queue a real WAN `POST /api/rpc app.state` refresh via `WebUiSimSession::step_world`
+            // so `StateChanged` refreshes honor full `wan_uplink_ms + wan_downlink_ms` instead of
+            // teleporting future server state at 0ms.
+            self.refresh_requested.store(true, Ordering::SeqCst);
+        }
+        let snap = self.project_cached_snapshot();
+        self.notify_blocking_done();
+        Ok(snap)
+    }
+
+    fn merged_runtime_state(&self) -> Result<Option<canban_types::RuntimeState>> {
+        self.notify_blocking_done();
+        Ok(None)
+    }
+
+    fn host_summaries(&self) -> Vec<HostSummary> {
+        let res = self.current_host_summaries();
+        self.notify_blocking_done();
+        res
+    }
+
+    fn config_for_host(&self, _host_id: &str) -> canban_types::Config {
+        canban_types::Config::default()
+    }
+
+    fn resolve_target_host(
+        &self,
+        _method: &str,
+        _params: &Value,
+        _active_project_id: Option<&str>,
+    ) -> String {
+        self.host_id.clone()
+    }
+
+    fn cached_read(
+        &self,
+        method: &str,
+        params: &Value,
+        _active_project_id: Option<&str>,
+    ) -> Option<Value> {
+        let now_ms = self.world_now_ms.load(Ordering::SeqCst);
+        self.engine
+            .lock()
+            .unwrap()
+            .cached_read(method, params, now_ms)
+    }
+
+    fn server_notice(&self) -> Option<String> {
+        None
+    }
+
+    fn subscribe(&self) -> mpsc::UnboundedReceiver<BackendEvent> {
+        self.backend_rx
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(|| mpsc::unbounded_channel().1)
+    }
+
+    fn home_for(&self, _host_id: &str) -> String {
+        String::new()
+    }
+
+    fn local_home(&self) -> Option<PathBuf> {
+        None
+    }
+
+    fn has_host_registry(&self) -> bool {
+        false
+    }
+
+    fn saved_hosts(&self) -> Vec<canban_types::SavedHost> {
+        Vec::new()
+    }
+
+    fn reconnect_host(&self, _host_id: Option<&str>) {}
+
+    fn poll_remotes_once(&self) {}
+
+    fn sync_items(&self) -> Vec<SyncItemView> {
+        self.engine.lock().unwrap().sync_items()
+    }
+
+    fn sync_action(&self, _host_id: &str, mutation_id: &str, action: SyncAction) -> Result<()> {
+        let now_ms = self.world_now_ms.load(Ordering::SeqCst);
+        self.engine
+            .lock()
+            .unwrap()
+            .sync_action(mutation_id, action, now_ms)
+    }
+
+    fn capabilities(&self) -> canban_client::ClientCapabilities {
+        canban_client::ClientCapabilities::mobile()
+    }
+
+    fn on_foreground(&self) {}
+
+    fn remote_client(&self) -> Option<Arc<canban_client::RemoteClient>> {
+        None
+    }
+}
+
+#[derive(Default)]
+pub struct WebMountedTree {
+    keymap: Arc<nsh_core::keymap::Keymap>,
+    kinds: BTreeMap<NodeId, ViewKind>,
+    labels: BTreeMap<NodeId, String>,
+    disabled: BTreeMap<NodeId, bool>,
+    texts: BTreeMap<NodeId, String>,
+    events: BTreeMap<NodeId, EventMask>,
+    input_configs: BTreeMap<NodeId, InputConfig>,
+    pub input_values: BTreeMap<NodeId, String>,
+    attached: Vec<NodeId>,
+    parents: BTreeMap<NodeId, NodeId>,
+    transparent: BTreeMap<NodeId, bool>,
+}
+
+impl WebMountedTree {
+    fn pump(&mut self, core: &mut Core<ApproxTextEngine>, clock: &Clock) -> Result<()> {
+        let mut quiet = 0;
+        let mut events = Vec::new();
+        for _ in 0..160 {
+            clock.advance_to(clock.now() + Duration::from_millis(16));
+            core.run_frame(clock.now());
+            core.take_events(&mut events);
+            for event in events.drain(..) {
+                match event {
+                    JsEvent::Event(id, kind, payload) => {
+                        core.component_event(id, kind, &payload);
+                    }
+                    JsEvent::LayoutListener {
+                        host,
+                        id,
+                        listener,
+                        frame,
+                    } => {
+                        core.component_layout(host, id, &listener, frame);
+                    }
+                    _ => {}
+                }
+            }
+            core.run_component_tasks();
+            let Some(batch) = core.commit() else {
+                quiet += 1;
+                if quiet == 3 {
+                    return Ok(());
+                }
+                continue;
+            };
+            quiet = 0;
+            for item in batch.items {
+                match item {
+                    MountItem::Keymap(keys) => self.keymap = keys,
+                    MountItem::TreeOrder(order) => self.attached = order,
+                    MountItem::Create { id, kind } => {
+                        self.kinds.insert(id, kind);
+                    }
+                    MountItem::Delete { id } => {
+                        self.kinds.remove(&id);
+                        self.parents.remove(&id);
+                        self.transparent.remove(&id);
+                        self.labels.remove(&id);
+                        self.disabled.remove(&id);
+                        self.texts.remove(&id);
+                        self.events.remove(&id);
+                        self.input_configs.remove(&id);
+                        self.input_values.remove(&id);
+                    }
+                    MountItem::Remove { id } => {
+                        self.parents.remove(&id);
+                    }
+                    MountItem::Insert { parent, child, .. } => {
+                        self.parents.insert(child, parent);
+                    }
+                    MountItem::Text { id, text, .. } => {
+                        self.texts.insert(id, text.text.clone());
+                    }
+                    MountItem::Events { id, events } => {
+                        self.events.insert(id, events);
+                    }
+                    MountItem::Input { id, config } => {
+                        self.input_configs.insert(id, *config);
+                    }
+                    MountItem::InputValue { id, text, .. } => {
+                        self.input_values.insert(id, text);
+                    }
+                    MountItem::ViewProps { id, props } => {
+                        self.disabled.insert(id, props.accessibility.state.disabled);
+                        self.labels.remove(&id);
+                        if let Some(label) = &props.accessibility.label {
+                            self.labels.insert(id, label.to_string());
+                        }
+                    }
+                    MountItem::AccessibilityLabel { id, label } => {
+                        self.labels.remove(&id);
+                        if let Some(label) = label {
+                            self.labels.insert(id, label.to_string());
+                        }
+                    }
+                    MountItem::ViewStyle { id, style } => {
+                        self.transparent
+                            .insert(id, style.opacity == 0. || style.hidden);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn visible(&self, mut id: NodeId) -> bool {
+        loop {
+            if self.transparent.get(&id) == Some(&true) {
+                return false;
+            }
+            let Some(parent) = self.parents.get(&id) else {
+                return true;
+            };
+            id = *parent;
+        }
+    }
+
+    pub fn node(&self, label: &str) -> Option<NodeId> {
+        self.attached
+            .iter()
+            .copied()
+            .find(|id| self.visible(*id) && self.labels.get(id).is_some_and(|l| l == label))
+    }
+
+    pub fn is_disabled(&self, mut id: NodeId) -> bool {
+        loop {
+            if self.disabled.get(&id) == Some(&true) {
+                return true;
+            }
+            let Some(parent) = self.parents.get(&id) else {
+                return false;
+            };
+            id = *parent;
+        }
+    }
+
+    /// Finds a visible pressable button matching either accessibility label or inner text `label`.
+    pub fn find_button(&self, label: &str) -> Option<NodeId> {
+        if let Some(id) = self.node(label)
+            && self
+                .events
+                .get(&id)
+                .is_some_and(|m| m.contains(EventKind::Press))
+        {
+            return Some(id);
+        }
+        for &id in &self.attached {
+            if !self.visible(id) {
+                continue;
+            }
+            if self.texts.get(&id).is_some_and(|t| t.trim() == label) {
+                let mut cur = id;
+                loop {
+                    if self
+                        .events
+                        .get(&cur)
+                        .is_some_and(|m| m.contains(EventKind::Press))
+                    {
+                        return Some(cur);
+                    }
+                    let Some(&p) = self.parents.get(&cur) else {
+                        break;
+                    };
+                    cur = p;
+                }
+            }
+        }
+        None
+    }
+
+    pub fn text(&self, needle: &str) -> bool {
+        self.attached
+            .iter()
+            .any(|id| self.visible(*id) && self.texts.get(id).is_some_and(|t| t.contains(needle)))
+    }
+
+    pub fn input_by_placeholder(&self, needle: &str) -> Option<NodeId> {
+        self.attached.iter().copied().find(|id| {
+            self.visible(*id)
+                && self
+                    .input_configs
+                    .get(id)
+                    .is_some_and(|cfg| cfg.placeholder.contains(needle))
+        })
+    }
+}
+
+type WebMobileAction = Box<dyn FnOnce(Ui, MobileState) + Send>;
+
+#[derive(Clone, Default)]
+struct WebUiDriver {
+    backend: Option<Arc<SimWebUiBackend>>,
+    next: Arc<Mutex<Option<WebMobileAction>>>,
+    requests: Arc<Mutex<VecDeque<WebRpcRequest>>>,
+    backend_rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<BackendEvent>>>>,
+    world_now_ms: Arc<AtomicU64>,
+}
+
+impl PartialEq for WebUiDriver {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.next, &other.next)
+    }
+}
+
+impl Local for WebUiDriver {}
+
+impl JsValue for WebUiDriver {
+    fn ts_type(_: &mut TsTypes) -> String {
+        "never".into()
+    }
+    fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
+        Err(PropError("Rust-only WebUI DST driver".into()))
+    }
+    fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
+        Err(PropError("Rust-only WebUI DST driver".into()))
+    }
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct WebUiSimAppProps {
+    #[prop(default)]
+    initial_snapshot: Prop<Value>,
+    #[prop(default)]
+    now_ms: Prop<u64>,
+    #[prop(default)]
+    seed: Prop<u64>,
+    driver: Prop<WebUiDriver>,
+}
+
+#[component]
+fn WebUiSimApp(props: WebUiSimAppProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let now_ms = props.now_ms.get_untracked();
+    let driver = props.driver.get_untracked();
+    let world_now_ms = driver.world_now_ms.clone();
+    let ui = Ui::with_clock(move || world_now_ms.load(Ordering::SeqCst));
+    let state = MobileState::new();
+    let backend = driver
+        .backend
+        .clone()
+        .expect("WebUiDriver backend initialized");
+    let backend_arc: Arc<dyn UiBackend> = backend.clone();
+    ui.set_backend(backend_arc);
+    let requests = driver.requests.clone();
+    ui.set_rpc_dispatcher(
+        canban_types::deterministic_id_gen(props.seed.get_untracked()),
+        move |method, params, _project| {
+            let (response, receive) = oneshot::channel();
+            requests.lock().unwrap().push_back(WebRpcRequest {
+                method,
+                params,
+                response,
+            });
+            async move { receive.await? }
+        },
+    );
+    if let Some(rx) = ui.subscribe_backend() {
+        *driver.backend_rx.lock().unwrap() = Some(rx);
+    }
+
+    let initial: Snapshot =
+        serde_json::from_value(props.initial_snapshot.get_untracked()).expect("initial snapshot");
+    let first_proj = initial
+        .projects
+        .first()
+        .map(|p| p.id.clone())
+        .unwrap_or_default();
+    let hosts = backend.host_summaries();
+
+    batch(move || {
+        ui.onboarded.set(true);
+        ui.window_size.set((393.0, 852.0));
+        ui.narrow.set(true);
+        ui.runtime_clock.set(now_ms);
+        ui.utility_clock.set(now_ms / 1000);
+        ui.project.set(first_proj);
+        ui.hosts.set(hosts);
+        ui.chats
+            .acp_runtimes
+            .set(AcpRuntimesState::fallback_preview());
+        ui.snapshot.set(initial);
+        ui.snapshot_ready.set(true);
+        state.select_tab(MobileTab::Chats);
+    });
+
+    chats_state::init(ui);
+    navigation::watch(ui);
+    terminals::watch(ui);
+
+    view()
+        .size_full()
+        .child(
+            view()
+                .absolute()
+                .w(px(0.))
+                .h(px(0.))
+                .label(WEBUI_ACT_CONTROL)
+                .on_press(move |_: &()| {
+                    let action = driver
+                        .next
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .expect("queued WebUI action");
+                    action(ui, state);
+                }),
+        )
+        .child(mobile::screen(ui, state))
+}
+
+/// Mounted Mobile WebUI session (`mobile::screen` + `WebSyncEngine` + real `canban-web` gateway).
+pub struct WebUiSimSession {
+    core: Core<ApproxTextEngine>,
+    pub mounted: WebMountedTree,
+    clock: Clock,
+    runtime: tokio::runtime::Runtime,
+    driver: WebUiDriver,
+    engine: Arc<Mutex<WebSyncEngine>>,
+    offline: Arc<Mutex<bool>>,
+    host_name: String,
+    router: Arc<Mutex<Router>>,
+    session_id: String,
+    session_token: String,
+    ws_client: Option<SimWebWsClient>,
+    wan_uplink_ms: u64,
+    wan_downlink_ms: u64,
+    in_flight: Vec<InFlightWebRpc>,
+    pending_ws: VecDeque<PendingWsFrame>,
+    pub stale_chat_list_override: Option<Value>,
+    pub rpc_log: Vec<WebRecordedRpc>,
+    pub ws_chat_deltas_delivered: usize,
+    pub ws_state_changed_delivered: usize,
+    pub ws_last_close_code: Option<u16>,
+    pub http_app_state_calls: Arc<AtomicUsize>,
+    pub http_app_state_unchanged: Arc<AtomicUsize>,
+    refresh_requested: Arc<AtomicBool>,
+    text_input_seq: u32,
+}
+
+impl WebUiSimSession {
+    /// Authenticates a real `web_session` on `host_name`, wires real `canban_web::router`
+    /// (`POST /api/rpc` + real `turmoil` TCP `GET /api/events` WebSocket upgrade), and mounts
+    /// real `mobile::screen(ui, state)`.
+    pub fn new(
+        world: &mut SimWorld,
+        host_name: &str,
+        seed: u64,
+        wan_uplink_ms: u64,
+        wan_downlink_ms: u64,
+    ) -> Result<Self> {
+        let server = world
+            .server(host_name)
+            .with_context(|| format!("WebUiSimSession: server '{host_name}' missing"))?
+            .clone();
+        let now_ms = world.now_ms();
+
+        // Pair a real authenticated WebUI session on the target AppServer.
+        let pair_res = server.call("web.pair.create", json!({ "ttl_secs": 300 }))?;
+        let code = pair_res["code"]
+            .as_str()
+            .context("web.pair.create missing code")?;
+        let exch_res = server.call(
+            "web.pair.exchange",
+            json!({ "code": code, "device_label": format!("SimWebUI-{seed}") }),
+        )?;
+        let session_id = exch_res["session"]["id"]
+            .as_str()
+            .context("web.pair.exchange missing session.id")?
+            .to_owned();
+        let session_token = exch_res["token"]
+            .as_str()
+            .context("web.pair.exchange missing token")?
+            .to_owned();
+
+        // Verify real `GET /api/events` auth (401) and origin (403) guards over turmoil TCP!
+        SimWebWsClient::assert_events_guards(world, host_name, &session_token)?;
+
+        // Connect a REAL RFC 6455 WebSocket to `canban_web::router`'s `GET /api/events`
+        // running inside `turmoil`'s virtual-clock runtime!
+        let ws_client = SimWebWsClient::connect(world, host_name, &session_token)?;
+
+        let router = Arc::new(Mutex::new(canban_web::router(
+            GatewayBackend::InProcess(server.clone()),
+            None,
+        )));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+
+        // Verify unauthenticated `POST /api/rpc` is rejected with 401 Unauthorized by `canban-web`.
+        let unauth_rpc_status = {
+            let r = router.lock().unwrap().clone();
+            runtime.block_on(async move {
+                let mut req = Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/rpc")
+                    .header(header::HOST, "127.0.0.1:4000")
+                    .header(header::ORIGIN, "http://127.0.0.1:4000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        b"{\"method\":\"app.state\",\"params\":{}}".to_vec(),
+                    ))
+                    .unwrap();
+                req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    44444,
+                )));
+                r.oneshot(req).await.unwrap().status()
+            })
+        };
+        ensure!(
+            unauth_rpc_status == StatusCode::UNAUTHORIZED,
+            "canban-web POST /api/rpc without cookie must return 401, got {unauth_rpc_status}"
+        );
+
+        // Fetch initial mobile snapshot through real `POST /api/rpc`.
+        let (init_state, _) = Self::call_gateway_rpc_raw(
+            &runtime,
+            &router.lock().unwrap(),
+            &session_token,
+            "app.state",
+            json!({ "view": "mobile" }),
+        )?;
+        let initial_snap: Snapshot = serde_json::from_value(init_state["snapshot"].clone())
+            .context("deserialize initial WebUI mobile snapshot")?;
+        let initial_hash = init_state["state_hash"]
+            .as_str()
+            .or(initial_snap.state_hash.as_deref())
+            .map(str::to_owned);
+
+        let mut eng = WebSyncEngine::new();
+        eng.reset_for_session(Some(session_id.clone()));
+        eng.update_server_snapshot(initial_snap.clone());
+        let _ = eng.on_ws_open(false, now_ms);
+        eng.mark_resynced(now_ms);
+        let engine = Arc::new(Mutex::new(eng));
+        let offline = Arc::new(Mutex::new(false));
+        let world_now_ms = Arc::new(AtomicU64::new(now_ms));
+        let http_app_state_calls = Arc::new(AtomicUsize::new(1));
+        let http_app_state_unchanged = Arc::new(AtomicUsize::new(0));
+        let refresh_requested = Arc::new(AtomicBool::new(false));
+
+        let backend = Arc::new(SimWebUiBackend::new(
+            engine.clone(),
+            initial_hash,
+            refresh_requested.clone(),
+            world_now_ms.clone(),
+            offline.clone(),
+            "local".to_owned(),
+            host_name.to_owned(),
+        ));
+
+        let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        let mut core = Core::new(ApproxTextEngine, size(px(393.), px(852.)));
+        core.set_components(nsh_base::registry());
+        core.set_tree_order_tracking(true);
+
+        let driver = WebUiDriver {
+            backend: Some(backend),
+            next: Arc::new(Mutex::new(None)),
+            requests: Arc::new(Mutex::new(VecDeque::new())),
+            backend_rx: Arc::new(Mutex::new(None)),
+            world_now_ms,
+        };
+        let capture = driver.clone();
+        let initial_val = serde_json::to_value(initial_snap)?;
+        core.mount_root(&Root::new::<WebUiSimApp>(move || WebUiSimAppProps {
+            initial_snapshot: initial_val.clone().into(),
+            now_ms: now_ms.into(),
+            seed: seed.into(),
+            driver: capture.clone().into(),
+        }));
+        let mut mounted = WebMountedTree::default();
+        mounted.pump(&mut core, &clock)?;
+        drop(_rt);
+
+        Ok(Self {
+            core,
+            mounted,
+            clock,
+            runtime,
+            driver,
+            engine,
+            offline,
+            host_name: host_name.to_owned(),
+            router,
+            session_id,
+            session_token,
+            ws_client: Some(ws_client),
+            wan_uplink_ms,
+            wan_downlink_ms,
+            in_flight: Vec::new(),
+            pending_ws: VecDeque::new(),
+            stale_chat_list_override: None,
+            rpc_log: Vec::new(),
+            ws_chat_deltas_delivered: 0,
+            ws_state_changed_delivered: 0,
+            ws_last_close_code: None,
+            http_app_state_calls,
+            http_app_state_unchanged,
+            refresh_requested,
+            text_input_seq: 0,
+        })
+    }
+
+    fn call_gateway_rpc(
+        runtime: &tokio::runtime::Runtime,
+        router: &Router,
+        session_token: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        Self::call_gateway_rpc_raw(runtime, router, session_token, method, params).map(|(v, _)| v)
+    }
+
+    fn call_gateway_rpc_raw(
+        runtime: &tokio::runtime::Runtime,
+        router: &Router,
+        session_token: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<(Value, usize)> {
+        runtime.block_on(call_gateway_rpc_async(
+            router,
+            session_token,
+            method,
+            params,
+        ))
+    }
+
+    pub fn engine(&self) -> &Arc<Mutex<WebSyncEngine>> {
+        &self.engine
+    }
+
+    pub fn session_token(&self) -> &str {
+        &self.session_token
+    }
+
+    pub fn set_wan_latency(&mut self, uplink_ms: u64, downlink_ms: u64) {
+        self.wan_uplink_ms = uplink_ms;
+        self.wan_downlink_ms = downlink_ms;
+    }
+
+    pub fn set_offline(&mut self, world: &mut SimWorld, offline: bool) -> Result<()> {
+        let now_ms = world.now_ms();
+        *self.offline.lock().unwrap() = offline;
+        {
+            let mut eng = self.engine.lock().unwrap();
+            if offline {
+                eng.on_ws_disconnect(now_ms);
+            } else {
+                let _ = eng.on_ws_open(true, now_ms);
+                eng.on_reconnect(now_ms);
+            }
+        }
+        if offline {
+            if let Some(mut ws) = self.ws_client.take() {
+                ws.close();
+            }
+            // Drop any in-flight WAN WS frames while disconnected.
+            self.pending_ws.clear();
+        } else {
+            // Open a brand-new real WS `/api/events` connection over turmoil TCP!
+            self.ws_client = Some(SimWebWsClient::connect(
+                world,
+                &self.host_name,
+                &self.session_token,
+            )?);
+        }
+        self.push_projected_snapshot_to_ui(now_ms)
+    }
+
+    /// Rebinds `router` and reconnects the real WS `/api/events` stream after `world.bounce_server`.
+    pub fn rebind_after_server_restart(&mut self, world: &mut SimWorld) -> Result<()> {
+        let now_ms = world.now_ms();
+        let server = world
+            .server(&self.host_name)
+            .with_context(|| {
+                format!(
+                    "WebUiSimSession: server '{}' missing after restart",
+                    self.host_name
+                )
+            })?
+            .clone();
+        *self.router.lock().unwrap() = canban_web::router(GatewayBackend::InProcess(server), None);
+        if let Some(mut ws) = self.ws_client.take() {
+            ws.close();
+        }
+        self.pending_ws.clear();
+        {
+            let mut eng = self.engine.lock().unwrap();
+            eng.on_ws_disconnect(now_ms);
+            let _ = eng.on_ws_open_plan(true, now_ms);
+        }
+        self.ws_client = Some(SimWebWsClient::connect(
+            world,
+            &self.host_name,
+            &self.session_token,
+        )?);
+        Ok(())
+    }
+
+    /// Simulates a full browser page reload via `WebSyncEngine::export_outbox_json` /
+    /// `import_outbox_json` and `export_cache_json` / `import_cache_json`.
+    pub fn simulate_browser_reload(&mut self, now_ms: u64) -> Result<(bool, bool)> {
+        let (outbox_json, cache_json, last_snap) = {
+            let eng = self.engine.lock().unwrap();
+            (
+                eng.export_outbox_json(),
+                eng.export_cache_json(),
+                eng.last_server_snapshot.clone(),
+            )
+        };
+        let mut fresh = WebSyncEngine::new();
+        fresh.reset_for_session(Some(self.session_id.clone()));
+        if let Some(snap) = last_snap {
+            fresh.update_server_snapshot(snap);
+        }
+        let restored_outbox = outbox_json
+            .as_deref()
+            .is_some_and(|raw| fresh.import_outbox_json(raw));
+        let restored_cache = cache_json
+            .as_deref()
+            .is_some_and(|raw| fresh.import_cache_json(raw));
+        *self.engine.lock().unwrap() = fresh;
+        self.push_projected_snapshot_to_ui(now_ms)?;
+        Ok((restored_outbox, restored_cache))
+    }
+
+    pub fn push_projected_snapshot_to_ui(&mut self, now_ms: u64) -> Result<()> {
+        let backend = self
+            .driver
+            .backend
+            .clone()
+            .context("WebUI backend missing")?;
+        let projected = backend.project_cached_snapshot();
+        let hosts = backend.host_summaries();
+        self.sync_clock_to(now_ms);
+        self.act(move |ui, _| {
+            ui.hosts.set(hosts);
+            ui.runtime_clock.set(now_ms);
+            ui.utility_clock.set(now_ms / 1000);
+            ui.accept_snapshot(projected);
+        })
+    }
+
+    pub fn refresh_server_snapshot(&mut self, now_ms: u64) -> Result<()> {
+        let router = self.router.lock().unwrap().clone();
+        let (state, _) = Self::call_gateway_rpc_raw(
+            &self.runtime,
+            &router,
+            &self.session_token,
+            "app.state",
+            json!({ "view": "mobile" }),
+        )?;
+        self.http_app_state_calls.fetch_add(1, Ordering::SeqCst);
+        let snap: Snapshot = serde_json::from_value(state["snapshot"].clone())?;
+        if let Some(backend) = self.driver.backend.as_ref() {
+            backend.set_state_hash(
+                state["state_hash"]
+                    .as_str()
+                    .or(snap.state_hash.as_deref())
+                    .map(str::to_owned),
+            );
+        }
+        self.engine.lock().unwrap().update_server_snapshot(snap);
+        self.push_projected_snapshot_to_ui(now_ms)
+    }
+
+    /// Executes `POST /api/rpc app.state` with `view: "mobile"` and `if_none_match` against real
+    /// `canban_web::router`, returning `(unchanged, raw_result_bytes)`.
+    pub fn refresh_server_snapshot_if_changed(&mut self, now_ms: u64) -> Result<(bool, usize)> {
+        let router = self.router.lock().unwrap().clone();
+        let etag = self
+            .driver
+            .backend
+            .as_ref()
+            .and_then(|b| b.last_state_hash());
+        let mut params = json!({ "view": "mobile" });
+        if let Some(h) = etag {
+            params["if_none_match"] = json!(h);
+        }
+        let (val, _) = Self::call_gateway_rpc_raw(
+            &self.runtime,
+            &router,
+            &self.session_token,
+            "app.state",
+            params,
+        )?;
+        self.http_app_state_calls.fetch_add(1, Ordering::SeqCst);
+        let result_bytes = serde_json::to_vec(&val)?.len();
+        if val["unchanged"].as_bool() == Some(true) {
+            self.http_app_state_unchanged.fetch_add(1, Ordering::SeqCst);
+            if let Some(h) = val["state_hash"].as_str()
+                && let Some(backend) = self.driver.backend.as_ref()
+            {
+                backend.set_state_hash(Some(h.to_owned()));
+            }
+            return Ok((true, result_bytes));
+        }
+        let snap: Snapshot = serde_json::from_value(val["snapshot"].clone())?;
+        if let Some(backend) = self.driver.backend.as_ref() {
+            backend.set_state_hash(
+                val["state_hash"]
+                    .as_str()
+                    .or(snap.state_hash.as_deref())
+                    .map(str::to_owned),
+            );
+        }
+        self.engine.lock().unwrap().update_server_snapshot(snap);
+        self.push_projected_snapshot_to_ui(now_ms)?;
+        Ok((false, result_bytes))
+    }
+
+    pub fn pump(&mut self) -> Result<()> {
+        let _time = self.clock.enter();
+        let _rt = self.runtime.enter();
+        self.mounted.pump(&mut self.core, &self.clock)
+    }
+
+    fn event(&mut self, node: NodeId, kind: EventKind, payload: &EventPayload) -> Result<()> {
+        let _time = self.clock.enter();
+        let _rt = self.runtime.enter();
+        ensure!(
+            self.core.component_event(node, kind, payload),
+            "{kind:?} handler missing on {node:?}"
+        );
+        self.mounted.pump(&mut self.core, &self.clock)
+    }
+
+    pub fn press(&mut self, label: &str) -> Result<()> {
+        let node = self
+            .mounted
+            .node(label)
+            .with_context(|| format!("missing WebUI control {label:?}"))?;
+        self.event(node, EventKind::Press, &EventPayload::None)
+    }
+
+    /// Presses a visible mounted button (matched by label or text) and asserts it is NOT disabled.
+    pub fn press_enabled_button(&mut self, label: &str) -> Result<()> {
+        let node = self
+            .mounted
+            .find_button(label)
+            .with_context(|| format!("missing mounted WebUI button {label:?}"))?;
+        ensure!(
+            !self.mounted.is_disabled(node),
+            "mounted WebUI button {label:?} is disabled (expected enabled)"
+        );
+        self.event(node, EventKind::Press, &EventPayload::None)
+    }
+
+    pub fn type_composer(&mut self, text: &str) -> Result<()> {
+        let input = self
+            .mounted
+            .input_by_placeholder("Message #Task")
+            .or_else(|| self.mounted.input_by_placeholder("Reply as @"))
+            .context("missing mounted WebUI chat composer input")?;
+        self.text_input_seq = self.text_input_seq.wrapping_add(1);
+        self.mounted.input_values.insert(input, text.to_owned());
+        self.event(
+            input,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: text.to_owned(),
+                count: self.text_input_seq,
+            },
+        )
+    }
+
+    pub fn act(&mut self, action: impl FnOnce(Ui, MobileState) + Send + 'static) -> Result<()> {
+        self.driver.next.lock().unwrap().replace(Box::new(action));
+        self.press(WEBUI_ACT_CONTROL)
+    }
+
+    pub fn read<T: Send + 'static>(
+        &mut self,
+        read: impl FnOnce(Ui, MobileState) -> T + Send + 'static,
+    ) -> Result<T> {
+        let result = Arc::new(Mutex::new(None));
+        let out = result.clone();
+        self.act(move |ui, st| {
+            out.lock().unwrap().replace(read(ui, st));
+        })?;
+        result
+            .lock()
+            .unwrap()
+            .take()
+            .context("WebUI observation missing")
+    }
+
+    fn sync_clock_to(&self, target_ms: u64) {
+        self.driver.world_now_ms.store(target_ms, Ordering::SeqCst);
+        let cur = self.clock.unix_ms() as u64;
+        if target_ms > cur {
+            self.clock
+                .advance_to(self.clock.now() + Duration::from_millis(target_ms - cur));
+        }
+    }
+
+    fn flush_ui_requests(&mut self, now_ms: u64) -> Result<bool> {
+        let queued: Vec<WebRpcRequest> = self.driver.requests.lock().unwrap().drain(..).collect();
+        if queued.is_empty() {
+            return Ok(false);
+        }
+        let is_offline = *self.offline.lock().unwrap();
+        let mut projected_dirty = false;
+        let mut delivered_immediate = false;
+        for req in queued {
+            if !is_offline
+                && req.method == "chat.messages.list"
+                && let Some(stale) = self.stale_chat_list_override.take()
+            {
+                self.rpc_log.push(WebRecordedRpc {
+                    method: req.method,
+                    params: req.params.clone(),
+                    queued_offline: false,
+                });
+                let _ = self.engine.lock().unwrap().record_online_read(
+                    req.method,
+                    &req.params,
+                    &stale,
+                    now_ms,
+                );
+                let _ = req.response.send(Ok(stale));
+                delivered_immediate = true;
+                continue;
+            }
+            let should_queue_offline = is_offline
+                || self
+                    .engine
+                    .lock()
+                    .unwrap()
+                    .has_pending_ops_for_entity(req.method, &req.params);
+            if should_queue_offline {
+                let maybe_enqueued = self.engine.lock().unwrap().try_enqueue_offline(
+                    req.method,
+                    &req.params,
+                    now_ms,
+                );
+                if let Some(res) = maybe_enqueued {
+                    self.rpc_log.push(WebRecordedRpc {
+                        method: req.method,
+                        params: req.params,
+                        queued_offline: true,
+                    });
+                    projected_dirty = true;
+                    let _ = req.response.send(res);
+                    delivered_immediate = true;
+                    continue;
+                }
+                if is_offline {
+                    let cached =
+                        self.engine
+                            .lock()
+                            .unwrap()
+                            .cached_read(req.method, &req.params, now_ms);
+                    self.rpc_log.push(WebRecordedRpc {
+                        method: req.method,
+                        params: req.params,
+                        queued_offline: true,
+                    });
+                    let _ = req
+                        .response
+                        .send(cached.ok_or_else(|| anyhow!("offline: {} unavailable", req.method)));
+                    delivered_immediate = true;
+                    continue;
+                }
+            }
+
+            let wire_params = self
+                .engine
+                .lock()
+                .unwrap()
+                .prepare_online_mutation_params(req.method, req.params, now_ms);
+            self.rpc_log.push(WebRecordedRpc {
+                method: req.method,
+                params: wire_params.clone(),
+                queued_offline: false,
+            });
+            self.in_flight.push(InFlightWebRpc::WaitingUplink {
+                method: req.method,
+                params: wire_params,
+                exec_at_ms: now_ms.saturating_add(self.wan_uplink_ms),
+                downlink_ms: self.wan_downlink_ms,
+                response: req.response,
+                outbox_op_id: None,
+                is_snapshot_refresh: false,
+            });
+        }
+        if projected_dirty {
+            self.push_projected_snapshot_to_ui(now_ms)?;
+        }
+        if delivered_immediate {
+            self.pump()?;
+        }
+        Ok(delivered_immediate)
+    }
+
+    fn pump_outbox_replay(&mut self, now_ms: u64) {
+        if *self.offline.lock().unwrap() {
+            return;
+        }
+        let next: Option<PendingReplay> = self.engine.lock().unwrap().next_ready_replay(now_ms);
+        if let Some(replay) = next {
+            let (dummy_tx, _dummy_rx) = oneshot::channel();
+            self.in_flight.push(InFlightWebRpc::WaitingUplink {
+                method: replay.method,
+                params: replay.params,
+                exec_at_ms: now_ms.saturating_add(self.wan_uplink_ms),
+                downlink_ms: self.wan_downlink_ms,
+                response: dummy_tx,
+                outbox_op_id: Some(replay.mutation_id),
+                is_snapshot_refresh: false,
+            });
+        }
+    }
+
+    fn pump_snapshot_refresh(&mut self, now_ms: u64) {
+        if *self.offline.lock().unwrap() {
+            self.refresh_requested.store(false, Ordering::SeqCst);
+            return;
+        }
+        let has_in_flight_refresh = self.in_flight.iter().any(|item| match item {
+            InFlightWebRpc::WaitingUplink {
+                is_snapshot_refresh,
+                ..
+            }
+            | InFlightWebRpc::WaitingDownlink {
+                is_snapshot_refresh,
+                ..
+            } => *is_snapshot_refresh,
+        });
+        if has_in_flight_refresh || !self.refresh_requested.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let etag = self
+            .driver
+            .backend
+            .as_ref()
+            .and_then(|b| b.last_state_hash());
+        let mut params = json!({ "view": "mobile" });
+        if let Some(h) = etag {
+            params["if_none_match"] = json!(h);
+        }
+        let (dummy_tx, _dummy_rx) = oneshot::channel();
+        self.in_flight.push(InFlightWebRpc::WaitingUplink {
+            method: "app.state",
+            params,
+            exec_at_ms: now_ms.saturating_add(self.wan_uplink_ms),
+            downlink_ms: self.wan_downlink_ms,
+            response: dummy_tx,
+            outbox_op_id: None,
+            is_snapshot_refresh: true,
+        });
+    }
+
+    fn drain_server_push_to_wan_ws(&mut self) -> Result<()> {
+        let is_offline = *self.offline.lock().unwrap();
+        let Some(ws) = self.ws_client.as_mut() else {
+            return Ok(());
+        };
+        while let Some(ev) = ws.try_recv() {
+            match ev {
+                SimWsInbound::Frame {
+                    received_at_ms,
+                    frame,
+                } => {
+                    if is_offline {
+                        continue;
+                    }
+                    self.pending_ws.push_back(PendingWsFrame {
+                        deliver_at_ms: received_at_ms.saturating_add(self.wan_downlink_ms),
+                        frame,
+                    });
+                }
+                SimWsInbound::Closed(code) => {
+                    self.ws_last_close_code = code;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn deliver_ready_ws_frames(&mut self, now_ms: u64, include_host_events: bool) -> Result<bool> {
+        if *self.offline.lock().unwrap() {
+            return Ok(false);
+        }
+        let backend = self
+            .driver
+            .backend
+            .clone()
+            .context("WebUI backend missing")?;
+        while let Some(front) = self.pending_ws.front() {
+            if front.deliver_at_ms > now_ms {
+                break;
+            }
+            let item = self.pending_ws.pop_front().unwrap();
+            let parsed = self
+                .engine
+                .lock()
+                .unwrap()
+                .parse_ws_event_frame(&item.frame, now_ms);
+            if let Some(ev) = parsed {
+                match &ev {
+                    BackendEvent::ChatDelta { .. } => {
+                        self.ws_chat_deltas_delivered += 1;
+                        backend.push_event(ev);
+                    }
+                    BackendEvent::Host { .. } => {
+                        self.ws_state_changed_delivered += 1;
+                        if include_host_events {
+                            backend.push_event(ev);
+                        }
+                    }
+                    _ => {
+                        if include_host_events {
+                            backend.push_event(ev);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut drained = Vec::new();
+        {
+            let mut guard = self.driver.backend_rx.lock().unwrap();
+            if let Some(rx) = guard.as_mut() {
+                while let Ok(ev) = rx.try_recv() {
+                    drained.push(ev);
+                }
+            }
+        }
+        let had_events = !drained.is_empty();
+        if had_events {
+            self.act(move |ui, _| {
+                canban_ui::handle_backend_events(ui, drained);
+            })?;
+            if include_host_events {
+                self.wait_refresh_settled()?;
+            }
+        }
+        Ok(had_events)
+    }
+
+    fn wait_refresh_settled(&mut self) -> Result<()> {
+        let backend = self
+            .driver
+            .backend
+            .clone()
+            .context("WebUI backend missing")?;
+        let mut seen = backend.blocking_epoch();
+        for _ in 0..500 {
+            self.pump()?;
+            if !self.read(|ui, _| ui.refreshing.get_untracked())? {
+                return Ok(());
+            }
+            backend.wait_blocking_tick(&mut seen, Duration::from_millis(10));
+        }
+        bail!("WebUI refresh task did not settle deterministically within 5s")
+    }
+
+    pub fn step_world(&mut self, world: &mut SimWorld, include_host_events: bool) -> Result<()> {
+        let now_before = world.now_ms();
+        self.flush_ui_requests(now_before)?;
+        self.pump_outbox_replay(now_before);
+        self.pump_snapshot_refresh(now_before);
+
+        // Execute any HTTP `/api/rpc` calls whose uplink flight time elapsed BEFORE stepping world,
+        // so server ACP tasks start within the current virtual step!
+        let mut next_flight = Vec::with_capacity(self.in_flight.len());
+        let mut completed_outbox_or_ui = Vec::new();
+        for item in self.in_flight.drain(..) {
+            match item {
+                InFlightWebRpc::WaitingUplink {
+                    method,
+                    params,
+                    exec_at_ms,
+                    downlink_ms,
+                    response,
+                    outbox_op_id,
+                    is_snapshot_refresh,
+                } => {
+                    if exec_at_ms <= now_before {
+                        let router = self.router.lock().unwrap().clone();
+                        let res = Self::call_gateway_rpc(
+                            &self.runtime,
+                            &router,
+                            &self.session_token,
+                            method,
+                            params.clone(),
+                        );
+                        next_flight.push(InFlightWebRpc::WaitingDownlink {
+                            method,
+                            params,
+                            reply_at_ms: now_before.saturating_add(downlink_ms),
+                            result: res,
+                            response: Some(response),
+                            outbox_op_id,
+                            is_snapshot_refresh,
+                        });
+                    } else {
+                        next_flight.push(InFlightWebRpc::WaitingUplink {
+                            method,
+                            params,
+                            exec_at_ms,
+                            downlink_ms,
+                            response,
+                            outbox_op_id,
+                            is_snapshot_refresh,
+                        });
+                    }
+                }
+                InFlightWebRpc::WaitingDownlink {
+                    method,
+                    params,
+                    reply_at_ms,
+                    result,
+                    response,
+                    outbox_op_id,
+                    is_snapshot_refresh,
+                } => {
+                    if reply_at_ms <= now_before {
+                        completed_outbox_or_ui.push((
+                            method,
+                            params,
+                            result,
+                            response,
+                            outbox_op_id,
+                            is_snapshot_refresh,
+                        ));
+                    } else {
+                        next_flight.push(InFlightWebRpc::WaitingDownlink {
+                            method,
+                            params,
+                            reply_at_ms,
+                            result,
+                            response,
+                            outbox_op_id,
+                            is_snapshot_refresh,
+                        });
+                    }
+                }
+            }
+        }
+        self.in_flight = next_flight;
+
+        let had_completed = !completed_outbox_or_ui.is_empty();
+        let mut should_refresh_ui_snap = false;
+        for (method, params, res, response, outbox_op_id, is_snapshot_refresh) in
+            completed_outbox_or_ui
+        {
+            if is_snapshot_refresh {
+                self.http_app_state_calls.fetch_add(1, Ordering::SeqCst);
+                if let Ok(val) = res {
+                    if val["unchanged"].as_bool() == Some(true) {
+                        self.http_app_state_unchanged.fetch_add(1, Ordering::SeqCst);
+                        if let Some(h) = val["state_hash"].as_str()
+                            && let Some(backend) = self.driver.backend.as_ref()
+                        {
+                            backend.set_state_hash(Some(h.to_owned()));
+                        }
+                    } else if let Ok(snap) =
+                        serde_json::from_value::<Snapshot>(val["snapshot"].clone())
+                    {
+                        if let Some(h) = val["state_hash"].as_str().or(snap.state_hash.as_deref())
+                            && let Some(backend) = self.driver.backend.as_ref()
+                        {
+                            backend.set_state_hash(Some(h.to_owned()));
+                        }
+                        self.engine.lock().unwrap().update_server_snapshot(snap);
+                        should_refresh_ui_snap = true;
+                    }
+                }
+            } else if let Some(op_id) = outbox_op_id {
+                let mut eng = self.engine.lock().unwrap();
+                match res {
+                    Ok(val) => {
+                        let outcome = eng.record_replay_ok(&op_id, &val, now_before);
+                        if matches!(outcome, ReplayOutcome::Applied { .. }) {
+                            should_refresh_ui_snap = true;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = eng.record_replay_err(&op_id, &err.to_string(), false, now_before);
+                    }
+                }
+            } else {
+                if let Ok(ref val) = res {
+                    let mut eng = self.engine.lock().unwrap();
+                    let _ = eng.record_online_read(method, &params, val, now_before);
+                    let _ = eng.record_online_mutation(method, &params, val, now_before);
+                }
+                if let Some(tx) = response {
+                    let _ = tx.send(res);
+                }
+            }
+        }
+        if should_refresh_ui_snap {
+            self.push_projected_snapshot_to_ui(now_before)?;
+        }
+
+        world.step_once()?;
+        let now_after = world.now_ms();
+        self.sync_clock_to(now_after);
+        self.drain_server_push_to_wan_ws()?;
+        let had_ws_events = self.deliver_ready_ws_frames(now_after, include_host_events)?;
+        if had_completed || should_refresh_ui_snap || had_ws_events {
+            self.pump()?;
+        }
+        self.flush_ui_requests(now_after)?;
+        self.pump_snapshot_refresh(now_after);
+        Ok(())
+    }
+
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    pub fn pump_until<F>(
+        &mut self,
+        world: &mut SimWorld,
+        timeout_ms: u64,
+        include_host_events: bool,
+        mut pred: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&mut Self, &SimWorld) -> Result<bool>,
+    {
+        let start = world.now_ms();
+        loop {
+            if pred(self, world)? {
+                return Ok(());
+            }
+            if world.now_ms().saturating_sub(start) >= timeout_ms {
+                let op_err = self
+                    .read(|ui, _| ui.operation_error.get_untracked())
+                    .unwrap_or_default();
+                let rpc_methods: Vec<&'static str> =
+                    self.rpc_log.iter().map(|r| r.method).collect();
+                bail!(
+                    "WebUiSimSession::pump_until timed out after {timeout_ms}ms virtual time \
+                     (in_flight={}, pending_ws={}, ws_deltas={}, op_err={op_err:?}, rpcs={rpc_methods:?})",
+                    self.in_flight.len(),
+                    self.pending_ws.len(),
+                    self.ws_chat_deltas_delivered
+                );
+            }
+            self.step_world(world, include_host_events)?;
+        }
+    }
+
+    pub fn has_in_flight_or_pending(&self) -> bool {
+        !self.in_flight.is_empty()
+            || self.refresh_requested.load(Ordering::SeqCst)
+            || !self.driver.requests.lock().unwrap().is_empty()
+            || self.engine.lock().unwrap().pending_count() > 0
+    }
+}
+
+async fn call_gateway_rpc_async(
+    router: &Router,
+    session_token: &str,
+    method: &str,
+    params: Value,
+) -> Result<(Value, usize)> {
+    let body = serde_json::to_vec(&json!({
+        "method": method,
+        "params": params,
+    }))?;
+    let cookie = format!("{SESSION_COOKIE_NAME}={session_token}");
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/rpc")
+        .header(header::HOST, "127.0.0.1:4000")
+        .header(header::ORIGIN, "http://127.0.0.1:4000")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::COOKIE, cookie)
+        .body(Body::from(body))
+        .unwrap();
+    req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        44444,
+    )));
+    let resp = router.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 16 * 1024 * 1024).await?;
+    let raw_len = bytes.len();
+    let parsed: Value = serde_json::from_slice(&bytes)
+        .with_context(|| format!("decode /api/rpc response for {method} (status={status})"))?;
+    if !status.is_success() {
+        let msg = parsed
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("gateway error");
+        bail!("HTTP {} {msg}", status.as_u16());
+    }
+    if let Some(err) = parsed.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("rpc error");
+        bail!("{msg}");
+    }
+    Ok((
+        parsed.get("result").cloned().unwrap_or(Value::Null),
+        raw_len,
+    ))
+}
+
+/// Extracts concatenated plain text from a `ChatMessage`.
+pub fn web_msg_text(msg: &ChatMessage) -> String {
+    msg.parts
+        .iter()
+        .filter_map(|p| match p {
+            canban_types::ChatContentPart::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("")
+}

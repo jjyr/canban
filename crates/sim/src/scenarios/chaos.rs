@@ -2183,26 +2183,30 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                 }
                 ChaosOp::ArchiveCard { card_pick } => {
                     // Always preserve at least 1 active server-confirmed card per host.
-                    let active_count = cards
+                    let mut host_active_counts: BTreeMap<String, usize> = BTreeMap::new();
+                    for c in cards
                         .iter()
                         .filter(|c| c.shared && !archived_cards.contains(&c.cid))
-                        .count();
-                    if active_count > host_projects.len()
-                        && let Some((host, pid, cid)) = pick_active_card(
-                            world,
-                            PRIMARY_CLIENT,
-                            &cards,
-                            &archived_cards,
-                            *card_pick,
-                        )
                     {
-                        let host_active = cards
-                            .iter()
-                            .filter(|c| {
-                                c.shared && c.host == host && !archived_cards.contains(&c.cid)
-                            })
-                            .count();
-                        if host_active > 1 {
+                        *host_active_counts.entry(c.host.clone()).or_insert(0) += 1;
+                    }
+                    let eligible_cards: Vec<TrackedCard> = cards
+                        .iter()
+                        .filter(|c| {
+                            c.shared
+                                && !archived_cards.contains(&c.cid)
+                                && host_active_counts.get(&c.host).copied().unwrap_or(0) > 1
+                        })
+                        .cloned()
+                        .collect();
+                    if let Some((host, pid, cid)) = pick_active_card(
+                        world,
+                        PRIMARY_CLIENT,
+                        &eligible_cards,
+                        &archived_cards,
+                        *card_pick,
+                    ) {
+                        {
                             let rev = lookup_card_rev(world, &cid);
                             let srv_name = server_key(&host);
                             let raw_cid = strip_host_id(&cid);
@@ -3684,6 +3688,13 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                     }),
                                     Some(&pid),
                                 )?;
+                                let stream_cfg =
+                                    world.stream_fault_policy().effective_config(Some(&host));
+                                let host_healthy_for_latency = !partitioned_remotes.contains(&host)
+                                    && !stream_cfg.is_half_open_blackhole()
+                                    && stream_cfg.extra_read_latency_ms == 0
+                                    && stream_cfg.extra_write_latency_ms == 0;
+                                let t0_race_arch = world.now_ms();
                                 let h2 = world.client_spawn_on(
                                     SECONDARY_CLIENT,
                                     "card.archive",
@@ -3695,11 +3706,24 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                     "race.c1.update_vs_archive",
                                     world.await_call(h1, 60_000),
                                 )?;
-                                let arch_ok = check_expected_chaos_err(
+                                let arch_res = check_expected_chaos_err(
                                     "race.c2.card.archive",
                                     world.await_call(h2, 60_000),
-                                )?
-                                .is_some();
+                                )?;
+                                if let Some(ref res) = arch_res
+                                    && !is_offline_queued(res)
+                                    && host_healthy_for_latency
+                                {
+                                    let elapsed = world.now_ms().saturating_sub(t0_race_arch);
+                                    oracle.record_interactive_latency(
+                                        world,
+                                        "card.archive",
+                                        &host,
+                                        elapsed,
+                                        5_000,
+                                    )?;
+                                }
+                                let arch_ok = arch_res.is_some();
                                 let raw_cid = strip_host_id(&cid);
                                 let server_archived = world
                                     .server(&host)
@@ -6606,6 +6630,19 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
             );
         }
 
+        // Item #3: Mounted Desktop + Native Mobile + WebUI (`WebSyncEngine`) Randomized Swarm
+        // UI/WAN Chaos Driver (runs on full chaos runs with >= 15 ops so shrink stays fast).
+        if ops.len() >= 15 {
+            let target_remote = remotes.first().map(String::as_str);
+            crate::scenarios::multihost_ui_interaction::run_ui_wan_swarm_chaos_slice(
+                world,
+                seed,
+                profile.desktop_local,
+                target_remote,
+            )?;
+            world.heal_and_quiesce(20_000)?;
+        }
+
         // Final strict quiescent convergence check for the full-stack `WebClientEngine` participant
         // against `AppServer` SQLite (`app.state` snapshot, `chat.messages.list`, preferences,
         // zero duplicates, and quota/session isolation coverage).
@@ -6618,7 +6655,28 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
         oracle.check_at_most_once(world)?;
         oracle.check_quiescent_invariants(world)?;
 
-        let _ = world.sample_remote_transport_wire_stats();
+        // Item #7: Enforce strict multi-host wire-byte and `app_state_call_count()` budgets across all
+        // chaos seeds (no longer discarding `sample_remote_transport_wire_stats()`!).
+        let wire_snaps = world.sample_remote_transport_wire_stats();
+        for (host_id, ws) in &wire_snaps {
+            ensure!(
+                ws.stats.wire_bytes <= 32 * 1024 * 1024,
+                "[{host_id}] CHAOS WIRE BUDGET VIOLATION: remote transport wire_bytes={} exceeded 32 MiB",
+                ws.stats.wire_bytes
+            );
+        }
+        let max_app_state_per_server = (ops.len() as u64).saturating_mul(6).max(80);
+        for (host_name, handle) in &world.servers {
+            if let Some(srv) = handle.server() {
+                let calls = srv.app_state_call_count();
+                ensure!(
+                    calls <= max_app_state_per_server,
+                    "[{host_name}] CHAOS APP_STATE BUDGET VIOLATION: app_state_call_count={calls} exceeded budget {max_app_state_per_server} for {} ops",
+                    ops.len()
+                );
+            }
+        }
+        world.hit("chaos.wire_and_app_state_budget_checked");
         Ok(finalize_digest(world))
     })
 }

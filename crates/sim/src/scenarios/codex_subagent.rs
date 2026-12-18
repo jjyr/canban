@@ -1244,6 +1244,21 @@ pub fn run(seed: u64) -> Result<u64> {
             steer1_replay == steer1,
             "steer replay must return identical cached response"
         );
+        // Verify Codex `turn/steer` forwarded `_meta.canban.client_request_key` into
+        // `SimAcpSteerTelemetry` (making global zero-duplicate steer oracle non-vacuous for Codex).
+        let codex_steers = acp.steer_telemetry();
+        let matching_steers = codex_steers
+            .iter()
+            .filter(|s| {
+                s.child_session_id == child_2_tid
+                    && s.client_request_key.as_deref() == Some(steer_key.as_str())
+            })
+            .count();
+        ensure!(
+            matching_steers == 1,
+            "expected exactly 1 Codex turn/steer telemetry with client_request_key='{steer_key}' (got {matching_steers}, total={})",
+            codex_steers.len()
+        );
         // Conflicting payload with the same `client_request_key` must be rejected.
         let steer1_conflict = world.client_call(
             "agent.run.control",

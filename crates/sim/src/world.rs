@@ -55,8 +55,30 @@ pub const SIM_PORT: u16 = 7680;
 /// Simulated local framed JSON-RPC port serving [`AppServer::serve_local_stream`] over `turmoil::net`
 /// when [`SimWorldConfig::framed_local_transport`] is enabled.
 pub const SIM_LOCAL_FRAMED_PORT: u16 = SIM_PORT + 1;
+/// Simulated WebUI HTTP/WebSocket gateway port serving real [`canban_web::router`] over `turmoil::net`.
+pub const SIM_WEB_PORT: u16 = SIM_PORT + 2;
 pub const PRIMARY_CLIENT: &str = "ui-client";
 const MAX_BUFFERED_CLIENT_EVENTS: usize = 2_048;
+
+struct TurmoilAxumListener(turmoil::net::TcpListener);
+
+impl axum::serve::Listener for TurmoilAxumListener {
+    type Io = turmoil::net::TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.0.accept().await {
+                Ok((stream, addr)) => return (stream, addr),
+                Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
 
 fn make_observed_failpoints() -> Arc<Failpoints> {
     let fp = Failpoints::shared();
@@ -951,6 +973,7 @@ pub struct SimServerHandle {
     pub tailscale_verifier: Arc<Mutex<Option<SimTailscaleVerifier>>>,
     pub desktop_api_override: Arc<Mutex<Option<u32>>>,
     pub server_slot: Arc<Mutex<Option<Arc<AppServer>>>>,
+    pub rt_handle: Arc<Mutex<Option<tokio::runtime::Handle>>>,
     pub abrupt_crash: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub server_pubkey: Arc<Mutex<Option<String>>>,
     pub crashed: Arc<AtomicBool>,
@@ -1150,6 +1173,9 @@ impl SimWorld {
             let h_ts_verifier = Arc::clone(&tailscale_verifier_slot);
             let h_api_override = Arc::clone(&desktop_api_override_slot);
             let h_slot = Arc::clone(&server_slot);
+            let rt_handle_slot: Arc<Mutex<Option<tokio::runtime::Handle>>> =
+                Arc::new(Mutex::new(None));
+            let h_rt_handle = Arc::clone(&rt_handle_slot);
             let h_abrupt = Arc::clone(&abrupt_slot);
             let h_pubkey = Arc::clone(&server_pubkey_slot);
             let h_boot_gen = Arc::clone(&boot_generation);
@@ -1185,6 +1211,7 @@ impl SimWorld {
                 let ts_verifier_slot = Arc::clone(&h_ts_verifier);
                 let api_override_slot = Arc::clone(&h_api_override);
                 let slot = Arc::clone(&h_slot);
+                let rt_handle_slot = Arc::clone(&h_rt_handle);
                 let abrupt_slot = Arc::clone(&h_abrupt);
                 let pubkey_slot = Arc::clone(&h_pubkey);
                 let boot_gen = h_boot_gen.fetch_add(1, Ordering::SeqCst);
@@ -1233,10 +1260,38 @@ impl SimWorld {
                     let running = server
                         .start_in_runtime(tokio::runtime::Handle::current())
                         .map_err(|e| format!("start_in_runtime({host_label}): {e:#}"))?;
+                    *rt_handle_slot.lock().unwrap() = Some(tokio::runtime::Handle::current());
                     *abrupt_slot.lock().unwrap() = Some(running.abrupt_crash_flag());
                     let listener = turmoil::net::TcpListener::bind(("0.0.0.0", SIM_PORT))
                         .await
                         .map_err(|e| format!("bind({host_label}): {e:#}"))?;
+                    let web_listener = turmoil::net::TcpListener::bind(("0.0.0.0", SIM_WEB_PORT))
+                        .await
+                        .map_err(|e| format!("bind_web({host_label}): {e:#}"))?;
+                    let web_gateway_task = {
+                        let web_app = canban_web::router(
+                            canban_web::GatewayBackend::InProcess(Arc::clone(&server)),
+                            None,
+                        )
+                        .layer(axum::Extension(
+                            axum::extract::ConnectInfo(SocketAddr::new(
+                                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                                44444,
+                            )),
+                        ));
+                        let mut web_stop = server.stop_receiver();
+                        tokio::spawn(async move {
+                            let _ = axum::serve(TurmoilAxumListener(web_listener), web_app)
+                                .with_graceful_shutdown(async move {
+                                    while !*web_stop.borrow() {
+                                        if web_stop.changed().await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                })
+                                .await;
+                        })
+                    };
                     let local_framed_task = if h_framed_local {
                         let framed_listener =
                             turmoil::net::TcpListener::bind(("0.0.0.0", SIM_LOCAL_FRAMED_PORT))
@@ -1282,10 +1337,12 @@ impl SimWorld {
                         Some(host_label.clone()),
                     )
                     .await;
+                    web_gateway_task.abort();
                     if let Some(task) = local_framed_task {
                         task.abort();
                     }
                     *slot.lock().unwrap() = None;
+                    *rt_handle_slot.lock().unwrap() = None;
                     *abrupt_slot.lock().unwrap() = None;
                     drop(running);
                     res.map_err(|e| format!("serve({host_label}): {e:#}").into())
@@ -1310,6 +1367,7 @@ impl SimWorld {
                     tailscale_verifier: tailscale_verifier_slot,
                     desktop_api_override: desktop_api_override_slot,
                     server_slot,
+                    rt_handle: rt_handle_slot,
                     abrupt_crash: abrupt_slot,
                     server_pubkey: server_pubkey_slot,
                     crashed,
@@ -1962,6 +2020,17 @@ impl SimWorld {
     pub fn server(&self, name: &str) -> Option<Arc<AppServer>> {
         let key = self.resolve_server_name(name);
         self.servers.get(key).and_then(|s| s.server())
+    }
+
+    pub fn server_rt_handle(&self, name: &str) -> Option<tokio::runtime::Handle> {
+        let key = self.resolve_server_name(name);
+        self.servers
+            .get(key)
+            .and_then(|s| s.rt_handle.lock().unwrap().clone())
+    }
+
+    pub fn shared_elapsed_ms(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.shared_elapsed_ms)
     }
 
     pub fn herdr(&self, name: &str) -> Option<Arc<SimHerdr>> {

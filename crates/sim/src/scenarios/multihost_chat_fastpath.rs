@@ -300,13 +300,14 @@ pub fn run(seed: u64) -> Result<u64> {
         }
 
         let t_send_turn = world.now_ms();
+        let send_turn_key = format!("fastpath-send-turn-{seed}");
         let send_turn_res = world
             .client_call(
                 "chat.send",
                 json!({
                     "thread_id": turn_tid,
                     "text": "fastpath-trigger-turn-prompt",
-                    "client_request_key": format!("fastpath-send-turn-{seed}"),
+                    "client_request_key": send_turn_key,
                     "trigger_turn": true,
                 }),
                 Some(&local_proj),
@@ -321,6 +322,22 @@ pub fn run(seed: u64) -> Result<u64> {
             send_turn_elapsed >= min_single_rtt_ms && send_turn_elapsed < max_single_rtt_ms,
             "chat.send (trigger_turn=true) on devpc took {send_turn_elapsed}ms (expected 1 RTT in {min_single_rtt_ms}..{max_single_rtt_ms}ms)"
         );
+        // Item #8 strict virtual-clock bound: agent MUST receive `session/prompt` within
+        // `one_way_ms + 50ms` of `t_send_turn` (no extra RTT or blocking git subprocess before ACP!).
+        if let Some(acp) = world.acp("devpc") {
+            let prompt_tel = acp
+                .prompt_telemetry()
+                .into_iter()
+                .find(|t| t.client_request_key.as_deref() == Some(send_turn_key.as_str()));
+            if let Some(tel) = prompt_tel {
+                let agent_recv_delay = tel.prompt_received_at_ms.saturating_sub(t_send_turn);
+                ensure!(
+                    agent_recv_delay <= one_way_ms + 50,
+                    "Item #8 ZERO-EXTRA-DELAY VIOLATION (multihost_chat_fastpath): t_agent_received - t_user_send = {agent_recv_delay}ms > one_way_ms({one_way_ms}) + 50ms"
+                );
+                world.hit("multihost_chat_fastpath.agent_received_zero_extra_delay");
+            }
+        }
 
         let t_steer = world.now_ms();
         let steer_res = world

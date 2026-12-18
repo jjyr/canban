@@ -120,6 +120,8 @@ pub struct SimAcpScriptedTurn {
     pub inject_mid_stream_eof: bool,
     pub partial_chunk_bytes: Option<usize>,
     pub cancel_race_yields: usize,
+    /// Optional deterministic virtual-clock delay between emitted update chunks.
+    pub inter_chunk_delay_ms: u64,
 }
 
 impl Default for SimAcpScriptedTurn {
@@ -135,6 +137,7 @@ impl Default for SimAcpScriptedTurn {
             inject_mid_stream_eof: false,
             partial_chunk_bytes: None,
             cancel_race_yields: 0,
+            inter_chunk_delay_ms: 0,
         }
     }
 }
@@ -143,11 +146,28 @@ impl Default for SimAcpScriptedTurn {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SimAcpPromptTelemetry {
     pub session_id: String,
+    pub acp_session_id: String,
+    pub thread_id: Option<String>,
+    pub trigger_message_id: Option<String>,
+    pub client_request_key: Option<String>,
+    pub prompt_received_at_ms: u64,
+    pub completed_at_ms: Option<u64>,
+    pub chunk_emitted_at_ms: Vec<u64>,
     pub turn_index: usize,
     pub system_prompt_text: Option<String>,
     pub prompt_blocks: Vec<String>,
     pub prompt_bytes: usize,
     pub system_prompt_bytes: usize,
+}
+
+/// Wire-level telemetry recorded for every Codex `turn/steer` request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimAcpSteerTelemetry {
+    pub child_session_id: String,
+    pub expected_turn_id: String,
+    pub client_request_key: Option<String>,
+    pub text: String,
+    pub received_at_ms: u64,
 }
 
 /// Aggregated ACP wire payload metrics across turns/hosts.
@@ -236,6 +256,10 @@ pub struct SimAcpState {
     pub received_cancels: Vec<String>,
     pub received_permission_responses: Vec<(AcpJsonRpcId, AcpPermissionResponse)>,
     pub prompt_telemetry: Vec<SimAcpPromptTelemetry>,
+    pub steer_telemetry: Vec<SimAcpSteerTelemetry>,
+    pub active_prompts_by_thread: BTreeMap<String, usize>,
+    pub max_concurrent_prompts_by_thread: BTreeMap<String, usize>,
+    pub handshake_delay_ms: u64,
 }
 
 /// Wire-level deterministic [`AgentTransport`] driving real [`AcpStdioClient`] over
@@ -328,6 +352,26 @@ impl SimAcpTransport {
     /// Returns a snapshot of all recorded ACP wire prompt telemetry records in chronological order.
     pub fn prompt_telemetry(&self) -> Vec<SimAcpPromptTelemetry> {
         self.state.lock().unwrap().prompt_telemetry.clone()
+    }
+
+    /// Returns a snapshot of all recorded `turn/steer` telemetry records in chronological order.
+    pub fn steer_telemetry(&self) -> Vec<SimAcpSteerTelemetry> {
+        self.state.lock().unwrap().steer_telemetry.clone()
+    }
+
+    /// Returns peak observed concurrent `session/prompt` / `turn/start` executions per thread key.
+    pub fn max_concurrent_prompts_by_thread(&self) -> BTreeMap<String, usize> {
+        self.state
+            .lock()
+            .unwrap()
+            .max_concurrent_prompts_by_thread
+            .clone()
+    }
+
+    /// Configures a virtual-clock delay during ACP `initialize` and `session/new` handshakes
+    /// so deterministic tests can inject mid-handshake `chat.cancel` / `chat.steer` races.
+    pub fn set_handshake_delay_ms(&self, delay_ms: u64) {
+        self.state.lock().unwrap().handshake_delay_ms = delay_ms;
     }
 
     /// Aggregates all recorded ACP wire prompt telemetry into a compact summary.
@@ -513,6 +557,10 @@ async fn run_sim_acp_agent(
         match method {
             "initialize" => {
                 if let Some(req_id) = id {
+                    let hs_delay = state.lock().unwrap().handshake_delay_ms;
+                    if hs_delay > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(hs_delay)).await;
+                    }
                     let chunk = active_chunk_bytes(&failpoints, None);
                     let resp = json!({
                         "jsonrpc": JSONRPC_VERSION,
@@ -537,6 +585,10 @@ async fn run_sim_acp_agent(
             }
             "session/new" => {
                 if let Some(req_id) = id {
+                    let hs_delay = state.lock().unwrap().handshake_delay_ms;
+                    if hs_delay > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(hs_delay)).await;
+                    }
                     let session_id = format!("sim-acp-{}", id_gen.next_id());
                     let cwd = params
                         .get("cwd")
@@ -834,10 +886,16 @@ async fn run_sim_acp_agent(
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
+                let (meta_thread_id, meta_trigger_msg_id, meta_client_req_key) =
+                    extract_canban_meta(&params);
+                let concurrency_key = meta_thread_id.clone().unwrap_or_else(|| session_id.clone());
+                let _active_prompt_guard =
+                    ActivePromptGuard::enter(Arc::clone(&state), concurrency_key);
+                let prompt_received_at_ms = clock.now_ms();
                 let prompt_blocks = extract_prompt_blocks(&params);
                 let prompt_text = prompt_blocks.join("\n");
                 let prompt_images = extract_prompt_images(&params);
-                let turn = {
+                let (telemetry_idx, turn) = {
                     let mut st = state.lock().unwrap();
                     if !prompt_images.is_empty() {
                         st.received_image_blocks
@@ -860,8 +918,16 @@ async fn run_sim_acp_agent(
                         };
                     let prompt_bytes: usize = prompt_blocks.iter().map(String::len).sum();
                     let system_prompt_bytes = system_prompt_text.as_deref().map_or(0, str::len);
+                    let telemetry_idx = st.prompt_telemetry.len();
                     st.prompt_telemetry.push(SimAcpPromptTelemetry {
                         session_id: session_id.clone(),
+                        acp_session_id: session_id.clone(),
+                        thread_id: meta_thread_id,
+                        trigger_message_id: meta_trigger_msg_id,
+                        client_request_key: meta_client_req_key,
+                        prompt_received_at_ms,
+                        completed_at_ms: None,
+                        chunk_emitted_at_ms: Vec::new(),
                         turn_index,
                         system_prompt_text,
                         prompt_blocks,
@@ -884,14 +950,15 @@ async fn run_sim_acp_agent(
                         .sessions
                         .get(&session_id)
                         .is_some_and(|r| r.cwd.ends_with("_merge_queue"));
-                    if st.hold_merge_queue_turns && is_merge_queue {
+                    let turn = if st.hold_merge_queue_turns && is_merge_queue {
                         SimAcpScriptedTurn {
                             permission_request: Some(SimAcpPermissionSpec::default()),
                             ..SimAcpScriptedTurn::default()
                         }
                     } else {
                         st.scripted_turns.pop_front().unwrap_or_default()
-                    }
+                    };
+                    (telemetry_idx, turn)
                 };
 
                 let mut updates = turn.updates;
@@ -954,8 +1021,14 @@ async fn run_sim_acp_agent(
                 };
 
                 for pre_update in updates.iter().take(pre_perm_count) {
-                    if let Some(rec) = state.lock().unwrap().sessions.get_mut(&session_id) {
-                        rec.replay_history.push(pre_update.clone());
+                    {
+                        let mut st = state.lock().unwrap();
+                        if let Some(rec) = st.sessions.get_mut(&session_id) {
+                            rec.replay_history.push(pre_update.clone());
+                        }
+                        if let Some(tel) = st.prompt_telemetry.get_mut(telemetry_idx) {
+                            tel.chunk_emitted_at_ms.push(clock.now_ms());
+                        }
                     }
                     let note = build_session_update_note(&session_id, pre_update);
                     if write_json_line(&mut agent_tx, &note, chunk).await.is_err() {
@@ -1062,8 +1135,43 @@ async fn run_sim_acp_agent(
 
                 if !cancelled {
                     for update in updates.iter().skip(pre_perm_count) {
-                        if let Some(rec) = state.lock().unwrap().sessions.get_mut(&session_id) {
-                            rec.replay_history.push(update.clone());
+                        if turn.inter_chunk_delay_ms > 0 {
+                            let sleep = tokio::time::sleep(std::time::Duration::from_millis(
+                                turn.inter_chunk_delay_ms,
+                            ));
+                            tokio::pin!(sleep);
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    maybe_msg = inbound_rx.recv() => {
+                                        let Some(next_msg) = maybe_msg else {
+                                            reader_task.abort();
+                                            return;
+                                        };
+                                        if is_cancel_for(&next_msg, &session_id) {
+                                            cancelled = true;
+                                            record_cancel(&state, &session_id, clock.now_ms());
+                                            break;
+                                        }
+                                        record_inbound_permission_response(&next_msg, &state);
+                                    }
+                                    () = &mut sleep => {
+                                        break;
+                                    }
+                                }
+                            }
+                            if cancelled {
+                                break;
+                            }
+                        }
+                        {
+                            let mut st = state.lock().unwrap();
+                            if let Some(rec) = st.sessions.get_mut(&session_id) {
+                                rec.replay_history.push(update.clone());
+                            }
+                            if let Some(tel) = st.prompt_telemetry.get_mut(telemetry_idx) {
+                                tel.chunk_emitted_at_ms.push(clock.now_ms());
+                            }
                         }
                         let note = build_session_update_note(&session_id, update);
                         if write_json_line(&mut agent_tx, &note, chunk).await.is_err() {
@@ -1073,6 +1181,14 @@ async fn run_sim_acp_agent(
                     }
                 }
 
+                if let Some(tel) = state
+                    .lock()
+                    .unwrap()
+                    .prompt_telemetry
+                    .get_mut(telemetry_idx)
+                {
+                    tel.completed_at_ms = Some(clock.now_ms());
+                }
                 let stop_reason = if cancelled {
                     "cancelled".to_owned()
                 } else {
@@ -1238,6 +1354,10 @@ async fn run_sim_codex_app_server_agent(
         match method {
             "initialize" => {
                 if let Some(req_id) = id {
+                    let hs_delay = state.lock().unwrap().handshake_delay_ms;
+                    if hs_delay > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(hs_delay)).await;
+                    }
                     let chunk = active_chunk_bytes(&failpoints, None);
                     let resp = json!({
                         "jsonrpc": JSONRPC_VERSION,
@@ -1626,9 +1746,26 @@ async fn run_sim_codex_app_server_agent(
                         .unwrap_or_default()
                         .to_owned();
                     let text = extract_codex_prompt_blocks(&params).join("\n");
+                    let (_, _, meta_req_key) = extract_canban_meta(&params);
+                    let steer_req_key = meta_req_key.or_else(|| {
+                        params
+                            .get("clientRequestKey")
+                            .or_else(|| params.get("client_request_key"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    });
                     let now_ms = clock.now_ms();
                     let steer_res: std::result::Result<String, String> = {
                         let mut st = state.lock().unwrap();
+                        st.steer_telemetry.push(SimAcpSteerTelemetry {
+                            child_session_id: thread_id.clone(),
+                            expected_turn_id: expected_turn_id.clone(),
+                            client_request_key: steer_req_key,
+                            text: text.clone(),
+                            received_at_ms: now_ms,
+                        });
                         if let Some(child) = st.codex_child_threads.get_mut(&thread_id) {
                             let active_matches = child
                                 .turns
@@ -1827,6 +1964,8 @@ async fn run_sim_codex_app_server_agent(
 
                 // Child thread `turn/start` (e.g. from `control_child(Resume { text })`)
                 // updates the simulated child thread directly without consuming a parent scripted turn.
+                let (child_meta_tid, child_meta_trig, child_meta_key) =
+                    extract_canban_meta(&params);
                 let child_burst_count = {
                     let mut st = state.lock().unwrap();
                     if let Some(child) = st.codex_child_threads.get_mut(&thread_id) {
@@ -1849,7 +1988,31 @@ async fn run_sim_codex_app_server_agent(
                                 }
                             }));
                         }
-                        Some(child.emit_stream_burst_on_start)
+                        let burst = child.emit_stream_burst_on_start;
+                        if child_meta_key.is_some() {
+                            let prompt_bytes: usize = prompt_blocks.iter().map(String::len).sum();
+                            let turn_index = st
+                                .prompt_telemetry
+                                .iter()
+                                .filter(|t| t.session_id == thread_id)
+                                .count();
+                            st.prompt_telemetry.push(SimAcpPromptTelemetry {
+                                session_id: thread_id.clone(),
+                                acp_session_id: thread_id.clone(),
+                                thread_id: child_meta_tid.or_else(|| Some(thread_id.clone())),
+                                trigger_message_id: child_meta_trig,
+                                client_request_key: child_meta_key,
+                                prompt_received_at_ms: now_ms,
+                                completed_at_ms: Some(now_ms),
+                                chunk_emitted_at_ms: Vec::new(),
+                                turn_index,
+                                system_prompt_text: None,
+                                prompt_blocks: prompt_blocks.clone(),
+                                prompt_bytes,
+                                system_prompt_bytes: 0,
+                            });
+                        }
+                        Some(burst)
                     } else {
                         None
                     }
@@ -1921,7 +2084,13 @@ async fn run_sim_codex_app_server_agent(
                 }
 
                 let prompt_images = extract_codex_prompt_images(&params);
-                let turn = {
+                let (meta_thread_id, meta_trigger_msg_id, meta_client_req_key) =
+                    extract_canban_meta(&params);
+                let concurrency_key = meta_thread_id.clone().unwrap_or_else(|| thread_id.clone());
+                let _active_prompt_guard =
+                    ActivePromptGuard::enter(Arc::clone(&state), concurrency_key);
+                let prompt_received_at_ms = clock.now_ms();
+                let (telemetry_idx, turn) = {
                     let mut st = state.lock().unwrap();
                     if !prompt_images.is_empty() {
                         st.received_image_blocks
@@ -1944,8 +2113,16 @@ async fn run_sim_codex_app_server_agent(
                         };
                     let prompt_bytes: usize = prompt_blocks.iter().map(String::len).sum();
                     let system_prompt_bytes = system_prompt_text.as_deref().map_or(0, str::len);
+                    let telemetry_idx = st.prompt_telemetry.len();
                     st.prompt_telemetry.push(SimAcpPromptTelemetry {
                         session_id: thread_id.clone(),
+                        acp_session_id: thread_id.clone(),
+                        thread_id: meta_thread_id,
+                        trigger_message_id: meta_trigger_msg_id,
+                        client_request_key: meta_client_req_key,
+                        prompt_received_at_ms,
+                        completed_at_ms: None,
+                        chunk_emitted_at_ms: Vec::new(),
                         turn_index,
                         system_prompt_text,
                         prompt_blocks,
@@ -1965,14 +2142,15 @@ async fn run_sim_codex_app_server_agent(
                         .sessions
                         .get(&thread_id)
                         .is_some_and(|r| r.cwd.ends_with("_merge_queue"));
-                    if st.hold_merge_queue_turns && is_merge_queue {
+                    let turn = if st.hold_merge_queue_turns && is_merge_queue {
                         SimAcpScriptedTurn {
                             permission_request: Some(SimAcpPermissionSpec::default()),
                             ..SimAcpScriptedTurn::default()
                         }
                     } else {
                         st.scripted_turns.pop_front().unwrap_or_default()
-                    }
+                    };
+                    (telemetry_idx, turn)
                 };
 
                 let chunk = active_chunk_bytes(&failpoints, turn.partial_chunk_bytes);
@@ -2009,6 +2187,14 @@ async fn run_sim_codex_app_server_agent(
                 let item_id = format!("item-sim-{}", id_gen.next_id());
 
                 if let Some(first_update) = turn.updates.first() {
+                    if let Some(tel) = state
+                        .lock()
+                        .unwrap()
+                        .prompt_telemetry
+                        .get_mut(telemetry_idx)
+                    {
+                        tel.chunk_emitted_at_ms.push(clock.now_ms());
+                    }
                     let mut write_failed = false;
                     for note in codex_notifications_from_update(
                         &thread_id,
@@ -2121,6 +2307,51 @@ async fn run_sim_codex_app_server_agent(
 
                 if !cancelled {
                     for update in turn.updates.iter().skip(1) {
+                        if turn.inter_chunk_delay_ms > 0 {
+                            let sleep = tokio::time::sleep(std::time::Duration::from_millis(
+                                turn.inter_chunk_delay_ms,
+                            ));
+                            tokio::pin!(sleep);
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    maybe_msg = inbound_rx.recv() => {
+                                        let Some(next_msg) = maybe_msg else {
+                                            reader_task.abort();
+                                            return;
+                                        };
+                                        if is_codex_interrupt_for(&next_msg, &thread_id) {
+                                            cancelled = true;
+                                            record_cancel(&state, &thread_id, clock.now_ms());
+                                            if let Some(int_id) = next_msg.get("id") {
+                                                let _ = write_json_line(
+                                                    &mut agent_tx,
+                                                    &json!({ "jsonrpc": JSONRPC_VERSION, "id": int_id, "result": {} }),
+                                                    chunk,
+                                                )
+                                                .await;
+                                            }
+                                            break;
+                                        }
+                                        record_codex_approval_response(&next_msg, &state);
+                                    }
+                                    () = &mut sleep => {
+                                        break;
+                                    }
+                                }
+                            }
+                            if cancelled {
+                                break;
+                            }
+                        }
+                        if let Some(tel) = state
+                            .lock()
+                            .unwrap()
+                            .prompt_telemetry
+                            .get_mut(telemetry_idx)
+                        {
+                            tel.chunk_emitted_at_ms.push(clock.now_ms());
+                        }
                         for note in
                             codex_notifications_from_update(&thread_id, &turn_id, &item_id, update)
                         {
@@ -2132,6 +2363,14 @@ async fn run_sim_codex_app_server_agent(
                     }
                 }
 
+                if let Some(tel) = state
+                    .lock()
+                    .unwrap()
+                    .prompt_telemetry
+                    .get_mut(telemetry_idx)
+                {
+                    tel.completed_at_ms = Some(clock.now_ms());
+                }
                 let status = if cancelled || turn.stop_reason == "cancelled" {
                     "interrupted"
                 } else {
@@ -3209,5 +3448,61 @@ pub fn pi_normal_task_tool_turn(tag: &str) -> SimAcpScriptedTurn {
             }),
         ],
         ..SimAcpScriptedTurn::default()
+    }
+}
+
+/// Extracts `_meta.canban = { thread_id, trigger_message_id, client_request_key }` from an ACP or
+/// Codex prompt/steer request payload.
+fn extract_canban_meta(params: &Value) -> (Option<String>, Option<String>, Option<String>) {
+    let Some(canban) = params.get("_meta").and_then(|m| m.get("canban")) else {
+        return (None, None, None);
+    };
+    let field = |name: &str| {
+        canban
+            .get(name)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    (
+        field("thread_id"),
+        field("trigger_message_id"),
+        field("client_request_key"),
+    )
+}
+
+/// RAII concurrency guard tracking simultaneous in-flight `session/prompt` / `turn/start`
+/// executions per thread key on [`SimAcpTransport`].
+struct ActivePromptGuard {
+    state: Arc<Mutex<SimAcpState>>,
+    key: String,
+}
+
+impl ActivePromptGuard {
+    fn enter(state: Arc<Mutex<SimAcpState>>, key: String) -> Self {
+        {
+            let mut st = state.lock().unwrap();
+            let active = st.active_prompts_by_thread.entry(key.clone()).or_insert(0);
+            *active += 1;
+            let current = *active;
+            let peak = st
+                .max_concurrent_prompts_by_thread
+                .entry(key.clone())
+                .or_insert(0);
+            if current > *peak {
+                *peak = current;
+            }
+        }
+        Self { state, key }
+    }
+}
+
+impl Drop for ActivePromptGuard {
+    fn drop(&mut self) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(active) = st.active_prompts_by_thread.get_mut(&self.key) {
+            *active = active.saturating_sub(1);
+        }
     }
 }
