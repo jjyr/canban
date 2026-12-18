@@ -3276,14 +3276,12 @@ fn thread_view_inner(
     let fetch_inputs = computed(move || {
         model.with(|m| (m.thread_id.clone(), m.last_sequence, m.open_actions.len()))
     });
-    let last_retry_tick = stored(0u64);
     let last_force_tick = stored(0u64);
     let last_actions_by_thread: Stored<BTreeMap<String, Vec<(String, PendingActionStatus)>>> =
         stored(BTreeMap::new());
     effect(move || {
         let (tid, seq, _open_actions_len) = fetch_inputs.get();
-        let r_tick = retry_tick.get();
-        let retry_bumped = last_retry_tick.replace(r_tick) != r_tick;
+        let _r_tick = retry_tick.get();
         let r_epoch = ui.reconnect_epoch.get();
         let reconnect_bumped = last_reconnect_epoch.replace(r_epoch) != r_epoch;
         if reconnect_bumped {
@@ -3309,8 +3307,7 @@ fn thread_view_inner(
                 false
             }
         });
-        let must_reload =
-            force_reload || has_pending_action_change || retry_bumped || reconnect_bumped;
+        let must_reload = force_reload || has_pending_action_change || reconnect_bumped;
 
         chat_state::hydrate_thread_from_cache(ui, &tid);
 

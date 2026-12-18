@@ -12,7 +12,8 @@ pub use crate::web_engine::{WebRpcError, WebSessionStatus, WsConnectionState};
 use crate::{
     backend::BackendEvent,
     web_engine::{
-        WEB_DEVICE_PREFS_STORAGE_KEY, WEB_SESSION_PREFS_STORAGE_KEY, WebPreferences,
+        AUTH_HTTP_TIMEOUT_MS, DEFAULT_HTTP_TIMEOUT_MS, WEB_DEVICE_PREFS_STORAGE_KEY,
+        WEB_SESSION_PREFS_STORAGE_KEY, WS_PING_PROBE_TIMEOUT_MS, WebPreferences,
         into_anyhow_rpc_error,
     },
     web_sync::{ReplayOutcome, WebSyncEngine, WsReconnectPlan},
@@ -87,6 +88,67 @@ enum RpcCallError {
     Server(String),
 }
 
+struct CancelOnDrop(Option<Spawned<()>>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.cancel();
+        }
+    }
+}
+
+struct OutboxFlushGuard {
+    flush_gen: u64,
+}
+
+impl Drop for OutboxFlushGuard {
+    fn drop(&mut self) {
+        let _ = STATE.try_with(|s| {
+            if let Ok(mut st) = s.try_borrow_mut()
+                && st.flush_gen == self.flush_gen
+            {
+                st.flush_running = false;
+            }
+        });
+    }
+}
+
+struct OutboxLoadGuard {
+    session_gen: u64,
+}
+
+impl Drop for OutboxLoadGuard {
+    fn drop(&mut self) {
+        let _ = STATE.try_with(|s| {
+            if let Ok(mut st) = s.try_borrow_mut()
+                && st.session_gen == self.session_gen
+            {
+                st.outbox_loading = false;
+                for waiter in st.outbox_load_waiters.drain(..) {
+                    let _ = waiter.send(());
+                }
+            }
+        });
+    }
+}
+
+struct CacheLoadGuard {
+    session_gen: u64,
+}
+
+impl Drop for CacheLoadGuard {
+    fn drop(&mut self) {
+        let _ = STATE.try_with(|s| {
+            if let Ok(mut st) = s.try_borrow_mut()
+                && st.session_gen == self.session_gen
+            {
+                st.cache_loading = false;
+            }
+        });
+    }
+}
+
 struct WebState {
     origin: Option<String>,
     authenticated: bool,
@@ -101,6 +163,10 @@ struct WebState {
     ws_had_disconnect: bool,
     ws_wanted: bool,
     ws_attempt_failed: bool,
+    ws_socket_gen: u64,
+    ws_ping_probe_gen: u64,
+    ws_ping_probe_pending: bool,
+    ws_ping_probe_timer: Option<CancelOnDrop>,
     ws_state: Option<Signal<WsConnectionState>>,
     ws_state_value: WsConnectionState,
     ws_banner_visible: Option<Signal<bool>>,
@@ -128,14 +194,13 @@ struct WebState {
     flush_running: bool,
     outbox_retry_timer_gen: u64,
     auth_checking: bool,
-    auth_listener: Option<Box<dyn Fn()>>,
+    auth_listener: Option<Rc<dyn Fn()>>,
     push_installed: bool,
     push_status: Option<Signal<WebPushStatus>>,
     push_busy: Option<Signal<bool>>,
     push_error: Option<Signal<String>>,
     push_test_status: Option<Signal<String>>,
     push_test_seq: u64,
-    push_owner: Option<Owner>,
     vapid_public_key: Option<String>,
     vapid_prefetching: bool,
     navigate_listener: Option<Rc<dyn Fn(String)>>,
@@ -158,6 +223,10 @@ impl Default for WebState {
             ws_had_disconnect: false,
             ws_wanted: false,
             ws_attempt_failed: false,
+            ws_socket_gen: 0,
+            ws_ping_probe_gen: 0,
+            ws_ping_probe_pending: false,
+            ws_ping_probe_timer: None,
             ws_state: None,
             ws_state_value: WsConnectionState::Disconnected,
             ws_banner_visible: None,
@@ -192,7 +261,6 @@ impl Default for WebState {
             push_error: None,
             push_test_status: None,
             push_test_seq: 0,
-            push_owner: None,
             vapid_public_key: None,
             vapid_prefetching: false,
             navigate_listener: None,
@@ -204,10 +272,11 @@ impl Default for WebState {
 thread_local! {
     static STATE: RefCell<WebState> = RefCell::new(WebState::default());
     static FOREGROUND: Cell<bool> = const { Cell::new(true) };
+    static ONLINE: Cell<bool> = const { Cell::new(true) };
 }
 
 fn is_offline(st: &WebState) -> bool {
-    !st.ws_connected && (st.ws_had_disconnect || st.ws_attempt_failed)
+    !ONLINE.with(Cell::get) || (!st.ws_connected && (st.ws_had_disconnect || st.ws_attempt_failed))
 }
 
 /// Captures the persistent root reactive `Owner` (called on `CanbanWeb` mount) so
@@ -232,9 +301,17 @@ fn run_in_root_owner<R>(f: impl FnOnce() -> R) -> R {
     }
 }
 
+fn spawn_root(fut: impl std::future::Future<Output = ()> + 'static) -> Spawned<()> {
+    run_in_root_owner(move || spawn(fut))
+}
+
+fn set_timeout_root(dur: Duration, f: impl FnOnce() + 'static) -> Spawned<()> {
+    run_in_root_owner(move || set_timeout(dur, f))
+}
+
 pub fn set_on_unauthorized(cb: impl Fn() + 'static) {
     STATE.with(|s| {
-        s.borrow_mut().auth_listener = Some(Box::new(cb));
+        s.borrow_mut().auth_listener = Some(Rc::new(cb));
     });
 }
 
@@ -293,10 +370,11 @@ fn clear_cached_state(st: &mut WebState) {
     st.vapid_prefetching = false;
 }
 
-fn reset_sync_for_session(st: &mut WebState, next_session: Option<String>) {
+fn reset_sync_for_session(st: &mut WebState, next_session: Option<String>) -> Option<CancelOnDrop> {
     st.session_gen = st.session_gen.wrapping_add(1);
     st.flush_gen = st.flush_gen.wrapping_add(1);
     st.ws_deferred_resync_timer_gen = st.ws_deferred_resync_timer_gen.wrapping_add(1);
+    let (_, old_ping_timer) = cancel_ping_probe(st);
     st.consecutive_ws_failures = 0;
     st.auth_checking = false;
     st.sync.reset_for_session(next_session);
@@ -317,26 +395,27 @@ fn reset_sync_for_session(st: &mut WebState, next_session: Option<String>) {
     clear_storage_key(WEB_READ_CACHE_STORAGE_KEY);
     clear_storage_key(LEGACY_CHAT_OUTBOX_STORAGE_KEY);
     clear_storage_key(LEGACY_CHAT_CACHE_STORAGE_KEY);
+    old_ping_timer
 }
 
 fn notify_unauthorized() {
-    STATE.with(|s| {
+    let old_timer = STATE.with(|s| {
         let mut st = s.borrow_mut();
         st.authenticated = false;
         st.ws_wanted = false;
         clear_cached_state(&mut st);
-        reset_sync_for_session(&mut st, None);
+        reset_sync_for_session(&mut st, None)
     });
+    drop(old_timer);
     disconnect_events();
-    STATE.with(|s| {
-        if let Some(cb) = s.borrow().auth_listener.as_ref() {
-            cb();
-        }
-    });
+    let cb = STATE.with(|s| s.borrow().auth_listener.clone());
+    if let Some(cb) = cb {
+        cb();
+    }
 }
 
 pub fn set_authenticated(status: &WebSessionStatus) {
-    STATE.with(|s| {
+    let old_timer = STATE.with(|s| {
         let mut st = s.borrow_mut();
         let next_session = if status.authenticated {
             status.session_id.clone()
@@ -351,8 +430,9 @@ pub fn set_authenticated(status: &WebSessionStatus) {
         if auth_changed {
             clear_cached_state(&mut st);
         }
+        let mut old_timer = None;
         if !status.authenticated || session_switched {
-            reset_sync_for_session(&mut st, next_session);
+            old_timer = reset_sync_for_session(&mut st, next_session);
         } else if auth_changed {
             st.session_gen = st.session_gen.wrapping_add(1);
             st.auth_checking = false;
@@ -367,7 +447,9 @@ pub fn set_authenticated(status: &WebSessionStatus) {
         if let Some(name) = status.host_name.clone().filter(|n| !n.trim().is_empty()) {
             st.sync.host_name = name;
         }
+        old_timer
     });
+    drop(old_timer);
     if status.authenticated {
         init_sync_storage();
     }
@@ -392,7 +474,15 @@ pub fn is_connected() -> bool {
 }
 
 fn local_ws_connection_state(st: &WebState) -> (HostConnectionState, Option<u64>) {
-    if st.ws_connected {
+    if !ONLINE.with(Cell::get) {
+        (
+            HostConnectionState::Offline {
+                error: "Offline".into(),
+                cached_at: None,
+            },
+            None,
+        )
+    } else if st.ws_connected {
         (
             HostConnectionState::Connected {
                 rtt_ms: 0,
@@ -577,7 +667,15 @@ pub fn clear_pair_query_param() {
     host_post("canban:location:clear_pair", json!({}));
 }
 
-async fn fetch_json(method: &str, path: &str, body: Option<Value>) -> Result<(u16, Value)> {
+async fn fetch_json(
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    timeout_ms: u64,
+) -> std::result::Result<(u16, Value), WebRpcError> {
+    if !ONLINE.with(Cell::get) {
+        return Err(WebRpcError::Offline("Network offline".to_owned()));
+    }
     let origin = resolve_origin().await;
     let url = format!("{origin}{path}");
     let mut req = HttpRequest::new(method, url);
@@ -585,27 +683,63 @@ async fn fetch_json(method: &str, path: &str, body: Option<Value>) -> Result<(u1
     req.headers
         .push(("Accept".into(), "application/json".into()));
     if let Some(payload) = body {
-        let bytes = serde_json::to_vec(&payload).context("encode request body")?;
+        let bytes = serde_json::to_vec(&payload)
+            .map_err(|err| WebRpcError::RpcDomain(format!("encode request body: {err}")))?;
         req.headers
             .push(("Content-Type".into(), "application/json".into()));
         req.body = HttpBody::Bytes(bytes);
     }
-    let resp = fetch(req)
-        .await
-        .map_err(|err| anyhow!("Network request failed: {err}"))?;
-    let status = resp.status();
-    let parsed: Value = if resp.body.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&resp.body).unwrap_or_else(|_| {
-            json!({
-                "error": {
-                    "message": String::from_utf8_lossy(&resp.body).trim().to_owned()
+
+    let timeout_ms = timeout_ms.max(1_000);
+    let (tx, mut rx) = unbounded_channel::<std::result::Result<(u16, Value), WebRpcError>>();
+    let tx_timeout = tx.clone();
+    let timeout_handle = set_timeout_root(Duration::from_millis(timeout_ms), move || {
+        let _ = tx_timeout.send(Err(WebRpcError::NetworkTimeout(format!(
+            "Request timed out after {timeout_ms}ms"
+        ))));
+    });
+
+    let fetch_task = spawn_root(async move {
+        let res = match fetch(req).await {
+            Ok(resp) => {
+                let status = resp.status();
+                let parsed: Value = if resp.body.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_slice(&resp.body).unwrap_or_else(|_| {
+                        json!({
+                            "error": {
+                                "message": String::from_utf8_lossy(&resp.body).trim().to_owned()
+                            }
+                        })
+                    })
+                };
+                Ok((status, parsed))
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if !ONLINE.with(Cell::get) {
+                    Err(WebRpcError::Offline(msg))
+                } else {
+                    Err(WebRpcError::NetworkTimeout(format!(
+                        "Network request failed: {msg}"
+                    )))
                 }
-            })
-        })
-    };
-    Ok((status, parsed))
+            }
+        };
+        let _ = tx.send(res);
+    });
+
+    // RAII cancel guards ensure both timeout timer and in-flight fetch task are
+    // genuinely cancelled via `Spawned::cancel()` whether we finish or get cancelled.
+    let _cancel_timeout = CancelOnDrop(Some(timeout_handle));
+    let _cancel_fetch = CancelOnDrop(Some(fetch_task));
+
+    rx.recv().await.unwrap_or_else(|| {
+        Err(WebRpcError::NetworkTimeout(
+            "Network request cancelled".to_owned(),
+        ))
+    })
 }
 
 fn extract_error_message(val: &Value, status: u16) -> String {
@@ -630,9 +764,13 @@ async fn raw_rpc_call(method: &str, params: &Value) -> std::result::Result<Value
             "method": method,
             "params": params,
         })),
+        DEFAULT_HTTP_TIMEOUT_MS,
     )
     .await
-    .map_err(|err| RpcCallError::Transport(err.to_string()))?;
+    .map_err(|err| match err {
+        WebRpcError::RpcDomain(msg) => RpcCallError::Server(msg),
+        other => RpcCallError::Transport(other.to_string()),
+    })?;
 
     if status == 401 {
         notify_unauthorized();
@@ -668,9 +806,9 @@ async fn load_storage_string(key: &str) -> Option<String> {
 }
 
 async fn ensure_preferences_loaded() {
-    let (already_loaded, expected_session) = STATE.with(|s| {
+    let (already_loaded, captured_session_gen) = STATE.with(|s| {
         let st = s.borrow();
-        (st.prefs_loaded, st.sync.session_id.clone())
+        (st.prefs_loaded, st.session_gen)
     });
     if already_loaded {
         return;
@@ -679,8 +817,11 @@ async fn ensure_preferences_loaded() {
     let session_raw = load_storage_string(WEB_SESSION_PREFS_STORAGE_KEY).await;
     let theme_sync = STATE.with(|s| {
         let mut st = s.borrow_mut();
+        if st.session_gen != captured_session_gen {
+            return None;
+        }
         if !st.prefs_loaded {
-            let sid = st.sync.session_id.clone().or(expected_session);
+            let sid = st.sync.session_id.clone();
             st.prefs = WebPreferences::from_storage_lossy(
                 device_raw.as_deref(),
                 session_raw.as_deref(),
@@ -688,9 +829,11 @@ async fn ensure_preferences_loaded() {
             );
             st.prefs_loaded = true;
         }
-        st.prefs.theme_sync_payload()
+        Some(st.prefs.theme_sync_payload())
     });
-    host_post("canban:theme:sync", theme_sync);
+    if let Some(payload) = theme_sync {
+        host_post("canban:theme:sync", payload);
+    }
 }
 
 /// Pre-loads device-local web preferences (e.g. `theme`) before auth completes so the
@@ -701,9 +844,7 @@ pub async fn preload_preferences() -> Value {
 }
 
 async fn probe_auth_session_typed() -> std::result::Result<WebSessionStatus, WebRpcError> {
-    let (status, val) = fetch_json("GET", "/api/auth/session", None)
-        .await
-        .map_err(|err| WebRpcError::Offline(err.to_string()))?;
+    let (status, val) = fetch_json("GET", "/api/auth/session", None, AUTH_HTTP_TIMEOUT_MS).await?;
     if !(200..300).contains(&status) {
         if status == 401 {
             return Ok(WebSessionStatus::default());
@@ -739,8 +880,10 @@ pub async fn auth_pair(code: &str, device_label: &str) -> Result<WebSessionStatu
             "code": code.trim(),
             "device_label": device_label,
         })),
+        AUTH_HTTP_TIMEOUT_MS,
     )
-    .await?;
+    .await
+    .map_err(into_anyhow_rpc_error)?;
     if !(200..300).contains(&status) {
         let msg = extract_error_message(&val, status);
         if (400..500).contains(&status) && !matches!(status, 401 | 408 | 429) {
@@ -754,7 +897,13 @@ pub async fn auth_pair(code: &str, device_label: &str) -> Result<WebSessionStatu
 }
 
 pub async fn auth_logout() -> Result<()> {
-    let _ = fetch_json("POST", "/api/auth/logout", Some(json!({}))).await;
+    let _ = fetch_json(
+        "POST",
+        "/api/auth/logout",
+        Some(json!({})),
+        AUTH_HTTP_TIMEOUT_MS,
+    )
+    .await;
     notify_unauthorized();
     Ok(())
 }
@@ -1148,55 +1297,81 @@ pub async fn merged_runtime_state() -> Result<Option<RuntimeState>> {
 }
 
 fn ensure_ws_state_signal() -> Signal<WsConnectionState> {
-    STATE.with(|s| {
-        let mut st = s.borrow_mut();
+    let existing = STATE.with(|s| {
+        let st = s.borrow();
         if let Some(sig) = st.ws_state
             && untracked(|| sig.try_get()).is_some()
         {
-            sig
+            Ok(sig)
         } else {
             let initial = if st.ws_connected {
                 WsConnectionState::Connected
-            } else if st.ws_wanted && st.authenticated {
+            } else if st.ws_wanted && st.authenticated && ONLINE.with(Cell::get) {
                 WsConnectionState::Reconnecting
             } else {
                 st.ws_state_value
             };
+            Err(initial)
+        }
+    });
+    match existing {
+        Ok(sig) => sig,
+        Err(initial) => {
             let sig = run_in_root_owner(|| signal(initial));
-            st.ws_state = Some(sig);
-            st.ws_state_value = initial;
+            STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                st.ws_state = Some(sig);
+                st.ws_state_value = initial;
+            });
             sig
         }
-    })
+    }
 }
 
 fn ensure_ws_banner_signal() -> Signal<bool> {
-    STATE.with(|s| {
-        let mut st = s.borrow_mut();
+    let existing = STATE.with(|s| {
+        let st = s.borrow();
         if let Some(sig) = st.ws_banner_visible
             && untracked(|| sig.try_get()).is_some()
         {
-            sig
+            Ok(sig)
         } else {
-            let sig = run_in_root_owner(|| signal(st.ws_banner_visible_value));
-            st.ws_banner_visible = Some(sig);
+            Err(st.ws_banner_visible_value)
+        }
+    });
+    match existing {
+        Ok(sig) => sig,
+        Err(initial) => {
+            let sig = run_in_root_owner(|| signal(initial));
+            STATE.with(|s| {
+                s.borrow_mut().ws_banner_visible = Some(sig);
+            });
             sig
         }
-    })
+    }
 }
 
 fn ensure_reconnect_epoch_signal() -> Signal<u64> {
-    STATE.with(|s| {
-        let mut st = s.borrow_mut();
-        if let Some(sig) = st.reconnect_epoch {
-            sig
+    let existing = STATE.with(|s| {
+        let st = s.borrow();
+        if let Some(sig) = st.reconnect_epoch
+            && untracked(|| sig.try_get()).is_some()
+        {
+            Ok(sig)
         } else {
-            let val = st.reconnect_epoch_value;
-            let sig = run_in_root_owner(|| signal(val));
-            st.reconnect_epoch = Some(sig);
+            Err(st.reconnect_epoch_value)
+        }
+    });
+    match existing {
+        Ok(sig) => sig,
+        Err(initial) => {
+            let sig = run_in_root_owner(|| signal(initial));
+            STATE.with(|s| {
+                s.borrow_mut().reconnect_epoch = Some(sig);
+            });
             sig
         }
-    })
+    }
 }
 
 /// Eagerly initializes WebSocket status signals in the root reactive scope so child `dynamic`
@@ -1255,12 +1430,191 @@ pub fn ws_banner_visible() -> bool {
     ensure_ws_banner_signal().get()
 }
 
-pub fn reconnect_now() {
-    install_ws_bridge();
-    let (should_connect, already_connected) = STATE.with(|s| {
+fn open_ws_socket(st: &mut WebState) -> (u64, Option<CancelOnDrop>) {
+    st.ws_socket_gen = st.ws_socket_gen.wrapping_add(1).max(1);
+    st.ws_attempt_failed = false;
+    st.ws_connected = false;
+    let (_, old_timer) = cancel_ping_probe(st);
+    (st.ws_socket_gen, old_timer)
+}
+
+fn cancel_ping_probe(st: &mut WebState) -> (bool, Option<CancelOnDrop>) {
+    let was_pending = st.ws_ping_probe_pending;
+    st.ws_ping_probe_gen = st.ws_ping_probe_gen.wrapping_add(1);
+    st.ws_ping_probe_pending = false;
+    let old_timer = st.ws_ping_probe_timer.take();
+    (was_pending, old_timer)
+}
+
+fn start_ping_probe() {
+    let (probe, old_timer) = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if !st.authenticated || !st.ws_wanted || !st.ws_connected || !ONLINE.with(Cell::get) {
+            return (None, None);
+        }
+        st.ws_ping_probe_gen = st.ws_ping_probe_gen.wrapping_add(1).max(1);
+        st.ws_ping_probe_pending = true;
+        let prev = st.ws_ping_probe_timer.take();
+        (
+            Some((st.ws_ping_probe_gen, st.ws_socket_gen, st.session_gen)),
+            prev,
+        )
+    });
+    drop(old_timer);
+    let Some((probe_gen, sock_gen, captured_session_gen)) = probe else {
+        return;
+    };
+    host_post(
+        "canban:ws:send",
+        json!({ "gen": sock_gen, "payload": { "type": "ping" } }),
+    );
+    let timer = set_timeout_root(Duration::from_millis(WS_PING_PROBE_TIMEOUT_MS), move || {
+        let (zombie, old_timer) = STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            if st.session_gen != captured_session_gen
+                || st.ws_ping_probe_gen != probe_gen
+                || !st.ws_ping_probe_pending
+                || st.ws_socket_gen != sock_gen
+            {
+                return (None, None);
+            }
+            st.ws_ping_probe_pending = false;
+            let prev = st.ws_ping_probe_timer.take();
+            st.ws_connected = false;
+            st.ws_had_disconnect = true;
+            st.ws_deferred_resync_timer_gen = st.ws_deferred_resync_timer_gen.wrapping_add(1);
+            st.sync.on_ws_disconnect(now_ms());
+            st.reconnect_ms = INITIAL_RECONNECT_MS;
+            st.reconnect_scheduled = false;
+            st.reconnect_timer_gen = st.reconnect_timer_gen.wrapping_add(1);
+            st.next_retry_at = None;
+            let next_gen = if st.authenticated && st.ws_wanted && ONLINE.with(Cell::get) {
+                let (sock_gen, _) = open_ws_socket(&mut st);
+                Some(sock_gen)
+            } else {
+                st.ws_socket_gen = st.ws_socket_gen.wrapping_add(1);
+                None
+            };
+            (Some((sock_gen, next_gen)), prev)
+        });
+        drop(old_timer);
+        if let Some((zombie_gen, next_gen)) = zombie {
+            host_post("canban:ws:close", json!({ "gen": zombie_gen }));
+            if let Some(new_gen) = next_gen {
+                set_ws_state(WsConnectionState::Reconnecting);
+                broadcast_event(BackendEvent::HostStatusChanged);
+                host_post(
+                    "canban:ws:connect",
+                    json!({ "path": "/api/events", "gen": new_gen }),
+                );
+            } else {
+                set_ws_state(WsConnectionState::Disconnected);
+                broadcast_event(BackendEvent::HostStatusChanged);
+            }
+        }
+    });
+    let stale_timer = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if st.session_gen == captured_session_gen
+            && st.ws_ping_probe_gen == probe_gen
+            && st.ws_ping_probe_pending
+        {
+            st.ws_ping_probe_timer.replace(CancelOnDrop(Some(timer)))
+        } else {
+            Some(CancelOnDrop(Some(timer)))
+        }
+    });
+    drop(stale_timer);
+}
+
+fn handle_network_state_change(online: bool, was_online: bool) {
+    let now = now_ms();
+    if !online {
+        let (was_connected, prev_gen, show_banner, old_timer) = STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            let (_, old_timer) = cancel_ping_probe(&mut st);
+            let was_connected = st.ws_connected;
+            let prev_gen = st.ws_socket_gen;
+            if was_connected {
+                st.ws_connected = false;
+                st.ws_had_disconnect = true;
+                st.sync.on_ws_disconnect(now);
+                st.ws_socket_gen = st.ws_socket_gen.wrapping_add(1);
+            }
+            st.reconnect_scheduled = false;
+            st.reconnect_timer_gen = st.reconnect_timer_gen.wrapping_add(1);
+            st.next_retry_at = None;
+            st.ws_deferred_resync_timer_gen = st.ws_deferred_resync_timer_gen.wrapping_add(1);
+            st.ws_banner_timer_gen = st.ws_banner_timer_gen.wrapping_add(1);
+            st.outbox_retry_timer_gen = st.outbox_retry_timer_gen.wrapping_add(1);
+            let show_banner = st.authenticated && st.ws_wanted;
+            (was_connected, prev_gen, show_banner, old_timer)
+        });
+        drop(old_timer);
+        if was_connected {
+            host_post("canban:ws:close", json!({ "gen": prev_gen }));
+        }
+        set_ws_state(WsConnectionState::Disconnected);
+        set_ws_banner_visible(show_banner);
+        broadcast_event(BackendEvent::HostStatusChanged);
+        return;
+    }
+
+    enum OnlineAction {
+        Connect(u64),
+        Probe,
+        FlushOnly,
+        None,
+    }
+    let (action, old_timer) = STATE.with(|s| {
         let mut st = s.borrow_mut();
         if !st.authenticated {
-            return (false, false);
+            return (OnlineAction::None, None);
+        }
+        if !st.ws_wanted {
+            return (OnlineAction::FlushOnly, None);
+        }
+        st.reconnect_ms = INITIAL_RECONNECT_MS;
+        st.reconnect_scheduled = false;
+        st.reconnect_timer_gen = st.reconnect_timer_gen.wrapping_add(1);
+        st.next_retry_at = None;
+        if !st.ws_connected {
+            let (sock_gen, old_timer) = open_ws_socket(&mut st);
+            (OnlineAction::Connect(sock_gen), old_timer)
+        } else if !was_online {
+            (OnlineAction::Probe, None)
+        } else {
+            (OnlineAction::FlushOnly, None)
+        }
+    });
+    drop(old_timer);
+    match action {
+        OnlineAction::Connect(sock_gen) => {
+            set_ws_state(WsConnectionState::Reconnecting);
+            broadcast_event(BackendEvent::HostStatusChanged);
+            host_post(
+                "canban:ws:connect",
+                json!({ "path": "/api/events", "gen": sock_gen }),
+            );
+            outbox_on_reconnect(now);
+        }
+        OnlineAction::Probe => {
+            start_ping_probe();
+            outbox_on_reconnect(now);
+        }
+        OnlineAction::FlushOnly => {
+            outbox_on_reconnect(now);
+        }
+        OnlineAction::None => {}
+    }
+}
+
+pub fn reconnect_now() {
+    install_ws_bridge();
+    let (connect_gen, already_connected, old_timer) = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if !st.authenticated {
+            return (None, false, None);
         }
         st.ws_wanted = true;
         st.ws_attempt_failed = false;
@@ -1270,15 +1624,22 @@ pub fn reconnect_now() {
         st.reconnect_timer_gen = st.reconnect_timer_gen.wrapping_add(1);
         st.next_retry_at = None;
         if st.ws_connected {
-            (false, true)
+            (None, true, None)
+        } else if ONLINE.with(Cell::get) {
+            let (sock_gen, old_timer) = open_ws_socket(&mut st);
+            (Some(sock_gen), false, old_timer)
         } else {
-            (true, false)
+            (None, false, None)
         }
     });
-    if should_connect {
+    drop(old_timer);
+    if let Some(sock_gen) = connect_gen {
         set_ws_state(WsConnectionState::Reconnecting);
         broadcast_event(BackendEvent::HostStatusChanged);
-        host_post("canban:ws:connect", json!({ "path": "/api/events" }));
+        host_post(
+            "canban:ws:connect",
+            json!({ "path": "/api/events", "gen": sock_gen }),
+        );
     } else if already_connected {
         outbox_on_reconnect(now_ms());
         broadcast_event(BackendEvent::local(AppEvent::Changed {
@@ -1295,7 +1656,12 @@ pub fn retry_ws_connect() {
 fn schedule_reconnect() {
     let scheduled = STATE.with(|s| {
         let mut st = s.borrow_mut();
-        if !st.ws_wanted || !st.authenticated || st.reconnect_scheduled {
+        if !st.ws_wanted
+            || !st.authenticated
+            || !ONLINE.with(Cell::get)
+            || st.ws_connected
+            || st.reconnect_scheduled
+        {
             return None;
         }
         st.reconnect_scheduled = true;
@@ -1309,33 +1675,39 @@ fn schedule_reconnect() {
     if let Some((timer_gen, ms)) = scheduled {
         set_ws_state(WsConnectionState::Reconnecting);
         broadcast_event(BackendEvent::HostStatusChanged);
-        set_timeout(Duration::from_millis(ms), move || {
-            let should_connect = STATE.with(|s| {
+        set_timeout_root(Duration::from_millis(ms), move || {
+            let (connect_gen, old_timer) = STATE.with(|s| {
                 let mut st = s.borrow_mut();
                 if st.reconnect_timer_gen != timer_gen {
-                    return false;
+                    return (None, None);
                 }
                 st.reconnect_scheduled = false;
                 st.next_retry_at = None;
-                if st.ws_wanted && st.authenticated && !st.ws_connected {
-                    st.ws_attempt_failed = false;
-                    true
+                if st.ws_wanted && st.authenticated && ONLINE.with(Cell::get) && !st.ws_connected {
+                    let (sock_gen, old_timer) = open_ws_socket(&mut st);
+                    (Some(sock_gen), old_timer)
                 } else {
-                    false
+                    (None, None)
                 }
             });
-            if should_connect {
+            drop(old_timer);
+            if let Some(sock_gen) = connect_gen {
                 set_ws_state(WsConnectionState::Reconnecting);
                 broadcast_event(BackendEvent::HostStatusChanged);
-                host_post("canban:ws:connect", json!({ "path": "/api/events" }));
+                host_post(
+                    "canban:ws:connect",
+                    json!({ "path": "/api/events", "gen": sock_gen }),
+                );
             }
         });
     }
 }
 
 pub fn install_ws_bridge() {
+    install_root_owner();
     let _ = ensure_ws_state_signal();
     let _ = ensure_ws_banner_signal();
+    let _ = ensure_reconnect_epoch_signal();
     let already = STATE.with(|s| {
         let mut st = s.borrow_mut();
         if st.ws_installed {
@@ -1351,8 +1723,22 @@ pub fn install_ws_bridge() {
 
     on_host_event("canban:ws:event", |payload| {
         let now = now_ms();
-        let (event, gap_resync) = STATE.with(|s| {
+        let ev_gen = payload.get("gen").and_then(Value::as_u64);
+        let kind = payload.get("type").and_then(Value::as_str).unwrap_or("");
+        let (event, gap_resync, ping_probe_confirmed, ping_resync, old_timer) = STATE.with(|s| {
             let mut st = s.borrow_mut();
+            if let Some(g) = ev_gen
+                && st.ws_socket_gen != 0
+                && g != st.ws_socket_gen
+            {
+                return (None, false, false, false, None);
+            }
+            let (was_ping_probe, old_timer) = cancel_ping_probe(&mut st);
+            let ping_resync =
+                was_ping_probe && st.sync.coalescer.should_resync_on_reconnect(now, false);
+            if kind == "pong" {
+                return (None, false, was_ping_probe, ping_resync, old_timer);
+            }
             let frame_seq = WebSyncEngine::extract_ws_frame_seq(payload);
             let gap = st.sync.check_post_reconnect_frame_gap(frame_seq, now);
             if gap {
@@ -1368,8 +1754,12 @@ pub fn install_ws_bridge() {
                     persist_cache_storage_if_ready(&st);
                 }
             }
-            (ev, gap)
+            (ev, gap, was_ping_probe, ping_resync, old_timer)
         });
+        drop(old_timer);
+        if ping_probe_confirmed {
+            outbox_on_reconnect(now);
+        }
         let already_resync = event.as_ref().is_some_and(|ev| {
             matches!(
                 ev.app_event(),
@@ -1382,7 +1772,7 @@ pub fn install_ws_bridge() {
         if let Some(ev) = event {
             broadcast_event(ev);
         }
-        if gap_resync && !already_resync {
+        if (gap_resync || ping_resync) && !already_resync {
             broadcast_event(BackendEvent::local(AppEvent::Changed {
                 topic: "resync",
                 card_id: None,
@@ -1392,11 +1782,19 @@ pub fn install_ws_bridge() {
 
     on_host_event("canban:ws:state", |payload| {
         let state = payload.get("state").and_then(Value::as_str).unwrap_or("");
+        let ev_gen = payload.get("gen").and_then(Value::as_u64);
         let now = now_ms();
         match state {
             "open" => {
-                let (plan, deferred_timer, is_reconnect) = STATE.with(|s| {
+                let (matched, plan, deferred_timer, is_reconnect, old_timer) = STATE.with(|s| {
                     let mut st = s.borrow_mut();
+                    if let Some(g) = ev_gen
+                        && st.ws_socket_gen != 0
+                        && g != st.ws_socket_gen
+                    {
+                        return (false, WsReconnectPlan::NoResync, None, false, None);
+                    }
+                    let (_, old_timer) = cancel_ping_probe(&mut st);
                     st.ws_connected = true;
                     st.ws_attempt_failed = false;
                     st.consecutive_ws_failures = 0;
@@ -1419,8 +1817,12 @@ pub fn install_ws_bridge() {
                         )),
                         WsReconnectPlan::ImmediateResync | WsReconnectPlan::NoResync => None,
                     };
-                    (plan, timer, is_reconnect)
+                    (true, plan, timer, is_reconnect, old_timer)
                 });
+                drop(old_timer);
+                if !matched {
+                    return;
+                }
                 set_ws_state(WsConnectionState::Connected);
                 set_ws_banner_visible(false);
                 if is_reconnect {
@@ -1438,7 +1840,7 @@ pub fn install_ws_bridge() {
                     }
                     WsReconnectPlan::DeferredResync(_) => {
                         if let Some((timer_gen, captured_session_gen, delay_ms)) = deferred_timer {
-                            set_timeout(Duration::from_millis(delay_ms), move || {
+                            set_timeout_root(Duration::from_millis(delay_ms), move || {
                                 let should_fire = STATE.with(|s| {
                                     let mut st = s.borrow_mut();
                                     if st.ws_deferred_resync_timer_gen != timer_gen
@@ -1469,32 +1871,50 @@ pub fn install_ws_bridge() {
                 let close_code = payload.get("code").and_then(Value::as_u64);
                 let is_auth_close = matches!(close_code, Some(4401 | 4001 | 1008));
                 let (
+                    matched,
                     auth_check_mode,
                     captured_session_gen,
                     next_state,
                     show_banner_now,
                     banner_grace_timer,
+                    old_timer,
                 ) = STATE.with(|s| {
                     let mut st = s.borrow_mut();
+                    if let Some(g) = ev_gen
+                        && st.ws_socket_gen != 0
+                        && g != st.ws_socket_gen
+                    {
+                        return (
+                            false,
+                            0,
+                            0,
+                            WsConnectionState::Disconnected,
+                            false,
+                            None,
+                            None,
+                        );
+                    }
+                    let (_, old_timer) = cancel_ping_probe(&mut st);
                     st.ws_connected = false;
                     st.ws_had_disconnect = true;
                     st.ws_deferred_resync_timer_gen =
                         st.ws_deferred_resync_timer_gen.wrapping_add(1);
-                    if st.authenticated && st.ws_wanted {
+                    let online = ONLINE.with(Cell::get);
+                    if st.authenticated && st.ws_wanted && online {
                         st.consecutive_ws_failures = st.consecutive_ws_failures.saturating_add(1);
                     }
                     if !st.ws_attempt_failed {
                         st.ws_attempt_failed = true;
                         st.sync.on_ws_disconnect(now);
                     }
-                    let next = if st.authenticated && st.ws_wanted {
+                    let next = if st.authenticated && st.ws_wanted && online {
                         WsConnectionState::Reconnecting
                     } else {
                         WsConnectionState::Disconnected
                     };
                     let show_now = st.authenticated
                         && st.ws_wanted
-                        && st.sync.coalescer.should_show_banner(now);
+                        && (!online || st.sync.coalescer.should_show_banner(now));
                     let grace_timer = if !show_now && st.authenticated && st.ws_wanted {
                         let delay = st
                             .sync
@@ -1514,26 +1934,39 @@ pub fn install_ws_bridge() {
                     };
                     // 0 = none, 1 = blocking auth check (explicit auth close code),
                     // 2 = non-blocking background auth check (repeated WS failures >= 2, e.g. HTTP 401 -> 1006).
-                    let mode: u8 = if st.authenticated && st.ws_wanted && !st.auth_checking {
-                        if is_auth_close {
-                            st.auth_checking = true;
-                            1
-                        } else if st.consecutive_ws_failures >= 2 {
-                            st.auth_checking = true;
-                            2
+                    let mode: u8 =
+                        if st.authenticated && st.ws_wanted && online && !st.auth_checking {
+                            if is_auth_close {
+                                st.auth_checking = true;
+                                1
+                            } else if st.consecutive_ws_failures >= 2 {
+                                st.auth_checking = true;
+                                2
+                            } else {
+                                0
+                            }
                         } else {
                             0
-                        }
-                    } else {
-                        0
-                    };
-                    (mode, st.session_gen, next, show_now, grace_timer)
+                        };
+                    (
+                        true,
+                        mode,
+                        st.session_gen,
+                        next,
+                        show_now,
+                        grace_timer,
+                        old_timer,
+                    )
                 });
+                drop(old_timer);
+                if !matched {
+                    return;
+                }
                 set_ws_state(next_state);
                 set_ws_banner_visible(show_banner_now);
                 broadcast_event(BackendEvent::HostStatusChanged);
                 if let Some((timer_gen, delay_ms)) = banner_grace_timer {
-                    set_timeout(Duration::from_millis(delay_ms), move || {
+                    set_timeout_root(Duration::from_millis(delay_ms), move || {
                         let should_show = STATE.with(|s| {
                             let st = s.borrow();
                             st.ws_banner_timer_gen == timer_gen
@@ -1550,7 +1983,7 @@ pub fn install_ws_bridge() {
                 match auth_check_mode {
                     1 => {
                         // Explicit auth close code (4401/4001/1008): verify session before reconnecting.
-                        spawn(async move {
+                        spawn_root(async move {
                             let res = probe_auth_session().await;
                             let still_same_session = STATE.with(|s| {
                                 let mut st = s.borrow_mut();
@@ -1582,7 +2015,7 @@ pub fn install_ws_bridge() {
                         // schedule reconnect non-blockingly AND probe auth session in background so
                         // revoked/expired sessions still cleanly log out and clear localStorage.
                         schedule_reconnect();
-                        spawn(async move {
+                        spawn_root(async move {
                             let res = probe_auth_session().await;
                             let still_same_session = STATE.with(|s| {
                                 let mut st = s.borrow_mut();
@@ -1612,12 +2045,30 @@ pub fn install_ws_bridge() {
             _ => {}
         }
     });
+
+    on_host_event("canban:net:state", |payload| {
+        let online = payload
+            .get("online")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let pageshow = payload
+            .get("pageshow")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let was_online = ONLINE.with(|o| o.replace(online));
+        if pageshow && online && was_online {
+            // Already online on bfcache/pageshow return: run single foreground liveness check.
+            on_foreground();
+        } else {
+            handle_network_state_change(online, was_online);
+        }
+    });
 }
 
 pub fn connect_events() {
     install_ws_bridge();
     init_sync_storage();
-    let already_connected = STATE.with(|s| {
+    let (connect_gen, already_connected, old_timer) = STATE.with(|s| {
         let mut st = s.borrow_mut();
         st.ws_wanted = true;
         st.ws_attempt_failed = false;
@@ -1626,17 +2077,34 @@ pub fn connect_events() {
         st.reconnect_scheduled = false;
         st.reconnect_timer_gen = st.reconnect_timer_gen.wrapping_add(1);
         st.next_retry_at = None;
-        st.ws_connected
+        let was_connected = st.ws_connected;
+        if ONLINE.with(Cell::get) {
+            let (sock_gen, old_timer) = open_ws_socket(&mut st);
+            (Some(sock_gen), was_connected, old_timer)
+        } else {
+            (None, was_connected, None)
+        }
     });
-    if !already_connected {
-        set_ws_state(WsConnectionState::Reconnecting);
+    drop(old_timer);
+    if let Some(sock_gen) = connect_gen {
+        if !already_connected {
+            set_ws_state(WsConnectionState::Reconnecting);
+        }
+        host_post(
+            "canban:ws:connect",
+            json!({ "path": "/api/events", "gen": sock_gen }),
+        );
+    } else {
+        set_ws_state(WsConnectionState::Disconnected);
     }
-    host_post("canban:ws:connect", json!({ "path": "/api/events" }));
 }
 
 pub fn disconnect_events() {
-    STATE.with(|s| {
+    let (prev_gen, old_timer) = STATE.with(|s| {
         let mut st = s.borrow_mut();
+        let (_, old_timer) = cancel_ping_probe(&mut st);
+        let prev_gen = st.ws_socket_gen;
+        st.ws_socket_gen = st.ws_socket_gen.wrapping_add(1);
         st.ws_wanted = false;
         st.ws_connected = false;
         st.ws_had_disconnect = false;
@@ -1650,45 +2118,76 @@ pub fn disconnect_events() {
         st.sync.coalescer = ReconnectCoalescer::default();
         st.sync.seq_at_disconnect = None;
         st.sync.awaiting_post_reconnect_frame = false;
+        (prev_gen, old_timer)
     });
+    drop(old_timer);
     set_ws_state(WsConnectionState::Disconnected);
     set_ws_banner_visible(false);
-    host_post("canban:ws:close", json!({}));
+    host_post("canban:ws:close", json!({ "gen": prev_gen }));
 }
 
 pub fn send_presence(foreground: bool) {
     FOREGROUND.with(|f| f.set(foreground));
-    let connected = STATE.with(|s| s.borrow().ws_connected);
-    if connected {
+    let connected_gen = STATE.with(|s| {
+        let st = s.borrow();
+        st.ws_connected.then_some(st.ws_socket_gen)
+    });
+    if let Some(sock_gen) = connected_gen {
         host_post(
             "canban:ws:send",
             json!({
-                "type": "presence",
-                "foreground": foreground,
+                "gen": sock_gen,
+                "payload": {
+                    "type": "presence",
+                    "foreground": foreground,
+                },
             }),
         );
     }
 }
 
 pub fn on_foreground() {
-    send_presence(true);
-    let should_reconnect = STATE.with(|s| {
+    FOREGROUND.with(|f| f.set(true));
+    enum ForegroundAction {
+        Reconnect(u64),
+        PingProbe,
+        None,
+    }
+    let (action, old_timer) = STATE.with(|s| {
         let mut st = s.borrow_mut();
-        if st.authenticated && st.ws_wanted && !st.ws_connected {
-            st.ws_attempt_failed = false;
-            true
+        if !st.authenticated || !st.ws_wanted {
+            return (ForegroundAction::None, None);
+        }
+        st.reconnect_ms = INITIAL_RECONNECT_MS;
+        st.reconnect_scheduled = false;
+        st.reconnect_timer_gen = st.reconnect_timer_gen.wrapping_add(1);
+        st.next_retry_at = None;
+        if !ONLINE.with(Cell::get) {
+            return (ForegroundAction::None, None);
+        }
+        if !st.ws_connected {
+            let (sock_gen, old_timer) = open_ws_socket(&mut st);
+            (ForegroundAction::Reconnect(sock_gen), old_timer)
         } else {
-            false
+            (ForegroundAction::PingProbe, None)
         }
     });
-    if should_reconnect {
-        set_ws_state(WsConnectionState::Reconnecting);
-        host_post("canban:ws:connect", json!({ "path": "/api/events" }));
-    } else {
-        if STATE.with(|s| s.borrow().ws_connected) {
-            host_post("canban:ws:send", json!({ "type": "ping" }));
+    drop(old_timer);
+    match action {
+        ForegroundAction::Reconnect(sock_gen) => {
+            set_ws_state(WsConnectionState::Reconnecting);
+            broadcast_event(BackendEvent::HostStatusChanged);
+            host_post(
+                "canban:ws:connect",
+                json!({ "path": "/api/events", "gen": sock_gen }),
+            );
         }
-        outbox_on_reconnect(now_ms());
+        ForegroundAction::PingProbe => {
+            send_presence(true);
+            start_ping_probe();
+            outbox_on_reconnect(now_ms());
+        }
+        ForegroundAction::None => {}
     }
     if STATE.with(|s| s.borrow().push_installed) {
         request_push_status();
@@ -1718,7 +2217,10 @@ fn init_sync_storage() {
     });
 
     if let Some((expected_session, captured_session_gen)) = load_outbox {
-        spawn(async move {
+        spawn_root(async move {
+            let load_guard = OutboxLoadGuard {
+                session_gen: captured_session_gen,
+            };
             let raw_opt = host_call(
                 "canban:storage:get",
                 json!({ "key": WEB_OUTBOX_STORAGE_KEY }),
@@ -1758,6 +2260,7 @@ fn init_sync_storage() {
                 }
                 (changed, true)
             });
+            drop(load_guard);
             if imported {
                 broadcast_event(BackendEvent::local(AppEvent::Changed {
                     topic: "application",
@@ -1772,7 +2275,10 @@ fn init_sync_storage() {
     }
 
     if let Some((expected_session, captured_session_gen)) = load_cache {
-        spawn(async move {
+        spawn_root(async move {
+            let _cache_guard = CacheLoadGuard {
+                session_gen: captured_session_gen,
+            };
             let raw_opt = host_call(
                 "canban:storage:get",
                 json!({ "key": WEB_READ_CACHE_STORAGE_KEY }),
@@ -1816,7 +2322,7 @@ fn schedule_outbox_retry() {
         Some((st.outbox_retry_timer_gen, delay_ms))
     });
     if let Some((timer_gen, delay_ms)) = next_timer {
-        set_timeout(Duration::from_millis(delay_ms), move || {
+        set_timeout_root(Duration::from_millis(delay_ms), move || {
             let still_current = STATE.with(|s| s.borrow().outbox_retry_timer_gen == timer_gen);
             if still_current {
                 flush_outbox();
@@ -1878,7 +2384,10 @@ pub fn flush_outbox() {
         }
     };
 
-    spawn(async move {
+    spawn_root(async move {
+        let flush_guard = OutboxFlushGuard {
+            flush_gen: captured_flush_gen,
+        };
         let mut any_changed = false;
         loop {
             let step = STATE.with(|s| {
@@ -2032,11 +2541,9 @@ pub fn flush_outbox() {
                 }
             }
         }
+        drop(flush_guard);
         let still_current = STATE.with(|s| {
-            let mut st = s.borrow_mut();
-            if st.flush_gen == captured_flush_gen {
-                st.flush_running = false;
-            }
+            let st = s.borrow();
             st.session_gen == captured_session_gen && st.flush_gen == captured_flush_gen
         });
         if still_current {
@@ -2082,40 +2589,47 @@ fn set_push_test_status_val(msg: impl Into<String>) {
     }
 }
 
-fn run_in_push_owner(f: impl FnOnce()) {
-    let owner = STATE.with(|s| s.borrow().push_owner);
-    if let Some(owner) = owner {
-        owner.run(f);
-    } else {
-        f();
-    }
-}
-
 pub fn install_push_bridge() {
-    let already = STATE.with(|s| {
+    install_root_owner();
+    let (need_status, need_busy, need_error, need_test, already) = STATE.with(|s| {
         let mut st = s.borrow_mut();
-        if st.push_owner.is_none() {
-            st.push_owner = Some(Owner::current());
-        }
-        if st.push_status.is_none() {
-            st.push_status = Some(signal(WebPushStatus::default()));
-        }
-        if st.push_busy.is_none() {
-            st.push_busy = Some(signal(false));
-        }
-        if st.push_error.is_none() {
-            st.push_error = Some(signal(String::new()));
-        }
-        if st.push_test_status.is_none() {
-            st.push_test_status = Some(signal(String::new()));
-        }
-        if st.push_installed {
+        let need_status = st.push_status.is_none();
+        let need_busy = st.push_busy.is_none();
+        let need_error = st.push_error.is_none();
+        let need_test = st.push_test_status.is_none();
+        let already = if st.push_installed {
             true
         } else {
             st.push_installed = true;
             false
-        }
+        };
+        (need_status, need_busy, need_error, need_test, already)
     });
+    if need_status || need_busy || need_error || need_test {
+        let created = run_in_root_owner(|| {
+            (
+                need_status.then(|| signal(WebPushStatus::default())),
+                need_busy.then(|| signal(false)),
+                need_error.then(|| signal(String::new())),
+                need_test.then(|| signal(String::new())),
+            )
+        });
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            if st.push_status.is_none() {
+                st.push_status = created.0;
+            }
+            if st.push_busy.is_none() {
+                st.push_busy = created.1;
+            }
+            if st.push_error.is_none() {
+                st.push_error = created.2;
+            }
+            if st.push_test_status.is_none() {
+                st.push_test_status = created.3;
+            }
+        });
+    }
     if already {
         return;
     }
@@ -2164,29 +2678,27 @@ pub fn install_push_bridge() {
             request_push_status();
             return;
         };
-        run_in_push_owner(|| {
-            spawn(async move {
-                let res = call_local(
-                    "web.push.subscribe",
-                    json!({
-                        "endpoint": endpoint,
-                        "p256dh": p256dh,
-                        "auth": auth,
-                    }),
-                )
-                .await;
-                set_push_busy_val(false);
-                match res {
-                    Ok(_) => {
-                        set_push_error_val("");
-                        set_push_test_status_val("");
-                    }
-                    Err(err) => {
-                        set_push_error_val(err.to_string());
-                    }
+        spawn_root(async move {
+            let res = call_local(
+                "web.push.subscribe",
+                json!({
+                    "endpoint": endpoint,
+                    "p256dh": p256dh,
+                    "auth": auth,
+                }),
+            )
+            .await;
+            set_push_busy_val(false);
+            match res {
+                Ok(_) => {
+                    set_push_error_val("");
+                    set_push_test_status_val("");
                 }
-                request_push_status();
-            });
+                Err(err) => {
+                    set_push_error_val(err.to_string());
+                }
+            }
+            request_push_status();
         });
     });
 
@@ -2199,23 +2711,21 @@ pub fn install_push_bridge() {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         if let Some(endpoint) = endpoint {
-            run_in_push_owner(|| {
-                spawn(async move {
-                    let res = call_local(
-                        "web.push.unsubscribe",
-                        json!({
-                            "endpoint": endpoint,
-                        }),
-                    )
-                    .await;
-                    set_push_busy_val(false);
-                    set_push_test_status_val("");
-                    match res {
-                        Ok(_) => set_push_error_val(""),
-                        Err(err) => set_push_error_val(err.to_string()),
-                    }
-                    request_push_status();
-                });
+            spawn_root(async move {
+                let res = call_local(
+                    "web.push.unsubscribe",
+                    json!({
+                        "endpoint": endpoint,
+                    }),
+                )
+                .await;
+                set_push_busy_val(false);
+                set_push_test_status_val("");
+                match res {
+                    Ok(_) => set_push_error_val(""),
+                    Err(err) => set_push_error_val(err.to_string()),
+                }
+                request_push_status();
             });
         } else {
             set_push_busy_val(false);
@@ -2319,25 +2829,23 @@ pub fn request_push_status() {
         }
     });
     if should_prefetch {
-        run_in_push_owner(|| {
-            spawn(async move {
-                let fetched = call_local("web.push.vapid_public_key", json!({}))
-                    .await
-                    .ok()
-                    .and_then(|val| {
-                        val.get("public_key")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    });
-                STATE.with(|s| {
-                    let mut st = s.borrow_mut();
-                    st.vapid_prefetching = false;
-                    if let Some(key) = fetched {
-                        st.vapid_public_key = Some(key);
-                    }
+        spawn_root(async move {
+            let fetched = call_local("web.push.vapid_public_key", json!({}))
+                .await
+                .ok()
+                .and_then(|val| {
+                    val.get("public_key")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
                 });
+            STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                st.vapid_prefetching = false;
+                if let Some(key) = fetched {
+                    st.vapid_public_key = Some(key);
+                }
             });
         });
     }
@@ -2391,54 +2899,50 @@ pub fn send_test_web_push() {
     set_push_busy_val(true);
     set_push_error_val("");
     set_push_test_status_val("");
-    run_in_push_owner(|| {
-        set_timeout(Duration::from_secs(15), move || {
-            let still_active = STATE.with(|s| {
-                let st = s.borrow();
-                st.push_test_seq == seq && st.push_busy.is_some_and(|sig| sig.get_untracked())
-            });
-            if still_active {
+    set_timeout_root(Duration::from_secs(15), move || {
+        let still_active = STATE.with(|s| {
+            let st = s.borrow();
+            st.push_test_seq == seq && st.push_busy.is_some_and(|sig| sig.get_untracked())
+        });
+        if still_active {
+            set_push_busy_val(false);
+            set_push_error_val("Test notification timed out");
+        }
+    });
+    spawn_root(async move {
+        let res = call_local("web.push.test", json!({})).await;
+        let still_current = STATE.with(|s| s.borrow().push_test_seq == seq);
+        if !still_current {
+            return;
+        }
+        match res {
+            Ok(val) => {
+                let result: WebPushTestResult = serde_json::from_value(val).unwrap_or_default();
                 set_push_busy_val(false);
-                set_push_error_val("Test notification timed out");
-            }
-        });
-        spawn(async move {
-            let res = call_local("web.push.test", json!({})).await;
-            let still_current = STATE.with(|s| s.borrow().push_test_seq == seq);
-            if !still_current {
-                return;
-            }
-            match res {
-                Ok(val) => {
-                    let result: WebPushTestResult = serde_json::from_value(val).unwrap_or_default();
-                    set_push_busy_val(false);
-                    if result.delivered > 0 {
-                        set_push_test_status_val("Sent");
-                    } else if result.failed > 0 {
-                        let detail = result
-                            .last_error
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty());
-                        match detail {
-                            Some(msg) => set_push_error_val(format!("Delivery failed: {msg}")),
-                            None => {
-                                set_push_error_val(format!("Delivery failed ({})", result.failed))
-                            }
-                        }
-                    } else {
-                        set_push_error_val("No active subscription");
+                if result.delivered > 0 {
+                    set_push_test_status_val("Sent");
+                } else if result.failed > 0 {
+                    let detail = result
+                        .last_error
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    match detail {
+                        Some(msg) => set_push_error_val(format!("Delivery failed: {msg}")),
+                        None => set_push_error_val(format!("Delivery failed ({})", result.failed)),
                     }
-                    if result.pruned > 0 {
-                        request_push_status();
-                    }
+                } else {
+                    set_push_error_val("No active subscription");
                 }
-                Err(err) => {
-                    set_push_busy_val(false);
-                    set_push_error_val(err.to_string());
+                if result.pruned > 0 {
+                    request_push_status();
                 }
             }
-        });
+            Err(err) => {
+                set_push_busy_val(false);
+                set_push_error_val(err.to_string());
+            }
+        }
     });
 }
 
