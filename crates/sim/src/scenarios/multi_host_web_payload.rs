@@ -26,6 +26,7 @@ use crate::{
     oracle::InvariantOracle,
     scenarios::finalize_digest,
     web_push_fake::{TEST_AUTH_B64, TEST_P256DH_B64},
+    webui_sim::SimWebWsClient,
     wire_telemetry::{RpcPayloadSample, WireChannel},
     world::{SimWorld, SimWorldConfig, run_with_world},
 };
@@ -109,15 +110,15 @@ pub(crate) fn assert_mobile_snapshot_stripped(
     Ok(())
 }
 
-fn tracked_server_call(
+fn tracked_web_rpc(
     world: &mut SimWorld,
-    channel: WireChannel,
     host: &str,
+    session_token: &str,
     method: &str,
     params: Value,
 ) -> Result<(Value, RpcPayloadSample)> {
-    let resp = world.server_call(host, method, params.clone())?;
-    let sample = world.record_wire_rpc(channel, method, &params, &resp);
+    let resp = world.web_rpc(host, session_token, method, params.clone())?;
+    let sample = world.record_wire_rpc(WireChannel::WebMobile, method, &params, &resp);
     Ok((resp, sample))
 }
 
@@ -154,55 +155,45 @@ pub fn run(seed: u64) -> Result<u64> {
             Ok(enabled_mains == 3)
         })?;
 
-        // 1. Pair a WebUI/Mobile session on local-server and configure Web Push + presence.
-        let (pair_res, _) = tracked_server_call(
+        // 1. Pair a WebUI/Mobile session on local-server via Desktop `web.pair.create` +
+        //    real cross-host `turmoil` HTTP `POST /api/auth/pair`, then configure Web Push + WS presence.
+        let (pair_res, _) = tracked_client_call(
             world,
-            WireChannel::WebMobile,
-            "local-server",
+            WireChannel::NodeSync,
             "web.pair.create",
-            json!({ "ttl_secs": 300 }),
+            json!({ "host_id": "local", "ttl_secs": 300 }),
+            None,
         )?;
         let code = pair_res["code"]
             .as_str()
             .context("web.pair.create missing code")?
             .to_owned();
-        let (exch_res, _) = tracked_server_call(
+        let (session_id, session_token) =
+            world.web_pair_exchange("local-server", &code, "Mobile Safari Payload Probe")?;
+        let _ = tracked_web_rpc(
             world,
-            WireChannel::WebMobile,
             "local-server",
-            "web.pair.exchange",
-            json!({ "code": code, "device_label": "Mobile Safari Payload Probe" }),
-        )?;
-        let session_id = exch_res["session"]["id"]
-            .as_str()
-            .context("web.pair.exchange missing session.id")?
-            .to_owned();
-        let _ = tracked_server_call(
-            world,
-            WireChannel::WebMobile,
-            "local-server",
+            &session_token,
             "web.push.subscribe",
             json!({
-                "session_id": session_id,
                 "endpoint": "https://fcm.googleapis.com/fcm/send/payload-probe-1",
                 "p256dh": TEST_P256DH_B64,
                 "auth": TEST_AUTH_B64,
                 "user_agent": "CanbanMobileSim/1.0",
             }),
         )?;
-        let _ = tracked_server_call(
+        let mut mobile_ws = SimWebWsClient::connect(world, "local-server", &session_token)?;
+        mobile_ws.set_presence(true)?;
+        world.wait_until(5_000, |w| {
+            Ok(w.server("local-server")
+                .is_some_and(|s| s.has_foreground_web_session_id(&session_id)))
+        })?;
+        let (push_status, _) = tracked_web_rpc(
             world,
-            WireChannel::WebMobile,
             "local-server",
-            "web.presence.set",
-            json!({ "session_id": session_id, "foreground": true }),
-        )?;
-        let (push_status, _) = tracked_server_call(
-            world,
-            WireChannel::WebMobile,
-            "local-server",
+            &session_token,
             "web.push.status",
-            json!({ "session_id": session_id }),
+            json!({}),
         )?;
         ensure!(
             push_status["subscribed_count"].as_u64() == Some(1),
@@ -210,7 +201,8 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // 1b. Verify host-routed `web.pair.create` & `web.server.status` targeting `remote-a`
-        //     via `MultiHostClient` (so Desktop UI can pair a phone directly to any remote host).
+        //     via `MultiHostClient`, and exchange the pairing code via real cross-host `turmoil`
+        //     HTTP `POST /api/auth/pair` from `"web-client"` to `remote-a:SIM_WEB_PORT`.
         let remote_a_web_status =
             world.client_call("web.server.status", json!({ "host_id": "remote-a" }), None)?;
         ensure!(
@@ -226,14 +218,11 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("host-routed web.pair.create on remote-a missing code")?
             .to_owned();
-        let remote_a_exch = world.server_call(
-            "remote-a",
-            "web.pair.exchange",
-            json!({ "code": remote_a_pair_code, "device_label": "Phone Paired to Remote A" }),
-        )?;
+        let (remote_a_sid, remote_a_tok) =
+            world.web_pair_exchange("remote-a", &remote_a_pair_code, "Phone Paired to Remote A")?;
         ensure!(
-            remote_a_exch["session"]["id"].as_str().is_some(),
-            "pairing code created via host_id=remote-a must exchange on remote-a: {remote_a_exch}"
+            !remote_a_sid.is_empty() && !remote_a_tok.is_empty(),
+            "pairing code created via host_id=remote-a must exchange over turmoil HTTP on remote-a"
         );
 
         // 2. Populate realistic multi-machine state: projects, workflows, cards, comments, terminals.
@@ -261,24 +250,24 @@ pub fn run(seed: u64) -> Result<u64> {
                 local_pid = pid_raw.clone();
             }
 
-            // Apply workflow so `workflow_sources` and `workflow_templates` are populated on server.
-            let (wf_sources, _) = tracked_server_call(
+            // Apply workflow via MultiHostClient so `workflow_sources` and `workflow_templates` are populated on server.
+            let (wf_sources, _) = tracked_client_call(
                 world,
                 WireChannel::NodeSync,
-                server_host,
                 "workflow.sources",
-                json!({ "project_id": pid_raw }),
+                json!({ "project_id": pid_qual }),
+                Some(&pid_qual),
             )?;
-            let _ = tracked_server_call(
+            let _ = tracked_client_call(
                 world,
                 WireChannel::NodeSync,
-                server_host,
                 "workflow.apply",
                 json!({
-                    "project_id": pid_raw,
+                    "project_id": pid_qual,
                     "revision": wf_sources["revision"],
                     "sources": [{ "filename": "payload.yaml", "source": PAYLOAD_WORKFLOW_YAML }],
                 }),
+                Some(&pid_qual),
             )?;
 
             // Create cards + comments on each host.
@@ -315,18 +304,18 @@ pub fn run(seed: u64) -> Result<u64> {
                 }
             }
 
-            // Create terminals on local-server & remote-a so `terminals` / `terminal_contexts`
-            // are populated in full `app.state` and stripped in `view: "mobile"`.
+            // Create terminals on local-server & remote-a via MultiHostClient so `terminals` /
+            // `terminal_contexts` are populated in full `app.state` and stripped in `view: "mobile"`.
             if server_host != "remote-b" {
-                let _ = tracked_server_call(
+                let _ = tracked_client_call(
                     world,
                     WireChannel::NodeSync,
-                    server_host,
                     "terminal.create",
                     json!({
-                        "project_id": pid_raw,
+                        "project_id": pid_qual,
                         "title": format!("{proj_name} Dev Shell"),
                     }),
+                    Some(&pid_qual),
                 )?;
             }
         }
@@ -344,10 +333,10 @@ pub fn run(seed: u64) -> Result<u64> {
                 ..SimAcpScriptedTurn::default()
             });
         }
-        let _ = tracked_server_call(
+        let _ = tracked_web_rpc(
             world,
-            WireChannel::WebMobile,
             "local-server",
+            &session_token,
             "chat.send",
             json!({
                 "thread_id": MAIN_THREAD_ID,
@@ -396,31 +385,37 @@ pub fn run(seed: u64) -> Result<u64> {
 
         world.heal_and_quiesce(15_000)?;
 
-        // Measure node_sync `app.state` + `runtime.state` across remote hosts.
+        // Measure node_sync `app.state` + `runtime.state` across remote hosts via MultiHostClient.
         for remote in ["remote-a", "remote-b"] {
-            let _ =
-                tracked_server_call(world, WireChannel::NodeSync, remote, "app.state", json!({}))?;
-            let _ = tracked_server_call(
+            let _ = tracked_client_call(
                 world,
                 WireChannel::NodeSync,
-                remote,
+                "app.state",
+                json!({ "host_id": remote }),
+                None,
+            )?;
+            let _ = tracked_client_call(
+                world,
+                WireChannel::NodeSync,
                 "runtime.state",
-                json!({}),
+                json!({ "host_id": remote }),
+                None,
             )?;
         }
 
-        // 4. WebUI/Mobile `app.state` full vs `view: "mobile"` + `if_none_match` + gzip invariants.
-        let (full_resp, full_sample) = tracked_server_call(
+        // 4. WebUI/Mobile `app.state` full vs `view: "mobile"` + `if_none_match` + gzip invariants
+        //    over real cross-host `turmoil` HTTP `POST /api/rpc`.
+        let (full_resp, full_sample) = tracked_web_rpc(
             world,
-            WireChannel::WebMobile,
             "local-server",
+            &session_token,
             "app.state",
-            json!({}),
+            json!({ "view": "full" }),
         )?;
-        let (mobile_resp, mobile_sample) = tracked_server_call(
+        let (mobile_resp, mobile_sample) = tracked_web_rpc(
             world,
-            WireChannel::WebMobile,
             "local-server",
+            &session_token,
             "app.state",
             json!({ "view": "mobile" }),
         )?;
@@ -497,10 +492,10 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // Unchanged resync via `if_none_match`.
-        let (unchanged_resp, unchanged_sample) = tracked_server_call(
+        let (unchanged_resp, unchanged_sample) = tracked_web_rpc(
             world,
-            WireChannel::WebMobile,
             "local-server",
+            &session_token,
             "app.state",
             json!({ "view": "mobile", "if_none_match": state_hash }),
         )?;
@@ -520,10 +515,10 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("multi_host_web_payload.if_none_match_verified");
 
         // On-demand paginated WebUI/Mobile RPCs (`chat.messages.list`, `timeline.list`).
-        let (chat_list, _) = tracked_server_call(
+        let (chat_list, _) = tracked_web_rpc(
             world,
-            WireChannel::WebMobile,
             "local-server",
+            &session_token,
             "chat.messages.list",
             json!({ "thread_id": MAIN_THREAD_ID, "limit": 50 }),
         )?;
@@ -531,10 +526,10 @@ pub fn run(seed: u64) -> Result<u64> {
             chat_list["messages"].is_array(),
             "chat.messages.list must return messages array"
         );
-        let (timeline, _) = tracked_server_call(
+        let (timeline, _) = tracked_web_rpc(
             world,
-            WireChannel::WebMobile,
             "local-server",
+            &session_token,
             "timeline.list",
             json!({ "card_id": local_card_id, "limit": 50 }),
         )?;
@@ -544,10 +539,10 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // Mutate state and confirm stale `if_none_match` returns fresh snapshot with new hash.
-        let _ = tracked_server_call(
+        let _ = tracked_web_rpc(
             world,
-            WireChannel::WebMobile,
             "local-server",
+            &session_token,
             "card.create",
             json!({
                 "project_id": local_pid,
@@ -555,10 +550,10 @@ pub fn run(seed: u64) -> Result<u64> {
                 "body": "Invalidates previous state_hash cleanly.",
             }),
         )?;
-        let (refreshed_resp, refreshed_sample) = tracked_server_call(
+        let (refreshed_resp, refreshed_sample) = tracked_web_rpc(
             world,
-            WireChannel::WebMobile,
             "local-server",
+            &session_token,
             "app.state",
             json!({ "view": "mobile", "if_none_match": state_hash }),
         )?;
@@ -611,6 +606,7 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("multi_host_web_payload.transport_zstd_verified");
 
         // 5. Server crash + bounce + reconnect resync across hosts.
+        mobile_ws.close();
         world.crash_server("remote-a")?;
         world.advance(Duration::from_millis(200))?;
         world.bounce_server("remote-a")?;
@@ -623,11 +619,11 @@ pub fn run(seed: u64) -> Result<u64> {
 
         world.heal_and_quiesce(20_000)?;
 
-        // Post-bounce WebUI/Mobile resync + unchanged check.
-        let (post_bounce_mobile, post_bounce_sample) = tracked_server_call(
+        // Post-bounce WebUI/Mobile resync + unchanged check over real cross-host `turmoil` HTTP.
+        let (post_bounce_mobile, post_bounce_sample) = tracked_web_rpc(
             world,
-            WireChannel::WebMobile,
             "local-server",
+            &session_token,
             "app.state",
             json!({ "view": "mobile" }),
         )?;
@@ -636,10 +632,10 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("post-bounce mobile app.state missing state_hash")?
             .to_owned();
-        let (post_bounce_304, post_bounce_304_sample) = tracked_server_call(
+        let (post_bounce_304, post_bounce_304_sample) = tracked_web_rpc(
             world,
-            WireChannel::WebMobile,
             "local-server",
+            &session_token,
             "app.state",
             json!({ "view": "mobile", "if_none_match": post_bounce_hash }),
         )?;

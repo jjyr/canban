@@ -1,15 +1,10 @@
 //! Full-stack deterministic WebUI simulation host (`SimWebHost`), fault-injectable
-//! `SimWebStorage`, and minimal RFC 6455 WebSocket client (`SimWsClient`) driving the
+//! `SimWebStorage`, and deterministic RFC 6455 WebSocket client (`SimWsClient`) driving the
 //! REAL `canban_ui::web_engine::WebClientEngine` against the REAL `canban_web::router`
-//! and REAL `AppServer` + SQLite.
+//! and REAL `AppServer` + SQLite over cross-host `turmoil::net::TcpStream`.
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
-use axum::{
-    Router,
-    body::{Body, to_bytes},
-    extract::ConnectInfo,
-    http::{Method, Request, header},
-};
+use anyhow::{Result, anyhow, bail};
+use axum::Router;
 use canban_ui::web_engine::{
     StorageWriteError, WebClientEngine, WebFuture, WebHost, WebHttpRequest, WebHttpResponse,
     WebRpcError,
@@ -18,7 +13,9 @@ use canban_web::SESSION_COOKIE_NAME;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
+    future::Future,
     net::SocketAddr,
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -27,10 +24,13 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-    sync::Notify,
+    sync::{Notify, mpsc},
 };
-use tower::ServiceExt as _;
+
+use crate::world::{
+    ConnectInfoMakeService, SIM_WEB_PORT, SimHttpKeepAlivePool, SimHttpRequest, SimHttpResponse,
+    SimWorld, WebHttpWireCall, WebWireLog, extract_session_cookie_token, http1_roundtrip_on_stream,
+};
 
 // ============================================================================
 // SimWebStorage (shared across tabs & reloads, with quota & read-delay gates)
@@ -177,6 +177,61 @@ impl SimWebStorage {
 }
 
 // ============================================================================
+// Single-connection duplex HTTP/1.1 helper (legacy compatibility for ChaosWebClient
+// and WebUiSimSession sync refresh shims — zero ServiceExt bypass, zero OS sockets)
+// ============================================================================
+
+struct SingleDuplexListener {
+    stream: Option<tokio::io::DuplexStream>,
+    peer_addr: SocketAddr,
+}
+
+impl axum::serve::Listener for SingleDuplexListener {
+    type Io = tokio::io::DuplexStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        if let Some(io) = self.stream.take() {
+            return (io, self.peer_addr);
+        }
+        std::future::pending().await
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Ok(self.peer_addr)
+    }
+}
+
+/// Runs a full HTTP/1.1 request/response wire exchange against an Axum `Router` over an
+/// in-memory `tokio::io::duplex` stream (no `tower::ServiceExt` bypass, no OS sockets).
+pub(crate) async fn http1_roundtrip_duplex(
+    router: Router,
+    peer_addr: SocketAddr,
+    default_host: &str,
+    req: &SimHttpRequest,
+) -> Result<SimHttpResponse> {
+    let (mut client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let shutdown = Arc::new(Notify::new());
+    let shutdown_srv = Arc::clone(&shutdown);
+    let listener = SingleDuplexListener {
+        stream: Some(server_io),
+        peer_addr,
+    };
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, ConnectInfoMakeService(router))
+            .with_graceful_shutdown(async move {
+                shutdown_srv.notified().await;
+            })
+            .await;
+    });
+    let res = http1_roundtrip_on_stream(&mut client_io, req, default_host, false).await;
+    drop(client_io);
+    shutdown.notify_one();
+    let _ = srv_task.await;
+    res.map(|(resp, _)| resp)
+}
+
+// ============================================================================
 // SimHttpFault & SimWebHost
 // ============================================================================
 
@@ -188,6 +243,23 @@ pub enum SimHttpFault {
     /// Executes the real HTTP request on `canban_web::router` (committing server state
     /// to SQLite!), then drops the response and returns `WebRpcError::NetworkTimeout`.
     DropAckAfterServerCommit,
+}
+
+#[derive(Clone)]
+enum SimWebTransport {
+    /// Real cross-host `turmoil::net::TcpStream` from `"web-client"` to `(host_name, port)`.
+    Turmoil {
+        host_name: String,
+        port: u16,
+        pool: Arc<SimHttpKeepAlivePool>,
+        wire_log: WebWireLog,
+    },
+    /// In-memory HTTP/1.1 wire duplex stream used only by legacy `SimWebHost::new` callers
+    /// that execute outside `world.web_client_run_local` (e.g. `ChaosWebClient`).
+    DuplexRouter {
+        router: Router,
+        peer_addr: SocketAddr,
+    },
 }
 
 #[derive(Default)]
@@ -207,25 +279,71 @@ struct SimWebHostState {
 
 #[derive(Clone)]
 pub struct SimWebHost {
-    router: Router,
+    transport: SimWebTransport,
     storage: SimWebStorage,
     clock_ms: Arc<AtomicU64>,
     tab_id: u64,
-    peer_addr: SocketAddr,
     host_header: String,
     origin_header: String,
     state: Arc<Mutex<SimWebHostState>>,
 }
 
 impl SimWebHost {
-    pub fn new(router: Router, storage: SimWebStorage, initial_now_ms: u64) -> Self {
+    /// Constructs a `SimWebHost` wired over real cross-host `turmoil::net::TcpStream`
+    /// from `"web-client"` to `(host_name, SIM_WEB_PORT)`.
+    pub fn for_turmoil(
+        world: &SimWorld,
+        host_name: &str,
+        storage: SimWebStorage,
+        initial_now_ms: u64,
+    ) -> Self {
+        Self::for_turmoil_port(world, host_name, SIM_WEB_PORT, storage, initial_now_ms)
+    }
+
+    /// Constructs a `SimWebHost` wired over real cross-host `turmoil::net::TcpStream`
+    /// from `"web-client"` to `(host_name, port)`.
+    pub fn for_turmoil_port(
+        world: &SimWorld,
+        host_name: &str,
+        port: u16,
+        storage: SimWebStorage,
+        initial_now_ms: u64,
+    ) -> Self {
+        let resolved = world.resolve_server_host_name(host_name).to_owned();
+        let authority = format!("{resolved}:{port}");
         let tab_id = storage.alloc_tab_id();
         Self {
-            router,
+            transport: SimWebTransport::Turmoil {
+                host_name: resolved,
+                port,
+                pool: world.web_http_pool(),
+                wire_log: world.web_wire_log().clone(),
+            },
             storage,
             clock_ms: Arc::new(AtomicU64::new(initial_now_ms)),
             tab_id,
-            peer_addr: SocketAddr::from(([127, 0, 0, 1], 45_678)),
+            host_header: authority.clone(),
+            origin_header: format!("http://{authority}"),
+            state: Arc::new(Mutex::new(SimWebHostState {
+                online: true,
+                ..Default::default()
+            })),
+        }
+    }
+
+    /// Legacy compatibility constructor for callers that drive `WebClientEngine` synchronously
+    /// outside `SimWorld::web_client_run_local` (e.g. `chaos.rs::ChaosWebClient`).
+    /// Speaks real HTTP/1.1 wire framing over an in-memory duplex pipe (zero ServiceExt bypass, zero OS TCP).
+    pub fn new(router: Router, storage: SimWebStorage, initial_now_ms: u64) -> Self {
+        let tab_id = storage.alloc_tab_id();
+        Self {
+            transport: SimWebTransport::DuplexRouter {
+                router,
+                peer_addr: SocketAddr::from(([127, 0, 0, 1], 45_678)),
+            },
+            storage,
+            clock_ms: Arc::new(AtomicU64::new(initial_now_ms)),
+            tab_id,
             host_header: "127.0.0.1:7421".to_owned(),
             origin_header: "http://127.0.0.1:7421".to_owned(),
             state: Arc::new(Mutex::new(SimWebHostState {
@@ -235,18 +353,17 @@ impl SimWebHost {
         }
     }
 
-    /// Spawns a second browser tab sharing the exact same `SimWebStorage`, `Router`, clock,
+    /// Spawns a second browser tab sharing the exact same `SimWebStorage`, transport, clock,
     /// and current cookie token, with independent HTTP fault queue and call log.
     pub fn spawn_tab(&self) -> Self {
         let cookie = self.state.lock().unwrap().cookie_token.clone();
         let online = self.state.lock().unwrap().online;
         let tab_id = self.storage.alloc_tab_id();
         Self {
-            router: self.router.clone(),
+            transport: self.transport.clone(),
             storage: self.storage.clone(),
             clock_ms: Arc::clone(&self.clock_ms),
             tab_id,
-            peer_addr: self.peer_addr,
             host_header: self.host_header.clone(),
             origin_header: self.origin_header.clone(),
             state: Arc::new(Mutex::new(SimWebHostState {
@@ -364,17 +481,6 @@ impl SimWebHost {
     }
 }
 
-fn extract_cookie_token_from_set_cookie(set_cookie: &str) -> Option<String> {
-    let prefix = format!("{SESSION_COOKIE_NAME}=");
-    let rest = set_cookie.strip_prefix(&prefix)?;
-    let token = rest.split(';').next()?.trim();
-    if token.is_empty() {
-        None
-    } else {
-        Some(token.to_owned())
-    }
-}
-
 impl WebHost for SimWebHost {
     fn http_fetch(
         &self,
@@ -417,50 +523,82 @@ impl WebHost for SimWebHost {
 
             {
                 let mut st = this.state.lock().unwrap();
-                st.recorded_http_calls
-                    .push((req.method.clone(), req.path.clone(), rpc_method));
+                st.recorded_http_calls.push((
+                    req.method.clone(),
+                    req.path.clone(),
+                    rpc_method.clone(),
+                ));
             }
 
             let cookie = this.state.lock().unwrap().cookie_token.clone();
-            let http_method = Method::from_bytes(req.method.as_bytes()).unwrap_or(Method::POST);
-            let mut builder = Request::builder()
-                .method(http_method)
-                .uri(&req.path)
-                .header(header::HOST, &this.host_header)
-                .header(header::ORIGIN, &this.origin_header)
-                .header(header::ACCEPT, "application/json");
+            let mut wire_headers = vec![
+                ("Host".to_owned(), this.host_header.clone()),
+                ("Origin".to_owned(), this.origin_header.clone()),
+                ("Accept".to_owned(), "application/json".to_owned()),
+            ];
             if let Some(tok) = cookie {
-                builder = builder.header(header::COOKIE, format!("{SESSION_COOKIE_NAME}={tok}"));
+                wire_headers.push(("Cookie".to_owned(), format!("{SESSION_COOKIE_NAME}={tok}")));
             }
-            let body = if let Some(payload) = req.body {
-                builder = builder.header(header::CONTENT_TYPE, "application/json");
-                Body::from(serde_json::to_vec(&payload).unwrap_or_default())
+            let body_bytes = if let Some(payload) = req.body {
+                wire_headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
+                serde_json::to_vec(&payload).unwrap_or_default()
             } else {
-                Body::empty()
+                Vec::new()
             };
-            let mut axum_req = builder
-                .body(body)
-                .map_err(|e| WebRpcError::RpcDomain(format!("build http req: {e}")))?;
-            axum_req
-                .extensions_mut()
-                .insert(ConnectInfo(this.peer_addr));
+            let req_bytes = body_bytes.len();
+            let sim_req = SimHttpRequest {
+                method: req.method.clone(),
+                path: req.path.clone(),
+                headers: wire_headers,
+                body: body_bytes,
+                timeout_ms: 10_000,
+            };
 
-            let resp =
-                this.router.clone().oneshot(axum_req).await.map_err(|e| {
-                    WebRpcError::NetworkTimeout(format!("router oneshot error: {e}"))
-                })?;
-            let status = resp.status().as_u16();
-            if let Some(sc) = resp
-                .headers()
-                .get(header::SET_COOKIE)
-                .and_then(|v| v.to_str().ok())
-            {
-                let parsed_tok = extract_cookie_token_from_set_cookie(sc);
+            let resp = match &this.transport {
+                SimWebTransport::Turmoil {
+                    host_name,
+                    port,
+                    pool,
+                    wire_log,
+                } => {
+                    let resp = pool
+                        .roundtrip(host_name, *port, &sim_req)
+                        .await
+                        .map_err(|e| {
+                            WebRpcError::NetworkTimeout(format!("turmoil HTTP error: {e:#}"))
+                        })?;
+                    let parsed_for_log: Option<Value> = if resp.body.is_empty() {
+                        None
+                    } else {
+                        serde_json::from_slice(&resp.body).ok()
+                    };
+                    wire_log.record_http_call(WebHttpWireCall {
+                        host: host_name.clone(),
+                        at_ms: this.now_ms(),
+                        http_method: req.method.clone(),
+                        path: req.path.clone(),
+                        rpc_method: rpc_method.clone(),
+                        status: resp.status,
+                        req_bytes,
+                        resp_bytes: resp.body.len(),
+                        response_json: parsed_for_log,
+                    });
+                    resp
+                }
+                SimWebTransport::DuplexRouter { router, peer_addr } => {
+                    http1_roundtrip_duplex(router.clone(), *peer_addr, &this.host_header, &sim_req)
+                        .await
+                        .map_err(|e| {
+                            WebRpcError::NetworkTimeout(format!("duplex HTTP error: {e:#}"))
+                        })?
+                }
+            };
+
+            let status = resp.status;
+            if let Some(sc) = resp.header("set-cookie") {
+                let parsed_tok = extract_session_cookie_token(sc);
                 this.state.lock().unwrap().cookie_token = parsed_tok;
             }
-            let raw = to_bytes(resp.into_body(), 4 * 1024 * 1024)
-                .await
-                .map_err(|e| WebRpcError::NetworkTimeout(format!("read body: {e}")))?;
 
             if drop_ack_after_commit {
                 return Err(WebRpcError::NetworkTimeout(
@@ -468,13 +606,13 @@ impl WebHost for SimWebHost {
                 ));
             }
 
-            let parsed: Value = if raw.is_empty() {
+            let parsed: Value = if resp.body.is_empty() {
                 Value::Null
             } else {
-                serde_json::from_slice(&raw).unwrap_or_else(|_| {
+                serde_json::from_slice(&resp.body).unwrap_or_else(|_| {
                     json!({
                         "error": {
-                            "message": String::from_utf8_lossy(&raw).trim().to_owned()
+                            "message": String::from_utf8_lossy(&resp.body).trim().to_owned()
                         }
                     })
                 })
@@ -551,7 +689,72 @@ impl WebHost for SimWebHost {
 }
 
 // ============================================================================
-// Minimal RFC 6455 WebSocket Client for Live `canban_web::router` WS DST
+// Persistent `WebClientEngine<SimWebHost>` Actor on `"web-client"` LocalSet
+// ============================================================================
+
+type EngineOpFn =
+    Box<dyn FnOnce(WebClientEngine<SimWebHost>) -> Pin<Box<dyn Future<Output = ()>>> + Send>;
+
+/// Handle to a live `!Send` [`WebClientEngine<SimWebHost>`] resident on `"web-client"`'s
+/// Turmoil `LocalSet`, allowing scenarios to interleave `SimWorld` operations (`client_call`,
+/// `partition`, `advance`) between engine calls over real cross-host `turmoil` TCP.
+pub struct SimWebEngineHandle {
+    host: SimWebHost,
+    tx: mpsc::UnboundedSender<EngineOpFn>,
+}
+
+impl SimWebEngineHandle {
+    pub fn spawn(world: &mut SimWorld, host: SimWebHost) -> Result<Self> {
+        let (tx, mut rx) = mpsc::unbounded_channel::<EngineOpFn>();
+        let host_clone = host.clone();
+        world.web_client_spawn_local(move || async move {
+            let engine = WebClientEngine::new(host_clone);
+            while let Some(op) = rx.recv().await {
+                op(engine.clone()).await;
+            }
+        })?;
+        // Pump one step so the LocalSet task is initialized.
+        world.step_once()?;
+        Ok(Self { host, tx })
+    }
+
+    pub fn host(&self) -> &SimWebHost {
+        &self.host
+    }
+
+    pub fn run<T, F, Fut>(&self, world: &mut SimWorld, timeout_ms: u64, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(WebClientEngine<SimWebHost>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T>> + 'static,
+    {
+        let (res_tx, mut res_rx) = mpsc::unbounded_channel::<Result<T>>();
+        self.tx
+            .send(Box::new(move |eng| {
+                Box::pin(async move {
+                    let _ = res_tx.send(f(eng).await);
+                })
+            }))
+            .map_err(|_| anyhow!("SimWebEngineHandle actor closed"))?;
+        let start = world.elapsed_ms();
+        loop {
+            match res_rx.try_recv() {
+                Ok(res) => return res,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    bail!("SimWebEngineHandle task dropped without sending result");
+                }
+                Err(mpsc::error::TryRecvError::Empty) => {}
+            }
+            if world.elapsed_ms().saturating_sub(start) >= timeout_ms {
+                bail!("SimWebEngineHandle::run timed out after {timeout_ms}ms virtual time");
+            }
+            world.step_once()?;
+        }
+    }
+}
+
+// ============================================================================
+// Deterministic RFC 6455 WebSocket Client over Cross-Host `turmoil::net::TcpStream`
 // ============================================================================
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -563,178 +766,329 @@ pub enum SimWsFrame {
     Eof,
 }
 
+enum SimWsOutbound {
+    Text(String),
+    Pong(Vec<u8>),
+    Close,
+}
+
+/// Deterministic RFC 6455 WebSocket client executing on `"web-client"` over cross-host
+/// `turmoil::net::TcpStream` (zero OS sockets, zero wall-clock sleeps/timeouts).
 pub struct SimWsClient {
-    stream: TcpStream,
-    read_buf: Vec<u8>,
+    outbound_tx: mpsc::UnboundedSender<SimWsOutbound>,
+    inbound_rx: mpsc::UnboundedReceiver<Result<SimWsFrame>>,
 }
 
 impl SimWsClient {
-    /// Connects to a live `canban_web` gateway `/api/events` endpoint over loopback TCP
-    /// using a standard RFC 6455 HTTP/1.1 Upgrade handshake.
-    pub async fn connect(addr: SocketAddr, cookie_token: &str) -> Result<Self> {
-        let mut stream = TcpStream::connect(addr)
-            .await
-            .with_context(|| format!("connect SimWsClient to {addr}"))?;
-        let req = format!(
-            "GET /api/events HTTP/1.1\r\n\
-             Host: {addr}\r\n\
-             Origin: http://{addr}\r\n\
-             Cookie: {SESSION_COOKIE_NAME}={cookie_token}\r\n\
-             Upgrade: websocket\r\n\
-             Connection: Upgrade\r\n\
-             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-             Sec-WebSocket-Version: 13\r\n\r\n"
-        );
-        stream.write_all(req.as_bytes()).await?;
-        stream.flush().await?;
+    /// Connects from `"web-client"` to `(host_name, port)`'s `/api/events` endpoint over
+    /// cross-host `turmoil::net::TcpStream` using an RFC 6455 HTTP/1.1 Upgrade handshake.
+    pub fn connect(
+        world: &mut SimWorld,
+        host_name: &str,
+        port: u16,
+        cookie_token: &str,
+    ) -> Result<Self> {
+        let target_host = world.resolve_server_host_name(host_name).to_owned();
+        let token = cookie_token.to_owned();
+        let (ready_tx, mut ready_rx) = mpsc::unbounded_channel::<Result<()>>();
+        let (outbound_tx, outbound_rx) = mpsc::unbounded_channel::<SimWsOutbound>();
+        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<Result<SimWsFrame>>();
 
-        let mut read_buf = Vec::new();
-        let mut tmp = [0u8; 1024];
-        let header_end = loop {
-            let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp))
-                .await
-                .context("WS handshake read timed out")??;
-            ensure!(n > 0, "WS server closed connection during handshake");
-            read_buf.extend_from_slice(&tmp[..n]);
-            if let Some(pos) = read_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos + 4;
+        world.web_client_spawn_local(move || async move {
+            run_turmoil_ws_client(target_host, port, token, ready_tx, outbound_rx, inbound_tx)
+                .await;
+        })?;
+
+        let start = world.elapsed_ms();
+        loop {
+            match ready_rx.try_recv() {
+                Ok(Ok(())) => {
+                    return Ok(Self {
+                        outbound_tx,
+                        inbound_rx,
+                    });
+                }
+                Ok(Err(err)) => return Err(err),
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    bail!(
+                        "SimWsClient handshake task exited unexpectedly for '{host_name}:{port}'"
+                    );
+                }
+                Err(mpsc::error::TryRecvError::Empty) => {}
             }
-            ensure!(read_buf.len() < 16_384, "WS handshake response too large");
-        };
-        let status_line = String::from_utf8_lossy(&read_buf[..header_end]);
-        ensure!(
-            status_line.starts_with("HTTP/1.1 101"),
-            "expected HTTP/1.1 101 Switching Protocols, got: {status_line}"
-        );
-        let leftover = read_buf.split_off(header_end);
-        Ok(Self {
-            stream,
-            read_buf: leftover,
-        })
-    }
-
-    async fn send_masked_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<()> {
-        let mask = [0x12u8, 0x34, 0x56, 0x78];
-        let mut frame = Vec::with_capacity(payload.len() + 14);
-        frame.push(0x80 | (opcode & 0x0f));
-        let len = payload.len();
-        if len < 126 {
-            frame.push(0x80 | (len as u8));
-        } else if len <= u16::MAX as usize {
-            frame.push(0x80 | 126);
-            frame.extend_from_slice(&(len as u16).to_be_bytes());
-        } else {
-            frame.push(0x80 | 127);
-            frame.extend_from_slice(&(len as u64).to_be_bytes());
-        }
-        frame.extend_from_slice(&mask);
-        for (i, b) in payload.iter().enumerate() {
-            frame.push(b ^ mask[i % 4]);
-        }
-        self.stream.write_all(&frame).await?;
-        self.stream.flush().await?;
-        Ok(())
-    }
-
-    pub async fn send_text(&mut self, text: &str) -> Result<()> {
-        self.send_masked_frame(0x1, text.as_bytes()).await
-    }
-
-    pub async fn send_pong(&mut self, payload: &[u8]) -> Result<()> {
-        self.send_masked_frame(0xA, payload).await
-    }
-
-    async fn read_exact_buffered(&mut self, needed: usize, timeout: Duration) -> Result<bool> {
-        let mut tmp = [0u8; 2048];
-        while self.read_buf.len() < needed {
-            let n = tokio::time::timeout(timeout, self.stream.read(&mut tmp))
-                .await
-                .map_err(|_| anyhow!("WS frame read timed out after {timeout:?}"))??;
-            if n == 0 {
-                return Ok(false);
+            if world.elapsed_ms().saturating_sub(start) >= 10_000 {
+                bail!("SimWsClient handshake timed out for '{host_name}:{port}'");
             }
-            self.read_buf.extend_from_slice(&tmp[..n]);
+            world.step_once()?;
         }
-        Ok(true)
     }
 
-    pub async fn recv_frame(&mut self, timeout: Duration) -> Result<SimWsFrame> {
-        if !self.read_exact_buffered(2, timeout).await? {
+    pub fn send_text(&mut self, text: &str) -> Result<()> {
+        self.outbound_tx
+            .send(SimWsOutbound::Text(text.to_owned()))
+            .map_err(|_| anyhow!("SimWsClient closed"))
+    }
+
+    pub fn send_pong(&mut self, payload: &[u8]) -> Result<()> {
+        self.outbound_tx
+            .send(SimWsOutbound::Pong(payload.to_vec()))
+            .map_err(|_| anyhow!("SimWsClient closed"))
+    }
+
+    /// Deterministically steps `world` until a WebSocket frame arrives or `timeout` virtual time elapses.
+    pub fn recv_frame(&mut self, world: &mut SimWorld, timeout: Duration) -> Result<SimWsFrame> {
+        let timeout_ms = timeout.as_millis() as u64;
+        let start = world.elapsed_ms();
+        loop {
+            match self.inbound_rx.try_recv() {
+                Ok(frame_res) => return frame_res,
+                Err(mpsc::error::TryRecvError::Disconnected) => return Ok(SimWsFrame::Eof),
+                Err(mpsc::error::TryRecvError::Empty) => {}
+            }
+            if world.elapsed_ms().saturating_sub(start) >= timeout_ms {
+                bail!("SimWsClient::recv_frame timed out after {timeout:?} virtual time");
+            }
+            world.step_once()?;
+        }
+    }
+
+    pub fn close(&mut self) {
+        let _ = self.outbound_tx.send(SimWsOutbound::Close);
+    }
+}
+
+impl Drop for SimWsClient {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+async fn write_masked_frame<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    opcode: u8,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    let mask = [0x12u8, 0x34, 0x56, 0x78];
+    let mut frame = Vec::with_capacity(payload.len() + 14);
+    frame.push(0x80 | (opcode & 0x0f));
+    let len = payload.len();
+    if len < 126 {
+        frame.push(0x80 | (len as u8));
+    } else if len <= u16::MAX as usize {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        frame.push(0x80 | 127);
+        frame.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    frame.extend_from_slice(&mask);
+    for (i, b) in payload.iter().enumerate() {
+        frame.push(b ^ mask[i % 4]);
+    }
+    writer.write_all(&frame).await?;
+    writer.flush().await
+}
+
+async fn read_exact_buffered<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    read_buf: &mut Vec<u8>,
+    needed: usize,
+) -> std::io::Result<bool> {
+    let mut tmp = [0u8; 2048];
+    while read_buf.len() < needed {
+        let n = reader.read(&mut tmp).await?;
+        if n == 0 {
+            return Ok(false);
+        }
+        read_buf.extend_from_slice(&tmp[..n]);
+    }
+    Ok(true)
+}
+
+async fn read_next_ws_frame<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    read_buf: &mut Vec<u8>,
+) -> Result<SimWsFrame> {
+    if !read_exact_buffered(reader, read_buf, 2).await? {
+        return Ok(SimWsFrame::Eof);
+    }
+    let b0 = read_buf[0];
+    let b1 = read_buf[1];
+    let opcode = b0 & 0x0f;
+    let masked = (b1 & 0x80) != 0;
+    let len_code = b1 & 0x7f;
+
+    let mut offset = 2usize;
+    let payload_len = if len_code < 126 {
+        len_code as usize
+    } else if len_code == 126 {
+        if !read_exact_buffered(reader, read_buf, offset + 2).await? {
             return Ok(SimWsFrame::Eof);
         }
-        let b0 = self.read_buf[0];
-        let b1 = self.read_buf[1];
-        let opcode = b0 & 0x0f;
-        let masked = (b1 & 0x80) != 0;
-        let len_code = b1 & 0x7f;
-
-        let mut offset = 2usize;
-        let payload_len = if len_code < 126 {
-            len_code as usize
-        } else if len_code == 126 {
-            if !self.read_exact_buffered(offset + 2, timeout).await? {
-                return Ok(SimWsFrame::Eof);
-            }
-            let v = u16::from_be_bytes([self.read_buf[offset], self.read_buf[offset + 1]]) as usize;
-            offset += 2;
-            v
-        } else {
-            if !self.read_exact_buffered(offset + 8, timeout).await? {
-                return Ok(SimWsFrame::Eof);
-            }
-            let mut bytes = [0u8; 8];
-            bytes.copy_from_slice(&self.read_buf[offset..offset + 8]);
-            offset += 8;
-            u64::from_be_bytes(bytes) as usize
-        };
-
-        let mask = if masked {
-            if !self.read_exact_buffered(offset + 4, timeout).await? {
-                return Ok(SimWsFrame::Eof);
-            }
-            let m = [
-                self.read_buf[offset],
-                self.read_buf[offset + 1],
-                self.read_buf[offset + 2],
-                self.read_buf[offset + 3],
-            ];
-            offset += 4;
-            Some(m)
-        } else {
-            None
-        };
-
-        if !self
-            .read_exact_buffered(offset + payload_len, timeout)
-            .await?
-        {
+        let v = u16::from_be_bytes([read_buf[offset], read_buf[offset + 1]]) as usize;
+        offset += 2;
+        v
+    } else {
+        if !read_exact_buffered(reader, read_buf, offset + 8).await? {
             return Ok(SimWsFrame::Eof);
         }
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&read_buf[offset..offset + 8]);
+        offset += 8;
+        u64::from_be_bytes(bytes) as usize
+    };
 
-        let mut payload = self.read_buf[offset..offset + payload_len].to_vec();
-        self.read_buf.drain(..offset + payload_len);
-        if let Some(m) = mask {
-            for (i, b) in payload.iter_mut().enumerate() {
-                *b ^= m[i % 4];
+    let mask = if masked {
+        if !read_exact_buffered(reader, read_buf, offset + 4).await? {
+            return Ok(SimWsFrame::Eof);
+        }
+        let m = [
+            read_buf[offset],
+            read_buf[offset + 1],
+            read_buf[offset + 2],
+            read_buf[offset + 3],
+        ];
+        offset += 4;
+        Some(m)
+    } else {
+        None
+    };
+
+    if !read_exact_buffered(reader, read_buf, offset + payload_len).await? {
+        return Ok(SimWsFrame::Eof);
+    }
+
+    let mut payload = read_buf[offset..offset + payload_len].to_vec();
+    read_buf.drain(..offset + payload_len);
+    if let Some(m) = mask {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= m[i % 4];
+        }
+    }
+
+    match opcode {
+        0x1 => Ok(SimWsFrame::Text(
+            String::from_utf8_lossy(&payload).into_owned(),
+        )),
+        0x8 => {
+            if payload.len() >= 2 {
+                let code = u16::from_be_bytes([payload[0], payload[1]]);
+                let reason = String::from_utf8_lossy(&payload[2..]).into_owned();
+                Ok(SimWsFrame::Close(Some(code), reason))
+            } else {
+                Ok(SimWsFrame::Close(None, String::new()))
             }
         }
+        0x9 => Ok(SimWsFrame::Ping(payload)),
+        0xA => Ok(SimWsFrame::Pong(payload)),
+        other => bail!("unsupported WS opcode {other:#x}"),
+    }
+}
 
-        match opcode {
-            0x1 => Ok(SimWsFrame::Text(
-                String::from_utf8_lossy(&payload).into_owned(),
-            )),
-            0x8 => {
-                if payload.len() >= 2 {
-                    let code = u16::from_be_bytes([payload[0], payload[1]]);
-                    let reason = String::from_utf8_lossy(&payload[2..]).into_owned();
-                    Ok(SimWsFrame::Close(Some(code), reason))
-                } else {
-                    Ok(SimWsFrame::Close(None, String::new()))
+async fn run_turmoil_ws_client(
+    target_host: String,
+    port: u16,
+    cookie_token: String,
+    ready_tx: mpsc::UnboundedSender<Result<()>>,
+    mut outbound_rx: mpsc::UnboundedReceiver<SimWsOutbound>,
+    inbound_tx: mpsc::UnboundedSender<Result<SimWsFrame>>,
+) {
+    let stream = match turmoil::net::TcpStream::connect((target_host.as_str(), port)).await {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = ready_tx.send(Err(anyhow!(
+                "connect SimWsClient to {target_host}:{port}: {err}"
+            )));
+            return;
+        }
+    };
+    let (mut read_half, mut write_half) = tokio::io::split(stream);
+    let authority = format!("{target_host}:{port}");
+    let req = format!(
+        "GET /api/events HTTP/1.1\r\n\
+         Host: {authority}\r\n\
+         Origin: http://{authority}\r\n\
+         Cookie: {SESSION_COOKIE_NAME}={cookie_token}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n"
+    );
+    if let Err(err) = write_half.write_all(req.as_bytes()).await {
+        let _ = ready_tx.send(Err(anyhow!("SimWsClient handshake write failed: {err}")));
+        return;
+    }
+    let _ = write_half.flush().await;
+
+    let mut read_buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    let header_end = loop {
+        match read_half.read(&mut tmp).await {
+            Ok(0) => {
+                let _ = ready_tx.send(Err(anyhow!("WS server closed connection during handshake")));
+                return;
+            }
+            Ok(n) => {
+                read_buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = read_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                if read_buf.len() >= 16_384 {
+                    let _ = ready_tx.send(Err(anyhow!("WS handshake response too large")));
+                    return;
                 }
             }
-            0x9 => Ok(SimWsFrame::Ping(payload)),
-            0xA => Ok(SimWsFrame::Pong(payload)),
-            other => bail!("unsupported WS opcode {other:#x}"),
+            Err(err) => {
+                let _ = ready_tx.send(Err(anyhow!("WS handshake read error: {err}")));
+                return;
+            }
+        }
+    };
+    let status_line = String::from_utf8_lossy(&read_buf[..header_end]);
+    if !status_line.starts_with("HTTP/1.1 101") {
+        let _ = ready_tx.send(Err(anyhow!(
+            "expected HTTP/1.1 101 Switching Protocols, got: {status_line}"
+        )));
+        return;
+    }
+    let mut leftover = read_buf.split_off(header_end);
+    let _ = ready_tx.send(Ok(()));
+
+    loop {
+        tokio::select! {
+            biased;
+            out = outbound_rx.recv() => {
+                match out {
+                    Some(SimWsOutbound::Text(txt)) => {
+                        if write_masked_frame(&mut write_half, 0x1, txt.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(SimWsOutbound::Pong(payload)) => {
+                        if write_masked_frame(&mut write_half, 0xA, &payload).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(SimWsOutbound::Close) | None => {
+                        let _ = write_masked_frame(&mut write_half, 0x8, &1000u16.to_be_bytes()).await;
+                        break;
+                    }
+                }
+            }
+            frame_res = read_next_ws_frame(&mut read_half, &mut leftover) => {
+                match frame_res {
+                    Ok(frame) => {
+                        let is_terminal = matches!(frame, SimWsFrame::Close(_, _) | SimWsFrame::Eof);
+                        if inbound_tx.send(Ok(frame)).is_err() || is_terminal {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = inbound_tx.send(Err(err));
+                        break;
+                    }
+                }
+            }
         }
     }
 }

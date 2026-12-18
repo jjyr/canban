@@ -101,10 +101,14 @@ impl GatewayBackend {
                     canban_types::Failpoints::check_opt(server.failpoints(), &method)
                         .map_err(anyhow::Error::msg)?;
                 }
-                let server = server.clone();
-                tokio::task::spawn_blocking(move || server.call(&method, params))
-                    .await
-                    .context("Gateway RPC worker panicked")?
+                if server.inline_workers() {
+                    server.call(&method, params)
+                } else {
+                    let server = server.clone();
+                    tokio::task::spawn_blocking(move || server.call(&method, params))
+                        .await
+                        .context("Gateway RPC worker panicked")?
+                }
             }
             Self::Remote(client) => {
                 let client = client.clone();
@@ -1733,19 +1737,31 @@ async fn serve_wasm_with_cache(
     let asset = match cached {
         Some(hit) => Some(hit),
         None => {
-            let state_bg = Arc::clone(&state);
-            tokio::task::spawn_blocking(move || {
+            let inline =
+                matches!(&state.backend, GatewayBackend::InProcess(s) if s.inline_workers());
+            if inline {
                 load_cached_static_asset(
-                    &state_bg.wasm_cache,
+                    &state.wasm_cache,
                     Some(path),
                     expected_len,
                     modified,
                     None,
                 )
-            })
-            .await
-            .ok()
-            .flatten()
+            } else {
+                let state_bg = Arc::clone(&state);
+                tokio::task::spawn_blocking(move || {
+                    load_cached_static_asset(
+                        &state_bg.wasm_cache,
+                        Some(path),
+                        expected_len,
+                        modified,
+                        None,
+                    )
+                })
+                .await
+                .ok()
+                .flatten()
+            }
         }
     };
     match asset {

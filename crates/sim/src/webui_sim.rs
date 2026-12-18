@@ -3,14 +3,15 @@
 //! Mounts REAL `canban_ui::mobile::screen(ui, state)` on top of:
 //! - REAL `canban_ui::web_sync::WebSyncEngine` (`canban-sync` `Outbox` + `ReadCache` +
 //!   `ReconnectCoalescer` + `parse_ws_event_frame`)
-//! - REAL `canban_web::router(GatewayBackend::InProcess(server), None)` (`POST /api/rpc` with
-//!   authenticated session cookie + `GET /api/events` auth guard)
+//! - REAL `canban_web::router(GatewayBackend::InProcess(server), None)` served over
+//!   cross-host `turmoil::net::TcpStream` from `"web-client"` to `(host_name, SIM_WEB_PORT)`
+//!   (`POST /api/auth/pair`, `POST /api/rpc`, and RFC 6455 `GET /api/events`)
 //! - Deterministic virtual-clock WAN HTTP & WebSocket `/api/events` delay queues (supporting
 //!   symmetric/asymmetric uplink/downlink latency, offline/reconnect transitions, and simulated
 //!   browser `localStorage` JSON reload).
 //!
-//! Zero OS sockets, zero wall-clock sleeps, zero `HashMap` iteration order hazards, and zero
-//! `OnceLock` global backend usage.
+//! Zero OS sockets, zero `tower::ServiceExt` bypasses, zero wall-clock sleeps, zero `HashMap`
+//! iteration order hazards, and zero `OnceLock` global backend usage.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -24,12 +25,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use axum::{
-    Router,
-    body::{Body, to_bytes},
-    extract::ConnectInfo,
-    http::{Method, Request, StatusCode, header},
-};
+use canban_app_server::AppServer;
 use canban_types::{
     ChatMessage, HostConnectionState, HostSummary, Snapshot, SyncAction, SyncItemView,
 };
@@ -54,11 +50,13 @@ use nsh_core::{
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
-    sync::{mpsc, oneshot},
+    sync::mpsc,
 };
-use tower::ServiceExt as _;
 
-use crate::world::{SIM_WEB_PORT, SimWorld};
+use crate::{
+    web_sim::http1_roundtrip_duplex,
+    world::{SIM_WEB_PORT, SimHttpRequest, SimWorld, WebHttpWireCall, WebWireLog},
+};
 
 /// Inbound frame or lifecycle event received over a REAL RFC 6455 WebSocket connection to
 /// `canban_web::router`'s `GET /api/events` endpoint running inside `turmoil`.
@@ -68,32 +66,59 @@ pub enum SimWsInbound {
     Closed(Option<u16>),
 }
 
-/// Real RFC 6455 WebSocket client connected over `turmoil::net::TcpStream` to `canban-web`'s
-/// `GET /api/events` handler (`events_ws_handler` -> `handle_events_socket` -> `item_from_push_event`).
+enum SimWebWsOutbound {
+    Text(String),
+    Close,
+}
+
+/// Real RFC 6455 WebSocket client executing on `"web-client"` connected over cross-host
+/// `turmoil::net::TcpStream` to `canban-web`'s `GET /api/events` handler
+/// (`events_ws_handler` -> `handle_events_socket` -> `item_from_push_event`).
 pub struct SimWebWsClient {
     inbound_rx: mpsc::UnboundedReceiver<SimWsInbound>,
-    close_tx: Option<oneshot::Sender<()>>,
+    outbound_tx: mpsc::UnboundedSender<SimWebWsOutbound>,
+    wire_log: WebWireLog,
 }
 
 impl SimWebWsClient {
-    /// Connects to `host_name`'s `canban_web::router` (`GET /api/events`) inside `turmoil`'s
-    /// virtual-clock runtime and deterministically steps `world` until HTTP 101 Switching Protocols
-    /// completes.
+    /// Connects from `"web-client"` to `(host_name, SIM_WEB_PORT)`'s `canban_web::router`
+    /// (`GET /api/events`) inside `turmoil`'s virtual-clock runtime and deterministically steps
+    /// `world` until HTTP 101 Switching Protocols completes.
     pub fn connect(world: &mut SimWorld, host_name: &str, session_token: &str) -> Result<Self> {
-        let rt = world
-            .server_rt_handle(host_name)
-            .with_context(|| format!("SimWebWsClient: server '{host_name}' runtime missing"))?;
+        Self::connect_with_log(world, host_name, session_token, WebWireLog::new())
+    }
+
+    /// Connects from `"web-client"` to `(host_name, SIM_WEB_PORT)`'s `GET /api/events`,
+    /// recording every received WS frame into both `wire_log` and `world.web_wire_log()`.
+    pub fn connect_with_log(
+        world: &mut SimWorld,
+        host_name: &str,
+        session_token: &str,
+        wire_log: WebWireLog,
+    ) -> Result<Self> {
+        let target_host = world.resolve_server_host_name(host_name).to_owned();
         let clock_ms = world.shared_elapsed_ms();
         let token = session_token.to_owned();
+        let world_wire_log = world.web_wire_log().clone();
+        let session_wire_log = wire_log.clone();
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
-        let (ready_tx, mut ready_rx) = oneshot::channel::<Result<()>>();
-        let (close_tx, close_rx) = oneshot::channel::<()>();
+        let (ready_tx, mut ready_rx) = mpsc::unbounded_channel::<Result<()>>();
+        let (outbound_tx, outbound_rx) = mpsc::unbounded_channel::<SimWebWsOutbound>();
 
-        rt.spawn(async move {
-            let connect_res =
-                run_rfc6455_events_client(token, clock_ms, inbound_tx, ready_tx, close_rx).await;
-            let _ = connect_res;
-        });
+        world.web_client_spawn_local(move || async move {
+            let _ = run_rfc6455_events_client(
+                target_host,
+                SIM_WEB_PORT,
+                token,
+                clock_ms,
+                inbound_tx,
+                ready_tx,
+                outbound_rx,
+                session_wire_log,
+                world_wire_log,
+            )
+            .await;
+        })?;
 
         // Deterministically step `turmoil` until the real `events_ws_handler` 101 upgrade completes.
         for _ in 0..400 {
@@ -101,16 +126,17 @@ impl SimWebWsClient {
                 Ok(Ok(())) => {
                     return Ok(Self {
                         inbound_rx,
-                        close_tx: Some(close_tx),
+                        outbound_tx,
+                        wire_log,
                     });
                 }
                 Ok(Err(err)) => return Err(err),
-                Err(oneshot::error::TryRecvError::Closed) => {
+                Err(mpsc::error::TryRecvError::Disconnected) => {
                     bail!(
                         "SimWebWsClient handshake task exited unexpectedly for host '{host_name}'"
                     );
                 }
-                Err(oneshot::error::TryRecvError::Empty) => {
+                Err(mpsc::error::TryRecvError::Empty) => {
                     world.step_once()?;
                 }
             }
@@ -119,66 +145,65 @@ impl SimWebWsClient {
     }
 
     /// Verifies `GET /api/events` rejects unauthenticated (`401`) and bad-origin (`403`) upgrades
-    /// directly through `canban_web::router`'s `events_ws_handler` over `turmoil::net::TcpStream`.
+    /// directly through `canban_web::router`'s `events_ws_handler` over cross-host
+    /// `turmoil::net::TcpStream` from `"web-client"` to `(host_name, SIM_WEB_PORT)`.
     pub fn assert_events_guards(
         world: &mut SimWorld,
         host_name: &str,
         session_token: &str,
     ) -> Result<()> {
-        let rt = world
-            .server_rt_handle(host_name)
-            .with_context(|| format!("SimWebWsClient: server '{host_name}' runtime missing"))?;
+        let target_host = world.resolve_server_host_name(host_name).to_owned();
         let token = session_token.to_owned();
-        let (done_tx, mut done_rx) = oneshot::channel::<Result<()>>();
-        rt.spawn(async move {
-            let res = async {
-                // 1. Missing cookie -> 401 Unauthorized.
-                let status_no_cookie = raw_ws_upgrade_status(
-                    "http://127.0.0.1:4000",
-                    None,
-                )
-                .await?;
-                ensure!(
-                    status_no_cookie == 401,
-                    "GET /api/events without session cookie must return 401, got {status_no_cookie}"
-                );
-                // 2. Cross-origin request -> 403 Forbidden.
-                let status_bad_origin = raw_ws_upgrade_status(
-                    "https://evil.example",
-                    Some(&token),
-                )
-                .await?;
-                ensure!(
-                    status_bad_origin == 403,
-                    "GET /api/events with cross-origin header must return 403, got {status_bad_origin}"
-                );
-                Ok(())
-            }
-            .await;
-            let _ = done_tx.send(res);
-        });
-        for _ in 0..400 {
-            match done_rx.try_recv() {
-                Ok(res) => return res,
-                Err(oneshot::error::TryRecvError::Closed) => {
-                    bail!("assert_events_guards task exited unexpectedly");
-                }
-                Err(oneshot::error::TryRecvError::Empty) => {
-                    world.step_once()?;
-                }
-            }
-        }
-        bail!("assert_events_guards timed out on host '{host_name}'")
+        world.web_client_run_local(15_000, move || async move {
+            let valid_origin = format!("http://{target_host}:{SIM_WEB_PORT}");
+            // 1. Missing cookie -> 401 Unauthorized.
+            let status_no_cookie =
+                raw_ws_upgrade_status(&target_host, SIM_WEB_PORT, &valid_origin, None).await?;
+            ensure!(
+                status_no_cookie == 401,
+                "GET /api/events without session cookie must return 401, got {status_no_cookie}"
+            );
+            // 2. Cross-origin request -> 403 Forbidden.
+            let status_bad_origin = raw_ws_upgrade_status(
+                &target_host,
+                SIM_WEB_PORT,
+                "https://evil.example",
+                Some(&token),
+            )
+            .await?;
+            ensure!(
+                status_bad_origin == 403,
+                "GET /api/events with cross-origin header must return 403, got {status_bad_origin}"
+            );
+            Ok(())
+        })
+    }
+
+    pub fn wire_log(&self) -> &WebWireLog {
+        &self.wire_log
     }
 
     pub fn try_recv(&mut self) -> Option<SimWsInbound> {
         self.inbound_rx.try_recv().ok()
     }
 
+    pub fn send_text(&mut self, text: &str) -> Result<()> {
+        self.outbound_tx
+            .send(SimWebWsOutbound::Text(text.to_owned()))
+            .map_err(|_| anyhow!("SimWebWsClient closed"))
+    }
+
+    pub fn set_presence(&mut self, foreground: bool) -> Result<()> {
+        let payload = json!({
+            "type": "presence",
+            "foreground": foreground,
+        })
+        .to_string();
+        self.send_text(&payload)
+    }
+
     pub fn close(&mut self) {
-        if let Some(tx) = self.close_tx.take() {
-            let _ = tx.send(());
-        }
+        let _ = self.outbound_tx.send(SimWebWsOutbound::Close);
     }
 }
 
@@ -188,13 +213,21 @@ impl Drop for SimWebWsClient {
     }
 }
 
-async fn raw_ws_upgrade_status(origin: &str, token: Option<&str>) -> Result<u16> {
-    let mut stream = turmoil::net::TcpStream::connect(("127.0.0.1", SIM_WEB_PORT))
+async fn raw_ws_upgrade_status(
+    target_host: &str,
+    port: u16,
+    origin: &str,
+    token: Option<&str>,
+) -> Result<u16> {
+    let mut stream = turmoil::net::TcpStream::connect((target_host, port))
         .await
-        .context("connect turmoil TcpStream to SIM_WEB_PORT for guard check")?;
+        .with_context(|| {
+            format!("connect turmoil TcpStream to {target_host}:{port} for guard check")
+        })?;
+    let authority = format!("{target_host}:{port}");
     let mut req = format!(
         "GET /api/events HTTP/1.1\r\n\
-         Host: 127.0.0.1:4000\r\n\
+         Host: {authority}\r\n\
          Origin: {origin}\r\n\
          Upgrade: websocket\r\n\
          Connection: Upgrade\r\n\
@@ -289,27 +322,33 @@ async fn read_rfc6455_frame<R: tokio::io::AsyncRead + Unpin>(
     Ok(Some((fin, opcode, payload)))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_rfc6455_events_client(
+    target_host: String,
+    port: u16,
     token: String,
     clock_ms: Arc<AtomicU64>,
     inbound_tx: mpsc::UnboundedSender<SimWsInbound>,
-    ready_tx: oneshot::Sender<Result<()>>,
-    mut close_rx: oneshot::Receiver<()>,
+    ready_tx: mpsc::UnboundedSender<Result<()>>,
+    mut outbound_rx: mpsc::UnboundedReceiver<SimWebWsOutbound>,
+    session_wire_log: WebWireLog,
+    world_wire_log: WebWireLog,
 ) -> Result<()> {
-    let stream = match turmoil::net::TcpStream::connect(("127.0.0.1", SIM_WEB_PORT)).await {
+    let stream = match turmoil::net::TcpStream::connect((target_host.as_str(), port)).await {
         Ok(s) => s,
         Err(err) => {
-            let _ = ready_tx.send(Err(anyhow!("connect SIM_WEB_PORT failed: {err}")));
+            let _ = ready_tx.send(Err(anyhow!("connect {target_host}:{port} failed: {err}")));
             return Ok(());
         }
     };
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
 
+    let authority = format!("{target_host}:{port}");
     let req = format!(
         "GET /api/events HTTP/1.1\r\n\
-         Host: 127.0.0.1:4000\r\n\
-         Origin: http://127.0.0.1:4000\r\n\
+         Host: {authority}\r\n\
+         Origin: http://{authority}\r\n\
          Cookie: {SESSION_COOKIE_NAME}={token}\r\n\
          Upgrade: websocket\r\n\
          Connection: Upgrade\r\n\
@@ -359,9 +398,16 @@ async fn run_rfc6455_events_client(
     loop {
         tokio::select! {
             biased;
-            _ = &mut close_rx => {
-                let _ = write_masked_ws_frame(&mut write_half, 0x8, &1000u16.to_be_bytes()).await;
-                break;
+            out = outbound_rx.recv() => {
+                match out {
+                    Some(SimWebWsOutbound::Text(text)) => {
+                        let _ = write_masked_ws_frame(&mut write_half, 0x1, text.as_bytes()).await;
+                    }
+                    Some(SimWebWsOutbound::Close) | None => {
+                        let _ = write_masked_ws_frame(&mut write_half, 0x8, &1000u16.to_be_bytes()).await;
+                        break;
+                    }
+                }
             }
             frame_res = read_rfc6455_frame(&mut reader) => {
                 match frame_res {
@@ -369,8 +415,11 @@ async fn run_rfc6455_events_client(
                         0x1 => {
                             if fin {
                                 if let Ok(val) = serde_json::from_slice::<Value>(&payload) {
+                                    let ts = sim_now_ms();
+                                    session_wire_log.record_ws_frame(&target_host, ts, payload.len(), &val);
+                                    world_wire_log.record_ws_frame(&target_host, ts, payload.len(), &val);
                                     let _ = inbound_tx.send(SimWsInbound::Frame {
-                                        received_at_ms: sim_now_ms(),
+                                        received_at_ms: ts,
                                         frame: val,
                                     });
                                 }
@@ -386,8 +435,11 @@ async fn run_rfc6455_events_client(
                                 if fin {
                                     in_text_frag = false;
                                     if let Ok(val) = serde_json::from_slice::<Value>(&frag_buf) {
+                                        let ts = sim_now_ms();
+                                        session_wire_log.record_ws_frame(&target_host, ts, frag_buf.len(), &val);
+                                        world_wire_log.record_ws_frame(&target_host, ts, frag_buf.len(), &val);
                                         let _ = inbound_tx.send(SimWsInbound::Frame {
-                                            received_at_ms: sim_now_ms(),
+                                            received_at_ms: ts,
                                             frame: val,
                                         });
                                     }
@@ -428,7 +480,7 @@ const WEBUI_ACT_CONTROL: &str = "__webui_sim_control";
 struct WebRpcRequest {
     method: &'static str,
     params: Value,
-    response: oneshot::Sender<Result<Value>>,
+    response: mpsc::UnboundedSender<Result<Value>>,
 }
 
 #[derive(Clone, Debug)]
@@ -444,7 +496,16 @@ enum InFlightWebRpc {
         params: Value,
         exec_at_ms: u64,
         downlink_ms: u64,
-        response: oneshot::Sender<Result<Value>>,
+        response: mpsc::UnboundedSender<Result<Value>>,
+        outbox_op_id: Option<String>,
+        is_snapshot_refresh: bool,
+    },
+    InFlightTurmoil {
+        method: &'static str,
+        params: Value,
+        downlink_ms: u64,
+        rx: mpsc::UnboundedReceiver<Result<Value>>,
+        response: Option<mpsc::UnboundedSender<Result<Value>>>,
         outbox_op_id: Option<String>,
         is_snapshot_refresh: bool,
     },
@@ -453,7 +514,7 @@ enum InFlightWebRpc {
         params: Value,
         reply_at_ms: u64,
         result: Result<Value>,
-        response: Option<oneshot::Sender<Result<Value>>>,
+        response: Option<mpsc::UnboundedSender<Result<Value>>>,
         outbox_op_id: Option<String>,
         is_snapshot_refresh: bool,
     },
@@ -968,13 +1029,18 @@ fn WebUiSimApp(props: WebUiSimAppProps) -> impl IntoElement {
     ui.set_rpc_dispatcher(
         canban_types::deterministic_id_gen(props.seed.get_untracked()),
         move |method, params, _project| {
-            let (response, receive) = oneshot::channel();
+            let (response, mut receive) = mpsc::unbounded_channel();
             requests.lock().unwrap().push_back(WebRpcRequest {
                 method,
                 params,
                 response,
             });
-            async move { receive.await? }
+            async move {
+                receive
+                    .recv()
+                    .await
+                    .ok_or_else(|| anyhow!("WebUI RPC channel closed"))?
+            }
         },
     );
     if let Some(rx) = ui.subscribe_backend() {
@@ -1031,7 +1097,8 @@ fn WebUiSimApp(props: WebUiSimAppProps) -> impl IntoElement {
         .child(mobile::screen(ui, state))
 }
 
-/// Mounted Mobile WebUI session (`mobile::screen` + `WebSyncEngine` + real `canban-web` gateway).
+/// Mounted Mobile WebUI session (`mobile::screen` + `WebSyncEngine` + real `canban-web` gateway
+/// over cross-host `turmoil::net::TcpStream` from `"web-client"` to `(host_name, SIM_WEB_PORT)`).
 pub struct WebUiSimSession {
     core: Core<ApproxTextEngine>,
     pub mounted: WebMountedTree,
@@ -1041,7 +1108,8 @@ pub struct WebUiSimSession {
     engine: Arc<Mutex<WebSyncEngine>>,
     offline: Arc<Mutex<bool>>,
     host_name: String,
-    router: Arc<Mutex<Router>>,
+    server_slot: Arc<Mutex<Option<Arc<AppServer>>>>,
+    wire_log: WebWireLog,
     session_id: String,
     session_token: String,
     ws_client: Option<SimWebWsClient>,
@@ -1061,9 +1129,10 @@ pub struct WebUiSimSession {
 }
 
 impl WebUiSimSession {
-    /// Authenticates a real `web_session` on `host_name`, wires real `canban_web::router`
-    /// (`POST /api/rpc` + real `turmoil` TCP `GET /api/events` WebSocket upgrade), and mounts
-    /// real `mobile::screen(ui, state)`.
+    /// Authenticates a real `web_session` on `host_name` (Desktop `web.pair.create` + cross-host
+    /// `turmoil` `POST /api/auth/pair`), verifies real `GET /api/events` & `POST /api/rpc` guards
+    /// over cross-host `turmoil` TCP from `"web-client"` to `(host_name, SIM_WEB_PORT)`, and
+    /// mounts real `mobile::screen(ui, state)`.
     pub fn new(
         world: &mut SimWorld,
         host_name: &str,
@@ -1071,85 +1140,77 @@ impl WebUiSimSession {
         wan_uplink_ms: u64,
         wan_downlink_ms: u64,
     ) -> Result<Self> {
-        let server = world
-            .server(host_name)
-            .with_context(|| format!("WebUiSimSession: server '{host_name}' missing"))?
-            .clone();
-        let now_ms = world.now_ms();
-
-        // Pair a real authenticated WebUI session on the target AppServer.
-        let pair_res = server.call("web.pair.create", json!({ "ttl_secs": 300 }))?;
-        let code = pair_res["code"]
-            .as_str()
-            .context("web.pair.create missing code")?;
-        let exch_res = server.call(
-            "web.pair.exchange",
-            json!({ "code": code, "device_label": format!("SimWebUI-{seed}") }),
-        )?;
-        let session_id = exch_res["session"]["id"]
-            .as_str()
-            .context("web.pair.exchange missing session.id")?
-            .to_owned();
-        let session_token = exch_res["token"]
-            .as_str()
-            .context("web.pair.exchange missing token")?
-            .to_owned();
-
-        // Verify real `GET /api/events` auth (401) and origin (403) guards over turmoil TCP!
-        SimWebWsClient::assert_events_guards(world, host_name, &session_token)?;
-
-        // Connect a REAL RFC 6455 WebSocket to `canban_web::router`'s `GET /api/events`
-        // running inside `turmoil`'s virtual-clock runtime!
-        let ws_client = SimWebWsClient::connect(world, host_name, &session_token)?;
-
-        let router = Arc::new(Mutex::new(canban_web::router(
-            GatewayBackend::InProcess(server.clone()),
-            None,
-        )));
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()?;
-
-        // Verify unauthenticated `POST /api/rpc` is rejected with 401 Unauthorized by `canban-web`.
-        let unauth_rpc_status = {
-            let r = router.lock().unwrap().clone();
-            runtime.block_on(async move {
-                let mut req = Request::builder()
-                    .method(Method::POST)
-                    .uri("/api/rpc")
-                    .header(header::HOST, "127.0.0.1:4000")
-                    .header(header::ORIGIN, "http://127.0.0.1:4000")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        b"{\"method\":\"app.state\",\"params\":{}}".to_vec(),
-                    ))
-                    .unwrap();
-                req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
-                    IpAddr::V4(Ipv4Addr::LOCALHOST),
-                    44444,
-                )));
-                r.oneshot(req).await.unwrap().status()
-            })
-        };
+        let target_host = world.resolve_server_host_name(host_name).to_owned();
+        let server_slot = world
+            .servers
+            .get(&target_host)
+            .map(|s| Arc::clone(&s.server_slot))
+            .with_context(|| format!("WebUiSimSession: server '{host_name}' missing"))?;
         ensure!(
-            unauth_rpc_status == StatusCode::UNAUTHORIZED,
-            "canban-web POST /api/rpc without cookie must return 401, got {unauth_rpc_status}"
+            server_slot.lock().unwrap().is_some(),
+            "WebUiSimSession: server '{host_name}' is not running"
         );
 
-        // Fetch initial mobile snapshot through real `POST /api/rpc`.
-        let (init_state, _) = Self::call_gateway_rpc_raw(
-            &runtime,
-            &router.lock().unwrap(),
+        let wire_log = WebWireLog::new();
+
+        // Pair a real authenticated WebUI session via Desktop `web.pair.create` + cross-host
+        // `turmoil::net::TcpStream` `POST /api/auth/pair` from `"web-client"` to `(target_host, SIM_WEB_PORT)`.
+        let (session_id, session_token) =
+            world.web_pair_via_desktop(&target_host, &format!("SimWebUI-{seed}"))?;
+
+        // Verify real `GET /api/events` auth (401) and origin (403) guards over cross-host turmoil TCP!
+        SimWebWsClient::assert_events_guards(world, &target_host, &session_token)?;
+
+        // Connect a REAL RFC 6455 WebSocket from `"web-client"` to `(target_host, SIM_WEB_PORT)`!
+        let ws_client = SimWebWsClient::connect_with_log(
+            world,
+            &target_host,
+            &session_token,
+            wire_log.clone(),
+        )?;
+
+        // Verify unauthenticated `POST /api/rpc` is rejected with 401 Unauthorized over cross-host turmoil TCP.
+        let authority = format!("{target_host}:{SIM_WEB_PORT}");
+        let unauth_req =
+            SimHttpRequest::post_json("/api/rpc", &json!({ "method": "app.state", "params": {} }))?
+                .with_header("Host", &authority)
+                .with_header("Origin", format!("http://{authority}"));
+        let unauth_resp = world.web_http_request(&target_host, unauth_req)?;
+        ensure!(
+            unauth_resp.status == 401,
+            "canban-web POST /api/rpc without cookie must return 401, got {}",
+            unauth_resp.status
+        );
+
+        // Fetch initial mobile snapshot through real cross-host `turmoil` `POST /api/rpc`.
+        let (init_state, init_raw_bytes) = world.web_rpc_raw(
+            &target_host,
             &session_token,
             "app.state",
             json!({ "view": "mobile" }),
         )?;
+        let now_ms = world.now_ms();
+        wire_log.record_http_call(WebHttpWireCall {
+            host: target_host.clone(),
+            at_ms: now_ms,
+            http_method: "POST".to_owned(),
+            path: "/api/rpc".to_owned(),
+            rpc_method: Some("app.state".to_owned()),
+            status: 200,
+            req_bytes: 0,
+            resp_bytes: init_raw_bytes,
+            response_json: Some(init_state.clone()),
+        });
         let initial_snap: Snapshot = serde_json::from_value(init_state["snapshot"].clone())
             .context("deserialize initial WebUI mobile snapshot")?;
         let initial_hash = init_state["state_hash"]
             .as_str()
             .or(initial_snap.state_hash.as_deref())
             .map(str::to_owned);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
 
         let mut eng = WebSyncEngine::new();
         eng.reset_for_session(Some(session_id.clone()));
@@ -1170,7 +1231,7 @@ impl WebUiSimSession {
             world_now_ms.clone(),
             offline.clone(),
             "local".to_owned(),
-            host_name.to_owned(),
+            target_host.clone(),
         ));
 
         let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
@@ -1207,8 +1268,9 @@ impl WebUiSimSession {
             driver,
             engine,
             offline,
-            host_name: host_name.to_owned(),
-            router,
+            host_name: target_host,
+            server_slot,
+            wire_log,
             session_id,
             session_token,
             ws_client: Some(ws_client),
@@ -1228,29 +1290,8 @@ impl WebUiSimSession {
         })
     }
 
-    fn call_gateway_rpc(
-        runtime: &tokio::runtime::Runtime,
-        router: &Router,
-        session_token: &str,
-        method: &str,
-        params: Value,
-    ) -> Result<Value> {
-        Self::call_gateway_rpc_raw(runtime, router, session_token, method, params).map(|(v, _)| v)
-    }
-
-    fn call_gateway_rpc_raw(
-        runtime: &tokio::runtime::Runtime,
-        router: &Router,
-        session_token: &str,
-        method: &str,
-        params: Value,
-    ) -> Result<(Value, usize)> {
-        runtime.block_on(call_gateway_rpc_async(
-            router,
-            session_token,
-            method,
-            params,
-        ))
+    pub fn wire_log(&self) -> &WebWireLog {
+        &self.wire_log
     }
 
     pub fn engine(&self) -> &Arc<Mutex<WebSyncEngine>> {
@@ -1285,29 +1326,27 @@ impl WebUiSimSession {
             // Drop any in-flight WAN WS frames while disconnected.
             self.pending_ws.clear();
         } else {
-            // Open a brand-new real WS `/api/events` connection over turmoil TCP!
-            self.ws_client = Some(SimWebWsClient::connect(
+            // Open a brand-new real WS `/api/events` connection from `"web-client"` over turmoil TCP!
+            self.ws_client = Some(SimWebWsClient::connect_with_log(
                 world,
                 &self.host_name,
                 &self.session_token,
+                self.wire_log.clone(),
             )?);
         }
         self.push_projected_snapshot_to_ui(now_ms)
     }
 
-    /// Rebinds `router` and reconnects the real WS `/api/events` stream after `world.bounce_server`.
+    /// Reconnects the real cross-host WS `/api/events` stream and clears pooled HTTP sockets
+    /// after `world.bounce_server`.
     pub fn rebind_after_server_restart(&mut self, world: &mut SimWorld) -> Result<()> {
         let now_ms = world.now_ms();
-        let server = world
-            .server(&self.host_name)
-            .with_context(|| {
-                format!(
-                    "WebUiSimSession: server '{}' missing after restart",
-                    self.host_name
-                )
-            })?
-            .clone();
-        *self.router.lock().unwrap() = canban_web::router(GatewayBackend::InProcess(server), None);
+        ensure!(
+            world.server(&self.host_name).is_some(),
+            "WebUiSimSession: server '{}' missing after restart",
+            self.host_name
+        );
+        world.web_http_pool().clear_host(&self.host_name);
         if let Some(mut ws) = self.ws_client.take() {
             ws.close();
         }
@@ -1317,10 +1356,11 @@ impl WebUiSimSession {
             eng.on_ws_disconnect(now_ms);
             let _ = eng.on_ws_open_plan(true, now_ms);
         }
-        self.ws_client = Some(SimWebWsClient::connect(
+        self.ws_client = Some(SimWebWsClient::connect_with_log(
             world,
             &self.host_name,
             &self.session_token,
+            self.wire_log.clone(),
         )?);
         Ok(())
     }
@@ -1369,15 +1409,129 @@ impl WebUiSimSession {
         })
     }
 
-    pub fn refresh_server_snapshot(&mut self, now_ms: u64) -> Result<()> {
-        let router = self.router.lock().unwrap().clone();
-        let (state, _) = Self::call_gateway_rpc_raw(
-            &self.runtime,
-            &router,
+    fn call_duplex_compat_rpc(
+        &self,
+        now_ms: u64,
+        method: &str,
+        params: Value,
+    ) -> Result<(Value, usize)> {
+        let server =
+            self.server_slot.lock().unwrap().clone().with_context(|| {
+                format!("WebUiSimSession: server '{}' not running", self.host_name)
+            })?;
+        let router = canban_web::router(GatewayBackend::InProcess(server), None);
+        let authority = format!("{}:{SIM_WEB_PORT}", self.host_name);
+        let req = SimHttpRequest::post_json(
+            "/api/rpc",
+            &json!({
+                "method": method,
+                "params": params,
+            }),
+        )?
+        .with_header("Host", &authority)
+        .with_header("Origin", format!("http://{authority}"))
+        .with_cookie_token(&self.session_token);
+        let req_bytes = req.body.len();
+        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 250)), 44444);
+        let resp = self
+            .runtime
+            .block_on(http1_roundtrip_duplex(router, peer, &authority, &req))?;
+        let raw_len = resp.body.len();
+        let parsed: Value = serde_json::from_slice(&resp.body).with_context(|| {
+            format!(
+                "decode /api/rpc response for {method} (status={})",
+                resp.status
+            )
+        })?;
+        self.wire_log.record_http_call(WebHttpWireCall {
+            host: self.host_name.clone(),
+            at_ms: now_ms,
+            http_method: "POST".to_owned(),
+            path: "/api/rpc".to_owned(),
+            rpc_method: Some(method.to_owned()),
+            status: resp.status,
+            req_bytes,
+            resp_bytes: raw_len,
+            response_json: Some(parsed.clone()),
+        });
+        if !(200..300).contains(&resp.status) {
+            let msg = parsed
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("gateway error");
+            bail!("HTTP {} {msg}", resp.status);
+        }
+        if let Some(err) = parsed.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("rpc error");
+            bail!("{msg}");
+        }
+        Ok((
+            parsed.get("result").cloned().unwrap_or(Value::Null),
+            raw_len,
+        ))
+    }
+
+    /// Executes `POST /api/rpc app.state` over real cross-host `turmoil::net::TcpStream`
+    /// from `"web-client"` to `(self.host_name, SIM_WEB_PORT)`.
+    pub fn refresh_server_snapshot_world(&mut self, world: &mut SimWorld) -> Result<()> {
+        let (state, raw_len) = world.web_rpc_raw(
+            &self.host_name,
             &self.session_token,
             "app.state",
             json!({ "view": "mobile" }),
         )?;
+        let now_ms = world.now_ms();
+        self.wire_log.record_http_call(WebHttpWireCall {
+            host: self.host_name.clone(),
+            at_ms: now_ms,
+            http_method: "POST".to_owned(),
+            path: "/api/rpc".to_owned(),
+            rpc_method: Some("app.state".to_owned()),
+            status: 200,
+            req_bytes: 0,
+            resp_bytes: raw_len,
+            response_json: Some(state.clone()),
+        });
+        self.apply_refreshed_snapshot(state, now_ms)
+    }
+
+    /// Executes `POST /api/rpc app.state` with `if_none_match` over real cross-host
+    /// `turmoil::net::TcpStream` from `"web-client"` to `(self.host_name, SIM_WEB_PORT)`.
+    pub fn refresh_server_snapshot_if_changed_world(
+        &mut self,
+        world: &mut SimWorld,
+    ) -> Result<(bool, usize)> {
+        let etag = self
+            .driver
+            .backend
+            .as_ref()
+            .and_then(|b| b.last_state_hash());
+        let mut params = json!({ "view": "mobile" });
+        if let Some(h) = etag {
+            params["if_none_match"] = json!(h);
+        }
+        let (val, raw_len) =
+            world.web_rpc_raw(&self.host_name, &self.session_token, "app.state", params)?;
+        let now_ms = world.now_ms();
+        self.wire_log.record_http_call(WebHttpWireCall {
+            host: self.host_name.clone(),
+            at_ms: now_ms,
+            http_method: "POST".to_owned(),
+            path: "/api/rpc".to_owned(),
+            rpc_method: Some("app.state".to_owned()),
+            status: 200,
+            req_bytes: 0,
+            resp_bytes: raw_len,
+            response_json: Some(val.clone()),
+        });
+        self.apply_if_changed_snapshot(val, now_ms)
+    }
+
+    fn apply_refreshed_snapshot(&mut self, state: Value, now_ms: u64) -> Result<()> {
         self.http_app_state_calls.fetch_add(1, Ordering::SeqCst);
         let snap: Snapshot = serde_json::from_value(state["snapshot"].clone())?;
         if let Some(backend) = self.driver.backend.as_ref() {
@@ -1392,26 +1546,7 @@ impl WebUiSimSession {
         self.push_projected_snapshot_to_ui(now_ms)
     }
 
-    /// Executes `POST /api/rpc app.state` with `view: "mobile"` and `if_none_match` against real
-    /// `canban_web::router`, returning `(unchanged, raw_result_bytes)`.
-    pub fn refresh_server_snapshot_if_changed(&mut self, now_ms: u64) -> Result<(bool, usize)> {
-        let router = self.router.lock().unwrap().clone();
-        let etag = self
-            .driver
-            .backend
-            .as_ref()
-            .and_then(|b| b.last_state_hash());
-        let mut params = json!({ "view": "mobile" });
-        if let Some(h) = etag {
-            params["if_none_match"] = json!(h);
-        }
-        let (val, _) = Self::call_gateway_rpc_raw(
-            &self.runtime,
-            &router,
-            &self.session_token,
-            "app.state",
-            params,
-        )?;
+    fn apply_if_changed_snapshot(&mut self, val: Value, now_ms: u64) -> Result<(bool, usize)> {
         self.http_app_state_calls.fetch_add(1, Ordering::SeqCst);
         let result_bytes = serde_json::to_vec(&val)?.len();
         if val["unchanged"].as_bool() == Some(true) {
@@ -1435,6 +1570,28 @@ impl WebUiSimSession {
         self.engine.lock().unwrap().update_server_snapshot(snap);
         self.push_projected_snapshot_to_ui(now_ms)?;
         Ok((false, result_bytes))
+    }
+
+    pub fn refresh_server_snapshot(&mut self, now_ms: u64) -> Result<()> {
+        let (state, _) =
+            self.call_duplex_compat_rpc(now_ms, "app.state", json!({ "view": "mobile" }))?;
+        self.apply_refreshed_snapshot(state, now_ms)
+    }
+
+    /// Executes `POST /api/rpc app.state` with `view: "mobile"` and `if_none_match` against real
+    /// `canban_web::router`, returning `(unchanged, raw_result_bytes)`.
+    pub fn refresh_server_snapshot_if_changed(&mut self, now_ms: u64) -> Result<(bool, usize)> {
+        let etag = self
+            .driver
+            .backend
+            .as_ref()
+            .and_then(|b| b.last_state_hash());
+        let mut params = json!({ "view": "mobile" });
+        if let Some(h) = etag {
+            params["if_none_match"] = json!(h);
+        }
+        let (val, _) = self.call_duplex_compat_rpc(now_ms, "app.state", params)?;
+        self.apply_if_changed_snapshot(val, now_ms)
     }
 
     pub fn pump(&mut self) -> Result<()> {
@@ -1627,7 +1784,7 @@ impl WebUiSimSession {
         }
         let next: Option<PendingReplay> = self.engine.lock().unwrap().next_ready_replay(now_ms);
         if let Some(replay) = next {
-            let (dummy_tx, _dummy_rx) = oneshot::channel();
+            let (dummy_tx, _dummy_rx) = mpsc::unbounded_channel();
             self.in_flight.push(InFlightWebRpc::WaitingUplink {
                 method: replay.method,
                 params: replay.params,
@@ -1650,6 +1807,10 @@ impl WebUiSimSession {
                 is_snapshot_refresh,
                 ..
             }
+            | InFlightWebRpc::InFlightTurmoil {
+                is_snapshot_refresh,
+                ..
+            }
             | InFlightWebRpc::WaitingDownlink {
                 is_snapshot_refresh,
                 ..
@@ -1667,7 +1828,7 @@ impl WebUiSimSession {
         if let Some(h) = etag {
             params["if_none_match"] = json!(h);
         }
-        let (dummy_tx, _dummy_rx) = oneshot::channel();
+        let (dummy_tx, _dummy_rx) = mpsc::unbounded_channel();
         self.in_flight.push(InFlightWebRpc::WaitingUplink {
             method: "app.state",
             params,
@@ -1790,8 +1951,9 @@ impl WebUiSimSession {
         self.pump_outbox_replay(now_before);
         self.pump_snapshot_refresh(now_before);
 
-        // Execute any HTTP `/api/rpc` calls whose uplink flight time elapsed BEFORE stepping world,
-        // so server ACP tasks start within the current virtual step!
+        // Dispatch ready HTTP `/api/rpc` calls over real cross-host `turmoil::net::TcpStream`
+        // from `"web-client"` to `(self.host_name, SIM_WEB_PORT)` BEFORE stepping world, so
+        // warm keep-alive requests arrive on the server in the very next virtual tick!
         let mut next_flight = Vec::with_capacity(self.in_flight.len());
         let mut completed_outbox_or_ui = Vec::new();
         for item in self.in_flight.drain(..) {
@@ -1806,19 +1968,80 @@ impl WebUiSimSession {
                     is_snapshot_refresh,
                 } => {
                     if exec_at_ms <= now_before {
-                        let router = self.router.lock().unwrap().clone();
-                        let res = Self::call_gateway_rpc(
-                            &self.runtime,
-                            &router,
-                            &self.session_token,
-                            method,
-                            params.clone(),
-                        );
-                        next_flight.push(InFlightWebRpc::WaitingDownlink {
+                        let pool = world.web_http_pool();
+                        let target_host = self.host_name.clone();
+                        let session_token = self.session_token.clone();
+                        let params_for_wire = params.clone();
+                        let session_wire_log = self.wire_log.clone();
+                        let world_wire_log = world.web_wire_log().clone();
+                        let clock_ms = world.shared_elapsed_ms();
+                        let (res_tx, res_rx) = mpsc::unbounded_channel::<Result<Value>>();
+                        world.web_client_spawn_local(move || async move {
+                            let res = async {
+                                let authority = format!("{target_host}:{SIM_WEB_PORT}");
+                                let req = SimHttpRequest::post_json(
+                                    "/api/rpc",
+                                    &json!({
+                                        "method": method,
+                                        "params": params_for_wire,
+                                    }),
+                                )?
+                                .with_header("Host", &authority)
+                                .with_header("Origin", format!("http://{authority}"))
+                                .with_cookie_token(&session_token);
+                                let req_bytes = req.body.len();
+                                let resp = pool.roundtrip(&target_host, SIM_WEB_PORT, &req).await?;
+                                let raw_len = resp.body.len();
+                                let parsed: Value = serde_json::from_slice(&resp.body)
+                                    .with_context(|| {
+                                        format!(
+                                            "decode /api/rpc response for {method} (status={})",
+                                            resp.status
+                                        )
+                                    })?;
+                                let elapsed_ms = turmoil::sim_elapsed()
+                                    .map(|d| d.as_millis() as u64)
+                                    .unwrap_or_else(|| clock_ms.load(Ordering::SeqCst));
+                                let at_ms =
+                                    crate::clock::SIM_EPOCH_BASE_MS.saturating_add(elapsed_ms);
+                                let log_entry = WebHttpWireCall {
+                                    host: target_host.clone(),
+                                    at_ms,
+                                    http_method: "POST".to_owned(),
+                                    path: "/api/rpc".to_owned(),
+                                    rpc_method: Some(method.to_owned()),
+                                    status: resp.status,
+                                    req_bytes,
+                                    resp_bytes: raw_len,
+                                    response_json: Some(parsed.clone()),
+                                };
+                                session_wire_log.record_http_call(log_entry.clone());
+                                world_wire_log.record_http_call(log_entry);
+                                if !(200..300).contains(&resp.status) {
+                                    let msg = parsed
+                                        .get("error")
+                                        .and_then(|e| e.get("message"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("gateway error");
+                                    bail!("HTTP {} {msg}", resp.status);
+                                }
+                                if let Some(err) = parsed.get("error") {
+                                    let msg = err
+                                        .get("message")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("rpc error");
+                                    bail!("{msg}");
+                                }
+                                Ok(parsed.get("result").cloned().unwrap_or(Value::Null))
+                            }
+                            .await;
+                            let _ = res_tx.send(res);
+                        })?;
+                        next_flight.push(InFlightWebRpc::InFlightTurmoil {
                             method,
                             params,
-                            reply_at_ms: now_before.saturating_add(downlink_ms),
-                            result: res,
+                            downlink_ms,
+                            rx: res_rx,
                             response: Some(response),
                             outbox_op_id,
                             is_snapshot_refresh,
@@ -1835,6 +2058,59 @@ impl WebUiSimSession {
                         });
                     }
                 }
+                InFlightWebRpc::InFlightTurmoil {
+                    method,
+                    params,
+                    downlink_ms,
+                    mut rx,
+                    response,
+                    outbox_op_id,
+                    is_snapshot_refresh,
+                } => match rx.try_recv() {
+                    Ok(res) => {
+                        if downlink_ms == 0 {
+                            completed_outbox_or_ui.push((
+                                method,
+                                params,
+                                res,
+                                response,
+                                outbox_op_id,
+                                is_snapshot_refresh,
+                            ));
+                        } else {
+                            next_flight.push(InFlightWebRpc::WaitingDownlink {
+                                method,
+                                params,
+                                reply_at_ms: now_before.saturating_add(downlink_ms),
+                                result: res,
+                                response,
+                                outbox_op_id,
+                                is_snapshot_refresh,
+                            });
+                        }
+                    }
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        completed_outbox_or_ui.push((
+                            method,
+                            params,
+                            Err(anyhow!("turmoil WebUI HTTP task closed unexpectedly")),
+                            response,
+                            outbox_op_id,
+                            is_snapshot_refresh,
+                        ));
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => {
+                        next_flight.push(InFlightWebRpc::InFlightTurmoil {
+                            method,
+                            params,
+                            downlink_ms,
+                            rx,
+                            response,
+                            outbox_op_id,
+                            is_snapshot_refresh,
+                        });
+                    }
+                },
                 InFlightWebRpc::WaitingDownlink {
                     method,
                     params,
@@ -1980,57 +2256,6 @@ impl WebUiSimSession {
             || !self.driver.requests.lock().unwrap().is_empty()
             || self.engine.lock().unwrap().pending_count() > 0
     }
-}
-
-async fn call_gateway_rpc_async(
-    router: &Router,
-    session_token: &str,
-    method: &str,
-    params: Value,
-) -> Result<(Value, usize)> {
-    let body = serde_json::to_vec(&json!({
-        "method": method,
-        "params": params,
-    }))?;
-    let cookie = format!("{SESSION_COOKIE_NAME}={session_token}");
-    let mut req = Request::builder()
-        .method(Method::POST)
-        .uri("/api/rpc")
-        .header(header::HOST, "127.0.0.1:4000")
-        .header(header::ORIGIN, "http://127.0.0.1:4000")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::COOKIE, cookie)
-        .body(Body::from(body))
-        .unwrap();
-    req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        44444,
-    )));
-    let resp = router.clone().oneshot(req).await.unwrap();
-    let status = resp.status();
-    let bytes = to_bytes(resp.into_body(), 16 * 1024 * 1024).await?;
-    let raw_len = bytes.len();
-    let parsed: Value = serde_json::from_slice(&bytes)
-        .with_context(|| format!("decode /api/rpc response for {method} (status={status})"))?;
-    if !status.is_success() {
-        let msg = parsed
-            .get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(Value::as_str)
-            .unwrap_or("gateway error");
-        bail!("HTTP {} {msg}", status.as_u16());
-    }
-    if let Some(err) = parsed.get("error") {
-        let msg = err
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("rpc error");
-        bail!("{msg}");
-    }
-    Ok((
-        parsed.get("result").cloned().unwrap_or(Value::Null),
-        raw_len,
-    ))
 }
 
 /// Extracts concatenated plain text from a `ChatMessage`.

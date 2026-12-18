@@ -1373,6 +1373,10 @@ impl AppServer {
         });
         Ok(status)
     }
+    pub fn inline_workers(&self) -> bool {
+        self.inline_workers
+    }
+
     pub(crate) async fn run_work<F, T>(&self, f: F) -> Result<T>
     where
         F: FnOnce() -> T + Send + 'static,

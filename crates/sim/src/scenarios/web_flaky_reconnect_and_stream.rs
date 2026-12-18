@@ -50,7 +50,6 @@ use canban_ui::{
     },
     web_sync::{ReplayOutcome, WebSyncEngine},
 };
-use canban_web::GatewayBackend;
 use serde_json::{Value, json};
 
 use crate::{
@@ -60,7 +59,7 @@ use crate::{
     web_sim::{SimHttpFault, SimWebHost, SimWebStorage},
     webui_sim::{SimWebWsClient, SimWsInbound},
     wire_telemetry::WireChannel,
-    world::{SimWorldConfig, run_with_world},
+    world::{SIM_WEB_PORT, SimHttpRequest, SimWorldConfig, WEB_CLIENT_HOST, run_with_world},
 };
 
 fn build_50_chunk_streaming_updates(seed: u64) -> Vec<Value> {
@@ -311,29 +310,11 @@ pub fn run(seed: u64) -> Result<u64> {
         // Test 1: Incremental `chat.delta` O(N) vs Full-Message O(N^2) +
         //         Zero `StateChanged` Storm + Real `WebSyncEngine` Ingestion
         // =====================================================================
-        // Pair a real authenticated WebUI session on `local-server` and connect a REAL RFC 6455
-        // WebSocket to `canban_web::router`'s `GET /api/events` running inside `turmoil`!
-        let pair_res = world.server_call(
-            "local-server",
-            "web.pair.create",
-            json!({ "ttl_secs": 300 }),
-        )?;
-        let pair_code = pair_res["code"]
-            .as_str()
-            .context("web.pair.create missing code")?;
-        let exch_res = world.server_call(
-            "local-server",
-            "web.pair.exchange",
-            json!({ "code": pair_code, "device_label": format!("FlakyWeb-{seed}") }),
-        )?;
-        let session_id = exch_res["session"]["id"]
-            .as_str()
-            .context("web.pair.exchange missing session.id")?
-            .to_owned();
-        let session_token = exch_res["token"]
-            .as_str()
-            .context("web.pair.exchange missing token")?
-            .to_owned();
+        // Pair a real authenticated WebUI session on `local-server` (Desktop `web.pair.create` +
+        // cross-host `turmoil` `POST /api/auth/pair`) and connect a REAL RFC 6455 WebSocket from
+        // `"web-client"` to `("local-server", SIM_WEB_PORT)`!
+        let (session_id, session_token) =
+            world.web_pair_via_desktop("local-server", &format!("FlakyWeb-{seed}"))?;
         SimWebWsClient::assert_events_guards(world, "local-server", &session_token)?;
         let mut real_ws = SimWebWsClient::connect(world, "local-server", &session_token)?;
 
@@ -343,8 +324,9 @@ pub fn run(seed: u64) -> Result<u64> {
         // Seed `WebSyncEngine.reads` with the initially open thread before streaming begins.
         let pre_open_params =
             json!({ "thread_id": MAIN_THREAD_ID, "limit": MAX_MESSAGES_PER_THREAD });
-        let pre_open_resp = world.server_call(
+        let pre_open_resp = world.web_rpc(
             "local-server",
+            &session_token,
             "chat.messages.list",
             pre_open_params.clone(),
         )?;
@@ -374,8 +356,9 @@ pub fn run(seed: u64) -> Result<u64> {
                 ..SimAcpScriptedTurn::default()
             });
 
-        let send_resp = world.server_call(
+        let send_resp = world.web_rpc(
             "local-server",
+            &session_token,
             "chat.send",
             json!({
                 "thread_id": MAIN_THREAD_ID,
@@ -504,8 +487,9 @@ pub fn run(seed: u64) -> Result<u64> {
             .find(|m| m.id == assistant_msg_id)
             .context("WebSyncEngine ReadCache missing streamed assistant message")?;
 
-        let list_resp = world.server_call(
+        let list_resp = world.web_rpc(
             "local-server",
+            &session_token,
             "chat.messages.list",
             json!({ "thread_id": MAIN_THREAD_ID, "limit": 50 }),
         )?;
@@ -554,7 +538,12 @@ pub fn run(seed: u64) -> Result<u64> {
         //         `WebSyncEngine` (`ReconnectCoalescer` + gap detection + `if_none_match`)
         // =====================================================================
         let init_req = json!({ "view": "mobile" });
-        let init_resp = world.server_call("local-server", "app.state", init_req.clone())?;
+        let init_resp = world.web_rpc(
+            "local-server",
+            &session_token,
+            "app.state",
+            init_req.clone(),
+        )?;
         let _ = world.record_wire_rpc(WireChannel::WebMobile, "app.state", &init_req, &init_resp);
         let state_hash = init_resp["state_hash"]
             .as_str()
@@ -606,7 +595,8 @@ pub fn run(seed: u64) -> Result<u64> {
             if should_resync {
                 resync_count += 1;
                 let inm_req = json!({ "view": "mobile", "if_none_match": state_hash });
-                let inm_resp = world.server_call("local-server", "app.state", inm_req.clone())?;
+                let inm_resp =
+                    world.web_rpc("local-server", &session_token, "app.state", inm_req.clone())?;
                 let sample =
                     world.record_wire_rpc(WireChannel::WebMobile, "app.state", &inm_req, &inm_resp);
                 ensure!(
@@ -648,7 +638,8 @@ pub fn run(seed: u64) -> Result<u64> {
         if should_resync_outage {
             resync_count += 1;
             let inm_req = json!({ "view": "mobile", "if_none_match": state_hash });
-            let inm_resp = world.server_call("local-server", "app.state", inm_req.clone())?;
+            let inm_resp =
+                world.web_rpc("local-server", &session_token, "app.state", inm_req.clone())?;
             let sample =
                 world.record_wire_rpc(WireChannel::WebMobile, "app.state", &inm_req, &inm_resp);
             ensure!(
@@ -707,22 +698,74 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         world.hit("web_flaky.reconnect_coalesced_verified");
 
+        // Verify REAL cross-host `turmoil` link latency & partition faults between `"web-client"`
+        // and `"local-server"` (proving WebUI HTTP `/api/rpc` never bypasses Turmoil networking!).
+        {
+            world.set_link_latency(WEB_CLIENT_HOST, "local-server", Duration::from_millis(80));
+            let t_before_lat = world.now_ms();
+            let lat_resp = world.web_rpc(
+                "local-server",
+                &session_token,
+                "app.state",
+                json!({ "view": "mobile", "if_none_match": state_hash }),
+            )?;
+            let rtt_ms = world.now_ms().saturating_sub(t_before_lat);
+            ensure!(
+                lat_resp["unchanged"].as_bool() == Some(true) && rtt_ms >= 140,
+                "expected real turmoil 80ms one-way link latency (~160ms RTT) on POST /api/rpc, got rtt={rtt_ms}ms resp={lat_resp}"
+            );
+            world.set_link_latency(WEB_CLIENT_HOST, "local-server", Duration::from_millis(10));
+
+            world.partition(WEB_CLIENT_HOST, "local-server");
+            let authority = format!("local-server:{SIM_WEB_PORT}");
+            let part_req = SimHttpRequest::post_json(
+                "/api/rpc",
+                &json!({ "method": "app.state", "params": { "view": "mobile" } }),
+            )?
+            .with_header("Host", &authority)
+            .with_header("Origin", format!("http://{authority}"))
+            .with_cookie_token(&session_token)
+            .with_timeout_ms(400);
+            let part_res = world.web_http_request("local-server", part_req);
+            ensure!(
+                part_res.is_err(),
+                "POST /api/rpc MUST fail while turmoil link web-client <-> local-server is partitioned, got {part_res:?}"
+            );
+            world.repair(WEB_CLIENT_HOST, "local-server");
+            world.web_http_pool().clear_host("local-server");
+            let recovered_inm = world.web_rpc(
+                "local-server",
+                &session_token,
+                "app.state",
+                json!({ "view": "mobile", "if_none_match": state_hash }),
+            )?;
+            ensure!(
+                recovered_inm["unchanged"].as_bool() == Some(true),
+                "expected POST /api/rpc recovery immediately after turmoil link repair: {recovered_inm}"
+            );
+            // Reconnect real WS cleanly after the partition so subsequent streaming checks have a live socket.
+            real_ws.close();
+            real_ws = SimWebWsClient::connect(world, "local-server", &session_token)?;
+            world.hit("web_flaky.turmoil_partition_and_latency_verified");
+        }
+
         // =====================================================================
         // Test 3: Unified `WebSyncEngine` Offline `canban_sync::Outbox`
         //         (`chat.send`/`steer`/`cancel`/`mark_read`/`thread.create`,
         //          `card.move`, `action.resolve`, JSON reload, `sync_items`/
         //          `sync_action`, exponential backoff, & dropped-ACK idempotency)
         // =====================================================================
-        // Create a card + pending action on the server so offline `card.move` and `action.resolve`
-        // replay cleanly against real authoritative server state on reconnect.
-        let card_created = world.server_call(
-            "local-server",
+        // Create a card on the server via Desktop client so offline `card.move` replays cleanly
+        // against real authoritative server state on reconnect.
+        let card_created = world.client_call(
             "card.create",
             json!({
+                "host_id": "local",
                 "project_id": GLOBAL_PROJECT_ID,
                 "title": format!("WebSync Offline Card {seed}"),
                 "body": "Initial body",
             }),
+            None,
         )?;
         let test_card_id = card_created["id"]
             .as_str()
@@ -730,11 +773,14 @@ pub fn run(seed: u64) -> Result<u64> {
             .to_owned();
         let test_card_rev = card_created["revision"].as_u64().unwrap_or(1);
 
-        // Seed an open PendingAction via `bot.update(permission_mode="ask")` + MCP dispatch.
-        let snap_for_outbox = world
-            .server("local-server")
-            .context("local-server")?
-            .snapshot()?;
+        let snap_for_outbox_resp = world.web_rpc(
+            "local-server",
+            &session_token,
+            "app.state",
+            json!({ "view": "mobile" }),
+        )?;
+        let snap_for_outbox: canban_types::Snapshot =
+            serde_json::from_value(snap_for_outbox_resp["snapshot"].clone())?;
         engine.update_server_snapshot(snap_for_outbox.clone());
 
         let enqueue_now = world.now_ms();
@@ -1024,7 +1070,12 @@ pub fn run(seed: u64) -> Result<u64> {
                 saw_suppressed_steer_replay = true;
             }
 
-            let resp = world.server_call("local-server", replay.method, replay.params.clone())?;
+            let resp = world.web_rpc(
+                "local-server",
+                &session_token,
+                replay.method,
+                replay.params.clone(),
+            )?;
 
             if replay.mutation_id == expected_keys[1] && !dropped_ack_simulated {
                 let msg_id = resp["message"]["id"]
@@ -1111,10 +1162,14 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // Verify `card.move` and `chat.thread.create` actually landed on `local-server`!
-        let post_flush_snap = world
-            .server("local-server")
-            .context("local-server")?
-            .snapshot()?;
+        let post_flush_resp = world.web_rpc(
+            "local-server",
+            &session_token,
+            "app.state",
+            json!({ "view": "mobile" }),
+        )?;
+        let post_flush_snap: canban_types::Snapshot =
+            serde_json::from_value(post_flush_resp["snapshot"].clone())?;
         ensure!(
             post_flush_snap
                 .cards
@@ -1139,15 +1194,16 @@ pub fn run(seed: u64) -> Result<u64> {
                 .find(|c| c.id == test_card_id)
                 .map(|c| c.revision)
                 .context("test_card_id missing")?;
-            // Server updates title concurrently while WebUI queues an offline edit on the same title.
-            let _ = world.server_call(
-                "local-server",
+            // Desktop client updates title concurrently while WebUI queues an offline edit on the same title.
+            let _ = world.client_call(
                 "card.update",
                 json!({
+                    "host_id": "local",
                     "card_id": test_card_id,
                     "title": format!("Server Concurrent Title {seed}"),
                     "revision": card_rev_now,
                 }),
+                None,
             )?;
             let conflict_key = format!("web-conflict-edit-{seed}");
             let _ = engine
@@ -1166,13 +1222,22 @@ pub fn run(seed: u64) -> Result<u64> {
                 .next_ready_replay(world.now_ms())
                 .context("expected queued card.update replay")?;
             let err_msg = world
-                .server_call("local-server", replay.method, replay.params.clone())
+                .web_rpc(
+                    "local-server",
+                    &session_token,
+                    replay.method,
+                    replay.params.clone(),
+                )
                 .expect_err("stale revision card.update must fail with revision_conflict")
                 .to_string();
-            let refreshed = world
-                .server("local-server")
-                .context("local-server")?
-                .snapshot()?;
+            let refreshed_resp = world.web_rpc(
+                "local-server",
+                &session_token,
+                "app.state",
+                json!({ "view": "mobile" }),
+            )?;
+            let refreshed: canban_types::Snapshot =
+                serde_json::from_value(refreshed_resp["snapshot"].clone())?;
             let conflict_outcome = engine.record_replay_err_with_snapshot(
                 &replay.mutation_id,
                 &err_msg,
@@ -1207,8 +1272,9 @@ pub fn run(seed: u64) -> Result<u64> {
             let resolved_replay = engine
                 .next_ready_replay(world.now_ms())
                 .context("UseEdited mutation must become immediately ready")?;
-            let resolved_resp = world.server_call(
+            let resolved_resp = world.web_rpc(
                 "local-server",
+                &session_token,
                 resolved_replay.method,
                 resolved_replay.params,
             )?;
@@ -1226,8 +1292,9 @@ pub fn run(seed: u64) -> Result<u64> {
         }
         world.hit("web_flaky.web_sync_engine_outbox_and_sync_actions");
 
-        let final_list = world.server_call(
+        let final_list = world.web_rpc(
             "local-server",
+            &session_token,
             "chat.messages.list",
             json!({ "thread_id": MAIN_THREAD_ID, "limit": 50 }),
         )?;
@@ -1300,13 +1367,14 @@ pub fn run(seed: u64) -> Result<u64> {
                 "expected MAIN_THREAD_ID to be idle before Test 4"
             );
 
-            world.server_call(
-                "local-server",
+            world.client_call(
                 "bot.update",
                 json!({
+                    "host_id": "local",
                     "bot_id": MAIN_BOT_ID,
                     "permission_mode": "auto",
                 }),
+                None,
             )?;
 
             let srv = world.server("local-server").context("local-server")?;
@@ -1500,8 +1568,12 @@ pub fn run(seed: u64) -> Result<u64> {
             // 5.1 Cold open -> record_online_read -> export_cache_json -> simulated reload -> warm hit (0 RPCs).
             let list_params =
                 json!({ "thread_id": MAIN_THREAD_ID, "limit": MAX_MESSAGES_PER_THREAD });
-            let full_resp_0 =
-                world.server_call("local-server", "chat.messages.list", list_params.clone())?;
+            let full_resp_0 = world.web_rpc(
+                "local-server",
+                &session_token,
+                "chat.messages.list",
+                list_params.clone(),
+            )?;
             let full_msgs_0: Vec<ChatMessage> =
                 serde_json::from_value(full_resp_0["messages"].clone())
                     .context("deserialize cold full page")?;
@@ -1541,8 +1613,9 @@ pub fn run(seed: u64) -> Result<u64> {
 
             // 5.2 New messages arrive while closed -> incremental `after_sequence` -> merges into ReadCache -> exact DB parity.
             for i in 0..3 {
-                world.server_call(
+                world.web_rpc(
                     "local-server",
+                    &session_token,
                     "chat.send",
                     json!({
                         "thread_id": MAIN_THREAD_ID,
@@ -1557,8 +1630,12 @@ pub fn run(seed: u64) -> Result<u64> {
                 "after_sequence": server_last_seq_0,
                 "limit": MAX_MESSAGES_PER_THREAD,
             });
-            let inc_resp =
-                world.server_call("local-server", "chat.messages.list", inc_params.clone())?;
+            let inc_resp = world.web_rpc(
+                "local-server",
+                &session_token,
+                "chat.messages.list",
+                inc_params.clone(),
+            )?;
             let inc_msgs: Vec<ChatMessage> = serde_json::from_value(inc_resp["messages"].clone())?;
             ensure!(
                 inc_msgs.len() == 3,
@@ -1575,8 +1652,12 @@ pub fn run(seed: u64) -> Result<u64> {
                 "record_online_read failed for incremental tail page"
             );
 
-            let full_resp_1 =
-                world.server_call("local-server", "chat.messages.list", list_params.clone())?;
+            let full_resp_1 = world.web_rpc(
+                "local-server",
+                &session_token,
+                "chat.messages.list",
+                list_params.clone(),
+            )?;
             let full_msgs_1: Vec<ChatMessage> =
                 serde_json::from_value(full_resp_1["messages"].clone())?;
             let cached_after_inc = cache_engine
@@ -1630,8 +1711,12 @@ pub fn run(seed: u64) -> Result<u64> {
             world.hit("web_flaky.web_sync_engine_monotonic_read_cache");
 
             // 5.4 Gap/reset recovery via full-page reload restores exact parity.
-            let gap_full_resp =
-                world.server_call("local-server", "chat.messages.list", list_params.clone())?;
+            let gap_full_resp = world.web_rpc(
+                "local-server",
+                &session_token,
+                "chat.messages.list",
+                list_params.clone(),
+            )?;
             ensure!(
                 cache_engine.record_online_read(
                     "chat.messages.list",
@@ -1752,12 +1837,20 @@ pub fn run(seed: u64) -> Result<u64> {
 
             let mut replayed_second = false;
             while let Some(replay) = cache_engine.next_ready_replay(world.now_ms()) {
-                let resp =
-                    world.server_call("local-server", replay.method, replay.params.clone())?;
+                let resp = world.web_rpc(
+                    "local-server",
+                    &session_token,
+                    replay.method,
+                    replay.params.clone(),
+                )?;
                 if replay.mutation_id == offline_keys[1] && !replayed_second {
                     replayed_second = true;
-                    let dup_resp =
-                        world.server_call("local-server", replay.method, replay.params.clone())?;
+                    let dup_resp = world.web_rpc(
+                        "local-server",
+                        &session_token,
+                        replay.method,
+                        replay.params.clone(),
+                    )?;
                     ensure!(
                         dup_resp["idempotent"].as_bool() == Some(true),
                         "expected idempotent=true on duplicate offline replay"
@@ -1770,8 +1863,12 @@ pub fn run(seed: u64) -> Result<u64> {
                 "offline outbox did not flush all 3 messages cleanly"
             );
 
-            let db_after_offline_resp =
-                world.server_call("local-server", "chat.messages.list", list_params.clone())?;
+            let db_after_offline_resp = world.web_rpc(
+                "local-server",
+                &session_token,
+                "chat.messages.list",
+                list_params.clone(),
+            )?;
             let db_after_offline: Vec<ChatMessage> =
                 serde_json::from_value(db_after_offline_resp["messages"].clone())?;
             let cached_after_offline = cache_engine
@@ -1796,8 +1893,9 @@ pub fn run(seed: u64) -> Result<u64> {
 
             // 5.7 Load failure (injected `chat.messages.list` failpoint) -> explicit Retry -> clean recovery.
             let prev_max = db_after_offline.last().map(|m| m.sequence).unwrap_or(0);
-            world.server_call(
+            world.web_rpc(
                 "local-server",
+                &session_token,
                 "chat.send",
                 json!({
                     "thread_id": MAIN_THREAD_ID,
@@ -1815,14 +1913,22 @@ pub fn run(seed: u64) -> Result<u64> {
                 "after_sequence": prev_max,
                 "limit": MAX_MESSAGES_PER_THREAD,
             });
-            let failed_load =
-                world.server_call("local-server", "chat.messages.list", retry_params.clone());
+            let failed_load = world.web_rpc(
+                "local-server",
+                &session_token,
+                "chat.messages.list",
+                retry_params.clone(),
+            );
             ensure!(
                 failed_load.is_err(),
                 "expected injected chat.messages.list failpoint to return error"
             );
-            let retry_resp =
-                world.server_call("local-server", "chat.messages.list", retry_params.clone())?;
+            let retry_resp = world.web_rpc(
+                "local-server",
+                &session_token,
+                "chat.messages.list",
+                retry_params.clone(),
+            )?;
             let retry_msgs: Vec<ChatMessage> =
                 serde_json::from_value(retry_resp["messages"].clone())?;
             ensure!(
@@ -1839,8 +1945,12 @@ pub fn run(seed: u64) -> Result<u64> {
                 ),
                 "record_online_read failed after Retry recovery"
             );
-            let final_db_resp =
-                world.server_call("local-server", "chat.messages.list", list_params.clone())?;
+            let final_db_resp = world.web_rpc(
+                "local-server",
+                &session_token,
+                "chat.messages.list",
+                list_params.clone(),
+            )?;
             let final_db_msgs: Vec<ChatMessage> =
                 serde_json::from_value(final_db_resp["messages"].clone())?;
             let final_cached = cache_engine
@@ -1889,8 +1999,9 @@ pub fn run(seed: u64) -> Result<u64> {
                     inter_chunk_delay_ms: 20,
                     ..SimAcpScriptedTurn::default()
                 });
-            let restart_send = world.server_call(
+            let restart_send = world.web_rpc(
                 "local-server",
+                &session_token,
                 "chat.send",
                 json!({
                     "thread_id": MAIN_THREAD_ID,
@@ -1962,46 +2073,44 @@ fn verify_full_stack_web_engine_resilience(
 ) -> Result<()> {
     let dir_a = world.project_dir("web-engine-alpha")?;
     let dir_b = world.project_dir("web-engine-beta")?;
-    let proj_a = world.server_call(
-        "local-server",
+    let proj_a = world.client_call(
         "project.create",
-        json!({ "name": "Web Alpha", "directory": dir_a }),
+        json!({ "host_id": "local", "name": "Web Alpha", "directory": dir_a }),
+        None,
     )?;
-    let proj_b = world.server_call(
-        "local-server",
+    let proj_b = world.client_call(
         "project.create",
-        json!({ "name": "Web Beta", "directory": dir_b }),
+        json!({ "host_id": "local", "name": "Web Beta", "directory": dir_b }),
+        None,
     )?;
     let pid_a = proj_a["id"].as_str().context("pid_a")?.to_owned();
     let pid_b = proj_b["id"].as_str().context("pid_b")?.to_owned();
     ensure!(pid_a != pid_b, "expected distinct project IDs");
 
-    let srv = world.server("local-server").context("local-server")?;
-    let router = canban_web::router(GatewayBackend::InProcess(srv.clone()), None);
     let initial_now = world.now_ms();
 
-    // Pair a real session via `canban_web::router` (`POST /api/auth/pair`).
-    let pair_code_1 = world.server_call(
-        "local-server",
+    // Create a pairing code via Desktop `MultiHostClient`; `WebClientEngine::auth_pair` will
+    // exchange it via real cross-host `turmoil` HTTP `POST /api/auth/pair`.
+    let pair_code_1 = world.client_call(
         "web.pair.create",
-        json!({ "ttl_secs": 300 }),
+        json!({ "host_id": "local", "ttl_secs": 300 }),
+        None,
     )?["code"]
         .as_str()
         .context("pair_code_1")?
         .to_owned();
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("build tokio runtime for full-stack WebClientEngine DST")?;
-    let local = tokio::task::LocalSet::new();
-
     let storage = SimWebStorage::new();
-    let host = SimWebHost::new(router.clone(), storage.clone(), initial_now);
-    let engine = WebClientEngine::new(host.clone());
-    engine.set_chat_send_trigger_turn(Some(false));
+    let host = SimWebHost::for_turmoil(world, "local-server", storage.clone(), initial_now);
+    let fence_storage = SimWebStorage::new();
+    let fence_host =
+        SimWebHost::for_turmoil(world, "local-server", fence_storage.clone(), initial_now);
 
-    local.block_on(&rt, async {
+    let hits = world.web_client_run_local(600_000, move || async move {
+        let mut hits: Vec<&'static str> = Vec::new();
+        let engine = WebClientEngine::new(host.clone());
+        engine.set_chat_send_trigger_turn(Some(false));
+
         let session = engine
             .auth_pair(&pair_code_1, "Sim Mobile Safari")
             .await
@@ -2189,7 +2298,6 @@ fn verify_full_stack_web_engine_resilience(
         // `ensure_storage_loaded` is parked on delayed reads (with session prefs & outbox on
         // disk), waiting tasks wake cleanly without deadlock, stale session data is discarded,
         // and the post-401 reload keeps device `theme` while leaving session state empty.
-        let fence_storage = SimWebStorage::new();
         for key in [
             WEB_DEVICE_PREFS_STORAGE_KEY,
             WEB_SESSION_PREFS_STORAGE_KEY,
@@ -2199,7 +2307,7 @@ fn verify_full_stack_web_engine_resilience(
                 fence_storage.inject_raw(key, Some(&raw));
             }
         }
-        let fence_host = SimWebHost::new(router.clone(), fence_storage.clone(), host.now_ms());
+        fence_host.set_now_ms(host.now_ms());
         let fenced_tab = WebClientEngine::new(fence_host);
         let reads_before_fence = fence_storage.reads_started();
         fence_storage.set_hold_reads(true);
@@ -2230,7 +2338,7 @@ fn verify_full_stack_web_engine_resilience(
             fenced_tab.outbox_len(),
             fenced_tab.preferences()
         );
-        world.hit("web_flaky.cold_boot_delayed_storage_restore_verified");
+        hits.push("web_flaky.cold_boot_delayed_storage_restore_verified");
 
         // ---------------------------------------------------------------------
         // 6.2 `QuotaExceededError` priority eviction: evicts `chat_cache` first,
@@ -2336,7 +2444,7 @@ fn verify_full_stack_web_engine_resilience(
                     .any(|m| m.client_request_key.as_deref() == Some(q_key_2.as_str())),
             "quota-surviving outbox messages missing from AppServer SQLite"
         );
-        world.hit("web_flaky.quota_exceeded_priority_eviction_verified");
+        hits.push("web_flaky.quota_exceeded_priority_eviction_verified");
 
         // ---------------------------------------------------------------------
         // 6.3 Corrupt/truncated JSON in SimWebStorage -> lossy recovery without panic
@@ -2385,7 +2493,7 @@ fn verify_full_stack_web_engine_resilience(
             recovered_msgs == db_after_q,
             "corrupt storage recovery did not converge to exact DB parity"
         );
-        world.hit("web_flaky.corrupt_storage_lossy_recovery_verified");
+        hits.push("web_flaky.corrupt_storage_lossy_recovery_verified");
 
         // ---------------------------------------------------------------------
         // 6.4 Multi-tab shared `SimWebStorage` + page reload -> exact DB convergence
@@ -2464,7 +2572,7 @@ fn verify_full_stack_web_engine_resilience(
                 .count();
             ensure!(count == 1, "expected exactly 1 copy of {key}, got {count}");
         }
-        world.hit("web_flaky.multi_tab_reload_convergence_verified");
+        hits.push("web_flaky.multi_tab_reload_convergence_verified");
 
         // ---------------------------------------------------------------------
         // 6.5 Stale-socket fencing (`socket_gen`) & browser `error`+`closed` dedup
@@ -2528,7 +2636,7 @@ fn verify_full_stack_web_engine_resilience(
             !pair_err.is_empty() && pair_close.is_empty() && !ws_eng.ws_banner_visible(),
             "browser error+closed pair on same gen must be deduped (not flash banner immediately)"
         );
-        world.hit("web_flaky.ws_stale_socket_fencing_verified");
+        hits.push("web_flaky.ws_stale_socket_fencing_verified");
 
         // ---------------------------------------------------------------------
         // 6.6 Startup transient 503/network error x3 -> stays reconnecting -> succeeds;
@@ -2607,7 +2715,7 @@ fn verify_full_stack_web_engine_resilience(
             rev_acts == vec![WsAction::SessionRevoked] && !boot_eng.is_authenticated(),
             "WS close 4401 must immediately revoke session: {rev_acts:?}"
         );
-        world.hit("web_flaky.startup_auth_transient_recovery_verified");
+        hits.push("web_flaky.startup_auth_transient_recovery_verified");
 
         // ---------------------------------------------------------------------
         // 6.7 Zombie half-open sleep-wake ping timeout + online/offline immediate wakeup
@@ -2697,7 +2805,7 @@ fn verify_full_stack_web_engine_resilience(
         );
         let z_gen3 = z_eng.active_socket_gen();
         z_eng.on_ws_open(z_gen3);
-        world.hit("web_flaky.ws_zombie_ping_and_network_wakeup_verified");
+        hits.push("web_flaky.ws_zombie_ping_and_network_wakeup_verified");
 
         // ---------------------------------------------------------------------
         // 6.8 Outbox offline >2 min + 502 "not found" transient (no silent drop!)
@@ -2819,10 +2927,13 @@ fn verify_full_stack_web_engine_resilience(
             auto_retried.is_ok(),
             "idempotent read app.state must auto-retry 2 transient failures and succeed: {auto_retried:?}"
         );
-        world.hit("web_flaky.outbox_long_offline_and_502_transient_verified");
+        hits.push("web_flaky.outbox_long_offline_and_502_transient_verified");
 
-        Ok::<(), anyhow::Error>(())
+        Ok::<Vec<&'static str>, anyhow::Error>(hits)
     })?;
+    for prop in hits {
+        world.hit(prop);
+    }
 
     Ok(())
 }
