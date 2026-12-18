@@ -306,15 +306,15 @@ fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
         || is_reserved
 }
 
-#[allow(deprecated)]
 fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_disallowed_ipv4(v4);
     }
-    if let Some(v4) = ip.to_ipv4() {
+    let segs = ip.segments();
+    if segs[0..6] == [0; 6] {
+        let v4 = Ipv4Addr::from((u32::from(segs[6]) << 16) | u32::from(segs[7]));
         return is_disallowed_ipv4(v4);
     }
-    let segs = ip.segments();
     let is_unique_local = (segs[0] & 0xfe00) == 0xfc00;
     let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
     let is_nat64 = segs[0] == 0x0064

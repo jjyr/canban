@@ -1441,7 +1441,7 @@ impl MultiHostClient {
             .unwrap_or((0, 0, None));
         HostSummary {
             id: "local".into(),
-            name: "This Mac".into(),
+            name: canban_types::LOCAL_HOST_NAME.into(),
             is_local: true,
             transport_label: "Local socket".into(),
             endpoint_label: local.endpoint_label(),

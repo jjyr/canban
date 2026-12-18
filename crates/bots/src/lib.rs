@@ -53,10 +53,6 @@ fn default_one_u64() -> u64 {
     1
 }
 
-fn default_one_u32() -> u32 {
-    1
-}
-
 fn default_auto_approve() -> PermissionMode {
     PermissionMode::AutoApprove
 }
@@ -531,21 +527,4 @@ pub struct BotCommandInfo {
     /// Optional origin scope (`"project"` when discovered from the active project/worktree).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
-}
-
-/// Portable `* Chief` state bundle for live Primary Host machine migration (`chief.export` / `chief.import`).
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct ChiefExportBundle {
-    #[serde(default = "default_one_u32")]
-    pub format_version: u32,
-    pub exported_at: u64,
-    pub bot: Bot,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory: Option<BotMemory>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thread: Option<ChatThread>,
-    #[serde(default)]
-    pub messages: Vec<ChatMessage>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub read_cursor: Option<ChatReadCursor>,
 }

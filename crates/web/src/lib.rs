@@ -318,7 +318,6 @@ pub fn is_rpc_allowed(method: &str) -> bool {
     const BLOCKED_PREFIXES: &[&str] = &[
         "web.",
         "device.",
-        "chief.",
         "terminal.",
         "directory.",
         "workspace.file.",

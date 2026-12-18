@@ -26,7 +26,7 @@ pub(crate) struct StartupProgressWriter {
 }
 
 impl StartupProgressWriter {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn new(home: &Path) -> Self {
         Self::new_with_durability_and_clock(
             home,

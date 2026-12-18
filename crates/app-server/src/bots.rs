@@ -2,10 +2,10 @@
 
 use super::*;
 use canban_bots::{
-    Bot, BotMemory, BotSchedule, BotScope, ChatThread, ChiefExportBundle, DEFAULT_ACP_AGENT,
-    DEFAULT_MAIN_TOOLSETS, MAIN_BOT_ID, MAIN_BOT_SLUG, MAIN_THREAD_ID, PermissionPolicy,
-    PermissionPreset, ThreadOwner, allocate_project_bot_slug, bot_thread_id, is_reserved_bot_slug,
-    is_valid_bot_slug, sanitize_bot_slug,
+    Bot, BotMemory, BotSchedule, BotScope, ChatThread, DEFAULT_ACP_AGENT, DEFAULT_MAIN_TOOLSETS,
+    MAIN_BOT_ID, MAIN_BOT_SLUG, MAIN_THREAD_ID, PermissionPolicy, PermissionPreset, ThreadOwner,
+    allocate_project_bot_slug, bot_thread_id, is_reserved_bot_slug, is_valid_bot_slug,
+    sanitize_bot_slug,
 };
 
 /// Normalizes an optional JSON `reasoning_effort` parameter (`null` or `""` clears to `None`;
@@ -716,64 +716,6 @@ impl AppServer {
         self.emit("chat", None);
         self.emit("schedules", None);
         Ok(result)
-    }
-
-    /// Exports `Main`'s portable state (`chief.export`), cancelling any live Main ACP turn first.
-    pub(super) fn chief_export_rpc(&self, _p: Value) -> Result<Value> {
-        let _ = self.cancel_acp_turn(MAIN_THREAD_ID);
-        let now_ms = self.now_ms();
-        let bundle = self
-            .store
-            .lock()
-            .unwrap()
-            .db()
-            .export_chief_bundle(now_ms)?;
-        Ok(json!({ "bundle": bundle }))
-    }
-
-    /// Imports `Main`'s portable state (`chief.import`) onto this host without demoting any host.
-    pub(super) fn chief_import_rpc(&self, p: Value) -> Result<Value> {
-        let force = p.get("force").and_then(Value::as_bool).unwrap_or(false);
-        let raw_bundle = match p.get("bundle") {
-            Some(v) if !v.is_null() => Some(v.get("bundle").unwrap_or(v).clone()),
-            Some(_) => None,
-            None => (!force).then(|| p.clone()),
-        };
-        let _ = self.cancel_acp_turn(MAIN_THREAD_ID);
-        self.evict_live_session(MAIN_THREAD_ID);
-        let messages_count = if let Some(bundle_val) = raw_bundle {
-            let bundle: ChiefExportBundle =
-                serde_json::from_value(bundle_val).context("Invalid ChiefExportBundle payload")?;
-            let count = bundle.messages.len();
-            self.store
-                .lock()
-                .unwrap()
-                .write_topic("chat", |db| db.import_chief_bundle(&bundle))?;
-            count
-        } else {
-            ensure!(
-                force,
-                "ChiefExportBundle payload is required unless force=true"
-            );
-            let now_ms = self.now_ms();
-            let default_agent = self.default_acp_agent();
-            self.store.lock().unwrap().write_topic("chat", |db| {
-                let mut main_bot = db
-                    .get_bot(MAIN_BOT_ID)?
-                    .unwrap_or_else(|| Bot::default_main(now_ms, &default_agent));
-                main_bot.enabled = true;
-                main_bot.updated_at = now_ms;
-                db.save_bot(&main_bot)?;
-                Ok(())
-            })?;
-            0
-        };
-        Ok(json!({
-            "imported": true,
-            "bot_id": MAIN_BOT_ID,
-            "messages_count": messages_count,
-            "force": force,
-        }))
     }
 
     /// Retired compatibility handler for `host.set_primary`.

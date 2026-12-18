@@ -247,36 +247,6 @@ pub(crate) fn build_step_context_env(ctx: StepEnvContext<'_>) -> BTreeMap<String
     env
 }
 
-/// Builds the merged environment map for an `agent` or `script` step:
-/// Layer 1 (`CANBAN_*` context) < Layer 2 (workflow `env`) < Layer 3 (`$CANBAN_ENV`) < Layer 4 (step `env`).
-/// Returns `(full_env, custom_env_only)` where `custom_env_only` captures Layers 2–4 for PTY tracking.
-#[allow(dead_code)]
-pub(crate) fn build_step_env(
-    ctx: StepEnvContext<'_>,
-) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
-    let mut env = build_step_context_env(StepEnvContext {
-        cli: ctx.cli,
-        exec_home: ctx.exec_home,
-        endpoint: ctx.endpoint,
-        project: ctx.project,
-        card: ctx.card,
-        workspace: ctx.workspace,
-        run_dir: ctx.run_dir,
-        workflow_run: ctx.workflow_run,
-        step_ref: ctx.step_ref,
-        script_env_file: ctx.script_env_file,
-        script_output_file: ctx.script_output_file,
-    });
-    let custom = ctx
-        .workflow_run
-        .map(|run| run.custom_env_for_step(ctx.step_ref))
-        .unwrap_or_default();
-    for (k, v) in &custom {
-        env.insert(k.clone(), v.clone());
-    }
-    (env, custom)
-}
-
 /// Parses GitHub Actions compatible `KEY=VALUE` and `KEY<<DELIMITER ... DELIMITER` files.
 pub(crate) fn parse_key_value_file(contents: &str) -> Result<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
@@ -1577,52 +1547,6 @@ impl AppServer {
         }
         Ok(())
     }
-}
-
-#[allow(dead_code)]
-pub(crate) fn run_local_process_with_policy(
-    argv: &[String],
-    cwd: &Path,
-    env: &BTreeMap<String, String>,
-    hc_env: &BTreeMap<String, String>,
-    env_policy: canban_exec::shell_env::LocalEnvPolicy,
-    log_path: &Path,
-    timeout_secs: u64,
-) -> Result<(Option<i64>, bool)> {
-    run_local_process_with_policy_and_unset(
-        argv,
-        cwd,
-        env,
-        hc_env,
-        env_policy,
-        &BTreeSet::new(),
-        log_path,
-        timeout_secs,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_local_process_with_policy_and_unset(
-    argv: &[String],
-    cwd: &Path,
-    env: &BTreeMap<String, String>,
-    hc_env: &BTreeMap<String, String>,
-    env_policy: canban_exec::shell_env::LocalEnvPolicy,
-    unset_keys: &BTreeSet<String>,
-    log_path: &Path,
-    timeout_secs: u64,
-) -> Result<(Option<i64>, bool)> {
-    run_local_process_with_policy_unset_and_runner(
-        argv,
-        cwd,
-        env,
-        hc_env,
-        env_policy,
-        unset_keys,
-        log_path,
-        timeout_secs,
-        &canban_exec::SystemRunner,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]

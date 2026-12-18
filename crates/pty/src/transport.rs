@@ -75,10 +75,6 @@ pub fn connect(config: &Config) -> Result<Transport> {
     connect_view_fenced(config, None, None)
 }
 
-pub fn connect_view(config: &Config, terminal: Option<&str>) -> Result<Transport> {
-    connect_view_fenced(config, terminal, None)
-}
-
 pub fn handshake_relay<S: Read + Write>(
     socket: &mut S,
     terminal: Option<&str>,

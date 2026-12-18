@@ -1123,7 +1123,7 @@ fn set_winsize(fd: libc::c_int, cols: u16, rows: u16) -> Result<()> {
 fn open_pty_pair(cols: u16, rows: u16) -> Result<(OwnedFd, OwnedFd)> {
     let mut master_raw: libc::c_int = -1;
     let mut slave_raw: libc::c_int = -1;
-    let mut ws = libc::winsize {
+    let ws = libc::winsize {
         ws_row: rows,
         ws_col: cols,
         ws_xpixel: 0,
@@ -1131,12 +1131,18 @@ fn open_pty_pair(cols: u16, rows: u16) -> Result<(OwnedFd, OwnedFd)> {
     };
     // SAFETY: Valid pointers for master/slave fds and initialized winsize struct.
     let rc = unsafe {
+        #[cfg(target_os = "linux")]
+        let winp: *const libc::winsize = &ws;
+        #[cfg(not(target_os = "linux"))]
+        let mut ws = ws;
+        #[cfg(not(target_os = "linux"))]
+        let winp: *mut libc::winsize = &mut ws;
         libc::openpty(
             &mut master_raw,
             &mut slave_raw,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            &mut ws,
+            winp,
         )
     };
     if rc == -1 {

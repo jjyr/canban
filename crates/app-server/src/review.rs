@@ -1647,30 +1647,6 @@ impl AppServer {
         Ok(outcome)
     }
 
-    pub(super) fn review_draft_get(&self, p: Value) -> Result<Value> {
-        let card = {
-            let store = self.store.lock().unwrap();
-            super::resolve_card(store.db(), &p)?
-        };
-        let key = format!("review-draft:{}", card.id);
-        let raw: Option<String> = self
-            .store
-            .lock()
-            .unwrap()
-            .db()
-            .conn
-            .query_row(
-                "SELECT data FROM editor_drafts WHERE id=?1 AND data != 'null'",
-                [&key],
-                |r| r.get(0),
-            )
-            .optional()?;
-        match raw {
-            Some(data) => Ok(serde_json::from_str(&data)?),
-            None => Ok(Value::Null),
-        }
-    }
-
     pub(super) fn review_draft_clear(&self, p: Value) -> Result<Value> {
         let card = {
             let store = self.store.lock().unwrap();

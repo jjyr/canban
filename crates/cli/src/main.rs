@@ -165,12 +165,6 @@ enum Cmd {
         #[arg(long, env = "CANBAN_PROJECT")]
         project: Option<String>,
     },
-    /// Compatibility shim for an older in-flight callback; lifecycle is observed directly by AppServer.
-    #[command(hide = true)]
-    AgentNotify {
-        provider: String,
-        payload: Option<String>,
-    },
     /// Report your own outcome for the task (Kanban card) or Scheduled Run injected by Canban.
     Report {
         /// Outcome state: completed | backlog | blocked | failed | working
@@ -1536,11 +1530,6 @@ fn run() -> Result<()> {
                 params["session_id"] = json!(session_id);
                 ("agent.bind".into(), params)
             }
-        }
-        Cmd::AgentNotify { .. } => {
-            // Accept old callbacks without duplicating Herdr's lifecycle channel.
-            println!("{{}}");
-            return Ok(());
         }
         Cmd::Snapshot => ("app.snapshot".into(), json!({})),
         Cmd::Status => ("herdr.status".into(), json!({})),

@@ -41,23 +41,8 @@ impl ContextCompactionBuilder {
         self
     }
 
-    pub fn with_ambient_messages(mut self, messages: Vec<String>) -> Self {
-        self.ambient_messages = messages;
-        self
-    }
-
     pub fn with_recent_messages(mut self, messages: Vec<ChatMessage>) -> Self {
         self.recent_messages = messages;
-        self
-    }
-
-    pub fn with_max_summary_chars(mut self, max_chars: usize) -> Self {
-        self.max_summary_chars = max_chars;
-        self
-    }
-
-    pub fn with_max_recent_messages(mut self, max_messages: usize) -> Self {
-        self.max_recent_messages = max_messages;
         self
     }
 

@@ -1188,29 +1188,6 @@ impl ReadCache {
         Ok(())
     }
 
-    pub fn has_fresh_timeline(&self, card_id: &str, card_revision: u64) -> bool {
-        let key = canonical_key(
-            "timeline.list",
-            &serde_json::json!({"card_id": card_id, "tail": true, "limit": 200, "view": "full"}),
-        );
-        self.index.entries.get(&key).is_some_and(|e| {
-            if e.card_revision != Some(card_revision) {
-                return false;
-            }
-            if self.in_memory {
-                return self.mem.contains_key(&key);
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                self.entry_path(&key).exists()
-            }
-            #[cfg(target_arch = "wasm32")]
-            {
-                false
-            }
-        })
-    }
-
     pub fn clear(&mut self) {
         self.remove_all();
     }

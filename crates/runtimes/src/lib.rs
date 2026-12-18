@@ -623,12 +623,6 @@ pub fn apply_project_override(
     out
 }
 
-/// Find an executable path on the local host if installed; returns `None` when missing.
-#[cfg(feature = "local-exec")]
-pub fn find_local_executable(program: &str) -> Option<PathBuf> {
-    find_local_executable_with_env(program, &BTreeMap::new())
-}
-
 /// Find a local executable, honoring optional overrides (`CANBAN_HERDR_SEARCH_PATHS`,
 /// `HC_INSTALL_DIR`) from `env` or process environment, and falling back from default
 /// `hc` to `herdr-core` when another tool did not claim `hc`.

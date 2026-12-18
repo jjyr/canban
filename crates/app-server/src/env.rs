@@ -47,8 +47,6 @@ pub(crate) struct HerdrLaunchRequest<'a> {
 
 pub(crate) struct HerdrLaunchOutcome {
     pub receipt: Value,
-    #[allow(dead_code)]
-    pub resolved: ResolvedEnv,
 }
 
 pub(crate) fn is_trusted_source(source_trust: Option<&str>) -> bool {
@@ -459,38 +457,6 @@ impl AppServer {
         )
     }
 
-    #[allow(dead_code)]
-    pub(super) fn expected_agent_env_fingerprint_with_db(
-        &self,
-        db: Db<'_>,
-        snapshot: &Snapshot,
-        entry: &TerminalEntry,
-    ) -> Option<String> {
-        let agent = entry.agent.as_ref()?;
-        let pending = agent.pending.as_ref()?;
-        let project = snapshot.projects.iter().find(|p| p.id == agent.project_id);
-        let card = snapshot.cards.iter().find(|c| c.id == agent.card_id);
-        let wf_env = pending
-            .workflow_run_id
-            .as_deref()
-            .and_then(|id| snapshot.workflow_runs.iter().find(|r| r.id == id))
-            .map(|run| run.custom_env_for_step(pending.workflow_step.as_deref()));
-        let trust = card.map(Card::trust_level).or(Some("local"));
-        let resolved_config = self.config();
-        resolve_effective_env(
-            db,
-            &self.home,
-            &resolved_config,
-            Some(&pending.profile),
-            project,
-            &BTreeMap::new(),
-            wf_env.as_ref(),
-            trust,
-        )
-        .ok()
-        .map(|r| r.fingerprint)
-    }
-
     pub(super) fn launch_herdr_with_env(
         &self,
         req: HerdrLaunchRequest<'_>,
@@ -529,7 +495,7 @@ impl AppServer {
         {
             return Err(crate::LaunchReceiptUncertain(err).into());
         }
-        Ok(HerdrLaunchOutcome { receipt, resolved })
+        Ok(HerdrLaunchOutcome { receipt })
     }
 
     pub(super) fn env_save(&self, p: Value) -> Result<Value> {

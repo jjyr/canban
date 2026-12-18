@@ -39,7 +39,7 @@ pub const STRIPPED_ACP_ENV_KEYS: [&str; 5] = [
     "CANBAN_MCP_ENDPOINT",
 ];
 
-const STDERR_BUFFER_LIMIT: usize = 16 * 1024;
+const STDERR_DRAIN_CHUNK: usize = 2048;
 
 /// Supported Phase 1 ACP agent backends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -304,7 +304,6 @@ enum SpawnedClient {
 pub struct SpawnedAcpSession {
     client: SpawnedClient,
     child: Mutex<Child>,
-    stderr_tail: Arc<Mutex<Vec<u8>>>,
     stderr_task: Option<JoinHandle<()>>,
 }
 
@@ -330,12 +329,6 @@ impl SpawnedAcpSession {
             SpawnedClient::Acp(c) => Some(c),
             SpawnedClient::CodexAppServer(_) => None,
         }
-    }
-
-    /// Returns the bounded stderr bytes captured from the child process so far.
-    pub async fn stderr_snapshot(&self) -> String {
-        let buf = self.stderr_tail.lock().await;
-        String::from_utf8_lossy(&buf).into_owned()
     }
 
     /// Terminates the underlying ACP child process.
@@ -575,20 +568,12 @@ impl AcpProcessTransport {
             .context("spawned ACP child missing piped stdout")?;
         let stderr = child.stderr.take();
 
-        let stderr_tail = Arc::new(Mutex::new(Vec::new()));
         let stderr_task = stderr.map(|mut err_pipe| {
-            let tail = Arc::clone(&stderr_tail);
             tokio::spawn(async move {
-                let mut buf = [0u8; 2048];
+                let mut buf = [0u8; STDERR_DRAIN_CHUNK];
                 while let Ok(n) = err_pipe.read(&mut buf).await {
                     if n == 0 {
                         break;
-                    }
-                    let mut guard = tail.lock().await;
-                    guard.extend_from_slice(&buf[..n]);
-                    if guard.len() > STDERR_BUFFER_LIMIT {
-                        let excess = guard.len() - STDERR_BUFFER_LIMIT;
-                        guard.drain(..excess);
                     }
                 }
             })
@@ -602,7 +587,6 @@ impl AcpProcessTransport {
         Ok(SpawnedAcpSession {
             client,
             child: Mutex::new(child),
-            stderr_tail,
             stderr_task,
         })
     }

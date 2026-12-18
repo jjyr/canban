@@ -223,9 +223,6 @@ impl AppServer {
         match method {
             "notifications.read" => self.read_card(p),
             "notifications.read_all" => self.read_all_cards(p),
-            "notifications.list" => Ok(serde_json::to_value(canban_notifications::reminders(
-                &self.snapshot()?,
-            ))?),
             "app.shutdown" => {
                 if let Some(expected) = p["expected_pid"].as_u64() {
                     ensure!(
@@ -496,28 +493,7 @@ impl AppServer {
                 }
             }
             "config.get" => Ok(serde_json::to_value(config)?),
-            "overview.list" => Ok(serde_json::to_value(canban_notifications::overview_at(
-                &self.snapshot()?,
-                self.now_ms(),
-            ))?),
             "overview.preview" => self.overview_preview(p),
-            "scheduler.status" => {
-                let snapshot = self.snapshot()?;
-                let queued = snapshot
-                    .terminals
-                    .iter()
-                    .filter_map(|t| t.agent.as_ref())
-                    .filter(|a| a.state == "queued" || a.pending.is_some())
-                    .count()
-                    + snapshot
-                        .scheduled_runs
-                        .iter()
-                        .filter(|r| !r.creates_card && r.state == "queued")
-                        .count();
-                Ok(
-                    json!({"active":canban_scheduler::active_count_at(&snapshot, self.now_ms()),"max_agents":config.scheduler.max_agents,"queued":queued}),
-                )
-            }
             "scheduler.configure" => {
                 let mut active = self.config.write().unwrap();
                 let mut settings = active.scheduler.clone();
@@ -1739,7 +1715,6 @@ impl AppServer {
             "review.github_pr_file" => self.review_github_pr_file(p),
             "review.send_agent" => self.review_send_agent(p),
             "review.run_agent" => self.review_run_agent(p),
-            "review.draft.get" => self.review_draft_get(p),
             "review.draft.set" => self.review_draft_set(p),
             "review.draft.clear" => self.review_draft_clear(p),
             "agent.open" => self.open_agent(p),
@@ -1762,10 +1737,8 @@ impl AppServer {
                     anyhow::bail!("Legacy PTY agent session binding has been removed; use ACP sessions")
                 }
             }
-            // Old in-flight hook commands can finish, but never drive lifecycle.
-            "agent.turn_ended" => Ok(json!({"deprecated":true,"recorded":false,"source":"herdr"})),
             "profile.presets" => Ok(serde_json::to_value(canban_runtimes::presets(&self.home)?)?),
-            "agent.interrupt" | "agent.end" => {
+            "agent.interrupt" => {
                 anyhow::bail!("Legacy PTY agent control has been removed; use ACP chat or terminal.interrupt / terminal.end")
             }
             "batch.bind" => self.batch_bind(p),
@@ -1890,8 +1863,6 @@ impl AppServer {
             "swarm.list" => self.swarm_list_rpc(p),
             "swarm.get" => self.swarm_get_rpc(p),
             "swarm.board.list" => self.swarm_board_list_rpc(p),
-            "chief.export" => self.chief_export_rpc(p),
-            "chief.import" => self.chief_import_rpc(p),
             "host.set_primary" => self.host_set_primary_rpc(p),
             "web.server.status" => self.web_server_status_rpc(),
             "web.server.start" => self.web_server_start_rpc(p),

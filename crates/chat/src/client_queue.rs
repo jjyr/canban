@@ -229,11 +229,6 @@ impl ChatOutboxQueue {
         resumed
     }
 
-    /// Returns `true` if any queued item is currently paused/retryable.
-    pub fn has_paused_retryable(&self) -> bool {
-        self.items.iter().any(QueuedChatSend::is_paused_retryable)
-    }
-
     /// Clears offline pause, resumes any paused/retryable items, and resets
     /// `next_retry_at_ms = now_ms` for all pending (non-in-flight) items so they
     /// flush immediately in FIFO order upon reconnect.

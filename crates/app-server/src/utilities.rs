@@ -159,7 +159,7 @@ pub(super) struct Utilities {
     pub(super) usage: canban_usage::Service,
 }
 impl Utilities {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn new(home: &Path) -> Self {
         Self::new_with_options(
             home,

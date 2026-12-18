@@ -5,7 +5,6 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{BufRead, BufReader, BufWriter, Read, Write},
-    process::Command,
     sync::Arc,
     time::Duration,
 };
@@ -82,24 +81,6 @@ pub fn merge_default_terminal_env(
     for (k, default_v) in DEFAULT_TERMINAL_IDENTITY_ENV {
         if !env.contains_key(k) {
             env.insert(k.to_owned(), default_v.to_owned());
-        }
-    }
-}
-
-/// Apply default Ghostty terminal identity + `hc_env` onto a spawned `Command`
-/// so GUI-launched processes (`Finder` / `LaunchServices`) advertise Ghostty consistently
-/// while still honoring explicit `hc_env` overrides.
-pub fn apply_default_terminal_env_to_command(cmd: &mut Command, hc_env: &BTreeMap<String, String>) {
-    for (k, default_v) in DEFAULT_TERMINAL_IDENTITY_ENV {
-        if !hc_env.get(k).is_some_and(|v| !v.is_empty()) {
-            cmd.env(k, default_v);
-        }
-    }
-    for (k, v) in hc_env {
-        let is_empty_identity =
-            v.is_empty() && DEFAULT_TERMINAL_IDENTITY_ENV.iter().any(|(ik, _)| *ik == k);
-        if !is_empty_identity {
-            cmd.env(k, v);
         }
     }
 }

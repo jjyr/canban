@@ -2,6 +2,14 @@ use super::*;
 
 pub const DEFAULT_DAEMON_PORT: u16 = 7680;
 
+/// Human-readable display label for the local machine (`"This Mac"` on macOS,
+/// `"This Linux"` on Linux).
+#[cfg(target_os = "macos")]
+pub const LOCAL_HOST_NAME: &str = "This Mac";
+
+#[cfg(not(target_os = "macos"))]
+pub const LOCAL_HOST_NAME: &str = "This Linux";
+
 fn default_daemon_port() -> u16 {
     DEFAULT_DAEMON_PORT
 }
@@ -1606,7 +1614,12 @@ impl Snapshot {
 
     pub fn host_display_name<'a>(&'a self, host_id: &'a str) -> &'a str {
         if host_id.is_empty() || host_id == "local" {
-            return "This Mac";
+            return self
+                .host_summaries
+                .get("local")
+                .map(|h| h.name.as_str())
+                .filter(|name| !name.is_empty())
+                .unwrap_or(LOCAL_HOST_NAME);
         }
         self.host_summaries
             .get(host_id)

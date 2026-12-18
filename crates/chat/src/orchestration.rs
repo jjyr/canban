@@ -110,11 +110,6 @@ impl AgentRunStatus {
         )
     }
 
-    /// True when the run is inactive/evicted but can be revived on a future generation bump.
-    pub fn is_revivable(self) -> bool {
-        matches!(self, Self::Stopped | Self::Waiting)
-    }
-
     /// True when this run contributes to `attention_count` on a thread or swarm.
     pub fn needs_attention(self) -> bool {
         matches!(self, Self::WaitingPermission | Self::Failed)
