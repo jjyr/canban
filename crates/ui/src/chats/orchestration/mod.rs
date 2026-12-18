@@ -327,7 +327,7 @@ pub(crate) fn render_swarm_overflow_menu_button(
             ];
             if let Some((ref tid, ref sid, ref fallback_title)) = active_swarm {
                 let selected_tid = ui.chats.selected_thread.get_untracked();
-                if !tid.is_empty() && !selected_tid.is_empty() && selected_tid != *tid {
+                if !tid.is_empty() && selected_tid != *tid {
                     let open_tid = tid.clone();
                     let open_sid = sid.clone();
                     let open_title = ui

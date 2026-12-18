@@ -67,6 +67,10 @@ pub fn open_swarm_inspector(
             orch.board_worker_filter.set(None);
             orch.plan_expanded.set(false);
             orch.expanded_trace_items.set(BTreeSet::new());
+            orch.swarm_steer_draft.set(String::new());
+            orch.steer_draft.set(String::new());
+            orch.inline_steer_open.set(None);
+            orch.inline_steer_draft.set(String::new());
         }
         orch.swarm_data.update(|d| {
             if d.swarm_id != swarm_id || d.thread_id != thread_id {
@@ -82,7 +86,7 @@ pub fn open_swarm_inspector(
             }
         });
         orch.board_data.update(|b| {
-            if b.swarm_id != swarm_id {
+            if switching_swarm || b.swarm_id != swarm_id {
                 *b = BoardInspectorData {
                     swarm_id: swarm_id.clone(),
                     loading: initial_tab == InspectorTab::Board,
@@ -95,7 +99,7 @@ pub fn open_swarm_inspector(
         });
         if let Some(ref wid) = initial_worker_for_batch {
             orch.transcript_data.update(|t| {
-                if t.selected_run_id != *wid || t.thread_id != thread_id {
+                if switching_swarm || t.selected_run_id != *wid || t.thread_id != thread_id {
                     *t = TranscriptInspectorData {
                         thread_id: thread_id.clone(),
                         root_run_id: wid.clone(),
@@ -108,7 +112,7 @@ pub fn open_swarm_inspector(
             });
         } else {
             orch.transcript_data.update(|t| {
-                if t.thread_id != thread_id {
+                if switching_swarm || t.thread_id != thread_id {
                     *t = TranscriptInspectorData {
                         thread_id: thread_id.clone(),
                         ..Default::default()

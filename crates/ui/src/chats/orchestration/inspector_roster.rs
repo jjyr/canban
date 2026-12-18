@@ -120,7 +120,7 @@ pub(super) fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoE
                 let last = b
                     .messages
                     .last()
-                    .map(|m| (m.sender.clone(), m.text.clone(), m.created_at));
+                    .map(|m| (m.seq, m.sender.clone(), m.text.clone(), m.created_at));
                 (b.messages.len() as u64, b.head_seq, b.last_seen_seq, last)
             } else {
                 (0, 0, 0, None)
@@ -129,7 +129,18 @@ pub(super) fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoE
         let head = sw_head.max(b_head);
         let count = head.max(b_len);
         let unread = board_unread_count(tab, head, b_seen);
-        let latest_preview = b_last.or_else(|| sw_preview.map(|p| (p.sender, p.text, p.at)));
+        let latest_preview = match (b_last, sw_preview) {
+            (Some((b_seq, b_sender, b_text, b_at)), Some(sw)) => {
+                if sw.seq > b_seq {
+                    Some((sw.sender, sw.text, sw.at))
+                } else {
+                    Some((b_sender, b_text, b_at))
+                }
+            }
+            (Some((_, b_sender, b_text, b_at)), None) => Some((b_sender, b_text, b_at)),
+            (None, Some(sw)) => Some((sw.sender, sw.text, sw.at)),
+            (None, None) => None,
+        };
         BoardEntryMeta {
             count,
             unread,
@@ -168,6 +179,9 @@ pub(super) fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoE
                                 .text_color(DANGER),
                         ),
                 );
+                if data.swarm.is_none() && data.roster.is_empty() {
+                    return col.into_element();
+                }
             }
 
             // 1. Progress Strip (1-line abstract summary + thin 3px bar + collapsed-by-default Plan toggle).

@@ -4,11 +4,21 @@ use super::rpc::*;
 use super::{render_worker_worktree_actions, resolve_worker_worktree};
 use crate::chats::state;
 use crate::presenter::Ui;
-use canban_types::{AgentRunControlAction, AgentRunRecord, AgentRunStatus, ChildTranscriptItem};
+use canban_types::{AgentRunControlAction, AgentRunRecord, ChildTranscriptItem};
 use canban_ui_kit::tokens::*;
 use canban_ui_kit::*;
 use nsh_core::element::desktop::{MenuItem, popup_menu_at};
 use nsh_core::prelude::*;
+
+#[derive(Clone, PartialEq, Eq)]
+struct TranscriptFooterKey {
+    run_id: String,
+    worker_label: String,
+    steer: bool,
+    interrupt: bool,
+    kill: bool,
+    resume: bool,
+}
 
 #[derive(Clone, PartialEq)]
 struct TranscriptHeaderState {
@@ -57,11 +67,17 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
         } = header_state.get();
 
         let effective_run: Option<AgentRunRecord> = run_opt.or_else(|| {
-            if is_swarm {
-                roster.iter().find(|w| w.id == selected_run_id).cloned()
-            } else {
-                None
-            }
+            nested_runs
+                .iter()
+                .find(|w| w.id == selected_run_id)
+                .cloned()
+                .or_else(|| {
+                    if is_swarm {
+                        roster.iter().find(|w| w.id == selected_run_id).cloned()
+                    } else {
+                        None
+                    }
+                })
         });
         let trail = build_nested_run_trail(&nested_runs, &selected_run_id);
         let children: Vec<&AgentRunRecord> = nested_runs
@@ -634,59 +650,64 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
         );
 
     // Capability-gated Steer footer (Level 2A Swarm: Steer only; Standalone Subagent: full controls)
-    // gated on narrow Memo so scroll & delta updates NEVER remount the Steer input or drop focus.
-    let footer_key: Memo<Option<(String, String, AgentRunStatus, bool)>> = computed(move || {
+    // keyed on derived InteractiveControlCaps (NOT raw AgentRunStatus) so Running <-> Waiting
+    // transitions never remount the Steer input or drop keyboard focus.
+    let tid_caps = thread_id.to_owned();
+    let footer_key: Memo<Option<TranscriptFooterKey>> = computed(move || {
         let from_td = orch.transcript_data.with(|td| {
-            td.run.as_ref().map(|run| {
-                (
-                    run.id.clone(),
-                    run_display_label(run),
-                    run.status,
-                    run.provider_session_id
-                        .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty()),
-                )
+            td.run.as_ref().cloned().or_else(|| {
+                td.nested_runs
+                    .iter()
+                    .find(|w| w.id == td.selected_run_id)
+                    .cloned()
             })
         });
-        if from_td.is_some() || !is_swarm {
-            return from_td;
-        }
-        let selected_id = orch.transcript_data.with(|td| td.selected_run_id.clone());
-        orch.swarm_data.with(|sw| {
-            sw.roster.iter().find(|w| w.id == selected_id).map(|run| {
-                (
-                    run.id.clone(),
-                    run_display_label(run),
-                    run.status,
-                    run.provider_session_id
-                        .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty()),
-                )
-            })
+        let run = from_td.or_else(|| {
+            if !is_swarm {
+                return None;
+            }
+            let selected_id = orch.transcript_data.with(|td| td.selected_run_id.clone());
+            orch.swarm_data
+                .with(|sw| sw.roster.iter().find(|w| w.id == selected_id).cloned())
+        })?;
+        let runtime_caps = runtime_orchestration_caps_for_thread(ui, &tid_caps);
+        let has_child_session = run
+            .provider_session_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let caps = control_caps_for_run(runtime_caps, run.status, has_child_session);
+        let worker_label = run_display_label(&run);
+        Some(TranscriptFooterKey {
+            run_id: run.id,
+            worker_label,
+            steer: caps.steer,
+            interrupt: caps.interrupt,
+            kill: caps.kill,
+            resume: caps.resume,
         })
     });
-    let tid_has_footer = thread_id.to_owned();
     let has_footer = computed(move || {
-        let Some((_, _, run_status, has_child_session)) = footer_key.get() else {
-            return false;
-        };
-        let runtime_caps = runtime_orchestration_caps_for_thread(ui, &tid_has_footer);
-        let caps = control_caps_for_run(runtime_caps, run_status, has_child_session);
-        if is_swarm { caps.steer } else { caps.any() }
+        footer_key.get().is_some_and(|k| {
+            if is_swarm {
+                k.steer
+            } else {
+                k.steer || k.interrupt || k.kill || k.resume
+            }
+        })
     });
     let control_footer = dynamic(move || {
-        let Some((run_id, worker_label, run_status, has_child_session)) = footer_key.get() else {
+        let Some(k) = footer_key.get() else {
             return view().into_element();
         };
-        let runtime_caps = runtime_orchestration_caps_for_thread(ui, &tid_footer);
-        let caps = control_caps_for_run(runtime_caps, run_status, has_child_session);
         if is_swarm {
-            if !caps.steer {
+            if !k.steer {
                 return view().into_element();
             }
-        } else if !caps.any() {
+        } else if !(k.steer || k.interrupt || k.kill || k.resume) {
             return view().into_element();
         }
+        let run_id = k.run_id;
+        let worker_label = k.worker_label;
         let rid_busy = run_id.clone();
         let busy = computed(move || orch.control_busy.with(|s| s.contains(&rid_busy)));
 
@@ -708,7 +729,7 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
                 },
             ));
         let mut row = view().w_full().flex_row().items_center().gap_1p5();
-        if caps.steer {
+        if k.steer {
             let tid_enter = tid_footer.clone();
             let rid_enter = run_id.clone();
             let tid_s = tid_footer.clone();
@@ -762,7 +783,7 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
             row = row.child(view().flex_1().min_w(px(0.)));
         }
         if !is_swarm {
-            if caps.interrupt {
+            if k.interrupt {
                 let tid_i = tid_footer.clone();
                 let rid_i = run_id.clone();
                 row = row.child(
@@ -777,7 +798,7 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
                     .disabled(move || busy.get()),
                 );
             }
-            if caps.kill {
+            if k.kill {
                 let tid_k = tid_footer.clone();
                 let rid_k = run_id.clone();
                 row = row.child(
@@ -792,7 +813,7 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
                     .disabled(move || busy.get()),
                 );
             }
-            if caps.resume {
+            if k.resume {
                 let tid_r = tid_footer.clone();
                 let rid_r = run_id.clone();
                 row = row.child(
