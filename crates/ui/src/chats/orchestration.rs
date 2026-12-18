@@ -28,12 +28,14 @@ use canban_types::{
 };
 use canban_ui_kit::tokens::*;
 use nsh_core::prelude::*;
+use serde::Deserialize;
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(not(target_arch = "wasm32"))]
 use canban_ui_kit::*;
 #[cfg(not(target_arch = "wasm32"))]
-use std::time::Duration;
+use nsh_core::element::desktop::{MenuItem, popup_menu_at};
 
 /// Maximum inline roster rows shown inside `SwarmAnchor` before `+N more`.
 pub const MAX_INLINE_SWARM_VISIBLE_WORKERS: usize = 6;
@@ -141,14 +143,31 @@ pub struct TranscriptInspectorData {
     pub target_thread_id: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SwarmListData {
+    pub loading: bool,
+    pub loaded_once: bool,
+    pub swarms: Vec<SwarmGroupRecord>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SwarmListRpcResponse {
+    #[serde(default)]
+    swarms: Vec<SwarmGroupRecord>,
+}
+
 #[derive(Clone, Copy)]
 pub struct OrchestrationInspectorState {
     pub target: Signal<Option<InspectorTarget>>,
     pub tab: Signal<InspectorTab>,
     pub pane_width: Signal<f32>,
+    pub swarm_list: Signal<SwarmListData>,
     pub swarm_data: Signal<SwarmInspectorData>,
     pub board_data: Signal<BoardInspectorData>,
     pub transcript_data: Signal<TranscriptInspectorData>,
+    pub board_worker_filter: Signal<Option<String>>,
+    pub swarm_steer_draft: Signal<String>,
+    pub expanded_trace_items: Signal<BTreeSet<String>>,
     pub board_follow: Stored<bool>,
     pub transcript_follow: Stored<bool>,
     pub steer_draft: Signal<String>,
@@ -157,6 +176,7 @@ pub struct OrchestrationInspectorState {
     pub inline_steer_open: Signal<Option<String>>,
     pub inline_steer_draft: Signal<String>,
     pub delta_epoch: Signal<u64>,
+    swarm_list_gen: Stored<u64>,
     swarm_gen: Stored<u64>,
     board_gen: Stored<u64>,
     nested_gen: Stored<u64>,
@@ -173,11 +193,15 @@ impl OrchestrationInspectorState {
     pub fn new() -> Self {
         Self {
             target: signal(None),
-            tab: signal(InspectorTab::Roster),
+            tab: signal(InspectorTab::Board),
             pane_width: signal(DEFAULT_INSPECTOR_LEFT_WIDTH),
+            swarm_list: signal(SwarmListData::default()),
             swarm_data: signal(SwarmInspectorData::default()),
             board_data: signal(BoardInspectorData::default()),
             transcript_data: signal(TranscriptInspectorData::default()),
+            board_worker_filter: signal(None),
+            swarm_steer_draft: signal(String::new()),
+            expanded_trace_items: signal(BTreeSet::new()),
             board_follow: stored(true),
             transcript_follow: stored(true),
             steer_draft: signal(String::new()),
@@ -186,6 +210,7 @@ impl OrchestrationInspectorState {
             inline_steer_open: signal(None),
             inline_steer_draft: signal(String::new()),
             delta_epoch: signal(0),
+            swarm_list_gen: stored(0),
             swarm_gen: stored(0),
             board_gen: stored(0),
             nested_gen: stored(0),
@@ -211,6 +236,9 @@ impl OrchestrationInspectorState {
             let _ = self.target.try_set(None);
             let _ = self.control_error.try_set(String::new());
             let _ = self.inline_steer_open.try_set(None);
+            let _ = self.board_worker_filter.try_set(None);
+            let _ = self.swarm_steer_draft.try_set(String::new());
+            let _ = self.expanded_trace_items.try_set(BTreeSet::new());
             let _ = self.swarm_data.try_set(SwarmInspectorData::default());
             let _ = self.board_data.try_set(BoardInspectorData::default());
             let _ = self
@@ -219,6 +247,12 @@ impl OrchestrationInspectorState {
         });
         self.board_follow.replace(true);
         self.transcript_follow.replace(true);
+    }
+
+    fn bump_swarm_list_gen(self) -> u64 {
+        let next = self.swarm_list_gen.with(|g| g.wrapping_add(1));
+        self.swarm_list_gen.replace(next);
+        next
     }
 
     fn bump_swarm_gen(self) -> u64 {
@@ -357,6 +391,92 @@ pub fn truncate_inline(raw: &str, max_chars: usize) -> String {
         let prefix: String = compact.chars().take(max_chars.saturating_sub(1)).collect();
         format!("{prefix}…")
     }
+}
+
+/// Pure plan progress computation matching backend `compute_plan_progress`
+/// (counts `completed`, `done`, and `skipped` steps toward completion).
+pub fn compute_swarm_plan_progress(steps: &[SwarmPlanStep]) -> Option<SwarmPlanProgress> {
+    if steps.is_empty() {
+        return None;
+    }
+    let total = steps.len().min(u16::MAX as usize) as u16;
+    let done = steps
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.status.trim().to_ascii_lowercase().as_str(),
+                "completed" | "done" | "skipped"
+            )
+        })
+        .count()
+        .min(u16::MAX as usize) as u16;
+    Some(SwarmPlanProgress { done, total })
+}
+
+pub fn plan_step_glyph_and_color(status: &str) -> (&'static str, ThemeColor) {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "done" | "completed" => ("✓", SUCCESS),
+        "running" | "in_progress" => ("●", ACCENT),
+        "failed" | "error" => ("!", DANGER),
+        "skipped" => ("–", MUTED),
+        _ => ("○", MUTED),
+    }
+}
+
+pub fn normalize_handle(raw: &str) -> String {
+    raw.trim().trim_start_matches('@').to_ascii_lowercase()
+}
+
+pub fn board_message_is_done(msg: &SwarmBoardMessageRecord) -> bool {
+    let kind = msg.kind.trim().to_ascii_lowercase();
+    if matches!(kind.as_str(), "done" | "completed" | "result") {
+        return true;
+    }
+    let lower = msg.text.to_ascii_lowercase();
+    lower.starts_with("[done]") || lower.contains(" [done]") || lower.contains("\n[done]")
+}
+
+pub fn board_message_is_attention(msg: &SwarmBoardMessageRecord) -> bool {
+    let kind = msg.kind.trim().to_ascii_lowercase();
+    if matches!(
+        kind.as_str(),
+        "error" | "approval" | "alert" | "warning" | "blocked" | "failed"
+    ) {
+        return true;
+    }
+    let lower = msg.text.to_ascii_lowercase();
+    lower.contains("[error]") || lower.contains("[blocked]") || lower.contains("[approval]")
+}
+
+pub fn board_message_is_coordinator_or_all(msg: &SwarmBoardMessageRecord) -> bool {
+    if normalize_handle(&msg.sender) == "coordinator" {
+        return true;
+    }
+    msg.mentions
+        .iter()
+        .any(|m| matches!(normalize_handle(m).as_str(), "coordinator" | "all"))
+}
+
+pub fn board_message_rail_color(msg: &SwarmBoardMessageRecord) -> ThemeColor {
+    if board_message_is_attention(msg) {
+        ATTENTION
+    } else if board_message_is_done(msg) {
+        SUCCESS
+    } else if board_message_is_coordinator_or_all(msg) {
+        ACCENT
+    } else {
+        BORDER
+    }
+}
+
+pub fn board_message_matches_worker_filter(
+    msg: &SwarmBoardMessageRecord,
+    filter: Option<&str>,
+) -> bool {
+    let Some(f) = filter.map(normalize_handle).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    normalize_handle(&msg.sender) == f || msg.mentions.iter().any(|m| normalize_handle(m) == f)
 }
 
 // ---------------------------------------------------------------------------
@@ -951,6 +1071,13 @@ pub fn open_swarm_inspector(
         }));
         orch.tab.set(initial_tab);
         orch.control_error.set(String::new());
+        let switching_swarm = orch
+            .swarm_data
+            .with_untracked(|d| d.swarm_id != swarm_id || d.thread_id != thread_id);
+        if switching_swarm {
+            orch.board_worker_filter.set(None);
+            orch.expanded_trace_items.set(BTreeSet::new());
+        }
         orch.swarm_data.update(|d| {
             if d.swarm_id != swarm_id || d.thread_id != thread_id {
                 *d = SwarmInspectorData {
@@ -1008,6 +1135,7 @@ pub fn open_swarm_inspector(
         .unwrap_or_default();
     let sid = orch.swarm_data.with_untracked(|d| d.swarm_id.clone());
     fetch_swarm_get(ui, tid.clone(), sid.clone());
+    fetch_swarm_list(ui, Some(tid.clone()), true);
     if initial_tab == InspectorTab::Board {
         fetch_swarm_board_page(ui, tid.clone(), sid, None, None);
     } else if initial_tab == InspectorTab::Transcript
@@ -1325,6 +1453,94 @@ pub fn apply_orchestration_delta(
             }
         }
     }
+}
+
+pub fn fetch_swarm_list(ui: Ui, thread_id: Option<String>, include_completed: bool) {
+    if !ui.has_rpc_dispatcher() {
+        return;
+    }
+    let orch = ui.chats.orchestration;
+    let req_gen = orch.bump_swarm_list_gen();
+    orch.swarm_list.update(|d| {
+        d.loading = true;
+    });
+    let thread_id = thread_id
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty());
+    ui.spawn(async move {
+        let mut merged: BTreeMap<(String, String), SwarmGroupRecord> = BTreeMap::new();
+        let workspace_res = ui
+            .call_pane_rpc(
+                "swarm.list",
+                json!({
+                    "include_completed": include_completed,
+                    "limit": ORCHESTRATION_PAGE_LIMIT,
+                }),
+            )
+            .await;
+        if let Ok(Ok(resp)) = workspace_res.map(serde_json::from_value::<SwarmListRpcResponse>) {
+            for sw in resp.swarms {
+                let key = (sw.thread_id.clone(), sw.id.clone());
+                merged
+                    .entry(key)
+                    .and_modify(|cur| {
+                        if sw.updated_at >= cur.updated_at {
+                            *cur = sw.clone();
+                        }
+                    })
+                    .or_insert(sw);
+            }
+        }
+        if let Some(ref tid) = thread_id {
+            let thread_res = ui
+                .call_pane_rpc(
+                    "swarm.list",
+                    json!({
+                        "thread_id": tid,
+                        "include_completed": include_completed,
+                        "limit": ORCHESTRATION_PAGE_LIMIT,
+                    }),
+                )
+                .await;
+            if let Ok(Ok(resp)) = thread_res.map(serde_json::from_value::<SwarmListRpcResponse>) {
+                for mut sw in resp.swarms {
+                    if sw.thread_id.trim().is_empty() {
+                        sw.thread_id = tid.clone();
+                    } else if canban_types::split_qualified_host_id(&sw.thread_id).is_none()
+                        && let Some((host, _)) = canban_types::split_qualified_host_id(tid)
+                        && !host.is_empty()
+                        && host != "local"
+                    {
+                        sw.thread_id = canban_types::qualify_host_id(host, &sw.thread_id);
+                    }
+                    let key = (sw.thread_id.clone(), sw.id.clone());
+                    merged
+                        .entry(key)
+                        .and_modify(|cur| {
+                            if sw.updated_at >= cur.updated_at {
+                                *cur = sw.clone();
+                            }
+                        })
+                        .or_insert(sw);
+                }
+            }
+        }
+        if orch.swarm_list_gen.with(|g| *g) != req_gen {
+            return;
+        }
+        let mut swarms: Vec<SwarmGroupRecord> = merged.into_values().collect();
+        swarms.sort_by(|a, b| {
+            (!a.status.is_active())
+                .cmp(&!b.status.is_active())
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        orch.swarm_list.update(|d| {
+            d.loading = false;
+            d.loaded_once = true;
+            d.swarms = swarms;
+        });
+    });
 }
 
 pub fn fetch_swarm_get(ui: Ui, thread_id: String, swarm_id: String) {
@@ -1688,7 +1904,7 @@ fn desktop_status_indicator(state: AgentRunVisualState) -> AnyElement {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn desktop_elapsed_el(
+pub(crate) fn desktop_elapsed_el(
     ui: Ui,
     started_at: Option<u64>,
     finished_at: Option<u64>,
@@ -1702,30 +1918,47 @@ fn desktop_elapsed_el(
                 .flex_shrink_0()
                 .into_element(),
         ),
-        (Some(start), None) if start > 0 && is_running => {
-            let elapsed_sig = signal(state::format_elapsed_streaming(start, ui.now_ms()));
-            let timer = set_interval(Duration::from_millis(500), move || {
-                let _ = elapsed_sig.try_set(state::format_elapsed_streaming(start, ui.now_ms()));
-            });
-            cleanup(move || drop(timer));
+        (Some(start), None) if start > 0 && is_running => Some(
+            text(move || {
+                let now = ui.runtime_clock.get().max(ui.now_ms());
+                state::format_elapsed_streaming(start, now)
+            })
+            .text_size(px(11.))
+            .text_color(MUTED)
+            .tabular_nums()
+            .flex_shrink_0()
+            .into_element(),
+        ),
+        (Some(start), None) if start > 0 => {
+            let now = ui.runtime_clock.get_untracked().max(ui.now_ms());
             Some(
-                text(move || elapsed_sig.get())
+                muted(state::format_elapsed_streaming(start, now))
                     .text_size(px(11.))
-                    .text_color(MUTED)
                     .tabular_nums()
                     .flex_shrink_0()
                     .into_element(),
             )
         }
-        (Some(start), None) if start > 0 => Some(
-            muted(state::format_elapsed_streaming(start, ui.now_ms()))
-                .text_size(px(11.))
-                .tabular_nums()
-                .flex_shrink_0()
-                .into_element(),
-        ),
         _ => None,
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn desktop_live_relative_time_el(ui: Ui, ts_ms: u64) -> Option<AnyElement> {
+    if ts_ms == 0 {
+        return None;
+    }
+    Some(
+        text(move || {
+            let now = ui.runtime_clock.get().max(ui.now_ms());
+            state::format_message_timestamp(ts_ms, now)
+        })
+        .text_size(px(11.))
+        .text_color(MUTED)
+        .tabular_nums()
+        .flex_shrink_0()
+        .into_element(),
+    )
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2720,7 +2953,7 @@ pub(crate) fn render_swarm_anchor(
                 inspect_tid.clone(),
                 inspect_sid.clone(),
                 inspect_title.clone(),
-                InspectorTab::Roster,
+                InspectorTab::Board,
                 None,
             );
         }));
@@ -2952,8 +3185,384 @@ pub(crate) fn render_swarm_anchor(
 }
 
 // ---------------------------------------------------------------------------
-// Desktop Orchestration Inspector Side Pane (`reveal_split` right pane)
+// Desktop Orchestration Inspector (Right Workbench `Swarm` Tab)
 // ---------------------------------------------------------------------------
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SwarmSwitcherEntry {
+    pub(crate) thread_id: String,
+    pub(crate) thread_title: String,
+    pub(crate) swarm_id: String,
+    pub(crate) title: String,
+    pub(crate) status: SwarmStatus,
+    pub(crate) working: u16,
+    pub(crate) total: u16,
+    pub(crate) waiting_permission: u16,
+    pub(crate) plan_progress: Option<SwarmPlanProgress>,
+    pub(crate) started_at: u64,
+    pub(crate) finished_at: Option<u64>,
+    pub(crate) updated_at: u64,
+    pub(crate) in_current_thread: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn collect_switcher_swarms_untracked(ui: Ui) -> Vec<SwarmSwitcherEntry> {
+    let selected_tid = ui.chats.selected_thread.get_untracked();
+    let rpc_swarms = ui
+        .chats
+        .orchestration
+        .swarm_list
+        .with_untracked(|l| l.swarms.clone());
+
+    let mut thread_meta: BTreeMap<String, (String, Option<ThreadOrchestrationBadge>)> =
+        BTreeMap::new();
+    ui.snapshot.with_untracked(|s| {
+        for t in &s.chat_threads {
+            let label = if t.title.trim().is_empty() {
+                "Thread".to_owned()
+            } else {
+                t.title.trim().to_owned()
+            };
+            thread_meta.insert(t.id.clone(), (label, t.active_orchestration.clone()));
+        }
+    });
+
+    let mut by_key: BTreeMap<(String, String), SwarmSwitcherEntry> = BTreeMap::new();
+
+    for sw in rpc_swarms {
+        let tid = sw.thread_id.clone();
+        let (thread_title, badge) = thread_meta
+            .get(&tid)
+            .cloned()
+            .unwrap_or_else(|| ("Thread".to_owned(), None));
+        let (working, total, waiting_permission) = badge
+            .as_ref()
+            .filter(|b| b.active_swarm_id.as_deref() == Some(sw.id.as_str()))
+            .map(|b| (b.swarm_working, b.swarm_total, b.waiting_permission_count))
+            .unwrap_or((0, 0, 0));
+        let title = if sw.title.trim().is_empty() {
+            thread_title.clone()
+        } else {
+            sw.title.trim().to_owned()
+        };
+        let in_current_thread = !selected_tid.is_empty() && tid == selected_tid;
+        by_key.insert(
+            (tid.clone(), sw.id.clone()),
+            SwarmSwitcherEntry {
+                thread_id: tid,
+                thread_title,
+                swarm_id: sw.id,
+                title,
+                status: sw.status,
+                working,
+                total,
+                waiting_permission,
+                plan_progress: compute_swarm_plan_progress(&sw.plan_steps),
+                started_at: sw.started_at,
+                finished_at: sw.finished_at,
+                updated_at: sw.updated_at,
+                in_current_thread,
+            },
+        );
+    }
+
+    // Also include any active swarms surfaced in `snapshot.chat_threads` (0ms fallback & multi-host).
+    for (tid, (thread_title, badge)) in thread_meta {
+        let Some(o) = badge else {
+            continue;
+        };
+        let Some(sid) = o.active_swarm_id.clone() else {
+            continue;
+        };
+        let key = (tid.clone(), sid.clone());
+        if let Some(existing) = by_key.get_mut(&key) {
+            existing.working = existing.working.max(o.swarm_working);
+            existing.total = existing.total.max(o.swarm_total);
+            existing.waiting_permission =
+                existing.waiting_permission.max(o.waiting_permission_count);
+            continue;
+        }
+        let in_current_thread = !selected_tid.is_empty() && tid == selected_tid;
+        by_key.insert(
+            key,
+            SwarmSwitcherEntry {
+                thread_id: tid,
+                thread_title: thread_title.clone(),
+                swarm_id: sid,
+                title: thread_title,
+                status: SwarmStatus::Active,
+                working: o.swarm_working,
+                total: o.swarm_total,
+                waiting_permission: o.waiting_permission_count,
+                plan_progress: None,
+                started_at: 0,
+                finished_at: None,
+                updated_at: 0,
+                in_current_thread,
+            },
+        );
+    }
+
+    let mut list: Vec<SwarmSwitcherEntry> = by_key.into_values().collect();
+    list.sort_by(|a, b| {
+        b.in_current_thread
+            .cmp(&a.in_current_thread)
+            .then_with(|| b.status.is_active().cmp(&a.status.is_active()))
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.swarm_id.cmp(&b.swarm_id))
+    });
+    list
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn swarm_status_glyph(status: SwarmStatus, waiting_permission: u16) -> &'static str {
+    if waiting_permission > 0 {
+        "◉"
+    } else {
+        match status {
+            SwarmStatus::Active => "●",
+            SwarmStatus::Waiting => "◌",
+            SwarmStatus::Completed => "✓",
+            SwarmStatus::Failed => "!",
+            SwarmStatus::Cancelled => "–",
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn open_swarm_owning_thread(ui: Ui, thread_id: String, swarm_id: String, title: String) {
+    let orch = ui.chats.orchestration;
+    let cur_tab = orch.tab.get_untracked();
+    let cur_worker = orch
+        .transcript_data
+        .with_untracked(|t| (!t.selected_run_id.is_empty()).then(|| t.selected_run_id.clone()));
+    state::open_thread(ui, thread_id.clone());
+    open_swarm_inspector(ui, thread_id, swarm_id, title, cur_tab, cur_worker);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn build_swarm_switcher_menu(
+    ui: Ui,
+    active_swarm_id: Option<&str>,
+    active_thread_id: Option<&str>,
+    active_title: Option<&str>,
+) -> Vec<MenuItem> {
+    let entries = collect_switcher_swarms_untracked(ui);
+    let selected_tid = ui.chats.selected_thread.get_untracked();
+    let mut items = Vec::new();
+
+    let (current_entries, other_entries): (Vec<_>, Vec<_>) =
+        entries.into_iter().partition(|e| e.in_current_thread);
+
+    for entry in current_entries {
+        let is_cur = active_swarm_id == Some(entry.swarm_id.as_str())
+            && active_thread_id.is_none_or(|t| t == entry.thread_id);
+        let glyph = swarm_status_glyph(entry.status, entry.waiting_permission);
+        let mut lbl = format!("{glyph} {}", entry.title);
+        if let Some(plan) = entry.plan_progress {
+            lbl.push_str(&format!(" · {}/{}", plan.done, plan.total));
+        } else if entry.total > 0 {
+            lbl.push_str(&format!(" · {}/{}", entry.working, entry.total));
+        }
+        let tid = entry.thread_id;
+        let sid = entry.swarm_id;
+        let title = entry.title;
+        items.push(MenuItem::new(lbl).checked(is_cur).on_select(move || {
+            open_swarm_inspector(
+                ui,
+                tid.clone(),
+                sid.clone(),
+                title.clone(),
+                InspectorTab::Board,
+                None,
+            );
+        }));
+    }
+
+    if !items.is_empty() && !other_entries.is_empty() {
+        items.push(MenuItem::separator());
+    }
+
+    for entry in other_entries {
+        let is_cur = active_swarm_id == Some(entry.swarm_id.as_str())
+            && active_thread_id.is_none_or(|t| t == entry.thread_id);
+        let glyph = swarm_status_glyph(entry.status, entry.waiting_permission);
+        let lbl = if entry.title == entry.thread_title {
+            format!("{glyph} {}", entry.title)
+        } else {
+            format!("{glyph} {} · {}", entry.title, entry.thread_title)
+        };
+        let tid = entry.thread_id;
+        let sid = entry.swarm_id;
+        let title = entry.title;
+        items.push(MenuItem::new(lbl).checked(is_cur).on_select(move || {
+            open_swarm_inspector(
+                ui,
+                tid.clone(),
+                sid.clone(),
+                title.clone(),
+                InspectorTab::Board,
+                None,
+            );
+        }));
+    }
+
+    if let (Some(tid), Some(sid)) = (active_thread_id, active_swarm_id)
+        && !tid.is_empty()
+        && tid != selected_tid
+    {
+        if !items.is_empty() {
+            items.push(MenuItem::separator());
+        }
+        let open_tid = tid.to_owned();
+        let open_sid = sid.to_owned();
+        let open_title = active_title.unwrap_or("Swarm").to_owned();
+        items.push(MenuItem::new("Open Thread ↗").on_select(move || {
+            open_swarm_owning_thread(ui, open_tid.clone(), open_sid.clone(), open_title.clone());
+        }));
+    }
+
+    if items.is_empty() {
+        items.push(MenuItem::new("No swarms").disabled(true));
+    }
+    items
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn render_pin_toggle(ui: Ui) -> impl IntoElement {
+    let pinned = ui.files.swarm_pinned;
+    press_target()
+        .h(px(20.))
+        .px_1p5()
+        .rounded(px(4.))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .bg(move || if pinned.get() { SELECTED } else { CLEAR })
+        .hover(|s| s.bg(INSET))
+        .focus(|s| s.border_1().border_color(ACCENT))
+        .accessibility_label("Pin Swarm tab")
+        .tooltip(hint_tooltip(move || {
+            if pinned.get() {
+                "Unpin Swarm tab"
+            } else {
+                "Pin Swarm tab"
+            }
+        }))
+        .on_press(move || {
+            pinned.update(|p| *p = !*p);
+        })
+        .child(
+            text(move || if pinned.get() { "Pinned" } else { "Pin" })
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || if pinned.get() { ACCENT } else { MUTED }),
+        )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_worker_worktree(
+    ui: Ui,
+    thread_id: &str,
+    worker: &AgentRunRecord,
+) -> Option<crate::files::WorkbenchWorkerWorktree> {
+    let path = worker
+        .workspace_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())?;
+    let mode = worker
+        .workspace_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or("worktree")
+        .to_owned();
+    let (project_id, host_id, branch) = ui.snapshot.with_untracked(|s| {
+        let project_id = state::thread_scope_project_id(s, thread_id)
+            .or_else(|| ui.files.workbench_project.get_untracked())
+            .unwrap_or_else(|| ui.project.get_untracked());
+        let host_id = canban_types::split_qualified_host_id(thread_id)
+            .map(|(h, _)| h.to_owned())
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| s.host_of(thread_id).to_owned());
+        let host_id = if host_id.is_empty() {
+            "local".to_owned()
+        } else {
+            host_id
+        };
+        let branch = s
+            .worktrees
+            .iter()
+            .find(|w| w.path.trim() == path)
+            .map(|w| w.branch.clone())
+            .unwrap_or_default();
+        (project_id, host_id, branch)
+    });
+    Some(crate::files::WorkbenchWorkerWorktree {
+        worker_name: run_display_label(worker),
+        mode,
+        project_id,
+        host_id,
+        worktree_path: path.to_owned(),
+        branch,
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn render_worker_worktree_actions(ui: Ui, wt: crate::files::WorkbenchWorkerWorktree) -> View {
+    let btn = |label_txt: &'static str,
+               hint: &'static str,
+               wt_target: crate::files::WorkbenchWorkerWorktree,
+               tab: crate::files::sidebar::WorkbenchTab| {
+        let mut txt = text(label_txt)
+            .text_size(px(10.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(TEXT);
+        if label_txt == ">_" {
+            txt = txt.font_family(MONO_FONT);
+        }
+        press_target()
+            .h(px(20.))
+            .px_1p5()
+            .rounded(px(4.))
+            .bg(INSET)
+            .hover(|s| s.bg(SELECTED))
+            .focus(|s| s.border_1().border_color(ACCENT))
+            .items_center()
+            .justify_center()
+            .tooltip(hint_tooltip(hint))
+            .on_press(move || {
+                crate::files::sidebar::open_worker_worktree_tab(ui, wt_target.clone(), tab);
+            })
+            .child(txt)
+    };
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(3.))
+        .flex_shrink_0()
+        .child(btn(
+            "Diff",
+            "Open worker diff",
+            wt.clone(),
+            crate::files::sidebar::WorkbenchTab::Diff,
+        ))
+        .child(btn(
+            "Files",
+            "Browse worker files",
+            wt.clone(),
+            crate::files::sidebar::WorkbenchTab::Files,
+        ))
+        .child(btn(
+            ">_",
+            "Open worker shell",
+            wt,
+            crate::files::sidebar::WorkbenchTab::Shell,
+        ))
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn render_inspector_pane(ui: Ui) -> AnyElement {
@@ -2964,7 +3573,7 @@ pub fn render_inspector_pane(ui: Ui) -> AnyElement {
         .min_w(px(0.))
         .min_h(px(0.))
         .flex_col()
-        .bg(SURFACE)
+        .bg(BACKGROUND)
         .child(dynamic(move || {
             let Some(target) = orch.target.get() else {
                 return view().into_element();
@@ -2987,45 +3596,10 @@ pub fn render_inspector_pane(ui: Ui) -> AnyElement {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn inspector_header(title: String, on_close: impl Fn() + 'static) -> View {
-    view()
-        .w_full()
-        .min_h(px(40.))
-        .px_3()
-        .py_1p5()
-        .border_b_1()
-        .border_color(BORDER)
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .flex_shrink_0()
-        .child(
-            label(title)
-                .text_size(px(13.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(TEXT)
-                .truncate()
-                .flex_1()
-                .min_w(px(0.)),
-        )
-        .child(
-            press_target()
-                .w(px(24.))
-                .h(px(24.))
-                .rounded(px(5.))
-                .items_center()
-                .justify_center()
-                .hover(|s| s.bg(INSET))
-                .accessibility_label("Close Inspector")
-                .on_press(on_close)
-                .child(icon_tinted(Icon::Close, MUTED).w(px(13.)).h(px(13.))),
-        )
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn render_swarm_inspector(ui: Ui, thread_id: String, _swarm_id: String, title: String) -> View {
+fn render_swarm_context_strip(ui: Ui, thread_id: String, swarm_id: String, title: String) -> View {
     let orch = ui.chats.orchestration;
+    let switcher_ref = element_ref();
+
     let board_unread = computed(move || {
         let tab = orch.tab.get();
         let head = orch.swarm_data.with(|s| s.board_head_seq);
@@ -3033,62 +3607,282 @@ fn render_swarm_inspector(ui: Ui, thread_id: String, _swarm_id: String, title: S
         board_unread_count(tab, head, seen)
     });
 
-    let tabs_bar = view()
+    let header_meta = computed(move || {
+        orch.swarm_data.with(|d| {
+            let (status, started_at, finished_at, sw_title) = match d.swarm.as_ref() {
+                Some(sw) => (
+                    sw.status,
+                    (sw.started_at > 0).then_some(sw.started_at),
+                    sw.finished_at,
+                    (!sw.title.trim().is_empty()).then(|| sw.title.trim().to_owned()),
+                ),
+                None => (SwarmStatus::Active, None, None, None),
+            };
+            let attention = d
+                .roster
+                .iter()
+                .filter(|w| w.status == AgentRunStatus::WaitingPermission)
+                .count() as u16;
+            let plan = compute_swarm_plan_progress(&d.plan_steps);
+            (status, attention, started_at, finished_at, plan, sw_title)
+        })
+    });
+
+    let tid_cross = thread_id.clone();
+    let is_cross_thread = computed(move || {
+        let cur = ui.chats.selected_thread.get();
+        !tid_cross.is_empty() && !cur.is_empty() && cur != tid_cross
+    });
+
+    let tid_menu = thread_id.clone();
+    let sid_menu = swarm_id.clone();
+    let title_menu = title.clone();
+    let title_fallback = title.clone();
+
+    let switcher_btn = press_target()
+        .element_ref(&switcher_ref)
+        .h(px(22.))
+        .px_1p5()
+        .rounded(px(4.))
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .min_w(px(0.))
+        .hover(|s| s.bg(INSET))
+        .focus(|s| s.border_1().border_color(ACCENT))
+        .on_press(move || {
+            let cur_title = header_meta
+                .get_untracked()
+                .5
+                .unwrap_or_else(|| title_menu.clone());
+            fetch_swarm_list(ui, Some(tid_menu.clone()), true);
+            let items = build_swarm_switcher_menu(
+                ui,
+                Some(sid_menu.as_str()),
+                Some(tid_menu.as_str()),
+                Some(cur_title.as_str()),
+            );
+            ui.spawn(async move {
+                if let Some(bounds) = switcher_ref.measure().await {
+                    popup_menu_at(
+                        items,
+                        point(bounds.page.x, bounds.page.y + bounds.frame.size.height),
+                    )
+                    .await;
+                }
+            });
+        })
+        .child(dynamic(move || {
+            let (status, attention, _, _, _, _) = header_meta.get();
+            let indicator_state = if attention > 0 {
+                AgentRunVisualState::WaitingPermission
+            } else {
+                match status {
+                    SwarmStatus::Active => AgentRunVisualState::Running,
+                    SwarmStatus::Waiting => AgentRunVisualState::Waiting,
+                    SwarmStatus::Completed => AgentRunVisualState::Completed,
+                    SwarmStatus::Failed => AgentRunVisualState::Failed,
+                    SwarmStatus::Cancelled => AgentRunVisualState::Cancelled,
+                }
+            };
+            desktop_status_indicator(indicator_state)
+        }))
+        .child(
+            text(move || {
+                header_meta
+                    .get()
+                    .5
+                    .unwrap_or_else(|| title_fallback.clone())
+            })
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(TEXT)
+            .truncate()
+            .min_w(px(0.)),
+        )
+        .child(muted("▾").text_size(px(10.)).flex_shrink_0());
+
+    let tid_open_thread = thread_id;
+    let sid_open_thread = swarm_id;
+    let title_open_thread = title;
+
+    let open_thread_btn = when(
+        move || is_cross_thread.get(),
+        move || {
+            let tid = tid_open_thread.clone();
+            let sid = sid_open_thread.clone();
+            let ttl = title_open_thread.clone();
+            press_target()
+                .h(px(20.))
+                .px_1p5()
+                .rounded(px(4.))
+                .hover(|s| s.bg(INSET))
+                .focus(|s| s.border_1().border_color(ACCENT))
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .tooltip(hint_tooltip("Open swarm thread"))
+                .on_press(move || {
+                    let cur_title = header_meta.get_untracked().5.unwrap_or_else(|| ttl.clone());
+                    open_swarm_owning_thread(ui, tid.clone(), sid.clone(), cur_title);
+                })
+                .child(
+                    text("Open Thread ↗")
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ACCENT),
+                )
+        },
+    );
+
+    let middle_meta = dynamic(move || {
+        let (status, _, started_at, finished_at, plan, _) = header_meta.get();
+        let mut row = view().flex_row().items_center().gap_1p5().flex_shrink_0();
+        if let Some(elapsed) =
+            desktop_elapsed_el(ui, started_at, finished_at, status == SwarmStatus::Active)
+        {
+            row = row.child(elapsed);
+        }
+        if let Some(p) = plan
+            && p.total > 0
+        {
+            row = row.child(
+                muted(format!("{}/{}", p.done, p.total))
+                    .font_family(MONO_FONT)
+                    .text_size(px(10.5))
+                    .tabular_nums()
+                    .flex_shrink_0(),
+            );
+        }
+        row.into_element()
+    });
+
+    let seg_btn = move |label_txt: &'static str, target_tab: InspectorTab| {
+        press_target()
+            .h(px(20.))
+            .px_1p5()
+            .rounded(px(3.5))
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .flex_shrink_0()
+            .bg(move || {
+                if orch.tab.get() == target_tab {
+                    SELECTED
+                } else {
+                    CLEAR
+                }
+            })
+            .hover(|s| s.bg(INSET))
+            .focus(|s| s.border_1().border_color(ACCENT))
+            .on_press(move || select_inspector_tab(ui, target_tab))
+            .child(
+                text(label_txt)
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || {
+                        if orch.tab.get() == target_tab {
+                            TEXT
+                        } else {
+                            MUTED
+                        }
+                    }),
+            )
+            .child(when(
+                move || {
+                    (target_tab == InspectorTab::Board && board_unread.get() > 0)
+                        || (target_tab == InspectorTab::Roster
+                            && orch.tab.get() != InspectorTab::Roster
+                            && header_meta.get().1 > 0)
+                },
+                move || {
+                    let dot_color = if target_tab == InspectorTab::Roster {
+                        ATTENTION
+                    } else {
+                        ACCENT
+                    };
+                    view()
+                        .w(px(5.))
+                        .h(px(5.))
+                        .rounded(px(2.5))
+                        .bg(dot_color)
+                        .flex_shrink_0()
+                },
+            ))
+    };
+
+    let sub_view_seg = view()
+        .flex_row()
+        .items_center()
+        .gap(px(2.))
+        .p(px(2.))
+        .rounded(px(5.))
+        .bg(INSET)
+        .flex_shrink_0()
+        .child(seg_btn("Feed", InspectorTab::Board))
+        .child(seg_btn("Roster", InspectorTab::Roster))
+        .child(seg_btn("Trace", InspectorTab::Transcript));
+
+    view()
         .w_full()
-        .px_3()
-        .py_2()
+        .h(px(30.))
+        .px_2()
+        .bg(BACKGROUND)
         .border_b_1()
         .border_color(BORDER)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_1p5()
         .flex_shrink_0()
-        .child(dynamic(move || {
-            let unread = board_unread.get();
-            let board_label = if unread > 0 {
-                format!("Board · {unread}")
-            } else {
-                "Board".to_owned()
-            };
-            segmented()
-                .child(compact_segment(
-                    "Roster",
-                    None,
-                    move || orch.tab.get() == InspectorTab::Roster,
-                    move |_| select_inspector_tab(ui, InspectorTab::Roster),
-                ))
-                .child(compact_segment(
-                    board_label,
-                    None,
-                    move || orch.tab.get() == InspectorTab::Board,
-                    move |_| select_inspector_tab(ui, InspectorTab::Board),
-                ))
-                .child(compact_segment(
-                    "Transcript",
-                    None,
-                    move || orch.tab.get() == InspectorTab::Transcript,
-                    move |_| select_inspector_tab(ui, InspectorTab::Transcript),
-                ))
-        }));
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(switcher_btn)
+                .child(open_thread_btn),
+        )
+        .child(middle_meta)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .flex_shrink_0()
+                .child(sub_view_seg)
+                .child(render_pin_toggle(ui)),
+        )
+}
 
-    let tid_body = thread_id;
+#[cfg(not(target_arch = "wasm32"))]
+fn render_swarm_inspector(ui: Ui, thread_id: String, swarm_id: String, title: String) -> View {
+    let orch = ui.chats.orchestration;
+    let tid_body = thread_id.clone();
+
     view()
         .size_full()
         .min_w(px(0.))
         .min_h(px(0.))
         .flex_col()
-        .child(inspector_header(format!("Swarm · {title}"), move || {
-            close_inspector(ui);
-        }))
-        .child(tabs_bar)
+        .bg(BACKGROUND)
+        .child(render_swarm_context_strip(ui, thread_id, swarm_id, title))
         .child(
             view()
                 .flex_1()
                 .min_h(px(0.))
                 .min_w(px(0.))
                 .flex_col()
+                .bg(BACKGROUND)
                 .child(dynamic(move || match orch.tab.get() {
                     InspectorTab::Roster => {
                         render_inspector_roster_tab(ui, &tid_body).into_element()
                     }
-                    InspectorTab::Board => render_inspector_board_tab(ui).into_element(),
+                    InspectorTab::Board => {
+                        render_inspector_board_tab(ui, tid_body.clone()).into_element()
+                    }
                     InspectorTab::Transcript => {
                         render_inspector_transcript_tab(ui, &tid_body, true).into_element()
                     }
@@ -3098,21 +3892,212 @@ fn render_swarm_inspector(ui: Ui, thread_id: String, _swarm_id: String, title: S
 
 #[cfg(not(target_arch = "wasm32"))]
 fn render_subagent_inspector(ui: Ui, thread_id: String, _run_id: String, role: String) -> View {
+    let orch = ui.chats.orchestration;
+    let run_meta = computed(move || {
+        orch.transcript_data.with(|td| {
+            td.run.as_ref().map(|r| {
+                (
+                    classify_agent_run_enum(r.status),
+                    (r.started_at > 0).then_some(r.started_at),
+                    r.finished_at,
+                )
+            })
+        })
+    });
+
+    let strip = view()
+        .w_full()
+        .h(px(30.))
+        .px_2()
+        .bg(BACKGROUND)
+        .border_b_1()
+        .border_color(BORDER)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_1p5()
+        .flex_shrink_0()
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .child(dynamic(move || {
+                    let st = run_meta
+                        .get()
+                        .map(|(s, _, _)| s)
+                        .unwrap_or(AgentRunVisualState::Running);
+                    desktop_status_indicator(st)
+                }))
+                .child(
+                    label(role)
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(TEXT)
+                        .truncate()
+                        .flex_1()
+                        .min_w(px(0.)),
+                ),
+        )
+        .child(dynamic(move || {
+            if let Some((st, start, finish)) = run_meta.get()
+                && let Some(el) =
+                    desktop_elapsed_el(ui, start, finish, st == AgentRunVisualState::Running)
+            {
+                el
+            } else {
+                view().into_element()
+            }
+        }))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .flex_shrink_0()
+                .child(render_pin_toggle(ui))
+                .child(
+                    press_target()
+                        .w(px(20.))
+                        .h(px(20.))
+                        .rounded(px(4.))
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(INSET))
+                        .focus(|s| s.border_1().border_color(ACCENT))
+                        .accessibility_label("Close Inspector")
+                        .on_press(move || close_inspector(ui))
+                        .child(icon_tinted(Icon::Close, MUTED).w(px(12.)).h(px(12.))),
+                ),
+        );
+
     view()
         .size_full()
         .min_w(px(0.))
         .min_h(px(0.))
         .flex_col()
-        .child(inspector_header(format!("Subagent · {role}"), move || {
-            close_inspector(ui);
-        }))
+        .bg(BACKGROUND)
+        .child(strip)
         .child(
             view()
                 .flex_1()
                 .min_h(px(0.))
                 .min_w(px(0.))
                 .flex_col()
+                .bg(BACKGROUND)
                 .child(render_inspector_transcript_tab(ui, &thread_id, false)),
+        )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn render_roster_approval_row(
+    ui: Ui,
+    worker_label: Option<String>,
+    action_id: String,
+    pending_action: Option<PendingAction>,
+) -> View {
+    let title = pending_action
+        .as_ref()
+        .map(|a| a.title.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Approval required".to_owned());
+    let body: Option<String> = pending_action.as_ref().and_then(|a| {
+        a.payload
+            .get("body")
+            .or_else(|| a.payload.get("command"))
+            .or_else(|| a.payload.get("summary"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
+    let aid_approve = action_id.clone();
+    let aid_reject = action_id.clone();
+    let pa_approve = pending_action.clone();
+    let pa_reject = pending_action;
+    let aid_busy = action_id;
+    let busy = computed(move || ui.chats.resolving_actions.with(|s| s.contains(&aid_busy)));
+
+    let mut header = view()
+        .w_full()
+        .min_w(px(0.))
+        .flex_row()
+        .items_center()
+        .gap_1p5();
+    if let Some(w_lbl) = worker_label {
+        header = header.child(attention_chip_owned(w_lbl));
+    }
+    header = header.child(
+        label(title)
+            .text_size(px(12.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(TEXT)
+            .truncate()
+            .flex_1()
+            .min_w(px(0.)),
+    );
+
+    let mut block = view().w_full().min_w(px(0.)).gap_1().child(header);
+    if let Some(b) = body {
+        block = block.child(
+            muted(truncate_inline(&b, 180))
+                .text_size(px(11.5))
+                .select_text(),
+        );
+    }
+    block.child(
+        view()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .child(
+                compact_action("Approve", Variant::Primary, move |_| {
+                    if let Some(ref pa) = pa_approve {
+                        resolve_inline_pending_action(ui, pa, true);
+                    } else {
+                        state::resolve_action(
+                            ui,
+                            aid_approve.clone(),
+                            "approve".to_owned(),
+                            "Approve".to_owned(),
+                        );
+                    }
+                })
+                .disabled(move || busy.get()),
+            )
+            .child(
+                compact_action("Reject", Variant::Secondary, move |_| {
+                    if let Some(ref pa) = pa_reject {
+                        resolve_inline_pending_action(ui, pa, false);
+                    } else {
+                        state::resolve_action(
+                            ui,
+                            aid_reject.clone(),
+                            "reject".to_owned(),
+                            "Reject".to_owned(),
+                        );
+                    }
+                })
+                .disabled(move || busy.get()),
+            ),
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn attention_chip_owned(label_text: String) -> View {
+    view()
+        .px_1p5()
+        .py(px(1.))
+        .rounded(px(4.))
+        .bg(ATTENTION_SURFACE)
+        .flex_shrink_0()
+        .child(
+            text(label_text)
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ATTENTION),
         )
 }
 
@@ -3120,6 +4105,7 @@ fn render_subagent_inspector(ui: Ui, thread_id: String, _run_id: String, role: S
 fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoElement {
     let orch = ui.chats.orchestration;
     let tid = thread_id.to_owned();
+    let tid_render = thread_id.to_owned();
     let thread_actions: Memo<Vec<PendingAction>> = computed(move || {
         ui.snapshot.with(|s| {
             s.pending_actions
@@ -3133,203 +4119,541 @@ fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoElement {
         .flex_1()
         .min_h(px(0.))
         .w_full()
+        .bg(BACKGROUND)
         .child(dynamic(move || {
             let data = orch.swarm_data.get();
             let pending_actions = thread_actions.get();
-            let mut col = view().w_full().min_w(px(0.)).px_3().py_2().gap_2();
+            let runtime_caps = runtime_orchestration_caps_for_thread(ui, &tid_render);
+            let mut col = view().w_full().min_w(px(0.)).bg(BACKGROUND);
 
             if data.loading && data.swarm.is_none() {
                 return col
+                    .px_3()
+                    .py_2p5()
                     .child(muted("Loading…").text_size(px(12.)))
                     .into_element();
             }
             if !data.error.is_empty() {
                 col = col.child(
-                    label(data.error.clone())
-                        .text_size(px(12.))
-                        .text_color(ATTENTION),
+                    view()
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(BORDER)
+                        .child(
+                            label(data.error.clone())
+                                .text_size(px(12.))
+                                .text_color(DANGER),
+                        ),
                 );
             }
 
-            if let Some(ref sw) = data.swarm {
-                let elapsed = if sw.started_at > 0 {
-                    state::format_elapsed_streaming(
-                        sw.started_at,
-                        sw.finished_at.unwrap_or_else(|| ui.now_ms()),
-                    )
-                } else {
-                    String::new()
-                };
-                let plan_done = data
-                    .plan_steps
-                    .iter()
-                    .filter(|s| matches!(s.status.as_str(), "done" | "completed"))
-                    .count();
-                let mut summary_parts = vec![swarm_status_label(sw.status).to_owned()];
-                if !elapsed.is_empty() {
-                    summary_parts.push(elapsed);
+            // 1. Pinned Approvals Section (ONLY when attention_count > 0; 2px ATTENTION left rail).
+            let mut approvals: Vec<(Option<String>, String, Option<PendingAction>)> = Vec::new();
+            let mut seen_action_ids: BTreeSet<String> = BTreeSet::new();
+            for worker in &data.roster {
+                if classify_agent_run_enum(worker.status) == AgentRunVisualState::WaitingPermission
+                    && let Some(ref aid) = worker.pending_action_id
+                    && let Some(pa) = lookup_inline_pending_action(&pending_actions, aid)
+                    && seen_action_ids.insert(aid.clone())
+                {
+                    approvals.push((Some(run_display_label(worker)), aid.clone(), pa));
                 }
-                if !data.plan_steps.is_empty() {
-                    summary_parts.push(format!("{plan_done}/{} plan", data.plan_steps.len()));
+            }
+            for pa in &pending_actions {
+                if pa.status.is_open()
+                    && seen_action_ids.insert(pa.id.clone())
+                    && let Some(tag) = pending_action_source_tag(pa)
+                {
+                    approvals.push((Some(tag), pa.id.clone(), Some(pa.clone())));
                 }
-                col = col
-                    .child(
-                        muted(summary_parts.join(" · "))
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .tabular_nums(),
-                    )
-                    .child(hairline_sep());
             }
 
+            if !approvals.is_empty() {
+                let mut approvals_sec = view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .pl_2p5()
+                    .pr_3()
+                    .py_2()
+                    .border_l(px(2.))
+                    .border_color(ATTENTION)
+                    .border_b_1()
+                    .border_color(BORDER)
+                    .gap_2()
+                    .child(
+                        text(format!("APPROVALS · {}", approvals.len()))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ATTENTION),
+                    );
+                for (idx, (worker_tag, aid, pa)) in approvals.into_iter().enumerate() {
+                    if idx > 0 {
+                        approvals_sec = approvals_sec.child(hairline_sep());
+                    }
+                    approvals_sec =
+                        approvals_sec.child(render_roster_approval_row(ui, worker_tag, aid, pa));
+                }
+                col = col.child(approvals_sec);
+            }
+
+            // 2. Flat High-Density Worker Rows (1px hairlines, 2px semantic left rails).
             col = col.child(
-                muted(format!("WORKERS ({})", data.roster.len()))
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::SEMIBOLD),
+                view()
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .border_b_1()
+                    .border_color(BORDER)
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        muted(format!("WORKERS · {}", data.roster.len()))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .tabular_nums(),
+                    ),
             );
 
-            for (idx, worker) in data.roster.iter().enumerate() {
-                if idx > 0 {
-                    col = col.child(hairline_sep());
-                }
+            for worker in &data.roster {
                 let st = classify_agent_run_enum(worker.status);
+                let rail_color = agent_run_rail_color(st);
                 let worker_label = run_display_label(worker);
                 let wid_open = worker.id.clone();
-                let elapsed = if worker.started_at > 0 {
-                    state::format_elapsed_streaming(
-                        worker.started_at,
-                        worker.finished_at.unwrap_or_else(|| ui.now_ms()),
+                let wid_trace = worker.id.clone();
+                let elapsed_el = desktop_elapsed_el(
+                    ui,
+                    (worker.started_at > 0).then_some(worker.started_at),
+                    worker.finished_at,
+                    st == AgentRunVisualState::Running,
+                );
+                let model_chip = worker
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let ws_mode_chip = worker
+                    .workspace_mode
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("inherit"))
+                    .map(str::to_owned);
+
+                // Line 1: live dot + @name + model chip + workspace_mode chip + live elapsed + step_count
+                let mut line1 = view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        press_target()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .min_w(px(0.))
+                            .rounded(px(4.))
+                            .hover(|s| s.bg(INSET))
+                            .focus(|s| s.border_1().border_color(ACCENT))
+                            .on_press(move || select_transcript_worker(ui, wid_open.clone()))
+                            .child(desktop_status_indicator(st))
+                            .child(
+                                label(worker_label)
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(TEXT)
+                                    .truncate()
+                                    .min_w(px(0.)),
+                            ),
+                    );
+                if let Some(m) = model_chip {
+                    line1 = line1.child(inset_chip(m, MUTED));
+                }
+                if let Some(mode) = ws_mode_chip {
+                    line1 = line1.child(inset_chip(mode, ACCENT));
+                }
+                if worker.depth > 1 {
+                    line1 = line1.child(inset_chip(format!("d{}", worker.depth), MUTED));
+                }
+                line1 = line1.child(view().flex_1().min_w(px(0.)));
+                if let Some(el) = elapsed_el {
+                    line1 = line1.child(el);
+                }
+                if worker.step_count > 0 {
+                    let steps_txt = if worker.step_count == 1 {
+                        "1 tool".to_owned()
+                    } else {
+                        format!("{} tools", worker.step_count)
+                    };
+                    line1 = line1.child(
+                        muted(steps_txt)
+                            .font_family(MONO_FONT)
+                            .text_size(px(10.5))
+                            .tabular_nums()
+                            .flex_shrink_0(),
+                    );
+                }
+
+                // Line 2: error (DANGER when failed) OR latest_activity OR task summary
+                let line2: Option<AnyElement> = if st == AgentRunVisualState::Failed
+                    && let Some(err) = worker
+                        .error
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    Some(
+                        label(truncate_inline(err, 180))
+                            .text_size(px(11.5))
+                            .text_color(DANGER)
+                            .select_text()
+                            .into_element(),
+                    )
+                } else if let Some(act) = worker
+                    .latest_activity
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(
+                        muted(truncate_inline(act, 140))
+                            .text_size(px(11.5))
+                            .truncate()
+                            .min_w(px(0.))
+                            .into_element(),
+                    )
+                } else if !worker.task.trim().is_empty() {
+                    Some(
+                        muted(truncate_inline(&worker.task, 140))
+                            .text_size(px(11.5))
+                            .truncate()
+                            .min_w(px(0.))
+                            .into_element(),
                     )
                 } else {
-                    String::new()
+                    Some(
+                        muted(agent_run_status_label(st))
+                            .text_size(px(11.5))
+                            .into_element(),
+                    )
                 };
 
-                let mut top = view()
+                // Line 3: Trace › + capability-gated Steer/Stop/Resume + Cross-Workbench Worktree buttons
+                let has_child_session = worker
+                    .provider_session_id
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+                let ctrl_caps =
+                    control_caps_for_run(runtime_caps, worker.status, has_child_session);
+                let rid_busy = worker.id.clone();
+                let busy = computed(move || orch.control_busy.with(|s| s.contains(&rid_busy)));
+
+                let mut left_actions = view()
+                    .flex_row()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_1()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(
+                        press_target()
+                            .h(px(20.))
+                            .px_1p5()
+                            .rounded(px(4.))
+                            .hover(|s| s.bg(INSET))
+                            .focus(|s| s.border_1().border_color(ACCENT))
+                            .items_center()
+                            .justify_center()
+                            .on_press(move || select_transcript_worker(ui, wid_trace.clone()))
+                            .child(
+                                text("Trace ›")
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ACCENT),
+                            ),
+                    );
+
+                if ctrl_caps.steer {
+                    let rid_toggle = worker.id.clone();
+                    left_actions = left_actions.child(
+                        press_target()
+                            .h(px(20.))
+                            .px_1p5()
+                            .rounded(px(4.))
+                            .hover(|s| s.bg(INSET))
+                            .focus(|s| s.border_1().border_color(ACCENT))
+                            .items_center()
+                            .justify_center()
+                            .on_press(move || {
+                                if busy.get_untracked() {
+                                    return;
+                                }
+                                orch.inline_steer_open.update(|cur| {
+                                    if cur.as_deref() == Some(rid_toggle.as_str()) {
+                                        *cur = None;
+                                    } else {
+                                        *cur = Some(rid_toggle.clone());
+                                    }
+                                });
+                            })
+                            .child(
+                                text("Steer")
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(MUTED),
+                            ),
+                    );
+                }
+                if ctrl_caps.kill {
+                    let tid_k = tid_render.clone();
+                    let rid_k = worker.id.clone();
+                    left_actions = left_actions.child(
+                        press_target()
+                            .h(px(20.))
+                            .px_1p5()
+                            .rounded(px(4.))
+                            .hover(|s| s.bg(INSET))
+                            .focus(|s| s.border_1().border_color(ACCENT))
+                            .items_center()
+                            .justify_center()
+                            .on_press(move || {
+                                if !busy.get_untracked() {
+                                    send_run_control(
+                                        ui,
+                                        tid_k.clone(),
+                                        rid_k.clone(),
+                                        AgentRunControlAction::Cancel,
+                                    );
+                                }
+                            })
+                            .child(
+                                text("Stop")
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(MUTED),
+                            ),
+                    );
+                }
+                if ctrl_caps.resume {
+                    let tid_r = tid_render.clone();
+                    let rid_r = worker.id.clone();
+                    left_actions = left_actions.child(
+                        press_target()
+                            .h(px(20.))
+                            .px_1p5()
+                            .rounded(px(4.))
+                            .hover(|s| s.bg(INSET))
+                            .focus(|s| s.border_1().border_color(ACCENT))
+                            .items_center()
+                            .justify_center()
+                            .on_press(move || {
+                                if !busy.get_untracked() {
+                                    send_run_control(
+                                        ui,
+                                        tid_r.clone(),
+                                        rid_r.clone(),
+                                        AgentRunControlAction::Resume { text: None },
+                                    );
+                                }
+                            })
+                            .child(
+                                text("Resume")
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(MUTED),
+                            ),
+                    );
+                }
+
+                let mut actions_row = view()
                     .w_full()
                     .min_w(px(0.))
                     .flex_row()
                     .items_center()
                     .justify_between()
                     .gap_1p5()
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .child(desktop_status_indicator(st))
-                            .child(
-                                label(worker_label)
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .truncate()
-                                    .min_w(px(0.)),
-                            ),
-                    );
-                if let Some(ref m) = worker.model {
-                    top = top.child(muted(m.clone()).text_size(px(11.)).flex_shrink_0());
+                    .child(left_actions);
+
+                if let Some(wt) = resolve_worker_worktree(ui, &tid_render, worker) {
+                    actions_row = actions_row.child(render_worker_worktree_actions(ui, wt));
                 }
 
-                let mut meta_parts = vec![agent_run_status_label(st).to_owned()];
-                if !elapsed.is_empty() {
-                    meta_parts.push(elapsed);
-                }
-                if worker.depth > 1 {
-                    meta_parts.push(format!("depth {}", worker.depth));
-                }
+                let mut worker_row = view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .pl_2p5()
+                    .pr_3()
+                    .py_2()
+                    .border_l(px(2.))
+                    .border_color(rail_color)
+                    .border_b_1()
+                    .border_color(BORDER)
+                    .gap_1()
+                    .child(line1)
+                    .children(line2)
+                    .child(actions_row);
 
-                let mut worker_col = view().w_full().min_w(px(0.)).py_1().gap_1().child(
-                    press_target()
-                        .w_full()
-                        .min_w(px(0.))
-                        .rounded(px(4.))
-                        .px_1()
-                        .py_0p5()
-                        .hover(|s| s.bg(INSET))
-                        .on_press(move || select_transcript_worker(ui, wid_open.clone()))
-                        .gap_0p5()
-                        .child(top)
-                        .child(
+                if ctrl_caps.steer {
+                    let rid_check = worker.id.clone();
+                    let tid_send = tid_render.clone();
+                    let rid_send = worker.id.clone();
+                    let steer_open = computed(move || {
+                        orch.inline_steer_open
+                            .with(|open| open.as_deref() == Some(rid_check.as_str()))
+                    });
+                    worker_row = worker_row.child(when(
+                        move || steer_open.get(),
+                        move || {
+                            let tid_submit = tid_send.clone();
+                            let rid_submit = rid_send.clone();
+                            let tid_btn = tid_send.clone();
+                            let rid_btn = rid_send.clone();
                             view()
                                 .w_full()
+                                .pt_0p5()
                                 .flex_row()
                                 .items_center()
-                                .justify_between()
                                 .gap_1p5()
                                 .child(
-                                    muted(meta_parts.join(" · "))
-                                        .text_size(px(11.))
-                                        .tabular_nums()
-                                        .truncate()
+                                    nsh_base::input()
+                                        .value(move || orch.inline_steer_draft.get())
+                                        .on_change(move |v: &str| {
+                                            orch.inline_steer_draft.set(v.to_owned())
+                                        })
+                                        .on_submit(move |_: &str| {
+                                            let txt = orch.inline_steer_draft.get_untracked();
+                                            if !busy.get_untracked() && !txt.trim().is_empty() {
+                                                send_run_control(
+                                                    ui,
+                                                    tid_submit.clone(),
+                                                    rid_submit.clone(),
+                                                    AgentRunControlAction::Steer { text: txt },
+                                                );
+                                            }
+                                        })
+                                        .placeholder("Steer worker…")
                                         .flex_1()
-                                        .min_w(px(0.)),
-                                )
-                                .child(muted("›").text_size(px(12.)).flex_shrink_0()),
-                        )
-                        .children(
-                            worker
-                                .latest_activity
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(|act| {
-                                    muted(truncate_inline(act, 96))
-                                        .text_size(px(11.5))
-                                        .truncate()
                                         .min_w(px(0.))
-                                }),
-                        ),
-                );
-
-                if st == AgentRunVisualState::WaitingPermission
-                    && let Some(ref aid) = worker.pending_action_id
-                    && let Some(pa) = lookup_inline_pending_action(&pending_actions, aid)
-                {
-                    worker_col =
-                        worker_col.child(render_inline_approval_block(ui, aid.clone(), pa));
+                                        .h(px(26.))
+                                        .px_2()
+                                        .rounded(px(5.))
+                                        .bg(INSET)
+                                        .text_size(px(11.5))
+                                        .text_color(TEXT),
+                                )
+                                .child(
+                                    compact_action("Send", Variant::Primary, move |_| {
+                                        let txt = orch.inline_steer_draft.get_untracked();
+                                        if !txt.trim().is_empty() {
+                                            send_run_control(
+                                                ui,
+                                                tid_btn.clone(),
+                                                rid_btn.clone(),
+                                                AgentRunControlAction::Steer { text: txt },
+                                            );
+                                        }
+                                    })
+                                    .disabled(move || {
+                                        busy.get()
+                                            || orch.inline_steer_draft.with(|s| s.trim().is_empty())
+                                    }),
+                                )
+                        },
+                    ));
                 }
-                col = col.child(worker_col);
+
+                col = col.child(worker_row);
             }
 
-            if !data.plan_steps.is_empty() {
-                let done_count = data
-                    .plan_steps
-                    .iter()
-                    .filter(|s| matches!(s.status.as_str(), "done" | "completed"))
-                    .count();
-                col = col.child(hairline_sep()).child(
-                    muted(format!("PLAN ({done_count}/{})", data.plan_steps.len()))
+            // 3. Plan Checklist (1px top hairline, parity with backend compute_plan_progress).
+            if let Some(plan) = compute_swarm_plan_progress(&data.plan_steps) {
+                let mut owner_to_run_id: BTreeMap<String, String> = BTreeMap::new();
+                for w in &data.roster {
+                    if let Some(ref rn) = w.roster_name {
+                        let key = normalize_handle(rn);
+                        if !key.is_empty() {
+                            owner_to_run_id.insert(key, w.id.clone());
+                        }
+                    }
+                    let role_key = normalize_handle(&w.role);
+                    if !role_key.is_empty() {
+                        owner_to_run_id
+                            .entry(role_key)
+                            .or_insert_with(|| w.id.clone());
+                    }
+                }
+
+                let mut plan_sec = view().w_full().min_w(px(0.)).px_3().py_2().gap_1p5().child(
+                    muted(format!("PLAN · {}/{}", plan.done, plan.total))
                         .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD),
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .tabular_nums(),
                 );
                 for step in &data.plan_steps {
-                    let (glyph, color) = match step.status.as_str() {
-                        "done" | "completed" => ("✓", SUCCESS),
-                        "running" | "in_progress" => ("●", ACCENT),
-                        "failed" => ("!", ATTENTION),
-                        _ => ("○", MUTED),
-                    };
-                    col = col.child(
-                        view()
-                            .w_full()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                text(glyph)
-                                    .text_size(px(11.5))
-                                    .text_color(color)
-                                    .flex_shrink_0(),
-                            )
-                            .child(
-                                label(step.label.clone())
-                                    .text_size(px(12.))
-                                    .flex_1()
-                                    .min_w(px(0.)),
-                            ),
+                    let (glyph, color) = plan_step_glyph_and_color(&step.status);
+                    let is_muted_step = matches!(
+                        step.status.trim().to_ascii_lowercase().as_str(),
+                        "done" | "completed" | "skipped"
                     );
+                    let mut step_row = view()
+                        .w_full()
+                        .min_w(px(0.))
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            text(glyph)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(color)
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            label(step.label.clone())
+                                .text_size(px(12.))
+                                .text_color(if is_muted_step { MUTED } else { TEXT })
+                                .flex_1()
+                                .min_w(px(0.)),
+                        );
+                    if let Some(owner) = step
+                        .owner
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let owner_display = format!("@{}", owner.trim_start_matches('@'));
+                        if let Some(run_id) = owner_to_run_id.get(&normalize_handle(owner)).cloned()
+                        {
+                            step_row = step_row.child(
+                                press_target()
+                                    .px_1()
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .hover(|s| s.bg(INSET))
+                                    .focus(|s| s.border_1().border_color(ACCENT))
+                                    .flex_shrink_0()
+                                    .on_press(move || select_transcript_worker(ui, run_id.clone()))
+                                    .child(
+                                        muted(owner_display)
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(10.5)),
+                                    ),
+                            );
+                        } else {
+                            step_row = step_row.child(
+                                muted(owner_display)
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(10.5))
+                                    .flex_shrink_0(),
+                            );
+                        }
+                    }
+                    plan_sec = plan_sec.child(step_row);
                 }
+                col = col.child(plan_sec);
             }
 
             col.into_element()
@@ -3337,26 +4661,204 @@ fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoElement {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn render_inspector_board_tab(ui: Ui) -> View {
+fn feed_pill_status_dot(state: AgentRunVisualState) -> AnyElement {
+    match state {
+        AgentRunVisualState::Running => live_dot(ACCENT).into_element(),
+        AgentRunVisualState::WaitingPermission | AgentRunVisualState::Failed => {
+            live_dot(ATTENTION).into_element()
+        }
+        AgentRunVisualState::Completed => status_dot(SUCCESS).into_element(),
+        _ => status_dot(MUTED).into_element(),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn render_inspector_board_tab(ui: Ui, thread_id: String) -> View {
     let orch = ui.chats.orchestration;
     let scroll_ref = element_ref();
     let last_layout_height = stored(0.0_f32);
     let show_latest = signal(false);
+    let scrolled_base_seq = signal(0u64);
 
+    let swarm_is_live = computed(move || {
+        orch.swarm_data
+            .with(|d| d.swarm.as_ref().is_some_and(|s| s.status.is_active()))
+    });
+
+    let unread_below = computed(move || {
+        if !show_latest.get() {
+            return 0;
+        }
+        let base = scrolled_base_seq.get();
+        let head = orch.board_data.with(|b| b.head_seq);
+        if base > 0 {
+            head.saturating_sub(base)
+        } else {
+            0
+        }
+    });
+
+    // Pinned Compact Worker Pill Strip (1px bottom hairline).
+    let worker_pill_strip = dynamic(move || {
+        let roster = orch.swarm_data.with(|d| d.roster.clone());
+        let active_filter = orch.board_worker_filter.get();
+        if roster.is_empty() {
+            return view().into_element();
+        }
+        let mut strip = view()
+            .w_full()
+            .min_w(px(0.))
+            .px_2p5()
+            .py_1()
+            .bg(BACKGROUND)
+            .border_b_1()
+            .border_color(BORDER)
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .flex_shrink_0();
+
+        let all_active = active_filter.is_none();
+        strip = strip.child(
+            press_target()
+                .h(px(20.))
+                .px_1p5()
+                .rounded(px(4.))
+                .bg(if all_active { SELECTED } else { INSET })
+                .hover(|s| s.bg(SELECTED))
+                .focus(|s| s.border_1().border_color(ACCENT))
+                .items_center()
+                .justify_center()
+                .on_press(move || orch.board_worker_filter.set(None))
+                .child(
+                    text("All")
+                        .text_size(px(11.))
+                        .font_weight(if all_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if all_active { TEXT } else { MUTED }),
+                ),
+        );
+
+        for w in &roster {
+            let st = classify_agent_run_enum(w.status);
+            let display = run_display_label(w);
+            let handle = normalize_handle(&display);
+            let is_selected = active_filter.as_deref() == Some(handle.as_str());
+            let handle_toggle = handle.clone();
+            let wid_trace = w.id.clone();
+            let trace_hint = format!("Open {display} Trace");
+
+            let pill_bg = if is_selected {
+                SELECTED
+            } else if matches!(
+                st,
+                AgentRunVisualState::WaitingPermission | AgentRunVisualState::Failed
+            ) {
+                ATTENTION_SURFACE
+            } else {
+                INSET
+            };
+
+            let pill = view()
+                .h(px(20.))
+                .rounded(px(4.))
+                .bg(pill_bg)
+                .flex_row()
+                .items_center()
+                .flex_shrink_0()
+                .child(
+                    press_target()
+                        .h_full()
+                        .pl_1p5()
+                        .pr_1()
+                        .rounded(px(4.))
+                        .hover(|s| s.bg(SELECTED))
+                        .focus(|s| s.border_1().border_color(ACCENT))
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .on_press(move || {
+                            orch.board_worker_filter.update(|cur| {
+                                if cur.as_deref() == Some(handle_toggle.as_str()) {
+                                    *cur = None;
+                                } else {
+                                    *cur = Some(handle_toggle.clone());
+                                }
+                            });
+                        })
+                        .child(feed_pill_status_dot(st))
+                        .child(
+                            text(display)
+                                .text_size(px(11.))
+                                .font_weight(if is_selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if is_selected {
+                                    TEXT
+                                } else if matches!(
+                                    st,
+                                    AgentRunVisualState::WaitingPermission
+                                        | AgentRunVisualState::Failed
+                                ) {
+                                    ATTENTION
+                                } else {
+                                    MUTED
+                                }),
+                        ),
+                )
+                .child(
+                    press_target()
+                        .h_full()
+                        .px_1()
+                        .rounded(px(4.))
+                        .hover(|s| s.bg(SELECTED))
+                        .focus(|s| s.border_1().border_color(ACCENT))
+                        .items_center()
+                        .justify_center()
+                        .tooltip(hint_tooltip(trace_hint))
+                        .on_press(move || select_transcript_worker(ui, wid_trace.clone()))
+                        .child(muted("›").text_size(px(11.))),
+                );
+            strip = strip.child(pill);
+        }
+
+        strip.into_element()
+    });
+
+    let tid_feed = thread_id.clone();
     let list = scroll()
         .element_ref(&scroll_ref)
         .flex_1()
         .min_h(px(0.))
         .w_full()
+        .bg(BACKGROUND)
         .on_scroll(move |ev: &ScrollEvent| {
             let dist = ev.content_size.height.0 - ev.offset.y.0 - ev.size.height.0;
             let cur_follow = orch.board_follow.with(|f| *f);
             let near_bottom = canban_types::next_chat_follow_state(cur_follow, dist, 48.0);
             if near_bottom != cur_follow {
                 orch.board_follow.replace(near_bottom);
+                if !near_bottom {
+                    let cur_head = orch.board_data.with_untracked(|b| b.head_seq);
+                    scrolled_base_seq.set(cur_head);
+                } else {
+                    scrolled_base_seq.set(0);
+                }
             }
             let want_pill = !near_bottom && ev.content_size.height.0 > ev.size.height.0 + 48.0;
             if show_latest.get_untracked() != want_pill {
+                if want_pill && scrolled_base_seq.get_untracked() == 0 {
+                    let cur_head = orch.board_data.with_untracked(|b| b.head_seq);
+                    scrolled_base_seq.set(cur_head);
+                } else if !want_pill {
+                    scrolled_base_seq.set(0);
+                }
                 show_latest.set(want_pill);
             }
         })
@@ -3375,18 +4877,46 @@ fn render_inspector_board_tab(ui: Ui) -> View {
                 })
                 .child(dynamic(move || {
                     let data = orch.board_data.get();
-                    let mut col = view().w_full().min_w(px(0.)).px_3().py_2().gap_2();
+                    let worker_filter = orch.board_worker_filter.get();
+                    let roster_map: BTreeMap<String, String> =
+                        orch.swarm_data.with_untracked(|d| {
+                            let mut map = BTreeMap::new();
+                            for w in &d.roster {
+                                if let Some(ref rn) = w.roster_name {
+                                    let k = normalize_handle(rn);
+                                    if !k.is_empty() {
+                                        map.insert(k, w.id.clone());
+                                    }
+                                }
+                                let rk = normalize_handle(&w.role);
+                                if !rk.is_empty() {
+                                    map.entry(rk).or_insert_with(|| w.id.clone());
+                                }
+                            }
+                            map
+                        });
+                    let mut col = view().w_full().min_w(px(0.)).bg(BACKGROUND);
 
                     if data.loading && data.messages.is_empty() {
                         return col
+                            .px_3()
+                            .py_2p5()
                             .child(muted("Loading…").text_size(px(12.)))
                             .into_element();
                     }
                     if !data.error.is_empty() {
                         col = col.child(
-                            label(data.error.clone())
-                                .text_size(px(12.))
-                                .text_color(ATTENTION),
+                            view()
+                                .w_full()
+                                .px_3()
+                                .py_2()
+                                .border_b_1()
+                                .border_color(BORDER)
+                                .child(
+                                    label(data.error.clone())
+                                        .text_size(px(12.))
+                                        .text_color(DANGER),
+                                ),
                         );
                     }
                     if data.has_more {
@@ -3398,80 +4928,263 @@ fn render_inspector_board_tab(ui: Ui) -> View {
                         } else {
                             "↑ Load older".to_owned()
                         };
-                        col = col
-                            .child(
-                                compact_action(load_label, Variant::Quiet, move |_| {
-                                    load_older_board_messages(ui);
-                                })
-                                .disabled(data.loading_older),
-                            )
-                            .child(hairline_sep());
-                    }
-
-                    for (idx, msg) in data.messages.iter().enumerate() {
-                        if idx > 0 {
-                            col = col.child(hairline_sep());
-                        }
-                        let ts = if msg.created_at > 0 {
-                            state::format_message_timestamp(msg.created_at, ui.now_ms())
-                        } else {
-                            String::new()
-                        };
                         col = col.child(
                             view()
                                 .w_full()
-                                .min_w(px(0.))
-                                .py_1()
-                                .gap_1()
+                                .px_3()
+                                .py_1p5()
+                                .border_b_1()
+                                .border_color(BORDER)
                                 .child(
-                                    view()
-                                        .w_full()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap_1p5()
-                                                .min_w(px(0.))
-                                                .flex_1()
-                                                .child(
-                                                    muted(format!("#{}", msg.seq))
-                                                        .font_family(MONO_FONT)
-                                                        .text_size(px(11.))
-                                                        .flex_shrink_0(),
-                                                )
-                                                .child(
-                                                    label(format!(
-                                                        "@{}",
-                                                        msg.sender.trim_start_matches('@')
-                                                    ))
-                                                    .text_size(px(12.))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .truncate()
-                                                    .min_w(px(0.)),
-                                                ),
-                                        )
-                                        .children((!ts.is_empty()).then(|| {
-                                            muted(ts)
-                                                .text_size(px(11.))
-                                                .tabular_nums()
-                                                .flex_shrink_0()
-                                        })),
-                                )
-                                .child(
-                                    label(msg.text.clone())
-                                        .text_size(px(12.))
-                                        .text_color(TEXT)
-                                        .select_text(),
+                                    compact_action(load_label, Variant::Quiet, move |_| {
+                                        load_older_board_messages(ui);
+                                    })
+                                    .disabled(data.loading_older),
                                 ),
                         );
+                    }
+
+                    let filtered: Vec<&SwarmBoardMessageRecord> = data
+                        .messages
+                        .iter()
+                        .filter(|m| {
+                            board_message_matches_worker_filter(m, worker_filter.as_deref())
+                        })
+                        .collect();
+
+                    if filtered.is_empty() {
+                        return col
+                            .px_3()
+                            .py_4()
+                            .child(muted("No messages").text_size(px(12.)))
+                            .into_element();
+                    }
+
+                    for msg in filtered {
+                        let rail_color = board_message_rail_color(msg);
+                        let sender_clean = msg.sender.trim().trim_start_matches('@');
+                        let sender_handle = normalize_handle(&msg.sender);
+                        let sender_run_id = roster_map.get(&sender_handle).cloned();
+                        let sender_is_coord = sender_handle == "coordinator";
+                        let is_done = board_message_is_done(msg);
+                        let is_attn = board_message_is_attention(msg);
+                        let kind_clean = msg.kind.trim();
+                        let show_kind_chip = !kind_clean.is_empty()
+                            && !kind_clean.eq_ignore_ascii_case("message")
+                            && !kind_clean.eq_ignore_ascii_case("post")
+                            && !is_done;
+
+                        let sender_btn = press_target()
+                            .px_1()
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .hover(|s| s.bg(INSET))
+                            .focus(|s| s.border_1().border_color(ACCENT))
+                            .min_w(px(0.))
+                            .on_press(move || {
+                                if let Some(ref rid) = sender_run_id {
+                                    select_transcript_worker(ui, rid.clone());
+                                } else {
+                                    orch.board_worker_filter.update(|cur| {
+                                        if cur.as_deref() == Some(sender_handle.as_str()) {
+                                            *cur = None;
+                                        } else {
+                                            *cur = Some(sender_handle.clone());
+                                        }
+                                    });
+                                }
+                            })
+                            .child(
+                                label(format!("@{sender_clean}"))
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if sender_is_coord { ACCENT } else { TEXT })
+                                    .truncate()
+                                    .min_w(px(0.)),
+                            );
+
+                        let mut left_hdr = view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .min_w(px(0.))
+                            .flex_1()
+                            .child(
+                                muted(format!("#{}", msg.seq))
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(10.5))
+                                    .tabular_nums()
+                                    .flex_shrink_0(),
+                            )
+                            .child(sender_btn);
+
+                        if is_done {
+                            left_hdr = left_hdr.child(
+                                view()
+                                    .px_1p5()
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(SUCCESS_SURFACE)
+                                    .flex_shrink_0()
+                                    .child(
+                                        text("done")
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(SUCCESS),
+                                    ),
+                            );
+                        } else if show_kind_chip {
+                            left_hdr = left_hdr.child(inset_chip(
+                                kind_clean.to_owned(),
+                                if is_attn { ATTENTION } else { MUTED },
+                            ));
+                        }
+
+                        let header_row = view()
+                            .w_full()
+                            .min_w(px(0.))
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(left_hdr)
+                            .children(desktop_live_relative_time_el(ui, msg.created_at));
+
+                        let mut msg_row = view()
+                            .w_full()
+                            .min_w(px(0.))
+                            .pl_2p5()
+                            .pr_3()
+                            .py_2()
+                            .border_l(px(2.))
+                            .border_color(rail_color)
+                            .border_b_1()
+                            .border_color(BORDER)
+                            .gap_1()
+                            .child(header_row);
+
+                        if !msg.mentions.is_empty() {
+                            let mut mentions_row = view()
+                                .w_full()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1();
+                            for m in &msg.mentions {
+                                let m_clean = m.trim().trim_start_matches('@');
+                                if m_clean.is_empty() {
+                                    continue;
+                                }
+                                let m_handle = normalize_handle(m_clean);
+                                let is_special = matches!(m_handle.as_str(), "coordinator" | "all");
+                                let m_toggle = m_handle.clone();
+                                mentions_row = mentions_row.child(
+                                    press_target()
+                                        .px_1()
+                                        .py(px(1.))
+                                        .rounded(px(3.5))
+                                        .bg(if is_special { SELECTED } else { INSET })
+                                        .hover(|s| s.bg(SELECTED))
+                                        .focus(|s| s.border_1().border_color(ACCENT))
+                                        .on_press(move || {
+                                            if m_toggle == "all" {
+                                                orch.board_worker_filter.set(None);
+                                            } else {
+                                                orch.board_worker_filter.update(|cur| {
+                                                    if cur.as_deref() == Some(m_toggle.as_str()) {
+                                                        *cur = None;
+                                                    } else {
+                                                        *cur = Some(m_toggle.clone());
+                                                    }
+                                                });
+                                            }
+                                        })
+                                        .child(
+                                            text(format!("@{m_clean}"))
+                                                .font_family(MONO_FONT)
+                                                .text_size(px(10.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if is_special {
+                                                    ACCENT
+                                                } else {
+                                                    MUTED
+                                                }),
+                                        ),
+                                );
+                            }
+                            msg_row = msg_row.child(mentions_row);
+                        }
+
+                        msg_row = msg_row
+                            .child(super::view::chat_rich_reader_pub(ui, &tid_feed, &msg.text));
+                        col = col.child(msg_row);
                     }
                     col.into_element()
                 })),
         );
+
+    // Compact Bottom Steer Bar (only when swarm is live; narrow Memo so updates never drop focus).
+    let tid_steer = thread_id;
+    let steer_bar = dynamic(move || {
+        if !swarm_is_live.get() {
+            return view().into_element();
+        }
+        let tid_submit = tid_steer.clone();
+        let tid_send = tid_steer.clone();
+        let dispatch_steer = move |target_tid: &str| {
+            let txt = orch.swarm_steer_draft.get_untracked();
+            let trimmed = txt.trim().to_owned();
+            if trimmed.is_empty() || target_tid.is_empty() {
+                return;
+            }
+            orch.swarm_steer_draft.set(String::new());
+            state::send_payload(
+                ui,
+                target_tid.to_owned(),
+                trimmed,
+                Vec::new(),
+                "chat.steer",
+                false,
+            );
+        };
+        let dispatch_enter = dispatch_steer;
+        view()
+            .w_full()
+            .px_2p5()
+            .py_1p5()
+            .bg(BACKGROUND)
+            .border_t_1()
+            .border_color(BORDER)
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .flex_shrink_0()
+            .child(
+                nsh_base::input()
+                    .value(move || orch.swarm_steer_draft.get())
+                    .on_change(move |v: &str| orch.swarm_steer_draft.set(v.to_owned()))
+                    .on_submit(move |_: &str| dispatch_enter(&tid_submit))
+                    .placeholder("Steer @coordinator or @worker…")
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h(px(26.))
+                    .px_2()
+                    .rounded(px(5.))
+                    .bg(INSET)
+                    .text_size(px(11.5))
+                    .text_color(TEXT),
+            )
+            .child(
+                compact_action("Send", Variant::Primary, move |_| {
+                    dispatch_steer(&tid_send);
+                })
+                .disabled(move || {
+                    orch.swarm_steer_draft.with(|s| s.trim().is_empty())
+                        || ui.is_method_pending("chat.steer")
+                }),
+            )
+            .into_element()
+    });
 
     view()
         .relative()
@@ -3479,25 +5192,57 @@ fn render_inspector_board_tab(ui: Ui) -> View {
         .min_h(px(0.))
         .min_w(px(0.))
         .flex_col()
+        .bg(BACKGROUND)
+        .child(worker_pill_strip)
         .child(list)
         .child(when(
             move || show_latest.get(),
             move || {
+                let bottom_offset = if swarm_is_live.get_untracked() {
+                    px(50.)
+                } else {
+                    px(12.)
+                };
                 view()
                     .absolute()
-                    .bottom(px(12.))
+                    .bottom(bottom_offset)
                     .right(px(12.))
-                    .child(compact_action(
-                        "↓ Latest",
-                        Variant::Secondary,
-                        move |_| {
-                            show_latest.set(false);
-                            orch.board_follow.replace(true);
-                            scroll_ref.scroll_to_end(false);
-                        },
-                    ))
+                    .child(
+                        press_target()
+                            .h(px(24.))
+                            .px_2p5()
+                            .rounded(px(12.))
+                            .bg(SELECTED)
+                            .border_1()
+                            .border_color(BORDER)
+                            .hover(|s| s.bg(INSET))
+                            .focus(|s| s.border_1().border_color(ACCENT))
+                            .items_center()
+                            .justify_center()
+                            .on_press(move || {
+                                show_latest.set(false);
+                                scrolled_base_seq.set(0);
+                                orch.board_follow.replace(true);
+                                scroll_ref.scroll_to_end(false);
+                            })
+                            .child(
+                                text(move || {
+                                    let n = unread_below.get();
+                                    if n > 0 {
+                                        format!("↓ {n} new")
+                                    } else {
+                                        "↓ Latest".to_owned()
+                                    }
+                                })
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ACCENT)
+                                .tabular_nums(),
+                            ),
+                    )
             },
         ))
+        .child(steer_bar)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3509,10 +5254,12 @@ fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm: bool) -> V
     let last_layout_height = stored(0.0_f32);
     let show_latest = signal(false);
 
+    let tid_sel = thread_id.to_owned();
     let selector_bar = view()
         .w_full()
-        .px_3()
+        .px_2p5()
         .py_1p5()
+        .bg(BACKGROUND)
         .border_b_1()
         .border_color(BORDER)
         .flex_shrink_0()
@@ -3533,22 +5280,22 @@ fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm: bool) -> V
                     let selected = w.id == td.selected_run_id;
                     let wid = w.id.clone();
                     let w_state = classify_agent_run_enum(w.status);
-                    let (glyph, color) = agent_run_glyph(w_state);
                     pills = pills.child(
                         press_target()
+                            .h(px(20.))
                             .px_1p5()
-                            .py_0p5()
-                            .rounded(px(5.))
+                            .rounded(px(4.))
                             .bg(if selected { SELECTED } else { INSET })
                             .hover(|s| s.bg(SELECTED))
+                            .focus(|s| s.border_1().border_color(ACCENT))
                             .flex_row()
                             .items_center()
                             .gap_1()
                             .on_press(move || select_transcript_worker(ui, wid.clone()))
-                            .child(text(glyph).text_size(px(10.5)).text_color(color))
+                            .child(feed_pill_status_dot(w_state))
                             .child(
                                 text(run_display_label(w))
-                                    .text_size(px(11.5))
+                                    .text_size(px(11.))
                                     .font_weight(if selected {
                                         FontWeight::SEMIBOLD
                                     } else {
@@ -3590,6 +5337,7 @@ fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm: bool) -> V
                             .rounded(px(4.))
                             .bg(if active { SELECTED } else { CLEAR })
                             .hover(|s| s.bg(INSET))
+                            .focus(|s| s.border_1().border_color(ACCENT))
                             .on_press(move || select_transcript_worker(ui, rid.clone()))
                             .child(
                                 text(run_display_label(r))
@@ -3622,6 +5370,7 @@ fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm: bool) -> V
                                 .rounded(px(4.))
                                 .bg(INSET)
                                 .hover(|s| s.bg(SELECTED))
+                                .focus(|s| s.border_1().border_color(ACCENT))
                                 .flex_row()
                                 .items_center()
                                 .gap_1()
@@ -3639,20 +5388,66 @@ fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm: bool) -> V
             }
 
             if let Some(ref run) = td.run {
-                let mut meta = Vec::new();
+                let st = classify_agent_run_enum(run.status);
+                let mut left_meta = view()
+                    .flex_row()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_1p5()
+                    .flex_1()
+                    .min_w(px(0.));
                 if let Some(ref m) = run.model
                     && !m.trim().is_empty()
                 {
-                    meta.push(m.clone());
+                    left_meta = left_meta.child(inset_chip(m.trim().to_owned(), MUTED));
                 }
-                meta.push(agent_run_status_label(classify_agent_run_enum(run.status)).to_owned());
-                if run.started_at > 0 {
-                    meta.push(state::format_elapsed_streaming(
-                        run.started_at,
-                        run.finished_at.unwrap_or_else(|| ui.now_ms()),
-                    ));
+                if let Some(ref mode) = run.workspace_mode
+                    && !mode.trim().is_empty()
+                    && !mode.eq_ignore_ascii_case("inherit")
+                {
+                    left_meta = left_meta.child(inset_chip(mode.trim().to_owned(), ACCENT));
                 }
-                col = col.child(muted(meta.join(" · ")).text_size(px(11.)).tabular_nums());
+                left_meta = left_meta.child(
+                    muted(agent_run_status_label(st))
+                        .text_size(px(11.))
+                        .flex_shrink_0(),
+                );
+                if let Some(el) = desktop_elapsed_el(
+                    ui,
+                    (run.started_at > 0).then_some(run.started_at),
+                    run.finished_at,
+                    st == AgentRunVisualState::Running,
+                ) {
+                    left_meta = left_meta.child(el);
+                }
+                if run.step_count > 0 {
+                    let steps_txt = if run.step_count == 1 {
+                        "1 tool".to_owned()
+                    } else {
+                        format!("{} tools", run.step_count)
+                    };
+                    left_meta = left_meta.child(
+                        muted(steps_txt)
+                            .font_family(MONO_FONT)
+                            .text_size(px(10.5))
+                            .tabular_nums()
+                            .flex_shrink_0(),
+                    );
+                }
+
+                let mut meta_row = view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_1p5()
+                    .child(left_meta);
+
+                if let Some(wt) = resolve_worker_worktree(ui, &tid_sel, run) {
+                    meta_row = meta_row.child(render_worker_worktree_actions(ui, wt));
+                }
+                col = col.child(meta_row);
             }
 
             col.into_element()
@@ -3663,6 +5458,7 @@ fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm: bool) -> V
         .flex_1()
         .min_h(px(0.))
         .w_full()
+        .bg(BACKGROUND)
         .on_scroll(move |ev: &ScrollEvent| {
             let dist = ev.content_size.height.0 - ev.offset.y.0 - ev.size.height.0;
             let cur_follow = orch.transcript_follow.with(|f| *f);
@@ -3731,7 +5527,12 @@ fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm: bool) -> V
                     }
 
                     for item in &data.items {
-                        col = col.child(render_transcript_item_row(ui, &tid, item));
+                        col = col.child(render_transcript_item_row(
+                            ui,
+                            &tid,
+                            &data.selected_run_id,
+                            item,
+                        ));
                     }
 
                     // Show nested child run links inline inside Swarm Transcript tab too.
@@ -3804,8 +5605,9 @@ fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm: bool) -> V
 
         let footer = view()
             .w_full()
-            .px_3()
-            .py_2()
+            .px_2p5()
+            .py_1p5()
+            .bg(BACKGROUND)
             .border_t_1()
             .border_color(BORDER)
             .gap_1p5()
@@ -3820,6 +5622,8 @@ fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm: bool) -> V
             ));
         let mut row = view().w_full().flex_row().items_center().gap_1p5();
         if caps.steer {
+            let tid_enter = tid_footer.clone();
+            let rid_enter = run_id.clone();
             let tid_s = tid_footer.clone();
             let rid_s = run_id.clone();
             row = row
@@ -3827,14 +5631,25 @@ fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm: bool) -> V
                     nsh_base::input()
                         .value(move || orch.steer_draft.get())
                         .on_change(move |v: &str| orch.steer_draft.set(v.to_owned()))
+                        .on_submit(move |_: &str| {
+                            let text = orch.steer_draft.get_untracked();
+                            if !busy.get_untracked() && !text.trim().is_empty() {
+                                send_run_control(
+                                    ui,
+                                    tid_enter.clone(),
+                                    rid_enter.clone(),
+                                    AgentRunControlAction::Steer { text },
+                                );
+                            }
+                        })
                         .placeholder("Steer worker…")
                         .flex_1()
                         .min_w(px(0.))
-                        .h(px(28.))
+                        .h(px(26.))
                         .px_2()
-                        .rounded(px(6.))
+                        .rounded(px(5.))
                         .bg(INSET)
-                        .text_size(px(12.))
+                        .text_size(px(11.5))
                         .text_color(TEXT),
                 )
                 .child(
@@ -3932,7 +5747,13 @@ fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm: bool) -> V
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn render_transcript_item_row(ui: Ui, thread_id: &str, item: &ChildTranscriptItem) -> View {
+fn render_transcript_item_row(
+    ui: Ui,
+    thread_id: &str,
+    run_id: &str,
+    item: &ChildTranscriptItem,
+) -> View {
+    let orch = ui.chats.orchestration;
     let kind = item.kind.trim().to_ascii_lowercase();
     if kind == "tool_call" || kind == "step" || item.name.is_some() {
         let (glyph, color) = match item
@@ -3944,7 +5765,7 @@ fn render_transcript_item_row(ui: Ui, thread_id: &str, item: &ChildTranscriptIte
             .as_str()
         {
             "completed" | "done" | "ok" => ("✓", SUCCESS),
-            "failed" | "error" => ("!", ATTENTION),
+            "failed" | "error" => ("!", DANGER),
             "running" | "in_progress" | "pending" | "" => ("●", ACCENT),
             _ => ("○", MUTED),
         };
@@ -3954,14 +5775,45 @@ fn render_transcript_item_row(ui: Ui, thread_id: &str, item: &ChildTranscriptIte
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(item.kind.as_str())
             .to_owned();
-        let detail = item
+        let detail_full = item
             .detail
             .as_deref()
-            .or(item.text.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| truncate_inline(s, 120));
-        let mut row = view()
+            .map(str::to_owned);
+        let text_full = item
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter(|t| detail_full.as_deref() != Some(*t))
+            .map(str::to_owned);
+        let payload_full = if !item.payload.is_null() {
+            serde_json::to_string_pretty(&item.payload)
+                .ok()
+                .filter(|s| !s.trim().is_empty() && s.trim() != "{}" && s.trim() != "null")
+        } else {
+            None
+        };
+
+        let preview_source = detail_full
+            .as_deref()
+            .or(text_full.as_deref())
+            .or(payload_full.as_deref());
+        let preview_inline = preview_source.map(|s| truncate_inline(s, 120));
+        let expandable = preview_source.is_some_and(|s| s.chars().count() > 80 || s.contains('\n'))
+            || (detail_full.is_some() && text_full.is_some())
+            || payload_full.is_some();
+
+        let item_key = format!("{run_id}:{}", item.sequence);
+        let key_check = item_key.clone();
+        let key_toggle = item_key;
+        let is_expanded = computed(move || {
+            orch.expanded_trace_items
+                .with(|set| set.contains(&key_check))
+        });
+
+        let mut header_row = view()
             .w_full()
             .min_w(px(0.))
             .flex_row()
@@ -3980,16 +5832,126 @@ fn render_transcript_item_row(ui: Ui, thread_id: &str, item: &ChildTranscriptIte
                     .font_weight(FontWeight::MEDIUM)
                     .flex_shrink_0(),
             );
-        if let Some(d) = detail {
-            row = row.child(
-                muted(d)
+        if let Some(preview) = preview_inline {
+            header_row = header_row.child(
+                muted(preview)
                     .text_size(px(11.5))
                     .truncate()
                     .min_w(px(0.))
                     .flex_1(),
             );
+        } else {
+            header_row = header_row.child(view().flex_1().min_w(px(0.)));
         }
-        return row;
+
+        if !expandable {
+            return header_row.px_1().py_0p5();
+        }
+
+        header_row = header_row.child(
+            muted(move || if is_expanded.get() { "▾" } else { "▸" })
+                .text_size(px(10.5))
+                .flex_shrink_0(),
+        );
+
+        let toggle_row = press_target()
+            .w_full()
+            .min_w(px(0.))
+            .px_1()
+            .py_0p5()
+            .rounded(px(4.))
+            .hover(|s| s.bg(INSET))
+            .focus(|s| s.border_1().border_color(ACCENT))
+            .on_press(move || {
+                orch.expanded_trace_items.update(|set| {
+                    if !set.remove(&key_toggle) {
+                        set.insert(key_toggle.clone());
+                        while set.len() > 256 {
+                            if let Some(first) = set.iter().next().cloned() {
+                                set.remove(&first);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                });
+            })
+            .child(header_row);
+
+        return view()
+            .w_full()
+            .min_w(px(0.))
+            .gap_1()
+            .child(toggle_row)
+            .child(when(
+                move || is_expanded.get(),
+                move || {
+                    let mut body = view()
+                        .w_full()
+                        .min_w(px(0.))
+                        .ml_1p5()
+                        .pl_2p5()
+                        .py_1()
+                        .border_l(px(2.))
+                        .border_color(BORDER)
+                        .gap_1();
+                    if let Some(ref d) = detail_full {
+                        body = body.child(
+                            view()
+                                .w_full()
+                                .min_w(px(0.))
+                                .px_2()
+                                .py_1p5()
+                                .rounded(px(4.))
+                                .bg(INSET)
+                                .child(
+                                    label(d.clone())
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(11.))
+                                        .text_color(TEXT)
+                                        .select_text(),
+                                ),
+                        );
+                    }
+                    if let Some(ref t) = text_full {
+                        body = body.child(
+                            view()
+                                .w_full()
+                                .min_w(px(0.))
+                                .px_2()
+                                .py_1p5()
+                                .rounded(px(4.))
+                                .bg(INSET)
+                                .child(
+                                    label(t.clone())
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(11.))
+                                        .text_color(TEXT)
+                                        .select_text(),
+                                ),
+                        );
+                    }
+                    if let Some(ref p) = payload_full {
+                        body = body.child(
+                            view()
+                                .w_full()
+                                .min_w(px(0.))
+                                .px_2()
+                                .py_1p5()
+                                .rounded(px(4.))
+                                .bg(INSET)
+                                .child(
+                                    label(p.clone())
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(10.5))
+                                        .text_color(MUTED)
+                                        .select_text(),
+                                ),
+                        );
+                    }
+                    body
+                },
+            ));
     }
 
     let body = item
