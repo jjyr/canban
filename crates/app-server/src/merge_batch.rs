@@ -1577,6 +1577,7 @@ impl AppServer {
     fn close_batch_session(&self, batch: &MergeBatch) {
         if let Some(ref thread_id) = batch.thread_id {
             let _ = self.cancel_acp_turn(thread_id);
+            self.evict_live_session(thread_id);
         } else {
             self.close_batch_terminal(&batch.id);
         }
@@ -2134,6 +2135,7 @@ impl AppServer {
         })?;
         if cancelled {
             let _ = self.cancel_acp_turn(thread_id);
+            self.evict_live_session(thread_id);
             self.request_deliveries();
             self.emit("review", None);
         }

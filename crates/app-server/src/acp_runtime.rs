@@ -2545,6 +2545,7 @@ impl AppServer {
         thread_ids.insert(primary_thread);
         for tid in thread_ids {
             let _ = self.cancel_acp_turn(&tid);
+            self.evict_live_session(&tid);
         }
         self.invalidate_bot_sessions(canonical);
     }
@@ -3574,7 +3575,10 @@ impl AppServer {
                     Arc::clone(&existing.aborted),
                 ))
             } else {
-                let displaced = if live.get(&thread.id).is_some_and(|e| !e.active_turn) {
+                let displaced = if live
+                    .get(&thread.id)
+                    .is_some_and(|e| !e.active_turn || (e.invalidated && e.cancelling.is_some()))
+                {
                     live.remove(&thread.id)
                 } else {
                     None
@@ -5119,11 +5123,20 @@ impl AppServer {
             .lock()
             .unwrap()
             .remove(msg_id);
-        self.acp_runtime
-            .pending_permissions
+        let superseded_by_newer_turn = self
+            .acp_runtime
+            .active_turns
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|_, v| v.acp_session_id != acp_session_id);
+            .get(thread_id)
+            .is_some_and(|c| c.assistant_msg_id != msg_id);
+        if !superseded_by_newer_turn {
+            self.acp_runtime
+                .pending_permissions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|_, v| v.acp_session_id != acp_session_id);
+        }
         let last_error_for_hook = last_error.clone();
         let (final_msg, orch_reconciled, orch_updated_msgs) = {
             let mut store = self.store.lock().unwrap();
@@ -5238,11 +5251,23 @@ impl AppServer {
             .lock()
             .unwrap()
             .remove(msg_id);
-        self.acp_runtime
-            .pending_permissions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|_, v| v.acp_session_id != acp_session_id);
+        {
+            let active_turns = self
+                .acp_runtime
+                .active_turns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.acp_runtime
+                .pending_permissions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|_, v| {
+                    v.acp_session_id != acp_session_id
+                        || active_turns
+                            .get(&v.thread_id)
+                            .is_some_and(|c| c.assistant_msg_id != msg_id)
+                });
+        }
         self.clear_pending_channel_reply_target(msg_id);
         let now_ms = self.now_ms();
         let mut thread_id_opt = None;

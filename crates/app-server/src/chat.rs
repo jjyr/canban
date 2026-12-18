@@ -380,6 +380,7 @@ impl AppServer {
         })?;
         if archived_requested == Some(true) {
             let _ = self.cancel_acp_turn_inner(&thread.id);
+            self.evict_live_session(&thread.id);
         }
         drop(_thread_guard);
         if archived_requested == Some(true)
@@ -427,6 +428,7 @@ impl AppServer {
                 }));
             };
             let _ = self.cancel_acp_turn_inner(&thread_id);
+            self.evict_live_session(&thread_id);
             let deleted = self.store.lock().unwrap().write_topic("chat", |db| {
                 let Some(thread) = db.get_chat_thread(&thread_id)? else {
                     return Ok(false);

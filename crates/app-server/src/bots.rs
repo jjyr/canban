@@ -740,6 +740,7 @@ impl AppServer {
             None => (!force).then(|| p.clone()),
         };
         let _ = self.cancel_acp_turn(MAIN_THREAD_ID);
+        self.evict_live_session(MAIN_THREAD_ID);
         let messages_count = if let Some(bundle_val) = raw_bundle {
             let bundle: ChiefExportBundle =
                 serde_json::from_value(bundle_val).context("Invalid ChiefExportBundle payload")?;
