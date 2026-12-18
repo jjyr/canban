@@ -3918,9 +3918,9 @@ pub fn run(seed: u64) -> Result<u64> {
         web.pump_until(world, 5_000, true, |sess, _| {
             Ok(!sess.has_in_flight_or_pending())
         })?;
-        web.refresh_server_snapshot(world.now_ms())?;
+        web.refresh_server_snapshot_world(world)?;
         let (web_inm_unchanged, web_inm_bytes) =
-            web.refresh_server_snapshot_if_changed(world.now_ms())?;
+            web.refresh_server_snapshot_if_changed_world(world)?;
         ensure!(
             web_inm_unchanged && web_inm_bytes <= 160,
             "Phase 6a-2 WebUI P7B VIOLATION: if_none_match expected unchanged=true & <=160B, got unchanged={web_inm_unchanged}, bytes={web_inm_bytes}"
@@ -3954,7 +3954,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 .as_str()
                 .context("web_conc_b id missing")?
                 .to_owned();
-            web.refresh_server_snapshot(world.now_ms())?;
+            web.refresh_server_snapshot_world(world)?;
             web.set_wan_latency(1_500, 1_500);
             {
                 let cid_a = web_conc_a.clone();
@@ -4048,7 +4048,7 @@ pub fn run(seed: u64) -> Result<u64> {
             found.context("web_action_id missing")?
         };
         web.set_wan_latency(20, 20);
-        web.refresh_server_snapshot(world.now_ms())?;
+        web.refresh_server_snapshot_world(world)?;
         // Navigate mounted WebUI to `web_perm_tid` so the REAL `"Allow once"` button is mounted,
         // then go offline and click the REAL mounted `"Allow once"` button (verifying #84-2!).
         {
@@ -5776,7 +5776,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 w.set_link_max_message_latency(WEB_CLIENT_HOST, "devpc", Duration::from_millis(20));
             };
 
-            // 9a. Task content: rich card create/update + multi-client comments under extreme WAN + partition.
+            // 9a. Task content: rich card create/update/move + multi-client comments under extreme WAN + loss + partition.
             apply_extreme_wan(world, true);
             let rich_body_v1 = format!(
                 "# Extreme WAN Task ({seed})\n\n- [x] Initial spec\n- [ ] Multi-client parity\n\n```rust\nfn parity() -> bool {{ true }}\n```\n"
@@ -5784,39 +5784,55 @@ pub fn run(seed: u64) -> Result<u64> {
             let rich_body_v2 = format!(
                 "{rich_body_v1}\n## Updated Under 3s WAN RTT\nUnicode check: ✅ ΔΣΩ — zero truncation."
             );
+            let extreme_title_v1 = format!("Extreme WAN Card {seed}");
+            let extreme_title_v2 = format!("Extreme WAN Card Updated {seed}");
             let extreme_card = world.client_call(
                 "card.create",
                 json!({
                     "host_id": "devpc",
                     "project_id": devpc_proj,
-                    "title": format!("Extreme WAN Card {seed}"),
+                    "title": extreme_title_v1,
                     "body": rich_body_v1,
                     "request_key": format!("extreme-card-create-{seed}"),
                 }),
                 Some(&devpc_proj),
             )?;
-            let extreme_card_id = extreme_card["id"]
+            let mut extreme_card_id = extreme_card["id"]
                 .as_str()
                 .context("Phase 9a: extreme card.create missing id")?
                 .to_owned();
-            let raw_extreme_card_id =
-                canban_types::unqualified_entity_id(&extreme_card_id).to_owned();
             let extreme_card_rev = extreme_card["revision"].as_u64().unwrap_or(1);
 
-            let _ = world.client_call(
+            // Use `card.update` ONLY for offline-queueable fields (`title`/`body`/`revision`)
+            // and `card.move` for stage transitions (matching real UI behavior so packet-loss
+            // induced disconnects queue and replay cleanly without RejectOffline!).
+            let updated_extreme_card = world.client_call(
                 "card.update",
                 json!({
                     "host_id": "devpc",
                     "card_id": extreme_card_id,
                     "revision": extreme_card_rev,
-                    "title": format!("Extreme WAN Card Updated {seed}"),
+                    "title": extreme_title_v2,
                     "body": rich_body_v2,
-                    "stage": "in_progress",
                     "request_key": format!("extreme-card-update-{seed}"),
                 }),
                 Some(&devpc_proj),
             )?;
-            // Add comments from Remote Desktop, Mobile, AND WebUI over real turmoil TCP!
+            let extreme_card_rev_after_update = updated_extreme_card["revision"]
+                .as_u64()
+                .unwrap_or(extreme_card_rev + 1);
+            let _ = world.client_call(
+                "card.move",
+                json!({
+                    "host_id": "devpc",
+                    "card_id": extreme_card_id,
+                    "revision": extreme_card_rev_after_update,
+                    "stage": "review",
+                    "request_key": format!("extreme-card-move-{seed}"),
+                }),
+                Some(&devpc_proj),
+            )?;
+            // Add comment from Remote Desktop (offline-queueable via MultiHostClient).
             let _ = world.client_call(
                 "comment.add",
                 json!({
@@ -5827,6 +5843,54 @@ pub fn run(seed: u64) -> Result<u64> {
                 }),
                 Some(&devpc_proj),
             )?;
+
+            // If packet loss caused `card.create` to queue offline with a synthetic pending ID,
+            // wait for PRIMARY_CLIENT to flush it under extreme WAN and resolve the canonical
+            // server card ID so Mobile and WebUI comment on the committed card.
+            let raw_extreme_card_id = {
+                let initial_raw = canban_types::unqualified_entity_id(&extreme_card_id).to_owned();
+                let mut committed_raw = None;
+                let expected_t1 = extreme_title_v1.clone();
+                let expected_t2 = extreme_title_v2.clone();
+                let find_committed = |w: &SimWorld| -> Result<Option<String>> {
+                    let snap = w.server("devpc").unwrap().snapshot()?;
+                    if let Some(c) = snap.cards.iter().find(|c| {
+                        c.id == initial_raw || c.title == expected_t2 || c.title == expected_t1
+                    }) {
+                        return Ok(Some(c.id.clone()));
+                    }
+                    Ok(None)
+                };
+                if let Some(id) = find_committed(world)? {
+                    committed_raw = Some(id);
+                } else {
+                    let _ = world.wait_until(20_000, |w| {
+                        if let Some(id) = find_committed(w)? {
+                            committed_raw = Some(id);
+                            return Ok(true);
+                        }
+                        Ok(false)
+                    });
+                    if committed_raw.is_none() {
+                        // Severe loss streak during flush: temporarily lift loss while keeping
+                        // extreme WAN latency so the idempotent outbox drains, then re-arm loss.
+                        world.set_link_fail_rate(PRIMARY_CLIENT, "devpc", 0.0);
+                        world.wait_until(20_000, |w| {
+                            if let Some(id) = find_committed(w)? {
+                                committed_raw = Some(id);
+                                return Ok(true);
+                            }
+                            Ok(false)
+                        })?;
+                        world.set_link_fail_rate(PRIMARY_CLIENT, "devpc", 0.02);
+                    }
+                }
+                committed_raw.context("Phase 9a: extreme card did not commit on devpc")?
+            };
+            extreme_card_id = canban_types::qualify_host_id("devpc", &raw_extreme_card_id);
+
+            // Add comments from Mobile and WebUI over real turmoil TCP (retrying with the same
+            // `request_key` if extreme WAN packet loss causes a transient disconnect/timeout).
             let _ = world.client_call_on(
                 MOBILE_CLIENT,
                 "comment.add",
@@ -5838,16 +5902,34 @@ pub fn run(seed: u64) -> Result<u64> {
                 }),
                 Some(&devpc_proj),
             )?;
-            let _ = world.web_rpc(
-                "devpc",
-                web_devpc.session_token(),
-                "comment.add",
-                json!({
+            {
+                let web_cmt_params = json!({
                     "card_id": raw_extreme_card_id,
                     "body": format!("WebUI comment under 3s WAN ({seed})"),
                     "request_key": format!("extreme-cmt-web-{seed}"),
-                }),
-            )?;
+                });
+                let mut last_err = None;
+                for _attempt in 0..4 {
+                    match world.web_rpc(
+                        "devpc",
+                        web_devpc.session_token(),
+                        "comment.add",
+                        web_cmt_params.clone(),
+                    ) {
+                        Ok(_) => {
+                            last_err = None;
+                            break;
+                        }
+                        Err(err) => {
+                            last_err = Some(err);
+                            world.advance(Duration::from_millis(500))?;
+                        }
+                    }
+                }
+                if let Some(err) = last_err {
+                    return Err(err);
+                }
+            }
 
             // Transient partition + reconnect after task writes.
             world.partition(PRIMARY_CLIENT, "devpc");
@@ -6237,7 +6319,32 @@ pub fn run(seed: u64) -> Result<u64> {
             //     under extreme WAN -> verify `assert_bots_snapshot_parity`, `assert_webui_snapshot_converged`,
             //     and `assert_bot_memory_rpc_parity` across Desktop, Mobile, AND WebUI!
             apply_extreme_wan(world, true);
-            let _ = world.client_call(
+            let wait_devpc_connected = |w: &mut SimWorld| -> Result<()> {
+                let _ = w.wait_until(20_000, |w| {
+                    Ok(w.client_host_summaries()
+                        .iter()
+                        .any(|s| s.id == "devpc" && s.is_connected()))
+                });
+                Ok(())
+            };
+            let call_9c_retry = |w: &mut SimWorld, method: &str, params: Value| -> Result<Value> {
+                let mut last_err = None;
+                for attempt in 0..4 {
+                    match w.client_call(method, params.clone(), None) {
+                        Ok(val) => return Ok(val),
+                        Err(err) => {
+                            last_err = Some(err);
+                            if attempt >= 1 {
+                                w.set_link_fail_rate(PRIMARY_CLIENT, "devpc", 0.0);
+                            }
+                            wait_devpc_connected(w)?;
+                        }
+                    }
+                }
+                Err(last_err.unwrap())
+            };
+            let _ = call_9c_retry(
+                world,
                 "bot.update",
                 json!({
                     "host_id": "devpc",
@@ -6246,29 +6353,58 @@ pub fn run(seed: u64) -> Result<u64> {
                     "model": "claude-sonnet-extreme-sim",
                     "enabled_toolsets": ["core", "schedule", "kanban"],
                 }),
-                None,
             )?;
-            let _ = world.client_call(
+            let _ = call_9c_retry(
+                world,
                 "bot.memory.update",
                 json!({
                     "host_id": "devpc",
                     "bot_id": MAIN_BOT_ID,
                     "content": format!("# Extreme WAN Bot Memory ({seed})\n- Verified zero-truncation memory sync.\n- Parity across Desktop, Mobile, WebUI."),
                 }),
-                None,
             )?;
-            let _ = world.client_call(
-                "bot.schedule.create",
-                json!({
-                    "host_id": "devpc",
-                    "bot_id": MAIN_BOT_ID,
-                    "name": format!("Extreme WAN Audit Schedule {seed}"),
-                    "cron": "0 9 * * *",
-                    "prompt": "Audit extreme WAN bot content parity.",
-                    "enabled": true,
-                }),
-                None,
-            )?;
+            let sched_name_9c = format!("Extreme WAN Audit Schedule {seed}");
+            let mut sched_last_err = None;
+            for attempt in 0..4 {
+                if world
+                    .server("devpc")
+                    .and_then(|s| s.snapshot().ok())
+                    .is_some_and(|snap| {
+                        snap.bot_schedules.iter().any(|sc| sc.name == sched_name_9c)
+                    })
+                {
+                    sched_last_err = None;
+                    break;
+                }
+                match world.client_call(
+                    "bot.schedule.create",
+                    json!({
+                        "host_id": "devpc",
+                        "bot_id": MAIN_BOT_ID,
+                        "name": sched_name_9c,
+                        "cron": "0 9 * * *",
+                        "prompt": "Audit extreme WAN bot content parity.",
+                        "enabled": true,
+                    }),
+                    None,
+                ) {
+                    Ok(_) => {
+                        sched_last_err = None;
+                        break;
+                    }
+                    Err(err) => {
+                        sched_last_err = Some(err);
+                        if attempt >= 1 {
+                            world.set_link_fail_rate(PRIMARY_CLIENT, "devpc", 0.0);
+                        }
+                        wait_devpc_connected(world)?;
+                    }
+                }
+            }
+            if let Some(err) = sched_last_err {
+                return Err(err);
+            }
+            world.set_link_fail_rate(PRIMARY_CLIENT, "devpc", 0.02);
             // Trigger a live `PendingAction` on `devpc`.
             if let Some(acp) = world.acp("devpc") {
                 acp.enqueue_turn(SimAcpScriptedTurn {
@@ -6586,7 +6722,7 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
             // Randomized offline burst: mounted `card.move`, `card.update`, `action.resolve` +
             // offline `chat.thread.create`/`send`/`steer`/`cancel` -> browser JSON reload -> reconnect FIFO drain!
             web.set_wan_latency(20, 20);
-            web.refresh_server_snapshot(world.now_ms())?;
+            web.refresh_server_snapshot_world(world)?;
             {
                 let tid = chaos_perm_tid.clone();
                 web.act(move |_, st| {

@@ -325,6 +325,30 @@ pub fn merge_chat_message_monotonic(existing: &ChatMessage, incoming: &ChatMessa
     }
 }
 
+/// Returns `true` when inserting `incoming` into `messages` would introduce a missing
+/// sequence gap (e.g., cached `[1..=4]` receiving `seq=6` after missing `seq=5` during a
+/// brief disconnect). Rejecting gapped inserts keeps `ReadCache` as a contiguous prefix so
+/// incremental `after_sequence` refreshes backfill missing messages instead of skipping them.
+fn chat_message_creates_sequence_gap(messages: &[ChatMessage], incoming: &ChatMessage) -> bool {
+    if is_optimistic_message(incoming) || incoming.sequence == 0 {
+        return false;
+    }
+    if messages.iter().any(|m| {
+        m.id == incoming.id || (!is_optimistic_message(m) && m.sequence == incoming.sequence)
+    }) {
+        return false;
+    }
+    match messages
+        .iter()
+        .filter(|m| !is_optimistic_message(m) && m.sequence > 0)
+        .map(|m| m.sequence)
+        .max()
+    {
+        Some(max_seq) => incoming.sequence > max_seq.saturating_add(1),
+        None => incoming.sequence > 1,
+    }
+}
+
 fn merge_chat_message(messages: &mut Vec<ChatMessage>, incoming: ChatMessage) {
     let incoming_is_optimistic = is_optimistic_message(&incoming);
     if !incoming_is_optimistic && let Some(key) = incoming.client_request_key.as_deref() {
@@ -904,6 +928,9 @@ impl ReadCache {
             .get("messages")
             .and_then(|v| serde_json::from_value::<Vec<ChatMessage>>(v.clone()).ok())
             .unwrap_or_default();
+        if chat_message_creates_sequence_gap(&messages, msg) {
+            return Ok(false);
+        }
         merge_chat_message(&mut messages, msg.clone());
         cap_chat_messages(&mut messages);
         page["messages"] = serde_json::to_value(&messages)?;
@@ -951,9 +978,11 @@ impl ReadCache {
         {
             match delta_patch {
                 ChatDeltaPatch::FullMessage { message: full_msg } => {
-                    flush_now = true;
-                    merge_chat_message(&mut messages, full_msg);
-                    applied = true;
+                    if !chat_message_creates_sequence_gap(&messages, &full_msg) {
+                        flush_now = true;
+                        merge_chat_message(&mut messages, full_msg);
+                        applied = true;
+                    }
                 }
                 other => {
                     let target_is_terminal = messages
@@ -976,6 +1005,7 @@ impl ReadCache {
         if !applied
             && let Some(msg_val) = message
             && let Ok(full_msg) = serde_json::from_value::<ChatMessage>(msg_val.clone())
+            && !chat_message_creates_sequence_gap(&messages, &full_msg)
         {
             flush_now = full_msg.status != ChatMessageStatus::Streaming;
             merge_chat_message(&mut messages, full_msg);
@@ -1044,9 +1074,11 @@ impl ReadCache {
         {
             match delta_patch {
                 ChatDeltaPatch::FullMessage { message: full_msg } => {
-                    flush_now = true;
-                    merge_chat_message(&mut messages, full_msg);
-                    applied = true;
+                    if !chat_message_creates_sequence_gap(&messages, &full_msg) {
+                        flush_now = true;
+                        merge_chat_message(&mut messages, full_msg);
+                        applied = true;
+                    }
                 }
                 other => {
                     let target_is_terminal = messages
@@ -1069,6 +1101,7 @@ impl ReadCache {
         if !applied
             && let Some(msg_val) = message
             && let Ok(full_msg) = serde_json::from_value::<ChatMessage>(msg_val.clone())
+            && !chat_message_creates_sequence_gap(&messages, &full_msg)
         {
             flush_now = full_msg.status != ChatMessageStatus::Streaming;
             merge_chat_message(&mut messages, full_msg);

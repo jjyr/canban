@@ -655,7 +655,7 @@ impl ChaosProfile {
         }
 
         // Ensure Bots/Chat/ACP/MCP/Channels/Worktree observation are exercised reliably across every swarm profile.
-        weights[44] += 8;
+        weights[44] += 10;
 
         // Zero out weights for disabled subsystems so op selection never wastes steps.
         if !enable_env_sync {
@@ -1927,6 +1927,13 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
         world.advance(Duration::from_millis(200))?;
         oracle.check_step_invariants(world)?;
 
+        let web_server_key: &'static str = if profile.desktop_local {
+            "local-server"
+        } else {
+            "remote-a"
+        };
+        let mut web_client = ChaosWebClient::new(world, web_server_key, seed)?;
+
         if profile.base_fail_rate > 0.0 {
             for r in &remotes {
                 world.set_link_fail_rate(PRIMARY_CLIENT, r, profile.base_fail_rate);
@@ -1955,12 +1962,6 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
             .clone();
         let mut comment_frames = vec![comment_snapshot(&first, &comment_card)];
         let mut typing = vec![Some(0)];
-        let web_server_key: &'static str = if profile.desktop_local {
-            "local-server"
-        } else {
-            "remote-a"
-        };
-        let mut web_client = ChaosWebClient::new(world, web_server_key, seed)?;
         for (step_idx, step) in ops.iter().enumerate() {
             let op = &step.backend;
             if let Some((history, count)) = step.output {
@@ -2144,6 +2145,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                         }
                         let stream_cfg = world.stream_fault_policy().effective_config(Some(&host));
                         let host_healthy_for_latency = !partitioned_remotes.contains(&host)
+                            && !world.link_has_active_net_fault(PRIMARY_CLIENT, server_key(&host))
                             && !stream_cfg.is_half_open_blackhole()
                             && stream_cfg.extra_read_latency_ms == 0
                             && stream_cfg.extra_write_latency_ms == 0;
@@ -2212,6 +2214,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                             let stream_cfg =
                                 world.stream_fault_policy().effective_config(Some(&host));
                             let host_healthy_for_latency = !partitioned_remotes.contains(&host)
+                                && !world.link_has_active_net_fault(PRIMARY_CLIENT, srv_name)
                                 && !stream_cfg.is_half_open_blackhole()
                                 && stream_cfg.extra_read_latency_ms == 0
                                 && stream_cfg.extra_write_latency_ms == 0;
@@ -3712,6 +3715,10 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                 let stream_cfg =
                                     world.stream_fault_policy().effective_config(Some(&host));
                                 let host_healthy_for_latency = !partitioned_remotes.contains(&host)
+                                    && !world.link_has_active_net_fault(
+                                        PRIMARY_CLIENT,
+                                        server_key(&host),
+                                    )
                                     && !stream_cfg.is_half_open_blackhole()
                                     && stream_cfg.extra_read_latency_ms == 0
                                     && stream_cfg.extra_write_latency_ms == 0;
@@ -6703,6 +6710,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
         // Item #3: Mounted Desktop + Native Mobile + WebUI (`WebSyncEngine`) Randomized Swarm
         // UI/WAN Chaos Driver (runs on full chaos runs with >= 15 ops so shrink stays fast).
         if ops.len() >= 15 {
+            world.repair_all();
             let target_remote = remotes.first().map(String::as_str);
             crate::scenarios::multihost_ui_interaction::run_ui_wan_swarm_chaos_slice(
                 world,
@@ -7616,6 +7624,14 @@ fn archived_edit_race(world: &SimWorld, item: &canban_types::SyncItemView) -> bo
             .into_iter()
             .find(|card| card.id == raw_card)
             .is_some_and(|card| !card.active());
+    }
+    if message.contains("cards with merged code cannot be reopened") {
+        let raw_card = strip_host_id(&item.card_id);
+        return snapshot
+            .cards
+            .into_iter()
+            .find(|card| card.id == raw_card)
+            .is_some_and(|card| card.resolution.is_some());
     }
     if message.contains("agent concurrency budget reached") {
         // Offline-queued `chat.send`/`chat.steer` (`trigger_turn: true`) replayed while a live

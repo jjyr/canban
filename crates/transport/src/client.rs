@@ -7,7 +7,7 @@ use crate::{
         read_bounded_line, read_bounded_line_with_stats, write_json_frame_async, write_json_line,
         write_json_line_async,
     },
-    mux::{MuxClient, TransportWireStats, connect_mux_with_compression},
+    mux::{MuxClient, TransportWireStats, connect_mux_with_options},
     noise::{NoiseKeypair, NoiseRngFactory, client_handshake_xx, decode_pubkey, system_noise_rng},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -506,9 +506,10 @@ where
     let leftover = reader.buffer().to_vec();
     let encrypted = reader.into_inner().unsplit(writer);
     Ok(MuxConnectResult {
-        mux: Arc::new(connect_mux_with_compression(
+        mux: Arc::new(connect_mux_with_options(
             PrefixedStream::new(leftover, encrypted),
             zstd_enabled,
+            noise_rng.is_deterministic(),
         )),
         remote_pubkey,
     })

@@ -1053,6 +1053,7 @@ async fn handle_events_socket(
 
     loop {
         tokio::select! {
+            biased;
             _ = ping_interval.tick() => {
                 // Close dead half-open sockets that miss consecutive keepalive Pongs.
                 if missed_pongs >= MAX_MISSED_PONGS

@@ -1034,6 +1034,18 @@ fn revision_state_prefix(rev: &Value) -> Option<&[Value]> {
     rev.as_array().map(|arr| &arr[..arr.len().min(4)])
 }
 
+/// Compares `[identity, state_instance, state_revision]` (`rev[0]`, `rev[1]`, `rev[3]`), ignoring
+/// `db_changes` (`rev[2]`, which advances on `write_silent` writes like `web_sessions::touch` that
+/// intentionally emit no `StateChanged` push) and `observed_at` (`rev[4]`, Herdr heartbeats).
+fn revision_state_key(rev: &Value) -> Option<(&str, &str, u64)> {
+    let arr = rev.as_array()?;
+    Some((
+        arr.first()?.as_str()?,
+        arr.get(1)?.as_str()?,
+        arr.get(3)?.as_u64()?,
+    ))
+}
+
 #[derive(Clone, Default)]
 struct FramedLocalCache {
     server_id: Option<String>,
@@ -4150,6 +4162,19 @@ impl SimWorld {
         );
     }
 
+    /// Returns `true` when the link between `client_name` and `server_host` currently has an
+    /// active packet-loss rate, partition, or hold fault.
+    pub fn link_has_active_net_fault(&self, client_name: &str, server_host: &str) -> bool {
+        let srv = self.resolve_server_name(server_host);
+        let pair_matches = |set: &BTreeSet<(String, String)>| {
+            set.iter()
+                .any(|(a, b)| (a == client_name && b == srv) || (a == srv && b == client_name))
+        };
+        pair_matches(&self.link_fail_pairs)
+            || pair_matches(&self.partitioned_pairs)
+            || pair_matches(&self.held_pairs)
+    }
+
     /// Repairs all network partitions, holds, global/link fail rates, and byte-stream faults.
     pub fn repair_all(&mut self) {
         self.sim.set_fail_rate(0.0);
@@ -4422,7 +4447,7 @@ impl SimWorld {
         let Ok(state) = local_srv.call("app.state", json!({})) else {
             return false;
         };
-        let Some(expected_prefix) = revision_state_prefix(&state["revision"]) else {
+        let Some(expected_key) = revision_state_key(&state["revision"]) else {
             return false;
         };
         for handle in self.clients.values() {
@@ -4430,7 +4455,7 @@ impl SimWorld {
                 && driver.is_framed()
             {
                 let cached = driver.framed_cached_revision();
-                if cached.as_ref().and_then(revision_state_prefix) != Some(expected_prefix) {
+                if cached.as_ref().and_then(revision_state_key) != Some(expected_key) {
                     return false;
                 }
             }
@@ -4494,7 +4519,30 @@ impl SimWorld {
         if !converged {
             let detail = last_mismatch
                 .map(|err| format!(": {err:#}"))
-                .unwrap_or_default();
+                .unwrap_or_else(|| {
+                    let cq = self.all_clients_quiesced();
+                    let ho = self.all_servers_herdr_observed();
+                    let fl = self.all_framed_local_caches_converged();
+                    let fl_detail = if !fl {
+                        let srv_rev = self
+                            .server("local-server")
+                            .and_then(|s| s.call("app.state", json!({})).ok())
+                            .map(|v| v["revision"].clone());
+                        let cli_revs: Vec<Option<Value>> = self
+                            .clients
+                            .values()
+                            .filter_map(|h| h.local_driver.lock().unwrap().clone())
+                            .filter(|d| d.is_framed())
+                            .map(|d| d.framed_cached_revision())
+                            .collect();
+                        format!(", srv_rev={srv_rev:?}, cli_revs={cli_revs:?}")
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        " (clients_quiesced={cq}, herdr_observed={ho}, framed_local_converged={fl}{fl_detail})"
+                    )
+                });
             bail!(
                 "{}",
                 self.trace.format_failure_with_state(

@@ -15,7 +15,6 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
@@ -25,7 +24,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use canban_app_server::AppServer;
 use canban_types::{
     ChatMessage, HostConnectionState, HostSummary, Snapshot, SyncAction, SyncItemView,
 };
@@ -38,7 +36,7 @@ use canban_ui::{
     terminals,
     web_sync::{PendingReplay, ReplayOutcome, WebSyncEngine},
 };
-use canban_web::{GatewayBackend, SESSION_COOKIE_NAME};
+use canban_web::SESSION_COOKIE_NAME;
 use nsh_core::{
     ApproxTextEngine, Core, EventKind, EventMask, EventPayload, InputConfig, MountItem, NodeId,
     ViewKind,
@@ -54,7 +52,6 @@ use tokio::{
 };
 
 use crate::{
-    web_sim::http1_roundtrip_duplex,
     wire_telemetry::{WireChannel, WireDedupAudit},
     world::{SIM_WEB_PORT, SimHttpRequest, SimWorld, WEB_CLIENT_HOST, WebHttpWireCall, WebWireLog},
 };
@@ -1166,7 +1163,6 @@ pub struct WebUiSimSession {
     engine: Arc<Mutex<WebSyncEngine>>,
     offline: Arc<Mutex<bool>>,
     host_name: String,
-    server_slot: Arc<Mutex<Option<Arc<AppServer>>>>,
     wire_log: WebWireLog,
     wire_dedup: Arc<WireDedupAudit>,
     session_id: String,
@@ -1200,13 +1196,8 @@ impl WebUiSimSession {
         wan_downlink_ms: u64,
     ) -> Result<Self> {
         let target_host = world.resolve_server_host_name(host_name).to_owned();
-        let server_slot = world
-            .servers
-            .get(&target_host)
-            .map(|s| Arc::clone(&s.server_slot))
-            .with_context(|| format!("WebUiSimSession: server '{host_name}' missing"))?;
         ensure!(
-            server_slot.lock().unwrap().is_some(),
+            world.server(&target_host).is_some(),
             "WebUiSimSession: server '{host_name}' is not running"
         );
 
@@ -1332,7 +1323,6 @@ impl WebUiSimSession {
             engine,
             offline,
             host_name: target_host,
-            server_slot,
             wire_log,
             wire_dedup,
             session_id,
@@ -1540,80 +1530,6 @@ impl WebUiSimSession {
         })
     }
 
-    fn call_duplex_compat_rpc(
-        &self,
-        now_ms: u64,
-        method: &str,
-        params: Value,
-    ) -> Result<(Value, usize)> {
-        let server =
-            self.server_slot.lock().unwrap().clone().with_context(|| {
-                format!("WebUiSimSession: server '{}' not running", self.host_name)
-            })?;
-        let router = canban_web::router(GatewayBackend::InProcess(server), None);
-        let authority = format!("{}:{SIM_WEB_PORT}", self.host_name);
-        let req = SimHttpRequest::post_json(
-            "/api/rpc",
-            &json!({
-                "method": method,
-                "params": params,
-            }),
-        )?
-        .with_header("Host", &authority)
-        .with_header("Origin", format!("http://{authority}"))
-        .with_cookie_token(&self.session_token);
-        let req_bytes = req.body.len();
-        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 250)), 44444);
-        let resp = self
-            .runtime
-            .block_on(http1_roundtrip_duplex(router, peer, &authority, &req))?;
-        let raw_len = resp.body.len();
-        let parsed: Value = serde_json::from_slice(&resp.body).with_context(|| {
-            format!(
-                "decode /api/rpc response for {method} (status={})",
-                resp.status
-            )
-        })?;
-        self.wire_log.record_http_call(WebHttpWireCall {
-            host: self.host_name.clone(),
-            at_ms: now_ms,
-            http_method: "POST".to_owned(),
-            path: "/api/rpc".to_owned(),
-            rpc_method: Some(method.to_owned()),
-            status: resp.status,
-            req_bytes,
-            resp_bytes: raw_len,
-            response_json: Some(parsed.clone()),
-        });
-        if !(200..300).contains(&resp.status) {
-            let msg = parsed
-                .get("error")
-                .and_then(|e| e.get("message"))
-                .and_then(Value::as_str)
-                .unwrap_or("gateway error");
-            bail!("HTTP {} {msg}", resp.status);
-        }
-        if let Some(err) = parsed.get("error") {
-            let msg = err
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("rpc error");
-            bail!("{msg}");
-        }
-        let result = parsed.get("result").cloned().unwrap_or(Value::Null);
-        if is_audited_web_rpc(method) {
-            self.wire_dedup.record_rpc_response(
-                WireChannel::WebMobile,
-                WEB_CLIENT_HOST,
-                &self.host_name,
-                method,
-                &params,
-                &result,
-            );
-        }
-        Ok((result, raw_len))
-    }
-
     /// Executes `POST /api/rpc app.state` over real cross-host `turmoil::net::TcpStream`
     /// from `"web-client"` to `(self.host_name, SIM_WEB_PORT)`.
     pub fn refresh_server_snapshot_world(&mut self, world: &mut SimWorld) -> Result<()> {
@@ -1709,28 +1625,6 @@ impl WebUiSimSession {
         self.engine.lock().unwrap().update_server_snapshot(snap);
         self.push_projected_snapshot_to_ui(now_ms)?;
         Ok((false, result_bytes))
-    }
-
-    pub fn refresh_server_snapshot(&mut self, now_ms: u64) -> Result<()> {
-        let (state, _) =
-            self.call_duplex_compat_rpc(now_ms, "app.state", json!({ "view": "mobile" }))?;
-        self.apply_refreshed_snapshot(state, now_ms)
-    }
-
-    /// Executes `POST /api/rpc app.state` with `view: "mobile"` and `if_none_match` against real
-    /// `canban_web::router`, returning `(unchanged, raw_result_bytes)`.
-    pub fn refresh_server_snapshot_if_changed(&mut self, now_ms: u64) -> Result<(bool, usize)> {
-        let etag = self
-            .driver
-            .backend
-            .as_ref()
-            .and_then(|b| b.last_state_hash());
-        let mut params = json!({ "view": "mobile" });
-        if let Some(h) = etag {
-            params["if_none_match"] = json!(h);
-        }
-        let (val, _) = self.call_duplex_compat_rpc(now_ms, "app.state", params)?;
-        self.apply_if_changed_snapshot(val, now_ms)
     }
 
     pub fn pump(&mut self) -> Result<()> {

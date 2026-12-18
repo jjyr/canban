@@ -4,7 +4,6 @@
 //! and REAL `AppServer` + SQLite over cross-host `turmoil::net::TcpStream`.
 
 use anyhow::{Result, anyhow, bail};
-use axum::Router;
 use canban_ui::web_engine::{
     StorageWriteError, WebClientEngine, WebFuture, WebHost, WebHttpRequest, WebHttpResponse,
     WebRpcError,
@@ -14,7 +13,6 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
     future::Future,
-    net::SocketAddr,
     pin::Pin,
     sync::{
         Arc, Mutex,
@@ -28,8 +26,8 @@ use tokio::{
 };
 
 use crate::world::{
-    ConnectInfoMakeService, SIM_WEB_PORT, SimHttpKeepAlivePool, SimHttpRequest, SimHttpResponse,
-    SimWorld, WebHttpWireCall, WebWireLog, extract_session_cookie_token, http1_roundtrip_on_stream,
+    SIM_WEB_PORT, SimHttpKeepAlivePool, SimHttpRequest, SimWorld, WebHttpWireCall, WebWireLog,
+    extract_session_cookie_token,
 };
 
 // ============================================================================
@@ -177,61 +175,6 @@ impl SimWebStorage {
 }
 
 // ============================================================================
-// Single-connection duplex HTTP/1.1 helper (legacy compatibility for ChaosWebClient
-// and WebUiSimSession sync refresh shims — zero ServiceExt bypass, zero OS sockets)
-// ============================================================================
-
-struct SingleDuplexListener {
-    stream: Option<tokio::io::DuplexStream>,
-    peer_addr: SocketAddr,
-}
-
-impl axum::serve::Listener for SingleDuplexListener {
-    type Io = tokio::io::DuplexStream;
-    type Addr = SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        if let Some(io) = self.stream.take() {
-            return (io, self.peer_addr);
-        }
-        std::future::pending().await
-    }
-
-    fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        Ok(self.peer_addr)
-    }
-}
-
-/// Runs a full HTTP/1.1 request/response wire exchange against an Axum `Router` over an
-/// in-memory `tokio::io::duplex` stream (no `tower::ServiceExt` bypass, no OS sockets).
-pub(crate) async fn http1_roundtrip_duplex(
-    router: Router,
-    peer_addr: SocketAddr,
-    default_host: &str,
-    req: &SimHttpRequest,
-) -> Result<SimHttpResponse> {
-    let (mut client_io, server_io) = tokio::io::duplex(256 * 1024);
-    let shutdown = Arc::new(Notify::new());
-    let shutdown_srv = Arc::clone(&shutdown);
-    let listener = SingleDuplexListener {
-        stream: Some(server_io),
-        peer_addr,
-    };
-    let srv_task = tokio::spawn(async move {
-        let _ = axum::serve(listener, ConnectInfoMakeService(router))
-            .with_graceful_shutdown(async move {
-                shutdown_srv.notified().await;
-            })
-            .await;
-    });
-    let res = http1_roundtrip_on_stream(&mut client_io, req, default_host, false).await;
-    drop(client_io);
-    shutdown.notify_one();
-    let _ = srv_task.await;
-    res.map(|(resp, _)| resp)
-}
-
-// ============================================================================
 // SimHttpFault & SimWebHost
 // ============================================================================
 
@@ -246,20 +189,12 @@ pub enum SimHttpFault {
 }
 
 #[derive(Clone)]
-enum SimWebTransport {
+struct SimWebTurmoilTransport {
     /// Real cross-host `turmoil::net::TcpStream` from `"web-client"` to `(host_name, port)`.
-    Turmoil {
-        host_name: String,
-        port: u16,
-        pool: Arc<SimHttpKeepAlivePool>,
-        wire_log: WebWireLog,
-    },
-    /// In-memory HTTP/1.1 wire duplex stream used only by legacy `SimWebHost::new` callers
-    /// that execute outside `world.web_client_run_local` (e.g. `ChaosWebClient`).
-    DuplexRouter {
-        router: Router,
-        peer_addr: SocketAddr,
-    },
+    host_name: String,
+    port: u16,
+    pool: Arc<SimHttpKeepAlivePool>,
+    wire_log: WebWireLog,
 }
 
 #[derive(Default)]
@@ -279,7 +214,7 @@ struct SimWebHostState {
 
 #[derive(Clone)]
 pub struct SimWebHost {
-    transport: SimWebTransport,
+    transport: SimWebTurmoilTransport,
     storage: SimWebStorage,
     clock_ms: Arc<AtomicU64>,
     tab_id: u64,
@@ -313,7 +248,7 @@ impl SimWebHost {
         let authority = format!("{resolved}:{port}");
         let tab_id = storage.alloc_tab_id();
         Self {
-            transport: SimWebTransport::Turmoil {
+            transport: SimWebTurmoilTransport {
                 host_name: resolved,
                 port,
                 pool: world.web_http_pool(),
@@ -324,28 +259,6 @@ impl SimWebHost {
             tab_id,
             host_header: authority.clone(),
             origin_header: format!("http://{authority}"),
-            state: Arc::new(Mutex::new(SimWebHostState {
-                online: true,
-                ..Default::default()
-            })),
-        }
-    }
-
-    /// Legacy compatibility constructor for callers that drive `WebClientEngine` synchronously
-    /// outside `SimWorld::web_client_run_local` (e.g. `chaos.rs::ChaosWebClient`).
-    /// Speaks real HTTP/1.1 wire framing over an in-memory duplex pipe (zero ServiceExt bypass, zero OS TCP).
-    pub fn new(router: Router, storage: SimWebStorage, initial_now_ms: u64) -> Self {
-        let tab_id = storage.alloc_tab_id();
-        Self {
-            transport: SimWebTransport::DuplexRouter {
-                router,
-                peer_addr: SocketAddr::from(([127, 0, 0, 1], 45_678)),
-            },
-            storage,
-            clock_ms: Arc::new(AtomicU64::new(initial_now_ms)),
-            tab_id,
-            host_header: "127.0.0.1:7421".to_owned(),
-            origin_header: "http://127.0.0.1:7421".to_owned(),
             state: Arc::new(Mutex::new(SimWebHostState {
                 online: true,
                 ..Default::default()
@@ -554,45 +467,32 @@ impl WebHost for SimWebHost {
                 timeout_ms: 10_000,
             };
 
-            let resp = match &this.transport {
-                SimWebTransport::Turmoil {
-                    host_name,
-                    port,
-                    pool,
-                    wire_log,
-                } => {
-                    let resp = pool
-                        .roundtrip(host_name, *port, &sim_req)
-                        .await
-                        .map_err(|e| {
-                            WebRpcError::NetworkTimeout(format!("turmoil HTTP error: {e:#}"))
-                        })?;
-                    let parsed_for_log: Option<Value> = if resp.body.is_empty() {
-                        None
-                    } else {
-                        serde_json::from_slice(&resp.body).ok()
-                    };
-                    wire_log.record_http_call(WebHttpWireCall {
-                        host: host_name.clone(),
-                        at_ms: this.now_ms(),
-                        http_method: req.method.clone(),
-                        path: req.path.clone(),
-                        rpc_method: rpc_method.clone(),
-                        status: resp.status,
-                        req_bytes,
-                        resp_bytes: resp.body.len(),
-                        response_json: parsed_for_log,
-                    });
-                    resp
-                }
-                SimWebTransport::DuplexRouter { router, peer_addr } => {
-                    http1_roundtrip_duplex(router.clone(), *peer_addr, &this.host_header, &sim_req)
-                        .await
-                        .map_err(|e| {
-                            WebRpcError::NetworkTimeout(format!("duplex HTTP error: {e:#}"))
-                        })?
-                }
+            let SimWebTurmoilTransport {
+                host_name,
+                port,
+                pool,
+                wire_log,
+            } = &this.transport;
+            let resp = pool
+                .roundtrip(host_name, *port, &sim_req)
+                .await
+                .map_err(|e| WebRpcError::NetworkTimeout(format!("turmoil HTTP error: {e:#}")))?;
+            let parsed_for_log: Option<Value> = if resp.body.is_empty() {
+                None
+            } else {
+                serde_json::from_slice(&resp.body).ok()
             };
+            wire_log.record_http_call(WebHttpWireCall {
+                host: host_name.clone(),
+                at_ms: this.now_ms(),
+                http_method: req.method.clone(),
+                path: req.path.clone(),
+                rpc_method: rpc_method.clone(),
+                status: resp.status,
+                req_bytes,
+                resp_bytes: resp.body.len(),
+                response_json: parsed_for_log,
+            });
 
             let status = resp.status;
             if let Some(sc) = resp.header("set-cookie") {

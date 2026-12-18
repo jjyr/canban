@@ -18,7 +18,29 @@ use tokio::{
     sync::{mpsc, oneshot},
 };
 
-struct TokioCompat<T>(T);
+/// Exact 12-byte Yamux wire header for `Frame::ping(0)` (`version=0, type=Ping(2), flags=SYN(1),
+/// stream_id=0, length=0`). `yamux 0.14.1` emits this on connect and then uses wall-clock
+/// `web_time::Instant::now()` (`PING_INTERVAL = 10s`) to send `Ping(1)` and auto-tune flow-control
+/// windows once `Pong(0)` arrives. Suppressing only this initial `Ping(0)` in deterministic DST
+/// keeps `yamux`'s `Rtt` state parked in `AwaitingPong(0)` so zero OS wall-clock packets or
+/// window-sizing branches ever leak into simulation runs.
+const YAMUX_INITIAL_PING_SYN: [u8; 12] = [0x00, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0];
+
+struct TokioCompat<T> {
+    io: T,
+    suppress_rtt_ping: bool,
+    initial_ping_dropped: bool,
+}
+
+impl<T> TokioCompat<T> {
+    fn new(io: T, suppress_rtt_ping: bool) -> Self {
+        Self {
+            io,
+            suppress_rtt_ping,
+            initial_ping_dropped: false,
+        }
+    }
+}
 
 impl<T: AsyncRead + Unpin> futures_io::AsyncRead for TokioCompat<T> {
     fn poll_read(
@@ -27,7 +49,7 @@ impl<T: AsyncRead + Unpin> futures_io::AsyncRead for TokioCompat<T> {
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
         let mut read_buf = ReadBuf::new(buf);
-        match AsyncRead::poll_read(Pin::new(&mut self.0), cx, &mut read_buf) {
+        match AsyncRead::poll_read(Pin::new(&mut self.io), cx, &mut read_buf) {
             Poll::Ready(Ok(())) => Poll::Ready(Ok(read_buf.filled().len())),
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             Poll::Pending => Poll::Pending,
@@ -41,15 +63,19 @@ impl<T: AsyncWrite + Unpin> futures_io::AsyncWrite for TokioCompat<T> {
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        AsyncWrite::poll_write(Pin::new(&mut self.0), cx, buf)
+        if self.suppress_rtt_ping && !self.initial_ping_dropped && buf == YAMUX_INITIAL_PING_SYN {
+            self.initial_ping_dropped = true;
+            return Poll::Ready(Ok(buf.len()));
+        }
+        AsyncWrite::poll_write(Pin::new(&mut self.io), cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        AsyncWrite::poll_flush(Pin::new(&mut self.0), cx)
+        AsyncWrite::poll_flush(Pin::new(&mut self.io), cx)
     }
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        AsyncWrite::poll_shutdown(Pin::new(&mut self.0), cx)
+        AsyncWrite::poll_shutdown(Pin::new(&mut self.io), cx)
     }
 }
 
@@ -443,11 +469,12 @@ fn spawn_mux<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     io: T,
     mode: yamux::Mode,
     zstd_enabled: bool,
+    suppress_rtt_ping: bool,
 ) -> (Option<MuxClient>, Option<MuxServer>) {
     let mut cfg = yamux::Config::default();
     cfg.set_max_num_streams(512);
     cfg.set_split_send_size(64 * 1024);
-    let conn = yamux::Connection::new(TokioCompat(io), cfg, mode);
+    let conn = yamux::Connection::new(TokioCompat::new(io, suppress_rtt_ping), cfg, mode);
     let (open_tx, open_rx) = mpsc::channel(128);
     let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel();
     let close_signal = Arc::new(CloseSignal::new());
@@ -502,19 +529,34 @@ fn spawn_mux<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 }
 
 pub fn connect_mux<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(io: T) -> MuxClient {
-    connect_mux_with_compression(io, false)
+    connect_mux_with_options(io, false, false)
 }
 
 pub fn connect_mux_with_compression<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     io: T,
     zstd_enabled: bool,
 ) -> MuxClient {
-    let (client, _) = spawn_mux(io, yamux::Mode::Client, zstd_enabled);
+    connect_mux_with_options(io, zstd_enabled, false)
+}
+
+pub fn connect_mux_with_options<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    io: T,
+    zstd_enabled: bool,
+    suppress_rtt_ping: bool,
+) -> MuxClient {
+    let (client, _) = spawn_mux(io, yamux::Mode::Client, zstd_enabled, suppress_rtt_ping);
     client.expect("client mode yields MuxClient")
 }
 
 pub fn accept_mux<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(io: T) -> MuxServer {
-    let (_, server) = spawn_mux(io, yamux::Mode::Server, false);
+    accept_mux_with_options(io, false)
+}
+
+pub fn accept_mux_with_options<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    io: T,
+    suppress_rtt_ping: bool,
+) -> MuxServer {
+    let (_, server) = spawn_mux(io, yamux::Mode::Server, false, suppress_rtt_ping);
     server.expect("server mode yields MuxServer")
 }
 

@@ -454,7 +454,8 @@ where
     H: Fn(AcceptedStream) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let mut mux_server = crate::mux::accept_mux(PrefixedStream::new(leftover, stream));
+    let mut mux_server =
+        crate::mux::accept_mux_with_options(PrefixedStream::new(leftover, stream), inline_auth);
     let mut revoke_rx = cfg.revocations.subscribe();
     let (conn_stop_tx, conn_stop_rx) = tokio::sync::watch::channel(false);
 

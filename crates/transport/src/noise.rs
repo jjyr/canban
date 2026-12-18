@@ -108,6 +108,12 @@ pub fn pubkey_b64_fingerprint(pubkey_b64: &str) -> Option<String> {
 /// are 100% seed-deterministic.
 pub trait NoiseRngFactory: Send + Sync + 'static {
     fn build_resolver(&self) -> Box<dyn CryptoResolver + Send>;
+
+    /// Returns `true` for deterministic simulation RNGs so transport framing can suppress
+    /// wall-clock-driven `yamux` RTT probes (`web_time::Instant::now()`) during DST.
+    fn is_deterministic(&self) -> bool {
+        false
+    }
 }
 
 /// Production OS CSPRNG resolver backed by `snow::resolvers::DefaultResolver`.
@@ -193,6 +199,10 @@ impl DeterministicNoiseRng {
 }
 
 impl NoiseRngFactory for DeterministicNoiseRng {
+    fn is_deterministic(&self) -> bool {
+        true
+    }
+
     fn build_resolver(&self) -> Box<dyn CryptoResolver + Send> {
         let seq = self.seq.fetch_add(1, Ordering::SeqCst);
         let mut hasher = Sha256::new();
