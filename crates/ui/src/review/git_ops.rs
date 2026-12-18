@@ -430,11 +430,20 @@ pub fn restore_range_backup(ui: Ui) {
     refresh_active_diff(ui, false);
 }
 
+fn bump_workbench_git_revision(ui: Ui) {
+    ui.files
+        .workbench_git_revision
+        .update(|n| *n = n.wrapping_add(1));
+}
+
 fn reload_after_git_mutation(ui: Ui) {
+    bump_workbench_git_revision(ui);
     super::invalidate_reads(ui);
     load_refs(ui);
-    let br = ui.review_state.log_branch.get_untracked();
-    load_branch_log(ui, br, false);
+    if !ui.review_state.compact.get_untracked() {
+        let br = ui.review_state.log_branch.get_untracked();
+        load_branch_log(ui, br, false);
+    }
     refresh_active_diff(ui, false);
 }
 
@@ -486,15 +495,21 @@ fn run_sync(ui: Ui, method: &'static str, mut params: Value) {
         }
         match result {
             Ok(Ok(_)) => {
+                bump_workbench_git_revision(ui);
                 ui.notify(match method {
                     "git.fetch" => "Fetch completed",
                     "git.pull" => "Pull completed",
                     _ => "Push completed",
                 });
-                if active && ui.page.get_untracked() == "review" {
+                if active
+                    && (ui.page.get_untracked() == "review"
+                        || ui.review_state.compact.get_untracked())
+                {
                     load_refs(ui);
-                    let branch = ui.review_state.log_branch.get_untracked();
-                    load_branch_log(ui, branch, false);
+                    if !ui.review_state.compact.get_untracked() {
+                        let branch = ui.review_state.log_branch.get_untracked();
+                        load_branch_log(ui, branch, false);
+                    }
                     refresh_active_diff(ui, false);
                 }
             }
@@ -592,7 +607,10 @@ fn change_status(ui: Ui, method: &'static str, params: Value) {
         }
         st.read_cache
             .with(|cache| cache.invalidate_checkout(&host, &project, &cwd, None));
-        if st.read_context.with(|v| *v == context) && ui.page.get_untracked() == "review" {
+        bump_workbench_git_revision(ui);
+        if st.read_context.with(|v| *v == context)
+            && (ui.page.get_untracked() == "review" || st.compact.get_untracked())
+        {
             super::invalidate_reads(ui);
             load_refs(ui);
             refresh_active_diff(ui, false);
@@ -641,6 +659,7 @@ pub fn run_stage(ui: Ui, paths: Vec<String>, all: bool) {
                 }
             }
         });
+        bump_workbench_git_revision(ui);
         ui.notify("Staged changes");
         return;
     }
@@ -688,6 +707,7 @@ pub fn run_unstage(ui: Ui, paths: Vec<String>, all: bool) {
                 }
             }
         });
+        bump_workbench_git_revision(ui);
         ui.notify("Unstaged changes");
         return;
     }
@@ -727,6 +747,7 @@ pub fn confirm_discard(ui: Ui) {
                 });
             }
         });
+        bump_workbench_git_revision(ui);
         ui.notify("Discarded local changes");
         return;
     }
@@ -777,6 +798,7 @@ pub fn run_commit(ui: Ui, and_push: bool) {
             v["files"] = json!([]);
             v["status_files"] = json!([]);
         });
+        bump_workbench_git_revision(ui);
         ui.notify(if and_push {
             "Committed & pushed (Gallery preview)"
         } else {
@@ -1509,6 +1531,7 @@ fn working_file_row(
 
 pub fn render_commit_composer(ui: Ui, data: Memo<std::sync::Arc<Value>>) -> impl IntoElement {
     let st = ui.review_state;
+    let is_compact = st.compact.get_untracked();
     let desc_focused = signal(false);
 
     let counts = computed(move || {
@@ -1546,11 +1569,19 @@ pub fn render_commit_composer(ui: Ui, data: Memo<std::sync::Arc<Value>>) -> impl
         let amend = st.commit_amend.get();
         let (staged_len, unstaged_len) = counts.get();
         if amend {
-            "Amend Commit".to_owned()
+            if is_compact {
+                "Amend".to_owned()
+            } else {
+                "Amend Commit".to_owned()
+            }
         } else if staged_len > 0 {
             format!("Commit ({staged_len})")
         } else if unstaged_len > 0 {
-            format!("Stage All & Commit ({unstaged_len})")
+            if is_compact {
+                format!("Stage & Commit ({unstaged_len})")
+            } else {
+                format!("Stage All & Commit ({unstaged_len})")
+            }
         } else {
             "Commit".to_owned()
         }
@@ -1566,13 +1597,18 @@ pub fn render_commit_composer(ui: Ui, data: Memo<std::sync::Arc<Value>>) -> impl
     };
 
     view()
-        .p_2p5()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .p(px(if is_compact { 8. } else { 10. }))
         .border_t_1()
         .border_color(BORDER)
         .bg(INSET)
-        .gap_2()
+        .gap(px(if is_compact { 6. } else { 8. }))
         .child(
             view()
+                .w_full()
+                .min_w(px(0.))
                 .flex_row()
                 .items_center()
                 .justify_between()
@@ -1621,18 +1657,22 @@ pub fn render_commit_composer(ui: Ui, data: Memo<std::sync::Arc<Value>>) -> impl
                 ),
         )
         .child(
-            field(st.commit_summary, "Commit summary (required)").on_submit(move |_: &str| {
-                if can_commit() {
-                    run_commit(ui, false);
-                }
-            }),
+            field(st.commit_summary, "Commit summary")
+                .w_full()
+                .min_w(px(0.))
+                .on_submit(move |_: &str| {
+                    if can_commit() {
+                        run_commit(ui, false);
+                    }
+                }),
         )
         .child(
             view()
-                .h(px(56.))
+                .w_full()
+                .h(px(if is_compact { 42. } else { 56. }))
                 .min_w(px(0.))
-                .px_3()
-                .py_2()
+                .px(px(if is_compact { 8. } else { 12. }))
+                .py(px(if is_compact { 4. } else { 8. }))
                 .rounded(px(RADIUS))
                 .border_1()
                 .border_color(move || if desc_focused.get() { ACCENT } else { BORDER })
@@ -1645,7 +1685,7 @@ pub fn render_commit_composer(ui: Ui, data: Memo<std::sync::Arc<Value>>) -> impl
                         .on_focus(move |_: &()| desc_focused.set(true))
                         .on_blur(move |_: &()| desc_focused.set(false))
                         .accessibility_label("Commit description")
-                        .placeholder("Extended description (optional)…")
+                        .placeholder("Description (optional)")
                         .line_numbers(false)
                         .folding(false)
                         .soft_wrap(true)
@@ -1661,6 +1701,8 @@ pub fn render_commit_composer(ui: Ui, data: Memo<std::sync::Arc<Value>>) -> impl
         )
         .child(
             view()
+                .w_full()
+                .min_w(px(0.))
                 .flex_row()
                 .flex_wrap()
                 .items_center()
@@ -1683,23 +1725,20 @@ pub fn render_commit_composer(ui: Ui, data: Memo<std::sync::Arc<Value>>) -> impl
         )
 }
 
-/// Modal dialog confirming destructive working-tree file discard.
-pub fn render_discard_modal(ui: Ui) -> impl IntoElement {
-    let st = ui.review_state;
+/// Modal dialog confirming destructive working-tree file discard for a specific `review::State`.
+pub fn render_discard_modal_for_state(ui: Ui, st: crate::review::State) -> impl IntoElement {
+    let target_ui = Ui {
+        review_state: st,
+        ..ui
+    };
     when(
         move || st.discard_confirm.get().is_some(),
         move || {
             let paths = st.discard_confirm.get_untracked().unwrap_or_default();
             let summary = if paths.len() == 1 {
-                format!(
-                    "Permanently discard all uncommitted edits to `{}`? Uncommitted changes cannot be recovered.",
-                    paths[0]
-                )
+                format!("Discard uncommitted changes to `{}`?", paths[0])
             } else {
-                format!(
-                    "Permanently discard all uncommitted edits to {} files? Uncommitted changes cannot be recovered.",
-                    paths.len()
-                )
+                format!("Discard uncommitted changes to {} files?", paths.len())
             };
             let close_modal = move || st.discard_confirm.set(None);
 
@@ -1721,10 +1760,7 @@ pub fn render_discard_modal(ui: Ui) -> impl IntoElement {
                                 .border_1()
                                 .border_color(BORDER)
                                 .gap_3()
-                                .child(
-                                    label("Discard Uncommitted Changes?")
-                                        .font_weight(FontWeight::SEMIBOLD),
-                                )
+                                .child(label("Discard Changes").font_weight(FontWeight::SEMIBOLD))
                                 .child(notice(summary, Tone::Danger))
                                 .child(
                                     view()
@@ -1735,16 +1771,21 @@ pub fn render_discard_modal(ui: Ui) -> impl IntoElement {
                                             close_modal()
                                         }))
                                         .child(
-                                            action(
-                                                "Discard Changes",
-                                                Variant::Primary,
-                                                move |_| confirm_discard(ui),
-                                            )
-                                            .disabled(move || ui.is_method_pending("git.discard")),
+                                            action("Discard", Variant::Primary, move |_| {
+                                                confirm_discard(target_ui)
+                                            })
+                                            .disabled(move || {
+                                                target_ui.is_method_pending("git.discard")
+                                            }),
                                         ),
                                 ),
                         ),
                 )
         },
     )
+}
+
+/// Modal dialog confirming destructive working-tree file discard.
+pub fn render_discard_modal(ui: Ui) -> impl IntoElement {
+    render_discard_modal_for_state(ui, ui.review_state)
 }

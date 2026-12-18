@@ -935,6 +935,32 @@ pub fn toggle_file(ui: Ui, key: String) {
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub fn toggle_fold_all(ui: Ui) {
+    let st = ui.review_state;
+    let all_keys: Vec<String> = st.compare_data.with_untracked(|d| {
+        d["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(model::file_key)
+            .collect()
+    });
+    if all_keys.is_empty() {
+        return;
+    }
+    let all_collapsed = st
+        .collapsed_files
+        .with_untracked(|set| all_keys.iter().all(|k| set.contains(k)));
+    if all_collapsed {
+        st.collapsed_files.set(Default::default());
+    } else {
+        st.collapsed_files.update(|set| {
+            set.extend(all_keys);
+        });
+    }
+}
+
 /// Reveal a file in the continuous Changes view without filtering out its peers.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn focus_file(ui: Ui, key: String) {
@@ -1125,8 +1151,11 @@ fn prepare_context(ui: Ui) {
     if st.read_context.with(|v| *v == context) {
         return;
     }
+    let was_empty = st.read_context.with(|v| v.is_empty());
     st.read_context.replace(context);
-    st.pending_file.replace(String::new());
+    if !was_empty {
+        st.pending_file.replace(String::new());
+    }
     reset_pull_refresh(st);
     cancel_reads(st);
     batch(|| {
@@ -1273,6 +1302,19 @@ fn reads_busy(st: State) -> bool {
 pub(crate) fn init(ui: Ui) {
     effect(move || {
         if ui.page.get() == "review"
+            && ui.review_state.refresh_pending.get()
+            && !reads_busy(ui.review_state)
+        {
+            untracked(|| refresh(ui));
+        }
+    });
+}
+
+/// Trailing-refresh drain for compact workbench instances (which do not live on `page == "review"`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn init_compact(ui: Ui) {
+    effect(move || {
+        if ui.review_state.compact.get()
             && ui.review_state.refresh_pending.get()
             && !reads_busy(ui.review_state)
         {
@@ -1738,6 +1780,12 @@ pub fn screen(ui: Ui) -> impl IntoElement {
         }
     });
 
+    effect(move || {
+        if st.compact.get() && st.refresh_pending.get() && !reads_busy(st) {
+            untracked(|| refresh(ui));
+        }
+    });
+
     view()
         .flex_1()
         .w_full()
@@ -1753,6 +1801,10 @@ pub fn screen(ui: Ui) -> impl IntoElement {
             .otherwise(move || sidebar::render_top_bar(ui)),
         )
         .child(sidebar::repository_picker(ui))
+        .child(when(
+            move || st.compact.get(),
+            move || git_ops::render_discard_modal(ui),
+        ))
         .child(
             view()
                 .flex_1()

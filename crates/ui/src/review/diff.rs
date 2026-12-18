@@ -535,6 +535,11 @@ pub(super) fn render_file_row(
         )
         .child(right_meta);
 
+    let row_tip_placement = if ui.review_state.compact.get_untracked() {
+        Placement::Bottom
+    } else {
+        Placement::Right
+    };
     let mut row = view()
         .relative()
         .min_h(px(28.))
@@ -566,7 +571,7 @@ pub(super) fn render_file_row(
             view()
                 .flex_1()
                 .min_w(px(0.))
-                .tooltip(hint_tooltip(row_tooltip).placement(Placement::Right))
+                .tooltip(hint_tooltip(row_tooltip).placement(row_tip_placement))
                 .child(row_btn),
         );
     if let Some(trail) = trailing {
@@ -652,26 +657,36 @@ fn compact_files_pane(ui: Ui, data: Memo<Arc<Value>>) -> impl IntoElement {
     view()
         .w_full()
         .min_w(px(0.))
-        .max_h(px(200.))
         .flex_shrink_0()
         .overflow_hidden()
         .border_b_1()
         .border_color(BORDER)
         .bg(SURFACE)
         .child(
-            scroll()
+            view()
                 .w_full()
                 .min_w(px(0.))
-                .label("Git files list")
-                .child(dynamic(move || {
-                    let d = data.get();
-                    if working_tree_mode(ui) {
-                        git_ops::render_working_tree_list(ui, &d, status_files.get())
-                    } else {
-                        standard_file_list(ui, &d)
-                    }
-                })),
+                .max_h(px(180.))
+                .overflow_hidden()
+                .child(
+                    scroll()
+                        .w_full()
+                        .min_w(px(0.))
+                        .label("Git files list")
+                        .child(dynamic(move || {
+                            let d = data.get();
+                            if working_tree_mode(ui) {
+                                git_ops::render_working_tree_list(ui, &d, status_files.get())
+                            } else {
+                                standard_file_list(ui, &d)
+                            }
+                        })),
+                ),
         )
+        .child(when(
+            move || working_tree_mode(ui),
+            move || git_ops::render_commit_composer(ui, data),
+        ))
 }
 
 fn files_pane(ui: Ui, data: Memo<Arc<Value>>) -> impl IntoElement {
@@ -844,11 +859,7 @@ fn code_content(
             .items_center()
             .justify_center()
             .p_6()
-            .gap_2()
-            .child(label("No file changes").font_weight(FontWeight::SEMIBOLD))
-            .child(muted(
-                "The selected base and compare references have identical file contents.",
-            ))
+            .child(muted("No file changes").font_weight(FontWeight::MEDIUM))
             .into_element();
     }
 
@@ -905,7 +916,7 @@ fn code_content(
     // Right main diff viewer
     let is_compact = st.compact.get();
     let mut diff_column = if is_compact {
-        view().w_full().min_w(px(0.)).gap_2().p_2()
+        view().w_full().min_w(px(0.))
     } else {
         view().w_full().min_w(px(0.)).gap_3().p_3()
     };
@@ -913,16 +924,33 @@ fn code_content(
 
     if let Some(detail) = commit_detail {
         let detail = detail.clone();
-        diff_column = diff_column.child(dynamic(move || {
-            git_ops::render_commit_detail_card(ui, &detail)
-        }));
+        let card_el = dynamic(move || git_ops::render_commit_detail_card(ui, &detail));
+        diff_column = diff_column.child(if is_compact {
+            view()
+                .px_2()
+                .py_1p5()
+                .border_b_1()
+                .border_color(BORDER)
+                .child(card_el)
+                .into_element()
+        } else {
+            card_el.into_element()
+        });
     }
 
     if truncated {
-        diff_column = diff_column.child(notice(
-            "Diff output is capped for UI responsiveness. Inspect very large changes in Terminals if needed.",
-            Tone::Attention,
-        ));
+        let notice_el = notice("Diff truncated", Tone::Attention);
+        diff_column = diff_column.child(if is_compact {
+            view()
+                .px_2()
+                .py_1p5()
+                .border_b_1()
+                .border_color(BORDER)
+                .child(notice_el)
+                .into_element()
+        } else {
+            notice_el.into_element()
+        });
     }
 
     let drift_sha = live_sha.clone();
@@ -1043,18 +1071,31 @@ fn code_content(
     }
 
     if files.is_empty() {
-        diff_column = diff_column.child(
-            view().p_6().items_center().justify_center().child(
-                label(if is_workdir_mode {
-                    "Working tree is clean"
-                } else if commit_detail.is_some() {
-                    "No file changes in this commit"
-                } else {
-                    "No file changes"
-                })
-                .font_weight(FontWeight::SEMIBOLD),
-            ),
+        let smart_branch_target = if is_compact && is_workdir_mode {
+            super::sidebar::compact_branch_base(ui)
+                .and_then(|(base, non_default)| non_default.then_some(base))
+        } else {
+            None
+        };
+        let mut empty = view().p_6().gap_2().items_center().justify_center().child(
+            muted(if is_workdir_mode {
+                "Working tree clean"
+            } else if commit_detail.is_some() {
+                "No file changes in commit"
+            } else {
+                "No file changes"
+            })
+            .font_weight(FontWeight::MEDIUM),
         );
+        if let Some(base) = smart_branch_target {
+            let label_txt = format!("Compare with {base}");
+            empty = empty.child(compact_action(label_txt, Variant::Secondary, move |_| {
+                st.compare_open.set(false);
+                st.three_dot.set(true);
+                super::select_git_pair(ui, base.clone(), "WORKDIR");
+            }));
+        }
+        diff_column = diff_column.child(empty);
     }
 
     let total_files = files.len();
@@ -1144,7 +1185,12 @@ fn code_content(
 
     if !all_file_cards.is_empty() {
         let cards_for_each = all_file_cards.clone();
-        diff_column = diff_column.child(view().gap_3().child(each(
+        let files_container = if is_compact {
+            view().w_full().min_w(px(0.))
+        } else {
+            view().w_full().min_w(px(0.)).gap_3()
+        };
+        diff_column = diff_column.child(files_container.child(each(
             move || {
                 let limit = st.visible_file_limit.get();
                 cards_for_each
@@ -1186,38 +1232,43 @@ fn code_content(
             return view();
         }
         let count = unrendered_comments.len();
-        let mut fallback_section = view()
-            .rounded(px(RADIUS))
-            .border_1()
-            .border_color(ACCENT)
-            .bg(SURFACE)
-            .overflow_hidden()
-            .child(
-                view()
-                    .px_3()
-                    .py_2()
-                    .bg(INSET)
-                    .border_b_1()
-                    .border_color(BORDER)
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        label(if count > 0 {
-                            format!("Other pending comments ({count})")
-                        } else {
-                            "Pending inline comment".into()
-                        })
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD),
-                    )
-                    .child(
-                        muted("From collapsed/hidden files or another comparison")
-                            .text_size(px(11.)),
-                    ),
-            );
+        let mut fallback_section = if is_compact {
+            view()
+                .w_full()
+                .min_w(px(0.))
+                .border_b_1()
+                .border_color(BORDER)
+                .bg(SURFACE)
+                .overflow_hidden()
+        } else {
+            view()
+                .rounded(px(RADIUS))
+                .border_1()
+                .border_color(ACCENT)
+                .bg(SURFACE)
+                .overflow_hidden()
+        }
+        .child(
+            view()
+                .px(px(if is_compact { 8. } else { 12. }))
+                .py_1p5()
+                .bg(INSET)
+                .border_b_1()
+                .border_color(BORDER)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    label(if count > 0 {
+                        format!("Other pending comments ({count})")
+                    } else {
+                        "Pending inline comment".into()
+                    })
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD),
+                ),
+        );
         for item in unrendered_comments {
             let key = super::model::diff_key(&item.section, &item.path);
             let jump_key = index_for_fallback.contains_key(&key).then_some(key);
@@ -1233,12 +1284,16 @@ fn code_content(
     diff_column = diff_column.child(dynamic(move || {
         let limit = st.visible_file_limit.get();
         if total_files > limit {
-            compact_action(
+            let btn = compact_action(
                 format!("Show more files ({} remaining)", total_files - limit),
                 Variant::Secondary,
                 move |_| super::show_more_files(ui),
-            )
-            .into_element()
+            );
+            if is_compact {
+                view().px_2().py_2().child(btn).into_element()
+            } else {
+                btn.into_element()
+            }
         } else {
             view().into_element()
         }
@@ -1247,13 +1302,366 @@ fn code_content(
     diff_column.into_element()
 }
 
+fn first_changed_line(hunks: &[super::model::DiffHunk]) -> Option<u64> {
+    for hunk in hunks {
+        for line in &hunk.lines {
+            if line.kind == '+' && line.new_line.is_some() {
+                return line.new_line;
+            }
+        }
+    }
+    for hunk in hunks {
+        for line in &hunk.lines {
+            if let Some(ln) = line.new_line.or(line.old_line) {
+                return Some(ln);
+            }
+        }
+    }
+    hunks.first().map(|h| h.entry_new())
+}
+
+fn can_open_in_files(ui: Ui, ctx: &FileRenderContext) -> bool {
+    if matches!(ctx.status.as_str(), "removed" | "deleted") || ctx.path.is_empty() {
+        return false;
+    }
+    ctx.cwd.as_deref().is_some_and(|s| !s.is_empty())
+        || !ui.review_state.checkout_cwd.get_untracked().is_empty()
+        || ui
+            .current_project()
+            .is_some_and(|p| !p.directory.is_empty())
+}
+
+fn open_diff_file_in_files(ui: Ui, ctx: &FileRenderContext, line: Option<u64>) {
+    let host = untracked(|| super::git_host(ui));
+    let directory = ctx.cwd.clone().filter(|s| !s.is_empty()).or_else(|| {
+        let c = ui.review_state.checkout_cwd.get_untracked();
+        if !c.is_empty() {
+            Some(c)
+        } else {
+            ui.current_project()
+                .map(|p| p.directory)
+                .filter(|d| !d.is_empty())
+        }
+    });
+    let Some(directory) = directory else {
+        return;
+    };
+    let label = ui.current_project().map(|p| p.name).unwrap_or_else(|| {
+        directory
+            .rsplit('/')
+            .find(|s| !s.is_empty())
+            .unwrap_or(&directory)
+            .to_owned()
+    });
+    let scope = crate::files::Scope {
+        host,
+        directory,
+        label,
+    };
+    let jump = line.filter(|&n| n > 0).map(|n| ((n - 1) as u32, 0));
+    crate::files::open_file_link(ui.focused_pane(), scope, None, ctx.path.clone(), jump);
+}
+
+fn render_compact_file_header(
+    ui: Ui,
+    item: &FileCardItem,
+    file_pending_count: Memo<usize>,
+) -> View {
+    let st = ui.review_state;
+    let ctx = &item.ctx;
+    let key = ctx.key.clone();
+    let path = ctx.path.clone();
+    let section = ctx.section.clone();
+    let f_status = ctx.status.clone();
+    let fold_title = if section.is_empty() {
+        path.clone()
+    } else {
+        format!("{section} {path}")
+    };
+    let (short_name, dir_hint) = split_file_display(&path);
+    let full_tip = file_path_tooltip(&path, ctx.file["previous_filename"].as_str());
+
+    let mut name_group = view()
+        .flex_1()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .tooltip(hint_tooltip(full_tip).placement(Placement::Bottom))
+        .child(
+            label(short_name.to_owned())
+                .font_family(MONO_FONT)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .truncate()
+                .min_w(px(0.)),
+        );
+    if let Some(dir) = dir_hint {
+        name_group = name_group.child(
+            muted(dir)
+                .font_family(MONO_FONT)
+                .text_size(px(10.5))
+                .truncate()
+                .flex_1()
+                .min_w(px(0.)),
+        );
+    }
+
+    let mut left = view()
+        .flex_1()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .child(inline_fold_button(ui, key, fold_title))
+        .child(file_status_badge(&f_status, false));
+    if !section.is_empty() {
+        left = left.child(
+            muted(if section == "staged" { "S" } else { "U" })
+                .font_family(MONO_FONT)
+                .text_size(px(10.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if section == "staged" { SUCCESS } else { MUTED })
+                .flex_shrink_0(),
+        );
+    }
+    left = left
+        .child(name_group)
+        .child(dynamic(move || {
+            let count = file_pending_count.get();
+            if count == 0 {
+                view().into_element()
+            } else {
+                view()
+                    .min_w(px(16.))
+                    .h(px(16.))
+                    .px_1()
+                    .rounded(px(4.))
+                    .bg(INSET)
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(
+                        text(count.to_string())
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ACCENT),
+                    )
+                    .into_element()
+            }
+        }))
+        .children(diff_stat_counts(Some((item.additions, item.deletions))));
+
+    let mut right = view().flex_row().items_center().gap_0p5().flex_shrink_0();
+
+    let openable = can_open_in_files(ui, ctx);
+    let jump_line = first_changed_line(&ctx.hunks);
+    if openable {
+        let open_ctx = ctx.clone();
+        right = right.child(
+            view()
+                .flex_shrink_0()
+                .tooltip(hint_tooltip("Open in Files").placement(Placement::Bottom))
+                .child(
+                    canban_ui_kit::press_target()
+                        .w(px(22.))
+                        .h(px(22.))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .bg(CLEAR)
+                        .hover(|s| s.bg(INSET))
+                        .focus(|s| s.border_1().border_color(ACCENT))
+                        .accessibility_label(format!("Open {} in Files", ctx.path))
+                        .on_press(move |_: &()| open_diff_file_in_files(ui, &open_ctx, jump_line))
+                        .child(icon_tinted(Icon::Edit, MUTED).w(px(12.)).h(px(12.))),
+                ),
+        );
+    }
+
+    let can_stage = item.is_workdir_mode
+        && section != "staged"
+        && (item.is_file_unstaged || !item.is_file_staged);
+    let can_unstage = item.is_workdir_mode && section != "unstaged" && item.is_file_staged;
+
+    if can_stage {
+        let p_stage = path.clone();
+        right = right.child(
+            view()
+                .flex_shrink_0()
+                .tooltip(hint_tooltip("Stage file").placement(Placement::Bottom))
+                .child(
+                    canban_ui_kit::press_target()
+                        .w(px(22.))
+                        .h(px(22.))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .bg(CLEAR)
+                        .hover(|s| s.bg(INSET))
+                        .focus(|s| s.border_1().border_color(ACCENT))
+                        .disabled(move || ui.is_method_pending("git.stage"))
+                        .accessibility_label(format!("Stage file {path}"))
+                        .on_press(move |_: &()| {
+                            git_ops::run_stage(ui, vec![p_stage.clone()], false)
+                        })
+                        .child(
+                            text("+")
+                                .font_family(MONO_FONT)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(MUTED),
+                        ),
+                ),
+        );
+    } else if can_unstage {
+        let p_unstage = path.clone();
+        right = right.child(
+            view()
+                .flex_shrink_0()
+                .tooltip(hint_tooltip("Unstage file").placement(Placement::Bottom))
+                .child(
+                    canban_ui_kit::press_target()
+                        .w(px(22.))
+                        .h(px(22.))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .bg(CLEAR)
+                        .hover(|s| s.bg(INSET))
+                        .focus(|s| s.border_1().border_color(ACCENT))
+                        .disabled(move || ui.is_method_pending("git.unstage"))
+                        .accessibility_label(format!("Unstage file {path}"))
+                        .on_press(move |_: &()| {
+                            git_ops::run_unstage(ui, vec![p_unstage.clone()], false)
+                        })
+                        .child(
+                            text("−")
+                                .font_family(MONO_FONT)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(MUTED),
+                        ),
+                ),
+        );
+    }
+
+    let menu_anchor = element_ref();
+    let menu_ctx = ctx.clone();
+    let is_workdir = item.is_workdir_mode;
+    right = right.child(
+        view()
+            .flex_shrink_0()
+            .tooltip(hint_tooltip("File actions").placement(Placement::Bottom))
+            .child(
+                canban_ui_kit::press_target()
+                    .element_ref(&menu_anchor)
+                    .w(px(22.))
+                    .h(px(22.))
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .bg(CLEAR)
+                    .hover(|s| s.bg(INSET))
+                    .focus(|s| s.border_1().border_color(ACCENT))
+                    .accessibility_label(format!("More actions for {}", ctx.path))
+                    .on_press(move |_: &()| {
+                        use nsh_core::element::desktop::{MenuItem, popup_menu, popup_menu_at};
+                        let ctx_menu = menu_ctx.clone();
+                        ui.spawn(async move {
+                            let mut items = Vec::new();
+                            if openable {
+                                let open_ctx = ctx_menu.clone();
+                                items.push(MenuItem::new("Open in Files").on_select(move || {
+                                    open_diff_file_in_files(ui, &open_ctx, jump_line);
+                                }));
+                            }
+                            let copy_path = ctx_menu.path.clone();
+                            items.push(MenuItem::new("Copy relative path").on_select(move || {
+                                copy_text(ui, copy_path.clone());
+                            }));
+                            let comment_path = ctx_menu.path.clone();
+                            let comment_section = ctx_menu.section.clone();
+                            items.push(MenuItem::new("+ File comment").on_select(move || {
+                                st.active_line.set(Some(LineTarget {
+                                    path: comment_path.clone(),
+                                    section: comment_section.clone(),
+                                    line: 1,
+                                    side: "RIGHT".into(),
+                                    snippet: String::new(),
+                                    editing_author: None,
+                                }));
+                                st.line_draft.set(String::new());
+                            }));
+                            if is_workdir {
+                                items.push(MenuItem::separator());
+                                if can_stage {
+                                    let p = ctx_menu.path.clone();
+                                    items.push(
+                                        MenuItem::new("Stage file")
+                                            .disabled(ui.is_method_pending("git.stage"))
+                                            .on_select(move || {
+                                                git_ops::run_stage(ui, vec![p.clone()], false);
+                                            }),
+                                    );
+                                }
+                                if can_unstage {
+                                    let p = ctx_menu.path.clone();
+                                    items.push(
+                                        MenuItem::new("Unstage file")
+                                            .disabled(ui.is_method_pending("git.unstage"))
+                                            .on_select(move || {
+                                                git_ops::run_unstage(ui, vec![p.clone()], false);
+                                            }),
+                                    );
+                                }
+                                let p_discard = ctx_menu.path.clone();
+                                items.push(MenuItem::new("Discard…").on_select(move || {
+                                    git_ops::request_discard(ui, vec![p_discard.clone()]);
+                                }));
+                            }
+                            if let Some(bounds) = menu_anchor.measure().await {
+                                popup_menu_at(
+                                    items,
+                                    point(bounds.page.x, bounds.page.y + bounds.frame.size.height),
+                                )
+                                .await;
+                            } else {
+                                popup_menu(items).await;
+                            }
+                        });
+                    })
+                    .child(icon_tinted(Icon::More, MUTED).w(px(13.)).h(px(13.))),
+            ),
+    );
+
+    view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .h(px(30.))
+        .px_2()
+        .bg(SURFACE)
+        .border_b_1()
+        .border_color(BORDER)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_1p5()
+        .child(left)
+        .child(right)
+}
+
 fn render_file_card(
     ui: Ui,
     item: FileCardItem,
     deferred_applied: Signal<bool>,
 ) -> impl IntoElement {
     let st = ui.review_state;
-    let ctx = item.ctx;
+    let is_compact = st.compact.get();
+    let ctx = item.ctx.clone();
     let key = ctx.key.clone();
     let path = ctx.path.clone();
     let section = ctx.section.clone();
@@ -1274,117 +1682,120 @@ fn render_file_card(
         })
     });
 
-    let file_btn_path = path.clone();
-    let is_compact = st.compact.get();
-    let mut header = view()
-        .w_full()
-        .min_w(px(0.))
-        .overflow_hidden()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap_1p5()
-        .px_2p5()
-        .py_1p5()
-        .bg(INSET)
-        .border_b_1()
-        .border_color(BORDER)
-        .child(fold_button(
-            ui,
-            key.clone(),
-            if section.is_empty() {
-                path.clone()
-            } else {
-                format!("{section} {path}")
-            },
-        ))
-        .child(if section.is_empty() {
-            view().into_element()
-        } else {
-            view()
-                .flex_shrink_0()
-                .child(badge(if section == "staged" {
-                    "Staged"
+    let header = if is_compact {
+        render_compact_file_header(ui, &item, file_pending_count)
+    } else {
+        let file_btn_path = path.clone();
+        let mut h = view()
+            .w_full()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .px_2p5()
+            .py_1p5()
+            .bg(INSET)
+            .border_b_1()
+            .border_color(BORDER)
+            .child(fold_button(
+                ui,
+                key.clone(),
+                if section.is_empty() {
+                    path.clone()
                 } else {
-                    "Unstaged"
-                }))
-                .into_element()
-        })
-        .child(diff_header_path(
-            path.clone(),
-            ctx.file["previous_filename"].as_str(),
-            FontWeight::SEMIBOLD,
-            true,
-            Some(ui),
-        ))
-        .children((!is_compact).then(|| view().flex_shrink_0().child(badge(f_status))))
-        .child(dynamic(move || {
-            let count = file_pending_count.get();
-            if count == 0 {
+                    format!("{section} {path}")
+                },
+            ))
+            .child(if section.is_empty() {
                 view().into_element()
             } else {
                 view()
                     .flex_shrink_0()
-                    .child(status(format!("{count} pending"), Tone::Info))
+                    .child(badge(if section == "staged" {
+                        "Staged"
+                    } else {
+                        "Unstaged"
+                    }))
                     .into_element()
+            })
+            .child(diff_header_path(
+                path.clone(),
+                ctx.file["previous_filename"].as_str(),
+                FontWeight::SEMIBOLD,
+                true,
+                Some(ui),
+            ))
+            .child(view().flex_shrink_0().child(badge(f_status)))
+            .child(dynamic(move || {
+                let count = file_pending_count.get();
+                if count == 0 {
+                    view().into_element()
+                } else {
+                    view()
+                        .flex_shrink_0()
+                        .child(status(format!("{count} pending"), Tone::Info))
+                        .into_element()
+                }
+            }))
+            .child(
+                label(format!("+{}", item.additions))
+                    .text_size(px(11.5))
+                    .font_family(MONO_FONT)
+                    .text_color(SUCCESS)
+                    .flex_shrink_0(),
+            )
+            .child(
+                label(format!("−{}", item.deletions))
+                    .text_size(px(11.5))
+                    .font_family(MONO_FONT)
+                    .text_color(DANGER)
+                    .flex_shrink_0(),
+            );
+
+        if item.is_workdir_mode {
+            if section != "staged" && (item.is_file_unstaged || !item.is_file_staged) {
+                let p_stage = path.clone();
+                h = h.child(
+                    compact_action("+ Stage", Variant::Quiet, move |_| {
+                        git_ops::run_stage(ui, vec![p_stage.clone()], false);
+                    })
+                    .disabled(move || ui.is_method_pending("git.stage")),
+                );
             }
-        }))
-        .child(
-            label(format!("+{}", item.additions))
-                .text_size(px(11.5))
-                .font_family(MONO_FONT)
-                .text_color(SUCCESS)
-                .flex_shrink_0(),
-        )
-        .child(
-            label(format!("−{}", item.deletions))
-                .text_size(px(11.5))
-                .font_family(MONO_FONT)
-                .text_color(DANGER)
-                .flex_shrink_0(),
-        );
-
-    if item.is_workdir_mode {
-        if section != "staged" && (item.is_file_unstaged || !item.is_file_staged) {
-            let p_stage = path.clone();
-            header = header.child(
-                compact_action("+ Stage", Variant::Quiet, move |_| {
-                    git_ops::run_stage(ui, vec![p_stage.clone()], false);
-                })
-                .disabled(move || ui.is_method_pending("git.stage")),
-            );
-        }
-        if section != "unstaged" && item.is_file_staged {
-            let p_unstage = path.clone();
-            header = header.child(
-                compact_action("− Unstage", Variant::Quiet, move |_| {
-                    git_ops::run_unstage(ui, vec![p_unstage.clone()], false);
-                })
-                .disabled(move || ui.is_method_pending("git.unstage")),
-            );
-        }
-        let p_discard = path.clone();
-        header = header.child(compact_action("Discard…", Variant::Quiet, move |_| {
-            git_ops::request_discard(ui, vec![p_discard.clone()]);
-        }));
-    }
-
-    let file_section = section.clone();
-    header = header.child(compact_action(
-        "+ File comment",
-        Variant::Quiet,
-        move |_| {
-            st.active_line.set(Some(LineTarget {
-                path: file_btn_path.clone(),
-                section: file_section.clone(),
-                line: 1,
-                side: "RIGHT".into(),
-                snippet: String::new(),
-                editing_author: None,
+            if section != "unstaged" && item.is_file_staged {
+                let p_unstage = path.clone();
+                h = h.child(
+                    compact_action("− Unstage", Variant::Quiet, move |_| {
+                        git_ops::run_unstage(ui, vec![p_unstage.clone()], false);
+                    })
+                    .disabled(move || ui.is_method_pending("git.unstage")),
+                );
+            }
+            let p_discard = path.clone();
+            h = h.child(compact_action("Discard…", Variant::Quiet, move |_| {
+                git_ops::request_discard(ui, vec![p_discard.clone()]);
             }));
-            st.line_draft.set(String::new());
-        },
-    ));
+        }
+
+        let file_section = section.clone();
+        h.child(compact_action(
+            "+ File comment",
+            Variant::Quiet,
+            move |_| {
+                st.active_line.set(Some(LineTarget {
+                    path: file_btn_path.clone(),
+                    section: file_section.clone(),
+                    line: 1,
+                    side: "RIGHT".into(),
+                    snippet: String::new(),
+                    editing_author: None,
+                }));
+                st.line_draft.set(String::new());
+            },
+        ))
+    };
 
     let collapse_key = key.clone();
     let initially_folded = item.initially_auto_folded;
@@ -1461,60 +1872,107 @@ fn render_file_card(
 
     let fold_reason = item.fold_reason;
     let expand_key = key;
-    view()
-        .element_ref(&target)
-        .w_full()
-        .min_w(px(0.))
-        .rounded(px(RADIUS))
-        .border_1()
-        .border_color(BORDER)
-        .bg(SURFACE)
-        .overflow_hidden()
-        .child(header)
-        .child(dynamic(move || {
-            if is_collapsed.get() {
-                if let Some(reason) = fold_reason {
-                    let k = expand_key.clone();
-                    let prompt = match reason {
-                        AutoFoldReason::Generated => {
-                            "Generated or lockfile diff is collapsed by default."
-                        }
-                        AutoFoldReason::LargeDiff(_) => {
-                            "Large file diff is collapsed by default for responsiveness."
-                        }
-                    };
-                    view()
-                        .px_3()
-                        .py_2()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(muted(prompt).text_size(px(11.5)))
-                        .child(compact_action("Load diff", Variant::Secondary, move |_| {
-                            super::toggle_file(ui, k.clone());
-                        }))
-                        .into_element()
-                } else {
-                    view().into_element()
-                }
+    let container = if is_compact {
+        view()
+            .element_ref(&target)
+            .w_full()
+            .min_w(px(0.))
+            .border_b_1()
+            .border_color(BORDER)
+            .bg(BACKGROUND)
+            .overflow_hidden()
+    } else {
+        view()
+            .element_ref(&target)
+            .w_full()
+            .min_w(px(0.))
+            .rounded(px(RADIUS))
+            .border_1()
+            .border_color(BORDER)
+            .bg(SURFACE)
+            .overflow_hidden()
+    };
+    container.child(header).child(dynamic(move || {
+        if is_collapsed.get() {
+            if let Some(reason) = fold_reason {
+                let k = expand_key.clone();
+                let prompt = match reason {
+                    AutoFoldReason::Generated => "Generated file",
+                    AutoFoldReason::LargeDiff(_) => "Large diff",
+                };
+                view()
+                    .px(px(if is_compact { 8. } else { 12. }))
+                    .py_1p5()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(muted(prompt).text_size(px(11.5)))
+                    .child(compact_action("Load diff", Variant::Secondary, move |_| {
+                        super::toggle_file(ui, k.clone());
+                    }))
+                    .into_element()
             } else {
-                render_file_body(
-                    ui,
-                    &ctx,
-                    file_active_line.get(),
-                    &file_pending.get(),
-                    file_editing_remote.get(),
-                    file_deleting_remote.get(),
-                    file_login.get(),
-                    &file_expanded_gaps.get(),
-                    file_loading.get(),
-                    file_error.get(),
-                    file_cache_ready.get().is_some(),
-                )
+                view().into_element()
             }
-        }))
+        } else {
+            render_file_body(
+                ui,
+                &ctx,
+                file_active_line.get(),
+                &file_pending.get(),
+                file_editing_remote.get(),
+                file_deleting_remote.get(),
+                file_login.get(),
+                &file_expanded_gaps.get(),
+                file_loading.get(),
+                file_error.get(),
+                file_cache_ready.get().is_some(),
+            )
+        }
+    }))
+}
+
+/// Keeps diff code lines inside horizontal scroll blocks while pinning context expanders,
+/// hunk bars, inline comments, and inline composers to the full viewport width.
+struct DiffBodyBuilder {
+    outer: View,
+    code_lines: Vec<AnyElement>,
+}
+
+impl DiffBodyBuilder {
+    fn new() -> Self {
+        Self {
+            outer: view().w_full().min_w(px(0.)),
+            code_lines: Vec::new(),
+        }
+    }
+
+    fn push_code_line(&mut self, line: impl IntoElement) {
+        self.code_lines.push(line.into_element());
+    }
+
+    fn flush_code_lines(&mut self) {
+        if self.code_lines.is_empty() {
+            return;
+        }
+        let mut block = view().w_full();
+        for line in self.code_lines.drain(..) {
+            block = block.child(line);
+        }
+        let sc = scroll().horizontal().w_full().min_w(px(0.)).child(block);
+        self.outer = std::mem::replace(&mut self.outer, view()).child(sc);
+    }
+
+    fn push_full_width(&mut self, el: impl IntoElement) {
+        self.flush_code_lines();
+        self.outer = std::mem::replace(&mut self.outer, view()).child(el);
+    }
+
+    fn finish(mut self) -> View {
+        self.flush_code_lines();
+        self.outer
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1557,23 +2015,13 @@ fn render_file_body(
     let mut rendered_comment_ids = BTreeSet::new();
 
     let body = if ctx.patch.trim().is_empty() {
-        view()
-            .p_3()
-            .child(muted(
-                "Binary file, rename without content changes, or empty patch.",
-            ))
-            .into_element()
+        view().p_3().child(muted("No textual diff")).into_element()
     } else {
         let hunks = &ctx.hunks;
         if hunks.is_empty() {
-            view()
-                .p_3()
-                .child(muted(
-                    "Binary file, rename without content changes, or empty patch.",
-                ))
-                .into_element()
+            view().p_3().child(muted("No textual diff")).into_element()
         } else {
-            let mut rows = view();
+            let mut builder = DiffBodyBuilder::new();
             let hunk_count = hunks.len();
             let is_added_or_removed = ctx.status == "added" || ctx.status == "removed";
 
@@ -1592,7 +2040,7 @@ fn render_file_body(
                 let header_txt = hunks[0].formatted_header(top_shown);
                 let label_txt =
                     format_gap_label(&header_txt, top_remaining, is_loading, load_err.as_deref());
-                rows = rows.child(render_expander_bar(
+                builder.push_full_width(render_expander_bar(
                     ui,
                     ctx,
                     0,
@@ -1605,7 +2053,7 @@ fn render_file_body(
                     load_err.is_some(),
                 ));
             } else if top_gap_len == 0 {
-                rows = rows.child(render_static_hunk_bar(&hunks[0].header));
+                builder.push_full_width(render_static_hunk_bar(&hunks[0].header));
             }
 
             if let Some(ref cached) = cached_file
@@ -1614,7 +2062,7 @@ fn render_file_body(
                 let start_ln = first_entry_new - top_shown;
                 for ln in start_ln..first_entry_new {
                     let dl = expanded_context_line(cached, ln, ln);
-                    rows = render_diff_line_row(
+                    render_diff_line_row(
                         ui,
                         ctx,
                         &dl,
@@ -1626,7 +2074,7 @@ fn render_file_body(
                         deleting_remote,
                         my_login.as_deref(),
                         &mut rendered_comment_ids,
-                        rows,
+                        &mut builder,
                     );
                 }
             }
@@ -1636,7 +2084,7 @@ fn render_file_body(
                 let end_ref = anchor_ref_for(st, &ctx.key, i, AnchorEdge::HunkEnd);
                 for (li, dl) in hunk.lines.iter().enumerate() {
                     if dl.kind == '\\' {
-                        rows = rows.child(render_static_hunk_bar(&dl.text));
+                        builder.push_full_width(render_static_hunk_bar(&dl.text));
                         continue;
                     }
                     let line_ref = if li == 0 {
@@ -1651,7 +2099,7 @@ fn render_file_body(
                             m.insert((ctx.key.clone(), i, AnchorEdge::HunkEnd), start_ref);
                         });
                     }
-                    rows = render_diff_line_row(
+                    render_diff_line_row(
                         ui,
                         ctx,
                         dl,
@@ -1663,7 +2111,7 @@ fn render_file_body(
                         deleting_remote,
                         my_login.as_deref(),
                         &mut rendered_comment_ids,
-                        rows,
+                        &mut builder,
                     );
                 }
 
@@ -1694,7 +2142,7 @@ fn render_file_body(
                                 gap_start_old + off,
                                 gap_start_new + off,
                             );
-                            rows = render_diff_line_row(
+                            render_diff_line_row(
                                 ui,
                                 ctx,
                                 &dl,
@@ -1706,7 +2154,7 @@ fn render_file_body(
                                 deleting_remote,
                                 my_login.as_deref(),
                                 &mut rendered_comment_ids,
-                                rows,
+                                &mut builder,
                             );
                         }
                     }
@@ -1724,7 +2172,7 @@ fn render_file_body(
                         } else {
                             ExpandKind::SplitUpDown
                         };
-                        rows = rows.child(render_expander_bar(
+                        builder.push_full_width(render_expander_bar(
                             ui,
                             ctx,
                             i + 1,
@@ -1747,7 +2195,7 @@ fn render_file_body(
                         for off in 0..shown_bottom {
                             let dl =
                                 expanded_context_line(cached, start_old + off, start_new + off);
-                            rows = render_diff_line_row(
+                            render_diff_line_row(
                                 ui,
                                 ctx,
                                 &dl,
@@ -1759,7 +2207,7 @@ fn render_file_body(
                                 deleting_remote,
                                 my_login.as_deref(),
                                 &mut rendered_comment_ids,
-                                rows,
+                                &mut builder,
                             );
                         }
                     }
@@ -1787,7 +2235,7 @@ fn render_file_body(
                     for off in 0..shown_top {
                         let dl =
                             expanded_context_line(cached, gap_start_old + off, gap_start_new + off);
-                        rows = render_diff_line_row(
+                        render_diff_line_row(
                             ui,
                             ctx,
                             &dl,
@@ -1799,7 +2247,7 @@ fn render_file_body(
                             deleting_remote,
                             my_login.as_deref(),
                             &mut rendered_comment_ids,
-                            rows,
+                            &mut builder,
                         );
                     }
                 }
@@ -1821,7 +2269,7 @@ fn render_file_body(
                     } else {
                         format!("··· Expand {CONTEXT_STEP} lines below ···")
                     };
-                    rows = rows.child(render_expander_bar(
+                    builder.push_full_width(render_expander_bar(
                         ui,
                         ctx,
                         gap_idx,
@@ -1836,12 +2284,7 @@ fn render_file_body(
                 }
             }
 
-            scroll()
-                .horizontal()
-                .w_full()
-                .min_w(px(0.))
-                .child(rows.w_full())
-                .into_element()
+            builder.finish().into_element()
         }
     };
 
@@ -1897,25 +2340,36 @@ fn render_diff_line_row(
     deleting_remote: Option<u64>,
     my_login: Option<&str>,
     rendered_comment_ids: &mut BTreeSet<String>,
-    mut rows: View,
-) -> View {
+    builder: &mut DiffBodyBuilder,
+) {
     let st = ui.review_state;
+    let is_compact = st.compact.get_untracked();
     let (comment_line, comment_side) = if dl.kind == '-' {
         (dl.old_line.unwrap_or(1), "LEFT")
     } else {
         (dl.new_line.or(dl.old_line).unwrap_or(1), "RIGHT")
     };
-    let old_str = dl
-        .old_line
-        .map(|n| format!("{n:>4}"))
-        .unwrap_or_else(|| "    ".into());
-    let new_str = dl
-        .new_line
-        .map(|n| format!("{n:>4}"))
-        .unwrap_or_else(|| "    ".into());
+    let gutter_text = if is_compact {
+        dl.new_line
+            .or(dl.old_line)
+            .map(|n| format!("{n:>4}"))
+            .unwrap_or_else(|| "    ".into())
+    } else {
+        let old_str = dl
+            .old_line
+            .map(|n| format!("{n:>4}"))
+            .unwrap_or_else(|| "    ".into());
+        let new_str = dl
+            .new_line
+            .map(|n| format!("{n:>4}"))
+            .unwrap_or_else(|| "    ".into());
+        format!("{old_str} {new_str}")
+    };
+    let gutter_w = if is_compact { 38. } else { 74. };
     let prefix = dl.kind;
     let snippet_for_target = dl.text.clone();
     let line_path = ctx.path.clone();
+    let line_section = ctx.section.clone();
     let side_owned = comment_side.to_owned();
 
     let text_col = match dl.kind {
@@ -1923,58 +2377,109 @@ fn render_diff_line_row(
         '-' => DANGER,
         _ => TEXT,
     };
-    let mut line_btn = canban_ui_kit::press_target()
+    let row_bg = match dl.kind {
+        '+' => SUCCESS_SURFACE,
+        '-' => DANGER_SURFACE,
+        _ => CLEAR,
+    };
+
+    let open_comment_path = line_path.clone();
+    let open_comment_section = line_section.clone();
+    let open_comment_side = side_owned.clone();
+    let open_comment_snippet = snippet_for_target.clone();
+    let gutter_btn = canban_ui_kit::press_target()
+        .w(px(gutter_w))
+        .flex_shrink_0()
+        .rounded(px(3.))
+        .bg(CLEAR)
+        .hover(|s| s.bg(CARD_HOVER))
+        .focus(|s| s.border_1().border_color(ACCENT))
+        .accessibility_label(format!(
+            "Add review comment on {} line {comment_line}",
+            ctx.path
+        ))
+        .on_press(move |_: &()| {
+            st.active_line.set(Some(LineTarget {
+                path: open_comment_path.clone(),
+                section: open_comment_section.clone(),
+                line: comment_line,
+                side: open_comment_side.clone(),
+                snippet: open_comment_snippet.clone(),
+                editing_author: None,
+            }));
+            st.line_draft.set(String::new());
+        })
+        .child(
+            label(gutter_text)
+                .font_family(MONO_FONT)
+                .text_size(px(11.))
+                .text_color(MUTED),
+        );
+
+    let jump_line = dl.new_line.or(dl.old_line);
+    let can_open = can_open_in_files(ui, ctx) && jump_line.is_some();
+    let menu_ctx = ctx.clone();
+    let menu_snippet = dl.text.clone();
+
+    let mut line_row = view()
         .w_full()
-        .px_2()
+        .px(px(if is_compact { 6. } else { 8. }))
         .py_0p5()
         .flex_row()
         .items_start()
-        .gap_2();
-    if let Some(ref r) = row_ref {
-        line_btn = line_btn.element_ref(r);
-    }
-    line_btn = match dl.kind {
-        '+' => line_btn.bg(SUCCESS_SURFACE),
-        '-' => line_btn.bg(DANGER_SURFACE),
-        _ => line_btn.bg(CLEAR),
-    };
-
-    let line_section = ctx.section.clone();
-    rows = rows.child(
-        line_btn
-            .hover(|s| s.bg(SELECTED))
-            .focus(|s| s.border_1().border_color(ACCENT))
-            .accessibility_label(format!(
-                "Add review comment on {} line {comment_line}",
-                ctx.path
-            ))
-            .on_press(move |_: &()| {
-                st.active_line.set(Some(LineTarget {
-                    path: line_path.clone(),
-                    section: line_section.clone(),
-                    line: comment_line,
-                    side: side_owned.clone(),
-                    snippet: snippet_for_target.clone(),
-                    editing_author: None,
+        .gap(px(if is_compact { 6. } else { 8. }))
+        .bg(row_bg)
+        .hover(|s| s.bg(SELECTED))
+        .on_context_menu(move |ev: &nsh_core::ContextMenuEvent| {
+            use nsh_core::element::desktop::{MenuItem, popup_menu_at};
+            let pos = ev.page_position;
+            let c_path = line_path.clone();
+            let c_section = line_section.clone();
+            let c_side = side_owned.clone();
+            let c_snippet = snippet_for_target.clone();
+            let copy_line = menu_snippet.clone();
+            let open_ctx = menu_ctx.clone();
+            ui.spawn(async move {
+                let mut items = vec![
+                    MenuItem::new(format!("Comment on line {comment_line}")).on_select(move || {
+                        st.active_line.set(Some(LineTarget {
+                            path: c_path.clone(),
+                            section: c_section.clone(),
+                            line: comment_line,
+                            side: c_side.clone(),
+                            snippet: c_snippet.clone(),
+                            editing_author: None,
+                        }));
+                        st.line_draft.set(String::new());
+                    }),
+                ];
+                if can_open && let Some(ln) = jump_line {
+                    items.push(
+                        MenuItem::new(format!("Open in Files at line {ln}")).on_select(move || {
+                            open_diff_file_in_files(ui, &open_ctx, Some(ln));
+                        }),
+                    );
+                }
+                items.push(MenuItem::new("Copy line").on_select(move || {
+                    copy_text(ui, copy_line.clone());
                 }));
-                st.line_draft.set(String::new());
-            })
-            .child(
-                label(format!("{old_str} {new_str}"))
-                    .w(px(74.))
-                    .flex_shrink_0()
-                    .font_family(MONO_FONT)
-                    .text_size(px(11.))
-                    .text_color(MUTED),
-            )
-            .child(
-                label(format!("{prefix} {}", dl.text))
-                    .flex_shrink_0()
-                    .font_family(MONO_FONT)
-                    .text_size(px(12.))
-                    .text_color(text_col),
-            ),
-    );
+                popup_menu_at(items, pos).await;
+            });
+        })
+        .child(gutter_btn)
+        .child(
+            label(format!("{prefix} {}", dl.text))
+                .select_text()
+                .flex_shrink_0()
+                .font_family(MONO_FONT)
+                .text_size(px(12.))
+                .text_color(text_col),
+        );
+    if let Some(ref r) = row_ref {
+        line_row = line_row.element_ref(r);
+    }
+
+    builder.push_code_line(line_row);
 
     // Render existing remote GitHub PR review comments on this exact line
     if let Some(line_threads) = threads_by_line.get(&(comment_line, comment_side)) {
@@ -2080,22 +2585,37 @@ fn render_diff_line_row(
             if has_trailing {
                 header_row = header_row.child(view().flex_1()).child(trailing);
             }
-            let mut comment_card = view()
-                .mx_4()
-                .my_1()
-                .p_2p5()
-                .rounded(px(RADIUS))
-                .border_1()
-                .border_color(if is_deleting {
-                    DANGER
-                } else if is_editing {
-                    ACCENT
-                } else {
-                    BORDER
-                })
-                .bg(SURFACE)
-                .gap_1p5()
-                .child(header_row);
+            let border_col = if is_deleting {
+                DANGER
+            } else if is_editing {
+                ACCENT
+            } else {
+                BORDER
+            };
+            let mut comment_card = if is_compact {
+                view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .px_2()
+                    .py_2()
+                    .border_t_1()
+                    .border_b_1()
+                    .border_color(border_col)
+                    .bg(SURFACE)
+                    .gap_1p5()
+                    .child(header_row)
+            } else {
+                view()
+                    .mx_4()
+                    .my_1()
+                    .p_2p5()
+                    .rounded(px(RADIUS))
+                    .border_1()
+                    .border_color(border_col)
+                    .bg(SURFACE)
+                    .gap_1p5()
+                    .child(header_row)
+            };
             if is_deleting {
                 comment_card = comment_card.child(remote_pr_comment_delete_confirm(
                     ui,
@@ -2112,7 +2632,7 @@ fn render_diff_line_row(
                     })
                     .into_element()
             };
-            rows = rows.child(comment_card.child(content));
+            builder.push_full_width(comment_card.child(content));
         }
     }
 
@@ -2120,7 +2640,7 @@ fn render_diff_line_row(
     if let Some(line_pending) = pending_by_line.get(&(comment_line, comment_side)) {
         for &item in line_pending {
             if rendered_comment_ids.insert(item.id.clone()) {
-                rows = rows.child(render_pending_comment_card(ui, item));
+                builder.push_full_width(render_pending_comment_card(ui, item));
             }
         }
     }
@@ -2131,10 +2651,8 @@ fn render_diff_line_row(
         .is_some_and(|target| target.line == comment_line && target.side == comment_side)
         && let Some(target) = active_line.take()
     {
-        rows = rows.child(inline_composer_box(ui, target));
+        builder.push_full_width(inline_composer_box(ui, target));
     }
-
-    rows
 }
 
 fn render_pending_comment_card(ui: Ui, item: &PendingInlineComment) -> View {
@@ -2211,78 +2729,107 @@ fn render_pending_comment_card_with_jump(
             });
             super::sync_pending_draft_to_server(ui);
         }));
-    view()
-        .mx_4()
-        .my_1p5()
-        .p_2p5()
-        .rounded(px(RADIUS))
-        .border_1()
-        .border_color(ACCENT)
-        .bg(SURFACE)
-        .gap_1p5()
-        .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1p5()
-                        .child(status(badge_label, tone))
-                        .child(
-                            muted(format!(
-                                "{}:{}{side_note}{section_note}",
-                                item.path, item.line
-                            ))
-                            .font_family(MONO_FONT)
-                            .text_size(px(11.)),
-                        ),
-                )
-                .child(actions),
-        )
-        .child(
-            canban_ui_kit::markdown::reader(move || body_txt.clone()).on_link_press(
-                move |e: &nsh_base::TextViewLinkPressEvent| crate::links::open(ui, &e.url),
-            ),
-        )
+    let is_compact = st.compact.get_untracked();
+    let card = if is_compact {
+        view()
+            .w_full()
+            .min_w(px(0.))
+            .px_2()
+            .py_1p5()
+            .border_t_1()
+            .border_b_1()
+            .border_color(ACCENT)
+            .bg(SURFACE)
+            .gap_1p5()
+    } else {
+        view()
+            .mx_4()
+            .my_1p5()
+            .p_2p5()
+            .rounded(px(RADIUS))
+            .border_1()
+            .border_color(ACCENT)
+            .bg(SURFACE)
+            .gap_1p5()
+    };
+    card.child(
+        view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5()
+                    .child(status(badge_label, tone))
+                    .child(
+                        muted(format!(
+                            "{}:{}{side_note}{section_note}",
+                            item.path, item.line
+                        ))
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.)),
+                    ),
+            )
+            .child(actions),
+    )
+    .child(
+        canban_ui_kit::markdown::reader(move || body_txt.clone()).on_link_press(
+            move |e: &nsh_base::TextViewLinkPressEvent| crate::links::open(ui, &e.url),
+        ),
+    )
 }
 
 fn inline_composer_box(ui: Ui, target: LineTarget) -> View {
     let st = ui.review_state;
+    let is_compact = st.compact.get_untracked();
     let loc_label = format!(
-        "Comment on {}:{} ({})",
+        "{}:{} ({})",
         target.path,
         target.line,
-        if target.side == "LEFT" {
-            "old side"
-        } else {
-            "new side"
-        }
+        if target.side == "LEFT" { "old" } else { "new" }
     );
-    view()
-        .mx_4()
-        .my_1p5()
-        .p_3()
-        .rounded(px(RADIUS))
-        .border_1()
-        .border_color(ACCENT)
-        .bg(INSET)
-        .gap_2()
+    let container = if is_compact {
+        view()
+            .w_full()
+            .min_w(px(0.))
+            .px_2()
+            .py_2()
+            .border_t_1()
+            .border_b_1()
+            .border_color(ACCENT)
+            .bg(INSET)
+            .gap_1p5()
+    } else {
+        view()
+            .mx_4()
+            .my_1p5()
+            .p_3()
+            .rounded(px(RADIUS))
+            .border_1()
+            .border_color(ACCENT)
+            .bg(INSET)
+            .gap_2()
+    };
+    container
         .child(
             view()
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap_1()
                 .child(
                     label(loc_label)
                         .font_family(MONO_FONT)
                         .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD),
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .truncate()
+                        .min_w(px(0.))
+                        .flex_1(),
                 )
                 .child(chrome_button(
                     Icon::Close,
@@ -2296,8 +2843,8 @@ fn inline_composer_box(ui: Ui, target: LineTarget) -> View {
         .child(multiline_comment_input(
             st.line_draft,
             "Inline review comment",
-            "Describe the issue, question, or change you want @Agent or the author to make…",
-            72.,
+            "Add a comment…",
+            if is_compact { 64. } else { 72. },
         ))
         .child(
             view()

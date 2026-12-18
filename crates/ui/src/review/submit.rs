@@ -24,7 +24,7 @@ fn summary_editor(value: Signal<String>) -> View {
                 .on_focus(move |_: &()| focused.set(true))
                 .on_blur(move |_: &()| focused.set(false))
                 .accessibility_label("Overall review summary")
-                .placeholder("Optional overall summary or instructions for @Agent / GitHub review…")
+                .placeholder("Review summary (optional)")
                 .line_numbers(false)
                 .folding(false)
                 .soft_wrap(true)
@@ -117,6 +117,84 @@ pub fn open_submit_panel(ui: Ui) {
 }
 
 pub fn render_bottom_bar(ui: Ui) -> impl IntoElement {
+    let st = ui.review_state;
+    dynamic(move || {
+        if st.compact.get() {
+            let count = st.pending_comments.with(Vec::len);
+            let open = st.submit_open.get();
+            if count == 0 && !open {
+                return view().into_element();
+            }
+            return view()
+                .w_full()
+                .min_w(px(0.))
+                .flex_shrink_0()
+                .border_t_1()
+                .border_color(BORDER)
+                .bg(SURFACE)
+                .child(when(
+                    move || st.submit_open.get(),
+                    move || render_submit_drawer(ui),
+                ))
+                .child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.))
+                        .h(px(32.))
+                        .px_2()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_1p5()
+                        .child(
+                            label(format!(
+                                "{count} comment{}",
+                                if count == 1 { "" } else { "s" }
+                            ))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(TEXT)
+                            .truncate()
+                            .min_w(px(0.)),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .flex_shrink_0()
+                                .child(compact_action(
+                                    move || {
+                                        if st.submit_open.get() {
+                                            "Hide ▾"
+                                        } else {
+                                            "Review & Send ▾"
+                                        }
+                                    },
+                                    Variant::Primary,
+                                    move |_| {
+                                        if st.submit_open.get_untracked() {
+                                            st.submit_open.set(false);
+                                        } else {
+                                            open_submit_panel(ui);
+                                        }
+                                    },
+                                ))
+                                .child(compact_action("Clear", Variant::Quiet, move |_| {
+                                    super::ensure_active_draft_scope(ui);
+                                    st.pending_comments.set(Vec::new());
+                                    st.submit_open.set(false);
+                                    super::sync_pending_draft_to_server(ui);
+                                })),
+                        ),
+                )
+                .into_element();
+        }
+        render_full_bottom_bar(ui).into_element()
+    })
+}
+
+fn render_full_bottom_bar(ui: Ui) -> impl IntoElement {
     let st = ui.review_state;
     view()
         .flex_shrink_0()
@@ -260,24 +338,69 @@ fn render_submit_drawer(ui: Ui) -> impl IntoElement {
     });
     let has_pr = pr_info.is_some();
 
+    let is_compact = st.compact.get_untracked();
     let mut choices: Vec<(&'static str, &'static str)> = Vec::new();
     if has_card {
-        choices.push(("card_agent", "Send to Card @Agent (local)"));
-        choices.push(("card_comment", "Save to Card Timeline only"));
+        choices.push((
+            "card_agent",
+            if is_compact {
+                "Card @Agent"
+            } else {
+                "Send to Card @Agent"
+            },
+        ));
+        choices.push((
+            "card_comment",
+            if is_compact {
+                "Card Timeline"
+            } else {
+                "Save to Card Timeline"
+            },
+        ));
     } else {
-        choices.push(("terminal", "Run @Agent in Terminal (no Card needed)"));
-        choices.push(("new_card", "Create Card & assign @Agent"));
+        choices.push((
+            "terminal",
+            if is_compact {
+                "@Agent Terminal"
+            } else {
+                "Run @Agent in Terminal"
+            },
+        ));
+        choices.push((
+            "new_card",
+            if is_compact {
+                "New Card"
+            } else {
+                "Create Card & assign @Agent"
+            },
+        ));
     }
     if has_pr {
-        choices.push(("github_review", "Sync Review to GitHub PR"));
+        choices.push((
+            "github_review",
+            if is_compact {
+                "GitHub PR"
+            } else {
+                "Sync Review to GitHub PR"
+            },
+        ));
     }
     if has_card {
-        choices.push(("terminal", "Run standalone @Agent in Terminal"));
+        choices.push((
+            "terminal",
+            if is_compact {
+                "@Agent Terminal"
+            } else {
+                "Run @Agent in Terminal"
+            },
+        ));
     }
 
     view()
-        .p_3()
-        .gap_2p5()
+        .w_full()
+        .min_w(px(0.))
+        .p(px(if is_compact { 8. } else { 12. }))
+        .gap_2()
         .border_b_1()
         .border_color(BORDER)
         .bg(INSET)
@@ -296,9 +419,13 @@ fn render_submit_drawer(ui: Ui) -> impl IntoElement {
                         .child(label("Dispatch Review").font_weight(FontWeight::SEMIBOLD))
                         .child(muted(move || context_label_untracked(ui))),
                 )
-                .child(chrome_button(Icon::Close, "Close dispatch panel", move |_| {
-                    st.submit_open.set(false);
-                })),
+                .child(chrome_button(
+                    Icon::Close,
+                    "Close dispatch panel",
+                    move |_| {
+                        st.submit_open.set(false);
+                    },
+                )),
         )
         .child(
             view()
@@ -334,7 +461,11 @@ fn render_submit_drawer(ui: Ui) -> impl IntoElement {
                                     }
                                 })
                                 .hover(|s| s.bg(CARD_HOVER))
-                                .child(label(text).text_size(px(12.)).font_weight(FontWeight::MEDIUM))
+                                .child(
+                                    label(text)
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM),
+                                )
                                 .on_press({
                                     let set_id = id.to_owned();
                                     move |_: &()| st.submit_action.set(set_id.clone())
@@ -349,45 +480,8 @@ fn render_submit_drawer(ui: Ui) -> impl IntoElement {
             let act = st.submit_action.get();
             match act.as_str() {
                 "github_review" => view()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(muted("GitHub PR verdict:"))
-                            .child(crate::github::choice(
-                                ui,
-                                st.submit_gh_event,
-                                vec![
-                                    ("COMMENT", "Comment"),
-                                    ("APPROVE", "Approve"),
-                                    ("REQUEST_CHANGES", "Request changes"),
-                                ],
-                            ))
-                            .child(
-                                muted("Publishes summary + pending inline line comments to GitHub.")
-                                    .text_size(px(11.5)),
-                            ),
-                    )
-                    .child(submit_primary_button(ui, pr_info.clone()))
-                    .into_element(),
-                "card_comment" => view()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(muted(
-                        "Posts the formatted review + line comments to the Card Timeline without waking an Agent.",
-                    ))
-                    .child(submit_primary_button(ui, pr_info.clone()))
-                    .into_element(),
-                "new_card" => view()
+                    .w_full()
+                    .min_w(px(0.))
                     .flex_row()
                     .flex_wrap()
                     .items_center()
@@ -399,10 +493,50 @@ fn render_submit_drawer(ui: Ui) -> impl IntoElement {
                             .flex_wrap()
                             .items_center()
                             .gap_2()
+                            .child(muted("Verdict"))
+                            .child(crate::github::choice(
+                                ui,
+                                st.submit_gh_event,
+                                vec![
+                                    ("COMMENT", "Comment"),
+                                    ("APPROVE", "Approve"),
+                                    ("REQUEST_CHANGES", "Request changes"),
+                                ],
+                            )),
+                    )
+                    .child(submit_primary_button(ui, pr_info.clone()))
+                    .into_element(),
+                "card_comment" => view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .child(submit_primary_button(ui, pr_info.clone()))
+                    .into_element(),
+                "new_card" => view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
                             .child(profile_picker(ui, st.submit_profile))
                             .child(
                                 field(st.submit_new_card_title, "Card title (optional)")
-                                    .w(px(280.)),
+                                    .flex_1()
+                                    .min_w(px(0.)),
                             ),
                     )
                     .child(submit_primary_button(ui, pr_info.clone()))
@@ -411,6 +545,8 @@ fn render_submit_drawer(ui: Ui) -> impl IntoElement {
                     let cmp_ref = st.compare_ref.get();
                     let can_isolate = !matches!(cmp_ref.as_str(), "" | "WORKDIR" | "STAGED");
                     view()
+                        .w_full()
+                        .min_w(px(0.))
                         .flex_row()
                         .flex_wrap()
                         .items_center()
@@ -421,9 +557,9 @@ fn render_submit_drawer(ui: Ui) -> impl IntoElement {
                                 .flex_row()
                                 .flex_wrap()
                                 .items_center()
-                                .gap_3()
+                                .gap_2()
                                 .child(profile_picker(ui, st.submit_profile))
-                                .child(if can_isolate {
+                                .children(can_isolate.then(|| {
                                     canban_ui_kit::press_target()
                                         .h(px(26.))
                                         .px_2()
@@ -437,19 +573,17 @@ fn render_submit_drawer(ui: Ui) -> impl IntoElement {
                                         .on_press(move |_: &()| {
                                             st.submit_create_worktree.update(|v| *v = !*v)
                                         })
-                                        .child(label(move || {
-                                            if st.submit_create_worktree.get() {
-                                                "☑ Run in isolated worktree"
-                                            } else {
-                                                "☐ Run in isolated worktree"
-                                            }
-                                        }).text_size(px(12.)))
-                                        .into_element()
-                                } else {
-                                    muted("Runs directly in the Project checkout.")
-                                        .text_size(px(11.5))
-                                        .into_element()
-                                }),
+                                        .child(
+                                            label(move || {
+                                                if st.submit_create_worktree.get() {
+                                                    "☑ Isolated worktree"
+                                                } else {
+                                                    "☐ Isolated worktree"
+                                                }
+                                            })
+                                            .text_size(px(12.)),
+                                        )
+                                })),
                         )
                         .child(submit_primary_button(ui, pr_info.clone()))
                         .into_element()
@@ -457,6 +591,8 @@ fn render_submit_drawer(ui: Ui) -> impl IntoElement {
                 _ => {
                     // "card_agent"
                     view()
+                        .w_full()
+                        .min_w(px(0.))
                         .flex_row()
                         .flex_wrap()
                         .items_center()
@@ -467,7 +603,7 @@ fn render_submit_drawer(ui: Ui) -> impl IntoElement {
                                 .flex_row()
                                 .flex_wrap()
                                 .items_center()
-                                .gap_3()
+                                .gap_2()
                                 .child(profile_picker(ui, st.submit_profile))
                                 .child(
                                     canban_ui_kit::press_target()
@@ -486,23 +622,13 @@ fn render_submit_drawer(ui: Ui) -> impl IntoElement {
                                         .child(
                                             label(move || {
                                                 if st.submit_move_develop.get() {
-                                                    "☑ Move Card to Develop"
+                                                    "☑ Move to Develop"
                                                 } else {
-                                                    "☐ Keep current stage"
+                                                    "☐ Keep stage"
                                                 }
                                             })
                                             .text_size(px(12.)),
                                         ),
-                                )
-                                .child(
-                                    muted(move || {
-                                        let host = ui.snapshot.with(|s| {
-                                            s.host_display_name(&ui.active_project_host())
-                                                .to_owned()
-                                        });
-                                        format!("Stays on {host} — never posts to GitHub.")
-                                    })
-                                    .text_size(px(11.5)),
                                 ),
                         )
                         .child(submit_primary_button(ui, pr_info.clone()))
@@ -752,8 +878,16 @@ fn submit_primary_button(ui: Ui, pr_info: Option<Value>) -> impl IntoElement {
                 }
                 "new_card" => {
                     if let Some(cid) = res["card_id"].as_str() {
-                        ui.card.set(cid.to_owned());
-                        ui.page.set("card".into());
+                        if st.compact.get_untracked() {
+                            let pane = ui.focused_pane();
+                            batch(|| {
+                                pane.card.set(cid.to_owned());
+                                pane.page.set("card".into());
+                            });
+                        } else {
+                            ui.card.set(cid.to_owned());
+                            ui.page.set("card".into());
+                        }
                     }
                 }
                 _ => {

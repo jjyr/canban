@@ -109,36 +109,43 @@ pub fn render_expander_bar(
     is_loading: bool,
     has_error: bool,
 ) -> View {
+    let is_compact = ui.review_state.compact.get_untracked();
+    let gutter_w = if is_compact { 38. } else { 74. };
+    let single_btn_w = if is_compact { 34. } else { 60. };
+    let split_btn_w = if is_compact { 18. } else { 34. };
+
     let make_btn = |icon_kind: Icon,
                     tooltip_txt: String,
                     a11y: String,
                     width: f32,
                     direction: ExpandDirection| {
         let ctx_btn = ctx.clone();
-        view().tooltip(hint_tooltip(tooltip_txt)).child(
-            canban_ui_kit::press_target()
-                .w(px(width))
-                .h(px(22.))
-                .items_center()
-                .justify_center()
-                .rounded(px(4.))
-                .bg(CLEAR)
-                .hover(|s| s.bg(CARD_HOVER))
-                .focus(|s| s.border_1().border_color(ACCENT))
-                .disabled(move || is_loading)
-                .accessibility_label(a11y)
-                .on_press(move |_: &()| {
-                    expand_context_gap(
-                        ui,
-                        ctx_btn.clone(),
-                        gap_idx,
-                        above_hunk,
-                        below_hunk,
-                        direction,
-                    );
-                })
-                .child(icon_tinted(icon_kind, MUTED).w(px(13.)).h(px(13.))),
-        )
+        view()
+            .tooltip(hint_tooltip(tooltip_txt).placement(Placement::Bottom))
+            .child(
+                canban_ui_kit::press_target()
+                    .w(px(width))
+                    .h(px(22.))
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .bg(CLEAR)
+                    .hover(|s| s.bg(CARD_HOVER))
+                    .focus(|s| s.border_1().border_color(ACCENT))
+                    .disabled(move || is_loading)
+                    .accessibility_label(a11y)
+                    .on_press(move |_: &()| {
+                        expand_context_gap(
+                            ui,
+                            ctx_btn.clone(),
+                            gap_idx,
+                            above_hunk,
+                            below_hunk,
+                            direction,
+                        );
+                    })
+                    .child(icon_tinted(icon_kind, MUTED).w(px(13.)).h(px(13.))),
+            )
     };
 
     let gutter = match kind {
@@ -153,7 +160,7 @@ pub fn render_expander_bar(
                 _ => format!("Expand {CONTEXT_STEP} lines above"),
             };
             view()
-                .w(px(74.))
+                .w(px(gutter_w))
                 .flex_shrink_0()
                 .flex_row()
                 .items_center()
@@ -162,7 +169,7 @@ pub fn render_expander_bar(
                     Icon::ArrowUp,
                     tip.clone(),
                     tip,
-                    60.,
+                    single_btn_w,
                     ExpandDirection::Up,
                 ))
         }
@@ -177,7 +184,7 @@ pub fn render_expander_bar(
                 _ => format!("Expand {CONTEXT_STEP} lines below"),
             };
             view()
-                .w(px(74.))
+                .w(px(gutter_w))
                 .flex_shrink_0()
                 .flex_row()
                 .items_center()
@@ -186,7 +193,7 @@ pub fn render_expander_bar(
                     Icon::ArrowDown,
                     tip.clone(),
                     tip,
-                    60.,
+                    single_btn_w,
                     ExpandDirection::Down,
                 ))
         }
@@ -197,7 +204,7 @@ pub fn render_expander_bar(
                 if r == 1 { "" } else { "s" }
             );
             view()
-                .w(px(74.))
+                .w(px(gutter_w))
                 .flex_shrink_0()
                 .flex_row()
                 .items_center()
@@ -206,29 +213,29 @@ pub fn render_expander_bar(
                     Icon::ChevronsUpDown,
                     tip.clone(),
                     tip,
-                    60.,
+                    single_btn_w,
                     ExpandDirection::All,
                 ))
         }
         ExpandKind::SplitUpDown => view()
-            .w(px(74.))
+            .w(px(gutter_w))
             .flex_shrink_0()
             .flex_row()
             .items_center()
             .justify_center()
-            .gap_1()
+            .gap(px(if is_compact { 2. } else { 4. }))
             .child(make_btn(
                 Icon::ArrowUp,
                 format!("Expand {CONTEXT_STEP} lines up"),
                 format!("Expand {CONTEXT_STEP} lines up"),
-                34.,
+                split_btn_w,
                 ExpandDirection::Up,
             ))
             .child(make_btn(
                 Icon::ArrowDown,
                 format!("Expand {CONTEXT_STEP} lines down"),
                 format!("Expand {CONTEXT_STEP} lines down"),
-                34.,
+                split_btn_w,
                 ExpandDirection::Down,
             )),
     };
