@@ -303,15 +303,23 @@ impl Db<'_> {
         Ok(())
     }
 
-    pub fn get_agent_run(&self, id: &str) -> Result<Option<AgentRunRecord>> {
+    fn query_optional_agent_run(
+        &self,
+        where_clause: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Option<AgentRunRecord>> {
         Ok(self
             .conn
             .query_row(
-                &format!("SELECT {AGENT_RUN_COLS} FROM agent_runs WHERE id = ?1"),
-                [id],
+                &format!("SELECT {AGENT_RUN_COLS} FROM agent_runs WHERE {where_clause}"),
+                params,
                 agent_run_from_row,
             )
             .optional()?)
+    }
+
+    pub fn get_agent_run(&self, id: &str) -> Result<Option<AgentRunRecord>> {
+        self.query_optional_agent_run("id = ?1", [id])
     }
 
     pub fn get_agent_run_by_message_key(
@@ -319,17 +327,10 @@ impl Db<'_> {
         message_id: &str,
         provider_run_key: &str,
     ) -> Result<Option<AgentRunRecord>> {
-        Ok(self
-            .conn
-            .query_row(
-                &format!(
-                    "SELECT {AGENT_RUN_COLS} FROM agent_runs \
-                     WHERE message_id = ?1 AND provider_run_key = ?2"
-                ),
-                params![message_id, provider_run_key],
-                agent_run_from_row,
-            )
-            .optional()?)
+        self.query_optional_agent_run(
+            "message_id = ?1 AND provider_run_key = ?2",
+            params![message_id, provider_run_key],
+        )
     }
 
     pub fn find_agent_run_by_correlation(
@@ -338,34 +339,12 @@ impl Db<'_> {
         message_id: Option<&str>,
         correlation: &str,
     ) -> Result<Option<AgentRunRecord>> {
-        if let Some(msg_id) = message_id {
-            return Ok(self
-                .conn
-                .query_row(
-                    &format!(
-                        "SELECT {AGENT_RUN_COLS} FROM agent_runs \
-                         WHERE thread_id = ?1 AND message_id = ?2 \
-                           AND (id = ?3 OR provider_run_key = ?3 OR provider_session_id = ?3) \
-                         ORDER BY updated_at DESC, id ASC LIMIT 1"
-                    ),
-                    params![thread_id, msg_id, correlation],
-                    agent_run_from_row,
-                )
-                .optional()?);
-        }
-        Ok(self
-            .conn
-            .query_row(
-                &format!(
-                    "SELECT {AGENT_RUN_COLS} FROM agent_runs \
-                     WHERE thread_id = ?1 \
-                       AND (id = ?2 OR provider_run_key = ?2 OR provider_session_id = ?2) \
-                     ORDER BY updated_at DESC, id ASC LIMIT 1"
-                ),
-                params![thread_id, correlation],
-                agent_run_from_row,
-            )
-            .optional()?)
+        self.query_optional_agent_run(
+            "thread_id = ?1 AND (?2 IS NULL OR message_id = ?2) \
+             AND (id = ?3 OR provider_run_key = ?3 OR provider_session_id = ?3) \
+             ORDER BY updated_at DESC, id ASC LIMIT 1",
+            params![thread_id, message_id, correlation],
+        )
     }
 
     /// Finds the canonical [`AgentRunRecord`] on `thread_id` matching an explicit
@@ -375,36 +354,22 @@ impl Db<'_> {
         thread_id: &str,
         provider_session_id: &str,
     ) -> Result<Option<AgentRunRecord>> {
-        Ok(self
-            .conn
-            .query_row(
-                &format!(
-                    "SELECT {AGENT_RUN_COLS} FROM agent_runs \
-                     WHERE thread_id = ?1 AND provider_session_id = ?2 \
-                     ORDER BY updated_at DESC, id ASC LIMIT 1"
-                ),
-                params![thread_id, provider_session_id],
-                agent_run_from_row,
-            )
-            .optional()?)
+        self.query_optional_agent_run(
+            "thread_id = ?1 AND provider_session_id = ?2 \
+             ORDER BY updated_at DESC, id ASC LIMIT 1",
+            params![thread_id, provider_session_id],
+        )
     }
 
     pub fn find_agent_run_by_pending_action(
         &self,
         action_id: &str,
     ) -> Result<Option<AgentRunRecord>> {
-        Ok(self
-            .conn
-            .query_row(
-                &format!(
-                    "SELECT {AGENT_RUN_COLS} FROM agent_runs \
-                     WHERE pending_action_id = ?1 \
-                     ORDER BY updated_at DESC, id ASC LIMIT 1"
-                ),
-                [action_id],
-                agent_run_from_row,
-            )
-            .optional()?)
+        self.query_optional_agent_run(
+            "pending_action_id = ?1 \
+             ORDER BY updated_at DESC, id ASC LIMIT 1",
+            [action_id],
+        )
     }
 
     pub fn list_agent_runs(

@@ -2615,17 +2615,17 @@ impl AppServer {
                         Some("local"),
                     );
                     let (exit_code, timed_out) =
-                        crate::scripts::run_local_process_with_policy_unset_and_runner(
-                            &argv,
-                            &script_cwd,
-                            &resolved_env.env,
-                            &cfg.hc_env,
+                        crate::scripts::run_local_process(crate::scripts::LocalProcessOptions {
+                            argv: &argv,
+                            cwd: &script_cwd,
+                            env: &resolved_env.env,
+                            hc_env: &cfg.hc_env,
                             env_policy,
-                            &resolved_env.unset_keys,
-                            &log_file,
+                            unset_keys: &resolved_env.unset_keys,
+                            log_path: &log_file,
                             timeout_secs,
-                            self.exec_runner.as_ref(),
-                        )?;
+                            runner: self.exec_runner.as_ref(),
+                        })?;
                     let duration_ms = self.now_ms().saturating_sub(step_started_at);
                     if let Ok(raw_env) = std::fs::read_to_string(&env_file)
                         && let Ok(parsed) = crate::scripts::parse_key_value_file(&raw_env)

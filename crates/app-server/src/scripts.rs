@@ -1203,15 +1203,17 @@ impl AppServer {
                 labels.insert("canban.card_id".into(), cid.clone());
             }
             let wrapped = wrapped_herdr_argv(&prep.raw_log_file, &prep.argv);
-            match client.launch_with_policy_unset_and_size(
-                wrapped,
-                &prep.cwd.to_string_lossy(),
-                prep.env.clone(),
+            let cwd_str = prep.cwd.to_string_lossy();
+            match client.launch_with_options(canban_pty::LaunchOptions {
+                argv: wrapped,
+                cwd: &cwd_str,
+                env: prep.env.clone(),
                 labels,
-                prep.env_policy,
-                &prep.unset_keys,
-                Some(self.resolve_launch_terminal_size(None)),
-            ) {
+                env_policy: prep.env_policy,
+                unset_keys: &prep.unset_keys,
+                size: Some(self.resolve_launch_terminal_size(None)),
+                runner: None,
+            }) {
                 Ok(launched) => {
                     let core_id = core_id
                         .map(|cid| self.resolve_launched_core_id(cid, &launched))
@@ -1411,17 +1413,17 @@ impl AppServer {
                 }
             };
             let hc_env = self.config().hc_env;
-            match run_local_process_with_policy_unset_and_runner(
-                &prep.argv,
-                &prep.cwd,
-                &prep.env,
-                &hc_env,
-                prep.env_policy,
-                &prep.unset_keys,
-                &prep.raw_log_file,
-                prep.timeout_secs,
-                self.exec_runner.as_ref(),
-            ) {
+            match run_local_process(LocalProcessOptions {
+                argv: &prep.argv,
+                cwd: &prep.cwd,
+                env: &prep.env,
+                hc_env: &hc_env,
+                env_policy: prep.env_policy,
+                unset_keys: &prep.unset_keys,
+                log_path: &prep.raw_log_file,
+                timeout_secs: prep.timeout_secs,
+                runner: self.exec_runner.as_ref(),
+            }) {
                 Ok((exit_code, timed_out)) => {
                     self.finalize_prepared_script(&run, &step_id, &prep, "", exit_code, timed_out)?;
                 }
@@ -1549,52 +1551,53 @@ impl AppServer {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_local_process_with_policy_unset_and_runner(
-    argv: &[String],
-    cwd: &Path,
-    env: &BTreeMap<String, String>,
-    hc_env: &BTreeMap<String, String>,
-    env_policy: canban_exec::shell_env::LocalEnvPolicy,
-    unset_keys: &BTreeSet<String>,
-    log_path: &Path,
-    timeout_secs: u64,
-    runner: &dyn canban_exec::CommandRunner,
-) -> Result<(Option<i64>, bool)> {
-    ensure!(!argv.is_empty(), "Empty script command");
-    let mut merged_env = env.clone();
+pub(crate) struct LocalProcessOptions<'a> {
+    pub argv: &'a [String],
+    pub cwd: &'a Path,
+    pub env: &'a BTreeMap<String, String>,
+    pub hc_env: &'a BTreeMap<String, String>,
+    pub env_policy: canban_exec::shell_env::LocalEnvPolicy,
+    pub unset_keys: &'a BTreeSet<String>,
+    pub log_path: &'a Path,
+    pub timeout_secs: u64,
+    pub runner: &'a dyn canban_exec::CommandRunner,
+}
+
+pub(crate) fn run_local_process(opts: LocalProcessOptions<'_>) -> Result<(Option<i64>, bool)> {
+    ensure!(!opts.argv.is_empty(), "Empty script command");
+    let mut merged_env = opts.env.clone();
     canban_pty::merge_local_env_with_policy_with_runner(
         &mut merged_env,
-        hc_env,
-        env_policy,
-        runner,
+        opts.hc_env,
+        opts.env_policy,
+        opts.runner,
     );
-    for key in unset_keys {
+    for key in opts.unset_keys {
         merged_env.remove(key);
     }
 
-    if !runner.is_system() {
+    if !opts.runner.is_system() {
         use std::io::Write as _;
         let mut env_remove = vec![
             "GIT_DIR".into(),
             "GIT_WORK_TREE".into(),
             "GIT_INDEX_FILE".into(),
         ];
-        env_remove.extend(unset_keys.iter().cloned());
+        env_remove.extend(opts.unset_keys.iter().cloned());
         let spec = canban_exec::CommandSpec {
-            program: argv[0].clone(),
-            args: argv[1..].to_vec(),
-            cwd: Some(cwd.to_path_buf()),
+            program: opts.argv[0].clone(),
+            args: opts.argv[1..].to_vec(),
+            cwd: Some(opts.cwd.to_path_buf()),
             env_set: merged_env,
             env_remove,
             stdin: None,
         };
-        let out = runner.run(&spec)?;
+        let out = opts.runner.run(&spec)?;
         let mut log_file = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
-            .open(log_path)?;
+            .open(opts.log_path)?;
         log_file.write_all(&out.stdout)?;
         if !out.stdout.is_empty() && !out.stdout.ends_with(b"\n") && !out.stderr.is_empty() {
             log_file.write_all(b"\n")?;
@@ -1607,16 +1610,16 @@ pub(crate) fn run_local_process_with_policy_unset_and_runner(
         .create(true)
         .write(true)
         .truncate(true)
-        .open(log_path)?;
+        .open(opts.log_path)?;
     let stderr_file = stdout_file.try_clone()?;
 
-    let mut cmd = canban_exec::command(&argv[0]);
-    cmd.args(&argv[1..])
-        .current_dir(cwd)
+    let mut cmd = canban_exec::command(&opts.argv[0]);
+    cmd.args(&opts.argv[1..])
+        .current_dir(opts.cwd)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE");
-    for key in unset_keys {
+    for key in opts.unset_keys {
         cmd.env_remove(key);
     }
     cmd.envs(&merged_env)
@@ -1626,8 +1629,8 @@ pub(crate) fn run_local_process_with_policy_unset_and_runner(
 
     let mut child = cmd
         .spawn()
-        .with_context(|| format!("Failed spawning `{}`", argv[0]))?;
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        .with_context(|| format!("Failed spawning `{}`", opts.argv[0]))?;
+    let deadline = Instant::now() + Duration::from_secs(opts.timeout_secs);
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok((status.code().map(i64::from), false));

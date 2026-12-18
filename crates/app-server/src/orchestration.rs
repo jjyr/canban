@@ -275,6 +275,87 @@ fn sync_swarm_anchor_to_owner_in_tx(
     Ok(())
 }
 
+fn sync_swarm_anchor_and_record_in_tx(
+    db: Db<'_>,
+    current_msg: &mut ChatMessage,
+    swarm: &SwarmGroupRecord,
+    now_ms: u64,
+    out: &mut OrchestrationApplyResult,
+) -> Result<()> {
+    sync_swarm_anchor_to_owner_in_tx(db, current_msg, swarm, now_ms, out)?;
+    out.touched_swarm_id = Some(swarm.id.clone());
+    out.board_head_seq = Some(swarm.board_head_seq);
+    Ok(())
+}
+
+fn sync_run_part_in_msg(db: Db<'_>, msg: &mut ChatMessage, run: &AgentRunRecord) -> Result<bool> {
+    if let Some(ref sid) = run.swarm_id
+        && let Some(sw) = db.get_swarm_group(sid)?
+    {
+        sync_swarm_anchor_part(db, msg, &sw)
+    } else {
+        sync_subagent_part_for_run(db, msg, run)
+    }
+}
+
+fn sync_run_inline_message_in_tx(
+    db: Db<'_>,
+    run: &AgentRunRecord,
+    now_ms: u64,
+) -> Result<Option<ChatMessage>> {
+    let Some(mut msg) = db.get_chat_message(&run.message_id)? else {
+        return Ok(None);
+    };
+    if sync_run_part_in_msg(db, &mut msg, run)? {
+        msg.updated_at = now_ms;
+        db.update_chat_message(&msg)?;
+        return Ok(Some(msg));
+    }
+    Ok(None)
+}
+
+fn build_control_meta(thread_id: &str, client_request_key: Option<&str>) -> Option<Value> {
+    let mut canban_meta = serde_json::Map::new();
+    canban_meta.insert("thread_id".to_owned(), json!(thread_id));
+    if let Some(req_key) = client_request_key {
+        canban_meta.insert("client_request_key".to_owned(), json!(req_key));
+    }
+    Some(json!({ "canban": Value::Object(canban_meta) }))
+}
+
+fn build_control_response(
+    run: &AgentRunRecord,
+    action: &AgentRunControlAction,
+    provider_result: Value,
+    noop: bool,
+) -> Value {
+    let mut response = json!({
+        "ok": true,
+        "run": run,
+        "action": action.kind_str(),
+        "provider_result": provider_result,
+    });
+    if noop {
+        response["noop"] = json!(true);
+    }
+    response
+}
+
+fn save_cached_operation(
+    db: Db<'_>,
+    op_key: Option<&str>,
+    fingerprint: &str,
+    response: &Value,
+) -> Result<()> {
+    if let Some(key) = op_key {
+        db.conn.execute(
+            "INSERT INTO operations(id,fingerprint,result) VALUES(?1,?2,?3)",
+            params![key, fingerprint, serde_json::to_string(response)?],
+        )?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ensure_swarm_group_in_tx(
     db: Db<'_>,
@@ -444,9 +525,7 @@ pub(crate) fn apply_normalized_events_in_tx(
                     now_ms,
                     next_id,
                 )?;
-                sync_swarm_anchor_to_owner_in_tx(db, msg, &swarm, now_ms, &mut out)?;
-                out.touched_swarm_id = Some(swarm.id);
-                out.board_head_seq = Some(swarm.board_head_seq);
+                sync_swarm_anchor_and_record_in_tx(db, msg, &swarm, now_ms, &mut out)?;
             }
             AcpNormalizedEvent::SwarmBoardPost {
                 swarm_ref,
@@ -479,9 +558,7 @@ pub(crate) fn apply_normalized_events_in_tx(
                 };
                 let _ = db.upsert_swarm_board_message(&post)?;
                 swarm.board_head_seq = swarm.board_head_seq.max(seq);
-                sync_swarm_anchor_to_owner_in_tx(db, msg, &swarm, now_ms, &mut out)?;
-                out.touched_swarm_id = Some(swarm.id);
-                out.board_head_seq = Some(swarm.board_head_seq);
+                sync_swarm_anchor_and_record_in_tx(db, msg, &swarm, now_ms, &mut out)?;
             }
             AcpNormalizedEvent::AgentRunUpsert {
                 key,
@@ -813,9 +890,7 @@ pub(crate) fn apply_normalized_events_in_tx(
                 }
 
                 if let Some(ref sw) = swarm {
-                    sync_swarm_anchor_to_owner_in_tx(db, msg, sw, now_ms, &mut out)?;
-                    out.touched_swarm_id = Some(sw.id.clone());
-                    out.board_head_seq = Some(sw.board_head_seq);
+                    sync_swarm_anchor_and_record_in_tx(db, msg, sw, now_ms, &mut out)?;
                 } else if sync_subagent_part_for_run(db, msg, &run)? {
                     out.msg_changed = true;
                 }
@@ -895,9 +970,7 @@ pub(crate) fn apply_normalized_events_in_tx(
                 if let Some(ref sid) = run.swarm_id
                     && let Some(sw) = db.get_swarm_group(sid)?
                 {
-                    sync_swarm_anchor_to_owner_in_tx(db, msg, &sw, now_ms, &mut out)?;
-                    out.touched_swarm_id = Some(sw.id);
-                    out.board_head_seq = Some(sw.board_head_seq);
+                    sync_swarm_anchor_and_record_in_tx(db, msg, &sw, now_ms, &mut out)?;
                 } else if sync_subagent_part_for_run(db, msg, &run)? {
                     out.msg_changed = true;
                 }
@@ -934,13 +1007,7 @@ pub(crate) fn correlate_permission_to_agent_run_in_tx(
     run.updated_at = now_ms;
     db.save_agent_run(&run)?;
 
-    if let Some(ref sid) = run.swarm_id
-        && let Some(sw) = db.get_swarm_group(sid)?
-    {
-        let _ = sync_swarm_anchor_part(db, msg, &sw)?;
-    } else {
-        let _ = sync_subagent_part_for_run(db, msg, &run)?;
-    }
+    let _ = sync_run_part_in_msg(db, msg, &run)?;
 
     Ok(Some((run.swarm_id, run.id)))
 }
@@ -970,21 +1037,7 @@ pub(crate) fn clear_permission_from_agent_run_in_tx(
     run.updated_at = now_ms;
     db.save_agent_run(&run)?;
 
-    let mut updated_msg = None;
-    if let Some(mut msg) = db.get_chat_message(&run.message_id)? {
-        let changed = if let Some(ref sid) = run.swarm_id
-            && let Some(sw) = db.get_swarm_group(sid)?
-        {
-            sync_swarm_anchor_part(db, &mut msg, &sw)?
-        } else {
-            sync_subagent_part_for_run(db, &mut msg, &run)?
-        };
-        if changed {
-            msg.updated_at = now_ms;
-            db.update_chat_message(&msg)?;
-            updated_msg = Some(msg);
-        }
-    }
+    let updated_msg = sync_run_inline_message_in_tx(db, &run, now_ms)?;
 
     Ok(Some(ClearedPermissionRun {
         thread_id: run.thread_id,
@@ -1576,12 +1629,7 @@ impl AppServer {
                 child_session_id,
                 _guard,
             } => {
-                let mut canban_meta = serde_json::Map::new();
-                canban_meta.insert("thread_id".to_owned(), json!(thread_id));
-                if let Some(ref req_key) = client_request_key {
-                    canban_meta.insert("client_request_key".to_owned(), json!(req_key));
-                }
-                let control_meta = Some(json!({ "canban": Value::Object(canban_meta) }));
+                let control_meta = build_control_meta(&thread_id, client_request_key.as_deref());
                 let action_clone = action.clone();
                 let provider_result = self.block_on_acp(async move {
                     session
@@ -1624,12 +1672,7 @@ impl AppServer {
                 child_session_id,
                 _guard,
             } => {
-                let mut canban_meta = serde_json::Map::new();
-                canban_meta.insert("thread_id".to_owned(), json!(thread_id));
-                if let Some(ref req_key) = client_request_key {
-                    canban_meta.insert("client_request_key".to_owned(), json!(req_key));
-                }
-                let control_meta = Some(json!({ "canban": Value::Object(canban_meta) }));
+                let control_meta = build_control_meta(&thread_id, client_request_key.as_deref());
                 let provider_result = session
                     .control_child_with_meta(&child_session_id, action.clone(), control_meta)
                     .await?;
@@ -1860,19 +1903,8 @@ impl AppServer {
                 .get_agent_run(run_id)?
                 .filter(|r| r.thread_id == thread_id)
                 .with_context(|| format!("AgentRun not found: {run_id}"))?;
-            let response = json!({
-                "ok": true,
-                "noop": true,
-                "run": run,
-                "action": action.kind_str(),
-                "provider_result": Value::Null,
-            });
-            if let Some(ref key) = op_key {
-                db.conn.execute(
-                    "INSERT INTO operations(id,fingerprint,result) VALUES(?1,?2,?3)",
-                    params![key, fingerprint, serde_json::to_string(&response)?],
-                )?;
-            }
+            let response = build_control_response(&run, &action, Value::Null, true);
+            save_cached_operation(db, op_key.as_deref(), &fingerprint, &response)?;
             Ok(response)
         })
     }
@@ -1943,48 +1975,15 @@ impl AppServer {
                     }
                 }
 
-                let mut updated_msg = None;
-                if mutated {
+                let updated_msg = if mutated {
                     db.save_agent_run(&run)?;
-                    if let Some(mut msg) = db.get_chat_message(&run.message_id)? {
-                        let changed = if let Some(ref sid) = run.swarm_id
-                            && let Some(sw) = db.get_swarm_group(sid)?
-                        {
-                            sync_swarm_anchor_part(db, &mut msg, &sw)?
-                        } else {
-                            sync_subagent_part_for_run(db, &mut msg, &run)?
-                        };
-                        if changed {
-                            msg.updated_at = now_ms;
-                            db.update_chat_message(&msg)?;
-                            updated_msg = Some(msg);
-                        }
-                    }
-                }
-
-                let response = if noop {
-                    json!({
-                        "ok": true,
-                        "noop": true,
-                        "run": run,
-                        "action": action.kind_str(),
-                        "provider_result": provider_result,
-                    })
+                    sync_run_inline_message_in_tx(db, &run, now_ms)?
                 } else {
-                    json!({
-                        "ok": true,
-                        "run": run,
-                        "action": action.kind_str(),
-                        "provider_result": provider_result,
-                    })
+                    None
                 };
 
-                if let Some(ref key) = op_key {
-                    db.conn.execute(
-                        "INSERT INTO operations(id,fingerprint,result) VALUES(?1,?2,?3)",
-                        params![key, fingerprint, serde_json::to_string(&response)?],
-                    )?;
-                }
+                let response = build_control_response(&run, &action, provider_result, noop);
+                save_cached_operation(db, op_key.as_deref(), &fingerprint, &response)?;
 
                 let delta_info = mutated.then(|| (run.swarm_id.clone(), run.id.clone()));
                 Ok((response, updated_msg, delta_info))

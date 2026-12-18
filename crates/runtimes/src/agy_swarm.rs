@@ -71,6 +71,16 @@ pub fn validate_safe_session_id(raw: &str) -> Result<&str> {
     }
 }
 
+/// Returns the first non-empty trimmed string found under any of `keys` on `val`.
+fn opt_trimmed_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| {
+        val.get(*k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
+}
+
 /// Returns `true` when `backend_kind` refers to the Antigravity (`agy`) runtime.
 pub fn is_agy_backend(backend_kind: &str) -> bool {
     let key = backend_kind.trim();
@@ -364,15 +374,9 @@ pub fn parse_agy_members(raw: &str) -> Result<AgyMembersParseResult> {
             .or(m.worktree_path.as_deref())
             .or_else(|| raw_workspace_str.filter(|s| std::path::Path::new(s).is_absolute()))
             .or_else(|| {
-                m.workspace.as_ref().and_then(|v| {
-                    v.as_object().and_then(|obj| {
-                        obj.get("path")
-                            .or_else(|| obj.get("root"))
-                            .or_else(|| obj.get("directory"))
-                            .or_else(|| obj.get("dir"))
-                            .and_then(Value::as_str)
-                    })
-                })
+                m.workspace
+                    .as_ref()
+                    .and_then(|v| opt_trimmed_str(v, &["path", "root", "directory", "dir"]))
             })
             .map(str::trim)
             .filter(|s| !s.is_empty() && std::path::Path::new(s).is_absolute())
@@ -576,19 +580,10 @@ pub fn parse_agy_board_jsonl(
         if seq <= after_board_seq {
             continue;
         }
-        let sender = val
-            .get("agent")
-            .or_else(|| val.get("sender"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let sender = opt_trimmed_str(&val, &["agent", "sender"])
             .unwrap_or("agent")
             .to_owned();
-        let kind = val
-            .get("kind")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let kind = opt_trimmed_str(&val, &["kind"])
             .unwrap_or("post")
             .to_owned();
         let text = val
@@ -665,9 +660,7 @@ pub fn parse_agy_plan_json(
         .map(|s| truncate_bounded_chars(s, MAX_SWARM_TITLE_CHARS));
     let goal_line = val
         .get("goal")
-        .and_then(|g| g.get("line").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .and_then(|g| opt_trimmed_str(g, &["line"]))
         .map(|s| truncate_bounded_chars(s, MAX_SWARM_TITLE_CHARS));
 
     let mut steps: Vec<SwarmPlanStep> = Vec::new();
@@ -690,20 +683,8 @@ pub fn parse_agy_plan_json(
             if steps.len() >= MAX_AGY_PLAN_STEPS {
                 break;
             }
-            let id = thread
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let title = thread
-                .get("title")
-                .or_else(|| thread.get("goal"))
-                .or_else(|| thread.get("name"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let Some(label_raw) = title else {
+            let id = opt_trimmed_str(thread, &["id"]).map(str::to_owned);
+            let Some(label_raw) = opt_trimmed_str(thread, &["title", "goal", "name"]) else {
                 continue;
             };
             let thread_tasks: Vec<String> = thread
@@ -721,18 +702,10 @@ pub fn parse_agy_plan_json(
             for t in &thread_tasks {
                 covered_tasks.insert(t.clone());
             }
-            let owner = thread
-                .get("owner")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            let owner = opt_trimmed_str(thread, &["owner"])
                 .map(str::to_owned)
                 .or_else(|| thread_tasks.first().cloned());
-            let status = thread
-                .get("status")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            let status = opt_trimmed_str(thread, &["status"])
                 .map(str::to_owned)
                 .or_else(|| {
                     owner
@@ -760,28 +733,11 @@ pub fn parse_agy_plan_json(
         }
         let (label_raw, explicit_status, explicit_owner) = if let Some(s) = task_val.as_str() {
             (s.trim(), None, None)
-        } else if let Some(obj) = task_val.as_object() {
-            let lbl = obj
-                .get("title")
-                .or_else(|| obj.get("label"))
-                .or_else(|| obj.get("description"))
-                .or_else(|| obj.get("goal"))
-                .and_then(Value::as_str)
-                .map(str::trim)
+        } else if task_val.is_object() {
+            let lbl = opt_trimmed_str(task_val, &["title", "label", "description", "goal"])
                 .unwrap_or(task_key.as_str());
-            let st = obj
-                .get("status")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let ow = obj
-                .get("owner")
-                .or_else(|| obj.get("assignee"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
+            let st = opt_trimmed_str(task_val, &["status"]).map(str::to_owned);
+            let ow = opt_trimmed_str(task_val, &["owner", "assignee"]).map(str::to_owned);
             (lbl, st, ow)
         } else {
             (task_key.as_str(), None, None)
@@ -811,38 +767,16 @@ pub fn parse_agy_plan_json(
         && let Some(arr) = val.get("steps").and_then(Value::as_array)
     {
         for item in arr.iter().take(MAX_AGY_PLAN_STEPS) {
-            let Some(label_raw) = item
-                .get("label")
-                .or_else(|| item.get("title"))
-                .or_else(|| item.get("content"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
+            let Some(label_raw) = opt_trimmed_str(item, &["label", "title", "content"]) else {
                 continue;
             };
             steps.push(SwarmPlanStep {
-                id: item
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
+                id: opt_trimmed_str(item, &["id"]).map(str::to_owned),
                 label: truncate_bounded_chars(label_raw, MAX_SWARM_TITLE_CHARS),
-                status: item
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                status: opt_trimmed_str(item, &["status"])
                     .unwrap_or("pending")
                     .to_owned(),
-                owner: item
-                    .get("owner")
-                    .or_else(|| item.get("assignee"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
+                owner: opt_trimmed_str(item, &["owner", "assignee"]).map(str::to_owned),
             });
         }
     }
@@ -1074,19 +1008,10 @@ pub fn parse_agy_transcript_jsonl(
             .map(|idx| idx.saturating_add(1))
             .unwrap_or(fallback_seq);
 
-        let kind = val
-            .get("type")
-            .or_else(|| val.get("kind"))
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
+        let kind = opt_trimmed_str(&val, &["type", "kind"])
+            .map(str::to_ascii_lowercase)
             .unwrap_or_else(|| "step".to_owned());
-        let role = val
-            .get("source")
-            .or_else(|| val.get("role"))
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty());
+        let role = opt_trimmed_str(&val, &["source", "role"]).map(str::to_ascii_lowercase);
         let status = map_transcript_status(val.get("status").and_then(Value::as_str));
 
         let tool_names: Vec<String> = val
@@ -1113,32 +1038,18 @@ pub fn parse_agy_transcript_jsonl(
                 MAX_TRANSCRIPT_DETAIL_CHARS,
             ))
         } else {
-            val.get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            opt_trimmed_str(&val, &["name"])
                 .map(|s| truncate_bounded_chars(s, MAX_TRANSCRIPT_DETAIL_CHARS))
         };
 
-        let raw_text = val
-            .get("content")
-            .or_else(|| val.get("text"))
-            .or_else(|| val.get("thinking"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let raw_text = opt_trimmed_str(&val, &["content", "text", "thinking"]);
         let text = raw_text.map(|t| {
             let redacted = redact_transcript_text(t);
             truncate_bounded_chars(&redacted, MAX_TRANSCRIPT_TEXT_CHARS)
         });
 
         let mut detail_parts: Vec<String> = Vec::new();
-        if let Some(model) = val
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(model) = opt_trimmed_str(&val, &["model"]) {
             detail_parts.push(model.to_owned());
         }
         if let Some(code) = val.get("exit_code").and_then(Value::as_i64) {

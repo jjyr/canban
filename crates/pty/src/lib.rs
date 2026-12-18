@@ -271,87 +271,46 @@ impl Client {
         env: BTreeMap<String, String>,
         labels: BTreeMap<String, String>,
     ) -> Result<Value> {
-        self.launch_with_policy(argv, cwd, env, labels, LocalEnvPolicy::MinimalPathOnly)
-    }
-
-    pub fn launch_with_policy(
-        &self,
-        argv: Vec<String>,
-        cwd: &str,
-        env: BTreeMap<String, String>,
-        labels: BTreeMap<String, String>,
-        env_policy: LocalEnvPolicy,
-    ) -> Result<Value> {
-        self.launch_with_policy_and_unset(argv, cwd, env, labels, env_policy, &BTreeSet::new())
-    }
-
-    pub fn launch_with_policy_and_unset(
-        &self,
-        argv: Vec<String>,
-        cwd: &str,
-        env: BTreeMap<String, String>,
-        labels: BTreeMap<String, String>,
-        env_policy: LocalEnvPolicy,
-        unset_keys: &BTreeSet<String>,
-    ) -> Result<Value> {
-        self.launch_with_policy_unset_and_size(argv, cwd, env, labels, env_policy, unset_keys, None)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn launch_with_policy_unset_and_size(
-        &self,
-        argv: Vec<String>,
-        cwd: &str,
-        env: BTreeMap<String, String>,
-        labels: BTreeMap<String, String>,
-        env_policy: LocalEnvPolicy,
-        unset_keys: &BTreeSet<String>,
-        size: Option<TerminalSize>,
-    ) -> Result<Value> {
-        self.launch_with_policy_unset_size_and_runner(
+        let unset_keys = BTreeSet::new();
+        self.launch_with_options(LaunchOptions {
             argv,
             cwd,
             env,
             labels,
-            env_policy,
-            unset_keys,
-            size,
-            self.runner.as_ref(),
-        )
+            env_policy: LocalEnvPolicy::MinimalPathOnly,
+            unset_keys: &unset_keys,
+            size: None,
+            runner: None,
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn launch_with_policy_unset_size_and_runner(
-        &self,
-        argv: Vec<String>,
-        cwd: &str,
-        mut env: BTreeMap<String, String>,
-        labels: BTreeMap<String, String>,
-        env_policy: LocalEnvPolicy,
-        unset_keys: &BTreeSet<String>,
-        size: Option<TerminalSize>,
-        runner: &dyn canban_exec::CommandRunner,
-    ) -> Result<Value> {
-        ensure!(!argv.is_empty(), "Agent profile has no launch command");
-        merge_default_terminal_env(&mut env, &self.config.hc_env);
-        merge_local_env_with_policy_with_runner(&mut env, &self.config.hc_env, env_policy, runner);
-        for k in unset_keys {
-            env.remove(k);
+    pub fn launch_with_options(&self, mut opts: LaunchOptions<'_>) -> Result<Value> {
+        ensure!(!opts.argv.is_empty(), "Agent profile has no launch command");
+        let runner = opts.runner.unwrap_or(self.runner.as_ref());
+        merge_default_terminal_env(&mut opts.env, &self.config.hc_env);
+        merge_local_env_with_policy_with_runner(
+            &mut opts.env,
+            &self.config.hc_env,
+            opts.env_policy,
+            runner,
+        );
+        for k in opts.unset_keys {
+            opts.env.remove(k);
         }
         let mut p = json!({
-            "argv": argv,
-            "cwd": cwd,
-            "env": env,
-            "labels": labels,
+            "argv": opts.argv,
+            "cwd": opts.cwd,
+            "env": opts.env,
+            "labels": opts.labels,
             "no_parent": true,
             "no_notify": true,
             "outlive_parent": true,
             "wait": false,
         });
-        if !unset_keys.is_empty() {
-            p["unset_env"] = json!(unset_keys.iter().collect::<Vec<_>>());
+        if !opts.unset_keys.is_empty() {
+            p["unset_env"] = json!(opts.unset_keys.iter().collect::<Vec<_>>());
         }
-        if let Some(sz) = size {
+        if let Some(sz) = opts.size {
             p["size"] = json!({ "cols": sz.cols, "rows": sz.rows });
         }
         self.call("terminal.run", p)
@@ -372,6 +331,18 @@ impl Client {
     pub fn read_screen(&self, terminal: &str) -> Result<Value> {
         self.call("terminal.read", json!({"terminal": terminal, "lines": 0}))
     }
+}
+
+/// Options for launching a managed PTY terminal via [`Client::launch_with_options`].
+pub struct LaunchOptions<'a> {
+    pub argv: Vec<String>,
+    pub cwd: &'a str,
+    pub env: BTreeMap<String, String>,
+    pub labels: BTreeMap<String, String>,
+    pub env_policy: LocalEnvPolicy,
+    pub unset_keys: &'a BTreeSet<String>,
+    pub size: Option<TerminalSize>,
+    pub runner: Option<&'a dyn canban_exec::CommandRunner>,
 }
 
 pub mod activity;

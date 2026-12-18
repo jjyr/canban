@@ -480,17 +480,18 @@ impl AppServer {
             req.source_trust,
         );
         let launch_size = self.resolve_launch_terminal_size(req.size);
-        let receipt = self
-            .herdr_client_with_config(cfg)
-            .launch_with_policy_unset_and_size(
-                spec.argv,
-                &spec.cwd,
-                spec.env,
-                req.labels,
-                env_policy,
-                &resolved.unset_keys,
-                Some(launch_size),
-            )?;
+        let receipt =
+            self.herdr_client_with_config(cfg)
+                .launch_with_options(canban_pty::LaunchOptions {
+                    argv: spec.argv,
+                    cwd: &spec.cwd,
+                    env: spec.env,
+                    labels: req.labels,
+                    env_policy,
+                    unset_keys: &resolved.unset_keys,
+                    size: Some(launch_size),
+                    runner: None,
+                })?;
         if let Err(err) = self.check_failpoint(canban_types::FP_HERDR_AFTER_TERMINAL_RUN_BEFORE_DB)
         {
             return Err(crate::LaunchReceiptUncertain(err).into());

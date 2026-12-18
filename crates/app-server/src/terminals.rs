@@ -1059,15 +1059,17 @@ impl AppServer {
                     env,
                     cwd: cwd.clone(),
                 })?;
-                let receipt = client.launch_with_policy_unset_and_size(
-                    spec.argv,
-                    &spec.cwd,
-                    spec.env,
+                let unset_keys = std::collections::BTreeSet::new();
+                let receipt = client.launch_with_options(canban_pty::LaunchOptions {
+                    argv: spec.argv,
+                    cwd: &spec.cwd,
+                    env: spec.env,
                     labels,
-                    canban_exec::shell_env::LocalEnvPolicy::MinimalPathOnly,
-                    &std::collections::BTreeSet::new(),
-                    Some(self.resolve_launch_terminal_size(explicit_size)),
-                )?;
+                    env_policy: canban_exec::shell_env::LocalEnvPolicy::MinimalPathOnly,
+                    unset_keys: &unset_keys,
+                    size: Some(self.resolve_launch_terminal_size(explicit_size)),
+                    runner: None,
+                })?;
                 self.check_failpoint(canban_types::FP_HERDR_AFTER_TERMINAL_RUN_BEFORE_DB)?;
                 receipt
             } else {
