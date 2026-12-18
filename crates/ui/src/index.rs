@@ -1,8 +1,8 @@
 //! Shared derived `Snapshot` indexes so Board tiles, Card timelines, and Markdown readers
 //! borrow pre-indexed `O(log N)` maps instead of cloning or scanning the full `Snapshot`.
 use canban_types::{
-    Artifact, Card, CardEventSummary, GitHubIssueSnapshot, HerdrStatus, Project, ReviewDraft,
-    Snapshot, TerminalEntry, WorkflowRevision, WorkflowStep, normalize_tag,
+    AcpSessionState, Artifact, Card, CardEventSummary, GitHubIssueSnapshot, HerdrStatus, Project,
+    ReviewDraft, Snapshot, TerminalEntry, WorkflowRevision, WorkflowStep, normalize_tag,
 };
 use canban_ui_kit::{Icon, Tone};
 use std::{
@@ -25,6 +25,29 @@ pub struct RunningAgentBadge {
     pub started_at: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CardWorkflowFlags {
+    pub failed: bool,
+    pub running_script: bool,
+    pub waiting_delivery: bool,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MergeBatchDigest {
+    Queued,
+    Testing,
+    Running(String),
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MergeQueueDigest {
+    MergingHead,
+    PausedHead,
+    Queued(usize),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CardStatusDigest {
     pub is_merging: bool,
@@ -32,6 +55,11 @@ pub struct CardStatusDigest {
     pub specs_normal: Vec<(String, Tone, bool)>,
     pub specs_ui_merging: Vec<(String, Tone, bool)>,
     pub running: Vec<RunningAgentBadge>,
+    pub task_bot_state: Option<AcpSessionState>,
+    pub failed_agent_profile: Option<String>,
+    pub wf: CardWorkflowFlags,
+    pub merge_batch: Option<MergeBatchDigest>,
+    pub merge_queue: Option<MergeQueueDigest>,
 }
 
 #[derive(Debug, Default)]
@@ -260,8 +288,30 @@ fn running_agents_indexed(card_terminals: &[&TerminalEntry]) -> Vec<RunningAgent
         .collect()
 }
 
+fn failed_agent_profile_indexed(
+    card_terminals: &[&TerminalEntry],
+    card_stage: &str,
+) -> Option<String> {
+    let mut latest_agents: BTreeMap<&str, &canban_types::AgentRun> = BTreeMap::new();
+    for attempt in card_terminals
+        .iter()
+        .filter_map(|t| t.agent.as_ref())
+        .filter(|a| a.stage == card_stage)
+    {
+        let prev = latest_agents.get(attempt.profile.id.as_str());
+        if prev.is_none_or(|a| a.updated_at <= attempt.updated_at) {
+            latest_agents.insert(attempt.profile.id.as_str(), attempt);
+        }
+    }
+    latest_agents
+        .values()
+        .find(|a| a.state == "failed")
+        .map(|a| a.profile.id.clone())
+}
+
 /// Separate per-card runtime/workflow status projection (merging, workflow queue specs,
-/// and active agent badges without volatile `observed_at` timestamps).
+/// task-bot / workflow / merge-batch status, and active agent badges without volatile
+/// `observed_at` timestamps).
 pub fn build_card_status(snapshot: &Snapshot) -> BTreeMap<String, CardStatusDigest> {
     let mut terminals_by_card: BTreeMap<String, Vec<&TerminalEntry>> = BTreeMap::new();
     for t in &snapshot.terminals {
@@ -270,6 +320,50 @@ pub fn build_card_status(snapshot: &Snapshot) -> BTreeMap<String, CardStatusDige
                 .entry(agent.card_id.clone())
                 .or_default()
                 .push(t);
+        }
+    }
+
+    let mut card_thread_id: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut thread_acp_fallback: BTreeMap<&str, AcpSessionState> = BTreeMap::new();
+    for t in &snapshot.chat_threads {
+        if let Some(st) = t.active_acp_state.filter(|st| st.is_active()) {
+            thread_acp_fallback.entry(t.id.as_str()).or_insert(st);
+        }
+        if let Some(cid) = t.id.strip_prefix("thread:card:") {
+            card_thread_id.entry(cid).or_insert(t.id.as_str());
+        }
+        if t.owner.owner_kind() == "card" {
+            card_thread_id
+                .entry(t.owner.owner_id())
+                .or_insert(t.id.as_str());
+        }
+    }
+    let mut active_session_by_thread: BTreeMap<&str, AcpSessionState> = BTreeMap::new();
+    for a in &snapshot.acp_sessions {
+        if a.state.is_active() {
+            active_session_by_thread
+                .entry(a.thread_id.as_str())
+                .or_insert(a.state);
+        }
+    }
+
+    let mut wf_by_card: BTreeMap<&str, CardWorkflowFlags> = BTreeMap::new();
+    for r in &snapshot.workflow_runs {
+        let Some(cid) = r.card_id.as_deref() else {
+            continue;
+        };
+        let entry = wf_by_card.entry(cid).or_default();
+        if r.state == "failed" {
+            entry.failed = true;
+        }
+        if r.state == "waiting_delivery" && r.queue_pause_reason().is_none() {
+            entry.waiting_delivery = true;
+        }
+        if r.active() {
+            entry.active = true;
+            if r.state == "waiting_script" {
+                entry.running_script = true;
+            }
         }
     }
 
@@ -306,12 +400,43 @@ pub fn build_card_status(snapshot: &Snapshot) -> BTreeMap<String, CardStatusDige
         } else {
             crate::components::activity::card_status_specs_indexed(snapshot, c, true, queue)
         };
-        let running = running_agents_indexed(
-            terminals_by_card
-                .get(&c.id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]),
-        );
+        let card_terminals = terminals_by_card
+            .get(&c.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let running = running_agents_indexed(card_terminals);
+        let failed_agent_profile = failed_agent_profile_indexed(card_terminals, &c.stage);
+        let task_bot_state = if let Some(&ctid) = card_thread_id.get(c.id.as_str()) {
+            active_session_by_thread
+                .get(ctid)
+                .or_else(|| thread_acp_fallback.get(ctid))
+                .copied()
+        } else {
+            let expected = canban_types::resource_thread_id("card", &c.id);
+            active_session_by_thread.get(expected.as_str()).copied()
+        };
+        let wf = wf_by_card.get(c.id.as_str()).copied().unwrap_or_default();
+        let merge_batch = snapshot
+            .active_merge_batch_for_card(&c.id)
+            .map(|(batch, _, _)| match batch.state.as_str() {
+                "queued" => MergeBatchDigest::Queued,
+                "testing" => MergeBatchDigest::Testing,
+                "running" => MergeBatchDigest::Running(batch.profile_id.clone()),
+                _ => MergeBatchDigest::Other,
+            });
+        let merge_queue = queue.and_then(|(pos, _, head)| {
+            if pos == 1 && head.state == "waiting_delivery" {
+                if head.queue_pause_reason().is_none() {
+                    Some(MergeQueueDigest::MergingHead)
+                } else {
+                    Some(MergeQueueDigest::PausedHead)
+                }
+            } else if pos > 1 {
+                Some(MergeQueueDigest::Queued(pos))
+            } else {
+                None
+            }
+        });
         card_status.insert(
             c.id.clone(),
             CardStatusDigest {
@@ -320,6 +445,11 @@ pub fn build_card_status(snapshot: &Snapshot) -> BTreeMap<String, CardStatusDige
                 specs_normal,
                 specs_ui_merging,
                 running,
+                task_bot_state,
+                failed_agent_profile,
+                wf,
+                merge_batch,
+                merge_queue,
             },
         );
     }

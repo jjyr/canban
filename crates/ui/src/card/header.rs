@@ -460,14 +460,14 @@ enum CompactPrimaryCta {
     Resolve,
 }
 
-pub fn render_compact(
-    ui: Ui,
-    draft: Signal<Draft>,
-    reading: Reading,
-    on_back: Option<std::rc::Rc<dyn Fn()>>,
-    on_expand: std::rc::Rc<dyn Fn()>,
-) -> impl IntoElement {
-    let stage_picker_model = computed(move || {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderDensity {
+    Full,
+    Compact,
+}
+
+fn card_stage_picker_model(ui: Ui) -> Memo<Option<StagePickerModel>> {
+    computed(move || {
         let c = ui.current_card()?;
         let project_stages = ui.index.with(|idx| {
             idx.projects
@@ -492,13 +492,94 @@ pub fn render_compact(
             stage_name,
             stages,
         })
-    });
+    })
+}
+
+fn render_stage_picker(
+    ui: Ui,
+    stage_picker_model: Memo<Option<StagePickerModel>>,
+    density: HeaderDensity,
+) -> impl IntoElement {
+    dynamic(move || {
+        let m = stage_picker_model.get()?;
+        let stage_anchor = element_ref();
+        let stage_a11y = m.stage_name.clone();
+        let stages_for_menu = m.stages;
+        let card_id = m.card_id;
+        let current_stage = m.stage_id;
+        let active = m.active;
+        let disabled = !active || stages_for_menu.is_empty();
+        let label_text = format!("{} ▾", m.stage_name);
+        let btn = match density {
+            HeaderDensity::Compact => canban_ui_kit::press_target()
+                .h(px(22.))
+                .px_1p5()
+                .rounded(px(4.))
+                .flex_shrink_0()
+                .child(muted(label_text).text_size(px(11.5))),
+            HeaderDensity::Full => canban_ui_kit::press_target()
+                .h(px(24.))
+                .px_2()
+                .rounded(px(5.))
+                .child(muted(label_text)),
+        };
+        Some(
+            btn.element_ref(&stage_anchor)
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .bg(INSET)
+                .hover(|st| st.bg(CARD_HOVER))
+                .focus(|st| st.border_1().border_color(ACCENT))
+                .disabled(disabled)
+                .accessibility_label(move || Some(format!("Change stage · {stage_a11y}").into()))
+                .on_press(move |_: &()| {
+                    use nsh_core::element::desktop::popup_menu_at;
+                    let stages = stages_for_menu.clone();
+                    let cid_menu = card_id.clone();
+                    let cur_stage = current_stage.clone();
+                    ui.spawn(async move {
+                        let Some(bounds) = stage_anchor.measure().await else {
+                            return;
+                        };
+                        let items = stages
+                            .into_iter()
+                            .map(|(st_id, st_name)| {
+                                let cid = cid_menu.clone();
+                                let target = st_id.clone();
+                                let prefix = if st_id == cur_stage { "✓ " } else { "" };
+                                MenuItem::new(format!("{prefix}{st_name}"))
+                                    .disabled(st_id == cur_stage || !active)
+                                    .on_select(move || {
+                                        crate::presenter::move_card(ui, &cid, &target)
+                                    })
+                            })
+                            .collect::<Vec<_>>();
+                        popup_menu_at(
+                            items,
+                            point(bounds.page.x, bounds.page.y + bounds.frame.size.height),
+                        )
+                        .await;
+                    });
+                }),
+        )
+    })
+}
+
+pub fn render_compact(
+    ui: Ui,
+    draft: Signal<Draft>,
+    reading: Reading,
+    on_back: Option<std::rc::Rc<dyn Fn()>>,
+    on_expand: std::rc::Rc<dyn Fn()>,
+) -> impl IntoElement {
+    let stage_picker_model = card_stage_picker_model(ui);
     let card_meta = computed(move || ui.current_card().map(|c| (c.number, c.title)));
     let status_icon_model = computed(move || {
         let c = ui.current_card()?;
         let ui_merging = ui.merging_cards.with(|ids| ids.contains(&c.id));
-        ui.snapshot
-            .with(|s| crate::files::sidebar::task_status_icon(s, &c, ui_merging))
+        ui.card_status
+            .with(|cs| crate::files::sidebar::task_status_icon(&c, cs.get(&c.id), ui_merging))
     });
     let attention_strip_model = computed(move || -> Option<CompactAttentionStrip> {
         let c = ui.current_card()?;
@@ -674,73 +755,11 @@ pub fn render_compact(
                                 .get()
                                 .map(crate::files::sidebar::render_task_status_icon)
                         }))
-                        .child(dynamic(move || {
-                            let m = stage_picker_model.get()?;
-                            let stage_anchor = element_ref();
-                            let stage_a11y = m.stage_name.clone();
-                            let stages_for_menu = m.stages;
-                            let card_id = m.card_id;
-                            let current_stage = m.stage_id;
-                            let active = m.active;
-                            let disabled = !active || stages_for_menu.is_empty();
-                            Some(
-                                canban_ui_kit::press_target()
-                                    .element_ref(&stage_anchor)
-                                    .h(px(22.))
-                                    .px_1p5()
-                                    .rounded(px(4.))
-                                    .flex_shrink_0()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1()
-                                    .bg(INSET)
-                                    .hover(|st| st.bg(CARD_HOVER))
-                                    .focus(|st| st.border_1().border_color(ACCENT))
-                                    .disabled(disabled)
-                                    .accessibility_label(move || {
-                                        Some(format!("Change stage · {stage_a11y}").into())
-                                    })
-                                    .child(muted(format!("{} ▾", m.stage_name)).text_size(px(11.5)))
-                                    .on_press(move |_: &()| {
-                                        use nsh_core::element::desktop::popup_menu_at;
-                                        let stages = stages_for_menu.clone();
-                                        let cid_menu = card_id.clone();
-                                        let cur_stage = current_stage.clone();
-                                        ui.spawn(async move {
-                                            let Some(bounds) = stage_anchor.measure().await else {
-                                                return;
-                                            };
-                                            let items = stages
-                                                .into_iter()
-                                                .map(|(st_id, st_name)| {
-                                                    let cid = cid_menu.clone();
-                                                    let target = st_id.clone();
-                                                    let prefix = if st_id == cur_stage {
-                                                        "✓ "
-                                                    } else {
-                                                        ""
-                                                    };
-                                                    MenuItem::new(format!("{prefix}{st_name}"))
-                                                        .disabled(st_id == cur_stage || !active)
-                                                        .on_select(move || {
-                                                            crate::presenter::move_card(
-                                                                ui, &cid, &target,
-                                                            )
-                                                        })
-                                                })
-                                                .collect::<Vec<_>>();
-                                            popup_menu_at(
-                                                items,
-                                                point(
-                                                    bounds.page.x,
-                                                    bounds.page.y + bounds.frame.size.height,
-                                                ),
-                                            )
-                                            .await;
-                                        });
-                                    }),
-                            )
-                        }))
+                        .child(render_stage_picker(
+                            ui,
+                            stage_picker_model,
+                            HeaderDensity::Compact,
+                        ))
                         .child(crate::components::assignee_picker::card_header_assignee_picker(ui)),
                 )
                 .child(
@@ -1083,32 +1102,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
         snapshot_merging || ui_merging
     });
 
-    let stage_picker_model = computed(move || {
-        let c = ui.current_card()?;
-        let project_stages = ui.index.with(|idx| {
-            idx.projects
-                .get(&c.project_id)
-                .map(|p| p.workflow.stages.clone())
-                .unwrap_or_default()
-        });
-        let stage_name = project_stages
-            .iter()
-            .find(|t| t.id == c.stage)
-            .map(|t| t.name.clone())
-            .unwrap_or_else(|| c.stage.clone());
-        let stages = project_stages
-            .into_iter()
-            .map(|st| (st.id, st.name))
-            .collect();
-        let active = c.active();
-        Some(StagePickerModel {
-            card_id: c.id,
-            active,
-            stage_id: c.stage,
-            stage_name,
-            stages,
-        })
-    });
+    let stage_picker_model = card_stage_picker_model(ui);
 
     let resolved_or_merging = computed(move || {
         let c = ui.current_card()?;
@@ -1459,69 +1453,11 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                     .items_center()
                     .gap_2()
                     .min_w(px(0.))
-                    .child(dynamic(move || {
-                        let m = stage_picker_model.get()?;
-                        let stage_anchor = element_ref();
-                        let stage_a11y = m.stage_name.clone();
-                        let stages_for_menu = m.stages;
-                        let card_id = m.card_id;
-                        let current_stage = m.stage_id;
-                        let active = m.active;
-                        let disabled = !active || stages_for_menu.is_empty();
-                        Some(
-                            canban_ui_kit::press_target()
-                                .element_ref(&stage_anchor)
-                                .h(px(24.))
-                                .px_2()
-                                .rounded(px(5.))
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .bg(INSET)
-                                .hover(|st| st.bg(CARD_HOVER))
-                                .focus(|st| st.border_1().border_color(ACCENT))
-                                .disabled(disabled)
-                                .accessibility_label(move || {
-                                    Some(format!("Change stage · {stage_a11y}").into())
-                                })
-                                .child(muted(format!("{} ▾", m.stage_name)))
-                                .on_press(move |_: &()| {
-                                    use nsh_core::element::desktop::popup_menu_at;
-                                    let stages = stages_for_menu.clone();
-                                    let cid_menu = card_id.clone();
-                                    let cur_stage = current_stage.clone();
-                                    ui.spawn(async move {
-                                        let Some(bounds) = stage_anchor.measure().await else {
-                                            return;
-                                        };
-                                        let items = stages
-                                            .into_iter()
-                                            .map(|(st_id, st_name)| {
-                                                let cid = cid_menu.clone();
-                                                let target = st_id.clone();
-                                                let prefix =
-                                                    if st_id == cur_stage { "✓ " } else { "" };
-                                                MenuItem::new(format!("{prefix}{st_name}"))
-                                                    .disabled(st_id == cur_stage || !active)
-                                                    .on_select(move || {
-                                                        crate::presenter::move_card(
-                                                            ui, &cid, &target,
-                                                        )
-                                                    })
-                                            })
-                                            .collect::<Vec<_>>();
-                                        popup_menu_at(
-                                            items,
-                                            point(
-                                                bounds.page.x,
-                                                bounds.page.y + bounds.frame.size.height,
-                                            ),
-                                        )
-                                        .await;
-                                    });
-                                }),
-                        )
-                    }))
+                    .child(render_stage_picker(
+                        ui,
+                        stage_picker_model,
+                        HeaderDensity::Full,
+                    ))
                     .child(crate::components::assignee_picker::card_header_assignee_picker(ui))
                     .child(dynamic(move || match resolved_or_merging.get()? {
                         ResolvedOrMergingModel::Resolved(tip) => {

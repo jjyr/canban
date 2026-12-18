@@ -6,7 +6,13 @@ use nsh_core::element::desktop::{MenuItem, popup_menu, popup_menu_at};
 use nsh_core::prelude::*;
 use serde_json::{Value, json};
 
-pub fn render_refresh(ui: Ui) -> impl IntoElement {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LayoutDensity {
+    Full,
+    Compact,
+}
+
+fn render_refresh_with_density(ui: Ui, density: LayoutDensity) -> impl IntoElement {
     let busy = computed(move || {
         let st = ui.review_state;
         st.refs_loading.get()
@@ -15,20 +21,171 @@ pub fn render_refresh(ui: Ui) -> impl IntoElement {
             || git_ops::sync_pending(ui)
     });
     dynamic(move || {
-        let busy = busy.get();
-        canban_ui_kit::chrome::sync_action(
-            Icon::Refresh,
-            if busy {
-                "Synchronizing Git…"
-            } else {
-                "Refresh Git refs, log & diff"
-            }
-            .into(),
-            busy,
-            busy,
-            move |_| super::refresh(ui),
-        )
+        let is_busy = busy.get();
+        let tip = if is_busy {
+            "Synchronizing Git…"
+        } else {
+            "Refresh Git refs, log & diff"
+        };
+        match density {
+            LayoutDensity::Full => canban_ui_kit::chrome::sync_action(
+                Icon::Refresh,
+                tip.into(),
+                is_busy,
+                is_busy,
+                move |_| super::refresh(ui),
+            )
+            .into_element(),
+            LayoutDensity::Compact => compact_icon_action_button(
+                Icon::Refresh,
+                if is_busy { ACCENT } else { MUTED },
+                tip,
+                is_busy,
+                move || super::refresh(ui),
+            )
+            .into_element(),
+        }
     })
+}
+
+pub fn render_refresh(ui: Ui) -> impl IntoElement {
+    render_refresh_with_density(ui, LayoutDensity::Full)
+}
+
+fn compact_icon_action_button(
+    ic: Icon,
+    color: ThemeColor,
+    tip: &'static str,
+    disabled: bool,
+    on_press: impl Fn() + 'static,
+) -> View {
+    view()
+        .flex_shrink_0()
+        .tooltip(hint_tooltip(tip).placement(Placement::Bottom))
+        .child(
+            canban_ui_kit::press_target()
+                .w(px(22.))
+                .h(px(22.))
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .bg(CLEAR)
+                .hover(|s| s.bg(INSET))
+                .focus(|s| s.border_1().border_color(ACCENT))
+                .disabled(disabled)
+                .accessibility_label(tip)
+                .on_press(move |_: &()| on_press())
+                .child(icon_tinted(ic, color).w(px(12.5)).h(px(12.5))),
+        )
+}
+
+fn compact_toggle_pill(
+    active: Memo<bool>,
+    a11y_label: impl Into<SharedString>,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
+    canban_ui_kit::press_target()
+        .h(px(22.))
+        .px_1p5()
+        .flex_row()
+        .items_center()
+        .rounded(px(4.))
+        .bg(move || if active.get() { SELECTED } else { CLEAR })
+        .hover(|s| s.bg(INSET))
+        .focus(|s| s.border_1().border_color(ACCENT))
+        .accessibility_label(a11y_label.into())
+        .on_press(move |_: &()| on_press())
+}
+
+fn compact_toggle_label(text_val: impl Into<SharedString>, active: Memo<bool>) -> Text {
+    label(text_val.into())
+        .text_size(px(11.))
+        .style_with(move |s| {
+            s.font_weight(if active.get() {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .text_color(if active.get() { TEXT } else { MUTED })
+        })
+}
+
+fn render_compare_controls_row(ui: Ui, density: LayoutDensity) -> impl IntoElement {
+    let st = ui.review_state;
+    when(
+        move || st.compare_open.get() && st.mode.get() != "github_pr",
+        move || {
+            let swap_btn = compact_action("⇄", Variant::Quiet, move |_| {
+                let base = st.base_ref.get_untracked();
+                let compare = st.compare_ref.get_untracked();
+                if !matches!(
+                    compare.as_str(),
+                    "UNCOMMITTED" | "WORKDIR" | "STAGED" | "UNSTAGED"
+                ) {
+                    select_git_pair(ui, compare, base);
+                }
+            })
+            .accessibility_label(|| Some("Swap base and compare refs".into()))
+            .disabled(move || {
+                matches!(
+                    st.compare_ref.get().as_str(),
+                    "UNCOMMITTED" | "WORKDIR" | "STAGED" | "UNSTAGED"
+                )
+            });
+
+            let dots_btn = compact_action(
+                move || if st.three_dot.get() { "A...B" } else { "A..B" },
+                Variant::Quiet,
+                move |_| {
+                    st.three_dot.update(|v| *v = !*v);
+                    refresh_active_diff(ui, false);
+                },
+            )
+            .disabled(move || {
+                matches!(
+                    st.compare_ref.get().as_str(),
+                    "UNCOMMITTED" | "STAGED" | "UNSTAGED"
+                )
+            });
+
+            match density {
+                LayoutDensity::Compact => view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .px_2()
+                    .py_1p5()
+                    .border_t_1()
+                    .border_color(BORDER)
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .child(render_ref_picker(ui, true))
+                    .child(swap_btn)
+                    .child(render_ref_picker(ui, false))
+                    .child(dots_btn),
+                LayoutDensity::Full => view()
+                    .px_3()
+                    .py_2()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(muted("Base"))
+                    .child(render_ref_picker(ui, true))
+                    .child(muted("→ Compare"))
+                    .child(render_ref_picker(ui, false))
+                    .child(swap_btn)
+                    .child(dots_btn)
+                    .child(chrome_button(
+                        Icon::Close,
+                        "Close Git comparison controls",
+                        move |_| st.compare_open.set(false),
+                    )),
+            }
+        },
+    )
 }
 
 const COMMITS_AUTO_LOAD_THRESHOLD: f32 = 160.;
@@ -44,19 +201,21 @@ pub fn render_left_sidebar(ui: Ui) -> impl IntoElement {
         .child(render_commits(ui))
 }
 
+fn default_branch_from_refs(r: &Value) -> String {
+    r["current_branch"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| r["default_branch"].as_str())
+        .unwrap_or("HEAD")
+        .to_owned()
+}
+
 fn log_branch(st: State) -> String {
     let branch = st.log_branch.get();
     if !branch.is_empty() {
         return branch;
     }
-    st.refs_data.with(|r| {
-        r["current_branch"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .or_else(|| r["default_branch"].as_str())
-            .unwrap_or("HEAD")
-            .to_owned()
-    })
+    st.refs_data.with(default_branch_from_refs)
 }
 
 fn log_branch_untracked(st: State) -> String {
@@ -64,14 +223,7 @@ fn log_branch_untracked(st: State) -> String {
     if !branch.is_empty() {
         return branch;
     }
-    st.refs_data.with_untracked(|r| {
-        r["current_branch"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .or_else(|| r["default_branch"].as_str())
-            .unwrap_or("HEAD")
-            .to_owned()
-    })
+    st.refs_data.with_untracked(default_branch_from_refs)
 }
 
 fn maybe_auto_load_more_commits(ui: Ui, e: &ScrollEvent) {
@@ -893,46 +1045,6 @@ pub(crate) fn compact_branch_base(ui: Ui) -> Option<(String, bool)> {
     }
 }
 
-fn render_compact_refresh(ui: Ui) -> impl IntoElement {
-    let busy = computed(move || {
-        let st = ui.review_state;
-        st.refs_loading.get()
-            || st.log_loading.get()
-            || st.compare_loading.get()
-            || git_ops::sync_pending(ui)
-    });
-    dynamic(move || {
-        let is_busy = busy.get();
-        let tip = if is_busy {
-            "Synchronizing Git…"
-        } else {
-            "Refresh Git refs, log & diff"
-        };
-        view()
-            .flex_shrink_0()
-            .tooltip(hint_tooltip(tip).placement(Placement::Bottom))
-            .child(
-                canban_ui_kit::press_target()
-                    .w(px(22.))
-                    .h(px(22.))
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(4.))
-                    .bg(CLEAR)
-                    .hover(|s| s.bg(INSET))
-                    .focus(|s| s.border_1().border_color(ACCENT))
-                    .disabled(is_busy)
-                    .accessibility_label(tip)
-                    .on_press(move |_: &()| super::refresh(ui))
-                    .child(
-                        icon_tinted(Icon::Refresh, if is_busy { ACCENT } else { MUTED })
-                            .w(px(12.5))
-                            .h(px(12.5)),
-                    ),
-            )
-    })
-}
-
 pub fn render_compact_top_bar(ui: Ui) -> impl IntoElement {
     let st = ui.review_state;
     let file_count = computed(move || {
@@ -964,36 +1076,14 @@ pub fn render_compact_top_bar(ui: Ui) -> impl IntoElement {
             && matches!(st.base_ref.get().as_str(), "" | "HEAD")
     });
 
-    let working_btn = canban_ui_kit::press_target()
-        .h(px(22.))
-        .px_1p5()
-        .flex_shrink_0()
-        .items_center()
-        .justify_center()
-        .rounded(px(4.))
-        .bg(move || {
-            if working_active.get() {
-                SELECTED
-            } else {
-                CLEAR
-            }
-        })
-        .hover(|s| s.bg(INSET))
-        .focus(|s| s.border_1().border_color(ACCENT))
-        .accessibility_label("Working tree diff")
-        .on_press(move |_: &()| {
-            st.compare_open.set(false);
-            st.three_dot.set(false);
-            select_git_pair(ui, "HEAD", "UNCOMMITTED");
-        })
-        .child(label("Working").text_size(px(11.)).style_with(move |s| {
-            s.font_weight(if working_active.get() {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::MEDIUM
-            })
-            .text_color(if working_active.get() { TEXT } else { MUTED })
-        }));
+    let working_btn = compact_toggle_pill(working_active, "Working tree diff", move || {
+        st.compare_open.set(false);
+        st.three_dot.set(false);
+        select_git_pair(ui, "HEAD", "UNCOMMITTED");
+    })
+    .flex_shrink_0()
+    .justify_center()
+    .child(compact_toggle_label("Working", working_active));
 
     let branch_btn = dynamic(move || {
         if st.mode.get() == "github_pr" {
@@ -1016,48 +1106,33 @@ pub fn render_compact_top_bar(ui: Ui) -> impl IntoElement {
             .flex_shrink(1.)
             .tooltip(hint_tooltip(tip).placement(Placement::Bottom))
             .child(
-                canban_ui_kit::press_target()
-                    .h(px(22.))
-                    .px_1p5()
-                    .max_w(px(92.))
-                    .overflow_hidden()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .rounded(px(4.))
-                    .bg(move || if is_active.get() { SELECTED } else { CLEAR })
-                    .hover(|s| s.bg(INSET))
-                    .focus(|s| s.border_1().border_color(ACCENT))
-                    .accessibility_label(format!("Compare branch against {base}"))
-                    .on_press(move |_: &()| {
+                compact_toggle_pill(
+                    is_active,
+                    format!("Compare branch against {base}"),
+                    move || {
                         st.compare_open.set(false);
                         st.three_dot.set(true);
                         select_git_pair(ui, click_base.clone(), "WORKDIR");
-                    })
-                    .child(
-                        icon_tinted(
-                            Icon::Branch,
-                            move || if is_active.get() { ACCENT } else { MUTED },
-                        )
-                        .w(px(10.5))
-                        .h(px(10.5))
-                        .flex_shrink_0(),
+                    },
+                )
+                .max_w(px(92.))
+                .overflow_hidden()
+                .gap_1()
+                .child(
+                    icon_tinted(
+                        Icon::Branch,
+                        move || if is_active.get() { ACCENT } else { MUTED },
                     )
-                    .child(
-                        label(base)
-                            .font_family(MONO_FONT)
-                            .text_size(px(11.))
-                            .style_with(move |s| {
-                                s.font_weight(if is_active.get() {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(if is_active.get() { TEXT } else { MUTED })
-                            })
-                            .truncate()
-                            .min_w(px(0.)),
-                    ),
+                    .w(px(10.5))
+                    .h(px(10.5))
+                    .flex_shrink_0(),
+                )
+                .child(
+                    compact_toggle_label(base, is_active)
+                        .font_family(MONO_FONT)
+                        .truncate()
+                        .min_w(px(0.)),
+                ),
             )
             .into_element()
     });
@@ -1070,33 +1145,18 @@ pub fn render_compact_top_bar(ui: Ui) -> impl IntoElement {
                 .flex_shrink_0()
                 .tooltip(hint_tooltip("Compare refs").placement(Placement::Bottom))
                 .child(
-                    canban_ui_kit::press_target()
-                        .h(px(22.))
-                        .px_1p5()
-                        .flex_row()
-                        .items_center()
-                        .gap_0p5()
-                        .rounded(px(4.))
-                        .bg(move || if cmp_open.get() { SELECTED } else { CLEAR })
-                        .hover(|s| s.bg(INSET))
-                        .focus(|s| s.border_1().border_color(ACCENT))
-                        .accessibility_label("Compare refs")
-                        .on_press(move |_: &()| super::toggle_comparison(ui))
-                        .child(label("Compare").text_size(px(11.)).style_with(move |s| {
-                            s.font_weight(if cmp_open.get() {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(if cmp_open.get() { TEXT } else { MUTED })
-                        }))
-                        .child(
-                            icon_tinted(Icon::ChevronDown, move || {
-                                if cmp_open.get() { ACCENT } else { MUTED }
-                            })
-                            .w(px(10.))
-                            .h(px(10.)),
-                        ),
+                    compact_toggle_pill(cmp_open, "Compare refs", move || {
+                        super::toggle_comparison(ui)
+                    })
+                    .gap_0p5()
+                    .child(compact_toggle_label("Compare", cmp_open))
+                    .child(
+                        icon_tinted(Icon::ChevronDown, move || {
+                            if cmp_open.get() { ACCENT } else { MUTED }
+                        })
+                        .w(px(10.))
+                        .h(px(10.)),
+                    ),
                 )
         },
     );
@@ -1107,54 +1167,35 @@ pub fn render_compact_top_bar(ui: Ui) -> impl IntoElement {
             .flex_shrink_0()
             .tooltip(hint_tooltip("Toggle changed files").placement(Placement::Bottom))
             .child(
-                canban_ui_kit::press_target()
-                    .h(px(22.))
-                    .px_1p5()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .rounded(px(4.))
-                    .bg(move || if files_open.get() { SELECTED } else { CLEAR })
-                    .hover(|s| s.bg(INSET))
-                    .focus(|s| s.border_1().border_color(ACCENT))
-                    .accessibility_label("Toggle changed files")
-                    .on_press(move |_: &()| st.sidebar_open.update(|v| *v = !*v))
-                    .child(label("Files").text_size(px(11.)).style_with(move |s| {
-                        s.font_weight(if files_open.get() {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if files_open.get() {
-                            TEXT
-                        } else {
-                            MUTED
-                        })
-                    }))
-                    .child(dynamic(move || {
-                        let count = file_count.get();
-                        if count == 0 {
-                            view().into_element()
-                        } else {
-                            view()
-                                .min_w(px(16.))
-                                .h(px(15.))
-                                .px_1()
-                                .rounded(px(3.))
-                                .bg(INSET)
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    text(count.to_string())
-                                        .font_family(MONO_FONT)
-                                        .tabular_nums()
-                                        .text_size(px(10.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if files_open.get() { ACCENT } else { MUTED }),
-                                )
-                                .into_element()
-                        }
-                    })),
+                compact_toggle_pill(files_open, "Toggle changed files", move || {
+                    st.sidebar_open.update(|v| *v = !*v)
+                })
+                .gap_1()
+                .child(compact_toggle_label("Files", files_open))
+                .child(dynamic(move || {
+                    let count = file_count.get();
+                    if count == 0 {
+                        view().into_element()
+                    } else {
+                        view()
+                            .min_w(px(16.))
+                            .h(px(15.))
+                            .px_1()
+                            .rounded(px(3.))
+                            .bg(INSET)
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                text(count.to_string())
+                                    .font_family(MONO_FONT)
+                                    .tabular_nums()
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if files_open.get() { ACCENT } else { MUTED }),
+                            )
+                            .into_element()
+                    }
+                })),
             )
     };
 
@@ -1166,35 +1207,17 @@ pub fn render_compact_top_bar(ui: Ui) -> impl IntoElement {
         } else {
             "Collapse all files"
         };
-        view()
-            .flex_shrink_0()
-            .tooltip(hint_tooltip(tip).placement(Placement::Bottom))
-            .child(
-                canban_ui_kit::press_target()
-                    .w(px(22.))
-                    .h(px(22.))
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(4.))
-                    .bg(CLEAR)
-                    .hover(|s| s.bg(INSET))
-                    .focus(|s| s.border_1().border_color(ACCENT))
-                    .disabled(!has_files)
-                    .accessibility_label(tip)
-                    .on_press(move |_: &()| super::toggle_fold_all(ui))
-                    .child(
-                        icon_tinted(
-                            if collapsed {
-                                Icon::Expand
-                            } else {
-                                Icon::Collapse
-                            },
-                            MUTED,
-                        )
-                        .w(px(12.5))
-                        .h(px(12.5)),
-                    ),
-            )
+        compact_icon_action_button(
+            if collapsed {
+                Icon::Expand
+            } else {
+                Icon::Collapse
+            },
+            MUTED,
+            tip,
+            !has_files,
+            move || super::toggle_fold_all(ui),
+        )
     });
 
     view()
@@ -1236,63 +1259,10 @@ pub fn render_compact_top_bar(ui: Ui) -> impl IntoElement {
                         .flex_shrink_0()
                         .child(files_btn)
                         .child(fold_all_btn)
-                        .child(render_compact_refresh(ui)),
+                        .child(render_refresh_with_density(ui, LayoutDensity::Compact)),
                 ),
         )
-        .child(when(
-            move || st.compare_open.get() && st.mode.get() != "github_pr",
-            move || {
-                view()
-                    .w_full()
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .px_2()
-                    .py_1p5()
-                    .border_t_1()
-                    .border_color(BORDER)
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1()
-                    .child(render_ref_picker(ui, true))
-                    .child(
-                        compact_action("⇄", Variant::Quiet, move |_| {
-                            let base = st.base_ref.get_untracked();
-                            let compare = st.compare_ref.get_untracked();
-                            if !matches!(
-                                compare.as_str(),
-                                "UNCOMMITTED" | "WORKDIR" | "STAGED" | "UNSTAGED"
-                            ) {
-                                select_git_pair(ui, compare, base);
-                            }
-                        })
-                        .accessibility_label(|| Some("Swap base and compare refs".into()))
-                        .disabled(move || {
-                            matches!(
-                                st.compare_ref.get().as_str(),
-                                "UNCOMMITTED" | "WORKDIR" | "STAGED" | "UNSTAGED"
-                            )
-                        }),
-                    )
-                    .child(render_ref_picker(ui, false))
-                    .child(
-                        compact_action(
-                            move || if st.three_dot.get() { "A...B" } else { "A..B" },
-                            Variant::Quiet,
-                            move |_| {
-                                st.three_dot.update(|v| *v = !*v);
-                                refresh_active_diff(ui, false);
-                            },
-                        )
-                        .disabled(move || {
-                            matches!(
-                                st.compare_ref.get().as_str(),
-                                "UNCOMMITTED" | "STAGED" | "UNSTAGED"
-                            )
-                        }),
-                    )
-            },
-        ))
+        .child(render_compare_controls_row(ui, LayoutDensity::Compact))
 }
 
 pub fn render_top_bar(ui: Ui) -> impl IntoElement {
@@ -1502,62 +1472,7 @@ pub fn render_top_bar(ui: Ui) -> impl IntoElement {
                         }),
                 ),
         )
-        .child(when(
-            move || st.compare_open.get() && st.mode.get() != "github_pr",
-            move || {
-                view()
-                    .px_3()
-                    .py_2()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(muted("Base"))
-                    .child(render_ref_picker(ui, true))
-                    .child(muted("→ Compare"))
-                    .child(render_ref_picker(ui, false))
-                    .child(
-                        compact_action("⇄", Variant::Quiet, move |_| {
-                            let base = st.base_ref.get_untracked();
-                            let compare = st.compare_ref.get_untracked();
-                            if !matches!(
-                                compare.as_str(),
-                                "UNCOMMITTED" | "WORKDIR" | "STAGED" | "UNSTAGED"
-                            ) {
-                                select_git_pair(ui, compare, base);
-                            }
-                        })
-                        .accessibility_label(|| Some("Swap base and compare refs".into()))
-                        .disabled(move || {
-                            matches!(
-                                st.compare_ref.get().as_str(),
-                                "UNCOMMITTED" | "WORKDIR" | "STAGED" | "UNSTAGED"
-                            )
-                        }),
-                    )
-                    .child(
-                        compact_action(
-                            move || if st.three_dot.get() { "A...B" } else { "A..B" },
-                            Variant::Quiet,
-                            move |_| {
-                                st.three_dot.update(|v| *v = !*v);
-                                refresh_active_diff(ui, false);
-                            },
-                        )
-                        .disabled(move || {
-                            matches!(
-                                st.compare_ref.get().as_str(),
-                                "UNCOMMITTED" | "STAGED" | "UNSTAGED"
-                            )
-                        }),
-                    )
-                    .child(chrome_button(
-                        Icon::Close,
-                        "Close Git comparison controls",
-                        move |_| st.compare_open.set(false),
-                    ))
-            },
-        ))
+        .child(render_compare_controls_row(ui, LayoutDensity::Full))
 }
 
 #[derive(Clone, PartialEq)]

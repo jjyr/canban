@@ -30,35 +30,70 @@ pub(crate) struct TaskStatusIcon {
     pub(crate) tooltip: String,
 }
 
-pub(super) fn active_task_bot_state(
-    s: &canban_types::Snapshot,
-    card_id: &str,
-) -> Option<canban_types::AcpSessionState> {
-    let expected = canban_types::resource_thread_id("card", card_id);
-    let ctid = s
-        .chat_threads
-        .iter()
-        .find(|t| {
-            t.id == expected || (t.owner.owner_kind() == "card" && t.owner.owner_id() == card_id)
-        })
-        .map(|t| t.id.as_str())
-        .unwrap_or(expected.as_str());
-    s.acp_sessions
-        .iter()
-        .find(|a| a.thread_id == ctid && a.state.is_active())
-        .map(|a| a.state)
-        .or_else(|| {
-            s.chat_threads
-                .iter()
-                .find(|t| t.id == ctid)
-                .and_then(|t| t.active_acp_state)
-                .filter(|st| st.is_active())
-        })
+fn card_attention_trimmed(card: &canban_types::Card) -> Option<&str> {
+    card.attention
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
 }
 
+fn is_failure_attention(att: &str) -> bool {
+    let lower = att.to_ascii_lowercase();
+    lower.contains("conflict")
+        || lower.contains("fail")
+        || lower.contains("error")
+        || lower.contains("merge")
+}
+
+fn human_gate_status_icon(card: &canban_types::Card) -> Option<TaskStatusIcon> {
+    let gate = card.human_gate.as_ref()?;
+    let is_review = card.stage == "review";
+    let tip = if !gate.reason.trim().is_empty() {
+        if is_review {
+            format!("Review · {}", gate.reason.trim())
+        } else {
+            format!("Blocked · {}", gate.reason.trim())
+        }
+    } else if is_review {
+        "Needs review".into()
+    } else {
+        "Blocked · Needs attention".into()
+    };
+    Some(TaskStatusIcon {
+        icon: if is_review {
+            Icon::Eye
+        } else {
+            Icon::ShieldAlert
+        },
+        tone: TaskStatusTone::Attention,
+        tooltip: tip,
+    })
+}
+
+fn task_bot_running_icon(st: canban_types::AcpSessionState) -> TaskStatusIcon {
+    let tip = match st {
+        canban_types::AcpSessionState::Starting => "Starting",
+        _ => "Running",
+    };
+    TaskStatusIcon {
+        icon: Icon::Zap,
+        tone: TaskStatusTone::Accent,
+        tooltip: tip.into(),
+    }
+}
+
+fn has_blocked_running_agent(digest: Option<&crate::index::CardStatusDigest>) -> bool {
+    digest.is_some_and(|d| {
+        d.running
+            .iter()
+            .any(|r| matches!(r.herdr_status, canban_types::HerdrStatus::Blocked))
+    })
+}
+
+/// O(1) derivation of a Task's compact status icon from `Card` + pre-indexed `CardStatusDigest`.
 pub(crate) fn task_status_icon(
-    s: &canban_types::Snapshot,
     card: &canban_types::Card,
+    digest: Option<&crate::index::CardStatusDigest>,
     ui_merging: bool,
 ) -> Option<TaskStatusIcon> {
     if card.resolved() {
@@ -69,58 +104,35 @@ pub(crate) fn task_status_icon(
         });
     }
 
+    let wf = digest.map(|d| d.wf).unwrap_or_default();
+    let tb_state = digest.and_then(|d| d.task_bot_state);
+
     // 1. Conflict / Merge failed / Workflow failed / Agent failed
-    if let Some(att) = card
-        .attention
-        .as_deref()
-        .map(str::trim)
-        .filter(|a| !a.is_empty())
+    if let Some(att) = card_attention_trimmed(card)
+        && is_failure_attention(att)
     {
-        let lower = att.to_ascii_lowercase();
-        let is_failure = lower.contains("conflict")
-            || lower.contains("fail")
-            || lower.contains("error")
-            || lower.contains("merge");
-        if is_failure {
-            return Some(TaskStatusIcon {
-                icon: Icon::TriangleAlert,
-                tone: TaskStatusTone::Danger,
-                tooltip: att.to_owned(),
-            });
-        }
+        return Some(TaskStatusIcon {
+            icon: Icon::TriangleAlert,
+            tone: TaskStatusTone::Danger,
+            tooltip: att.to_owned(),
+        });
     }
-    if s.workflow_runs
-        .iter()
-        .any(|r| r.card_id.as_deref() == Some(card.id.as_str()) && r.state == "failed")
-    {
+    if wf.failed {
         return Some(TaskStatusIcon {
             icon: Icon::TriangleAlert,
             tone: TaskStatusTone::Danger,
             tooltip: "Workflow failed".into(),
         });
     }
-    let mut latest_agents = std::collections::BTreeMap::new();
-    for attempt in s
-        .terminals
-        .iter()
-        .filter_map(|t| t.agent.as_ref())
-        .filter(|a| a.card_id == card.id && a.stage == card.stage)
-    {
-        let prev: Option<&&canban_types::AgentRun> = latest_agents.get(&attempt.profile.id);
-        if prev.is_none_or(|a| a.updated_at <= attempt.updated_at) {
-            latest_agents.insert(attempt.profile.id.clone(), attempt);
-        }
-    }
-    if let Some(failed) = latest_agents.values().find(|a| a.state == "failed") {
+    if let Some(profile_id) = digest.and_then(|d| d.failed_agent_profile.as_deref()) {
         return Some(TaskStatusIcon {
             icon: Icon::TriangleAlert,
             tone: TaskStatusTone::Danger,
-            tooltip: format!("@{} failed", failed.profile.id),
+            tooltip: format!("@{profile_id} failed"),
         });
     }
 
     // 2. Blocked / Needs approval / Needs attention
-    let tb_state = active_task_bot_state(s, &card.id);
     if matches!(
         tb_state,
         Some(canban_types::AcpSessionState::WaitingPermission)
@@ -131,46 +143,17 @@ pub(crate) fn task_status_icon(
             tooltip: "Blocked · Needs approval".into(),
         });
     }
-    let live_terminals = crate::components::activity::running_agents(s, card);
-    if live_terminals
-        .iter()
-        .any(|t| matches!(t.herdr_status(), canban_types::HerdrStatus::Blocked))
-    {
+    if has_blocked_running_agent(digest) {
         return Some(TaskStatusIcon {
             icon: Icon::ShieldAlert,
             tone: TaskStatusTone::Attention,
             tooltip: "Blocked".into(),
         });
     }
-    if let Some(ref gate) = card.human_gate {
-        let is_review = card.stage == "review";
-        let tip = if !gate.reason.trim().is_empty() {
-            if is_review {
-                format!("Review · {}", gate.reason.trim())
-            } else {
-                format!("Blocked · {}", gate.reason.trim())
-            }
-        } else if is_review {
-            "Needs review".into()
-        } else {
-            "Blocked · Needs attention".into()
-        };
-        return Some(TaskStatusIcon {
-            icon: if is_review {
-                Icon::Eye
-            } else {
-                Icon::ShieldAlert
-            },
-            tone: TaskStatusTone::Attention,
-            tooltip: tip,
-        });
+    if let Some(icon) = human_gate_status_icon(card) {
+        return Some(icon);
     }
-    if let Some(att) = card
-        .attention
-        .as_deref()
-        .map(str::trim)
-        .filter(|a| !a.is_empty())
-    {
+    if let Some(att) = card_attention_trimmed(card) {
         return Some(TaskStatusIcon {
             icon: Icon::TriangleAlert,
             tone: TaskStatusTone::Attention,
@@ -179,15 +162,18 @@ pub(crate) fn task_status_icon(
     }
 
     // 3. Running (Merging / Active Task Bot / Running script / Active Agent)
-    let queue = s.merge_queue_status(&card.id);
     if card.active()
-        && let Some((batch, _, _)) = s.active_merge_batch_for_card(&card.id)
+        && let Some(batch) = digest.and_then(|d| d.merge_batch.as_ref())
     {
-        let (icon, tip) = match batch.state.as_str() {
-            "queued" => (Icon::Clock, "Batch queued".to_owned()),
-            "testing" => (Icon::GitMerge, "Testing merge batch".to_owned()),
-            "running" => (Icon::GitMerge, format!("Merging (@{})", batch.profile_id)),
-            _ => (Icon::GitMerge, "Merging".to_owned()),
+        let (icon, tip) = match batch {
+            crate::index::MergeBatchDigest::Queued => (Icon::Clock, "Batch queued".to_owned()),
+            crate::index::MergeBatchDigest::Testing => {
+                (Icon::GitMerge, "Testing merge batch".to_owned())
+            }
+            crate::index::MergeBatchDigest::Running(profile_id) => {
+                (Icon::GitMerge, format!("Merging (@{profile_id})"))
+            }
+            crate::index::MergeBatchDigest::Other => (Icon::GitMerge, "Merging".to_owned()),
         };
         return Some(TaskStatusIcon {
             icon,
@@ -195,15 +181,13 @@ pub(crate) fn task_status_icon(
             tooltip: tip,
         });
     }
+    let merge_queue = digest.and_then(|d| d.merge_queue);
     let merging = ui_merging
-        || queue.is_some_and(|(pos, _, head)| {
-            pos == 1 && head.state == "waiting_delivery" && head.queue_pause_reason().is_none()
-        })
-        || s.workflow_runs.iter().any(|r| {
-            r.card_id.as_deref() == Some(card.id.as_str())
-                && r.state == "waiting_delivery"
-                && r.queue_pause_reason().is_none()
-        });
+        || matches!(
+            merge_queue,
+            Some(crate::index::MergeQueueDigest::MergingHead)
+        )
+        || wf.waiting_delivery;
     if card.active() && merging {
         return Some(TaskStatusIcon {
             icon: Icon::GitMerge,
@@ -212,30 +196,16 @@ pub(crate) fn task_status_icon(
         });
     }
     if let Some(st) = tb_state {
-        let tip = match st {
-            canban_types::AcpSessionState::Starting => "Starting",
-            _ => "Running",
-        };
-        return Some(TaskStatusIcon {
-            icon: Icon::Zap,
-            tone: TaskStatusTone::Accent,
-            tooltip: tip.into(),
-        });
+        return Some(task_bot_running_icon(st));
     }
-    if !live_terminals.is_empty() {
+    if digest.is_some_and(|d| !d.running.is_empty()) {
         return Some(TaskStatusIcon {
             icon: Icon::Zap,
             tone: TaskStatusTone::Accent,
             tooltip: "Running".into(),
         });
     }
-    if card.active()
-        && s.workflow_runs.iter().any(|r| {
-            r.card_id.as_deref() == Some(card.id.as_str())
-                && r.active()
-                && r.state == "waiting_script"
-        })
-    {
+    if card.active() && wf.running_script {
         return Some(TaskStatusIcon {
             icon: Icon::Zap,
             tone: TaskStatusTone::Accent,
@@ -246,20 +216,24 @@ pub(crate) fn task_status_icon(
     // 4. Waiting / Queued
     if card.active()
         && !card.hold_auto_merge
-        && let Some((pos, _, head)) = queue
+        && let Some(queue) = merge_queue
     {
-        if pos == 1 && head.state == "waiting_delivery" && head.queue_pause_reason().is_some() {
-            return Some(TaskStatusIcon {
-                icon: Icon::Clock,
-                tone: TaskStatusTone::Attention,
-                tooltip: "Queue waiting".into(),
-            });
-        } else if pos > 1 {
-            return Some(TaskStatusIcon {
-                icon: Icon::Clock,
-                tone: TaskStatusTone::Muted,
-                tooltip: format!("Queued (#{pos})"),
-            });
+        match queue {
+            crate::index::MergeQueueDigest::PausedHead => {
+                return Some(TaskStatusIcon {
+                    icon: Icon::Clock,
+                    tone: TaskStatusTone::Attention,
+                    tooltip: "Queue waiting".into(),
+                });
+            }
+            crate::index::MergeQueueDigest::Queued(pos) => {
+                return Some(TaskStatusIcon {
+                    icon: Icon::Clock,
+                    tone: TaskStatusTone::Muted,
+                    tooltip: format!("Queued (#{pos})"),
+                });
+            }
+            crate::index::MergeQueueDigest::MergingHead => {}
         }
     }
     if card.hold_auto_merge {
@@ -269,11 +243,7 @@ pub(crate) fn task_status_icon(
             tooltip: "Merge held".into(),
         });
     }
-    if card.active()
-        && s.workflow_runs
-            .iter()
-            .any(|r| r.card_id.as_deref() == Some(card.id.as_str()) && r.active())
-    {
+    if card.active() && wf.active {
         return Some(TaskStatusIcon {
             icon: Icon::Clock,
             tone: TaskStatusTone::Muted,
@@ -446,20 +416,10 @@ struct TasksListModel {
     total_count: usize,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct CardWfFlags {
-    failed: bool,
-    running_script: bool,
-    waiting_delivery: bool,
-    active: bool,
-}
-
 fn classify_card_fast(
     card: &canban_types::Card,
     digest: Option<&crate::index::CardStatusDigest>,
     ui_merging: bool,
-    tb_state: Option<canban_types::AcpSessionState>,
-    wf: CardWfFlags,
 ) -> (TaskGroup, AccentBar, Option<TaskStatusIcon>) {
     if card.resolved() {
         return (
@@ -473,29 +433,22 @@ fn classify_card_fast(
         );
     }
 
+    let wf = digest.map(|d| d.wf).unwrap_or_default();
+    let tb_state = digest.and_then(|d| d.task_bot_state);
+
     // 1. Failure / conflict -> NEEDS YOU (Danger)
-    if let Some(att) = card
-        .attention
-        .as_deref()
-        .map(str::trim)
-        .filter(|a| !a.is_empty())
+    if let Some(att) = card_attention_trimmed(card)
+        && is_failure_attention(att)
     {
-        let lower = att.to_ascii_lowercase();
-        if lower.contains("conflict")
-            || lower.contains("fail")
-            || lower.contains("error")
-            || lower.contains("merge")
-        {
-            return (
-                TaskGroup::NeedsYou,
-                AccentBar::Danger,
-                Some(TaskStatusIcon {
-                    icon: Icon::TriangleAlert,
-                    tone: TaskStatusTone::Danger,
-                    tooltip: att.to_owned(),
-                }),
-            );
-        }
+        return (
+            TaskGroup::NeedsYou,
+            AccentBar::Danger,
+            Some(TaskStatusIcon {
+                icon: Icon::TriangleAlert,
+                tone: TaskStatusTone::Danger,
+                tooltip: att.to_owned(),
+            }),
+        );
     }
     if wf.failed {
         return (
@@ -524,11 +477,7 @@ fn classify_card_fast(
             }),
         );
     }
-    if digest.is_some_and(|d| {
-        d.running
-            .iter()
-            .any(|r| matches!(r.herdr_status, canban_types::HerdrStatus::Blocked))
-    }) {
+    if has_blocked_running_agent(digest) {
         return (
             TaskGroup::NeedsYou,
             AccentBar::Attention,
@@ -539,39 +488,10 @@ fn classify_card_fast(
             }),
         );
     }
-    if let Some(ref gate) = card.human_gate {
-        let is_review = card.stage == "review";
-        let tip = if !gate.reason.trim().is_empty() {
-            if is_review {
-                format!("Review · {}", gate.reason.trim())
-            } else {
-                format!("Blocked · {}", gate.reason.trim())
-            }
-        } else if is_review {
-            "Needs review".into()
-        } else {
-            "Blocked · Needs attention".into()
-        };
-        return (
-            TaskGroup::NeedsYou,
-            AccentBar::Attention,
-            Some(TaskStatusIcon {
-                icon: if is_review {
-                    Icon::Eye
-                } else {
-                    Icon::ShieldAlert
-                },
-                tone: TaskStatusTone::Attention,
-                tooltip: tip,
-            }),
-        );
+    if let Some(icon) = human_gate_status_icon(card) {
+        return (TaskGroup::NeedsYou, AccentBar::Attention, Some(icon));
     }
-    if let Some(att) = card
-        .attention
-        .as_deref()
-        .map(str::trim)
-        .filter(|a| !a.is_empty())
-    {
+    if let Some(att) = card_attention_trimmed(card) {
         return (
             TaskGroup::NeedsYou,
             AccentBar::Attention,
@@ -608,18 +528,10 @@ fn classify_card_fast(
         );
     }
     if let Some(st) = tb_state {
-        let tip = match st {
-            canban_types::AcpSessionState::Starting => "Starting",
-            _ => "Running",
-        };
         return (
             TaskGroup::Running,
             AccentBar::Accent,
-            Some(TaskStatusIcon {
-                icon: Icon::Zap,
-                tone: TaskStatusTone::Accent,
-                tooltip: tip.into(),
-            }),
+            Some(task_bot_running_icon(st)),
         );
     }
     if digest.is_some_and(|d| !d.running.is_empty()) {
@@ -763,54 +675,6 @@ pub(super) fn workbench_tasks(
         })
     });
 
-    // Compact lightweight runtime lookup keyed by card_id (built once per snapshot update, O(runs + acp)).
-    let runtime_card_flags = computed(move || {
-        ui.snapshot.with(|s| {
-            let mut acp_by_card: BTreeMap<String, canban_types::AcpSessionState> = BTreeMap::new();
-            let mut thread_to_card: BTreeMap<&str, &str> = BTreeMap::new();
-            for t in &s.chat_threads {
-                if t.owner.owner_kind() == "card" {
-                    let cid = t.owner.owner_id();
-                    thread_to_card.insert(t.id.as_str(), cid);
-                    if let Some(st) = t.active_acp_state.filter(|st| st.is_active()) {
-                        acp_by_card.insert(cid.to_owned(), st);
-                    }
-                }
-            }
-            for a in &s.acp_sessions {
-                if !a.state.is_active() {
-                    continue;
-                }
-                if let Some(&cid) = thread_to_card.get(a.thread_id.as_str()) {
-                    acp_by_card.insert(cid.to_owned(), a.state);
-                } else if let Some(raw) = a.thread_id.strip_prefix("thread:card:") {
-                    acp_by_card.insert(raw.to_owned(), a.state);
-                }
-            }
-
-            let mut wf_by_card: BTreeMap<String, CardWfFlags> = BTreeMap::new();
-            for r in &s.workflow_runs {
-                let Some(ref cid) = r.card_id else {
-                    continue;
-                };
-                let entry = wf_by_card.entry(cid.clone()).or_default();
-                if r.state == "failed" {
-                    entry.failed = true;
-                }
-                if r.active() {
-                    entry.active = true;
-                    if r.state == "waiting_script" {
-                        entry.running_script = true;
-                    }
-                    if r.state == "waiting_delivery" && r.queue_pause_reason().is_none() {
-                        entry.waiting_delivery = true;
-                    }
-                }
-            }
-            (acp_by_card, wf_by_card)
-        })
-    });
-
     let list_model = computed(move || -> Option<TasksListModel> {
         let chats_mode = on_chats.get();
         let query = filter_query.get().trim().to_ascii_lowercase();
@@ -863,8 +727,6 @@ pub(super) fn workbench_tasks(
 
         let show_project_badge = target_pid.is_none();
 
-        let (acp_by_card, wf_by_card) = runtime_card_flags.get();
-
         let rows: Vec<TaskRowModel> = ui.index.with(|idx| {
             ui.card_status.with(|cs| {
                 ui.merging_cards.with(|merging_ids| {
@@ -887,7 +749,8 @@ pub(super) fn workbench_tasks(
                             }
 
                             let is_linked = linked.contains(&c.id);
-                            let tb_state = acp_by_card.get(&c.id).copied();
+                            let digest = cs.get(&c.id);
+                            let tb_state = digest.and_then(|d| d.task_bot_state);
 
                             // Bot chat filter (when in a Bot chat and not toggled to "All project").
                             // Project conversations (`bot_filter.is_none() && target_pid.is_some()`)
@@ -908,12 +771,10 @@ pub(super) fn workbench_tasks(
                                 }
                             }
 
-                            let digest = cs.get(&c.id);
                             let ui_merging = merging_ids.contains(&c.id);
-                            let wf = wf_by_card.get(&c.id).copied().unwrap_or_default();
 
                             let (group, accent_bar, status_icon) =
-                                classify_card_fast(c, digest, ui_merging, tb_state, wf);
+                                classify_card_fast(c, digest, ui_merging);
 
                             // Mode filter (All | Active | Needs)
                             match mode {

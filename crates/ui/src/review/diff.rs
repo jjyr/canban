@@ -7,6 +7,7 @@ use super::model::{
     AnchorEdge, AutoFoldReason, DiffLine, LineTarget, PendingInlineComment, auto_fold_reason,
     parse_unified_hunks,
 };
+use super::sidebar::LayoutDensity;
 use crate::presenter::*;
 use canban_ui_kit::tokens::*;
 use canban_ui_kit::*;
@@ -229,7 +230,7 @@ pub fn workbench(ui: Ui) -> impl IntoElement {
                             .flex_col()
                             .child(when(
                                 move || st.sidebar_open.get(),
-                                move || compact_files_pane(ui, data),
+                                move || render_files_pane(ui, data, LayoutDensity::Compact),
                             ))
                             .child(diff_scroll_pane())
                     },
@@ -242,7 +243,7 @@ pub fn workbench(ui: Ui) -> impl IntoElement {
                         .min_h(px(0.))
                         .overflow_hidden()
                         .flex_row()
-                        .child(files_pane(ui, data))
+                        .child(render_files_pane(ui, data, LayoutDensity::Full))
                         .child(diff_scroll_pane())
                 })
             }),
@@ -644,7 +645,7 @@ pub(super) fn render_all_files_row(
         ))
 }
 
-fn compact_files_pane(ui: Ui, data: Memo<Arc<Value>>) -> impl IntoElement {
+fn render_files_pane(ui: Ui, data: Memo<Arc<Value>>, density: LayoutDensity) -> impl IntoElement {
     let st = ui.review_state;
     let status_files = computed(move || {
         data.with(|value| value["status_files"].as_array().cloned())
@@ -654,89 +655,75 @@ fn compact_files_pane(ui: Ui, data: Memo<Arc<Value>>) -> impl IntoElement {
             })
             .unwrap_or_default()
     });
-    view()
-        .w_full()
-        .min_w(px(0.))
-        .flex_shrink_0()
-        .overflow_hidden()
-        .border_b_1()
-        .border_color(BORDER)
-        .bg(SURFACE)
-        .child(
+    let list_body = move || {
+        dynamic(move || {
+            let d = data.get();
+            if working_tree_mode(ui) {
+                git_ops::render_working_tree_list(ui, &d, status_files.get())
+            } else {
+                standard_file_list(ui, &d)
+            }
+        })
+    };
+    let commit_bar = when(
+        move || working_tree_mode(ui),
+        move || git_ops::render_commit_composer(ui, data),
+    );
+    match density {
+        LayoutDensity::Compact => view()
+            .w_full()
+            .min_w(px(0.))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .border_b_1()
+            .border_color(BORDER)
+            .bg(SURFACE)
+            .child(
+                view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .max_h(px(180.))
+                    .overflow_hidden()
+                    .child(
+                        scroll()
+                            .w_full()
+                            .min_w(px(0.))
+                            .label("Git files list")
+                            .child(list_body()),
+                    ),
+            )
+            .child(commit_bar),
+        LayoutDensity::Full => {
+            let files_scroll = element_ref();
             view()
-                .w_full()
-                .min_w(px(0.))
-                .max_h(px(180.))
-                .overflow_hidden()
-                .child(
-                    scroll()
-                        .w_full()
-                        .min_w(px(0.))
-                        .label("Git files list")
-                        .child(dynamic(move || {
-                            let d = data.get();
-                            if working_tree_mode(ui) {
-                                git_ops::render_working_tree_list(ui, &d, status_files.get())
-                            } else {
-                                standard_file_list(ui, &d)
-                            }
-                        })),
-                ),
-        )
-        .child(when(
-            move || working_tree_mode(ui),
-            move || git_ops::render_commit_composer(ui, data),
-        ))
-}
-
-fn files_pane(ui: Ui, data: Memo<Arc<Value>>) -> impl IntoElement {
-    let st = ui.review_state;
-    let status_files = computed(move || {
-        data.with(|value| value["status_files"].as_array().cloned())
-            .or_else(|| {
-                st.refs_data
-                    .with(|value| value["status_files"].as_array().cloned())
-            })
-            .unwrap_or_default()
-    });
-    let files_scroll = element_ref();
-    view()
-        .w(px(FILES_PANE_WIDTH))
-        .flex_shrink_0()
-        .min_h(px(0.))
-        .border_r_1()
-        .border_color(BORDER)
-        .bg(SURFACE)
-        .child(
-            view()
-                .h(px(36.))
-                .px_3()
-                .justify_center()
-                .border_b_1()
+                .w(px(FILES_PANE_WIDTH))
+                .flex_shrink_0()
+                .min_h(px(0.))
+                .border_r_1()
                 .border_color(BORDER)
+                .bg(SURFACE)
                 .child(
-                    label("Files")
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD),
-                ),
-        )
-        .child(pull_refresh_scroll(
-            scroll().label("Git files list").child(dynamic(move || {
-                let d = data.get();
-                if working_tree_mode(ui) {
-                    git_ops::render_working_tree_list(ui, &d, status_files.get())
-                } else {
-                    standard_file_list(ui, &d)
-                }
-            })),
-            files_scroll,
-            move || st.files_refreshing.get(),
-            move || git_ops::pull_refresh(ui, super::PullRefreshTarget::Files),
-        ))
-        .child(when(
-            move || working_tree_mode(ui),
-            move || git_ops::render_commit_composer(ui, data),
-        ))
+                    view()
+                        .h(px(36.))
+                        .px_3()
+                        .justify_center()
+                        .border_b_1()
+                        .border_color(BORDER)
+                        .child(
+                            label("Files")
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD),
+                        ),
+                )
+                .child(pull_refresh_scroll(
+                    scroll().label("Git files list").child(list_body()),
+                    files_scroll,
+                    move || st.files_refreshing.get(),
+                    move || git_ops::pull_refresh(ui, super::PullRefreshTarget::Files),
+                ))
+                .child(commit_bar)
+        }
+    }
 }
 
 fn standard_file_list(ui: Ui, data: &Value) -> AnyElement {
@@ -1362,10 +1349,65 @@ fn open_diff_file_in_files(ui: Ui, ctx: &FileRenderContext, line: Option<u64>) {
     crate::files::open_file_link(ui.focused_pane(), scope, None, ctx.path.clone(), jump);
 }
 
-fn render_compact_file_header(
+fn file_fold_title(section: &str, path: &str) -> String {
+    if section.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{section} {path}")
+    }
+}
+
+fn open_file_comment_composer(st: super::State, path: String, section: String) {
+    st.active_line.set(Some(LineTarget {
+        path,
+        section,
+        line: 1,
+        side: "RIGHT".into(),
+        snippet: String::new(),
+        editing_author: None,
+    }));
+    st.line_draft.set(String::new());
+}
+
+fn can_stage_file(item: &FileCardItem) -> bool {
+    item.is_workdir_mode
+        && item.ctx.section != "staged"
+        && (item.is_file_unstaged || !item.is_file_staged)
+}
+
+fn can_unstage_file(item: &FileCardItem) -> bool {
+    item.is_workdir_mode && item.ctx.section != "unstaged" && item.is_file_staged
+}
+
+fn compact_file_action_button(
+    tip: &'static str,
+    a11y_label: String,
+    child: impl IntoElement,
+    on_press: impl Fn() + 'static,
+) -> (View, nsh_base::ButtonElement) {
+    let btn = canban_ui_kit::press_target()
+        .w(px(22.))
+        .h(px(22.))
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .bg(CLEAR)
+        .hover(|s| s.bg(INSET))
+        .focus(|s| s.border_1().border_color(ACCENT))
+        .accessibility_label(a11y_label)
+        .on_press(move |_: &()| on_press())
+        .child(child);
+    let wrapper = view()
+        .flex_shrink_0()
+        .tooltip(hint_tooltip(tip).placement(Placement::Bottom));
+    (wrapper, btn)
+}
+
+fn render_file_header(
     ui: Ui,
     item: &FileCardItem,
     file_pending_count: Memo<usize>,
+    density: LayoutDensity,
 ) -> View {
     let st = ui.review_state;
     let ctx = &item.ctx;
@@ -1373,11 +1415,110 @@ fn render_compact_file_header(
     let path = ctx.path.clone();
     let section = ctx.section.clone();
     let f_status = ctx.status.clone();
-    let fold_title = if section.is_empty() {
-        path.clone()
-    } else {
-        format!("{section} {path}")
-    };
+    let fold_title = file_fold_title(&section, &path);
+    let can_stage = can_stage_file(item);
+    let can_unstage = can_unstage_file(item);
+
+    match density {
+        LayoutDensity::Full => {
+            let file_btn_path = path.clone();
+            let mut h = view()
+                .w_full()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5()
+                .px_2p5()
+                .py_1p5()
+                .bg(INSET)
+                .border_b_1()
+                .border_color(BORDER)
+                .child(fold_button(ui, key, fold_title))
+                .child(if section.is_empty() {
+                    view().into_element()
+                } else {
+                    view()
+                        .flex_shrink_0()
+                        .child(badge(if section == "staged" {
+                            "Staged"
+                        } else {
+                            "Unstaged"
+                        }))
+                        .into_element()
+                })
+                .child(diff_header_path(
+                    path.clone(),
+                    ctx.file["previous_filename"].as_str(),
+                    FontWeight::SEMIBOLD,
+                    true,
+                    Some(ui),
+                ))
+                .child(view().flex_shrink_0().child(badge(f_status)))
+                .child(dynamic(move || {
+                    let count = file_pending_count.get();
+                    if count == 0 {
+                        view().into_element()
+                    } else {
+                        view()
+                            .flex_shrink_0()
+                            .child(status(format!("{count} pending"), Tone::Info))
+                            .into_element()
+                    }
+                }))
+                .child(
+                    label(format!("+{}", item.additions))
+                        .text_size(px(11.5))
+                        .font_family(MONO_FONT)
+                        .text_color(SUCCESS)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    label(format!("−{}", item.deletions))
+                        .text_size(px(11.5))
+                        .font_family(MONO_FONT)
+                        .text_color(DANGER)
+                        .flex_shrink_0(),
+                );
+
+            if item.is_workdir_mode {
+                if can_stage {
+                    let p_stage = path.clone();
+                    h = h.child(
+                        compact_action("+ Stage", Variant::Quiet, move |_| {
+                            git_ops::run_stage(ui, vec![p_stage.clone()], false);
+                        })
+                        .disabled(move || ui.is_method_pending("git.stage")),
+                    );
+                }
+                if can_unstage {
+                    let p_unstage = path.clone();
+                    h = h.child(
+                        compact_action("− Unstage", Variant::Quiet, move |_| {
+                            git_ops::run_unstage(ui, vec![p_unstage.clone()], false);
+                        })
+                        .disabled(move || ui.is_method_pending("git.unstage")),
+                    );
+                }
+                let p_discard = path.clone();
+                h = h.child(compact_action("Discard…", Variant::Quiet, move |_| {
+                    git_ops::request_discard(ui, vec![p_discard.clone()]);
+                }));
+            }
+
+            let file_section = section;
+            return h.child(compact_action(
+                "+ File comment",
+                Variant::Quiet,
+                move |_| {
+                    open_file_comment_composer(st, file_btn_path.clone(), file_section.clone())
+                },
+            ));
+        }
+        LayoutDensity::Compact => {}
+    }
+
     let (short_name, dir_hint) = split_file_display(&path);
     let full_tip = file_path_tooltip(&path, ctx.file["previous_filename"].as_str());
 
@@ -1460,182 +1601,111 @@ fn render_compact_file_header(
     let jump_line = first_changed_line(&ctx.hunks);
     if openable {
         let open_ctx = ctx.clone();
-        right = right.child(
-            view()
-                .flex_shrink_0()
-                .tooltip(hint_tooltip("Open in Files").placement(Placement::Bottom))
-                .child(
-                    canban_ui_kit::press_target()
-                        .w(px(22.))
-                        .h(px(22.))
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.))
-                        .bg(CLEAR)
-                        .hover(|s| s.bg(INSET))
-                        .focus(|s| s.border_1().border_color(ACCENT))
-                        .accessibility_label(format!("Open {} in Files", ctx.path))
-                        .on_press(move |_: &()| open_diff_file_in_files(ui, &open_ctx, jump_line))
-                        .child(icon_tinted(Icon::Edit, MUTED).w(px(12.)).h(px(12.))),
-                ),
+        let (wrapper, btn) = compact_file_action_button(
+            "Open in Files",
+            format!("Open {} in Files", ctx.path),
+            icon_tinted(Icon::Edit, MUTED).w(px(12.)).h(px(12.)),
+            move || open_diff_file_in_files(ui, &open_ctx, jump_line),
         );
+        right = right.child(wrapper.child(btn));
     }
-
-    let can_stage = item.is_workdir_mode
-        && section != "staged"
-        && (item.is_file_unstaged || !item.is_file_staged);
-    let can_unstage = item.is_workdir_mode && section != "unstaged" && item.is_file_staged;
 
     if can_stage {
         let p_stage = path.clone();
-        right = right.child(
-            view()
-                .flex_shrink_0()
-                .tooltip(hint_tooltip("Stage file").placement(Placement::Bottom))
-                .child(
-                    canban_ui_kit::press_target()
-                        .w(px(22.))
-                        .h(px(22.))
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.))
-                        .bg(CLEAR)
-                        .hover(|s| s.bg(INSET))
-                        .focus(|s| s.border_1().border_color(ACCENT))
-                        .disabled(move || ui.is_method_pending("git.stage"))
-                        .accessibility_label(format!("Stage file {path}"))
-                        .on_press(move |_: &()| {
-                            git_ops::run_stage(ui, vec![p_stage.clone()], false)
-                        })
-                        .child(
-                            text("+")
-                                .font_family(MONO_FONT)
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(MUTED),
-                        ),
-                ),
+        let (wrapper, btn) = compact_file_action_button(
+            "Stage file",
+            format!("Stage file {path}"),
+            text("+")
+                .font_family(MONO_FONT)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(MUTED),
+            move || git_ops::run_stage(ui, vec![p_stage.clone()], false),
         );
+        right = right.child(wrapper.child(btn.disabled(move || ui.is_method_pending("git.stage"))));
     } else if can_unstage {
         let p_unstage = path.clone();
-        right = right.child(
-            view()
-                .flex_shrink_0()
-                .tooltip(hint_tooltip("Unstage file").placement(Placement::Bottom))
-                .child(
-                    canban_ui_kit::press_target()
-                        .w(px(22.))
-                        .h(px(22.))
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.))
-                        .bg(CLEAR)
-                        .hover(|s| s.bg(INSET))
-                        .focus(|s| s.border_1().border_color(ACCENT))
-                        .disabled(move || ui.is_method_pending("git.unstage"))
-                        .accessibility_label(format!("Unstage file {path}"))
-                        .on_press(move |_: &()| {
-                            git_ops::run_unstage(ui, vec![p_unstage.clone()], false)
-                        })
-                        .child(
-                            text("−")
-                                .font_family(MONO_FONT)
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(MUTED),
-                        ),
-                ),
+        let (wrapper, btn) = compact_file_action_button(
+            "Unstage file",
+            format!("Unstage file {path}"),
+            text("−")
+                .font_family(MONO_FONT)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(MUTED),
+            move || git_ops::run_unstage(ui, vec![p_unstage.clone()], false),
         );
+        right =
+            right.child(wrapper.child(btn.disabled(move || ui.is_method_pending("git.unstage"))));
     }
 
     let menu_anchor = element_ref();
     let menu_ctx = ctx.clone();
     let is_workdir = item.is_workdir_mode;
-    right = right.child(
-        view()
-            .flex_shrink_0()
-            .tooltip(hint_tooltip("File actions").placement(Placement::Bottom))
-            .child(
-                canban_ui_kit::press_target()
-                    .element_ref(&menu_anchor)
-                    .w(px(22.))
-                    .h(px(22.))
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(4.))
-                    .bg(CLEAR)
-                    .hover(|s| s.bg(INSET))
-                    .focus(|s| s.border_1().border_color(ACCENT))
-                    .accessibility_label(format!("More actions for {}", ctx.path))
-                    .on_press(move |_: &()| {
-                        use nsh_core::element::desktop::{MenuItem, popup_menu, popup_menu_at};
-                        let ctx_menu = menu_ctx.clone();
-                        ui.spawn(async move {
-                            let mut items = Vec::new();
-                            if openable {
-                                let open_ctx = ctx_menu.clone();
-                                items.push(MenuItem::new("Open in Files").on_select(move || {
-                                    open_diff_file_in_files(ui, &open_ctx, jump_line);
-                                }));
-                            }
-                            let copy_path = ctx_menu.path.clone();
-                            items.push(MenuItem::new("Copy relative path").on_select(move || {
-                                copy_text(ui, copy_path.clone());
-                            }));
-                            let comment_path = ctx_menu.path.clone();
-                            let comment_section = ctx_menu.section.clone();
-                            items.push(MenuItem::new("+ File comment").on_select(move || {
-                                st.active_line.set(Some(LineTarget {
-                                    path: comment_path.clone(),
-                                    section: comment_section.clone(),
-                                    line: 1,
-                                    side: "RIGHT".into(),
-                                    snippet: String::new(),
-                                    editing_author: None,
-                                }));
-                                st.line_draft.set(String::new());
-                            }));
-                            if is_workdir {
-                                items.push(MenuItem::separator());
-                                if can_stage {
-                                    let p = ctx_menu.path.clone();
-                                    items.push(
-                                        MenuItem::new("Stage file")
-                                            .disabled(ui.is_method_pending("git.stage"))
-                                            .on_select(move || {
-                                                git_ops::run_stage(ui, vec![p.clone()], false);
-                                            }),
-                                    );
-                                }
-                                if can_unstage {
-                                    let p = ctx_menu.path.clone();
-                                    items.push(
-                                        MenuItem::new("Unstage file")
-                                            .disabled(ui.is_method_pending("git.unstage"))
-                                            .on_select(move || {
-                                                git_ops::run_unstage(ui, vec![p.clone()], false);
-                                            }),
-                                    );
-                                }
-                                let p_discard = ctx_menu.path.clone();
-                                items.push(MenuItem::new("Discard…").on_select(move || {
-                                    git_ops::request_discard(ui, vec![p_discard.clone()]);
-                                }));
-                            }
-                            if let Some(bounds) = menu_anchor.measure().await {
-                                popup_menu_at(
-                                    items,
-                                    point(bounds.page.x, bounds.page.y + bounds.frame.size.height),
-                                )
-                                .await;
-                            } else {
-                                popup_menu(items).await;
-                            }
-                        });
-                    })
-                    .child(icon_tinted(Icon::More, MUTED).w(px(13.)).h(px(13.))),
-            ),
+    let (menu_wrapper, menu_btn) = compact_file_action_button(
+        "File actions",
+        format!("More actions for {}", ctx.path),
+        icon_tinted(Icon::More, MUTED).w(px(13.)).h(px(13.)),
+        move || {
+            use nsh_core::element::desktop::{MenuItem, popup_menu, popup_menu_at};
+            let ctx_menu = menu_ctx.clone();
+            ui.spawn(async move {
+                let mut items = Vec::new();
+                if openable {
+                    let open_ctx = ctx_menu.clone();
+                    items.push(MenuItem::new("Open in Files").on_select(move || {
+                        open_diff_file_in_files(ui, &open_ctx, jump_line);
+                    }));
+                }
+                let copy_path = ctx_menu.path.clone();
+                items.push(MenuItem::new("Copy relative path").on_select(move || {
+                    copy_text(ui, copy_path.clone());
+                }));
+                let comment_path = ctx_menu.path.clone();
+                let comment_section = ctx_menu.section.clone();
+                items.push(MenuItem::new("+ File comment").on_select(move || {
+                    open_file_comment_composer(st, comment_path.clone(), comment_section.clone());
+                }));
+                if is_workdir {
+                    items.push(MenuItem::separator());
+                    if can_stage {
+                        let p = ctx_menu.path.clone();
+                        items.push(
+                            MenuItem::new("Stage file")
+                                .disabled(ui.is_method_pending("git.stage"))
+                                .on_select(move || {
+                                    git_ops::run_stage(ui, vec![p.clone()], false);
+                                }),
+                        );
+                    }
+                    if can_unstage {
+                        let p = ctx_menu.path.clone();
+                        items.push(
+                            MenuItem::new("Unstage file")
+                                .disabled(ui.is_method_pending("git.unstage"))
+                                .on_select(move || {
+                                    git_ops::run_unstage(ui, vec![p.clone()], false);
+                                }),
+                        );
+                    }
+                    let p_discard = ctx_menu.path.clone();
+                    items.push(MenuItem::new("Discard…").on_select(move || {
+                        git_ops::request_discard(ui, vec![p_discard.clone()]);
+                    }));
+                }
+                if let Some(bounds) = menu_anchor.measure().await {
+                    popup_menu_at(
+                        items,
+                        point(bounds.page.x, bounds.page.y + bounds.frame.size.height),
+                    )
+                    .await;
+                } else {
+                    popup_menu(items).await;
+                }
+            });
+        },
     );
+    right = right.child(menu_wrapper.child(menu_btn.element_ref(&menu_anchor)));
 
     view()
         .w_full()
@@ -1661,11 +1731,15 @@ fn render_file_card(
 ) -> impl IntoElement {
     let st = ui.review_state;
     let is_compact = st.compact.get();
+    let density = if is_compact {
+        LayoutDensity::Compact
+    } else {
+        LayoutDensity::Full
+    };
     let ctx = item.ctx.clone();
     let key = ctx.key.clone();
     let path = ctx.path.clone();
     let section = ctx.section.clone();
-    let f_status = ctx.status.clone();
     let target = element_ref();
     st.file_targets.with(|targets| {
         targets.insert(key.clone(), target);
@@ -1682,120 +1756,7 @@ fn render_file_card(
         })
     });
 
-    let header = if is_compact {
-        render_compact_file_header(ui, &item, file_pending_count)
-    } else {
-        let file_btn_path = path.clone();
-        let mut h = view()
-            .w_full()
-            .min_w(px(0.))
-            .overflow_hidden()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap_1p5()
-            .px_2p5()
-            .py_1p5()
-            .bg(INSET)
-            .border_b_1()
-            .border_color(BORDER)
-            .child(fold_button(
-                ui,
-                key.clone(),
-                if section.is_empty() {
-                    path.clone()
-                } else {
-                    format!("{section} {path}")
-                },
-            ))
-            .child(if section.is_empty() {
-                view().into_element()
-            } else {
-                view()
-                    .flex_shrink_0()
-                    .child(badge(if section == "staged" {
-                        "Staged"
-                    } else {
-                        "Unstaged"
-                    }))
-                    .into_element()
-            })
-            .child(diff_header_path(
-                path.clone(),
-                ctx.file["previous_filename"].as_str(),
-                FontWeight::SEMIBOLD,
-                true,
-                Some(ui),
-            ))
-            .child(view().flex_shrink_0().child(badge(f_status)))
-            .child(dynamic(move || {
-                let count = file_pending_count.get();
-                if count == 0 {
-                    view().into_element()
-                } else {
-                    view()
-                        .flex_shrink_0()
-                        .child(status(format!("{count} pending"), Tone::Info))
-                        .into_element()
-                }
-            }))
-            .child(
-                label(format!("+{}", item.additions))
-                    .text_size(px(11.5))
-                    .font_family(MONO_FONT)
-                    .text_color(SUCCESS)
-                    .flex_shrink_0(),
-            )
-            .child(
-                label(format!("−{}", item.deletions))
-                    .text_size(px(11.5))
-                    .font_family(MONO_FONT)
-                    .text_color(DANGER)
-                    .flex_shrink_0(),
-            );
-
-        if item.is_workdir_mode {
-            if section != "staged" && (item.is_file_unstaged || !item.is_file_staged) {
-                let p_stage = path.clone();
-                h = h.child(
-                    compact_action("+ Stage", Variant::Quiet, move |_| {
-                        git_ops::run_stage(ui, vec![p_stage.clone()], false);
-                    })
-                    .disabled(move || ui.is_method_pending("git.stage")),
-                );
-            }
-            if section != "unstaged" && item.is_file_staged {
-                let p_unstage = path.clone();
-                h = h.child(
-                    compact_action("− Unstage", Variant::Quiet, move |_| {
-                        git_ops::run_unstage(ui, vec![p_unstage.clone()], false);
-                    })
-                    .disabled(move || ui.is_method_pending("git.unstage")),
-                );
-            }
-            let p_discard = path.clone();
-            h = h.child(compact_action("Discard…", Variant::Quiet, move |_| {
-                git_ops::request_discard(ui, vec![p_discard.clone()]);
-            }));
-        }
-
-        let file_section = section.clone();
-        h.child(compact_action(
-            "+ File comment",
-            Variant::Quiet,
-            move |_| {
-                st.active_line.set(Some(LineTarget {
-                    path: file_btn_path.clone(),
-                    section: file_section.clone(),
-                    line: 1,
-                    side: "RIGHT".into(),
-                    snippet: String::new(),
-                    editing_author: None,
-                }));
-                st.line_draft.set(String::new());
-            },
-        ))
-    };
+    let header = render_file_header(ui, &item, file_pending_count, density);
 
     let collapse_key = key.clone();
     let initially_folded = item.initially_auto_folded;

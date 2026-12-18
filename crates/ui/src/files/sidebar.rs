@@ -1097,7 +1097,47 @@ fn is_project_locked_page(page: &str) -> bool {
     )
 }
 
+fn project_name_in_snapshot(s: &canban_types::Snapshot, project_id: &str) -> Option<String> {
+    s.projects
+        .iter()
+        .any(|p| p.id == project_id)
+        .then(|| s.project_display_name(project_id))
+}
+
+#[derive(Clone, Copy)]
+enum SignalTrack {
+    Tracked,
+    Untracked,
+}
+
+impl SignalTrack {
+    fn get<T: Clone + 'static>(self, sig: Signal<T>) -> T {
+        match self {
+            Self::Tracked => sig.get(),
+            Self::Untracked => sig.get_untracked(),
+        }
+    }
+
+    fn with<T: 'static, R>(self, sig: Signal<T>, f: impl FnOnce(&T) -> R) -> R {
+        match self {
+            Self::Tracked => sig.with(f),
+            Self::Untracked => sig.with_untracked(f),
+        }
+    }
+
+    fn with_memo<T: 'static, R>(self, memo: Memo<T>, f: impl FnOnce(&T) -> R) -> R {
+        match self {
+            Self::Tracked => memo.with(f),
+            Self::Untracked => memo.with_untracked(f),
+        }
+    }
+}
+
 pub(super) fn resolved_project_id_untracked(ui: Ui) -> Option<String> {
+    let project_exists = |pid: &str| {
+        ui.snapshot
+            .with_untracked(|s| s.projects.iter().any(|p| p.id == pid))
+    };
     let pane = ui.focused_pane();
     let page = pane.page.get_untracked();
     if page == "chats" {
@@ -1106,43 +1146,31 @@ pub(super) fn resolved_project_id_untracked(ui: Ui) -> Option<String> {
             .snapshot
             .with_untracked(|s| crate::chats::state::thread_scope_project_id(s, &tid));
         if let Some(pid) = scoped {
-            return ui
-                .snapshot
-                .with_untracked(|s| s.projects.iter().any(|p| p.id == pid))
-                .then_some(pid);
+            return project_exists(&pid).then_some(pid);
         }
-        return ui.files.workbench_project.get_untracked().filter(|pid| {
-            ui.snapshot
-                .with_untracked(|s| s.projects.iter().any(|p| p.id == *pid))
-        });
+        return ui
+            .files
+            .workbench_project
+            .get_untracked()
+            .filter(|pid| project_exists(pid));
     }
     let active = pane.project.get_untracked();
-    if is_project_locked_page(&page)
-        && !active.is_empty()
-        && ui
-            .snapshot
-            .with_untracked(|s| s.projects.iter().any(|p| p.id == active))
-    {
+    if is_project_locked_page(&page) && !active.is_empty() && project_exists(&active) {
         return Some(active);
     }
-    if let Some(pid) = ui.files.workbench_project.get_untracked().filter(|pid| {
-        ui.snapshot
-            .with_untracked(|s| s.projects.iter().any(|p| p.id == *pid))
-    }) {
+    if let Some(pid) = ui
+        .files
+        .workbench_project
+        .get_untracked()
+        .filter(|pid| project_exists(pid))
+    {
         return Some(pid);
     }
-    if !active.is_empty()
-        && ui
-            .snapshot
-            .with_untracked(|s| s.projects.iter().any(|p| p.id == active))
-    {
-        Some(active)
-    } else {
-        None
-    }
+    (!active.is_empty() && project_exists(&active)).then_some(active)
 }
 
 pub(super) fn resolve_workbench_project(ui: Ui) -> WorkbenchProjectContext {
+    let lookup_name = |pid: &str| ui.snapshot.with(|s| project_name_in_snapshot(s, pid));
     let pane = ui.focused_pane();
     let page = pane.page.get();
 
@@ -1160,19 +1188,13 @@ pub(super) fn resolve_workbench_project(ui: Ui) -> WorkbenchProjectContext {
                     .with(|idx| idx.cards.get(&cid).map(|c| c.project_id.clone()))
             })
         });
-    if let Some(pid) = explicit_pid {
-        let found = ui.snapshot.with(|s| {
-            s.projects
-                .iter()
-                .any(|p| p.id == pid)
-                .then(|| s.project_display_name(&pid))
-        });
-        if let Some(project_name) = found {
-            return WorkbenchProjectContext::Selected {
-                project_id: pid,
-                project_name,
-            };
-        }
+    if let Some(pid) = explicit_pid
+        && let Some(project_name) = lookup_name(&pid)
+    {
+        return WorkbenchProjectContext::Selected {
+            project_id: pid,
+            project_name,
+        };
     }
 
     if page == "chats" {
@@ -1181,83 +1203,54 @@ pub(super) fn resolve_workbench_project(ui: Ui) -> WorkbenchProjectContext {
             .snapshot
             .with(|s| crate::chats::state::thread_scope_project_id(s, &tid));
         if let Some(pid) = scoped {
-            let found = ui.snapshot.with(|s| {
-                s.projects
-                    .iter()
-                    .any(|p| p.id == pid)
-                    .then(|| s.project_display_name(&pid))
-            });
-            if let Some(project_name) = found {
-                return WorkbenchProjectContext::Locked {
+            return match lookup_name(&pid) {
+                Some(project_name) => WorkbenchProjectContext::Locked {
                     project_id: pid,
                     project_name,
-                };
-            }
-            return WorkbenchProjectContext::Unselected;
-        }
-        if let Some(pid) = ui.files.workbench_project.get() {
-            let found = ui.snapshot.with(|s| {
-                s.projects
-                    .iter()
-                    .any(|p| p.id == pid)
-                    .then(|| s.project_display_name(&pid))
-            });
-            if let Some(project_name) = found {
-                return WorkbenchProjectContext::Selected {
-                    project_id: pid,
-                    project_name,
-                };
-            }
-        }
-        return WorkbenchProjectContext::Unselected;
-    }
-
-    let active = pane.project.get();
-    if is_project_locked_page(&page) && !active.is_empty() {
-        let found = ui.snapshot.with(|s| {
-            s.projects
-                .iter()
-                .any(|p| p.id == active)
-                .then(|| s.project_display_name(&active))
-        });
-        if let Some(project_name) = found {
-            return WorkbenchProjectContext::Locked {
-                project_id: active,
-                project_name,
+                },
+                None => WorkbenchProjectContext::Unselected,
             };
         }
-    }
-
-    // Non-chat / non-project-locked pages (Overview, Schedules, Settings, Insights, etc.):
-    // honor explicit `workbench_project` selection first, then fall back to `pane.project`
-    // as a switchable `Selected` context so the project picker never dead-ends.
-    if let Some(pid) = ui.files.workbench_project.get() {
-        let found = ui.snapshot.with(|s| {
-            s.projects
-                .iter()
-                .any(|p| p.id == pid)
-                .then(|| s.project_display_name(&pid))
-        });
-        if let Some(project_name) = found {
+        if let Some(pid) = ui.files.workbench_project.get()
+            && let Some(project_name) = lookup_name(&pid)
+        {
             return WorkbenchProjectContext::Selected {
                 project_id: pid,
                 project_name,
             };
         }
+        return WorkbenchProjectContext::Unselected;
     }
-    if !active.is_empty() {
-        let found = ui.snapshot.with(|s| {
-            s.projects
-                .iter()
-                .any(|p| p.id == active)
-                .then(|| s.project_display_name(&active))
-        });
-        if let Some(project_name) = found {
-            return WorkbenchProjectContext::Selected {
-                project_id: active,
-                project_name,
-            };
-        }
+
+    let active = pane.project.get();
+    if is_project_locked_page(&page)
+        && !active.is_empty()
+        && let Some(project_name) = lookup_name(&active)
+    {
+        return WorkbenchProjectContext::Locked {
+            project_id: active,
+            project_name,
+        };
+    }
+
+    // Non-chat / non-project-locked pages (Overview, Schedules, Settings, Insights, etc.):
+    // honor explicit `workbench_project` selection first, then fall back to `pane.project`
+    // as a switchable `Selected` context so the project picker never dead-ends.
+    if let Some(pid) = ui.files.workbench_project.get()
+        && let Some(project_name) = lookup_name(&pid)
+    {
+        return WorkbenchProjectContext::Selected {
+            project_id: pid,
+            project_name,
+        };
+    }
+    if !active.is_empty()
+        && let Some(project_name) = lookup_name(&active)
+    {
+        return WorkbenchProjectContext::Selected {
+            project_id: active,
+            project_name,
+        };
     }
     WorkbenchProjectContext::Unselected
 }
@@ -1431,82 +1424,76 @@ pub(super) fn card_worktree_option_in_snapshot(
     })
 }
 
-fn active_context_card_id(ui: Ui) -> Option<String> {
-    if let Some(drilled) = ui.files.drilled_card.get() {
-        let exists = ui.index.with(|idx| {
-            idx.cards
-                .get(&drilled)
-                .is_some_and(|c| c.removed_at.is_none())
-        });
-        if exists {
-            return Some(drilled);
-        }
-    }
-    let pane = ui.focused_pane();
-    let page = pane.page.get();
-    if page == "chats" {
-        let tid = pane.chats.selected_thread.get();
-        return ui
-            .snapshot
-            .with(|s| crate::chats::state::card_for_thread(s, &tid).map(|c| c.id.clone()));
-    }
-    if matches!(page.as_str(), "board" | "card" | "review") {
-        let cid = pane.card.get();
-        if !cid.is_empty() {
-            return ui
-                .index
-                .with(|idx| idx.cards.get(&cid).is_some_and(|c| c.removed_at.is_none()))
-                .then_some(cid);
-        }
-    }
-    None
+fn card_exists_in_index(idx: &crate::index::SnapshotIndex, card_id: &str) -> bool {
+    idx.cards
+        .get(card_id)
+        .is_some_and(|c| c.removed_at.is_none())
 }
 
-fn active_context_card_id_untracked(ui: Ui) -> Option<String> {
-    if let Some(drilled) = ui.files.drilled_card.get_untracked() {
-        let exists = ui.index.with_untracked(|idx| {
-            idx.cards
-                .get(&drilled)
-                .is_some_and(|c| c.removed_at.is_none())
-        });
-        if exists {
-            return Some(drilled);
-        }
+fn active_context_card_id_inner(ui: Ui, track: SignalTrack) -> Option<String> {
+    if let Some(drilled) = track.get(ui.files.drilled_card)
+        && track.with_memo(ui.index, |idx| card_exists_in_index(idx, &drilled))
+    {
+        return Some(drilled);
     }
     let pane = ui.focused_pane();
-    let page = pane.page.get_untracked();
+    let page = track.get(pane.page);
     if page == "chats" {
-        let tid = pane.chats.selected_thread.get_untracked();
-        return ui.snapshot.with_untracked(|s| {
+        let tid = track.get(pane.chats.selected_thread);
+        return track.with(ui.snapshot, |s| {
             crate::chats::state::card_for_thread(s, &tid).map(|c| c.id.clone())
         });
     }
     if matches!(page.as_str(), "board" | "card" | "review") {
-        let cid = pane.card.get_untracked();
+        let cid = track.get(pane.card);
         if !cid.is_empty() {
-            return ui
-                .index
-                .with_untracked(|idx| idx.cards.get(&cid).is_some_and(|c| c.removed_at.is_none()))
+            return track
+                .with_memo(ui.index, |idx| card_exists_in_index(idx, &cid))
                 .then_some(cid);
         }
     }
     None
 }
 
-fn focused_card_worktree(ui: Ui, project_id: &str) -> Option<CardWorktreeOption> {
-    let card_id = active_context_card_id(ui)?;
-    ui.snapshot
-        .with(|s| card_worktree_option_in_snapshot(s, project_id, &card_id))
+fn active_context_card_id(ui: Ui) -> Option<String> {
+    active_context_card_id_inner(ui, SignalTrack::Tracked)
 }
 
-fn focused_card_worktree_untracked(ui: Ui, project_id: &str) -> Option<CardWorktreeOption> {
-    let card_id = active_context_card_id_untracked(ui)?;
-    ui.snapshot
-        .with_untracked(|s| card_worktree_option_in_snapshot(s, project_id, &card_id))
+fn focused_card_worktree_inner(
+    ui: Ui,
+    project_id: &str,
+    track: SignalTrack,
+) -> Option<CardWorktreeOption> {
+    let card_id = active_context_card_id_inner(ui, track)?;
+    track.with(ui.snapshot, |s| {
+        card_worktree_option_in_snapshot(s, project_id, &card_id)
+    })
 }
 
-fn active_worktree_for_project(ui: Ui, project_id: &str) -> Option<WorkbenchWorktreeTarget> {
-    if let Some(worker) = ui.files.workbench_worker_worktree.get()
+fn active_worktree_in_snapshot(
+    s: &canban_types::Snapshot,
+    project_id: &str,
+    wt: WorkbenchWorktreeTarget,
+) -> Option<WorkbenchWorktreeTarget> {
+    if wt.project_id != project_id || wt.worktree_path.trim().is_empty() {
+        return None;
+    }
+    let differs_from_root = s
+        .projects
+        .iter()
+        .find(|p| p.id == project_id)
+        .is_some_and(|p| {
+            normalize_dir_for_cmp(&wt.worktree_path) != normalize_dir_for_cmp(&p.directory)
+        });
+    differs_from_root.then_some(wt)
+}
+
+fn active_worktree_for_project_inner(
+    ui: Ui,
+    project_id: &str,
+    track: SignalTrack,
+) -> Option<WorkbenchWorktreeTarget> {
+    if let Some(worker) = track.get(ui.files.workbench_worker_worktree)
         && !worker.worktree_path.trim().is_empty()
         && (worker.project_id.is_empty() || worker.project_id == project_id)
     {
@@ -1516,48 +1503,20 @@ fn active_worktree_for_project(ui: Ui, project_id: &str) -> Option<WorkbenchWork
             branch: worker.branch,
         });
     }
-    let wt = ui.files.workbench_worktree.get()?;
+    let wt = track.get(ui.files.workbench_worktree)?;
     if wt.project_id != project_id || wt.worktree_path.trim().is_empty() {
         return None;
     }
-    let differs_from_root = ui.snapshot.with(|s| {
-        s.projects
-            .iter()
-            .find(|p| p.id == project_id)
-            .is_some_and(|p| {
-                normalize_dir_for_cmp(&wt.worktree_path) != normalize_dir_for_cmp(&p.directory)
-            })
-    });
-    differs_from_root.then_some(wt)
+    track.with(ui.snapshot, |s| {
+        active_worktree_in_snapshot(s, project_id, wt)
+    })
 }
 
 pub(super) fn active_worktree_for_project_untracked(
     ui: Ui,
     project_id: &str,
 ) -> Option<WorkbenchWorktreeTarget> {
-    if let Some(worker) = ui.files.workbench_worker_worktree.get_untracked()
-        && !worker.worktree_path.trim().is_empty()
-        && (worker.project_id.is_empty() || worker.project_id == project_id)
-    {
-        return Some(WorkbenchWorktreeTarget {
-            project_id: project_id.to_owned(),
-            worktree_path: worker.worktree_path,
-            branch: worker.branch,
-        });
-    }
-    let wt = ui.files.workbench_worktree.get_untracked()?;
-    if wt.project_id != project_id || wt.worktree_path.trim().is_empty() {
-        return None;
-    }
-    let differs_from_root = ui.snapshot.with_untracked(|s| {
-        s.projects
-            .iter()
-            .find(|p| p.id == project_id)
-            .is_some_and(|p| {
-                normalize_dir_for_cmp(&wt.worktree_path) != normalize_dir_for_cmp(&p.directory)
-            })
-    });
-    differs_from_root.then_some(wt)
+    active_worktree_for_project_inner(ui, project_id, SignalTrack::Untracked)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1772,81 +1731,63 @@ fn describe_worktree_label(
     filename(&wt.worktree_path).to_owned()
 }
 
-pub(super) fn resolve_workbench_checkout(ui: Ui) -> Option<WorkbenchCheckoutTarget> {
-    if let Some(worker) = ui.files.workbench_worker_worktree.get()
-        && !worker.worktree_path.trim().is_empty()
-    {
-        let (project_id, project_name, host_id, host_offline) = ui.snapshot.with(|s| {
-            let pid = if !worker.project_id.is_empty() {
-                worker.project_id.clone()
-            } else {
-                String::new()
-            };
-            let pname = if pid.is_empty() {
-                worker.worker_name.clone()
-            } else {
-                s.project_display_name(&pid)
-            };
-            let hid = if !worker.host_id.is_empty() {
-                worker.host_id.clone()
-            } else if !pid.is_empty() {
-                s.project_host(&pid).to_owned()
-            } else {
-                "local".to_owned()
-            };
-            let offline = s.is_host_offline(&hid);
-            (pid, pname, hid, offline)
-        });
-        let cwd = worker.worktree_path.clone();
-        let lbl = if worker.mode.is_empty() {
-            format!("@{}", worker.worker_name)
-        } else {
-            format!("@{} · {}", worker.worker_name, worker.mode)
-        };
-        return Some(WorkbenchCheckoutTarget {
-            host_id,
-            host_offline,
-            project_id,
-            project_name,
-            is_override: false,
-            cwd,
-            card_worktree: None,
-            using_card_worktree: true,
-            selected_worktree_label: Some(lbl),
-            worker_worktree: Some(worker),
-        });
-    }
-
-    let ctx = resolve_workbench_project(ui);
-    let is_override = ctx.is_selected_override();
-    let (project_id, project_name) = match ctx {
-        WorkbenchProjectContext::Locked {
-            project_id,
-            project_name,
-        }
-        | WorkbenchProjectContext::Selected {
-            project_id,
-            project_name,
-        } => (project_id, project_name),
-        WorkbenchProjectContext::Unselected => return None,
+fn resolve_worker_checkout_from_snapshot(
+    s: &canban_types::Snapshot,
+    worker: WorkbenchWorkerWorktree,
+    include_mode_in_label: bool,
+) -> WorkbenchCheckoutTarget {
+    let project_id = worker.project_id.clone();
+    let project_name = if project_id.is_empty() {
+        worker.worker_name.clone()
+    } else {
+        s.project_display_name(&project_id)
     };
-    let (host_id, host_offline, project_dir) = ui.snapshot.with(|s| {
-        s.projects.iter().find(|p| p.id == project_id).map(|p| {
-            let host = s.project_host(&p.id).to_owned();
-            let offline = s.is_host_offline(&host);
-            (host, offline, p.directory.clone())
-        })
-    })?;
-    let card_worktree = focused_card_worktree(ui, &project_id);
-    let selected_wt = active_worktree_for_project(ui, &project_id);
+    let host_id = if !worker.host_id.is_empty() {
+        worker.host_id.clone()
+    } else if !project_id.is_empty() {
+        s.project_host(&project_id).to_owned()
+    } else {
+        "local".to_owned()
+    };
+    let host_offline = s.is_host_offline(&host_id);
+    let cwd = worker.worktree_path.clone();
+    let label = if include_mode_in_label && !worker.mode.is_empty() {
+        format!("@{} · {}", worker.worker_name, worker.mode)
+    } else {
+        format!("@{}", worker.worker_name)
+    };
+    WorkbenchCheckoutTarget {
+        host_id,
+        host_offline,
+        project_id,
+        project_name,
+        is_override: false,
+        cwd,
+        card_worktree: None,
+        using_card_worktree: true,
+        selected_worktree_label: Some(label),
+        worker_worktree: Some(worker),
+    }
+}
+
+fn resolve_checkout_from_snapshot(
+    s: &canban_types::Snapshot,
+    project_id: String,
+    project_name: Option<String>,
+    is_override: bool,
+    card_worktree: Option<CardWorktreeOption>,
+    selected_wt: Option<WorkbenchWorktreeTarget>,
+) -> Option<WorkbenchCheckoutTarget> {
+    let project = s.projects.iter().find(|p| p.id == project_id)?;
+    let host_id = s.project_host(&project.id).to_owned();
+    let host_offline = s.is_host_offline(&host_id);
+    let project_name = project_name.unwrap_or_else(|| s.project_display_name(&project.id));
     let (cwd, using_card_worktree, selected_worktree_label) = match selected_wt {
         Some(wt) => {
-            let lbl = ui
-                .snapshot
-                .with(|s| describe_worktree_label(s, &project_id, &wt));
+            let lbl = describe_worktree_label(s, &project_id, &wt);
             (wt.worktree_path, true, Some(lbl))
         }
-        None => (project_dir, false, None),
+        None => (project.directory.clone(), false, None),
     };
     Some(WorkbenchCheckoutTarget {
         host_id,
@@ -1862,77 +1803,54 @@ pub(super) fn resolve_workbench_checkout(ui: Ui) -> Option<WorkbenchCheckoutTarg
     })
 }
 
-pub(super) fn resolve_workbench_checkout_untracked(ui: Ui) -> Option<WorkbenchCheckoutTarget> {
-    if let Some(worker) = ui.files.workbench_worker_worktree.get_untracked()
+fn resolve_workbench_checkout_inner(ui: Ui, track: SignalTrack) -> Option<WorkbenchCheckoutTarget> {
+    if let Some(worker) = track.get(ui.files.workbench_worker_worktree)
         && !worker.worktree_path.trim().is_empty()
     {
-        let (project_id, project_name, host_id, host_offline) = ui.snapshot.with_untracked(|s| {
-            let pid = worker.project_id.clone();
-            let pname = if pid.is_empty() {
-                worker.worker_name.clone()
-            } else {
-                s.project_display_name(&pid)
-            };
-            let hid = if !worker.host_id.is_empty() {
-                worker.host_id.clone()
-            } else if !pid.is_empty() {
-                s.project_host(&pid).to_owned()
-            } else {
-                "local".to_owned()
-            };
-            let offline = s.is_host_offline(&hid);
-            (pid, pname, hid, offline)
-        });
-        let cwd = worker.worktree_path.clone();
-        return Some(WorkbenchCheckoutTarget {
-            host_id,
-            host_offline,
+        let include_mode = matches!(track, SignalTrack::Tracked);
+        return Some(track.with(ui.snapshot, |s| {
+            resolve_worker_checkout_from_snapshot(s, worker, include_mode)
+        }));
+    }
+
+    let (project_id, project_name, is_override) = match track {
+        SignalTrack::Tracked => {
+            let ctx = resolve_workbench_project(ui);
+            let is_override = ctx.is_selected_override();
+            match ctx {
+                WorkbenchProjectContext::Locked {
+                    project_id,
+                    project_name,
+                }
+                | WorkbenchProjectContext::Selected {
+                    project_id,
+                    project_name,
+                } => (project_id, Some(project_name), is_override),
+                WorkbenchProjectContext::Unselected => return None,
+            }
+        }
+        SignalTrack::Untracked => (resolved_project_id_untracked(ui)?, None, false),
+    };
+    let card_worktree = focused_card_worktree_inner(ui, &project_id, track);
+    let selected_wt = active_worktree_for_project_inner(ui, &project_id, track);
+    track.with(ui.snapshot, |s| {
+        resolve_checkout_from_snapshot(
+            s,
             project_id,
             project_name,
-            is_override: false,
-            cwd,
-            card_worktree: None,
-            using_card_worktree: true,
-            selected_worktree_label: Some(format!("@{}", worker.worker_name)),
-            worker_worktree: Some(worker),
-        });
-    }
-    let project_id = resolved_project_id_untracked(ui)?;
-    let (host_id, host_offline, project_dir, project_name) = ui.snapshot.with_untracked(|s| {
-        s.projects.iter().find(|p| p.id == project_id).map(|p| {
-            let host = s.project_host(&p.id).to_owned();
-            let offline = s.is_host_offline(&host);
-            (
-                host,
-                offline,
-                p.directory.clone(),
-                s.project_display_name(&p.id),
-            )
-        })
-    })?;
-    let card_worktree = focused_card_worktree_untracked(ui, &project_id);
-    let selected_wt = active_worktree_for_project_untracked(ui, &project_id);
-    let (cwd, using_card_worktree, selected_worktree_label) = match selected_wt {
-        Some(wt) => {
-            let lbl = ui
-                .snapshot
-                .with_untracked(|s| describe_worktree_label(s, &project_id, &wt));
-            (wt.worktree_path, true, Some(lbl))
-        }
-        None => (project_dir, false, None),
-    };
-    Some(WorkbenchCheckoutTarget {
-        host_id,
-        host_offline,
-        project_id,
-        project_name,
-        is_override: false,
-        cwd,
-        card_worktree,
-        using_card_worktree,
-        selected_worktree_label,
-        worker_worktree: None,
+            is_override,
+            card_worktree,
+            selected_wt,
+        )
     })
+}
+
+pub(super) fn resolve_workbench_checkout(ui: Ui) -> Option<WorkbenchCheckoutTarget> {
+    resolve_workbench_checkout_inner(ui, SignalTrack::Tracked)
+}
+
+pub(super) fn resolve_workbench_checkout_untracked(ui: Ui) -> Option<WorkbenchCheckoutTarget> {
+    resolve_workbench_checkout_inner(ui, SignalTrack::Untracked)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
