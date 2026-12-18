@@ -1,6 +1,22 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct WorkspaceDirEntry {
+    pub name: String,
+    pub path: String,
+    pub rel_path: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct WorkspaceDirList {
+    pub directory: String,
+    pub entries: Vec<WorkspaceDirEntry>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct WorkspaceFileMatch {
     pub path: String,
     pub label: String,

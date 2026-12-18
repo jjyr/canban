@@ -4,7 +4,7 @@ use canban_types::{
     AcpSessionRecord, AcpSessionState, Bot, BotScope, ChatContentPart, ChatMessage,
     ChatMessageStatus, ChatSenderKind, ChatThreadSummary, HostConnectionState, HostSummary,
     MAIN_BOT_ID, MAIN_THREAD_ID, Project, RichEmbed, Snapshot, TerminalContext, TerminalEntry,
-    TerminalRuntime, ThreadOwner, WorkspaceFile, qualify_host_id,
+    TerminalRuntime, ThreadOwner, WorkspaceDirList, WorkspaceFile, qualify_host_id,
 };
 use canban_ui::{
     chats::state::{AcpRuntimesState, ThreadMessagesState},
@@ -3128,5 +3128,226 @@ fn verify_chat_links(now: u64, seed: u64) -> Result<()> {
         );
     }
 
+    Ok(())
+}
+
+pub(super) fn verify_workspace_file_list(
+    world: &mut crate::world::SimWorld,
+    local: &std::path::Path,
+    remote: &std::path::Path,
+) -> Result<()> {
+    let remote_root = remote.join("list-fixture");
+    let local_root = local.join("list-fixture");
+    for dir in [
+        "Alpha/nested_dir",
+        "alpha",
+        "beta",
+        ".github",
+        ".git",
+        ".canban",
+        ".local",
+        "target",
+        "node_modules",
+    ] {
+        std::fs::create_dir_all(remote_root.join(dir))?;
+    }
+    std::fs::write(remote_root.join("Alpha/lib.rs"), "pub fn hi() {}\n")?;
+    std::fs::write(remote_root.join("Alpha.txt"), "AA")?;
+    std::fs::write(remote_root.join("alpha.txt"), "aaaa")?;
+    std::fs::write(remote_root.join("beta.txt"), "b")?;
+    std::fs::write(remote_root.join(".env"), "K=1\n")?;
+    std::fs::write(remote_root.join(".gitignore"), "target/\n")?;
+    std::fs::write(remote_root.join(".DS_Store"), "ds")?;
+    std::fs::write(remote_root.join(".canban-save-1234"), "temp")?;
+
+    std::fs::create_dir_all(&local_root)?;
+    std::fs::write(local_root.join("local-only.txt"), "local\n")?;
+
+    // 1. Default listing on remote-a: dirs-first, case-insensitive ASCII tie-broken by UTF-8,
+    //    default noise filtered out, useful dotfiles retained, staging files always excluded.
+    let listed: WorkspaceDirList = serde_json::from_value(world.client_call(
+        "workspace.file.list",
+        json!({"host_id": "remote-a", "directory": remote_root}),
+        None,
+    )?)?;
+    let expected_root = remote_root.canonicalize()?;
+    ensure!(
+        listed.directory == expected_root.to_string_lossy() && !listed.truncated,
+        "workspace.file.list must return canonical root path and truncated=false: {:?}",
+        listed
+    );
+    let names: Vec<(&str, bool, u64)> = listed
+        .entries
+        .iter()
+        .map(|e| (e.name.as_str(), e.is_dir, e.size))
+        .collect();
+    ensure!(
+        names
+            == [
+                (".github", true, 0),
+                ("Alpha", true, 0),
+                ("alpha", true, 0),
+                ("beta", true, 0),
+                (".env", false, 4),
+                (".gitignore", false, 8),
+                ("Alpha.txt", false, 2),
+                ("alpha.txt", false, 4),
+                ("beta.txt", false, 1),
+            ],
+        "workspace.file.list ordering/filtering mismatch: {:?}",
+        names
+    );
+    ensure!(
+        listed.entries.iter().all(
+            |e| e.rel_path == e.name && e.path == expected_root.join(&e.name).to_string_lossy()
+        ),
+        "root entry paths and rel_paths must match canonical root"
+    );
+
+    // 2. include_hidden=true reveals hidden/noise entries while still skipping .canban-save-*.
+    let hidden: WorkspaceDirList = serde_json::from_value(world.client_call(
+        "workspace.file.list",
+        json!({
+            "host_id": "remote-a",
+            "directory": remote_root,
+            "include_hidden": true,
+        }),
+        None,
+    )?)?;
+    let hidden_names: Vec<&str> = hidden.entries.iter().map(|e| e.name.as_str()).collect();
+    for expected in [
+        ".git",
+        ".canban",
+        ".local",
+        "target",
+        "node_modules",
+        ".DS_Store",
+    ] {
+        ensure!(
+            hidden_names.contains(&expected),
+            "include_hidden=true must include {expected}: {:?}",
+            hidden_names
+        );
+    }
+    ensure!(
+        !hidden_names.iter().any(|n| n.starts_with(".canban-save-")),
+        "workspace.file.list must always skip .canban-save-* temp files"
+    );
+
+    // 3. Subdirectory listing reports canonical subdir path and root-relative rel_path.
+    let sub: WorkspaceDirList = serde_json::from_value(world.client_call(
+        "workspace.file.list",
+        json!({
+            "host_id": "remote-a",
+            "directory": remote_root,
+            "path": "Alpha",
+        }),
+        None,
+    )?)?;
+    ensure!(
+        sub.directory == expected_root.join("Alpha").to_string_lossy()
+            && !sub.truncated
+            && sub.entries.len() == 2
+            && sub.entries[0].name == "nested_dir"
+            && sub.entries[0].is_dir
+            && sub.entries[0].size == 0
+            && sub.entries[0].rel_path == "Alpha/nested_dir"
+            && sub.entries[1].name == "lib.rs"
+            && !sub.entries[1].is_dir
+            && sub.entries[1].size == 15
+            && sub.entries[1].rel_path == "Alpha/lib.rs",
+        "subdirectory listing mismatch: {:?}",
+        sub
+    );
+
+    // 4. Local host routing stays distinct from remote-a.
+    let local_listed: WorkspaceDirList = serde_json::from_value(world.client_call(
+        "workspace.file.list",
+        json!({"host_id": "local", "directory": local_root}),
+        None,
+    )?)?;
+    ensure!(
+        local_listed.entries.len() == 1
+            && local_listed.entries[0].name == "local-only.txt"
+            && local_listed.entries[0].rel_path == "local-only.txt"
+            && !local_listed.entries[0].is_dir
+            && local_listed.entries[0].size == 6,
+        "local host workspace.file.list mismatch: {:?}",
+        local_listed
+    );
+
+    // 5. Rejects relative path traversal, regular files, and missing directories.
+    for bad_path in ["..", "../src", "beta.txt", "missing-dir"] {
+        ensure!(
+            world
+                .client_call(
+                    "workspace.file.list",
+                    json!({
+                        "host_id": "remote-a",
+                        "directory": remote_root,
+                        "path": bad_path,
+                    }),
+                    None,
+                )
+                .is_err(),
+            "workspace.file.list must reject invalid target path `{bad_path}`"
+        );
+    }
+
+    // 6. Deterministic truncation cap at MAX_LIST_ENTRIES = 1000.
+    let many_dir = remote_root.join("many");
+    std::fs::create_dir_all(&many_dir)?;
+    for idx in 0..1005 {
+        std::fs::write(many_dir.join(format!("item-{idx:04}.txt")), "")?;
+    }
+    let capped: WorkspaceDirList = serde_json::from_value(world.client_call(
+        "workspace.file.list",
+        json!({
+            "host_id": "remote-a",
+            "directory": remote_root,
+            "path": "many",
+        }),
+        None,
+    )?)?;
+    ensure!(
+        capped.truncated
+            && capped.entries.len() == 1000
+            && capped.entries[0].name == "item-0000.txt"
+            && capped.entries[0].rel_path == "many/item-0000.txt"
+            && capped.entries[999].name == "item-0999.txt",
+        "workspace.file.list truncation cap mismatch: truncated={}, len={}, first={:?}, last={:?}",
+        capped.truncated,
+        capped.entries.len(),
+        capped.entries.first(),
+        capped.entries.last()
+    );
+
+    // 7. Failpoint injection (`workspace.files.list`) fails once then recovers cleanly.
+    world.failpoints("remote-a").arm(
+        "workspace.files.list",
+        canban_types::FailpointAction::FailOnce("list blocked".into()),
+    );
+    let err = world
+        .client_call(
+            "workspace.file.list",
+            json!({"host_id": "remote-a", "directory": remote_root, "path": "Alpha"}),
+            None,
+        )
+        .expect_err("armed workspace.files.list failpoint must fail");
+    ensure!(
+        err.to_string().contains("list blocked"),
+        "unexpected workspace.files.list failpoint error: {err}"
+    );
+    let retried: WorkspaceDirList = serde_json::from_value(world.client_call(
+        "workspace.file.list",
+        json!({"host_id": "remote-a", "directory": remote_root, "path": "Alpha"}),
+        None,
+    )?)?;
+    ensure!(
+        retried == sub,
+        "workspace.file.list retry after failpoint must match original listing"
+    );
+
+    world.hit("workspaces.files_list");
     Ok(())
 }

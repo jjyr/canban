@@ -293,6 +293,7 @@ impl AppServer {
                 }))
             }
             "directory.list" => self.browse_directory(p),
+            "workspace.file.list" => self.workspace_file_list(p),
             "workspace.file.search" => self.workspace_file_search(p),
             "workspace.file.read" => self.workspace_file_read(p),
             "workspace.file.save" => self.workspace_file_save(p),

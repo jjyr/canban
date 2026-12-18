@@ -1,7 +1,10 @@
 use crate::{AppServer, strp};
 use anyhow::{Context, Result, ensure};
 use canban_context::{FsDurability, digest};
-use canban_types::{WorkspaceFile, WorkspaceFileMatch, WorkspaceFileSave, WorkspaceFileSaveAs};
+use canban_types::{
+    WorkspaceDirEntry, WorkspaceDirList, WorkspaceFile, WorkspaceFileMatch, WorkspaceFileSave,
+    WorkspaceFileSaveAs,
+};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -13,6 +16,7 @@ use std::{
 const MAX_FILE_BYTES: usize = 1024 * 1024;
 const MAX_SEARCH_ENTRIES: usize = 24_000;
 const MAX_RESULTS: usize = 40;
+const MAX_LIST_ENTRIES: usize = 1000;
 
 fn absolute_target(directory: &str, path: &str) -> Result<PathBuf> {
     let path = Path::new(path);
@@ -148,7 +152,132 @@ fn search(directory: &str, query: &str) -> Result<Vec<WorkspaceFileMatch>> {
         .collect())
 }
 
+fn list_dir(directory: &str, raw_path: &str, include_hidden: bool) -> Result<WorkspaceDirList> {
+    let root = Path::new(directory);
+    ensure!(
+        root.is_absolute(),
+        "An absolute workspace directory is required"
+    );
+    let canonical_root = root
+        .canonicalize()
+        .with_context(|| format!("Workspace directory is unavailable: {directory}"))?;
+    ensure!(
+        canonical_root.is_dir(),
+        "Workspace directory is unavailable"
+    );
+
+    let canonical_target = if raw_path.is_empty() {
+        canonical_root.clone()
+    } else {
+        let is_relative = !Path::new(raw_path).is_absolute();
+        let target = absolute_target(directory, raw_path)?;
+        let resolved = target
+            .canonicalize()
+            .with_context(|| format!("Cannot open directory {raw_path}"))?;
+        ensure!(resolved.is_dir(), "The path does not identify a directory");
+        if is_relative {
+            ensure!(
+                resolved.starts_with(&canonical_root),
+                "Directory path escapes the workspace root"
+            );
+        }
+        resolved
+    };
+
+    let reader = fs::read_dir(&canonical_target)
+        .with_context(|| format!("Cannot read directory {}", canonical_target.display()))?;
+    let mut ordered: BTreeMap<(bool, String, String), WorkspaceDirEntry> = BTreeMap::new();
+    let mut truncated = false;
+    for entry in reader {
+        let Ok(entry) = entry else { continue };
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name.starts_with(".canban-save-") {
+            continue;
+        }
+        if !include_hidden
+            && matches!(
+                name.as_str(),
+                ".git" | ".canban" | ".local" | "target" | "node_modules" | ".DS_Store"
+            )
+        {
+            continue;
+        }
+        let entry_path = canonical_target.join(&name);
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let (is_dir, size) = if kind.is_dir() {
+            (true, 0)
+        } else if kind.is_file() {
+            (false, entry.metadata().map(|m| m.len()).unwrap_or(0))
+        } else if kind.is_symlink() {
+            let Ok(meta) = fs::metadata(&entry_path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                (true, 0)
+            } else if meta.is_file() {
+                (false, meta.len())
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        };
+        let Some(path_str) = entry_path.to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(rel_path) = entry_path
+            .strip_prefix(&canonical_root)
+            .unwrap_or(&entry_path)
+            .to_str()
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let key = (!is_dir, name.to_ascii_lowercase(), name.clone());
+        ordered.insert(
+            key,
+            WorkspaceDirEntry {
+                name,
+                path: path_str,
+                rel_path,
+                is_dir,
+                size,
+            },
+        );
+        if ordered.len() > MAX_LIST_ENTRIES {
+            truncated = true;
+            ordered.pop_last();
+        }
+    }
+
+    let directory = canonical_target
+        .to_str()
+        .context("The directory path is not UTF-8")?
+        .to_owned();
+    Ok(WorkspaceDirList {
+        directory,
+        entries: ordered.into_values().collect(),
+        truncated,
+    })
+}
+
 impl AppServer {
+    pub(super) fn workspace_file_list(&self, p: Value) -> Result<Value> {
+        self.check_failpoint("workspace.files.list")?;
+        let directory = strp(&p, "directory")?;
+        let path = p["path"].as_str().unwrap_or_default();
+        let include_hidden = p["include_hidden"].as_bool().unwrap_or(false);
+        Ok(serde_json::to_value(list_dir(
+            directory,
+            path,
+            include_hidden,
+        )?)?)
+    }
+
     pub(super) fn workspace_file_search(&self, p: Value) -> Result<Value> {
         self.check_failpoint("workspace.files.search")?;
         let directory = strp(&p, "directory")?;

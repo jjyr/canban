@@ -2473,5 +2473,6 @@ fn verify_workspace_files(world: &mut crate::world::SimWorld) -> Result<()> {
         "Save As must reject binary data, >1 MiB payloads, and directory targets"
     );
     world.hit("workspaces.files_save_as");
+    super::file_editor_ui::verify_workspace_file_list(world, &local, &remote)?;
     Ok(())
 }

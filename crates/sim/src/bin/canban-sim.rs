@@ -896,6 +896,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "workspaces.files_atomic_retry",
     "workspaces.files_conflict_keeps_disk",
     "workspaces.files_save_as",
+    "workspaces.files_list",
     "workflow.script_executed",
     "workflow.script_herdr_pty",
     "workflow.script_herdr_crash_recovery",
