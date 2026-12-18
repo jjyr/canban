@@ -14,7 +14,9 @@ use crate::{
     net::{FaultyTurmoilConnector, StreamFaultPolicy, serve_turmoil_listener_with_faults},
     trace::{CoverageTracker, EventTrace},
     web_push_fake::SimWebPushTransport,
-    wire_telemetry::{ChannelPayloadTotals, RpcPayloadSample, WireChannel, WirePayloadTracker},
+    wire_telemetry::{
+        ChannelPayloadTotals, RpcPayloadSample, WireChannel, WireDedupAudit, WirePayloadTracker,
+    },
 };
 use anyhow::{Context, Result, anyhow, bail};
 use canban_app_server::{AppServer, ServerRuntimeEnv, hosts::DesktopGlobalEnvProvider};
@@ -65,6 +67,13 @@ pub const PRIMARY_CLIENT: &str = "ui-client";
 /// and `"ui-client"`), so every WebUI HTTP & WebSocket connection traverses cross-host `turmoil` TCP.
 pub const WEB_CLIENT_HOST: &str = "web-client";
 const MAX_BUFFERED_CLIENT_EVENTS: usize = 2_048;
+
+fn is_wire_dedup_audited_rpc(method: &str) -> bool {
+    matches!(
+        method,
+        "app.state" | "chat.messages.list" | "timeline.list" | "card.list"
+    )
+}
 
 /// Per-connection `MakeService` attaching the real peer `SocketAddr` returned by any
 /// `axum::serve::Listener<Addr = SocketAddr>` (such as `TurmoilAxumListener`) as `ConnectInfo<SocketAddr>`.
@@ -842,9 +851,9 @@ pub struct SimWorldConfig {
     pub script_execution_mode: ScriptExecutionMode,
     /// Optional per-host override for `ServerRuntimeEnv::script_execution_mode`.
     pub host_script_execution_modes: BTreeMap<String, ScriptExecutionMode>,
-    /// When `true`, binds a local framed `turmoil::net::TcpListener` serving
-    /// `AppServer::serve_local_stream` and routes `SimLocalHostDriver` RPCs over framed JSON-RPC
-    /// instead of direct in-process `Arc<AppServer>` calls (default `false` to preserve legacy digests).
+    /// When `true` (default for desktop worlds), binds a local framed `turmoil::net::TcpListener`
+    /// serving `AppServer::serve_local_stream` and routes `SimLocalHostDriver` RPCs over framed
+    /// JSON-RPC instead of direct in-process `Arc<AppServer>` calls.
     pub framed_local_transport: bool,
 }
 
@@ -870,7 +879,7 @@ impl SimWorldConfig {
             desktop_api_overrides: BTreeMap::new(),
             script_execution_mode: ScriptExecutionMode::Auto,
             host_script_execution_modes: BTreeMap::new(),
-            framed_local_transport: false,
+            framed_local_transport: true,
         }
     }
 
@@ -974,6 +983,49 @@ impl FramedLocalConn {
         };
         decode_framed_jsonrpc_reply(&line)
     }
+}
+
+fn is_live_wire_rpc_response(c: &MultiHostClient, host_id: &str, val: &Value) -> bool {
+    if val.get("offline_queued").and_then(Value::as_bool) == Some(true)
+        || val.get("offline_partial").and_then(Value::as_bool) == Some(true)
+    {
+        return false;
+    }
+    if host_id == "local" {
+        return true;
+    }
+    c.host_summaries().into_iter().any(|h| {
+        h.id == host_id
+            && matches!(
+                h.connection,
+                canban_types::HostConnectionState::Connected { .. }
+            )
+    })
+}
+
+fn is_framed_local_read_only_rpc(method: &str) -> bool {
+    matches!(
+        method,
+        "app.ping"
+            | "app.state"
+            | "runtime.state"
+            | "card.list"
+            | "timeline.list"
+            | "chat.messages.list"
+            | "schedule.list"
+            | "workflow.sources"
+            | "viewer.presence"
+            | "review.preview"
+            | "acp.runtimes.list"
+            | "acp.commands.list"
+            | "git.refs"
+            | "bot.commands.list"
+            | "bot.memory.get"
+            | "bot.schedule.list"
+            | "device.list"
+            | "utilities.state"
+            | "usage.state"
+    )
 }
 
 /// Compares `[identity, state_instance, db_changes, state_revision]` while ignoring element `[4]`
@@ -1112,35 +1164,28 @@ impl SimLocalHostDriver {
         } else {
             None
         };
-        for attempt in 0..8 {
-            let mut state = self.call_framed_async("app.state", json!({})).await?;
-            let revision = state["revision"].take();
-            let config: Config = serde_json::from_value(state["config"].take())?;
-            let mut snapshot: Snapshot = serde_json::from_value(state["snapshot"].take())?;
-            let mut rt_val = self.call_framed_async("runtime.state", json!({})).await?;
-            let rt_revision = rt_val["revision"].take();
-            let runtime_state: RuntimeState = serde_json::from_value(rt_val["runtime"].take())?;
-            let state_prefix_matches = revision_state_prefix(&rt_revision).is_some()
-                && revision_state_prefix(&rt_revision) == revision_state_prefix(&revision);
-            if state_prefix_matches || attempt == 7 {
-                // Keep snapshot terminals/runtime aligned even if Herdr `observed_at` (`rev[4]`)
-                // advanced between `app.state` and `runtime.state`.
-                snapshot.apply_runtime_state(runtime_state.clone());
-                let mut cache = framed.cache.lock().unwrap();
-                if let Some(sid) = ping_sid {
-                    cache.server_id = Some(sid);
-                }
-                cache.revision = if rt_revision.is_null() {
-                    revision
-                } else {
-                    rt_revision
-                };
-                cache.config = config;
-                cache.snapshot = snapshot;
-                cache.runtime_state = runtime_state;
-                return Ok(());
-            }
+        let mut state = self.call_framed_async("app.state", json!({})).await?;
+        let revision = state["revision"].take();
+        let config: Config = serde_json::from_value(state["config"].take())?;
+        let mut snapshot: Snapshot = serde_json::from_value(state["snapshot"].take())?;
+        let mut rt_val = self.call_framed_async("runtime.state", json!({})).await?;
+        let rt_revision = rt_val["revision"].take();
+        let runtime_state: RuntimeState = serde_json::from_value(rt_val["runtime"].take())?;
+        // Keep snapshot terminals/runtime aligned even if Herdr `observed_at` (`rev[4]`)
+        // or chat chunk `db_changes` (`rev[2]`) advanced between `app.state` and `runtime.state`.
+        snapshot.apply_runtime_state(runtime_state.clone());
+        let mut cache = framed.cache.lock().unwrap();
+        if let Some(sid) = ping_sid {
+            cache.server_id = Some(sid);
         }
+        cache.revision = if rt_revision.is_null() {
+            revision
+        } else {
+            rt_revision
+        };
+        cache.config = config;
+        cache.snapshot = snapshot;
+        cache.runtime_state = runtime_state;
         Ok(())
     }
 
@@ -1285,28 +1330,50 @@ async fn run_framed_local_watcher(
         };
         if let Ok(hs) = decode_framed_jsonrpc_reply(&hs_line) {
             let changed = hs["changed"].as_bool().unwrap_or(false);
-            let refreshed_ok = if changed {
-                driver.refresh_framed_cache_async().await.is_ok()
-            } else {
-                true
-            };
-            if refreshed_ok && !hs["revision"].is_null() {
-                last_cursor = hs["revision"].clone();
+            let hs_rev = &hs["revision"];
+            let cache_stale = !hs_rev.is_null()
+                && driver
+                    .framed_cached_revision()
+                    .as_ref()
+                    .and_then(revision_state_prefix)
+                    != revision_state_prefix(hs_rev);
+            if (changed || cache_stale) && driver.refresh_framed_cache_async().await.is_err() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
             }
+            if !hs_rev.is_null() {
+                last_cursor = hs_rev.clone();
+            }
+        } else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
         }
+        const FRAMED_LOCAL_PUSH_DEBOUNCE: Duration = Duration::from_millis(60);
+        const FRAMED_LOCAL_PUSH_MAX_DEBOUNCE: Duration = Duration::from_millis(180);
+        const FRAMED_LOCAL_RETRY_BACKOFF: Duration = Duration::from_millis(200);
+
+        let mut pending_cursor: Option<Value> = None;
+        let mut pending_herdr = false;
+        let mut debounce_deadline: Option<tokio::time::Instant> = None;
+        let mut max_deadline: Option<tokio::time::Instant> = None;
         loop {
             if weak_client.strong_count() == 0 {
                 return;
             }
+            let read_timeout = if let Some(dl) = debounce_deadline {
+                dl.saturating_duration_since(tokio::time::Instant::now())
+            } else {
+                Duration::from_secs(45)
+            };
             match tokio::time::timeout(
-                Duration::from_secs(45),
+                read_timeout,
                 read_bounded_line(&mut reader, MAX_FRAME_BYTES),
             )
             .await
             {
                 Ok(Ok(Some(first_line))) => {
                     // Drain any already-buffered push lines in one batch so multi-event mutations
-                    // trigger a single framed `app.state` refresh instead of one per event.
+                    // coalesce cleanly into a single debounced framed `app.state` refresh.
                     let mut latest_cursor = Value::Null;
                     let mut saw_herdr = false;
                     let mut process_line = |line: &str| {
@@ -1329,13 +1396,62 @@ async fn run_framed_local_watcher(
                             _ => break,
                         }
                     }
-                    let cursor_changed = !latest_cursor.is_null() && latest_cursor != last_cursor;
-                    if cursor_changed {
-                        if driver.refresh_framed_cache_async().await.is_ok() {
+                    let now = tokio::time::Instant::now();
+                    if !latest_cursor.is_null() && latest_cursor != last_cursor {
+                        let already_cached = driver
+                            .framed_cached_revision()
+                            .as_ref()
+                            .and_then(revision_state_prefix)
+                            == revision_state_prefix(&latest_cursor)
+                            && revision_state_prefix(&latest_cursor).is_some();
+                        if already_cached {
                             last_cursor = latest_cursor;
+                        } else {
+                            pending_cursor = Some(latest_cursor);
+                            let max_dl = *max_deadline
+                                .get_or_insert_with(|| now + FRAMED_LOCAL_PUSH_MAX_DEBOUNCE);
+                            debounce_deadline =
+                                Some((now + FRAMED_LOCAL_PUSH_DEBOUNCE).min(max_dl));
                         }
-                    } else if saw_herdr {
-                        let _ = driver.refresh_framed_runtime_only_async().await;
+                    }
+                    if saw_herdr {
+                        pending_herdr = true;
+                        let max_dl = *max_deadline
+                            .get_or_insert_with(|| now + FRAMED_LOCAL_PUSH_MAX_DEBOUNCE);
+                        if debounce_deadline.is_none() {
+                            debounce_deadline =
+                                Some((now + FRAMED_LOCAL_PUSH_DEBOUNCE).min(max_dl));
+                        }
+                    }
+                }
+                Err(_) if pending_cursor.is_some() || pending_herdr => {
+                    // Debounce deadline fired or retry backoff elapsed.
+                    if let Some(target_cursor) = pending_cursor.clone() {
+                        let already_cached = driver
+                            .framed_cached_revision()
+                            .as_ref()
+                            .and_then(revision_state_prefix)
+                            == revision_state_prefix(&target_cursor)
+                            && revision_state_prefix(&target_cursor).is_some();
+                        if already_cached || driver.refresh_framed_cache_async().await.is_ok() {
+                            last_cursor = target_cursor;
+                            pending_cursor = None;
+                            pending_herdr = false;
+                            debounce_deadline = None;
+                            max_deadline = None;
+                        } else {
+                            debounce_deadline =
+                                Some(tokio::time::Instant::now() + FRAMED_LOCAL_RETRY_BACKOFF);
+                        }
+                    } else if pending_herdr {
+                        if driver.refresh_framed_runtime_only_async().await.is_ok() {
+                            pending_herdr = false;
+                            debounce_deadline = None;
+                            max_deadline = None;
+                        } else {
+                            debounce_deadline =
+                                Some(tokio::time::Instant::now() + FRAMED_LOCAL_RETRY_BACKOFF);
+                        }
                     }
                 }
                 Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
@@ -1622,6 +1738,8 @@ pub struct SimWorld {
     stream_fault_policy: StreamFaultPolicy,
     coverage: Mutex<CoverageTracker>,
     wire_telemetry: Mutex<WirePayloadTracker>,
+    wire_dedup: Arc<WireDedupAudit>,
+    web_ws_conn_seq: Arc<AtomicU64>,
     web_wire_log: WebWireLog,
     web_client_rt: Arc<Mutex<Option<tokio::runtime::Handle>>>,
     web_client_cmd_tx: Arc<Mutex<Option<mpsc::UnboundedSender<WebClientCommand>>>>,
@@ -2026,6 +2144,8 @@ impl SimWorld {
             stream_fault_policy,
             coverage: Mutex::new(CoverageTracker::new()),
             wire_telemetry: Mutex::new(WirePayloadTracker::new()),
+            wire_dedup: Arc::new(WireDedupAudit::new()),
+            web_ws_conn_seq: Arc::new(AtomicU64::new(0)),
             web_wire_log: WebWireLog::new(),
             web_client_rt,
             web_client_cmd_tx,
@@ -2118,6 +2238,12 @@ impl SimWorld {
         let ui_framed_local = self.config.framed_local_transport;
         let ui_policy = self.stream_fault_policy.clone();
         let ui_name = client_name.to_owned();
+        let ui_wire_dedup = Arc::clone(&self.wire_dedup);
+        let ui_server_boot_gens: BTreeMap<String, Arc<AtomicU64>> = self
+            .servers
+            .iter()
+            .map(|(name, handle)| (name.clone(), Arc::clone(&handle.boot_generation)))
+            .collect();
 
         let local_info = if desktop_local {
             self.servers.get("local-server").map(|s| {
@@ -2166,6 +2292,10 @@ impl SimWorld {
             let policy = ui_policy.clone();
             let client_kp = Arc::clone(&ui_client_keypair);
             let device_label = format!("Sim Client ({ui_name})");
+            let ev_wire_dedup = Arc::clone(&ui_wire_dedup);
+            let ev_server_boot_gens = ui_server_boot_gens.clone();
+            let ev_client_name = ui_name.clone();
+            let ev_client_boot_gen = boot_gen + 1;
             async move {
                 let (tx, mut rx) = mpsc::unbounded_channel::<ClientCommand>();
                 #[allow(clippy::type_complexity)]
@@ -2286,6 +2416,60 @@ impl SimWorld {
                 let ev_total = Arc::clone(&total_events_ctr);
                 tokio::spawn(async move {
                     while let Some(ev) = ev_rx.recv().await {
+                        match &ev {
+                            ClientEvent::ChatDelta {
+                                host_id,
+                                seq,
+                                thread_id,
+                                patch,
+                                message,
+                            } => {
+                                let srv_key = if host_id == "local" {
+                                    "local-server"
+                                } else {
+                                    host_id.as_str()
+                                };
+                                let srv_gen = ev_server_boot_gens
+                                    .get(srv_key)
+                                    .map(|g| g.load(Ordering::SeqCst))
+                                    .unwrap_or(0);
+                                let conn_id = format!(
+                                    "{ev_client_name}->{srv_key}#c{ev_client_boot_gen}:s{srv_gen}"
+                                );
+                                ev_wire_dedup.record_chat_delta_from_wire(
+                                    WireChannel::NodeSync,
+                                    &conn_id,
+                                    (*seq > 0).then_some(*seq),
+                                    thread_id,
+                                    patch.as_ref(),
+                                    message.as_ref(),
+                                );
+                            }
+                            ClientEvent::Host {
+                                host_id,
+                                event: canban_types::AppEvent::Changed { topic, card_id },
+                            } if *topic != "hosts" => {
+                                let srv_key = if host_id == "local" {
+                                    "local-server"
+                                } else {
+                                    host_id.as_str()
+                                };
+                                let srv_gen = ev_server_boot_gens
+                                    .get(srv_key)
+                                    .map(|g| g.load(Ordering::SeqCst))
+                                    .unwrap_or(0);
+                                let conn_id = format!(
+                                    "{ev_client_name}->{srv_key}#c{ev_client_boot_gen}:s{srv_gen}"
+                                );
+                                ev_wire_dedup.record_state_changed(
+                                    WireChannel::NodeSync,
+                                    &conn_id,
+                                    topic,
+                                    card_id.as_deref(),
+                                );
+                            }
+                            _ => {}
+                        }
                         ev_total.fetch_add(1, Ordering::SeqCst);
                         let mut guard = ev_sink.lock().unwrap();
                         if guard.len() >= MAX_BUFFERED_CLIENT_EVENTS {
@@ -2330,6 +2514,7 @@ impl SimWorld {
                 boot_generation,
             },
         );
+        self.note_wire_reset_for_client(client_name);
 
         for _ in 0..600 {
             self.step_once()?;
@@ -2655,6 +2840,65 @@ impl SimWorld {
         &self.web_wire_log
     }
 
+    /// Returns this world's universal [`WireDedupAudit`] oracle shared across all
+    /// `MultiHostClient` and WebUI wire streams.
+    pub fn wire_dedup_audit(&self) -> Arc<WireDedupAudit> {
+        Arc::clone(&self.wire_dedup)
+    }
+
+    /// Returns the deterministic `WireDedupAudit` connection ID for `(client_id, host_id)`
+    /// matching the current `(client_boot_gen, server_boot_gen)` pair.
+    pub fn wire_connection_id(&self, client_id: &str, host_id: &str) -> String {
+        let srv_key = self.resolve_server_name(host_id);
+        let srv_gen = self
+            .servers
+            .get(srv_key)
+            .map(|s| s.boot_generation.load(Ordering::SeqCst))
+            .unwrap_or(0);
+        let cli_gen = self
+            .clients
+            .get(client_id)
+            .map(|c| c.boot_generation.load(Ordering::SeqCst))
+            .unwrap_or(0);
+        format!("{client_id}->{srv_key}#c{cli_gen}:s{srv_gen}")
+    }
+
+    /// Allocates a fresh deterministic `WireDedupAudit` connection ID for a new WebUI WebSocket
+    /// stream to `host_name`.
+    pub fn next_web_ws_connection_id(&self, host_name: &str) -> String {
+        let srv_key = self.resolve_server_name(host_name);
+        let srv_gen = self
+            .servers
+            .get(srv_key)
+            .map(|s| s.boot_generation.load(Ordering::SeqCst))
+            .unwrap_or(0);
+        let seq = self.web_ws_conn_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        format!("web-ws:{srv_key}#s{srv_gen}:ws{seq}")
+    }
+
+    fn note_wire_reset_for_server(&self, server_name: &str) {
+        let resolved = self.resolve_server_name(server_name);
+        let client_host_id = self.client_host_id_for_server(resolved);
+        for cname in self.clients.keys() {
+            self.wire_dedup.note_client_reset(cname, resolved);
+            if client_host_id != resolved {
+                self.wire_dedup.note_client_reset(cname, client_host_id);
+            }
+        }
+        self.wire_dedup.note_client_reset(WEB_CLIENT_HOST, resolved);
+    }
+
+    fn note_wire_reset_for_client(&self, client_name: &str) {
+        for host_name in self.servers.keys() {
+            let client_host_id = self.client_host_id_for_server(host_name);
+            self.wire_dedup.note_client_reset(client_name, host_name);
+            if client_host_id != host_name {
+                self.wire_dedup
+                    .note_client_reset(client_name, client_host_id);
+            }
+        }
+    }
+
     pub fn web_http_pool(&self) -> Arc<SimHttpKeepAlivePool> {
         Arc::clone(&self.web_http_pool)
     }
@@ -2844,7 +3088,7 @@ impl SimWorld {
             })?
         };
         self.web_wire_log.record_http_call(WebHttpWireCall {
-            host: target_host,
+            host: target_host.clone(),
             at_ms: self.now_ms(),
             http_method: "POST".to_owned(),
             path: "/api/rpc".to_owned(),
@@ -2869,10 +3113,18 @@ impl SimWorld {
                 .unwrap_or("rpc error");
             bail!("{msg}");
         }
-        Ok((
-            parsed.get("result").cloned().unwrap_or(Value::Null),
-            raw_len,
-        ))
+        let result = parsed.get("result").cloned().unwrap_or(Value::Null);
+        if is_wire_dedup_audited_rpc(method) {
+            self.wire_dedup.record_rpc_response(
+                WireChannel::WebMobile,
+                WEB_CLIENT_HOST,
+                &target_host,
+                method,
+                &params,
+                &result,
+            );
+        }
+        Ok((result, raw_len))
     }
 
     /// Executes an authenticated `POST /api/rpc` call from `"web-client"` to
@@ -3338,6 +3590,9 @@ impl SimWorld {
             .filter(|d| d.is_framed());
         let m = method.to_owned();
         let active = active_project_id.map(str::to_owned);
+        let audit_params = is_wire_dedup_audited_rpc(method).then(|| params.clone());
+        let wire_dedup = Arc::clone(&self.wire_dedup);
+        let client_label = client_id.to_owned();
         self.trace.record_actor(
             self.step_count,
             self.elapsed_ms(),
@@ -3352,8 +3607,10 @@ impl SimWorld {
             .send(ClientCommand {
                 run: Box::new(move |c| {
                     Box::pin(async move {
+                        let resolved_host =
+                            c.resolve_target_host(&m_run, &params, active.as_deref());
                         let res = if let Some(driver) = local_driver_opt
-                            && c.resolve_target_host(&m_run, &params, active.as_deref()) == "local"
+                            && resolved_host == "local"
                             && !(m_run == "notifications.read_all"
                                 && params["host_id"].is_null()
                                 && params["project_id"]
@@ -3364,7 +3621,19 @@ impl SimWorld {
                                 m_run == "env.save" && params["scope"].as_str() == Some("global");
                             match driver.call_framed_async(&m_run, params).await {
                                 Ok(val) => {
-                                    let _ = driver.refresh_framed_cache_async().await;
+                                    if !is_framed_local_read_only_rpc(&m_run) {
+                                        let _ = driver.refresh_framed_cache_async().await;
+                                        if matches!(
+                                            m_run.as_str(),
+                                            "project.create"
+                                                | "card.create"
+                                                | "chat.thread.create"
+                                                | "bot.create"
+                                                | "terminal.create"
+                                        ) {
+                                            let _ = c.merged_snapshot();
+                                        }
+                                    }
                                     if is_global_env {
                                         c.wake_all();
                                     }
@@ -3375,6 +3644,18 @@ impl SimWorld {
                         } else {
                             c.call_routed_async(&m_run, params, active.as_deref()).await
                         };
+                        if let (Ok(val), Some(req_params)) = (&res, audit_params.as_ref())
+                            && is_live_wire_rpc_response(&c, &resolved_host, val)
+                        {
+                            wire_dedup.record_rpc_response(
+                                WireChannel::NodeSync,
+                                &client_label,
+                                &resolved_host,
+                                &m_run,
+                                req_params,
+                                val,
+                            );
+                        }
                         let _ = tx.send(res);
                     })
                 }),
@@ -3432,6 +3713,9 @@ impl SimWorld {
     ) -> Result<Value> {
         let m = method.to_owned();
         let active = active_project_id.map(str::to_owned);
+        let audit_params = is_wire_dedup_audited_rpc(method).then(|| params.clone());
+        let wire_dedup = Arc::clone(&self.wire_dedup);
+        let client_label = client_id.to_owned();
         let local_driver_opt = self
             .clients
             .get(client_id)
@@ -3445,8 +3729,9 @@ impl SimWorld {
             format!("{m} has_active={}", active.is_some()),
         );
         self.client_exec_on(client_id, 120_000, move |c| async move {
-            if let Some(driver) = local_driver_opt
-                && c.resolve_target_host(&m, &params, active.as_deref()) == "local"
+            let resolved_host = c.resolve_target_host(&m, &params, active.as_deref());
+            let val = if let Some(driver) = local_driver_opt
+                && resolved_host == "local"
                 && !(m == "notifications.read_all"
                     && params["host_id"].is_null()
                     && params["project_id"]
@@ -3455,24 +3740,39 @@ impl SimWorld {
             {
                 let is_global_env = m == "env.save" && params["scope"].as_str() == Some("global");
                 let val = driver.call_framed_async(&m, params).await?;
-                if !matches!(
-                    m.as_str(),
-                    "app.ping"
-                        | "app.state"
-                        | "runtime.state"
-                        | "schedule.list"
-                        | "workflow.sources"
-                        | "viewer.presence"
-                        | "review.preview"
-                ) {
+                if !is_framed_local_read_only_rpc(&m) {
                     let _ = driver.refresh_framed_cache_async().await;
+                    if matches!(
+                        m.as_str(),
+                        "project.create"
+                            | "card.create"
+                            | "chat.thread.create"
+                            | "bot.create"
+                            | "terminal.create"
+                    ) {
+                        let _ = c.merged_snapshot();
+                    }
                 }
                 if is_global_env {
                     c.wake_all();
                 }
-                return Ok(val);
+                val
+            } else {
+                c.call_routed_async(&m, params, active.as_deref()).await?
+            };
+            if let Some(req_params) = audit_params.as_ref()
+                && is_live_wire_rpc_response(&c, &resolved_host, &val)
+            {
+                wire_dedup.record_rpc_response(
+                    WireChannel::NodeSync,
+                    &client_label,
+                    &resolved_host,
+                    &m,
+                    req_params,
+                    &val,
+                );
             }
-            c.call_routed_async(&m, params, active.as_deref()).await
+            Ok(val)
         })
     }
 
@@ -3487,6 +3787,8 @@ impl SimWorld {
 
     pub fn client_call_all(&mut self, method: &str, params: Value) -> Result<Value> {
         let m = method.to_owned();
+        let audit_params = is_wire_dedup_audited_rpc(method).then(|| params.clone());
+        let wire_dedup = Arc::clone(&self.wire_dedup);
         self.trace.record_actor(
             self.step_count,
             self.elapsed_ms(),
@@ -3500,6 +3802,18 @@ impl SimWorld {
             for (hid, res) in results {
                 match res {
                     Ok(v) => {
+                        if let Some(req_params) = audit_params.as_ref()
+                            && is_live_wire_rpc_response(&c, &hid, &v)
+                        {
+                            wire_dedup.record_rpc_response(
+                                WireChannel::NodeSync,
+                                PRIMARY_CLIENT,
+                                &hid,
+                                &m,
+                                req_params,
+                                &v,
+                            );
+                        }
                         map.insert(hid, json!({ "ok": v }));
                     }
                     Err(e) => {
@@ -3647,6 +3961,15 @@ impl SimWorld {
 
     /// Triggers `MultiHostClient::reconnect` inside `"ui-client"`'s Turmoil runtime.
     pub fn client_reconnect(&mut self, host_id: Option<&str>) -> Result<()> {
+        if let Some(hid) = host_id {
+            let resolved = self.resolve_server_name(hid);
+            self.wire_dedup.note_client_reset(PRIMARY_CLIENT, hid);
+            if resolved != hid {
+                self.wire_dedup.note_client_reset(PRIMARY_CLIENT, resolved);
+            }
+        } else {
+            self.note_wire_reset_for_client(PRIMARY_CLIENT);
+        }
         let hid = host_id.map(str::to_owned);
         self.trace.record_actor(
             self.step_count,
@@ -3862,6 +4185,7 @@ impl SimWorld {
         }
         handle.crashed.store(true, Ordering::SeqCst);
         self.web_http_pool.clear_host(&name);
+        self.note_wire_reset_for_server(&name);
         self.faulted_hosts.insert(name.clone());
         self.sim.crash(name.as_str());
         self.fault_count += 1;
@@ -3891,6 +4215,8 @@ impl SimWorld {
             drop(srv);
         }
         handle.crashed.store(true, Ordering::SeqCst);
+        self.web_http_pool.clear_host(&name);
+        self.note_wire_reset_for_server(&name);
         self.sim.crash(name.as_str());
         self.hit("fault.server_stop_graceful");
         self.trace.record_actor(
@@ -3921,6 +4247,7 @@ impl SimWorld {
         handle.crashed.store(false, Ordering::SeqCst);
         handle.ever_bounced.store(true, Ordering::SeqCst);
         self.web_http_pool.clear_host(&name);
+        self.note_wire_reset_for_server(&name);
         self.faulted_hosts.insert(name.clone());
         self.sim.bounce(name.as_str());
         self.hit("fault.server_bounce");
@@ -3980,6 +4307,7 @@ impl SimWorld {
             drop(c);
         }
         handle.crashed.store(true, Ordering::SeqCst);
+        self.note_wire_reset_for_client(client_name);
         self.sim.crash(client_name);
         self.fault_count += 1;
         self.hit("fault.client_crash");
@@ -4011,6 +4339,7 @@ impl SimWorld {
             drop(c);
         }
         handle.crashed.store(false, Ordering::SeqCst);
+        self.note_wire_reset_for_client(client_name);
         self.sim.bounce(client_name);
         self.hit("fault.client_bounce");
         self.trace.record_actor(
@@ -4253,6 +4582,9 @@ impl SimWorld {
                 .collect();
             if !reconnect_targets.is_empty() {
                 had_reconnect = true;
+                for name in &reconnect_targets {
+                    self.wire_dedup.note_client_reset(cname, name);
+                }
             }
             let remotes_c = remotes.clone();
             self.client_exec_on(cname, 30_000, move |c| async move {

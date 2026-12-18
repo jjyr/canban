@@ -25,7 +25,7 @@
 //!    reconnect indicator (`MOBILE_HEADER_RECONNECT_A11Y_LABEL` + `compute_mobile_header_reconnect_status`).
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
@@ -35,10 +35,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use canban_app_server::PushEvent;
+use canban_client::ClientEvent;
 use canban_types::{
-    ChatMessage, ChatMessageStatus, HostConnectionState, HostSummary, Snapshot, SyncAction,
-    SyncItemView,
+    ChatContentPart, ChatMessage, ChatMessageStatus, HostConnectionState, HostSummary, MAIN_BOT_ID,
+    Snapshot, SyncAction, SyncItemView,
 };
 use canban_ui::{
     backend::{BackendEvent, ClientBackend, UiBackend},
@@ -68,11 +68,20 @@ use tokio::sync::{mpsc, oneshot};
 use crate::{
     acp_fake::{SimAcpPermissionSpec, SimAcpScriptedTurn},
     net::StreamFaultConfig,
-    oracle::InvariantOracle,
-    oracle_bots::check_bots_invariants,
+    oracle::{
+        InvariantOracle, assert_host_converged, assert_task_timeline_events_parity,
+        assert_webui_snapshot_converged,
+    },
+    oracle_bots::{
+        assert_bot_memory_rpc_parity, assert_bots_snapshot_parity,
+        assert_chat_messages_content_complete, check_bots_invariants,
+    },
     scenarios::finalize_digest,
     webui_sim::{WebUiSimSession, web_msg_text},
-    world::{ClientCallHandle, PRIMARY_CLIENT, SimWorld, SimWorldConfig, run_with_world},
+    wire_telemetry::WireChannel,
+    world::{
+        ClientCallHandle, PRIMARY_CLIENT, SimWorld, SimWorldConfig, WEB_CLIENT_HOST, run_with_world,
+    },
 };
 
 const ACT_CONTROL: &str = "__multihost_ui_control";
@@ -1013,6 +1022,7 @@ impl DesktopSimSession {
         let now_ms = world.now_ms();
         self.sync_clock_to(now_ms);
         self.act(move |ui| {
+            ui.snapshot_epoch.update(|v| *v += 1);
             ui.hosts.set(hosts);
             ui.runtime_clock.set(now_ms);
             ui.utility_clock.set(now_ms / 1000);
@@ -1476,6 +1486,7 @@ impl MobileSimSession {
         let now_ms = world.now_ms();
         self.sync_clock_to(now_ms);
         self.act(move |ui, _| {
+            ui.snapshot_epoch.update(|v| *v += 1);
             ui.hosts.set(hosts);
             ui.runtime_clock.set(now_ms);
             ui.utility_clock.set(now_ms / 1000);
@@ -2374,7 +2385,7 @@ pub fn run(seed: u64) -> Result<u64> {
             "Issue 3: outbox must flush completely after reconnect, remaining: {:?}",
             world.client_sync_items()
         );
-        // Verify FIFO persistence on `devpc` server!
+        // [B-ORACLE] Verify FIFO persistence directly on authoritative `devpc` server DB!
         let devpc_msgs_val = world.server_call(
             "devpc",
             "chat.messages.list",
@@ -2408,6 +2419,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 .any(|t| t.id == offline_created_tid),
             "Issue 3e: offline-created conversation {offline_created_tid:?} not persisted on devpc"
         );
+        // [B-ORACLE] Verify chained offline-created thread & card thread persistence in authoritative server DB.
         let chained_server_msgs: Vec<ChatMessage> = serde_json::from_value(
             world.server_call(
                 "devpc",
@@ -2422,6 +2434,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 .any(|m| msg_text(m).contains("Offline chained msg into new thread")),
             "Issue 3e: FIFO replay must persist chained message into offline-created thread {offline_created_tid:?}, got {chained_server_msgs:?}"
         );
+        // [B-ORACLE] Verify card thread persistence directly in authoritative server DB.
         let card_thread_msgs: Vec<ChatMessage> = serde_json::from_value(
             world.server_call(
                 "devpc",
@@ -2575,8 +2588,10 @@ pub fn run(seed: u64) -> Result<u64> {
                 .iter()
                 .any(|item| item.host_id == "devpc" && item.kind == "Create Conversation");
             let pid = devpc_proj.clone();
-            let done_creating = sess.read(move |ui| !ui.is_creating_conversation(&pid))?;
-            Ok(has_create && done_creating)
+            let done_creating = sess.read(move |ui| {
+                !ui.is_creating_conversation(&pid) && !ui.pending.get_untracked()
+            })?;
+            Ok(has_create && done_creating && sess.in_flight.is_empty())
         })?;
         let discard_tid = s.read(|ui| ui.chats.selected_thread.get_untracked())?;
         ensure!(
@@ -2672,10 +2687,10 @@ pub fn run(seed: u64) -> Result<u64> {
         };
         ensure!(
             !ghost_in_committed_overlay,
-            "Issue 3h: offline-queued ChatThreadCreate leaked into CommittedWrites overlay after SyncAction::Discard!"
+            "Issue 3h: offline-queued ChatThreadCreate ({discard_tid:?}) leaked into CommittedWrites overlay after SyncAction::Discard!"
         );
 
-        // While STILL partitioned, approve permission directly on `devpc` so turn completes naturally!
+        // [B-PEER-FAULT] While STILL partitioned, approve permission directly on `devpc` so turn completes naturally!
         let _ = world.server_call(
             "devpc",
             "action.resolve",
@@ -2861,6 +2876,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 .into_iter()
                 .any(|h| h.id == "devpc" && !h.is_connected()))
         })?;
+        // [B-PEER-FAULT] Peer writes a message on `devpc` while primary client is partitioned.
         let _ = world.server_call(
             "devpc",
             "chat.send",
@@ -3012,6 +3028,7 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // 3c. Incremental `after_sequence` fetch against a cold/evicted `ReadCache` MUST NOT
         //     persist a truncated tail-only page into `ReadCache` (catches #12 Finding 2!).
+        // [B-SETUP] Seed an incremental-sync fixture thread on `devpc` before client caches it.
         world.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(5));
         let thread_inc = world.server_call(
             "devpc",
@@ -3024,6 +3041,7 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("thread_inc missing id")?
             .to_owned();
+        // [B-SETUP] Seed message 1 before client opens `thread_inc`.
         let _ = world.server_call(
             "devpc",
             "chat.send",
@@ -3034,6 +3052,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 "trigger_turn": false,
             }),
         )?;
+        // [B-SETUP] Seed message 2 before client opens `thread_inc`.
         let _ = world.server_call(
             "devpc",
             "chat.send",
@@ -3709,6 +3728,7 @@ pub fn run(seed: u64) -> Result<u64> {
         //   REAL `mobile::screen` + `WebSyncEngine` + REAL `canban-web` gateway
         //   HTTP `/api/rpc` + WS `/api/events`) under WAN Latency & Offline Reload
         // =====================================================================
+        // [B-SETUP] Seed initial WebUI thread and card fixtures on `local-server` before WebUI mounts.
         let web_one_way_ms = 750 + (seed % 3) * 350;
         let web_tid = world.server_call(
             "local-server",
@@ -3721,6 +3741,7 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("web_tid missing id")?
             .to_owned();
+        // [B-SETUP] Seed initial card fixture on `local-server` before WebUI mounts.
         let web_card = world.server_call(
             "local-server",
             "card.create",
@@ -3909,6 +3930,7 @@ pub fn run(seed: u64) -> Result<u64> {
         // 1.5s WAN RTT -> Card B mutation starts while Card A mutation is STILL in flight with
         // ZERO `"already in progress"` rejection!
         {
+            // [B-SETUP] Seed two distinct cards for concurrent WebUI move test.
             let web_conc_a = world.server_call(
                 "local-server",
                 "card.create",
@@ -3920,6 +3942,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 .as_str()
                 .context("web_conc_a id missing")?
                 .to_owned();
+            // [B-SETUP] Seed second card for concurrent WebUI move test.
             let web_conc_b = world.server_call(
                 "local-server",
                 "card.create",
@@ -3975,6 +3998,7 @@ pub fn run(seed: u64) -> Result<u64> {
         // Phase 6b: WebUI Offline Queuing (`chat.cancel`, `chat.send`, `chat.steer`,
         // `chat.thread.create`, `card.move`, and REAL mounted-button `action.resolve`) +
         // JSON `localStorage` Reload + FIFO Reconnect Flush with 0 Duplicates & 0 Spurious Turns!
+        // [B-SETUP] Seed permission-gated thread on `local-server` for WebUI offline `action.resolve` test.
         let web_perm_tid = world.server_call(
             "local-server",
             "chat.thread.create",
@@ -3996,6 +4020,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 ..SimAcpScriptedTurn::default()
             });
         }
+        // [B-SETUP] Trigger permission-gated turn so WebUI observes the pending action.
         let _ = world.server_call(
             "local-server",
             "chat.send",
@@ -5132,6 +5157,7 @@ pub fn run(seed: u64) -> Result<u64> {
         //     `ChatDelta` MUST NEVER truncate text or rewind status back to `Streaming` across
         //     Desktop, Native Mobile, AND WebUI (`WebSyncEngine` + `ReadCache`)!
         let raw_phase7_tid = canban_types::unqualified_entity_id(&phase7_tid).to_owned();
+        // [B-ORACLE] Wait until `devpc` authoritative DB has the completed message before building stale fixture.
         world.wait_until(10_000, |w| {
             let list = w.server("devpc").unwrap().call(
                 "chat.messages.list",
@@ -5144,6 +5170,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     && msg_text(m).contains("AsymmetricWanPart2")
             }))
         })?;
+        // [B-ORACLE] Read authoritative server messages to build stale-response regression fixture.
         let devpc_auth_list = world.server_call(
             "devpc",
             "chat.messages.list",
@@ -5355,6 +5382,7 @@ pub fn run(seed: u64) -> Result<u64> {
         // state AND `WebSyncEngine`'s `ReadCache`!
         {
             let web_list_params = json!({ "thread_id": web_tid, "limit": 100 });
+            // [B-ORACLE] Read authoritative server messages to build stale-response regression fixture.
             let web_auth = world.server_call(
                 "local-server",
                 "chat.messages.list",
@@ -5482,7 +5510,9 @@ pub fn run(seed: u64) -> Result<u64> {
             });
         }
         s.clear_rpc_log();
-        let mut devpc_push_rx = world.server("devpc").unwrap().subscribe_push();
+        let _ = world.drain_client_events();
+        let devpc_conn_id = world.wire_connection_id(PRIMARY_CLIENT, "devpc");
+        // [B-ORACLE] Read server `app.state` counter for efficiency telemetry.
         let devpc_app_state_before_50 = world.server("devpc").unwrap().app_state_call_count();
         s.act(|ui| {
             ui.chats.draft.set("Run 50-chunk efficiency turn".into());
@@ -5491,15 +5521,19 @@ pub fn run(seed: u64) -> Result<u64> {
         let mut seen_inc_chunks = 0usize;
         let mut state_changed_during_50 = 0usize;
         let mut turn50_done = false;
+        let mut suppress_window_active = false;
         let mut list_rpcs_at_c2: Option<usize> = None;
-        s.pump_until(world, 25_000, true, |sess, _| {
-            while let Ok(ev) = devpc_push_rx.try_recv() {
+        let pump_50_res = s.pump_until(world, 25_000, true, |sess, w| {
+            for ev in w.drain_client_events() {
                 match ev {
-                    PushEvent::ChatDelta {
+                    ClientEvent::ChatDelta {
+                        host_id,
                         thread_id,
                         patch: Some(patch_val),
                         ..
-                    } if thread_id == raw_phase7_tid => {
+                    } if host_id == "devpc"
+                        && canban_types::unqualified_entity_id(&thread_id) == raw_phase7_tid =>
+                    {
                         if let Ok(parsed) =
                             serde_json::from_value::<canban_bots::ChatDeltaPatch>(patch_val)
                         {
@@ -5508,19 +5542,52 @@ pub fn run(seed: u64) -> Result<u64> {
                                 | canban_bots::ChatDeltaPatch::AppendThinking { .. }
                                 | canban_bots::ChatDeltaPatch::UpsertPart { .. } => {
                                     seen_inc_chunks += 1;
+                                    // Start suppression after chunk 5 so the initial `chat.send`
+                                    // `StateChanged` (debounced 30ms + 1 RTT in MultiHostClient)
+                                    // has already settled; any chunk-induced StateChanged across
+                                    // chunks 5..45 immediately fails both WireDedupAudit and P7A.
+                                    if !suppress_window_active && (5..45).contains(&seen_inc_chunks)
+                                    {
+                                        w.wire_dedup_audit().set_suppress_state_changed_window(
+                                            WireChannel::NodeSync,
+                                            &devpc_conn_id,
+                                            true,
+                                        );
+                                        suppress_window_active = true;
+                                    } else if suppress_window_active && seen_inc_chunks >= 45 {
+                                        w.wire_dedup_audit().set_suppress_state_changed_window(
+                                            WireChannel::NodeSync,
+                                            &devpc_conn_id,
+                                            false,
+                                        );
+                                        suppress_window_active = false;
+                                    }
                                 }
                                 canban_bots::ChatDeltaPatch::FullMessage { message } => {
                                     if message.status == ChatMessageStatus::Completed
                                         && seen_inc_chunks > 0
                                     {
                                         turn50_done = true;
+                                        if suppress_window_active {
+                                            w.wire_dedup_audit().set_suppress_state_changed_window(
+                                                WireChannel::NodeSync,
+                                                &devpc_conn_id,
+                                                false,
+                                            );
+                                            suppress_window_active = false;
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                    PushEvent::StateChanged { .. }
-                        if seen_inc_chunks > 0 && seen_inc_chunks < 50 && !turn50_done =>
+                    ClientEvent::Host {
+                        host_id,
+                        event: canban_types::AppEvent::Changed { topic, .. },
+                    } if host_id == "devpc"
+                        && topic != "hosts"
+                        && (5..49).contains(&seen_inc_chunks)
+                        && !turn50_done =>
                     {
                         state_changed_during_50 += 1;
                     }
@@ -5531,15 +5598,32 @@ pub fn run(seed: u64) -> Result<u64> {
                 list_rpcs_at_c2 = Some(sess.rpc_count("chat.messages.list"));
             }
             Ok(sess.mounted.text("F49-"))
-        })?;
+        });
+        if suppress_window_active {
+            world.wire_dedup_audit().set_suppress_state_changed_window(
+                WireChannel::NodeSync,
+                &devpc_conn_id,
+                false,
+            );
+        }
+        pump_50_res?;
+        // [B-ORACLE] Read server `app.state` counter for efficiency telemetry.
         let devpc_app_state_after_50 = world.server("devpc").unwrap().app_state_call_count();
         let app_state_delta_50 = devpc_app_state_after_50.saturating_sub(devpc_app_state_before_50);
         let list_rpcs_during_50 = s.rpc_count("chat.messages.list");
         let list_rpcs_mid_stream = list_rpcs_during_50.saturating_sub(list_rpcs_at_c2.unwrap_or(0));
         ensure!(
-            state_changed_during_50 == 0,
-            "Phase 8c P7A VIOLATION: 50-chunk turn emitted {state_changed_during_50} PushEvent::StateChanged frames during streaming (expected 0)"
+            seen_inc_chunks >= 40,
+            "Phase 8c STREAMING COVERAGE VIOLATION: expected >= 40 incremental ChatDelta wire frames over turmoil TCP, got {seen_inc_chunks}"
         );
+        ensure!(
+            state_changed_during_50 == 0,
+            "Phase 8c P7A VIOLATION: 50-chunk turn emitted {state_changed_during_50} StateChanged wire frames during streaming (expected 0)"
+        );
+        world
+            .wire_dedup_audit()
+            .assert_all_clean()
+            .map_err(|msg| anyhow!("Phase 8c WireDedupAudit violation: {msg}"))?;
         ensure!(
             app_state_delta_50 <= 1,
             "Phase 8c EFFICIENCY VIOLATION: 50-chunk turn triggered {app_state_delta_50} app.state calls on devpc (expected <= 1)"
@@ -5548,18 +5632,22 @@ pub fn run(seed: u64) -> Result<u64> {
             list_rpcs_during_50 <= 1 && list_rpcs_mid_stream == 0,
             "Phase 8c EFFICIENCY VIOLATION: 50-chunk turn triggered {list_rpcs_during_50} chat.messages.list RPCs total ({list_rpcs_mid_stream} mid-stream) on already-open Desktop thread (expected <=1 total, 0 mid-stream)"
         );
-        // Verify `if_none_match` (`unchanged: true`, `<= 160B`) on `devpc` too (P7B)!
+        // Verify `if_none_match` (`unchanged: true`, `<= 160B`) on `devpc` over real `turmoil` TCP (P7B)!
         {
-            let s1 = world.server_call("devpc", "app.state", json!({ "view": "mobile" }))?;
+            let s1 = world.client_call(
+                "app.state",
+                json!({ "host_id": "devpc", "view": "mobile" }),
+                None,
+            )?;
             let etag = s1["snapshot"]["state_hash"]
                 .as_str()
                 .or_else(|| s1["state_hash"].as_str())
                 .context("Phase 8c: devpc app.state missing state_hash")?
                 .to_owned();
-            let s2 = world.server_call(
-                "devpc",
+            let s2 = world.client_call(
                 "app.state",
-                json!({ "view": "mobile", "if_none_match": etag }),
+                json!({ "host_id": "devpc", "view": "mobile", "if_none_match": etag }),
+                None,
             )?;
             let s2_bytes = serde_json::to_vec(&s2)?.len();
             ensure!(
@@ -5630,8 +5718,689 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         world.hit("multihost_ui.item7_idle_zero_rpc_and_streaming_efficiency");
 
+        // =====================================================================
+        // PHASE 9: Extreme-Network Content Completeness & Zero-Duplicate Stress
+        //   High WAN latency (1500ms-3000ms RTT) + jitter/packet-loss + mid-stream
+        //   partition/TCP drop + reconnect across Remote Desktop (`PRIMARY_CLIENT`),
+        //   Mobile (`mobile-client` + mounted `ms`), and WebUI (`web-client` -> `devpc`)
+        //   verifying Task + Conversation (`Thinking`+`ToolCall`+`Text`+`RichEmbed`)
+        //   + Bot (`bot.update`+`bot.memory`+`bot.schedule`+`PendingAction`) parity
+        //   and universal `WireDedupAudit` cleanliness!
+        // =====================================================================
+        {
+            const MOBILE_CLIENT: &str = "mobile-client";
+            world.add_client(MOBILE_CLIENT, false)?;
+            world.heal_and_quiesce(15_000)?;
+            let mut web_devpc = WebUiSimSession::new(world, "devpc", seed ^ 0x9E7D, 120, 180)?;
+
+            // Apply extreme WAN latency (1500ms-3000ms RTT = 750ms..=1500ms one-way) + jitter + loss.
+            let apply_extreme_wan = |w: &mut SimWorld, with_loss: bool| {
+                w.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(750));
+                w.set_link_max_message_latency(
+                    PRIMARY_CLIENT,
+                    "devpc",
+                    Duration::from_millis(1_500),
+                );
+                w.set_link_latency(MOBILE_CLIENT, "devpc", Duration::from_millis(800));
+                w.set_link_max_message_latency(
+                    MOBILE_CLIENT,
+                    "devpc",
+                    Duration::from_millis(1_500),
+                );
+                w.set_link_latency(WEB_CLIENT_HOST, "devpc", Duration::from_millis(750));
+                w.set_link_max_message_latency(
+                    WEB_CLIENT_HOST,
+                    "devpc",
+                    Duration::from_millis(1_500),
+                );
+                if with_loss {
+                    w.set_link_fail_rate(PRIMARY_CLIENT, "devpc", 0.02);
+                    w.set_link_fail_rate(MOBILE_CLIENT, "devpc", 0.02);
+                }
+                w.stream_fault_policy().set_for_host(
+                    "devpc",
+                    StreamFaultConfig {
+                        extra_read_latency_ms: 80,
+                        extra_write_latency_ms: 40,
+                        ..StreamFaultConfig::default()
+                    },
+                );
+            };
+            let restore_normal_wan = |w: &mut SimWorld| {
+                w.repair_all();
+                w.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(5));
+                w.set_link_max_message_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(20));
+                w.set_link_latency(MOBILE_CLIENT, "devpc", Duration::from_millis(5));
+                w.set_link_max_message_latency(MOBILE_CLIENT, "devpc", Duration::from_millis(20));
+                w.set_link_latency(WEB_CLIENT_HOST, "devpc", Duration::from_millis(5));
+                w.set_link_max_message_latency(WEB_CLIENT_HOST, "devpc", Duration::from_millis(20));
+            };
+
+            // 9a. Task content: rich card create/update + multi-client comments under extreme WAN + partition.
+            apply_extreme_wan(world, true);
+            let rich_body_v1 = format!(
+                "# Extreme WAN Task ({seed})\n\n- [x] Initial spec\n- [ ] Multi-client parity\n\n```rust\nfn parity() -> bool {{ true }}\n```\n"
+            );
+            let rich_body_v2 = format!(
+                "{rich_body_v1}\n## Updated Under 3s WAN RTT\nUnicode check: ✅ ΔΣΩ — zero truncation."
+            );
+            let extreme_card = world.client_call(
+                "card.create",
+                json!({
+                    "host_id": "devpc",
+                    "project_id": devpc_proj,
+                    "title": format!("Extreme WAN Card {seed}"),
+                    "body": rich_body_v1,
+                    "request_key": format!("extreme-card-create-{seed}"),
+                }),
+                Some(&devpc_proj),
+            )?;
+            let extreme_card_id = extreme_card["id"]
+                .as_str()
+                .context("Phase 9a: extreme card.create missing id")?
+                .to_owned();
+            let raw_extreme_card_id =
+                canban_types::unqualified_entity_id(&extreme_card_id).to_owned();
+            let extreme_card_rev = extreme_card["revision"].as_u64().unwrap_or(1);
+
+            let _ = world.client_call(
+                "card.update",
+                json!({
+                    "host_id": "devpc",
+                    "card_id": extreme_card_id,
+                    "revision": extreme_card_rev,
+                    "title": format!("Extreme WAN Card Updated {seed}"),
+                    "body": rich_body_v2,
+                    "stage": "in_progress",
+                    "request_key": format!("extreme-card-update-{seed}"),
+                }),
+                Some(&devpc_proj),
+            )?;
+            // Add comments from Remote Desktop, Mobile, AND WebUI over real turmoil TCP!
+            let _ = world.client_call(
+                "comment.add",
+                json!({
+                    "host_id": "devpc",
+                    "card_id": extreme_card_id,
+                    "body": format!("Desktop comment under 3s WAN ({seed})"),
+                    "request_key": format!("extreme-cmt-desk-{seed}"),
+                }),
+                Some(&devpc_proj),
+            )?;
+            let _ = world.client_call_on(
+                MOBILE_CLIENT,
+                "comment.add",
+                json!({
+                    "host_id": "devpc",
+                    "card_id": extreme_card_id,
+                    "body": format!("Mobile comment under 3s WAN ({seed})"),
+                    "request_key": format!("extreme-cmt-mob-{seed}"),
+                }),
+                Some(&devpc_proj),
+            )?;
+            let _ = world.web_rpc(
+                "devpc",
+                web_devpc.session_token(),
+                "comment.add",
+                json!({
+                    "card_id": raw_extreme_card_id,
+                    "body": format!("WebUI comment under 3s WAN ({seed})"),
+                    "request_key": format!("extreme-cmt-web-{seed}"),
+                }),
+            )?;
+
+            // Transient partition + reconnect after task writes.
+            world.partition(PRIMARY_CLIENT, "devpc");
+            world.partition(MOBILE_CLIENT, "devpc");
+            world.advance(Duration::from_millis(500))?;
+            restore_normal_wan(world);
+            world.heal_and_quiesce(20_000)?;
+            web_devpc.set_wan_latency(20, 20);
+            let _ = web_devpc.refresh_server_snapshot_if_changed_world(world)?;
+
+            // [B-ORACLE] Compare authoritative Server DB snapshot & timeline events against Desktop, Mobile, WebUI!
+            let srv_snap_9a = world.server("devpc").unwrap().snapshot()?;
+            let empty_conflicts = BTreeSet::new();
+            assert_host_converged(
+                "devpc",
+                &srv_snap_9a,
+                &world.client_merged_snapshot()?,
+                &empty_conflicts,
+            )?;
+            assert_host_converged(
+                "devpc",
+                &srv_snap_9a,
+                &world.client_merged_snapshot_on(MOBILE_CLIENT)?,
+                &empty_conflicts,
+            )?;
+            assert_webui_snapshot_converged(&srv_snap_9a, &web_devpc.merged_snapshot(), "devpc")?;
+
+            let mut srv_card_events: Vec<canban_types::Event> = world
+                .server("devpc")
+                .unwrap()
+                .events()?
+                .into_iter()
+                .filter(|e| e.card_id == raw_extreme_card_id)
+                .collect();
+            srv_card_events.sort_by_key(|e| e.sequence);
+            let comment_count = srv_card_events
+                .iter()
+                .filter(|e| e.kind == "comment.created")
+                .count();
+            ensure!(
+                comment_count >= 3,
+                "Phase 9a: expected >= 3 comment.created events on extreme card, got {comment_count} (total events={})",
+                srv_card_events.len()
+            );
+            let desk_tl: Vec<canban_types::Event> = serde_json::from_value(
+                world.client_call(
+                    "timeline.list",
+                    json!({ "host_id": "devpc", "card_id": extreme_card_id, "limit": 200, "view": "full" }),
+                    Some(&devpc_proj),
+                )?["events"]
+                    .clone(),
+            )?;
+            let mob_tl: Vec<canban_types::Event> = serde_json::from_value(
+                world.client_call_on(
+                    MOBILE_CLIENT,
+                    "timeline.list",
+                    json!({ "host_id": "devpc", "card_id": extreme_card_id, "limit": 200, "view": "full" }),
+                    Some(&devpc_proj),
+                )?["events"]
+                    .clone(),
+            )?;
+            let web_tl: Vec<canban_types::Event> = serde_json::from_value(
+                world.web_rpc(
+                    "devpc",
+                    web_devpc.session_token(),
+                    "timeline.list",
+                    json!({ "card_id": raw_extreme_card_id, "limit": 200, "view": "full" }),
+                )?["events"]
+                    .clone(),
+            )?;
+            assert_task_timeline_events_parity(&srv_card_events, &desk_tl, "phase9a][desktop")?;
+            assert_task_timeline_events_parity(&srv_card_events, &mob_tl, "phase9a][mobile")?;
+            assert_task_timeline_events_parity(&srv_card_events, &web_tl, "phase9a][webui")?;
+
+            // 9b. Conversation content: multi-part streaming (`Thinking` + `ToolCall` + `Text` + `RichEmbed`)
+            //     with mid-stream TCP partition/drop + reconnect across Desktop, Mobile, AND WebUI!
+            let extreme_tid = world.client_call(
+                "chat.thread.create",
+                json!({
+                    "host_id": "devpc",
+                    "project_id": devpc_proj,
+                    "title": format!("Extreme WAN Multi-Part Thread {seed}"),
+                }),
+                Some(&devpc_proj),
+            )?["thread"]["id"]
+                .as_str()
+                .context("Phase 9b: chat.thread.create missing id")?
+                .to_owned();
+            let raw_extreme_tid = canban_types::unqualified_entity_id(&extreme_tid).to_owned();
+            // Seed a promotable message and promote it to create a real live `RichEmbed(kind: "card")`!
+            let promo_seed = world.client_call(
+                "chat.send",
+                json!({
+                    "host_id": "devpc",
+                    "thread_id": extreme_tid,
+                    "client_request_key": format!("extreme-promo-src-{seed}"),
+                    "text": format!("# Extreme Embed Card {seed}\nPromote to card for RichEmbed parity."),
+                    "trigger_turn": false,
+                }),
+                Some(&devpc_proj),
+            )?;
+            let promo_msg_id = promo_seed["message"]["id"]
+                .as_str()
+                .context("Phase 9b: promo_seed missing message.id")?
+                .to_owned();
+            let _ = world.client_call(
+                "chat.promote_to_card",
+                json!({
+                    "host_id": "devpc",
+                    "thread_id": extreme_tid,
+                    "message_id": promo_msg_id,
+                }),
+                Some(&devpc_proj),
+            )?;
+            world.heal_and_quiesce(15_000)?;
+            s.sync_world_snapshot(world)?;
+            ms.sync_world_snapshot(world)?;
+            let _ = web_devpc.refresh_server_snapshot_if_changed_world(world)?;
+
+            // Open the extreme thread in Desktop (`s`), Mobile (`ms`), and WebUI (`web_devpc`).
+            let qualified_extreme_tid = world
+                .client_merged_snapshot()?
+                .chat_threads
+                .iter()
+                .find(|t| canban_types::unqualified_entity_id(&t.id) == raw_extreme_tid)
+                .map(|t| t.id.clone())
+                .unwrap_or_else(|| extreme_tid.clone());
+            {
+                let tid = qualified_extreme_tid.clone();
+                s.act(move |ui| chats_state::open_thread(ui, tid))?;
+                let tid_m = qualified_extreme_tid.clone();
+                ms.act(move |_, st| {
+                    st.pop();
+                    st.push_chat(tid_m);
+                })?;
+                let tid_w = raw_extreme_tid.clone();
+                web_devpc.act(move |_, st| {
+                    st.push_chat(tid_w);
+                })?;
+            }
+            s.pump_until(world, 10_000, true, |sess, _| {
+                let tid = qualified_extreme_tid.clone();
+                sess.read(move |ui| {
+                    ui.chats
+                        .threads
+                        .with_untracked(|m| m.get(&tid).is_some_and(|st| st.initialized))
+                })
+            })?;
+            ms.pump_until(world, 10_000, true, |sess, _| {
+                Ok(sess.in_flight.is_empty() && sess.driver.requests.lock().unwrap().is_empty())
+            })?;
+            web_devpc.pump_until(world, 10_000, true, |sess, _| {
+                Ok(!sess.has_in_flight_or_pending())
+            })?;
+
+            // Enqueue a rich multi-part turn: `Thinking` + `ToolCall` + `Text`!
+            let mut multipart_updates = Vec::new();
+            for i in 0..4 {
+                multipart_updates.push(json!({
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": { "type": "text", "text": format!("ExtremeThink-{i:02} ") }
+                }));
+            }
+            multipart_updates.push(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": format!("tc-extreme-{seed}"),
+                "title": "Verify extreme WAN streaming",
+                "status": "running",
+                "rawInput": { "seed": seed, "host": "devpc" }
+            }));
+            multipart_updates.push(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": format!("tc-extreme-{seed}"),
+                "title": "Verify extreme WAN streaming",
+                "status": "completed",
+                "rawOutput": { "verified": true, "parts": 4 }
+            }));
+            for i in 0..10 {
+                multipart_updates.push(json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": format!("ExtremePart-{i:02}|") }
+                }));
+            }
+            if let Some(acp) = world.acp("devpc") {
+                acp.enqueue_turn(SimAcpScriptedTurn {
+                    updates: multipart_updates,
+                    inter_chunk_delay_ms: 90,
+                    ..SimAcpScriptedTurn::default()
+                });
+            }
+
+            // Re-apply extreme WAN latency + jitter (no loss on initial send, then hard mid-stream partition!).
+            apply_extreme_wan(world, false);
+            web_devpc.set_wan_latency(250, 350);
+            s.act(|ui| {
+                ui.chats.draft.set("Run extreme WAN multi-part turn".into());
+                chats_state::send_message(ui);
+            })?;
+
+            // Wait for initial chunks to begin arriving over 1500ms-3000ms WAN, then sever TCP mid-stream!
+            s.pump_until(world, 20_000, true, |sess, _| {
+                Ok(sess.mounted.text("ExtremePart-00|") || sess.mounted.text("ExtremeThink-00"))
+            })?;
+            world.partition(PRIMARY_CLIENT, "devpc");
+            world.partition(MOBILE_CLIENT, "devpc");
+            world.partition(WEB_CLIENT_HOST, "devpc");
+            web_devpc.set_offline(world, true)?;
+            world.advance(Duration::from_millis(1_400))?;
+
+            // Heal network partitions, reconnect WebUI WS, and let all clients catch up cleanly.
+            restore_normal_wan(world);
+            web_devpc.set_wan_latency(20, 20);
+            web_devpc.set_offline(world, false)?;
+            world.heal_and_quiesce(25_000)?;
+            s.sync_world_snapshot(world)?;
+            ms.sync_world_snapshot(world)?;
+            let _ = web_devpc.refresh_server_snapshot_if_changed_world(world)?;
+
+            // [B-ORACLE] Wait until the multi-part assistant turn is Completed on `devpc` DB.
+            world.wait_until(15_000, |w| {
+                let list = w.server("devpc").unwrap().call(
+                    "chat.messages.list",
+                    json!({ "thread_id": raw_extreme_tid, "limit": 100 }),
+                )?;
+                let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+                Ok(msgs.iter().any(|m| {
+                    m.status == ChatMessageStatus::Completed
+                        && msg_text(m).contains("ExtremePart-09|")
+                }))
+            })?;
+
+            // Pump Desktop, Mobile, and WebUI post-reconnect catch-up.
+            for _ in 0..4 {
+                s.step_world(world, true)?;
+                ms.step_world(world, true)?;
+                web_devpc.step_world(world, true)?;
+            }
+            {
+                let tid = qualified_extreme_tid.clone();
+                s.act(move |ui| {
+                    ui.chats.epoch.update(|e| *e = e.wrapping_add(1));
+                    chats_state::open_thread(ui, tid);
+                })?;
+                let tid_m = qualified_extreme_tid.clone();
+                ms.act(move |ui, st| {
+                    st.pop();
+                    st.push_chat(tid_m);
+                    ui.chats.epoch.update(|e| *e = e.wrapping_add(1));
+                })?;
+                let tid_w = raw_extreme_tid.clone();
+                web_devpc.act(move |ui, st| {
+                    st.pop();
+                    st.push_chat(tid_w);
+                    ui.chats.epoch.update(|e| *e = e.wrapping_add(1));
+                })?;
+            }
+            s.pump_until(world, 10_000, true, |sess, _| {
+                Ok(sess.in_flight.is_empty()
+                    && sess.driver.requests.lock().unwrap().is_empty()
+                    && sess.mounted.text("ExtremePart-09|"))
+            })?;
+            ms.pump_until(world, 10_000, true, |sess, _| {
+                Ok(sess.in_flight.is_empty()
+                    && sess.driver.requests.lock().unwrap().is_empty()
+                    && sess.mounted.text("ExtremePart-09|"))
+            })?;
+            web_devpc.pump_until(world, 10_000, true, |sess, _| {
+                Ok(!sess.has_in_flight_or_pending() && sess.mounted.text("ExtremePart-09|"))
+            })?;
+
+            // [B-ORACLE] Read authoritative server messages and verify all 4 part kinds exist!
+            let srv_extreme_msgs: Vec<ChatMessage> = serde_json::from_value(
+                world.server_call(
+                    "devpc",
+                    "chat.messages.list",
+                    json!({ "thread_id": raw_extreme_tid, "limit": 100 }),
+                )?["messages"]
+                    .clone(),
+            )?;
+            let has_thinking = srv_extreme_msgs.iter().any(|m| {
+                m.parts
+                    .iter()
+                    .any(|p| matches!(p, ChatContentPart::Thinking { text } if text.contains("ExtremeThink-03")))
+            });
+            let has_tool = srv_extreme_msgs.iter().any(|m| {
+                m.parts
+                    .iter()
+                    .any(|p| matches!(p, ChatContentPart::ToolCall { .. }))
+            });
+            let has_text = srv_extreme_msgs.iter().any(|m| {
+                m.parts
+                    .iter()
+                    .any(|p| matches!(p, ChatContentPart::Text { text } if text.contains("ExtremePart-09|")))
+            });
+            let has_embed = srv_extreme_msgs.iter().any(|m| {
+                m.parts
+                    .iter()
+                    .any(|p| matches!(p, ChatContentPart::RichEmbed(_)))
+            });
+            ensure!(
+                has_thinking && has_tool && has_text && has_embed,
+                "Phase 9b: server thread missing required multi-part kinds (thinking={has_thinking}, tool={has_tool}, text={has_text}, embed={has_embed})"
+            );
+
+            // Verify `assert_chat_messages_content_complete` on Remote Desktop, Mobile, AND WebUI!
+            let desk_rpc_msgs: Vec<ChatMessage> = serde_json::from_value(
+                world.client_call(
+                    "chat.messages.list",
+                    json!({ "host_id": "devpc", "thread_id": extreme_tid, "limit": 100 }),
+                    Some(&devpc_proj),
+                )?["messages"]
+                    .clone(),
+            )?;
+            let mob_rpc_msgs: Vec<ChatMessage> = serde_json::from_value(
+                world.client_call_on(
+                    MOBILE_CLIENT,
+                    "chat.messages.list",
+                    json!({ "host_id": "devpc", "thread_id": extreme_tid, "limit": 100 }),
+                    Some(&devpc_proj),
+                )?["messages"]
+                    .clone(),
+            )?;
+            let web_rpc_msgs: Vec<ChatMessage> = serde_json::from_value(
+                world.web_rpc(
+                    "devpc",
+                    web_devpc.session_token(),
+                    "chat.messages.list",
+                    json!({ "thread_id": raw_extreme_tid, "limit": 100 }),
+                )?["messages"]
+                    .clone(),
+            )?;
+            let desk_ui_msgs = {
+                let tid = qualified_extreme_tid.clone();
+                s.read(move |ui| {
+                    ui.chats.threads.with_untracked(|m| {
+                        m.get(&tid)
+                            .map(|st| st.messages.clone())
+                            .unwrap_or_default()
+                    })
+                })?
+            };
+            let mob_ui_msgs = {
+                let tid = qualified_extreme_tid.clone();
+                ms.read(move |ui, _| {
+                    ui.chats.threads.with_untracked(|m| {
+                        m.get(&tid)
+                            .map(|st| st.messages.clone())
+                            .unwrap_or_default()
+                    })
+                })?
+            };
+            let (_, web_auth_msgs) = web_devpc
+                .authoritative_snapshot_and_thread_messages(&raw_extreme_tid, world.now_ms())?;
+
+            assert_chat_messages_content_complete(
+                &srv_extreme_msgs,
+                &desk_rpc_msgs,
+                "phase9b][desktop_rpc",
+            )?;
+            assert_chat_messages_content_complete(
+                &srv_extreme_msgs,
+                &desk_ui_msgs,
+                "phase9b][desktop_ui",
+            )?;
+            assert_chat_messages_content_complete(
+                &srv_extreme_msgs,
+                &mob_rpc_msgs,
+                "phase9b][mobile_rpc",
+            )?;
+            assert_chat_messages_content_complete(
+                &srv_extreme_msgs,
+                &mob_ui_msgs,
+                "phase9b][mobile_ui",
+            )?;
+            assert_chat_messages_content_complete(
+                &srv_extreme_msgs,
+                &web_rpc_msgs,
+                "phase9b][webui_rpc",
+            )?;
+            assert_chat_messages_content_complete(
+                &srv_extreme_msgs,
+                &web_auth_msgs,
+                "phase9b][webui_cache",
+            )?;
+
+            // 9c. Bot content: `bot.update` + `bot.memory.update` + `bot.schedule.create` + `PendingAction`
+            //     under extreme WAN -> verify `assert_bots_snapshot_parity`, `assert_webui_snapshot_converged`,
+            //     and `assert_bot_memory_rpc_parity` across Desktop, Mobile, AND WebUI!
+            apply_extreme_wan(world, true);
+            let _ = world.client_call(
+                "bot.update",
+                json!({
+                    "host_id": "devpc",
+                    "bot_id": MAIN_BOT_ID,
+                    "role_instruction": format!("Extreme WAN verified role instruction ({seed})."),
+                    "model": "claude-sonnet-extreme-sim",
+                    "enabled_toolsets": ["core", "schedule", "kanban"],
+                }),
+                None,
+            )?;
+            let _ = world.client_call(
+                "bot.memory.update",
+                json!({
+                    "host_id": "devpc",
+                    "bot_id": MAIN_BOT_ID,
+                    "content": format!("# Extreme WAN Bot Memory ({seed})\n- Verified zero-truncation memory sync.\n- Parity across Desktop, Mobile, WebUI."),
+                }),
+                None,
+            )?;
+            let _ = world.client_call(
+                "bot.schedule.create",
+                json!({
+                    "host_id": "devpc",
+                    "bot_id": MAIN_BOT_ID,
+                    "name": format!("Extreme WAN Audit Schedule {seed}"),
+                    "cron": "0 9 * * *",
+                    "prompt": "Audit extreme WAN bot content parity.",
+                    "enabled": true,
+                }),
+                None,
+            )?;
+            // Trigger a live `PendingAction` on `devpc`.
+            if let Some(acp) = world.acp("devpc") {
+                acp.enqueue_turn(SimAcpScriptedTurn {
+                    updates: vec![json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": format!("ExtremePermResolved-{seed}") }
+                    })],
+                    permission_request: Some(SimAcpPermissionSpec::default()),
+                    ..SimAcpScriptedTurn::default()
+                });
+            }
+            let _ = world.client_call(
+                "chat.send",
+                json!({
+                    "host_id": "devpc",
+                    "thread_id": extreme_tid,
+                    "client_request_key": format!("extreme-bot-perm-{seed}"),
+                    "text": "Trigger extreme WAN pending action",
+                    "trigger_turn": true,
+                }),
+                Some(&devpc_proj),
+            )?;
+            let extreme_action_id = {
+                let mut found = None;
+                // [B-ORACLE] Wait until `PendingAction` opens on authoritative `devpc` snapshot.
+                world.wait_until(15_000, |w| {
+                    let snap = w.server("devpc").unwrap().snapshot()?;
+                    if let Some(pa) = snap
+                        .pending_actions
+                        .iter()
+                        .find(|a| a.thread_id == raw_extreme_tid && a.status.is_open())
+                    {
+                        found = Some(pa.id.clone());
+                        return Ok(true);
+                    }
+                    Ok(false)
+                })?;
+                found.context("Phase 9c: open PendingAction missing on devpc")?
+            };
+
+            // Brief partition + heal before checking Bot snapshot + memory parity!
+            world.partition(PRIMARY_CLIENT, "devpc");
+            world.advance(Duration::from_millis(400))?;
+            restore_normal_wan(world);
+            world.heal_and_quiesce(20_000)?;
+            let _ = web_devpc.refresh_server_snapshot_if_changed_world(world)?;
+
+            // [B-ORACLE] Compare authoritative Server DB bot state + memory against Desktop, Mobile, WebUI!
+            let srv_snap_9c = world.server("devpc").unwrap().snapshot()?;
+            ensure!(
+                srv_snap_9c
+                    .pending_actions
+                    .iter()
+                    .any(|a| a.id == extreme_action_id && a.status.is_open()),
+                "Phase 9c: expected open PendingAction {extreme_action_id} on devpc"
+            );
+            assert_bots_snapshot_parity(
+                &srv_snap_9c,
+                &world.client_merged_snapshot()?,
+                "devpc",
+                PRIMARY_CLIENT,
+            )?;
+            assert_bots_snapshot_parity(
+                &srv_snap_9c,
+                &world.client_merged_snapshot_on(MOBILE_CLIENT)?,
+                "devpc",
+                MOBILE_CLIENT,
+            )?;
+            assert_webui_snapshot_converged(&srv_snap_9c, &web_devpc.merged_snapshot(), "devpc")?;
+
+            // [B-ORACLE] Read authoritative `bot.memory.get` from Server DB and compare against all 3 clients!
+            let srv_mem =
+                world.server_call("devpc", "bot.memory.get", json!({ "bot_id": MAIN_BOT_ID }))?;
+            let desk_mem = world.client_call(
+                "bot.memory.get",
+                json!({ "host_id": "devpc", "bot_id": MAIN_BOT_ID }),
+                None,
+            )?;
+            let mob_mem = world.client_call_on(
+                MOBILE_CLIENT,
+                "bot.memory.get",
+                json!({ "host_id": "devpc", "bot_id": MAIN_BOT_ID }),
+                None,
+            )?;
+            let web_mem = world.web_rpc(
+                "devpc",
+                web_devpc.session_token(),
+                "bot.memory.get",
+                json!({ "bot_id": MAIN_BOT_ID }),
+            )?;
+            assert_bot_memory_rpc_parity(&srv_mem, &desk_mem, "phase9c][desktop")?;
+            assert_bot_memory_rpc_parity(&srv_mem, &mob_mem, "phase9c][mobile")?;
+            assert_bot_memory_rpc_parity(&srv_mem, &web_mem, "phase9c][webui")?;
+
+            // Cleanly resolve the pending action over real `turmoil` TCP so no active turn lingers.
+            let _ = world.client_call(
+                "action.resolve",
+                json!({
+                    "host_id": "devpc",
+                    "action_id": extreme_action_id,
+                    "decision": "allow_once",
+                }),
+                None,
+            )?;
+            // [B-ORACLE] Wait until the permission-gated turn finishes cleanly.
+            world.wait_until(10_000, |w| {
+                let snap = w.server("devpc").unwrap().snapshot()?;
+                Ok(!snap
+                    .acp_sessions
+                    .iter()
+                    .any(|sess| sess.thread_id == raw_extreme_tid && sess.state.is_active()))
+            })?;
+            world.heal_and_quiesce(15_000)?;
+
+            // 9d. Universal WireDedupAudit check with non-zero audited frames across all 3 domains!
+            let wire_audit = world.wire_dedup_audit();
+            wire_audit
+                .assert_all_clean()
+                .map_err(|msg| anyhow!("Phase 9d WireDedupAudit failed: {msg}"))?;
+            let wire_summary = wire_audit.summary();
+            ensure!(
+                wire_summary.chat_delta_frames > 0
+                    && wire_summary.list_rpc_responses > 0
+                    && wire_summary.app_state_transfers > 0,
+                "Phase 9d WireDedupAudit coverage violation: expected non-zero ChatDelta/list_rpc/app_state frames, got {wire_summary:?}"
+            );
+            world.hit("wire_dedup.zero_duplicate_streaming_and_lists_verified");
+            world.hit("content_parity.extreme_network_task_conv_bot_verified");
+        }
+
         // Final full quiescence & universal invariants check!
-        oracle.check_quiescent_invariants(world)?;
+        oracle.check_final_invariants(world)?;
         check_bots_invariants(world)?;
 
         Ok(finalize_digest(world))
@@ -5686,7 +6455,7 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
         };
         first
     };
-    // Ensure the selected host has agent concurrency headroom above any running workflows/terminals.
+    // [B-SETUP] Ensure the selected host has agent concurrency headroom above any running workflows/terminals.
     let _ = world.server_call(
         &web_host,
         "scheduler.configure",
@@ -5695,6 +6464,7 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
 
     // 1. Mounted WebUI (`mobile::screen` + `WebSyncEngine` + real `canban-web` `/api/rpc` + WS `/api/events`):
     if world.server(&web_host).is_some() {
+        // [B-SETUP] Seed initial chaos WebUI thread before mounting WebUI.
         let web_tid = match world.server_call(
             &web_host,
             "chat.thread.create",
@@ -5749,7 +6519,7 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
                 Ok(sess.mounted.text(&format!("ChaosWebReply-{seed}")))
             })?;
 
-            // Create a card + open permission action on `web_host` so chaos WebUI exercises
+            // [B-SETUP] Create a card + open permission action on `web_host` so chaos WebUI exercises
             // REAL mounted `card.move`, `card.update`, and `action.resolve` offline + reload + flush!
             let chaos_card = world.server_call(
                 &web_host,
@@ -5763,6 +6533,7 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
                 .as_str()
                 .context("chaos_card id missing")?
                 .to_owned();
+            // [B-SETUP] Seed chaos WebUI permission thread.
             let chaos_perm_tid = world.server_call(
                 &web_host,
                 "chat.thread.create",
@@ -5784,6 +6555,7 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
                     ..SimAcpScriptedTurn::default()
                 });
             }
+            // [B-SETUP] Trigger permission-gated turn before chaos WebUI mounts it.
             let _ = world.server_call(
                 &web_host,
                 "chat.send",
@@ -5985,6 +6757,7 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
     } else {
         client_host.as_str()
     };
+    // [B-SETUP] Ensure chaos UI host has agent concurrency headroom.
     let _ = world.server_call(
         acp_server_key,
         "scheduler.configure",

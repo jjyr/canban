@@ -2572,6 +2572,9 @@ impl AppServer {
                     if let ChatContentPart::RichEmbed(existing) = part
                         && rich_embeds_same_key(existing, &embed)
                     {
+                        if *existing == embed {
+                            return Ok(None);
+                        }
                         *existing = embed.clone();
                         replaced = true;
                         break;

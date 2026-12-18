@@ -1443,7 +1443,6 @@ impl AppServer {
                 }))
             }
             "card_proposal" => {
-                let now_ms = self.now_ms();
                 if is_approved {
                     let mut create_params = action.payload.clone();
                     let resolved_pid = create_params
@@ -1465,31 +1464,9 @@ impl AppServer {
                         obj.insert("project_id".to_owned(), json!(resolved_pid));
                     }
                     let created = self.call("card.create", create_params)?;
-                    if let Some(msg_id) = action.message_id.as_deref() {
-                        let updated_msg = self.store.lock().unwrap().write_topic("chat", |db| {
-                            super::workflow::mark_action_card_status(
-                                db, msg_id, &action.id, "resolved", now_ms,
-                            )?;
-                            db.get_chat_message(msg_id)
-                        })?;
-                        if let Some(msg) = updated_msg {
-                            self.emit_chat_delta(&action.thread_id, &msg);
-                        }
-                    }
                     self.emit("actions", None);
                     Ok(json!({ "dispatched": true, "card": created }))
                 } else {
-                    if let Some(msg_id) = action.message_id.as_deref() {
-                        let updated_msg = self.store.lock().unwrap().write_topic("chat", |db| {
-                            super::workflow::mark_action_card_status(
-                                db, msg_id, &action.id, "resolved", now_ms,
-                            )?;
-                            db.get_chat_message(msg_id)
-                        })?;
-                        if let Some(msg) = updated_msg {
-                            self.emit_chat_delta(&action.thread_id, &msg);
-                        }
-                    }
                     self.emit("actions", None);
                     Ok(json!({ "dispatched": false }))
                 }

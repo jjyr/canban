@@ -1372,11 +1372,34 @@ impl InvariantOracle {
         {
             self.check_auth_failed_zero_dials(world)?;
         }
+        world
+            .wire_dedup_audit()
+            .assert_all_clean()
+            .map_err(|msg| anyhow::anyhow!("{msg}"))?;
         Ok(())
     }
 
-    /// Runs convergence, durability, recovery, and SQLite integrity invariants that MUST hold
-    /// once network faults are healed and drained.
+    /// Verifies the universal wire-level zero-duplicate transmission oracle (`WireDedupAudit`)
+    /// across all `MultiHostClient` and WebUI wire streams, recording coverage when any wire
+    /// frames or audited RPCs were observed.
+    pub fn check_wire_dedup_invariants(world: &SimWorld) -> Result<()> {
+        let audit = world.wire_dedup_audit();
+        audit
+            .assert_all_clean()
+            .map_err(|msg| anyhow::anyhow!("{msg}"))?;
+        let summary = audit.summary();
+        if summary.chat_delta_frames > 0
+            || summary.list_rpc_responses > 0
+            || summary.app_state_transfers > 0
+            || summary.state_changed_frames > 0
+        {
+            world.hit("wire_dedup.audit_clean_verified");
+        }
+        Ok(())
+    }
+
+    /// Runs convergence, durability, recovery, wire-dedup, and SQLite integrity invariants that
+    /// MUST hold once network faults are healed and drained.
     pub fn check_quiescent_invariants(&mut self, world: &SimWorld) -> Result<()> {
         let cache = StepSnapshotCache::capture(world)?;
         self.check_step_invariants_cached(world, &cache)?;
@@ -1402,10 +1425,16 @@ impl InvariantOracle {
             self.check_ui_committed_writes_cached(world, true, &cache)?;
         }
         Self::check_no_zombie_replaced_schedules(world, &cache)?;
+        Self::check_wire_dedup_invariants(world)?;
         Self::check_sqlite_integrity(world)?;
         Self::check_post_bounce_recovery_all(world)?;
         world.hit("oracle.quiescent_invariants_checked");
         Ok(())
+    }
+
+    /// Alias for end-of-scenario universal invariants (convergence + durability + wire-dedup + SQLite).
+    pub fn check_final_invariants(&mut self, world: &SimWorld) -> Result<()> {
+        self.check_quiescent_invariants(world)
     }
 
     /// Zero-network quiescent Comments & `TimelineEvent` integrity + `ReadCache` parity check:
@@ -4912,7 +4941,7 @@ pub fn assert_webui_snapshot_converged(
     Ok(())
 }
 
-fn assert_host_converged(
+pub fn assert_host_converged(
     host_id: &str,
     server_snap: &Snapshot,
     merged: &Snapshot,

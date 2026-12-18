@@ -55,8 +55,50 @@ use tokio::{
 
 use crate::{
     web_sim::http1_roundtrip_duplex,
-    world::{SIM_WEB_PORT, SimHttpRequest, SimWorld, WebHttpWireCall, WebWireLog},
+    wire_telemetry::{WireChannel, WireDedupAudit},
+    world::{SIM_WEB_PORT, SimHttpRequest, SimWorld, WEB_CLIENT_HOST, WebHttpWireCall, WebWireLog},
 };
+
+fn is_audited_web_rpc(method: &str) -> bool {
+    matches!(
+        method,
+        "app.state" | "chat.messages.list" | "timeline.list" | "card.list"
+    )
+}
+
+fn record_ws_frame_to_dedup(wire_dedup: &WireDedupAudit, conn_id: &str, frame: &Value) {
+    if frame.get("type").and_then(Value::as_str) != Some("event") {
+        return;
+    }
+    let topic = frame.get("topic").and_then(Value::as_str).unwrap_or("");
+    let frame_seq = frame.get("id").and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+    });
+    let payload = &frame["payload"];
+    if topic == "chat.delta" {
+        let thread_id = payload
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let patch = payload.get("patch").filter(|v| !v.is_null());
+        let message = payload.get("message").filter(|v| !v.is_null());
+        wire_dedup.record_chat_delta_from_wire(
+            WireChannel::WebMobile,
+            conn_id,
+            frame_seq,
+            thread_id,
+            patch,
+            message,
+        );
+    } else if !matches!(
+        topic,
+        "" | "usage.changed" | "orchestration.delta" | "resync"
+    ) {
+        let card_id = payload.get("card_id").and_then(Value::as_str);
+        wire_dedup.record_state_changed(WireChannel::WebMobile, conn_id, topic, card_id);
+    }
+}
 
 /// Inbound frame or lifecycle event received over a REAL RFC 6455 WebSocket connection to
 /// `canban_web::router`'s `GET /api/events` endpoint running inside `turmoil`.
@@ -78,6 +120,7 @@ pub struct SimWebWsClient {
     inbound_rx: mpsc::UnboundedReceiver<SimWsInbound>,
     outbound_tx: mpsc::UnboundedSender<SimWebWsOutbound>,
     wire_log: WebWireLog,
+    wire_conn_id: String,
 }
 
 impl SimWebWsClient {
@@ -89,7 +132,8 @@ impl SimWebWsClient {
     }
 
     /// Connects from `"web-client"` to `(host_name, SIM_WEB_PORT)`'s `GET /api/events`,
-    /// recording every received WS frame into both `wire_log` and `world.web_wire_log()`.
+    /// recording every received WS frame into `wire_log`, `world.web_wire_log()`, and
+    /// `world.wire_dedup_audit()`.
     pub fn connect_with_log(
         world: &mut SimWorld,
         host_name: &str,
@@ -101,6 +145,9 @@ impl SimWebWsClient {
         let token = session_token.to_owned();
         let world_wire_log = world.web_wire_log().clone();
         let session_wire_log = wire_log.clone();
+        let wire_dedup = world.wire_dedup_audit();
+        let wire_conn_id = world.next_web_ws_connection_id(&target_host);
+        let ws_conn_id = wire_conn_id.clone();
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         let (ready_tx, mut ready_rx) = mpsc::unbounded_channel::<Result<()>>();
         let (outbound_tx, outbound_rx) = mpsc::unbounded_channel::<SimWebWsOutbound>();
@@ -116,6 +163,8 @@ impl SimWebWsClient {
                 outbound_rx,
                 session_wire_log,
                 world_wire_log,
+                wire_dedup,
+                ws_conn_id,
             )
             .await;
         })?;
@@ -128,6 +177,7 @@ impl SimWebWsClient {
                         inbound_rx,
                         outbound_tx,
                         wire_log,
+                        wire_conn_id,
                     });
                 }
                 Ok(Err(err)) => return Err(err),
@@ -181,6 +231,10 @@ impl SimWebWsClient {
 
     pub fn wire_log(&self) -> &WebWireLog {
         &self.wire_log
+    }
+
+    pub fn wire_connection_id(&self) -> &str {
+        &self.wire_conn_id
     }
 
     pub fn try_recv(&mut self) -> Option<SimWsInbound> {
@@ -333,6 +387,8 @@ async fn run_rfc6455_events_client(
     mut outbound_rx: mpsc::UnboundedReceiver<SimWebWsOutbound>,
     session_wire_log: WebWireLog,
     world_wire_log: WebWireLog,
+    wire_dedup: Arc<WireDedupAudit>,
+    wire_conn_id: String,
 ) -> Result<()> {
     let stream = match turmoil::net::TcpStream::connect((target_host.as_str(), port)).await {
         Ok(s) => s,
@@ -418,6 +474,7 @@ async fn run_rfc6455_events_client(
                                     let ts = sim_now_ms();
                                     session_wire_log.record_ws_frame(&target_host, ts, payload.len(), &val);
                                     world_wire_log.record_ws_frame(&target_host, ts, payload.len(), &val);
+                                    record_ws_frame_to_dedup(&wire_dedup, &wire_conn_id, &val);
                                     let _ = inbound_tx.send(SimWsInbound::Frame {
                                         received_at_ms: ts,
                                         frame: val,
@@ -438,6 +495,7 @@ async fn run_rfc6455_events_client(
                                         let ts = sim_now_ms();
                                         session_wire_log.record_ws_frame(&target_host, ts, frag_buf.len(), &val);
                                         world_wire_log.record_ws_frame(&target_host, ts, frag_buf.len(), &val);
+                                        record_ws_frame_to_dedup(&wire_dedup, &wire_conn_id, &val);
                                         let _ = inbound_tx.send(SimWsInbound::Frame {
                                             received_at_ms: ts,
                                             frame: val,
@@ -1110,6 +1168,7 @@ pub struct WebUiSimSession {
     host_name: String,
     server_slot: Arc<Mutex<Option<Arc<AppServer>>>>,
     wire_log: WebWireLog,
+    wire_dedup: Arc<WireDedupAudit>,
     session_id: String,
     session_token: String,
     ws_client: Option<SimWebWsClient>,
@@ -1152,6 +1211,7 @@ impl WebUiSimSession {
         );
 
         let wire_log = WebWireLog::new();
+        let wire_dedup = world.wire_dedup_audit();
 
         // Pair a real authenticated WebUI session via Desktop `web.pair.create` + cross-host
         // `turmoil::net::TcpStream` `POST /api/auth/pair` from `"web-client"` to `(target_host, SIM_WEB_PORT)`.
@@ -1183,6 +1243,9 @@ impl WebUiSimSession {
         );
 
         // Fetch initial mobile snapshot through real cross-host `turmoil` `POST /api/rpc`.
+        // Mark a fresh browser session bootstrap so initial `app.state` does not collide with
+        // an earlier session's watermark (`world.web_rpc_raw` records the response into `wire_dedup`).
+        wire_dedup.note_client_reset(WEB_CLIENT_HOST, &target_host);
         let (init_state, init_raw_bytes) = world.web_rpc_raw(
             &target_host,
             &session_token,
@@ -1271,6 +1334,7 @@ impl WebUiSimSession {
             host_name: target_host,
             server_slot,
             wire_log,
+            wire_dedup,
             session_id,
             session_token,
             ws_client: Some(ws_client),
@@ -1292,6 +1356,69 @@ impl WebUiSimSession {
 
     pub fn wire_log(&self) -> &WebWireLog {
         &self.wire_log
+    }
+
+    pub fn host_name(&self) -> &str {
+        &self.host_name
+    }
+
+    pub fn ws_wire_connection_id(&self) -> Option<&str> {
+        self.ws_client
+            .as_ref()
+            .map(SimWebWsClient::wire_connection_id)
+    }
+
+    /// Returns the WebUI's authoritative merged `Snapshot` (`WebSyncEngine` server snapshot
+    /// overlaid with any pending outbox mutations) for direct parity checks via
+    /// [`crate::oracle::assert_webui_snapshot_converged`].
+    pub fn merged_snapshot(&self) -> Snapshot {
+        let eng = self.engine.lock().unwrap();
+        let base = eng.last_server_snapshot.clone().unwrap_or_default();
+        eng.project_snapshot(&base)
+    }
+
+    /// Returns the WebUI's `ReadCache` `chat.messages.list` messages for `thread_id` (empty if
+    /// not yet cached), suitable for [`crate::oracle_bots::assert_chat_messages_content_complete`].
+    pub fn read_cache_thread_messages(
+        &self,
+        thread_id: &str,
+        now_ms: u64,
+    ) -> Result<Vec<ChatMessage>> {
+        let params = json!({ "thread_id": thread_id });
+        let cached = self
+            .engine
+            .lock()
+            .unwrap()
+            .cached_read("chat.messages.list", &params, now_ms);
+        let Some(val) = cached else {
+            return Ok(Vec::new());
+        };
+        serde_json::from_value(val.get("messages").cloned().unwrap_or_else(|| json!([])))
+            .with_context(|| format!("decode WebUI ReadCache messages for thread '{thread_id}'"))
+    }
+
+    /// Returns the WebUI's authoritative merged `(Snapshot, Vec<ChatMessage>)` for `thread_id`,
+    /// reading the projected `WebSyncEngine` `Snapshot` and `ReadCache` messages (falling back to
+    /// mounted `ui.chats.threads[thread_id].messages` only when `ReadCache` has no entry yet).
+    pub fn authoritative_snapshot_and_thread_messages(
+        &mut self,
+        thread_id: &str,
+        now_ms: u64,
+    ) -> Result<(Snapshot, Vec<ChatMessage>)> {
+        let snap = self.merged_snapshot();
+        let cached = self.read_cache_thread_messages(thread_id, now_ms)?;
+        if !cached.is_empty() {
+            return Ok((snap, cached));
+        }
+        let tid = thread_id.to_owned();
+        let ui_msgs = self.read(move |ui, _| {
+            ui.chats.threads.with_untracked(|m| {
+                m.get(&tid)
+                    .map(|st| st.messages.clone())
+                    .unwrap_or_default()
+            })
+        })?;
+        Ok((snap, ui_msgs))
     }
 
     pub fn engine(&self) -> &Arc<Mutex<WebSyncEngine>> {
@@ -1347,6 +1474,8 @@ impl WebUiSimSession {
             self.host_name
         );
         world.web_http_pool().clear_host(&self.host_name);
+        self.wire_dedup
+            .note_client_reset(WEB_CLIENT_HOST, &self.host_name);
         if let Some(mut ws) = self.ws_client.take() {
             ws.close();
         }
@@ -1388,6 +1517,8 @@ impl WebUiSimSession {
             .as_deref()
             .is_some_and(|raw| fresh.import_cache_json(raw));
         *self.engine.lock().unwrap() = fresh;
+        self.wire_dedup
+            .note_client_reset(WEB_CLIENT_HOST, &self.host_name);
         self.push_projected_snapshot_to_ui(now_ms)?;
         Ok((restored_outbox, restored_cache))
     }
@@ -1469,10 +1600,18 @@ impl WebUiSimSession {
                 .unwrap_or("rpc error");
             bail!("{msg}");
         }
-        Ok((
-            parsed.get("result").cloned().unwrap_or(Value::Null),
-            raw_len,
-        ))
+        let result = parsed.get("result").cloned().unwrap_or(Value::Null);
+        if is_audited_web_rpc(method) {
+            self.wire_dedup.record_rpc_response(
+                WireChannel::WebMobile,
+                WEB_CLIENT_HOST,
+                &self.host_name,
+                method,
+                &params,
+                &result,
+            );
+        }
+        Ok((result, raw_len))
     }
 
     /// Executes `POST /api/rpc app.state` over real cross-host `turmoil::net::TcpStream`
@@ -1974,6 +2113,7 @@ impl WebUiSimSession {
                         let params_for_wire = params.clone();
                         let session_wire_log = self.wire_log.clone();
                         let world_wire_log = world.web_wire_log().clone();
+                        let wire_dedup = Arc::clone(&self.wire_dedup);
                         let clock_ms = world.shared_elapsed_ms();
                         let (res_tx, res_rx) = mpsc::unbounded_channel::<Result<Value>>();
                         world.web_client_spawn_local(move || async move {
@@ -1983,7 +2123,7 @@ impl WebUiSimSession {
                                     "/api/rpc",
                                     &json!({
                                         "method": method,
-                                        "params": params_for_wire,
+                                        "params": &params_for_wire,
                                     }),
                                 )?
                                 .with_header("Host", &authority)
@@ -2032,7 +2172,18 @@ impl WebUiSimSession {
                                         .unwrap_or("rpc error");
                                     bail!("{msg}");
                                 }
-                                Ok(parsed.get("result").cloned().unwrap_or(Value::Null))
+                                let result = parsed.get("result").cloned().unwrap_or(Value::Null);
+                                if is_audited_web_rpc(method) {
+                                    wire_dedup.record_rpc_response(
+                                        WireChannel::WebMobile,
+                                        WEB_CLIENT_HOST,
+                                        &target_host,
+                                        method,
+                                        &params_for_wire,
+                                        &result,
+                                    );
+                                }
+                                Ok(result)
                             }
                             .await;
                             let _ = res_tx.send(res);
