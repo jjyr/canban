@@ -1327,7 +1327,7 @@ impl Db<'_> {
                 for part in &mut msg.parts {
                     if let ChatContentPart::ActionCard(card) = part
                         && action_ids.iter().any(|id| id == &card.action_id)
-                        && card.status != "superseded"
+                        && card.status == "open"
                     {
                         card.status = "superseded".to_owned();
                         touched = true;
@@ -1345,7 +1345,7 @@ impl Db<'_> {
                 for part in &mut msg.parts {
                     if let ChatContentPart::ActionCard(card) = part
                         && action_ids.iter().any(|id| id == &card.action_id)
-                        && card.status != "superseded"
+                        && card.status == "open"
                     {
                         card.status = "superseded".to_owned();
                         touched = true;

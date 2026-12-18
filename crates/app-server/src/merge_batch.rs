@@ -1175,39 +1175,72 @@ impl AppServer {
                 (!raw_target.is_empty()).then(|| raw_target.to_owned())
             };
 
-            let recent_msgs = db.list_recent_chat_messages(&thread_id, 1)?;
-            let is_resume = recent_msgs
-                .last()
-                .is_some_and(|m| m.sender_kind != canban_bots::ChatSenderKind::System);
-            let (prompt_text, req_key) = if is_resume {
-                (
-                    format!(
-                        "Server restarted while resolving merge batch `{}`. Inspect `{}` and continue resolving the batch, then report the outcome via `canban batch report`.",
-                        batch.short_id(),
-                        batch.worktree,
-                    ),
-                    format!("merge_batch:{}:resume:{}", batch.id, self.id_gen.next_id()),
-                )
+            let has_prior_session = db.latest_acp_session_for_thread(&thread_id)?.is_some();
+            let last_msg = db
+                .list_recent_chat_messages(&thread_id, 1)?
+                .into_iter()
+                .last();
+            let resume_key_prefix = format!("merge_batch:{}:resume:", batch.id);
+            let (prompt_text, saved_msg, saved_created) = if has_prior_session {
+                let resume_prompt = format!(
+                    "Server restarted while resolving merge batch `{}`. Inspect `{}` and continue resolving the batch, then report the outcome via `canban batch report`.",
+                    batch.short_id(),
+                    batch.worktree,
+                );
+                if let Some(existing) = last_msg
+                    && existing.sender_kind == canban_bots::ChatSenderKind::System
+                    && existing
+                        .client_request_key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with(&resume_key_prefix))
+                {
+                    // Reuse an un-dispatched resume message (e.g. after `is_busy` re-queue or a
+                    // crash before `spawn_acp_turn` started) without ever falling back to the
+                    // already-delivered initial `merge_batch:{id}` trigger message.
+                    (resume_prompt, existing, false)
+                } else {
+                    let msg = canban_bots::ChatMessage {
+                        id: format!("msg-{}", self.id_gen.next_id()),
+                        thread_id: thread_id.clone(),
+                        sequence: 0,
+                        client_request_key: Some(format!(
+                            "{resume_key_prefix}{}",
+                            self.id_gen.next_id()
+                        )),
+                        sender_kind: canban_bots::ChatSenderKind::System,
+                        sender_id: format!("merge_batch:{}", batch.id),
+                        profile_id: profile_id_opt.clone(),
+                        external_sender: None,
+                        parts: vec![canban_bots::ChatContentPart::Text {
+                            text: resume_prompt.clone(),
+                        }],
+                        status: canban_bots::ChatMessageStatus::Completed,
+                        created_at: started_ms,
+                        updated_at: started_ms,
+                    };
+                    let (saved, created) = db.append_chat_message(&msg)?;
+                    (resume_prompt, saved, created)
+                }
             } else {
-                (batch.prompt.clone(), format!("merge_batch:{}", batch.id))
+                let msg = canban_bots::ChatMessage {
+                    id: format!("msg-{}", self.id_gen.next_id()),
+                    thread_id: thread_id.clone(),
+                    sequence: 0,
+                    client_request_key: Some(format!("merge_batch:{}", batch.id)),
+                    sender_kind: canban_bots::ChatSenderKind::System,
+                    sender_id: format!("merge_batch:{}", batch.id),
+                    profile_id: profile_id_opt.clone(),
+                    external_sender: None,
+                    parts: vec![canban_bots::ChatContentPart::Text {
+                        text: batch.prompt.clone(),
+                    }],
+                    status: canban_bots::ChatMessageStatus::Completed,
+                    created_at: started_ms,
+                    updated_at: started_ms,
+                };
+                let (saved, created) = db.append_chat_message(&msg)?;
+                (batch.prompt.clone(), saved, created)
             };
-            let msg = canban_bots::ChatMessage {
-                id: format!("msg-{}", self.id_gen.next_id()),
-                thread_id: thread_id.clone(),
-                sequence: 0,
-                client_request_key: Some(req_key),
-                sender_kind: canban_bots::ChatSenderKind::System,
-                sender_id: format!("merge_batch:{}", batch.id),
-                profile_id: profile_id_opt.clone(),
-                external_sender: None,
-                parts: vec![canban_bots::ChatContentPart::Text {
-                    text: prompt_text.clone(),
-                }],
-                status: canban_bots::ChatMessageStatus::Completed,
-                created_at: started_ms,
-                updated_at: started_ms,
-            };
-            let (saved_msg, saved_created) = db.append_chat_message(&msg)?;
             batch.state = "running".into();
             batch.started_at = Some(started_ms);
             batch.error = None;

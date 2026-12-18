@@ -1781,6 +1781,17 @@ impl AppServer {
                 )?;
                 db.conn
                     .execute("DELETE FROM operations WHERE id = ?1", [&pending_key])?;
+                db.conn.execute(
+                    "DELETE FROM operations \
+                     WHERE fingerprint = ?1 \
+                       AND id NOT IN (\
+                           SELECT id FROM operations \
+                           WHERE fingerprint = ?1 \
+                           ORDER BY COALESCE(CAST(json_extract(result, '$.acked_at') AS INTEGER), 0) DESC, id DESC \
+                           LIMIT ?2\
+                       )",
+                    params![CHANNEL_OUTBOUND_ACK_FP, MAX_ACKED_DELIVERIES as i64],
+                )?;
                 Ok(())
             });
         }
@@ -1825,6 +1836,17 @@ impl AppServer {
                 continue;
             }
             if msg.status != ChatMessageStatus::Interrupted {
+                self.clear_pending_channel_reply_target(msg_id);
+                continue;
+            }
+            let superseded_by_newer_msg = {
+                let store = self.store.lock().unwrap();
+                store
+                    .db()
+                    .get_chat_thread(&msg.thread_id)?
+                    .is_none_or(|t| msg.sequence < t.last_sequence)
+            };
+            if superseded_by_newer_msg {
                 self.clear_pending_channel_reply_target(msg_id);
                 continue;
             }
@@ -1907,6 +1929,7 @@ impl AppServer {
 
         let raw_text = extract_message_markdown(msg);
         if raw_text.trim().is_empty() {
+            self.clear_pending_channel_reply_target(&msg.id);
             return Ok(false);
         }
 
@@ -1914,9 +1937,13 @@ impl AppServer {
             let store = self.store.lock().unwrap();
             let db = store.db();
             let Some(acc) = db.get_channel_account(&target.account_id)? else {
+                drop(store);
+                self.clear_pending_channel_reply_target(&msg.id);
                 return Ok(false);
             };
             if !acc.enabled {
+                drop(store);
+                self.clear_pending_channel_reply_target(&msg.id);
                 return Ok(false);
             }
             let secs = self.load_channel_secrets(db.conn, &acc.id)?;
@@ -1924,6 +1951,7 @@ impl AppServer {
         };
         let creds = secrets.as_credentials(account.app_id.as_deref());
         if validate_platform_credentials(account.platform, creds).is_err() {
+            self.clear_pending_channel_reply_target(&msg.id);
             return Ok(false);
         }
 

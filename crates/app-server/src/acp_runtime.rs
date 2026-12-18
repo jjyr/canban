@@ -422,6 +422,9 @@ impl Drop for ActiveTurnGuard {
             .server
             .sim_abrupt_crash
             .load(std::sync::atomic::Ordering::SeqCst);
+        let graceful_stop = self.server.stopped();
+        let unwinding = std::thread::panicking();
+        let can_lock_store = !unwinding || self.server.store.try_lock().is_ok();
         if !abrupt_crash {
             if let Ok(mut live_map) = self.server.acp_runtime.live_sessions.lock()
                 && let Some(entry) = live_map.get_mut(&self.thread_id)
@@ -433,26 +436,41 @@ impl Drop for ActiveTurnGuard {
             if let Ok(mut folded) = self.server.acp_runtime.folded_swarm_tool_calls.lock() {
                 folded.remove(&self.assistant_msg_id);
             }
-            let needs_db_cleanup = self.server.store.lock().ok().is_some_and(|store| {
-                let db = store.db();
-                let msg_streaming = db
-                    .get_chat_message(&self.assistant_msg_id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|m| m.status == ChatMessageStatus::Streaming);
-                let sess_active = db
-                    .get_acp_session(&self.acp_session_id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|s| s.state.is_active());
-                msg_streaming || sess_active
-            });
+            if let Ok(mut perms) = self.server.acp_runtime.pending_permissions.lock() {
+                perms.retain(|_, v| v.acp_session_id != self.acp_session_id);
+            }
+            let needs_db_cleanup = if can_lock_store {
+                let guard = if unwinding {
+                    self.server.store.try_lock().ok()
+                } else {
+                    self.server.store.lock().ok()
+                };
+                guard.is_some_and(|store| {
+                    let db = store.db();
+                    let msg_streaming = db
+                        .get_chat_message(&self.assistant_msg_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|m| m.status == ChatMessageStatus::Streaming);
+                    let sess_active = db
+                        .get_acp_session(&self.acp_session_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|s| s.state.is_active());
+                    msg_streaming || sess_active
+                })
+            } else {
+                false
+            };
             if needs_db_cleanup {
-                self.server
-                    .clear_pending_channel_reply_target(&self.assistant_msg_id);
+                // On graceful shutdown, keep `channel_pending_reply:{msg_id}` intact so
+                // `notify_interrupted_channel_replies()` delivers the restart notice on boot.
+                if !graceful_stop {
+                    self.server
+                        .clear_pending_channel_reply_target(&self.assistant_msg_id);
+                }
                 let now_ms = self.server.now_ms();
-                let stopped = self.server.stopped();
-                let (final_msg_status, final_sess_state, err_reason) = if stopped {
+                let (final_msg_status, final_sess_state, err_reason) = if graceful_stop {
                     (
                         ChatMessageStatus::Interrupted,
                         AcpSessionState::Interrupted,
@@ -465,7 +483,12 @@ impl Drop for ActiveTurnGuard {
                         "ACP turn terminated unexpectedly",
                     )
                 };
-                let cleanup_res = self.server.store.lock().ok().and_then(|mut store| {
+                let store_guard = if unwinding {
+                    self.server.store.try_lock().ok()
+                } else {
+                    self.server.store.lock().ok()
+                };
+                let cleanup_res = store_guard.and_then(|mut store| {
                     store
                         .write_topic("chat", |db| {
                             let mut finalized_msg = None;
@@ -532,33 +555,57 @@ impl Drop for ActiveTurnGuard {
             .acp_runtime
             .take_delegation_writeback(&self.assistant_msg_id)
             && !abrupt_crash
+            && can_lock_store
         {
-            self.server.apply_delegation_writeback(
-                &hook,
-                "failed",
-                None,
-                Some("Delegated turn terminated unexpectedly".to_owned()),
-            );
+            if graceful_stop {
+                self.server.apply_delegation_writeback(
+                    &hook,
+                    "interrupted",
+                    None,
+                    Some("Delegated turn interrupted by server shutdown".to_owned()),
+                );
+            } else {
+                self.server.apply_delegation_writeback(
+                    &hook,
+                    "failed",
+                    None,
+                    Some("Delegated turn terminated unexpectedly".to_owned()),
+                );
+            }
         }
         if let Some(wf_hook) = self
             .server
             .acp_runtime
             .take_workflow_hook(&self.assistant_msg_id)
             && !abrupt_crash
+            && can_lock_store
         {
-            self.server.apply_workflow_turn_outcome(
-                &wf_hook,
-                ChatMessageStatus::Failed,
-                None,
-                Some("Workflow bot turn terminated unexpectedly".to_owned()),
-            );
+            if graceful_stop {
+                self.server.apply_workflow_turn_outcome(
+                    &wf_hook,
+                    ChatMessageStatus::Interrupted,
+                    None,
+                    Some("Workflow bot turn interrupted by server shutdown".to_owned()),
+                );
+            } else {
+                self.server.apply_workflow_turn_outcome(
+                    &wf_hook,
+                    ChatMessageStatus::Failed,
+                    None,
+                    Some("Workflow bot turn terminated unexpectedly".to_owned()),
+                );
+            }
         }
         if let Some(mb_hook) = self
             .server
             .acp_runtime
             .take_merge_batch_hook(&self.assistant_msg_id)
             && !abrupt_crash
+            && !graceful_stop
+            && can_lock_store
         {
+            // On graceful shutdown, leave `MergeBatch` in `running` so `reconcile_startup_db`
+            // re-queues and resumes `@merger` on restart without discarding merge progress.
             self.server.apply_merge_batch_turn_outcome(
                 &mb_hook,
                 ChatMessageStatus::Failed,
@@ -733,7 +780,7 @@ impl AcpRuntime {
     }
 
     pub(crate) fn release_active_turn(&self, thread_id: &str, assistant_msg_id: &str) {
-        let mut active = self.active_turns.lock().unwrap();
+        let mut active = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
         if active
             .get(thread_id)
             .is_some_and(|c| c.assistant_msg_id == assistant_msg_id)
@@ -769,7 +816,7 @@ impl AcpRuntime {
     ) -> Option<DelegationWriteback> {
         self.delegation_writebacks
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .remove(target_assistant_msg_id)
     }
 
@@ -781,7 +828,10 @@ impl AcpRuntime {
     }
 
     pub(crate) fn take_workflow_hook(&self, assistant_msg_id: &str) -> Option<WorkflowTurnHook> {
-        self.workflow_hooks.lock().unwrap().remove(assistant_msg_id)
+        self.workflow_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(assistant_msg_id)
     }
 
     pub(crate) fn register_merge_batch_hook(
@@ -801,7 +851,7 @@ impl AcpRuntime {
     ) -> Option<MergeBatchTurnHook> {
         self.merge_batch_hooks
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .remove(assistant_msg_id)
     }
 
@@ -4895,6 +4945,11 @@ impl AppServer {
             .lock()
             .unwrap()
             .remove(msg_id);
+        self.acp_runtime
+            .pending_permissions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, v| v.acp_session_id != acp_session_id);
         let last_error_for_hook = last_error.clone();
         let (final_msg, orch_reconciled, orch_updated_msgs) = {
             let mut store = self.store.lock().unwrap();
@@ -4931,6 +4986,7 @@ impl AppServer {
                                 now_ms,
                             )?
                         };
+                        let _ = db.supersede_orphaned_permission_actions(now_ms)?;
                         let refreshed = db.get_chat_message(msg_id)?.unwrap_or(msg);
                         return Ok((Some(refreshed), orch_count, orch_msgs));
                     }
@@ -5008,6 +5064,11 @@ impl AppServer {
             .lock()
             .unwrap()
             .remove(msg_id);
+        self.acp_runtime
+            .pending_permissions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, v| v.acp_session_id != acp_session_id);
         self.clear_pending_channel_reply_target(msg_id);
         let now_ms = self.now_ms();
         let mut thread_id_opt = None;
@@ -5044,6 +5105,7 @@ impl AppServer {
                         } else {
                             (0, Vec::new())
                         };
+                        let _ = db.supersede_orphaned_permission_actions(now_ms)?;
                         let refreshed = db.get_chat_message(msg_id)?.unwrap_or(msg);
                         return Ok((Some(refreshed), orch_count, orch_msgs));
                     }
