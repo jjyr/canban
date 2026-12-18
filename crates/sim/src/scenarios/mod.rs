@@ -26,6 +26,7 @@ pub mod notifications;
 pub mod project_import_export;
 pub mod reclaim;
 pub mod remote_faults;
+pub mod remote_host_reboot;
 pub mod review_and_events;
 pub mod scheduler_cross_contention;
 pub mod schedules_and_budget;
@@ -62,6 +63,7 @@ pub(crate) fn finalize_digest(world: &mut SimWorld) -> u64 {
 pub enum Scenario {
     CardAutomation,
     RemoteFaults,
+    RemoteHostReboot,
     GitHubSync,
     ClientPages,
     EnvSync,
@@ -105,6 +107,7 @@ impl Scenario {
     pub const ALL_NAMED: &'static [Scenario] = &[
         Scenario::CardAutomation,
         Scenario::RemoteFaults,
+        Scenario::RemoteHostReboot,
         Scenario::GitHubSync,
         Scenario::ClientPages,
         Scenario::EnvSync,
@@ -146,6 +149,7 @@ impl Scenario {
         match self {
             Scenario::CardAutomation => "card_automation",
             Scenario::RemoteFaults => "remote_faults",
+            Scenario::RemoteHostReboot => "remote_host_reboot",
             Scenario::GitHubSync => "github_sync",
             Scenario::ClientPages => "client_pages",
             Scenario::EnvSync => "env_sync",
@@ -190,6 +194,7 @@ impl Scenario {
         match s.trim() {
             "card_automation" | "card" | "workflow" => Ok(Scenario::CardAutomation),
             "remote_faults" | "remote" | "faults" => Ok(Scenario::RemoteFaults),
+            "remote_host_reboot" | "host_reboot" | "reboot" => Ok(Scenario::RemoteHostReboot),
             "github_sync" | "github" => Ok(Scenario::GitHubSync),
             "client_pages" | "pages" | "client" => Ok(Scenario::ClientPages),
             "env_sync" | "env" => Ok(Scenario::EnvSync),
@@ -268,6 +273,7 @@ pub fn run_scenario(scenario: Scenario, seed: u64, ops: usize) -> Result<u64> {
     match scenario {
         Scenario::CardAutomation => card_automation::run(seed),
         Scenario::RemoteFaults => remote_faults::run(seed),
+        Scenario::RemoteHostReboot => remote_host_reboot::run(seed),
         Scenario::GitHubSync => github_sync::run(seed),
         Scenario::ClientPages => client_pages::run(seed),
         Scenario::EnvSync => env_sync::run(seed),

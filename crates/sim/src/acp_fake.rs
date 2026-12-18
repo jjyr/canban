@@ -242,6 +242,18 @@ pub struct SimCodexChildThread {
     pub emit_stream_burst_on_start: usize,
 }
 
+/// Controls what happens to persisted ACP disk sessions during a simulated full-host reboot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AcpDiskSessionSurvival {
+    /// Persisted ACP session files survive the OS reboot so `session/load` succeeds.
+    #[default]
+    Preserve,
+    /// Persisted ACP session files are wiped/missing so `session/load` fails with `-32002`.
+    DropSessions,
+    /// The ACP backend rejects `session/load` with `-32601` (unsupported) after reboot.
+    RejectLoadUnsupported,
+}
+
 /// Inspectable shared state for [`SimAcpTransport`].
 #[derive(Debug, Default)]
 pub struct SimAcpState {
@@ -249,6 +261,7 @@ pub struct SimAcpState {
     pub codex_child_threads: BTreeMap<String, SimCodexChildThread>,
     pub scripted_turns: VecDeque<SimAcpScriptedTurn>,
     pub hold_merge_queue_turns: bool,
+    pub reject_load_unsupported: bool,
     pub connections: usize,
     pub launched_configs: Vec<AcpLaunchConfig>,
     pub received_requests: Vec<(String, Value)>,
@@ -347,6 +360,44 @@ impl SimAcpTransport {
             .codex_child_threads
             .get(thread_id)
             .cloned()
+    }
+
+    /// Simulates an abrupt OS host reboot killing all live ACP child processes on this host.
+    ///
+    /// Clears in-flight `active_prompts_by_thread`, marks any non-terminal simulated Codex child
+    /// threads (and their running turns) as `"interrupted"`, and applies `survival` to persisted
+    /// ACP sessions (`Preserve` / `DropSessions` / `RejectLoadUnsupported`).
+    pub fn on_host_reboot(&self, survival: AcpDiskSessionSurvival) {
+        let mut st = self.state.lock().unwrap();
+        st.active_prompts_by_thread.clear();
+        for child in st.codex_child_threads.values_mut() {
+            if !matches!(
+                child.status.as_str(),
+                "completed" | "failed" | "cancelled" | "interrupted"
+            ) {
+                child.status = "interrupted".to_owned();
+            }
+            for turn in &mut child.turns {
+                if !matches!(
+                    turn.status.as_str(),
+                    "completed" | "failed" | "cancelled" | "interrupted"
+                ) {
+                    turn.status = "interrupted".to_owned();
+                }
+            }
+        }
+        match survival {
+            AcpDiskSessionSurvival::Preserve => {
+                st.reject_load_unsupported = false;
+            }
+            AcpDiskSessionSurvival::DropSessions => {
+                st.sessions.clear();
+                st.reject_load_unsupported = false;
+            }
+            AcpDiskSessionSurvival::RejectLoadUnsupported => {
+                st.reject_load_unsupported = true;
+            }
+        }
     }
 
     /// Returns a snapshot of all recorded ACP wire prompt telemetry records in chronological order.
@@ -695,7 +746,9 @@ async fn run_sim_acp_agent(
             "session/load" => {
                 if let Some(req_id) = id {
                     let chunk = active_chunk_bytes(&failpoints, None);
-                    if failpoints.check(FP_ACP_LOAD_UNSUPPORTED).is_err() {
+                    if failpoints.check(FP_ACP_LOAD_UNSUPPORTED).is_err()
+                        || state.lock().unwrap().reject_load_unsupported
+                    {
                         let err = json!({
                             "jsonrpc": JSONRPC_VERSION,
                             "id": req_id,

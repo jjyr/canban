@@ -51,7 +51,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const SECONDARY_CLIENT: &str = "ui-client-2";
-const NUM_CHAOS_OP_KINDS: usize = 45;
+const NUM_CHAOS_OP_KINDS: usize = 46;
 const RPC_READ_TIMEOUT_MS: u64 = canban_transport::DEFAULT_RPC_READ_TIMEOUT.as_millis() as u64;
 const WEB_CHAOS_THEMES: [&str; 6] = [
     "canban",
@@ -545,6 +545,7 @@ impl ChaosProfile {
                 weights[13] = 1; // StopWorkflow (keep rare so runs reach ship!)
                 weights[14] += 12; // ReportExecution (biased completed)
                 weights[20] += 8; // CrashAndBounceServer
+                weights[45] += 2; // RemoteHostReboot
                 weights[22] += 3; // AdvanceTime
                 weights[27] += 14; // WorktreeDeliveryOp (deliver + @merger + conflicts)
                 weights[30] += 10; // StorageFault (Busy/IoError)
@@ -570,6 +571,7 @@ impl ChaosProfile {
                 weights[39] += 2; // ResolveReopenCard
                 weights[43] += 5; // GitHubPollingOp (when github faults enabled)
                 weights[44] += 10; // BotChaos (Bots/Chat/ACP/MCP/PendingActions)
+                weights[45] += 2; // RemoteHostReboot
             }
             ChaosSubProfile::AuthMultiClientBlackhole => {
                 weights[0] += 4; // CreateCard
@@ -602,7 +604,10 @@ impl ChaosProfile {
                 weights[32] += 14; // AgentSessionOp (agent.open/@mention/reply/interrupt/end/adopt)
                 weights[38] += 5; // DualWriteFailpoint (FP#1/FP#2)
                 weights[39] += 3; // ResolveReopenCard
+                weights[44] += 2; // BotChaos
+                weights[45] += 2; // RemoteHostReboot
                 weights[44] += 6; // BotChaos (Bots/Chat/ACP/MCP/PendingActions)
+                weights[45] += 2; // RemoteHostReboot
             }
             ChaosSubProfile::BundleGitHubPartition => {
                 weights[0] += 4; // CreateCard
@@ -618,6 +623,8 @@ impl ChaosProfile {
                 weights[37] += 8; // ProjectBundleOp (project.export / project.import)
                 weights[38] += 4; // DualWriteFailpoint (FP#3/FP#5)
                 weights[39] += 3; // ResolveReopenCard
+                weights[44] += 2; // BotChaos
+                weights[45] += 2; // RemoteHostReboot
                 weights[42] += 6; // AppFocus
                 weights[43] += 12; // GitHubPollingOp (close unmerged PR / 403 / 429 / PR notif)
             }
@@ -648,6 +655,8 @@ impl ChaosProfile {
                 weights[37] += 2; // ProjectBundleOp
                 weights[38] += 3; // DualWriteFailpoint
                 weights[39] += 3; // ResolveReopenCard
+                weights[44] += 2; // BotChaos
+                weights[45] += 2; // RemoteHostReboot
                 weights[42] += 3; // AppFocus
                 weights[43] += 6; // GitHubPollingOp
                 weights[44] += 12; // BotChaos (Bots/Chat/ACP/MCP/PendingActions)
@@ -1030,6 +1039,12 @@ pub enum ChaosOp {
     },
     /// Option C Bot/Chat/ACP/MCP/PendingAction randomized chaos operation.
     BotChaos(crate::chaos_bots::BotChaosOp),
+    /// Full remote-host OS reboot (abrupt SIGKILL + TCP/WS drop + Herdr core_id reset + ACP/swarm kill).
+    RemoteHostReboot {
+        host_idx: usize,
+        downtime_ms: u64,
+        drop_acp_sessions: bool,
+    },
 }
 
 /// Deterministic materialized operation for the full-stack WebUI participant in Chaos DST.
@@ -1299,7 +1314,12 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
                 pr_num: rng.random_range(1..=6),
                 tag,
             },
-            _ => ChaosOp::BotChaos(crate::chaos_bots::sample_bot_chaos_op(&mut rng, tag)),
+            44 => ChaosOp::BotChaos(crate::chaos_bots::sample_bot_chaos_op(&mut rng, tag)),
+            _ => ChaosOp::RemoteHostReboot {
+                host_idx: rng.random_range(0..8),
+                downtime_ms: rng.random_range(500..=15_000),
+                drop_acp_sessions: rng.random_bool(0.45),
+            },
         };
         let editor = match ui_rng.random_range(0..12) {
             0 => Some(EditorInteraction::SwitchWithPendingRead),
@@ -3139,6 +3159,37 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                         world.hit("chaos.server_crash_bounce");
                         if target == "local" {
                             world.hit("chaos.local_server_bounce");
+                        }
+                    }
+                }
+                ChaosOp::RemoteHostReboot {
+                    host_idx,
+                    downtime_ms,
+                    drop_acp_sessions,
+                } => {
+                    let target = if !profile.remote_hosts.is_empty() {
+                        &profile.remote_hosts[*host_idx % profile.remote_hosts.len()]
+                    } else {
+                        &all_hosts[*host_idx % all_hosts.len()]
+                    };
+                    let srv_name = server_key(target);
+                    if world.server(srv_name).is_some() {
+                        world.reboot_host(
+                            srv_name,
+                            crate::world::RebootHostOptions {
+                                downtime_ms: *downtime_ms,
+                                reset_herdr: true,
+                                acp_disk_sessions: if *drop_acp_sessions {
+                                    crate::world::AcpDiskSessionSurvival::DropSessions
+                                } else {
+                                    crate::world::AcpDiskSessionSurvival::Preserve
+                                },
+                                tear_swarm_sidecar: *drop_acp_sessions,
+                            },
+                        )?;
+                        world.hit("chaos.remote_host_reboot");
+                        if *drop_acp_sessions {
+                            world.hit("chaos.remote_host_reboot_drop_acp");
                         }
                     }
                 }

@@ -225,6 +225,16 @@ pub(crate) fn check_bots_invariants_cached(
                                             msg.id
                                         );
                                     }
+                                    PendingActionStatus::Superseded => {
+                                        ensure!(
+                                            card.status == "superseded",
+                                            "[{host_name}] STALE ACTION CARD STATUS: PendingAction '{}' is Superseded but ChatContentPart::ActionCard in thread '{}' message '{}' has status='{}' (expected 'superseded')",
+                                            card.action_id,
+                                            thread.id,
+                                            msg.id,
+                                            card.status
+                                        );
+                                    }
                                     _ => {}
                                 }
                                 world.hit("oracle.bots_action_card_sync_checked");
@@ -1973,5 +1983,73 @@ fn check_orchestration_db_invariants(
         );
     }
 
+    Ok(())
+}
+
+/// Universal quiescence reboot invariants for Bot/Chat/ACP state:
+/// when a live server has zero in-flight ACP prompts and zero open permission actions at
+/// quiescence, enforces:
+/// 1. Zero `ChatMessage` rows remain stuck in `ChatMessageStatus::Streaming`.
+/// 2. Zero `AcpSessionRecord` rows remain in an active state (`state.is_active()`).
+pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
+    world: &SimWorld,
+    cache: &StepSnapshotCache,
+) -> Result<()> {
+    let mut checked_any = false;
+    for (host_name, handle) in &world.servers {
+        let Some(server) = handle.server() else {
+            continue;
+        };
+        let Some(snap) = cache.server(host_name) else {
+            continue;
+        };
+        let active_prompts: usize = handle
+            .acp
+            .state()
+            .lock()
+            .unwrap()
+            .active_prompts_by_thread
+            .values()
+            .sum();
+        let has_open_permission = snap
+            .pending_actions
+            .iter()
+            .any(|a| a.status.is_open() && a.kind == "permission");
+        if active_prompts > 0 || has_open_permission {
+            continue;
+        }
+
+        for sess in &snap.acp_sessions {
+            ensure!(
+                !sess.state.is_active(),
+                "[{host_name}] STUCK ACTIVE ACP SESSION AT QUIESCENCE: session '{}' (thread='{}') has state={:?} with 0 active ACP prompts and 0 open permissions",
+                sess.id,
+                sess.thread_id,
+                sess.state
+            );
+        }
+
+        for thread in &snap.chat_threads {
+            let page = server.call(
+                "chat.messages.list",
+                json!({ "thread_id": thread.id, "limit": 1000 }),
+            )?;
+            let messages: Vec<ChatMessage> =
+                serde_json::from_value(page.get("messages").cloned().unwrap_or_else(|| json!([])))?;
+            for msg in &messages {
+                ensure!(
+                    msg.status != ChatMessageStatus::Streaming,
+                    "[{host_name}] STUCK STREAMING MESSAGE AT QUIESCENCE: thread '{}' message '{}' (seq={}) still has status=Streaming with 0 active ACP prompts",
+                    thread.id,
+                    msg.id,
+                    msg.sequence
+                );
+            }
+        }
+        checked_any = true;
+    }
+    if checked_any {
+        world.hit("oracle.reboot_zero_streaming_and_active_acp_checked");
+    }
     Ok(())
 }

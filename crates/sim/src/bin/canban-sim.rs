@@ -1496,9 +1496,22 @@ const AGY_SWARM_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.post_bounce_recovery_checked",
 ];
 
+const REMOTE_HOST_REBOOT_REQUIRED_COVERAGE: &[&str] = &[
+    "fault.remote_host_reboot",
+    "remote_host_reboot.phase1_preserve_verified",
+    "remote_host_reboot.phase1_drop_sessions_verified",
+    "remote_host_reboot.phase1_reject_load_unsupported_verified",
+    "remote_host_reboot.phase2_herdr_workflow_mergebatch_verified",
+    "remote_host_reboot.phase3_orchestration_schedule_channel_parity_verified",
+    "oracle.reboot_zero_streaming_and_active_acp_checked",
+    "oracle.reboot_terminal_core_id_checked",
+    "oracle.reboot_zero_slot_leak_checked",
+];
+
 fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
     match sc {
         Scenario::ClientPages => CLIENT_PAGES_REQUIRED_COVERAGE,
+        Scenario::RemoteHostReboot => REMOTE_HOST_REBOOT_REQUIRED_COVERAGE,
         Scenario::SchedulerCrossContention => SCHEDULER_CONTENTION_REQUIRED_COVERAGE,
         Scenario::TransportAuth => TRANSPORT_AUTH_REQUIRED_COVERAGE,
         Scenario::UiHoverStability => &[

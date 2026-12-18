@@ -3,7 +3,7 @@
 use crate::world::SimWorld;
 use anyhow::{Context, Result, bail, ensure};
 use canban_types::{
-    Card, DeliveryMode, EnvEntryMeta, ExecutionTrigger, HostConnectionState, HostSummary,
+    Card, Clock, DeliveryMode, EnvEntryMeta, ExecutionTrigger, HostConnectionState, HostSummary,
     HumanGate, Snapshot, SyncItemState, TerminalEntry, WorkflowRun, WorkflowStep,
 };
 use rusqlite::{Connection, OpenFlags};
@@ -1425,6 +1425,8 @@ impl InvariantOracle {
             self.check_ui_committed_writes_cached(world, true, &cache)?;
         }
         Self::check_no_zombie_replaced_schedules(world, &cache)?;
+        crate::oracle_bots::check_bots_quiescent_reboot_invariants_cached(world, &cache)?;
+        Self::check_quiescent_reboot_invariants_cached(world, &cache)?;
         Self::check_wire_dedup_invariants(world)?;
         Self::check_sqlite_integrity(world)?;
         Self::check_post_bounce_recovery_all(world)?;
@@ -1435,6 +1437,101 @@ impl InvariantOracle {
     /// Alias for end-of-scenario universal invariants (convergence + durability + wire-dedup + SQLite).
     pub fn check_final_invariants(&mut self, world: &SimWorld) -> Result<()> {
         self.check_quiescent_invariants(world)
+    }
+
+    /// Universal quiescence reboot invariants for Herdr terminals and `max_agents` scheduler slots:
+    /// 1. Zero `TerminalEntry` with `connection == "connected"` whose `core_id != current_herdr_core_id`.
+    /// 2. Zero `max_agents` slot leak (`canban_scheduler::active_count_at == 0`) when no active
+    ///    ACP prompt, open permission action, or live Herdr slot PTY exists at quiescence.
+    fn check_quiescent_reboot_invariants_cached(
+        world: &SimWorld,
+        cache: &StepSnapshotCache,
+    ) -> Result<()> {
+        let mut checked_terminals = false;
+        let mut checked_slots = false;
+        for (host_name, handle) in &world.servers {
+            if handle.server().is_none() {
+                continue;
+            }
+            let Some(snap) = cache.server(host_name) else {
+                continue;
+            };
+            let current_core_id = handle.herdr.core_id();
+            for term in &snap.terminals {
+                if let Some(rt) = term.runtime.as_ref()
+                    && rt.connection == "connected"
+                    && let Some(cid) = rt.core_id.as_deref()
+                    && !cid.is_empty()
+                {
+                    ensure!(
+                        cid == current_core_id,
+                        "[{host_name}] STALE CONNECTED TERMINAL AT QUIESCENCE: terminal '{}' has connection='connected' with stale core_id='{}' != current herdr core_id='{}'",
+                        term.id,
+                        cid,
+                        current_core_id
+                    );
+                }
+            }
+            checked_terminals = true;
+
+            let active_prompts: usize = handle
+                .acp
+                .state()
+                .lock()
+                .unwrap()
+                .active_prompts_by_thread
+                .values()
+                .sum();
+            let has_open_permission = snap
+                .pending_actions
+                .iter()
+                .any(|a| a.status.is_open() && a.kind == "permission");
+            let live_herdr_addrs: BTreeSet<String> =
+                handle.herdr.terminal_addresses().into_iter().collect();
+            let has_live_herdr_slot = snap.terminals.iter().any(|t| {
+                t.runtime
+                    .as_ref()
+                    .and_then(|r| r.terminal.as_deref())
+                    .is_some_and(|addr| live_herdr_addrs.contains(addr))
+                    && (snap.configuration_sessions.iter().any(|s| s.id == t.id)
+                        || snap.merge_batches.iter().any(|b| b.id == t.id)
+                        || snap
+                            .scheduled_runs
+                            .iter()
+                            .any(|r| r.terminal_id.as_deref() == Some(t.id.as_str())))
+            });
+            if active_prompts == 0 && !has_open_permission && !has_live_herdr_slot {
+                let active_slots = canban_scheduler::active_count_at(snap, handle.clock.now_ms());
+                ensure!(
+                    active_slots == 0,
+                    "[{host_name}] MAX_AGENTS SLOT LEAK AT QUIESCENCE: active_count_at={active_slots} with 0 active ACP prompts, 0 open permissions, and 0 live Herdr slot PTYs (active_acp={}, config_sessions={:?}, merge_batches={:?}, scheduled_runs={:?})",
+                    snap.acp_sessions
+                        .iter()
+                        .filter(|s| s.state.is_active())
+                        .count(),
+                    snap.configuration_sessions
+                        .iter()
+                        .map(|s| (&s.id, &s.state))
+                        .collect::<Vec<_>>(),
+                    snap.merge_batches
+                        .iter()
+                        .map(|b| (&b.id, &b.state, &b.thread_id))
+                        .collect::<Vec<_>>(),
+                    snap.scheduled_runs
+                        .iter()
+                        .map(|r| (&r.id, &r.state, &r.terminal_id))
+                        .collect::<Vec<_>>(),
+                );
+                checked_slots = true;
+            }
+        }
+        if checked_terminals {
+            world.hit("oracle.reboot_terminal_core_id_checked");
+        }
+        if checked_slots {
+            world.hit("oracle.reboot_zero_slot_leak_checked");
+        }
+        Ok(())
     }
 
     /// Zero-network quiescent Comments & `TimelineEvent` integrity + `ReadCache` parity check:

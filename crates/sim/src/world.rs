@@ -4,6 +4,7 @@
 //! Notifications, GitHub sync, and Herdr observation in `inline_workers` mode) and 1..M real
 //! [`canban_client::MultiHostClient`] nodes (`"ui-client"` plus optional extra clients) inside
 //! a single-threaded `turmoil::Sim` stepped deterministically via `sim.step()`.
+pub use crate::acp_fake::AcpDiskSessionSurvival;
 use crate::{
     acp_fake::SimAcpTransport,
     channel_fake::SimChannelTransport,
@@ -811,6 +812,30 @@ pub(crate) fn derive_host_seed(world_seed: u64, host_name: &str, boot_generation
     h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     h ^ (h >> 31)
+}
+
+/// Options controlling a simulated full OS host reboot (`SimWorld::reboot_host*`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RebootHostOptions {
+    /// Virtual downtime window in milliseconds between `reboot_host_begin` and `reboot_host_complete`.
+    pub downtime_ms: u64,
+    /// When `true` (default), wipes the `herdr` PTY daemon with a fresh `core_id` and 0 surviving PTYs.
+    pub reset_herdr: bool,
+    /// Controls whether persisted ACP disk sessions survive, are dropped (`-32002`), or reject `session/load` (`-32601`).
+    pub acp_disk_sessions: AcpDiskSessionSurvival,
+    /// When `true`, arms a torn sidecar read (`torn_read_remaining = 1`) on the first post-boot swarm poll.
+    pub tear_swarm_sidecar: bool,
+}
+
+impl Default for RebootHostOptions {
+    fn default() -> Self {
+        Self {
+            downtime_ms: 10_000,
+            reset_herdr: true,
+            acp_disk_sessions: AcpDiskSessionSurvival::Preserve,
+            tear_swarm_sidecar: false,
+        }
+    }
 }
 
 /// Configuration for constructing a [`SimWorld`].
@@ -3024,6 +3049,20 @@ impl SimWorld {
         self.wire_dedup.note_client_reset(WEB_CLIENT_HOST, resolved);
     }
 
+    fn note_wire_transport_reconnect_for_server(&self, server_name: &str) {
+        let resolved = self.resolve_server_name(server_name);
+        let client_host_id = self.client_host_id_for_server(resolved);
+        for cname in self.clients.keys() {
+            self.wire_dedup.note_transport_reconnect(cname, resolved);
+            if client_host_id != resolved {
+                self.wire_dedup
+                    .note_transport_reconnect(cname, client_host_id);
+            }
+        }
+        self.wire_dedup
+            .note_transport_reconnect(WEB_CLIENT_HOST, resolved);
+    }
+
     fn note_wire_reset_for_client(&self, client_name: &str) {
         for host_name in self.servers.keys() {
             let client_host_id = self.client_host_id_for_server(host_name);
@@ -4425,6 +4464,117 @@ impl SimWorld {
             }
         }
         bail!("Server '{name}' did not finish booting after bounce");
+    }
+
+    /// Begins a full simulated OS reboot of `name`: abruptly kills `AppServer` (`SIGKILL`),
+    /// drops all TCP/Noise/WebUI listeners (`sim.crash`), clears WebUI HTTP pools & marks wire
+    /// transport reconnect, optionally wipes the `herdr` PTY daemon with a fresh `core_id` and 0
+    /// surviving PTYs, kills all live ACP child processes (`handle.acp.on_host_reboot`), and
+    /// marks swarm workers dead (`handle.swarm_source.on_host_reboot`), while preserving SQLite
+    /// and git worktrees on disk.
+    pub fn reboot_host_begin(&mut self, name: &str, opts: &RebootHostOptions) -> Result<()> {
+        let name = self.resolve_server_name(name).to_owned();
+        let Some(handle) = self.servers.get(&name) else {
+            bail!("Unknown server host '{name}'");
+        };
+        if let Some(flag) = handle.abrupt_crash.lock().unwrap().as_ref() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        if let Some(srv) = handle.server_slot.lock().unwrap().take() {
+            srv.set_abrupt_crash(true);
+            drop(srv);
+        }
+        handle.crashed.store(true, Ordering::SeqCst);
+        let next_boot_gen = handle.boot_generation.load(Ordering::SeqCst) + 1;
+        if opts.reset_herdr {
+            handle.herdr.set_offline(true);
+            handle
+                .herdr
+                .restart_core(format!("core-{name}-boot-{next_boot_gen}"));
+        }
+        handle.acp.on_host_reboot(opts.acp_disk_sessions);
+        handle.swarm_source.on_host_reboot(opts.tear_swarm_sidecar);
+        self.web_http_pool.clear_host(&name);
+        self.note_wire_transport_reconnect_for_server(&name);
+        self.faulted_hosts.insert(name.clone());
+        self.sim.crash(name.as_str());
+        self.hit("fault.remote_host_reboot");
+        self.trace.record_actor(
+            self.step_count,
+            self.elapsed_ms(),
+            &name,
+            "fault.host_reboot_down",
+            format!(
+                "boot={next_boot_gen} reset_herdr={} acp={:?} tear_swarm={}",
+                opts.reset_herdr, opts.acp_disk_sessions, opts.tear_swarm_sidecar
+            ),
+        );
+        self.step_once()?;
+        Ok(())
+    }
+
+    /// Completes a full simulated OS reboot of `name`: brings `herdr` back online, boots the
+    /// `AppServer` host via `sim.bounce(name)`, waits until `server().is_some()`, records
+    /// `fault.host_reboot_up`, and bumps `fault_count`.
+    pub fn reboot_host_complete(&mut self, name: &str) -> Result<()> {
+        let name = self.resolve_server_name(name).to_owned();
+        let Some(handle) = self.servers.get(&name) else {
+            bail!("Unknown server host '{name}'");
+        };
+        handle.herdr.set_offline(false);
+        handle.crashed.store(false, Ordering::SeqCst);
+        handle.ever_bounced.store(true, Ordering::SeqCst);
+        self.web_http_pool.clear_host(&name);
+        self.note_wire_transport_reconnect_for_server(&name);
+        self.sim.bounce(name.as_str());
+        for _ in 0..400 {
+            self.step_once()?;
+            if self.servers[&name].server().is_some() {
+                if name == "local-server" {
+                    let local_drivers: Vec<(String, Arc<SimLocalHostDriver>)> = self
+                        .clients
+                        .iter()
+                        .filter(|(_, h)| !h.crashed.load(Ordering::SeqCst) && h.client().is_some())
+                        .filter_map(|(cname, h)| {
+                            h.local_driver
+                                .lock()
+                                .unwrap()
+                                .clone()
+                                .map(|d| (cname.clone(), d))
+                        })
+                        .collect();
+                    for (cname, driver) in local_drivers {
+                        let _ = self.client_exec_on(&cname, 10_000, move |_| async move {
+                            driver.refresh_transport().await?;
+                            if driver.is_framed() {
+                                driver.reconnect_framed_async().await?;
+                            }
+                            Ok(Value::Null)
+                        });
+                    }
+                }
+                self.fault_count += 1;
+                self.trace.record_actor(
+                    self.step_count,
+                    self.elapsed_ms(),
+                    &name,
+                    "fault.host_reboot_up",
+                    "booted",
+                );
+                return Ok(());
+            }
+        }
+        bail!("Server '{name}' did not finish booting after full host reboot");
+    }
+
+    /// Runs a complete full-host OS reboot (`reboot_host_begin` -> `advance(downtime_ms)` ->
+    /// `reboot_host_complete`).
+    pub fn reboot_host(&mut self, name: &str, opts: RebootHostOptions) -> Result<()> {
+        self.reboot_host_begin(name, &opts)?;
+        if opts.downtime_ms > 0 {
+            self.advance(Duration::from_millis(opts.downtime_ms))?;
+        }
+        self.reboot_host_complete(name)
     }
 
     /// Abruptly crashes `"ui-client"` while preserving `client_data_dir` (including `.outbox.json`).

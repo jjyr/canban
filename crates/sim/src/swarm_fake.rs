@@ -19,7 +19,7 @@ use canban_runtimes::{
     ObservedWorkerTranscriptPage, SwarmObservationSource, is_agy_backend,
     parse_agy_swarm_snapshot_from_files, parse_agy_transcript_jsonl,
 };
-use canban_types::{ChildTranscriptItem, Failpoints, SwarmPlanStep, SwarmStatus};
+use canban_types::{AgentRunStatus, ChildTranscriptItem, Failpoints, SwarmPlanStep, SwarmStatus};
 
 /// Scoped failpoint: simulate a torn trailing JSONL line on swarm sidecar reads.
 ///
@@ -287,6 +287,90 @@ impl SimSwarmSource {
             .entry((backend_kind.to_owned(), provider_session_id.to_owned()))
             .or_default();
         entry.torn_read_remaining = count;
+    }
+
+    /// Simulates an abrupt host reboot on the swarm sidecar: marks all active swarm runs/workers
+    /// dead (`Cancelled` / `Stopped`), updates raw `agy` JSON fixtures accordingly, and optionally
+    /// arms one torn sidecar read (`torn_read_remaining = 1`) for the first post-boot poll.
+    pub fn on_host_reboot(&self, tear_sidecar: bool) {
+        let mut map = self.swarms.lock().unwrap();
+        for entry in map.values_mut() {
+            if matches!(
+                entry.snapshot.status,
+                SwarmStatus::Active | SwarmStatus::Waiting
+            ) {
+                entry.snapshot.status = SwarmStatus::Cancelled;
+            }
+            for member in &mut entry.snapshot.members {
+                if !matches!(
+                    member.status,
+                    AgentRunStatus::Completed
+                        | AgentRunStatus::Failed
+                        | AgentRunStatus::Cancelled
+                        | AgentRunStatus::Stopped
+                ) {
+                    member.status = AgentRunStatus::Stopped;
+                }
+            }
+            if let Some(ref mut raw) = entry.agy_raw {
+                if let Some(ref mut swarm_json) = raw.swarm_json
+                    && let Ok(mut val) = serde_json::from_str::<serde_json::Value>(swarm_json)
+                {
+                    if let Some(obj) = val.as_object_mut()
+                        && matches!(
+                            obj.get("status").and_then(|v| v.as_str()),
+                            Some("active" | "waiting" | "running")
+                        )
+                    {
+                        obj.insert("status".to_owned(), serde_json::json!("cancelled"));
+                    }
+                    if let Ok(serialized) = serde_json::to_string(&val) {
+                        *swarm_json = serialized;
+                    }
+                }
+                if let Some(ref mut members_json) = raw.members_json
+                    && let Ok(mut val) = serde_json::from_str::<serde_json::Value>(members_json)
+                {
+                    let update_member = |m: &mut serde_json::Map<String, serde_json::Value>| {
+                        for key in ["state", "status"] {
+                            if matches!(
+                                m.get(key).and_then(|v| v.as_str()),
+                                Some("working" | "running" | "waiting" | "active" | "pending_init")
+                            ) {
+                                m.insert(key.to_owned(), serde_json::json!("stopped"));
+                            }
+                        }
+                    };
+                    if let Some(arr) = val.as_array_mut() {
+                        for item in arr {
+                            if let Some(obj) = item.as_object_mut() {
+                                update_member(obj);
+                            }
+                        }
+                    } else if let Some(obj) = val.as_object_mut() {
+                        if let Some(arr) = obj.get_mut("members").and_then(|v| v.as_array_mut()) {
+                            for item in arr {
+                                if let Some(m) = item.as_object_mut() {
+                                    update_member(m);
+                                }
+                            }
+                        } else {
+                            for item in obj.values_mut() {
+                                if let Some(m) = item.as_object_mut() {
+                                    update_member(m);
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(serialized) = serde_json::to_string(&val) {
+                        *members_json = serialized;
+                    }
+                }
+            }
+            if tear_sidecar {
+                entry.torn_read_remaining = entry.torn_read_remaining.max(1);
+            }
+        }
     }
 }
 
