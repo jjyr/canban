@@ -6622,6 +6622,13 @@ fn verify_mobile_chat_ux_regressions(
         "Mobile ActionCard must NOT render generic 'Resolved' label"
     );
     ensure!(
+        mounted.contains_text("Schedule")
+            && mounted.contains_text("Nightly check summary")
+            && mounted.contains_text("Merge Batch")
+            && mounted.contains_text("Merge batch #7 summary"),
+        "Mobile schedule:/merge_batch: collapsed system brief headers/summaries must render"
+    );
+    ensure!(
         !mounted.contains_text("MOBILE_RAW_SCHEDULE_HIDDEN")
             && !mounted.contains_text("MOBILE_RAW_MERGE_HIDDEN"),
         "Mobile schedule:/merge_batch: system briefs must render collapsed by default"

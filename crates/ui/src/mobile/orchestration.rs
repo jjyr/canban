@@ -479,7 +479,7 @@ fn render_mobile_inline_approval(
                         resolve_mobile_pending_action(ui, pa_opt.as_ref(), &aid, !is_reject);
                     }
                 })
-                .disabled(move || host_offline || busy.get()),
+                .disabled(move || busy.get()),
             );
         }
         block.child(btn_row).into_element()

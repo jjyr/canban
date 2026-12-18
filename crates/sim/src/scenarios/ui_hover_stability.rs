@@ -6974,6 +6974,9 @@ fn verify_desktop_chat_ux_and_theme_invariants(
     let has_any_text = |mounted: &Mounted, needle: &str| -> bool {
         mounted.nodes.values().any(|n| n.text.trim() == needle)
     };
+    let contains_any_text = |mounted: &Mounted, needle: &str| -> bool {
+        mounted.nodes.values().any(|n| n.text.contains(needle))
+    };
     let find_button_by_text = |mounted: &Mounted, needle: &str| -> Option<NodeId> {
         for (&id, n) in &mounted.nodes {
             if n.text.trim() == needle && is_visible_text_node(mounted, id) {
@@ -7179,8 +7182,15 @@ fn verify_desktop_chat_ux_and_theme_invariants(
         "Desktop ActionCard must NOT render generic 'Resolved' label for approved/denied/superseded/expired"
     );
     ensure!(
-        !has_any_text(&mounted, "RAW_SCHEDULE_BODY_HIDDEN_BY_DEFAULT")
-            && !has_any_text(&mounted, "RAW_MERGE_BATCH_BODY_HIDDEN_BY_DEFAULT"),
+        contains_any_text(&mounted, "Schedule · daily-audit")
+            && contains_any_text(&mounted, "Daily audit summary")
+            && contains_any_text(&mounted, "Merge Batch · mb-42")
+            && contains_any_text(&mounted, "Merge batch #42"),
+        "Desktop schedule:/merge_batch: collapsed system brief headers/summaries must render"
+    );
+    ensure!(
+        !contains_any_text(&mounted, "RAW_SCHEDULE_BODY_HIDDEN_BY_DEFAULT")
+            && !contains_any_text(&mounted, "RAW_MERGE_BATCH_BODY_HIDDEN_BY_DEFAULT"),
         "Desktop schedule:/merge_batch: system briefs must render collapsed by default"
     );
 
