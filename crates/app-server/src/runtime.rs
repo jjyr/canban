@@ -2012,6 +2012,7 @@ impl AppServer {
         })?;
         let _ = self.pump_workflow_bot_outputs();
         let _ = self.pump_pending_action_timeouts();
+        let _ = self.settle_idle_async_acp_messages();
         let _ = self.poll_active_swarm_observations();
         if events_changed || self.delivery_wake.lock().unwrap().is_none() {
             self.request_deliveries();

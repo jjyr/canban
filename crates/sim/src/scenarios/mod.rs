@@ -1,4 +1,5 @@
 pub mod acp_lifecycle_recovery;
+pub mod acp_persistent_pump;
 pub mod acp_subagent_protocols;
 pub mod agy_swarm;
 pub mod bot_kanban_decoupling;
@@ -83,6 +84,7 @@ pub enum Scenario {
     UiHoverStability,
     UiPerfAsync,
     AcpLifecycleRecovery,
+    AcpPersistentPump,
     AcpSubagentProtocols,
     AgySwarm,
     McpPermissionAndSecurity,
@@ -127,6 +129,7 @@ impl Scenario {
         Scenario::UiHoverStability,
         Scenario::UiPerfAsync,
         Scenario::AcpLifecycleRecovery,
+        Scenario::AcpPersistentPump,
         Scenario::AcpSubagentProtocols,
         Scenario::AgySwarm,
         Scenario::McpPermissionAndSecurity,
@@ -171,6 +174,7 @@ impl Scenario {
             Scenario::UiHoverStability => "ui_hover_stability",
             Scenario::UiPerfAsync => "ui_perf_async",
             Scenario::AcpLifecycleRecovery => "acp_lifecycle_recovery",
+            Scenario::AcpPersistentPump => "acp_persistent_pump",
             Scenario::AcpSubagentProtocols => "acp_subagent_protocols",
             Scenario::AgySwarm => "agy_swarm",
             Scenario::McpPermissionAndSecurity => "mcp_permission_and_security",
@@ -223,6 +227,7 @@ impl Scenario {
             "acp_lifecycle_recovery" | "acp_lifecycle" | "acp" => {
                 Ok(Scenario::AcpLifecycleRecovery)
             }
+            "acp_persistent_pump" | "acp_pump" => Ok(Scenario::AcpPersistentPump),
             "acp_subagent_protocols" | "acp_subagents" | "subagent_protocols" => {
                 Ok(Scenario::AcpSubagentProtocols)
             }
@@ -297,6 +302,7 @@ pub fn run_scenario(scenario: Scenario, seed: u64, ops: usize) -> Result<u64> {
         Scenario::UiHoverStability => ui_hover_stability::run(seed),
         Scenario::UiPerfAsync => ui_perf_async::run(seed),
         Scenario::AcpLifecycleRecovery => acp_lifecycle_recovery::run(seed),
+        Scenario::AcpPersistentPump => acp_persistent_pump::run(seed),
         Scenario::AcpSubagentProtocols => acp_subagent_protocols::run(seed),
         Scenario::AgySwarm => agy_swarm::run(seed),
         Scenario::McpPermissionAndSecurity => mcp_permission_and_security::run(seed),

@@ -289,8 +289,75 @@ fn build_agy_orchestrator_extra_args(
 }
 
 const WARM_CANCEL_SETTLE_TIMEOUT_MS: u64 = 5_000;
+/// Deterministic quiet window after the last idle async ACP update before finalizing an open
+/// async wakeup `ChatMessage` (when no open permission or running tool call remains).
+const IDLE_ASYNC_MSG_SETTLE_MS: u64 = 2_000;
+/// Safety upper bound for finalizing an idle async wakeup `ChatMessage` whose tool call
+/// stayed in-progress without sending a terminal update.
+const IDLE_ASYNC_MSG_RUNNING_TOOL_SETTLE_MS: u64 = 30_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionUpdateOutcome {
+    Applied,
+    NoOp,
+    NotStreaming,
+}
+
+struct ActiveTurnPumpState {
+    assistant_msg_id: String,
+    acp_session_id: String,
+    bot_id: Option<String>,
+    source_trust: SourceTrust,
+    thread: ChatThread,
+    cancel: TurnCancelToken,
+    closed_tx: Option<tokio::sync::oneshot::Sender<String>>,
+}
+
+enum AcpPumpCmd {
+    /// Drain all currently buffered ACP events under the current pump mode and report whether
+    /// the underlying session is still alive (`true`) or closed (`false`).
+    Flush(tokio::sync::oneshot::Sender<bool>),
+    /// Transition the persistent pump from Idle into ActiveTurn routing for a new prompt turn.
+    AttachTurn {
+        state: Box<ActiveTurnPumpState>,
+        ack_tx: tokio::sync::oneshot::Sender<()>,
+    },
+    /// Drain all trailing buffered events belonging to the active turn, switch to Idle mode,
+    /// notify `flushed_tx`, and pause reading new Idle events until `resume_rx` resolves so
+    /// `drive_acp_turn` completes `finalize_acp_turn` with zero race window.
+    EndTurnAndPark {
+        flushed_tx: tokio::sync::oneshot::Sender<()>,
+        resume_rx: tokio::sync::oneshot::Receiver<()>,
+    },
+}
+
+enum PumpMode {
+    Idle,
+    ActiveTurn(Box<ActiveTurnPumpState>),
+}
+
+fn is_tool_call_in_progress(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "running" | "in_progress" | "pending" | "waiting_permission"
+    )
+}
+
+fn message_has_running_tool_call(msg: &ChatMessage) -> bool {
+    msg.parts.iter().any(|p| match p {
+        ChatContentPart::ToolCall { status, .. } => is_tool_call_in_progress(status),
+        _ => false,
+    })
+}
+
+fn message_has_open_action_card(msg: &ChatMessage) -> bool {
+    msg.parts
+        .iter()
+        .any(|p| matches!(p, ChatContentPart::ActionCard(card) if card.status == "open"))
+}
 
 struct LiveAcpSession {
+    thread_id: String,
     acp_session_id: String,
     provider_session_id: String,
     backend_kind: AcpBackendKind,
@@ -307,6 +374,18 @@ struct LiveAcpSession {
     active_turn: bool,
     invalidated: bool,
     active_msg_id: Option<String>,
+    /// Lazily-created streaming assistant `ChatMessage` for unsolicited post-`end_turn` events
+    /// (e.g. `agy` coordinator async swarm board / background task wakeups) while idle.
+    async_msg_id: Option<String>,
+    /// Deterministic timestamp (`self.now_ms()`) of the last meaningful idle async activity.
+    last_async_activity_ms: u64,
+    /// Control channel to the single persistent per-session event pump task.
+    pump_cmd_tx: tokio::sync::mpsc::UnboundedSender<AcpPumpCmd>,
+    /// Session-lifetime cancellation token cancelled only when this `LiveAcpSession` is
+    /// permanently evicted/closed/stopped (never reset on warm reuse).
+    session_cancel: TurnCancelToken,
+    /// Recorded close reason if the persistent event pump observed `AcpEvent::Closed` / `None`.
+    closed_reason: Option<String>,
     /// Broadcast settlement signal created when `cancel_acp_turn_inner` sends `session/cancel`
     /// on this warm session. Signalled (`true`) when the cancelling turn settles cleanly or when
     /// the session is evicted/aborted.
@@ -319,6 +398,7 @@ struct LiveAcpSession {
 
 impl LiveAcpSession {
     fn signal_evicted(&self) {
+        self.session_cancel.cancel();
         self.aborted
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.abort_turn.notify_waiters();
@@ -331,6 +411,7 @@ impl LiveAcpSession {
 struct PendingPermissionEntry {
     acp_session_id: String,
     thread_id: String,
+    message_id: String,
     responder: Arc<PermissionResponder>,
     options: Vec<AcpPermissionOption>,
 }
@@ -468,8 +549,8 @@ impl Drop for ActiveTurnGuard {
                 None
             };
             if let Some(old) = evicted_live {
-                old.signal_evicted();
-                self.server.mcp_registry.revoke_session(&old.acp_session_id);
+                self.server
+                    .cleanup_evicted_live_session(old, ChatMessageStatus::Interrupted, None);
             }
             if let Ok(mut folded) = self.server.acp_runtime.folded_swarm_tool_calls.lock() {
                 folded.remove(&self.assistant_msg_id);
@@ -967,7 +1048,13 @@ impl AcpRuntime {
     }
 
     pub fn clear_in_memory(&self) {
-        self.live_sessions.lock().unwrap().clear();
+        let evicted: Vec<LiveAcpSession> = {
+            let mut live = self.live_sessions.lock().unwrap();
+            std::mem::take(&mut *live).into_values().collect()
+        };
+        for old in evicted {
+            old.signal_evicted();
+        }
         self.pending_permissions.lock().unwrap().clear();
         self.bot_commands.lock().unwrap().clear();
         self.runtime_commands.lock().unwrap().clear();
@@ -2586,8 +2673,11 @@ impl AppServer {
                 .collect()
         };
         for old in removed_sessions {
-            old.signal_evicted();
-            self.mcp_registry.revoke_session(&old.acp_session_id);
+            self.cleanup_evicted_live_session(
+                old,
+                ChatMessageStatus::Interrupted,
+                Some(AcpSessionState::Closed),
+            );
         }
         let now_ms = self.now_ms();
         let _ = self.store.lock().unwrap().write_topic("chat", |db| {
@@ -3274,18 +3364,25 @@ impl AppServer {
             prev_session.as_ref().map_or(1, |s| s.generation)
         };
 
-        let has_warm_session_for_prev = prev_session.as_ref().is_some_and(|prev| {
-            self.acp_runtime
-                .live_sessions
-                .lock()
-                .unwrap()
-                .get(&thread.id)
-                .is_some_and(|live| live.acp_session_id == prev.id && !live.invalidated)
-        });
+        let (has_warm_session_for_prev, has_idle_warm_session_for_prev) =
+            prev_session.as_ref().map_or((false, false), |prev| {
+                self.acp_runtime
+                    .live_sessions
+                    .lock()
+                    .unwrap()
+                    .get(&thread.id)
+                    .map_or((false, false), |live| {
+                        let same_live = live.acp_session_id == prev.id
+                            && !live.invalidated
+                            && live.closed_reason.is_none();
+                        (same_live, same_live && !live.active_turn)
+                    })
+            });
         let acp_session_id = if can_resume_prev
             && let Some(prev) = prev_session.as_ref()
             && (prev.state == AcpSessionState::Idle
-                || (prev.state == AcpSessionState::Interrupted && has_warm_session_for_prev))
+                || (prev.state == AcpSessionState::Interrupted && has_warm_session_for_prev)
+                || has_idle_warm_session_for_prev)
         {
             prev.id.clone()
         } else {
@@ -3426,8 +3523,7 @@ impl AppServer {
                 }
             };
             if let Some(old) = removed {
-                old.signal_evicted();
-                self.mcp_registry.revoke_session(&old.acp_session_id);
+                self.cleanup_evicted_live_session(old, ChatMessageStatus::Interrupted, None);
             } else if let Some(sid) = local_uninserted_sid {
                 self.mcp_registry.revoke_session(sid);
             }
@@ -3548,6 +3644,7 @@ impl AppServer {
             }
             let can_reuse = live.get(&thread.id).is_some_and(|existing| {
                 !existing.invalidated
+                    && existing.closed_reason.is_none()
                     && existing.backend_kind == backend_kind
                     && existing.profile_id == profile_id
                     && existing.bot_id == turn_bot_id
@@ -3573,6 +3670,7 @@ impl AppServer {
                     existing.active_reasoning_effort.clone(),
                     Arc::clone(&existing.abort_turn),
                     Arc::clone(&existing.aborted),
+                    existing.pump_cmd_tx.clone(),
                 ))
             } else {
                 let displaced = if live
@@ -3585,8 +3683,7 @@ impl AppServer {
                 };
                 drop(live);
                 if let Some(old) = displaced {
-                    old.signal_evicted();
-                    self.mcp_registry.revoke_session(&old.acp_session_id);
+                    self.cleanup_evicted_live_session(old, ChatMessageStatus::Completed, None);
                 }
                 None
             }
@@ -3607,246 +3704,405 @@ impl AppServer {
             prev_effort,
             abort_turn,
             aborted,
+            pump_cmd_tx,
         )) = warm_candidate
         {
-            let mut live_switch_ok = true;
-            if desired_model != prev_model {
-                match desired_model {
-                    Some(ref model_id) => {
-                        let res = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => {
-                                cleanup_on_cancel(None);
-                                return Ok(());
-                            }
-                            r = sess.session_set_model(AcpSessionSetModelParams {
-                                session_id: provider_id.clone(),
-                                model_id: model_id.clone(),
-                            }) => r,
-                        };
-                        if cancel.is_cancelled() {
-                            cleanup_on_cancel(None);
-                            return Ok(());
-                        }
-                        if res.is_err() {
-                            live_switch_ok = false;
-                        }
-                    }
-                    None => {
-                        // Clearing model back to provider default requires session rotation.
-                        live_switch_ok = false;
-                    }
-                }
-            }
-            if live_switch_ok && desired_mode != prev_mode {
-                match desired_mode {
-                    Some(ref mode_id) => {
-                        let res = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => {
-                                cleanup_on_cancel(None);
-                                return Ok(());
-                            }
-                            r = sess.session_set_mode(AcpSessionSetModeParams {
-                                session_id: provider_id.clone(),
-                                mode_id: mode_id.clone(),
-                            }) => r,
-                        };
-                        if cancel.is_cancelled() {
-                            cleanup_on_cancel(None);
-                            return Ok(());
-                        }
-                        if res.is_err() {
-                            live_switch_ok = false;
-                        }
-                    }
-                    None => {
-                        // Clearing mode back to provider default requires session rotation.
-                        live_switch_ok = false;
-                    }
-                }
-            }
-            if live_switch_ok && desired_effort != prev_effort {
+            // Flush the persistent event pump while it is STILL in Idle mode so any buffered
+            // unsolicited updates are routed to the open async wakeup message (never discarded
+            // and never cross-bleeding into the upcoming turn's assistant message).
+            let (flush_tx, flush_rx) = tokio::sync::oneshot::channel();
+            let mut warm_alive = if pump_cmd_tx.send(AcpPumpCmd::Flush(flush_tx)).is_ok() {
                 let res = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
                         cleanup_on_cancel(None);
                         return Ok(());
                     }
-                    r = sess.set_reasoning_effort(desired_effort.clone()) => r,
+                    r = flush_rx => r,
                 };
-                if cancel.is_cancelled() {
-                    cleanup_on_cancel(None);
-                    return Ok(());
-                }
-                if res.is_err() {
-                    live_switch_ok = false;
-                }
-            }
-            if live_switch_ok {
-                let mut live = self.acp_runtime.live_sessions.lock().unwrap();
-                if cancel.is_cancelled() {
-                    drop(live);
-                    cleanup_on_cancel(None);
-                    return Ok(());
-                }
-                if let Some(existing) = live.get_mut(&thread.id) {
-                    existing.active_model = desired_model.clone();
-                    existing.active_mode = desired_mode.clone();
-                    existing.active_reasoning_effort = desired_effort.clone();
-                }
-                Some((
-                    sess,
-                    provider_id,
-                    existing_id,
-                    session_gen,
-                    abort_turn,
-                    aborted,
-                ))
+                matches!(res, Ok(true))
             } else {
-                let removed = self
-                    .acp_runtime
-                    .live_sessions
-                    .lock()
-                    .unwrap()
-                    .remove(&thread.id);
+                false
+            };
+            if cancel.is_cancelled() {
+                cleanup_on_cancel(None);
+                return Ok(());
+            }
+
+            // Finalize any open async wakeup message BEFORE switching into the new turn.
+            let pending_async_msg = {
+                let mut live = self.acp_runtime.live_sessions.lock().unwrap();
+                live.get_mut(&thread.id)
+                    .filter(|e| e.acp_session_id == existing_id)
+                    .and_then(|e| e.async_msg_id.take())
+            };
+            if let Some(async_mid) = pending_async_msg {
+                self.finalize_async_acp_message(
+                    &async_mid,
+                    &thread.id,
+                    &existing_id,
+                    backend_kind,
+                    ChatMessageStatus::Completed,
+                    None,
+                );
+            }
+
+            if !warm_alive {
+                let removed = {
+                    let mut live = self.acp_runtime.live_sessions.lock().unwrap();
+                    if live
+                        .get(&thread.id)
+                        .is_some_and(|e| e.acp_session_id == existing_id)
+                    {
+                        live.remove(&thread.id)
+                    } else {
+                        None
+                    }
+                };
                 if let Some(old) = removed {
-                    old.signal_evicted();
-                    self.mcp_registry.revoke_session(&old.acp_session_id);
+                    self.cleanup_evicted_live_session(old, ChatMessageStatus::Completed, None);
                 }
-                force_fresh_session = true;
                 None
+            } else {
+                let mut live_switch_ok = true;
+                if desired_model != prev_model {
+                    match desired_model {
+                        Some(ref model_id) => {
+                            let res = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => {
+                                    cleanup_on_cancel(None);
+                                    return Ok(());
+                                }
+                                r = sess.session_set_model(AcpSessionSetModelParams {
+                                    session_id: provider_id.clone(),
+                                    model_id: model_id.clone(),
+                                }) => r,
+                            };
+                            if cancel.is_cancelled() {
+                                cleanup_on_cancel(None);
+                                return Ok(());
+                            }
+                            if res.is_err() {
+                                live_switch_ok = false;
+                            }
+                        }
+                        None => {
+                            // Clearing model back to provider default requires session rotation.
+                            live_switch_ok = false;
+                        }
+                    }
+                }
+                if live_switch_ok && desired_mode != prev_mode {
+                    match desired_mode {
+                        Some(ref mode_id) => {
+                            let res = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => {
+                                    cleanup_on_cancel(None);
+                                    return Ok(());
+                                }
+                                r = sess.session_set_mode(AcpSessionSetModeParams {
+                                    session_id: provider_id.clone(),
+                                    mode_id: mode_id.clone(),
+                                }) => r,
+                            };
+                            if cancel.is_cancelled() {
+                                cleanup_on_cancel(None);
+                                return Ok(());
+                            }
+                            if res.is_err() {
+                                live_switch_ok = false;
+                            }
+                        }
+                        None => {
+                            // Clearing mode back to provider default requires session rotation.
+                            live_switch_ok = false;
+                        }
+                    }
+                }
+                if live_switch_ok && desired_effort != prev_effort {
+                    let res = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            cleanup_on_cancel(None);
+                            return Ok(());
+                        }
+                        r = sess.set_reasoning_effort(desired_effort.clone()) => r,
+                    };
+                    if cancel.is_cancelled() {
+                        cleanup_on_cancel(None);
+                        return Ok(());
+                    }
+                    if res.is_err() {
+                        live_switch_ok = false;
+                    }
+                }
+                let mut turn_closed_rx = None;
+                if live_switch_ok {
+                    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+                    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+                    let attached = pump_cmd_tx
+                        .send(AcpPumpCmd::AttachTurn {
+                            state: Box::new(ActiveTurnPumpState {
+                                assistant_msg_id: assistant_msg_id.clone(),
+                                acp_session_id: acp_session_id.clone(),
+                                bot_id: turn_bot_id.clone(),
+                                source_trust: req.source_trust,
+                                thread: thread.clone(),
+                                cancel: cancel.clone(),
+                                closed_tx: Some(closed_tx),
+                            }),
+                            ack_tx,
+                        })
+                        .is_ok();
+                    if attached {
+                        let ack_res = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {
+                                cleanup_on_cancel(None);
+                                return Ok(());
+                            }
+                            r = ack_rx => r,
+                        };
+                        if ack_res.is_ok() {
+                            turn_closed_rx = Some(closed_rx);
+                        } else {
+                            warm_alive = false;
+                        }
+                    } else {
+                        warm_alive = false;
+                    }
+                }
+                if live_switch_ok
+                    && warm_alive
+                    && let Some(closed_rx) = turn_closed_rx
+                {
+                    let mut live = self.acp_runtime.live_sessions.lock().unwrap();
+                    if cancel.is_cancelled() {
+                        drop(live);
+                        cleanup_on_cancel(None);
+                        return Ok(());
+                    }
+                    if let Some(existing) = live.get_mut(&thread.id) {
+                        existing.active_model = desired_model.clone();
+                        existing.active_mode = desired_mode.clone();
+                        existing.active_reasoning_effort = desired_effort.clone();
+                    }
+                    Some((
+                        sess,
+                        provider_id,
+                        existing_id,
+                        session_gen,
+                        abort_turn,
+                        aborted,
+                        pump_cmd_tx,
+                        closed_rx,
+                    ))
+                } else {
+                    let removed = {
+                        let mut live = self.acp_runtime.live_sessions.lock().unwrap();
+                        if live
+                            .get(&thread.id)
+                            .is_some_and(|e| e.acp_session_id == existing_id)
+                        {
+                            live.remove(&thread.id)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(old) = removed {
+                        self.cleanup_evicted_live_session(old, ChatMessageStatus::Completed, None);
+                    }
+                    if !live_switch_ok {
+                        force_fresh_session = true;
+                    }
+                    None
+                }
             }
         } else {
             None
         };
 
-        let (session, provider_session_id, started_fresh, turn_abort_notify, turn_aborted) =
-            if let Some((sess, provider_id, _existing_id, _gen, abort_turn, aborted)) = warm_reused
+        let (
+            session,
+            provider_session_id,
+            started_fresh,
+            turn_abort_notify,
+            turn_aborted,
+            pump_cmd_tx,
+            mut turn_closed_rx,
+        ) = if let Some((
+            sess,
+            provider_id,
+            _existing_id,
+            _gen,
+            abort_turn,
+            aborted,
+            pump_cmd_tx,
+            closed_rx,
+        )) = warm_reused
+        {
+            (
+                sess,
+                provider_id,
+                false,
+                abort_turn,
+                aborted,
+                pump_cmd_tx,
+                closed_rx,
+            )
+        } else {
+            let enabled_toolsets = bot_opt
+                .as_ref()
+                .map(|b| b.enabled_toolsets.clone())
+                .unwrap_or_else(|| {
+                    canban_bots::DEFAULT_PROJECT_TOOLSETS
+                        .iter()
+                        .map(|s| (*s).to_owned())
+                        .collect()
+                });
+            let actor_kind = match &thread.owner {
+                canban_bots::ThreadOwner::Bot { .. } => McpActorKind::Bot,
+                canban_bots::ThreadOwner::Resource(r) if r.kind == "conversation" => {
+                    McpActorKind::Bot
+                }
+                canban_bots::ThreadOwner::Resource(r) if r.kind == "card" => {
+                    McpActorKind::CardAgent
+                }
+                canban_bots::ThreadOwner::Resource(_) => McpActorKind::WorkflowAgent,
+            };
+            let resource_ref = match &thread.owner {
+                canban_bots::ThreadOwner::Bot { .. } => None,
+                canban_bots::ThreadOwner::Resource(r) => Some(map_resource_ref_to_mcp(r)),
+            };
+            let claims = McpTokenClaims {
+                actor_kind,
+                bot_id: bot_opt.as_ref().map(|b| b.id.clone()),
+                scope_id: thread.scope_id.clone(),
+                resource_ref,
+                source_trust: map_source_trust_to_mcp(req.source_trust),
+                enabled_toolsets,
+                issued_at: now_ms as i64,
+                expires_at: (now_ms as i64).saturating_add(DEFAULT_MCP_TOKEN_TTL_MS),
+            };
+            if cancel.is_cancelled() {
+                cleanup_on_cancel(None);
+                return Ok(());
+            }
+            let raw_token = self.mcp_registry.issue_token(&acp_session_id, claims)?;
+            let mcp_bridge = McpBridgeConfig::new(
+                self.cli.to_string_lossy().into_owned(),
+                raw_token,
+                self.mcp_endpoint().to_string_lossy().into_owned(),
+            );
+
+            let config = self.config();
+            let profile = self.resolve_acp_runtime(&config, &profile_id)?;
+            let (_, mut launch_cfg) = self.build_acp_launch_config(
+                &profile,
+                &cwd,
+                mcp_bridge,
+                (!compacted_ctx.is_empty()).then_some(compacted_ctx.clone()),
+            )?;
+            launch_cfg.model = desired_model.clone();
+            launch_cfg.mode = desired_mode.clone();
+            launch_cfg.reasoning_effort = desired_effort.clone();
+            if backend_kind == AcpBackendKind::Agy
+                && raw_desired_model
+                    .as_deref()
+                    .is_some_and(canban_bots::is_orchestrator_model_id)
             {
-                (sess, provider_id, false, abort_turn, aborted)
-            } else {
-                let enabled_toolsets = bot_opt
-                    .as_ref()
-                    .map(|b| b.enabled_toolsets.clone())
-                    .unwrap_or_else(|| {
-                        canban_bots::DEFAULT_PROJECT_TOOLSETS
-                            .iter()
-                            .map(|s| (*s).to_owned())
-                            .collect()
-                    });
-                let actor_kind = match &thread.owner {
-                    canban_bots::ThreadOwner::Bot { .. } => McpActorKind::Bot,
-                    canban_bots::ThreadOwner::Resource(r) if r.kind == "conversation" => {
-                        McpActorKind::Bot
-                    }
-                    canban_bots::ThreadOwner::Resource(r) if r.kind == "card" => {
-                        McpActorKind::CardAgent
-                    }
-                    canban_bots::ThreadOwner::Resource(_) => McpActorKind::WorkflowAgent,
-                };
-                let resource_ref = match &thread.owner {
-                    canban_bots::ThreadOwner::Bot { .. } => None,
-                    canban_bots::ThreadOwner::Resource(r) => Some(map_resource_ref_to_mcp(r)),
-                };
-                let claims = McpTokenClaims {
-                    actor_kind,
-                    bot_id: bot_opt.as_ref().map(|b| b.id.clone()),
-                    scope_id: thread.scope_id.clone(),
-                    resource_ref,
-                    source_trust: map_source_trust_to_mcp(req.source_trust),
-                    enabled_toolsets,
-                    issued_at: now_ms as i64,
-                    expires_at: (now_ms as i64).saturating_add(DEFAULT_MCP_TOKEN_TTL_MS),
-                };
-                if cancel.is_cancelled() {
-                    cleanup_on_cancel(None);
-                    return Ok(());
-                }
-                let raw_token = self.mcp_registry.issue_token(&acp_session_id, claims)?;
-                let mcp_bridge = McpBridgeConfig::new(
-                    self.cli.to_string_lossy().into_owned(),
-                    raw_token,
-                    self.mcp_endpoint().to_string_lossy().into_owned(),
+                let orch_args = build_agy_orchestrator_extra_args(
+                    effective_orchestrator.as_ref(),
+                    &cached_available_models,
                 );
+                launch_cfg.extra_args.extend(orch_args);
+            }
 
-                let config = self.config();
-                let profile = self.resolve_acp_runtime(&config, &profile_id)?;
-                let (_, mut launch_cfg) = self.build_acp_launch_config(
-                    &profile,
-                    &cwd,
-                    mcp_bridge,
-                    (!compacted_ctx.is_empty()).then_some(compacted_ctx.clone()),
-                )?;
-                launch_cfg.model = desired_model.clone();
-                launch_cfg.mode = desired_mode.clone();
-                launch_cfg.reasoning_effort = desired_effort.clone();
-                if backend_kind == AcpBackendKind::Agy
-                    && raw_desired_model
-                        .as_deref()
-                        .is_some_and(canban_bots::is_orchestrator_model_id)
-                {
-                    let orch_args = build_agy_orchestrator_extra_args(
-                        effective_orchestrator.as_ref(),
-                        &cached_available_models,
-                    );
-                    launch_cfg.extra_args.extend(orch_args);
-                }
-
-                let transport = self.acp_runtime.transport();
-                let sess = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        cleanup_on_cancel(Some(&acp_session_id));
-                        return Ok(());
-                    }
-                    r = transport.connect(&launch_cfg) => r?,
-                };
-                if cancel.is_cancelled() {
+            let transport = self.acp_runtime.transport();
+            let sess = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
                     cleanup_on_cancel(Some(&acp_session_id));
                     return Ok(());
                 }
-                let init = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        cleanup_on_cancel(Some(&acp_session_id));
-                        return Ok(());
-                    }
-                    r = sess.initialize(AcpInitializeParams::default()) => r?,
-                };
-                if cancel.is_cancelled() {
+                r = transport.connect(&launch_cfg) => r?,
+            };
+            if cancel.is_cancelled() {
+                cleanup_on_cancel(Some(&acp_session_id));
+                return Ok(());
+            }
+            let init = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
                     cleanup_on_cancel(Some(&acp_session_id));
                     return Ok(());
                 }
+                r = sess.initialize(AcpInitializeParams::default()) => r?,
+            };
+            if cancel.is_cancelled() {
+                cleanup_on_cancel(Some(&acp_session_id));
+                return Ok(());
+            }
 
-                let prior_provider_id = if force_fresh_session {
-                    None
-                } else {
-                    prev_session
-                        .as_ref()
-                        .and_then(|s| s.provider_session_id.clone())
-                };
+            let prior_provider_id = if force_fresh_session {
+                None
+            } else {
+                prev_session
+                    .as_ref()
+                    .and_then(|s| s.provider_session_id.clone())
+            };
 
-                let (provider_id, fresh) = if let Some(prev_pid) = prior_provider_id {
-                    let mut load_fut = sess.session_load(launch_cfg.session_load_params(&prev_pid));
-                    let load_res = loop {
-                        tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => {
-                                cleanup_on_cancel(Some(&acp_session_id));
-                                return Ok(());
+            let (provider_id, fresh) = if let Some(prev_pid) = prior_provider_id {
+                let mut load_fut = sess.session_load(launch_cfg.session_load_params(&prev_pid));
+                let load_res = loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            cleanup_on_cancel(Some(&acp_session_id));
+                            return Ok(());
+                        }
+                        res = &mut load_fut => break res,
+                        ev = sess.next_event() => {
+                            if matches!(ev, Some(AcpEvent::Closed { .. }) | None) {
+                                break Err(anyhow::anyhow!(
+                                    "ACP session closed during session/load"
+                                ));
                             }
-                            res = &mut load_fut => break res,
-                            ev = sess.next_event() => {
-                                if matches!(ev, Some(AcpEvent::Closed { .. }) | None) {
-                                    break Err(anyhow::anyhow!(
-                                        "ACP session closed during session/load"
-                                    ));
+                            // Capture `available_commands_update` if advertised during load;
+                            // discard historical chat replay notifications so they neither
+                            // fill the bounded event channel nor leak into the upcoming turn.
+                            if let Some(AcpEvent::SessionUpdate(update)) = ev {
+                                self.maybe_record_available_commands(
+                                    turn_bot_id.as_deref(),
+                                    backend_kind,
+                                    Some(cwd.as_str()),
+                                    &update.update,
+                                );
+                            }
+                        }
+                    }
+                };
+                if cancel.is_cancelled() {
+                    cleanup_on_cancel(Some(&acp_session_id));
+                    return Ok(());
+                }
+                match load_res {
+                    Ok(loaded) => {
+                        // Drain any replay notifications already buffered ahead of the
+                        // `session/load` response before starting the new turn.
+                        while let Some(ev) = sess.try_next_event() {
+                            match ev {
+                                AcpEvent::Closed { reason } => {
+                                    anyhow::bail!(
+                                        "{}",
+                                        reason.unwrap_or_else(|| {
+                                            "ACP session closed after session/load".to_owned()
+                                        })
+                                    );
                                 }
-                                // Capture `available_commands_update` if advertised during load;
-                                // discard historical chat replay notifications so they neither
-                                // fill the bounded event channel nor leak into the upcoming turn.
-                                if let Some(AcpEvent::SessionUpdate(update)) = ev {
+                                AcpEvent::SessionUpdate(update) => {
                                     self.maybe_record_available_commands(
                                         turn_bot_id.as_deref(),
                                         backend_kind,
@@ -3854,210 +4110,218 @@ impl AppServer {
                                         &update.update,
                                     );
                                 }
+                                _ => {}
                             }
                         }
-                    };
-                    if cancel.is_cancelled() {
-                        cleanup_on_cancel(Some(&acp_session_id));
-                        return Ok(());
+                        if self
+                            .acp_runtime
+                            .cached_capabilities(backend_kind.as_str())
+                            .is_none()
+                        {
+                            let caps = AcpAgentCapabilities::from_handshake(&init, None);
+                            self.record_acp_capabilities(backend_kind.as_str(), caps);
+                        }
+                        let resolved = if loaded.session_id.trim().is_empty() {
+                            prev_pid
+                        } else {
+                            loaded.session_id
+                        };
+                        (resolved, false)
                     }
-                    match load_res {
-                        Ok(loaded) => {
-                            // Drain any replay notifications already buffered ahead of the
-                            // `session/load` response before starting the new turn.
-                            while let Some(ev) = sess.try_next_event() {
-                                match ev {
-                                    AcpEvent::Closed { reason } => {
-                                        anyhow::bail!(
-                                            "{}",
-                                            reason.unwrap_or_else(|| {
-                                                "ACP session closed after session/load".to_owned()
-                                            })
-                                        );
-                                    }
-                                    AcpEvent::SessionUpdate(update) => {
-                                        self.maybe_record_available_commands(
-                                            turn_bot_id.as_deref(),
-                                            backend_kind,
-                                            Some(cwd.as_str()),
-                                            &update.update,
-                                        );
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            if self
-                                .acp_runtime
-                                .cached_capabilities(backend_kind.as_str())
-                                .is_none()
-                            {
-                                let caps = AcpAgentCapabilities::from_handshake(&init, None);
-                                self.record_acp_capabilities(backend_kind.as_str(), caps);
-                            }
-                            let resolved = if loaded.session_id.trim().is_empty() {
-                                prev_pid
-                            } else {
-                                loaded.session_id
-                            };
-                            (resolved, false)
-                        }
-                        Err(_) => {
-                            let created = tokio::select! {
-                                biased;
-                                _ = cancel.cancelled() => {
-                                    cleanup_on_cancel(Some(&acp_session_id));
-                                    return Ok(());
-                                }
-                                r = sess.session_new(launch_cfg.session_new_params()) => r?,
-                            };
-                            if cancel.is_cancelled() {
+                    Err(_) => {
+                        let created = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {
                                 cleanup_on_cancel(Some(&acp_session_id));
                                 return Ok(());
                             }
-                            let caps = AcpAgentCapabilities::from_handshake(&init, Some(&created));
-                            self.record_acp_capabilities(backend_kind.as_str(), caps);
-                            (created.session_id, true)
-                        }
-                    }
-                } else {
-                    let created = tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => {
+                            r = sess.session_new(launch_cfg.session_new_params()) => r?,
+                        };
+                        if cancel.is_cancelled() {
                             cleanup_on_cancel(Some(&acp_session_id));
                             return Ok(());
                         }
-                        r = sess.session_new(launch_cfg.session_new_params()) => r?,
-                    };
-                    if cancel.is_cancelled() {
+                        let caps = AcpAgentCapabilities::from_handshake(&init, Some(&created));
+                        self.record_acp_capabilities(backend_kind.as_str(), caps);
+                        (created.session_id, true)
+                    }
+                }
+            } else {
+                let created = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
                         cleanup_on_cancel(Some(&acp_session_id));
                         return Ok(());
                     }
-                    let caps = AcpAgentCapabilities::from_handshake(&init, Some(&created));
-                    self.record_acp_capabilities(backend_kind.as_str(), caps);
-                    (created.session_id, true)
+                    r = sess.session_new(launch_cfg.session_new_params()) => r?,
                 };
-
-                let fresh_caps = self.acp_runtime.cached_capabilities(backend_kind.as_str());
-                let available_models = fresh_caps
-                    .as_ref()
-                    .map(|c| c.models.clone())
-                    .unwrap_or_default();
-                let available_modes = fresh_caps.map(|c| c.modes).unwrap_or_default();
-                let resolved_effort = clamp_desired_effort(
-                    backend_kind,
-                    raw_desired_model.as_deref(),
-                    raw_desired_effort,
-                    &available_models,
-                );
-                let resolved_model_id = resolve_effective_wire_model_id(
-                    backend_kind,
-                    raw_desired_model.as_deref(),
-                    resolved_effort.as_deref(),
-                    &available_models,
-                );
-                if let Some(ref model_id) = resolved_model_id {
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => {
-                            cleanup_on_cancel(Some(&acp_session_id));
-                            return Ok(());
-                        }
-                        _ = sess.session_set_model(AcpSessionSetModelParams {
-                            session_id: provider_id.clone(),
-                            model_id: model_id.clone(),
-                        }) => {}
-                    }
-                    if cancel.is_cancelled() {
-                        cleanup_on_cancel(Some(&acp_session_id));
-                        return Ok(());
-                    }
+                if cancel.is_cancelled() {
+                    cleanup_on_cancel(Some(&acp_session_id));
+                    return Ok(());
                 }
-                let resolved_mode_id = resolve_effective_mode_id(
-                    backend_kind,
-                    bot_opt.as_ref(),
-                    req.source_trust,
-                    &available_modes,
-                );
-                if let Some(ref mode_id) = resolved_mode_id {
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => {
-                            cleanup_on_cancel(Some(&acp_session_id));
-                            return Ok(());
-                        }
-                        _ = sess.session_set_mode(AcpSessionSetModeParams {
-                            session_id: provider_id.clone(),
-                            mode_id: mode_id.clone(),
-                        }) => {}
-                    }
-                    if cancel.is_cancelled() {
-                        cleanup_on_cancel(Some(&acp_session_id));
-                        return Ok(());
-                    }
-                }
-                if resolved_effort.is_some() {
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => {
-                            cleanup_on_cancel(Some(&acp_session_id));
-                            return Ok(());
-                        }
-                        _ = sess.set_reasoning_effort(resolved_effort.clone()) => {}
-                    }
-                    if cancel.is_cancelled() {
-                        cleanup_on_cancel(Some(&acp_session_id));
-                        return Ok(());
-                    }
-                }
-
-                let generation = if force_fresh_session {
-                    prev_session
-                        .as_ref()
-                        .map_or(1, |s| s.generation.saturating_add(1))
-                } else {
-                    prev_session.as_ref().map_or(1, |s| s.generation)
-                };
-
-                let abort_turn = Arc::new(tokio::sync::Notify::new());
-                let aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let displaced = {
-                    let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
-                    if cancel.is_cancelled() {
-                        drop(live_map);
-                        self.mcp_registry.revoke_session(&acp_session_id);
-                        return Ok(());
-                    }
-                    live_map.insert(
-                        thread.id.clone(),
-                        LiveAcpSession {
-                            acp_session_id: acp_session_id.clone(),
-                            provider_session_id: provider_id.clone(),
-                            backend_kind,
-                            profile_id: profile_id.clone(),
-                            bot_id: turn_bot_id.clone(),
-                            cwd: cwd.clone(),
-                            generation,
-                            source_trust: req.source_trust,
-                            active_model: resolved_model_id,
-                            active_mode: resolved_mode_id,
-                            active_reasoning_effort: resolved_effort,
-                            active_orchestrator: effective_orchestrator,
-                            session: Arc::clone(&sess),
-                            active_turn: true,
-                            invalidated: false,
-                            active_msg_id: Some(assistant_msg_id.clone()),
-                            cancelling: None,
-                            abort_turn: Arc::clone(&abort_turn),
-                            aborted: Arc::clone(&aborted),
-                        },
-                    )
-                };
-                if let Some(old) = displaced {
-                    old.signal_evicted();
-                    self.mcp_registry.revoke_session(&old.acp_session_id);
-                }
-                (sess, provider_id, fresh, abort_turn, aborted)
+                let caps = AcpAgentCapabilities::from_handshake(&init, Some(&created));
+                self.record_acp_capabilities(backend_kind.as_str(), caps);
+                (created.session_id, true)
             };
+
+            let fresh_caps = self.acp_runtime.cached_capabilities(backend_kind.as_str());
+            let available_models = fresh_caps
+                .as_ref()
+                .map(|c| c.models.clone())
+                .unwrap_or_default();
+            let available_modes = fresh_caps.map(|c| c.modes).unwrap_or_default();
+            let resolved_effort = clamp_desired_effort(
+                backend_kind,
+                raw_desired_model.as_deref(),
+                raw_desired_effort,
+                &available_models,
+            );
+            let resolved_model_id = resolve_effective_wire_model_id(
+                backend_kind,
+                raw_desired_model.as_deref(),
+                resolved_effort.as_deref(),
+                &available_models,
+            );
+            if let Some(ref model_id) = resolved_model_id {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        cleanup_on_cancel(Some(&acp_session_id));
+                        return Ok(());
+                    }
+                    _ = sess.session_set_model(AcpSessionSetModelParams {
+                        session_id: provider_id.clone(),
+                        model_id: model_id.clone(),
+                    }) => {}
+                }
+                if cancel.is_cancelled() {
+                    cleanup_on_cancel(Some(&acp_session_id));
+                    return Ok(());
+                }
+            }
+            let resolved_mode_id = resolve_effective_mode_id(
+                backend_kind,
+                bot_opt.as_ref(),
+                req.source_trust,
+                &available_modes,
+            );
+            if let Some(ref mode_id) = resolved_mode_id {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        cleanup_on_cancel(Some(&acp_session_id));
+                        return Ok(());
+                    }
+                    _ = sess.session_set_mode(AcpSessionSetModeParams {
+                        session_id: provider_id.clone(),
+                        mode_id: mode_id.clone(),
+                    }) => {}
+                }
+                if cancel.is_cancelled() {
+                    cleanup_on_cancel(Some(&acp_session_id));
+                    return Ok(());
+                }
+            }
+            if resolved_effort.is_some() {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        cleanup_on_cancel(Some(&acp_session_id));
+                        return Ok(());
+                    }
+                    _ = sess.set_reasoning_effort(resolved_effort.clone()) => {}
+                }
+                if cancel.is_cancelled() {
+                    cleanup_on_cancel(Some(&acp_session_id));
+                    return Ok(());
+                }
+            }
+
+            let generation = if force_fresh_session {
+                prev_session
+                    .as_ref()
+                    .map_or(1, |s| s.generation.saturating_add(1))
+            } else {
+                prev_session.as_ref().map_or(1, |s| s.generation)
+            };
+
+            let abort_turn = Arc::new(tokio::sync::Notify::new());
+            let aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let session_cancel = TurnCancelToken::new();
+            let (pump_cmd_tx, pump_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+            let displaced = {
+                let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
+                if cancel.is_cancelled() {
+                    drop(live_map);
+                    self.mcp_registry.revoke_session(&acp_session_id);
+                    return Ok(());
+                }
+                live_map.insert(
+                    thread.id.clone(),
+                    LiveAcpSession {
+                        thread_id: thread.id.clone(),
+                        acp_session_id: acp_session_id.clone(),
+                        provider_session_id: provider_id.clone(),
+                        backend_kind,
+                        profile_id: profile_id.clone(),
+                        bot_id: turn_bot_id.clone(),
+                        cwd: cwd.clone(),
+                        generation,
+                        source_trust: req.source_trust,
+                        active_model: resolved_model_id,
+                        active_mode: resolved_mode_id,
+                        active_reasoning_effort: resolved_effort,
+                        active_orchestrator: effective_orchestrator,
+                        session: Arc::clone(&sess),
+                        active_turn: true,
+                        invalidated: false,
+                        active_msg_id: Some(assistant_msg_id.clone()),
+                        async_msg_id: None,
+                        last_async_activity_ms: 0,
+                        pump_cmd_tx: pump_cmd_tx.clone(),
+                        session_cancel: session_cancel.clone(),
+                        closed_reason: None,
+                        cancelling: None,
+                        abort_turn: Arc::clone(&abort_turn),
+                        aborted: Arc::clone(&aborted),
+                    },
+                )
+            };
+            if let Some(old) = displaced {
+                self.cleanup_evicted_live_session(old, ChatMessageStatus::Completed, None);
+            }
+            self.spawn_acp_session_pump(
+                thread.clone(),
+                acp_session_id.clone(),
+                backend_kind,
+                profile_id.clone(),
+                turn_bot_id.clone(),
+                cwd.clone(),
+                req.source_trust,
+                Arc::clone(&sess),
+                session_cancel,
+                pump_cmd_rx,
+                PumpMode::ActiveTurn(Box::new(ActiveTurnPumpState {
+                    assistant_msg_id: assistant_msg_id.clone(),
+                    acp_session_id: acp_session_id.clone(),
+                    bot_id: turn_bot_id.clone(),
+                    source_trust: req.source_trust,
+                    thread: thread.clone(),
+                    cancel: cancel.clone(),
+                    closed_tx: Some(closed_tx),
+                })),
+            );
+            (
+                sess,
+                provider_id,
+                fresh,
+                abort_turn,
+                aborted,
+                pump_cmd_tx,
+                closed_rx,
+            )
+        };
 
         if cancel.is_cancelled() {
             cleanup_on_cancel(None);
@@ -4123,43 +4387,48 @@ impl AppServer {
             meta: Some(json!({ "canban": Value::Object(canban_meta) })),
         };
 
-        // Drain any out-of-band notifications buffered between warm turns or right after
-        // `session/new` / `session/load` before starting `session/prompt`, recording any
-        // `available_commands_update` so commands are populated immediately.
-        while let Some(ev) = session.try_next_event() {
-            match ev {
-                AcpEvent::Closed { reason } => {
-                    let err_msg = reason
-                        .unwrap_or_else(|| "ACP session closed before session/prompt".to_owned());
-                    let removed = {
-                        let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
-                        if live_map.get(&thread.id).is_some_and(|e| {
-                            e.active_msg_id.as_deref() == Some(assistant_msg_id.as_str())
-                        }) {
-                            live_map.remove(&thread.id)
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(old) = removed {
-                        old.signal_evicted();
-                        self.mcp_registry.revoke_session(&old.acp_session_id);
+        // If the persistent pump already observed session close before `session/prompt`
+        // dispatch, evict cleanly and fail this turn.
+        match turn_closed_rx.try_recv() {
+            Ok(err_msg) => {
+                let removed = {
+                    let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
+                    if live_map.get(&thread.id).is_some_and(|e| {
+                        e.active_msg_id.as_deref() == Some(assistant_msg_id.as_str())
+                    }) {
+                        live_map.remove(&thread.id)
+                    } else {
+                        None
                     }
-                    if cancel.is_cancelled() {
-                        return Ok(());
-                    }
-                    anyhow::bail!(err_msg);
+                };
+                if let Some(old) = removed {
+                    self.cleanup_evicted_live_session(old, ChatMessageStatus::Completed, None);
                 }
-                AcpEvent::SessionUpdate(update) => {
-                    self.maybe_record_available_commands(
-                        turn_bot_id.as_deref(),
-                        backend_kind,
-                        Some(cwd.as_str()),
-                        &update.update,
-                    );
+                if cancel.is_cancelled() {
+                    return Ok(());
                 }
-                _ => {}
+                anyhow::bail!(err_msg);
             }
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                let removed = {
+                    let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
+                    if live_map.get(&thread.id).is_some_and(|e| {
+                        e.active_msg_id.as_deref() == Some(assistant_msg_id.as_str())
+                    }) {
+                        live_map.remove(&thread.id)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(old) = removed {
+                    self.cleanup_evicted_live_session(old, ChatMessageStatus::Completed, None);
+                }
+                if cancel.is_cancelled() {
+                    return Ok(());
+                }
+                anyhow::bail!("ACP session closed before session/prompt");
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
         }
 
         if cancel.is_cancelled() {
@@ -4184,114 +4453,54 @@ impl AppServer {
                 }
             });
 
-        // Drive `session_prompt` concurrently with consuming `session.next_event()` and listening
-        // for forced eviction/cancel-timeout abort so a hung child is dropped immediately.
+        // Drive `session_prompt` while the persistent per-session pump consumes `session.next_event()`
+        // and routes updates/permissions to `assistant_msg_id`. Listen for forced eviction/cancel-timeout
+        // abort or mid-turn stream close signaled by the pump.
         let mut prompt_fut = session.session_prompt(prompt_params);
-        let final_res: Result<canban_acp::AcpSessionPromptResult> = loop {
-            tokio::select! {
-                biased;
-                res = &mut prompt_fut => {
-                    break res;
-                }
-                _ = async {
-                    loop {
-                        let notified = turn_abort_notify.notified();
-                        if turn_aborted.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        notified.await;
-                        if turn_aborted.load(Ordering::SeqCst) {
-                            return;
-                        }
+        let final_res: Result<canban_acp::AcpSessionPromptResult> = tokio::select! {
+            biased;
+            res = &mut prompt_fut => res,
+            _ = async {
+                loop {
+                    let notified = turn_abort_notify.notified();
+                    if turn_aborted.load(Ordering::SeqCst) {
+                        return;
                     }
-                } => {
-                    break Err(anyhow::anyhow!(
-                        "ACP turn aborted after cancel timeout or session eviction"
-                    ));
-                }
-                ev = session.next_event() => {
-                    match ev {
-                        Some(AcpEvent::SessionUpdate(update)) => {
-                            if !self.maybe_record_available_commands(
-                                turn_bot_id.as_deref(),
-                                backend_kind,
-                                Some(cwd.as_str()),
-                                &update.update,
-                            ) {
-                                self.handle_acp_session_update(
-                                    &assistant_msg_id,
-                                    &thread.id,
-                                    &acp_session_id,
-                                    backend_kind,
-                                    &update,
-                                );
-                            }
-                        }
-                        Some(AcpEvent::PermissionRequest(perm_req)) => {
-                            if !cancel.is_cancelled() {
-                                self.handle_acp_permission_request(
-                                    &acp_session_id,
-                                    &thread,
-                                    &assistant_msg_id,
-                                    bot_opt.as_ref().map(|b| b.id.as_str()),
-                                    req.source_trust,
-                                    &cancel,
-                                    perm_req,
-                                );
-                            }
-                        }
-                        Some(AcpEvent::ProtocolError { message, .. }) => {
-                            if !cancel.is_cancelled() {
-                                self.append_system_note_to_message(
-                                    &assistant_msg_id,
-                                    &thread.id,
-                                    &message,
-                                );
-                            }
-                        }
-                        Some(AcpEvent::Closed { reason }) => {
-                            let err_msg = reason.unwrap_or_else(|| "ACP session closed mid-turn".to_owned());
-                            break Err(anyhow::anyhow!(err_msg));
-                        }
-                        Some(AcpEvent::Notification { .. }) => {}
-                        None => {
-                            break Err(anyhow::anyhow!("ACP event stream closed mid-turn"));
-                        }
+                    notified.await;
+                    if turn_aborted.load(Ordering::SeqCst) {
+                        return;
                     }
+                }
+            } => {
+                Err(anyhow::anyhow!(
+                    "ACP turn aborted after cancel timeout or session eviction"
+                ))
+            }
+            closed = &mut turn_closed_rx => {
+                match closed {
+                    Ok(reason) => Err(anyhow::anyhow!(reason)),
+                    Err(_) => Err(anyhow::anyhow!("ACP event stream closed mid-turn")),
                 }
             }
         };
 
-        // Drain any trailing `session/update` notifications that were buffered by the wire reader
-        // ahead of the `session/prompt` response before finalizing the assistant message.
-        while let Some(ev) = session.try_next_event() {
-            match ev {
-                AcpEvent::SessionUpdate(update) => {
-                    if !self.maybe_record_available_commands(
-                        turn_bot_id.as_deref(),
-                        backend_kind,
-                        Some(cwd.as_str()),
-                        &update.update,
-                    ) {
-                        self.handle_acp_session_update(
-                            &assistant_msg_id,
-                            &thread.id,
-                            &acp_session_id,
-                            backend_kind,
-                            &update,
-                        );
-                    }
-                }
-                AcpEvent::ProtocolError { message, .. } if !cancel.is_cancelled() => {
-                    self.append_system_note_to_message(&assistant_msg_id, &thread.id, &message);
-                }
-                _ => {}
-            }
-        }
-
         // Release active_turn flag on the warm session (or remove on error/cancel).
         match final_res {
             Ok(prompt_res) => {
+                // Flush all trailing buffered frames from the wire reader onto `assistant_msg_id`
+                // and hold Idle transitions until `finalize_acp_turn` + `active_turn = false` finish.
+                let (flushed_tx, flushed_rx) = tokio::sync::oneshot::channel();
+                let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+                if pump_cmd_tx
+                    .send(AcpPumpCmd::EndTurnAndPark {
+                        flushed_tx,
+                        resume_rx,
+                    })
+                    .is_ok()
+                {
+                    let _ = flushed_rx.await;
+                }
+
                 let stop = prompt_res.parsed_stop_reason();
                 let (msg_status, sess_state) = match stop {
                     AcpStopReason::Cancelled => {
@@ -4326,6 +4535,8 @@ impl AppServer {
                         }
                     }
                 }
+                // Resume the persistent event pump in Idle mode now that the turn is finalized.
+                let _ = resume_tx.send(());
                 if let Some(tx) = cancel_settle_tx {
                     let _ = tx.send(true);
                 }
@@ -4421,6 +4632,1174 @@ impl AppServer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_acp_session_pump(
+        self: &Arc<Self>,
+        thread: ChatThread,
+        acp_session_id: String,
+        backend_kind: AcpBackendKind,
+        profile_id: String,
+        bot_id: Option<String>,
+        cwd: String,
+        source_trust: SourceTrust,
+        session: Arc<dyn StructuredSession>,
+        session_cancel: TurnCancelToken,
+        mut pump_cmd_rx: tokio::sync::mpsc::UnboundedReceiver<AcpPumpCmd>,
+        initial_mode: PumpMode,
+    ) {
+        let server = Arc::clone(self);
+        let mut stop_rx = self.stop_receiver();
+        tokio::spawn(async move {
+            let mut mode = initial_mode;
+            let mut idle_thread = thread;
+            let mut idle_acp_session_id = acp_session_id;
+            let mut idle_bot_id = bot_id;
+            let mut idle_source_trust = source_trust;
+
+            loop {
+                if session_cancel.is_cancelled() {
+                    break;
+                }
+                if *stop_rx.borrow() {
+                    if !server.sim_abrupt_crash.load(Ordering::SeqCst) {
+                        server.handle_pump_server_stop(&idle_thread.id, &idle_acp_session_id);
+                    }
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = session_cancel.cancelled() => {
+                        break;
+                    }
+                    res = stop_rx.changed() => {
+                        if res.is_err() || *stop_rx.borrow() {
+                            if !server.sim_abrupt_crash.load(Ordering::SeqCst) {
+                                server.handle_pump_server_stop(&idle_thread.id, &idle_acp_session_id);
+                            }
+                            break;
+                        }
+                    }
+                    cmd = pump_cmd_rx.recv() => {
+                        let Some(cmd) = cmd else {
+                            break;
+                        };
+                        match cmd {
+                            AcpPumpCmd::Flush(ack_tx) => {
+                                let mut closed_err: Option<String> = None;
+                                while let Some(ev) = session.try_next_event() {
+                                    if let Some(reason) = server.process_pump_event(
+                                        &mut mode,
+                                        &idle_thread,
+                                        &idle_acp_session_id,
+                                        backend_kind,
+                                        &profile_id,
+                                        idle_bot_id.as_deref(),
+                                        &cwd,
+                                        idle_source_trust,
+                                        &session_cancel,
+                                        ev,
+                                    ) {
+                                        closed_err = Some(reason);
+                                        break;
+                                    }
+                                }
+                                if let Some(reason) = closed_err {
+                                    server.handle_pump_closed(
+                                        &mut mode,
+                                        &idle_thread.id,
+                                        &idle_acp_session_id,
+                                        reason,
+                                    );
+                                    let _ = ack_tx.send(false);
+                                    break;
+                                }
+                                let _ = ack_tx.send(true);
+                            }
+                            AcpPumpCmd::AttachTurn { state, ack_tx } => {
+                                idle_thread = state.thread.clone();
+                                idle_acp_session_id = state.acp_session_id.clone();
+                                idle_bot_id = state.bot_id.clone();
+                                idle_source_trust = state.source_trust;
+                                mode = PumpMode::ActiveTurn(state);
+                                let _ = ack_tx.send(());
+                            }
+                            AcpPumpCmd::EndTurnAndPark {
+                                flushed_tx,
+                                resume_rx,
+                            } => {
+                                let mut closed_err: Option<String> = None;
+                                while let Some(ev) = session.try_next_event() {
+                                    match ev {
+                                        AcpEvent::Closed { reason } => {
+                                            closed_err = Some(reason.unwrap_or_else(|| {
+                                                "ACP session closed after turn".to_owned()
+                                            }));
+                                            break;
+                                        }
+                                        other => {
+                                            let _ = server.process_pump_event(
+                                                &mut mode,
+                                                &idle_thread,
+                                                &idle_acp_session_id,
+                                                backend_kind,
+                                                &profile_id,
+                                                idle_bot_id.as_deref(),
+                                                &cwd,
+                                                idle_source_trust,
+                                                &session_cancel,
+                                                other,
+                                            );
+                                        }
+                                    }
+                                }
+                                mode = PumpMode::Idle;
+                                let _ = flushed_tx.send(());
+                                tokio::select! {
+                                    biased;
+                                    _ = session_cancel.cancelled() => {
+                                        break;
+                                    }
+                                    res = stop_rx.changed() => {
+                                        if res.is_err() || *stop_rx.borrow() {
+                                            if !server.sim_abrupt_crash.load(Ordering::SeqCst) {
+                                                server.handle_pump_server_stop(
+                                                    &idle_thread.id,
+                                                    &idle_acp_session_id,
+                                                );
+                                            }
+                                            break;
+                                        }
+                                    }
+                                    _ = resume_rx => {}
+                                }
+                                if let Some(reason) = closed_err {
+                                    server.handle_pump_closed(
+                                        &mut mode,
+                                        &idle_thread.id,
+                                        &idle_acp_session_id,
+                                        reason,
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    ev = session.next_event() => {
+                        match ev {
+                            Some(event) => {
+                                if let Some(reason) = server.process_pump_event(
+                                    &mut mode,
+                                    &idle_thread,
+                                    &idle_acp_session_id,
+                                    backend_kind,
+                                    &profile_id,
+                                    idle_bot_id.as_deref(),
+                                    &cwd,
+                                    idle_source_trust,
+                                    &session_cancel,
+                                    event,
+                                ) {
+                                    server.handle_pump_closed(
+                                        &mut mode,
+                                        &idle_thread.id,
+                                        &idle_acp_session_id,
+                                        reason,
+                                    );
+                                    break;
+                                }
+                            }
+                            None => {
+                                server.handle_pump_closed(
+                                    &mut mode,
+                                    &idle_thread.id,
+                                    &idle_acp_session_id,
+                                    "ACP event stream closed mid-turn".to_owned(),
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_pump_event(
+        &self,
+        mode: &mut PumpMode,
+        idle_thread: &ChatThread,
+        idle_acp_session_id: &str,
+        backend_kind: AcpBackendKind,
+        profile_id: &str,
+        idle_bot_id: Option<&str>,
+        cwd: &str,
+        idle_source_trust: SourceTrust,
+        session_cancel: &TurnCancelToken,
+        ev: AcpEvent,
+    ) -> Option<String> {
+        match mode {
+            PumpMode::ActiveTurn(state) => {
+                let ActiveTurnPumpState {
+                    assistant_msg_id,
+                    acp_session_id,
+                    bot_id,
+                    source_trust,
+                    thread,
+                    cancel,
+                    ..
+                } = state.as_ref();
+                match ev {
+                    AcpEvent::SessionUpdate(update) => {
+                        if !self.maybe_record_available_commands(
+                            bot_id.as_deref(),
+                            backend_kind,
+                            Some(cwd),
+                            &update.update,
+                        ) {
+                            let _ = self.handle_acp_session_update(
+                                assistant_msg_id,
+                                &thread.id,
+                                acp_session_id,
+                                backend_kind,
+                                &update,
+                            );
+                        }
+                        None
+                    }
+                    AcpEvent::PermissionRequest(perm_req) => {
+                        if !cancel.is_cancelled() {
+                            self.handle_acp_permission_request(
+                                acp_session_id,
+                                thread,
+                                assistant_msg_id,
+                                bot_id.as_deref(),
+                                *source_trust,
+                                cancel,
+                                perm_req,
+                            );
+                        }
+                        None
+                    }
+                    AcpEvent::ProtocolError { message, .. } => {
+                        if !cancel.is_cancelled() {
+                            self.append_system_note_to_message(
+                                assistant_msg_id,
+                                &thread.id,
+                                &message,
+                            );
+                        }
+                        None
+                    }
+                    AcpEvent::Closed { reason } => {
+                        Some(reason.unwrap_or_else(|| "ACP session closed mid-turn".to_owned()))
+                    }
+                    AcpEvent::Notification { .. } => None,
+                }
+            }
+            PumpMode::Idle => match ev {
+                AcpEvent::SessionUpdate(update) => {
+                    if !session_cancel.is_cancelled() {
+                        self.handle_idle_acp_session_update(
+                            &idle_thread.id,
+                            idle_acp_session_id,
+                            backend_kind,
+                            profile_id,
+                            idle_bot_id,
+                            cwd,
+                            &update,
+                        );
+                    }
+                    None
+                }
+                AcpEvent::PermissionRequest(perm_req) => {
+                    if !session_cancel.is_cancelled()
+                        && let Some(async_msg_id) = self.ensure_idle_async_message(
+                            &idle_thread.id,
+                            idle_acp_session_id,
+                            backend_kind,
+                            profile_id,
+                            idle_bot_id,
+                        )
+                    {
+                        self.handle_acp_permission_request(
+                            idle_acp_session_id,
+                            idle_thread,
+                            &async_msg_id,
+                            idle_bot_id,
+                            idle_source_trust,
+                            session_cancel,
+                            perm_req,
+                        );
+                        let now_ms = self.now_ms();
+                        let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
+                        if let Some(live) = live_map.get_mut(&idle_thread.id)
+                            && live.acp_session_id == idle_acp_session_id
+                            && live.async_msg_id.as_deref() == Some(async_msg_id.as_str())
+                        {
+                            live.last_async_activity_ms = now_ms;
+                        }
+                    }
+                    None
+                }
+                AcpEvent::ProtocolError { message, .. } => {
+                    if !session_cancel.is_cancelled()
+                        && !message.trim().is_empty()
+                        && let Some(async_msg_id) = self.ensure_idle_async_message(
+                            &idle_thread.id,
+                            idle_acp_session_id,
+                            backend_kind,
+                            profile_id,
+                            idle_bot_id,
+                        )
+                    {
+                        self.append_system_note_to_message(
+                            &async_msg_id,
+                            &idle_thread.id,
+                            &message,
+                        );
+                        let now_ms = self.now_ms();
+                        let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
+                        if let Some(live) = live_map.get_mut(&idle_thread.id)
+                            && live.acp_session_id == idle_acp_session_id
+                            && live.async_msg_id.as_deref() == Some(async_msg_id.as_str())
+                        {
+                            live.last_async_activity_ms = now_ms;
+                        }
+                        self.wake_runtime();
+                    }
+                    None
+                }
+                AcpEvent::Closed { reason } => {
+                    Some(reason.unwrap_or_else(|| "ACP session closed".to_owned()))
+                }
+                AcpEvent::Notification { .. } => None,
+            },
+        }
+    }
+
+    fn handle_pump_closed(
+        &self,
+        mode: &mut PumpMode,
+        thread_id: &str,
+        acp_session_id: &str,
+        reason: String,
+    ) {
+        match mode {
+            PumpMode::ActiveTurn(state) => {
+                {
+                    let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
+                    if let Some(live) = live_map.get_mut(thread_id)
+                        && live.acp_session_id == acp_session_id
+                    {
+                        live.closed_reason = Some(reason.clone());
+                    }
+                }
+                if let Some(tx) = state.closed_tx.take() {
+                    let _ = tx.send(reason);
+                }
+            }
+            PumpMode::Idle => {
+                let removed = {
+                    let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
+                    if live_map
+                        .get(thread_id)
+                        .is_some_and(|e| e.acp_session_id == acp_session_id)
+                    {
+                        if let Some(live) = live_map.get_mut(thread_id) {
+                            live.closed_reason = Some(reason);
+                        }
+                        live_map.remove(thread_id)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(old) = removed {
+                    self.cleanup_evicted_live_session(
+                        old,
+                        ChatMessageStatus::Completed,
+                        Some(AcpSessionState::Closed),
+                    );
+                }
+            }
+        }
+    }
+
+    fn handle_pump_server_stop(&self, thread_id: &str, acp_session_id: &str) {
+        let removed = {
+            let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
+            if live_map
+                .get(thread_id)
+                .is_some_and(|e| e.acp_session_id == acp_session_id && !e.active_turn)
+            {
+                live_map.remove(thread_id)
+            } else {
+                None
+            }
+        };
+        if let Some(old) = removed {
+            self.cleanup_evicted_live_session(
+                old,
+                ChatMessageStatus::Interrupted,
+                Some(AcpSessionState::Interrupted),
+            );
+        }
+    }
+
+    fn cancel_permission_responders(&self, responders: Vec<Arc<PermissionResponder>>) {
+        for responder in responders {
+            let bg_resp = AcpPermissionResponse::cancelled();
+            let responder_bg = Arc::clone(&responder);
+            let spawned = self.spawn_bg(async move {
+                let _ = responder_bg.respond(bg_resp).await;
+            });
+            if !spawned && let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = responder.respond(AcpPermissionResponse::cancelled()).await;
+                });
+            }
+        }
+    }
+
+    fn cleanup_evicted_live_session(
+        &self,
+        old: LiveAcpSession,
+        msg_status: ChatMessageStatus,
+        target_sess_state: Option<AcpSessionState>,
+    ) {
+        old.signal_evicted();
+        self.mcp_registry.revoke_session(&old.acp_session_id);
+        let thread_id = old.thread_id;
+        let acp_session_id = old.acp_session_id;
+        let backend_kind = old.backend_kind;
+        if let Some(async_mid) = old.async_msg_id {
+            self.finalize_async_acp_message(
+                &async_mid,
+                &thread_id,
+                &acp_session_id,
+                backend_kind,
+                msg_status,
+                target_sess_state,
+            );
+        } else {
+            let cancelled_responders: Vec<Arc<PermissionResponder>> = {
+                let mut perms = self
+                    .acp_runtime
+                    .pending_permissions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut out = Vec::new();
+                perms.retain(|_, v| {
+                    if v.acp_session_id == acp_session_id {
+                        out.push(Arc::clone(&v.responder));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                out
+            };
+            self.cancel_permission_responders(cancelled_responders);
+            if let Some(new_state) = target_sess_state {
+                let now_ms = self.now_ms();
+                let _ = self.store.lock().unwrap().write_topic("chat", |db| {
+                    if let Some(mut sess) = db.get_acp_session(&acp_session_id)? {
+                        let should_update = match new_state {
+                            AcpSessionState::Closed => {
+                                sess.state != AcpSessionState::Starting
+                                    && sess.state != AcpSessionState::Closed
+                            }
+                            AcpSessionState::Interrupted => sess.state.is_active(),
+                            AcpSessionState::Idle => {
+                                sess.state != AcpSessionState::Starting
+                                    && sess.state != AcpSessionState::Closed
+                            }
+                            _ => false,
+                        };
+                        if should_update {
+                            sess.state = new_state;
+                            sess.updated_at = now_ms;
+                            db.save_acp_session(&sess)?;
+                        }
+                    }
+                    let _ = db.supersede_orphaned_permission_actions(now_ms)?;
+                    Ok(())
+                });
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_idle_acp_session_update(
+        &self,
+        thread_id: &str,
+        acp_session_id: &str,
+        backend_kind: AcpBackendKind,
+        profile_id: &str,
+        bot_id: Option<&str>,
+        cwd: &str,
+        update_params: &canban_acp::AcpSessionUpdateParams,
+    ) {
+        if self.maybe_record_available_commands(
+            bot_id,
+            backend_kind,
+            Some(cwd),
+            &update_params.update,
+        ) {
+            return;
+        }
+
+        let existing_async_msg = {
+            let live_map = self.acp_runtime.live_sessions.lock().unwrap();
+            let Some(live) = live_map.get(thread_id) else {
+                return;
+            };
+            if live.acp_session_id != acp_session_id {
+                return;
+            }
+            live.async_msg_id.clone()
+        };
+
+        if let Some(ref existing_mid) = existing_async_msg {
+            match self.handle_acp_session_update(
+                existing_mid,
+                thread_id,
+                acp_session_id,
+                backend_kind,
+                update_params,
+            ) {
+                SessionUpdateOutcome::Applied => {
+                    let now_ms = self.now_ms();
+                    let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
+                    if let Some(live) = live_map.get_mut(thread_id)
+                        && live.acp_session_id == acp_session_id
+                        && live.async_msg_id.as_deref() == Some(existing_mid.as_str())
+                    {
+                        live.last_async_activity_ms = now_ms;
+                    }
+                    self.wake_runtime();
+                    return;
+                }
+                SessionUpdateOutcome::NoOp => return,
+                SessionUpdateOutcome::NotStreaming => {
+                    let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
+                    if let Some(live) = live_map.get_mut(thread_id)
+                        && live.acp_session_id == acp_session_id
+                        && live.async_msg_id.as_deref() == Some(existing_mid.as_str())
+                    {
+                        live.async_msg_id = None;
+                    }
+                }
+            }
+        }
+
+        // Lazily create an async wakeup `ChatMessage` ONLY if `update_params` actually produces
+        // meaningful parts or orchestration changes (never create a ghost empty message).
+        let now_ms = self.now_ms();
+        let agy_folded_entry = if backend_kind == AcpBackendKind::Agy {
+            update_params
+                .update
+                .get("toolCallId")
+                .or_else(|| update_params.update.get("tool_call_id"))
+                .or_else(|| update_params.update.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|call_id| {
+                    let raw_name = update_params
+                        .update
+                        .get("title")
+                        .or_else(|| update_params.update.get("name"))
+                        .and_then(Value::as_str)?;
+                    let canon = canban_acp::canonical_agy_swarm_tool_name(raw_name)?;
+                    Some((call_id.to_owned(), canon.to_owned()))
+                })
+        } else {
+            None
+        };
+        let mut folded_map = BTreeMap::new();
+        if let Some((ref call_id, ref canon)) = agy_folded_entry {
+            folded_map.insert(call_id.clone(), canon.clone());
+        }
+
+        let mut next_id = || self.next_id();
+        let created_res = {
+            let mut store = self.store.lock().unwrap();
+            store
+                .write_silent(|db| {
+                    if db.get_chat_thread(thread_id)?.is_none() {
+                        return Ok(None);
+                    }
+                    let active_swarm_ref = db
+                        .list_swarm_groups_for_thread(thread_id)?
+                        .into_iter()
+                        .rev()
+                        .find(|s| s.status.is_active())
+                        .map(|s| s.provider_swarm_ref);
+                    let norm_ctx = canban_acp::NormalizeContext::for_backend(backend_kind)
+                        .with_folded_tool_names(folded_map.clone())
+                        .with_active_swarm_ref(active_swarm_ref);
+                    let known_keys = std::collections::BTreeSet::new();
+                    let normalized = canban_acp::normalize_session_update(
+                        &norm_ctx,
+                        update_params,
+                        &known_keys,
+                        now_ms,
+                    );
+                    if normalized.is_empty() {
+                        let mut probe_parts = Vec::new();
+                        let Some(_) = apply_session_update_to_parts_with_options(
+                            "__probe__",
+                            &mut probe_parts,
+                            &update_params.update,
+                            now_ms,
+                            false,
+                        ) else {
+                            return Ok(None);
+                        };
+                        if probe_parts.is_empty()
+                            || probe_parts.iter().all(|p| {
+                                matches!(p, ChatContentPart::Plan { steps } if steps.is_empty())
+                            })
+                        {
+                            return Ok(None);
+                        }
+                    }
+
+                    let sender_kind = if bot_id.is_some() {
+                        ChatSenderKind::Bot
+                    } else {
+                        ChatSenderKind::Agent
+                    };
+                    let sender_id = bot_id.unwrap_or(profile_id).to_owned();
+                    let msg_id = format!("msg-{}", next_id());
+                    let new_msg = ChatMessage {
+                        id: msg_id.clone(),
+                        thread_id: thread_id.to_owned(),
+                        sequence: 0,
+                        client_request_key: None,
+                        sender_kind,
+                        sender_id,
+                        profile_id: Some(profile_id.to_owned()),
+                        external_sender: None,
+                        parts: Vec::new(),
+                        status: ChatMessageStatus::Streaming,
+                        created_at: now_ms,
+                        updated_at: now_ms,
+                    };
+                    let (mut msg, _) = db.append_chat_message(&new_msg)?;
+                    let orch_res = if !normalized.is_empty() {
+                        let apply_res = super::orchestration::apply_normalized_events_in_tx(
+                            db,
+                            thread_id,
+                            &mut msg,
+                            Some(acp_session_id),
+                            normalized,
+                            now_ms,
+                            &mut next_id,
+                        )?;
+                        msg.updated_at = now_ms;
+                        db.update_chat_message(&msg)?;
+                        Some(apply_res)
+                    } else {
+                        let _ = apply_session_update_to_parts_with_options(
+                            &msg.id,
+                            &mut msg.parts,
+                            &update_params.update,
+                            now_ms,
+                            false,
+                        );
+                        msg.updated_at = now_ms;
+                        db.update_chat_message(&msg)?;
+                        None
+                    };
+                    Ok(Some((msg, orch_res)))
+                })
+                .unwrap_or(None)
+        };
+
+        let Some((msg, orch_res)) = created_res else {
+            return;
+        };
+
+        if let Some((call_id, canon)) = agy_folded_entry {
+            self.acp_runtime
+                .folded_swarm_tool_calls
+                .lock()
+                .unwrap()
+                .entry(msg.id.clone())
+                .or_default()
+                .insert(call_id, canon);
+        }
+
+        let still_live = {
+            let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
+            if let Some(live) = live_map.get_mut(thread_id)
+                && live.acp_session_id == acp_session_id
+            {
+                live.async_msg_id = Some(msg.id.clone());
+                live.last_async_activity_ms = now_ms;
+                true
+            } else {
+                false
+            }
+        };
+
+        self.emit_chat_delta(thread_id, &msg);
+        self.emit("chat", None);
+        if let Some(res) = orch_res {
+            for extra_msg in &res.extra_updated_messages {
+                self.emit_chat_delta(thread_id, extra_msg);
+            }
+            if res.touched_swarm_id.is_some() || res.touched_run_id.is_some() {
+                let touched_swarm = res.touched_swarm_id.is_some();
+                self.emit_orchestration_delta(
+                    thread_id,
+                    res.touched_swarm_id,
+                    res.touched_run_id,
+                    res.board_head_seq,
+                );
+                if touched_swarm {
+                    let _ = self.poll_swarm_observations(thread_id);
+                }
+            }
+        }
+        if !still_live {
+            self.finalize_async_acp_message(
+                &msg.id,
+                thread_id,
+                acp_session_id,
+                backend_kind,
+                ChatMessageStatus::Completed,
+                None,
+            );
+        } else {
+            self.wake_runtime();
+        }
+    }
+
+    fn ensure_idle_async_message(
+        &self,
+        thread_id: &str,
+        acp_session_id: &str,
+        backend_kind: AcpBackendKind,
+        profile_id: &str,
+        bot_id: Option<&str>,
+    ) -> Option<String> {
+        let existing = {
+            let live_map = self.acp_runtime.live_sessions.lock().unwrap();
+            let live = live_map.get(thread_id)?;
+            if live.acp_session_id != acp_session_id {
+                return None;
+            }
+            live.async_msg_id.clone()
+        };
+        if let Some(mid) = existing {
+            let still_streaming = self
+                .store
+                .lock()
+                .unwrap()
+                .db()
+                .get_chat_message(&mid)
+                .ok()
+                .flatten()
+                .is_some_and(|m| m.status == ChatMessageStatus::Streaming);
+            if still_streaming {
+                return Some(mid);
+            }
+        }
+
+        let now_ms = self.now_ms();
+        let sender_kind = if bot_id.is_some() {
+            ChatSenderKind::Bot
+        } else {
+            ChatSenderKind::Agent
+        };
+        let sender_id = bot_id.unwrap_or(profile_id).to_owned();
+        let new_msg = ChatMessage {
+            id: format!("msg-{}", self.next_id()),
+            thread_id: thread_id.to_owned(),
+            sequence: 0,
+            client_request_key: None,
+            sender_kind,
+            sender_id,
+            profile_id: Some(profile_id.to_owned()),
+            external_sender: None,
+            parts: Vec::new(),
+            status: ChatMessageStatus::Streaming,
+            created_at: now_ms,
+            updated_at: now_ms,
+        };
+        let inserted = self
+            .store
+            .lock()
+            .unwrap()
+            .write_topic("chat", |db| {
+                if db.get_chat_thread(thread_id)?.is_none() {
+                    return Ok(None);
+                }
+                let (msg, _) = db.append_chat_message(&new_msg)?;
+                Ok(Some(msg))
+            })
+            .ok()
+            .flatten()?;
+
+        let still_live = {
+            let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
+            if let Some(live) = live_map.get_mut(thread_id)
+                && live.acp_session_id == acp_session_id
+            {
+                live.async_msg_id = Some(inserted.id.clone());
+                live.last_async_activity_ms = now_ms;
+                true
+            } else {
+                false
+            }
+        };
+        self.emit_chat_delta(thread_id, &inserted);
+        if !still_live {
+            self.finalize_async_acp_message(
+                &inserted.id,
+                thread_id,
+                acp_session_id,
+                backend_kind,
+                ChatMessageStatus::Completed,
+                None,
+            );
+            return None;
+        }
+        self.wake_runtime();
+        Some(inserted.id)
+    }
+
+    fn finalize_async_acp_message(
+        &self,
+        msg_id: &str,
+        thread_id: &str,
+        acp_session_id: &str,
+        backend_kind: AcpBackendKind,
+        msg_status: ChatMessageStatus,
+        target_sess_state: Option<AcpSessionState>,
+    ) {
+        if msg_status == ChatMessageStatus::Completed && backend_kind == AcpBackendKind::Agy {
+            let _ = self.poll_swarm_observations(thread_id);
+        }
+        self.acp_runtime
+            .folded_swarm_tool_calls
+            .lock()
+            .unwrap()
+            .remove(msg_id);
+        let cancelled_responders: Vec<Arc<PermissionResponder>> = {
+            let mut perms = self
+                .acp_runtime
+                .pending_permissions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            perms.retain(|_, v| {
+                if v.message_id == msg_id
+                    || (target_sess_state == Some(AcpSessionState::Closed)
+                        && v.acp_session_id == acp_session_id)
+                {
+                    out.push(Arc::clone(&v.responder));
+                    false
+                } else {
+                    true
+                }
+            });
+            out
+        };
+        let now_ms = self.now_ms();
+        let (final_msg, orch_reconciled, orch_updated_msgs) = {
+            let mut store = self.store.lock().unwrap();
+            store
+                .write_topic("chat", |db| {
+                    let mut finalized = None;
+                    if let Some(mut msg) = db.get_chat_message(msg_id)?
+                        && msg.status == ChatMessageStatus::Streaming
+                    {
+                        // Supersede any still-open permission actions specifically bound to this
+                        // async wakeup message and sync their inline ActionCard statuses.
+                        let _ = db.conn.execute(
+                            "UPDATE pending_actions SET status = 'superseded', resolved_at = ?1 \
+                             WHERE status = 'open' AND kind = 'permission' AND message_id = ?2",
+                            rusqlite::params![now_ms as i64, msg_id],
+                        )?;
+                        for part in &mut msg.parts {
+                            if let ChatContentPart::ActionCard(card) = part
+                                && card.status == "open"
+                            {
+                                card.status = "superseded".to_owned();
+                            }
+                        }
+                        msg.status = msg_status;
+                        msg.updated_at = now_ms;
+                        db.update_chat_message(&msg)?;
+                        finalized = Some(msg);
+                    }
+                    if let Some(new_state) = target_sess_state
+                        && let Some(mut sess) = db.get_acp_session(acp_session_id)?
+                    {
+                        let should_update = match new_state {
+                            AcpSessionState::Idle => {
+                                sess.state != AcpSessionState::Starting
+                                    && sess.state != AcpSessionState::Closed
+                            }
+                            AcpSessionState::Closed => {
+                                sess.state != AcpSessionState::Starting
+                                    && sess.state != AcpSessionState::Closed
+                            }
+                            AcpSessionState::Interrupted => sess.state.is_active(),
+                            _ => false,
+                        };
+                        if should_update {
+                            sess.state = new_state;
+                            sess.updated_at = now_ms;
+                            db.save_acp_session(&sess)?;
+                        }
+                    }
+                    let (orch_count, orch_msgs) = if finalized.is_some() {
+                        if msg_status == ChatMessageStatus::Completed {
+                            db.settle_completed_turn_orchestration(
+                                thread_id,
+                                msg_id,
+                                acp_session_id,
+                                now_ms,
+                            )?
+                        } else if target_sess_state.is_some() {
+                            db.reconcile_orchestration_for_thread(
+                                thread_id,
+                                Some(acp_session_id),
+                                now_ms,
+                                "Async ACP wakeup interrupted",
+                            )?
+                        } else {
+                            (0, Vec::new())
+                        }
+                    } else {
+                        (0, Vec::new())
+                    };
+                    let _ = db.supersede_orphaned_permission_actions(now_ms)?;
+                    let refreshed = if let Some(msg) = finalized {
+                        Some(db.get_chat_message(msg_id)?.unwrap_or(msg))
+                    } else {
+                        None
+                    };
+                    Ok((refreshed, orch_count, orch_msgs))
+                })
+                .unwrap_or((None, 0, Vec::new()))
+        };
+        self.cancel_permission_responders(cancelled_responders);
+        if let Some(ref msg) = final_msg {
+            self.emit_chat_delta(thread_id, msg);
+            for extra in &orch_updated_msgs {
+                if extra.id != msg.id {
+                    self.emit_chat_delta(thread_id, extra);
+                }
+            }
+            if orch_reconciled > 0 || !orch_updated_msgs.is_empty() {
+                self.emit_orchestration_delta(thread_id, None, None, None);
+            }
+            if msg_status == ChatMessageStatus::Completed {
+                let preview = msg
+                    .preview_text(160)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "Bot update completed".to_owned());
+                self.dispatch_web_push(WebPushMessage {
+                    title: "Bot reply".to_owned(),
+                    body: preview,
+                    url: crate::web_push::build_deep_link(&[("thread", thread_id)]),
+                    tag: Some(format!("thread:{thread_id}")),
+                });
+            }
+        }
+        self.wake_runtime();
+    }
+
+    /// Computes the earliest deterministic virtual-clock deadline (`ms`) at which an open idle
+    /// async wakeup `ChatMessage` will become eligible for settlement in `AppServer::tick()`.
+    pub(crate) fn idle_async_acp_settle_deadline(&self) -> Option<u64> {
+        let candidates: Vec<(String, String, u64)> = {
+            let live_map = self.acp_runtime.live_sessions.lock().unwrap();
+            live_map
+                .values()
+                .filter_map(|live| {
+                    if !live.active_turn
+                        && let Some(ref mid) = live.async_msg_id
+                    {
+                        Some((
+                            live.acp_session_id.clone(),
+                            mid.clone(),
+                            live.last_async_activity_ms,
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        if candidates.is_empty() {
+            return None;
+        }
+        let open_perm_sessions: std::collections::BTreeSet<String> = self
+            .acp_runtime
+            .pending_permissions
+            .lock()
+            .unwrap()
+            .values()
+            .map(|p| p.acp_session_id.clone())
+            .collect();
+        let store = self.store.lock().unwrap();
+        let db = store.db();
+        let mut earliest: Option<u64> = None;
+        for (acp_session_id, msg_id, last_activity_ms) in candidates {
+            if open_perm_sessions.contains(&acp_session_id) {
+                continue;
+            }
+            let Ok(Some(msg)) = db.get_chat_message(&msg_id) else {
+                continue;
+            };
+            if msg.status != ChatMessageStatus::Streaming || message_has_open_action_card(&msg) {
+                continue;
+            }
+            let settle_ms = if message_has_running_tool_call(&msg) {
+                IDLE_ASYNC_MSG_RUNNING_TOOL_SETTLE_MS
+            } else {
+                IDLE_ASYNC_MSG_SETTLE_MS
+            };
+            let deadline = last_activity_ms.saturating_add(settle_ms);
+            earliest = Some(earliest.map_or(deadline, |e| e.min(deadline)));
+        }
+        earliest
+    }
+
+    /// Deterministically settles open idle async wakeup `ChatMessage` rows whose warm ACP
+    /// sessions have been quiescent for `IDLE_ASYNC_MSG_SETTLE_MS` (with no open permission
+    /// actions and no still-running tool calls, or after `IDLE_ASYNC_MSG_RUNNING_TOOL_SETTLE_MS`).
+    /// Driven purely by `self.now_ms()` from `AppServer::tick()`.
+    pub(crate) fn settle_idle_async_acp_messages(&self) -> Result<usize> {
+        let now_ms = self.now_ms();
+        let candidates: Vec<(String, String, AcpBackendKind, String, u64)> = {
+            let live_map = self.acp_runtime.live_sessions.lock().unwrap();
+            live_map
+                .values()
+                .filter_map(|live| {
+                    if !live.active_turn
+                        && let Some(ref mid) = live.async_msg_id
+                    {
+                        Some((
+                            live.thread_id.clone(),
+                            live.acp_session_id.clone(),
+                            live.backend_kind,
+                            mid.clone(),
+                            live.last_async_activity_ms,
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+
+        let mut settled = 0usize;
+        for (thread_id, acp_session_id, backend_kind, async_msg_id, last_activity_ms) in candidates
+        {
+            if now_ms.saturating_sub(last_activity_ms) < IDLE_ASYNC_MSG_SETTLE_MS {
+                continue;
+            }
+            let has_live_perm = self
+                .acp_runtime
+                .pending_permissions
+                .lock()
+                .unwrap()
+                .values()
+                .any(|p| p.acp_session_id == acp_session_id || p.message_id == async_msg_id);
+            if has_live_perm {
+                continue;
+            }
+
+            let required_settle_ms = {
+                let store = self.store.lock().unwrap();
+                let db = store.db();
+                let Some(msg) = db.get_chat_message(&async_msg_id)? else {
+                    let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
+                    if let Some(live) = live_map.get_mut(&thread_id)
+                        && live.acp_session_id == acp_session_id
+                        && live.async_msg_id.as_deref() == Some(async_msg_id.as_str())
+                    {
+                        live.async_msg_id = None;
+                    }
+                    continue;
+                };
+                if msg.status != ChatMessageStatus::Streaming {
+                    let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
+                    if let Some(live) = live_map.get_mut(&thread_id)
+                        && live.acp_session_id == acp_session_id
+                        && live.async_msg_id.as_deref() == Some(async_msg_id.as_str())
+                    {
+                        live.async_msg_id = None;
+                    }
+                    continue;
+                }
+                if message_has_open_action_card(&msg) {
+                    continue;
+                }
+                let has_db_open_perm = db
+                    .list_pending_actions(Some(PendingActionStatus::Open), 200)?
+                    .iter()
+                    .any(|a| {
+                        a.kind == "permission"
+                            && (a.message_id.as_deref() == Some(async_msg_id.as_str())
+                                || a.acp_session_id.as_deref() == Some(acp_session_id.as_str()))
+                    });
+                if has_db_open_perm {
+                    continue;
+                }
+                if message_has_running_tool_call(&msg) {
+                    IDLE_ASYNC_MSG_RUNNING_TOOL_SETTLE_MS
+                } else {
+                    IDLE_ASYNC_MSG_SETTLE_MS
+                }
+            };
+
+            if now_ms.saturating_sub(last_activity_ms) < required_settle_ms {
+                continue;
+            }
+
+            let claimed = {
+                let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
+                if let Some(live) = live_map.get_mut(&thread_id)
+                    && !live.active_turn
+                    && live.acp_session_id == acp_session_id
+                    && live.async_msg_id.as_deref() == Some(async_msg_id.as_str())
+                    && now_ms.saturating_sub(live.last_async_activity_ms) >= required_settle_ms
+                {
+                    live.async_msg_id = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if !claimed {
+                continue;
+            }
+
+            self.finalize_async_acp_message(
+                &async_msg_id,
+                &thread_id,
+                &acp_session_id,
+                backend_kind,
+                ChatMessageStatus::Completed,
+                Some(AcpSessionState::Idle),
+            );
+            settled += 1;
+        }
+        Ok(settled)
+    }
+
     fn handle_acp_session_update(
         &self,
         msg_id: &str,
@@ -4428,7 +5807,7 @@ impl AppServer {
         acp_session_id: &str,
         backend_kind: AcpBackendKind,
         update_params: &canban_acp::AcpSessionUpdateParams,
-    ) {
+    ) -> SessionUpdateOutcome {
         let now_ms = self.now_ms();
         let folded_map = if backend_kind == AcpBackendKind::Agy {
             let mut guard = self.acp_runtime.folded_swarm_tool_calls.lock().unwrap();
@@ -4458,15 +5837,15 @@ impl AppServer {
         };
         let mut next_id = || self.next_id();
 
-        let (patch_opt, full_msg_opt, orch_res) = {
+        let (outcome, patch_opt, full_msg_opt, orch_res) = {
             let mut store = self.store.lock().unwrap();
             store
                 .write_silent(|db| {
                     let Some(mut msg) = db.get_chat_message(msg_id)? else {
-                        return Ok((None, None, None));
+                        return Ok((SessionUpdateOutcome::NotStreaming, None, None, None));
                     };
                     if msg.status != ChatMessageStatus::Streaming {
-                        return Ok((None, None, None));
+                        return Ok((SessionUpdateOutcome::NotStreaming, None, None, None));
                     }
 
                     let active_swarm_ref = db
@@ -4509,7 +5888,12 @@ impl AppServer {
                         } else {
                             None
                         };
-                        return Ok((None, updated_msg, Some(apply_res)));
+                        return Ok((
+                            SessionUpdateOutcome::Applied,
+                            None,
+                            updated_msg,
+                            Some(apply_res),
+                        ));
                     }
 
                     // `normalize_session_update` above is authoritative for subagent/swarm
@@ -4524,12 +5908,12 @@ impl AppServer {
                     ) {
                         msg.updated_at = now_ms;
                         db.update_chat_message(&msg)?;
-                        Ok((Some(patch), None, None))
+                        Ok((SessionUpdateOutcome::Applied, Some(patch), None, None))
                     } else {
-                        Ok((None, None, None))
+                        Ok((SessionUpdateOutcome::NoOp, None, None, None))
                     }
                 })
-                .unwrap_or((None, None, None))
+                .unwrap_or((SessionUpdateOutcome::NoOp, None, None, None))
         };
 
         if let Some(patch) = patch_opt {
@@ -4555,6 +5939,7 @@ impl AppServer {
                 }
             }
         }
+        outcome
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4694,6 +6079,7 @@ impl AppServer {
             Arc::new(PendingPermissionEntry {
                 acp_session_id: acp_session_id.to_owned(),
                 thread_id: thread.id.clone(),
+                message_id: msg_id.to_owned(),
                 responder: Arc::new(perm_req.responder),
                 options: perm_req.params.options,
             }),
@@ -4763,8 +6149,24 @@ impl AppServer {
             Ok(())
         });
 
+        let touched_idle_async = {
+            let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
+            if let Some(live) = live_map.get_mut(&entry.thread_id)
+                && live.acp_session_id == entry.acp_session_id
+                && !live.active_turn
+                && live.async_msg_id.is_some()
+            {
+                live.last_async_activity_ms = now_ms;
+                true
+            } else {
+                false
+            }
+        };
+        if touched_idle_async {
+            self.wake_runtime();
+        }
+
         let responder = Arc::clone(&entry.responder);
-        let _ = entry.thread_id;
         let bg_response = response.clone();
         let spawned = self.spawn_bg(async move {
             let _ = responder.respond(bg_response).await;
@@ -4796,8 +6198,11 @@ impl AppServer {
             .unwrap()
             .remove(thread_id);
         if let Some(old) = removed {
-            old.signal_evicted();
-            self.mcp_registry.revoke_session(&old.acp_session_id);
+            self.cleanup_evicted_live_session(
+                old,
+                ChatMessageStatus::Interrupted,
+                Some(AcpSessionState::Closed),
+            );
         }
     }
 
@@ -4825,7 +6230,7 @@ impl AppServer {
         let cancel_dispatch = {
             let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
             if let Some(entry) = live_map.get_mut(thread_id)
-                && entry.active_turn
+                && (entry.active_turn || entry.async_msg_id.is_some())
             {
                 if let Some(ref mid) = entry.active_msg_id {
                     self.acp_runtime
@@ -4834,7 +6239,14 @@ impl AppServer {
                         .unwrap()
                         .remove(mid);
                 }
-                if entry.cancelling.is_none() {
+                if let Some(async_mid) = entry.async_msg_id.take() {
+                    self.acp_runtime
+                        .folded_swarm_tool_calls
+                        .lock()
+                        .unwrap()
+                        .remove(&async_mid);
+                }
+                if entry.active_turn && entry.cancelling.is_none() {
                     let (tx, _rx) = tokio::sync::watch::channel(false);
                     entry.cancelling = Some(tx);
                 }
@@ -4876,12 +6288,22 @@ impl AppServer {
             }
         }
 
-        // Remove any in-memory permission responders bound to this thread.
-        self.acp_runtime
-            .pending_permissions
-            .lock()
-            .unwrap()
-            .retain(|_, v| v.thread_id != thread_id);
+        // Remove any in-memory permission responders bound to this thread and respond cancelled
+        // so an idle or active ACP child never hangs waiting for a superseded permission reply.
+        let cancelled_responders: Vec<Arc<PermissionResponder>> = {
+            let mut perms = self.acp_runtime.pending_permissions.lock().unwrap();
+            let mut out = Vec::new();
+            perms.retain(|_, v| {
+                if v.thread_id == thread_id {
+                    out.push(Arc::clone(&v.responder));
+                    false
+                } else {
+                    true
+                }
+            });
+            out
+        };
+        self.cancel_permission_responders(cancelled_responders);
 
         let (cancelled, interrupted_msgs, reconciled_orch_count, orch_updated_msgs) =
             self.store.lock().unwrap().write_topic("chat", |db| {

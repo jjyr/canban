@@ -254,12 +254,33 @@ pub enum AcpDiskSessionSurvival {
     RejectLoadUnsupported,
 }
 
+/// Unsolicited server-to-client ACP wire action injected into a live warm `SimAcpTransport`
+/// session outside any active `session/prompt` turn (e.g., async swarm wakeup updates,
+/// idle permission requests, high-volume bursts, or idle EOF/close).
+#[derive(Clone, Debug)]
+pub enum SimAcpUnsolicitedAction {
+    /// Emit a `session/update` notification for the session.
+    SessionUpdate(Value),
+    /// Emit a `session/request_permission` request (the agent reads and records the client's
+    /// JSON-RPC response on the wire, and emits `after_response_updates` if approved).
+    PermissionRequest {
+        spec: SimAcpPermissionSpec,
+        after_response_updates: Vec<Value>,
+    },
+    /// Emit a malformed JSON line (triggers `AcpEvent::ProtocolError`).
+    MalformedLine(String),
+    /// Abruptly close the agent's duplex writer (triggers `AcpEvent::Closed` / EOF).
+    CloseStream,
+}
+
 /// Inspectable shared state for [`SimAcpTransport`].
 #[derive(Debug, Default)]
 pub struct SimAcpState {
     pub sessions: BTreeMap<String, SimAcpSessionRecord>,
     pub codex_child_threads: BTreeMap<String, SimCodexChildThread>,
     pub scripted_turns: VecDeque<SimAcpScriptedTurn>,
+    pub unsolicited_senders: BTreeMap<String, mpsc::UnboundedSender<SimAcpUnsolicitedAction>>,
+    pub last_live_session_id: Option<String>,
     pub hold_merge_queue_turns: bool,
     pub reject_load_unsupported: bool,
     pub connections: usize,
@@ -329,6 +350,33 @@ impl SimAcpTransport {
     /// Enqueues a scripted turn that will be consumed by the next `session/prompt` request.
     pub fn enqueue_turn(&self, turn: SimAcpScriptedTurn) {
         self.state.lock().unwrap().scripted_turns.push_back(turn);
+    }
+
+    /// Injects an unsolicited wire action into the live warm ACP agent stream for `session_id`
+    /// (exercising real `tokio::io::duplex` + `AcpStdioClient` + `AppServer` persistent pump).
+    pub fn inject_unsolicited_action(
+        &self,
+        session_id: &str,
+        action: SimAcpUnsolicitedAction,
+    ) -> Result<()> {
+        let tx = self
+            .state
+            .lock()
+            .unwrap()
+            .unsolicited_senders
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| {
+                anyhow::anyhow!("no live SimAcpTransport stream for session '{session_id}'")
+            })?;
+        tx.send(action).map_err(|_| {
+            anyhow::anyhow!("live SimAcpTransport stream closed for session '{session_id}'")
+        })
+    }
+
+    /// Returns the most recently connected live ACP `session_id` on this transport.
+    pub fn latest_live_session_id(&self) -> Option<String> {
+        self.state.lock().unwrap().last_live_session_id.clone()
     }
 
     /// When `true`, any ACP turn whose session `cwd` ends with `_merge_queue` automatically
@@ -591,10 +639,95 @@ async fn run_sim_acp_agent(
         }
     });
 
-    while let Some(msg) = inbound_rx.recv().await {
+    let (unsolicited_tx, mut unsolicited_rx) = mpsc::unbounded_channel::<SimAcpUnsolicitedAction>();
+    let mut current_session_id: Option<String> = None;
+    let mut pending_idle_permissions: BTreeMap<AcpJsonRpcId, Vec<Value>> = BTreeMap::new();
+
+    loop {
+        let msg = tokio::select! {
+            biased;
+            maybe_msg = inbound_rx.recv() => {
+                let Some(msg) = maybe_msg else {
+                    break;
+                };
+                msg
+            }
+            Some(action) = unsolicited_rx.recv() => {
+                let Some(sid) = current_session_id.clone() else {
+                    continue;
+                };
+                let chunk = active_chunk_bytes(&failpoints, None);
+                match action {
+                    SimAcpUnsolicitedAction::SessionUpdate(update) => {
+                        let note = build_session_update_note(&sid, &update);
+                        if write_json_line(&mut agent_tx, &note, chunk).await.is_err() {
+                            break;
+                        }
+                    }
+                    SimAcpUnsolicitedAction::PermissionRequest {
+                        spec,
+                        after_response_updates,
+                    } => {
+                        let perm_id = AcpJsonRpcId::String(format!(
+                            "sim-idle-perm-{}",
+                            id_gen.next_id()
+                        ));
+                        let mut perm_params = json!({
+                            "sessionId": sid,
+                            "toolCall": spec.tool_call,
+                            "options": spec.options,
+                        });
+                        if let Some(meta) = spec.tool_call.get("_meta").cloned() {
+                            perm_params["_meta"] = meta;
+                        }
+                        let perm_req = json!({
+                            "jsonrpc": JSONRPC_VERSION,
+                            "id": perm_id,
+                            "method": "session/request_permission",
+                            "params": perm_params,
+                        });
+                        if write_json_line(&mut agent_tx, &perm_req, chunk).await.is_err() {
+                            break;
+                        }
+                        pending_idle_permissions.insert(perm_id, after_response_updates);
+                    }
+                    SimAcpUnsolicitedAction::MalformedLine(line) => {
+                        let mut bytes = line.into_bytes();
+                        if !bytes.ends_with(b"\n") {
+                            bytes.push(b'\n');
+                        }
+                        if write_wire_bytes(&mut agent_tx, &bytes, chunk).await.is_err() {
+                            break;
+                        }
+                    }
+                    SimAcpUnsolicitedAction::CloseStream => {
+                        break;
+                    }
+                }
+                continue;
+            }
+        };
+
         let Some(method) = msg.get("method").and_then(Value::as_str) else {
-            // Standalone response outside an active prompt turn: record if permission reply.
-            record_inbound_permission_response(&msg, &state);
+            // Standalone response outside an active prompt turn: record if permission reply,
+            // and emit any scripted post-approval updates for an idle permission request.
+            if let Some((resp_id, outcome)) = record_inbound_permission_response(&msg, &state)
+                && let Some(follow_ups) = pending_idle_permissions.remove(&resp_id)
+                && !matches!(outcome.outcome, AcpPermissionOutcome::Cancelled)
+                && let Some(sid) = current_session_id.as_deref()
+            {
+                let chunk = active_chunk_bytes(&failpoints, None);
+                for update in follow_ups {
+                    let note = build_session_update_note(sid, &update);
+                    if write_json_line(&mut agent_tx, &note, chunk).await.is_err() {
+                        reader_task.abort();
+                        if let Some(ref cur_sid) = current_session_id {
+                            state.lock().unwrap().unsolicited_senders.remove(cur_sid);
+                        }
+                        return;
+                    }
+                }
+            }
             continue;
         };
         let id = msg.get("id").cloned();
@@ -653,24 +786,31 @@ async fn run_sim_acp_agent(
                         .unwrap_or_default();
                     let meta = params.get("_meta").cloned();
                     let now_ms = clock.now_ms();
-                    state.lock().unwrap().sessions.insert(
-                        session_id.clone(),
-                        SimAcpSessionRecord {
-                            session_id: session_id.clone(),
-                            cwd,
-                            mcp_servers,
-                            meta,
-                            prompt_history: Vec::new(),
-                            image_blocks: Vec::new(),
-                            replay_history: Vec::new(),
-                            load_count: 0,
-                            cancelled: false,
-                            current_model: Some("sim-default".to_owned()),
-                            current_mode: Some("default".to_owned()),
-                            created_at_ms: now_ms,
-                            last_active_ms: now_ms,
-                        },
-                    );
+                    {
+                        let mut st = state.lock().unwrap();
+                        st.sessions.insert(
+                            session_id.clone(),
+                            SimAcpSessionRecord {
+                                session_id: session_id.clone(),
+                                cwd,
+                                mcp_servers,
+                                meta,
+                                prompt_history: Vec::new(),
+                                image_blocks: Vec::new(),
+                                replay_history: Vec::new(),
+                                load_count: 0,
+                                cancelled: false,
+                                current_model: Some("sim-default".to_owned()),
+                                current_mode: Some("default".to_owned()),
+                                created_at_ms: now_ms,
+                                last_active_ms: now_ms,
+                            },
+                        );
+                        st.unsolicited_senders
+                            .insert(session_id.clone(), unsolicited_tx.clone());
+                        st.last_live_session_id = Some(session_id.clone());
+                    }
+                    current_session_id = Some(session_id.clone());
                     let chunk = active_chunk_bytes(&failpoints, None);
                     let resp = json!({
                         "jsonrpc": JSONRPC_VERSION,
@@ -780,6 +920,13 @@ async fn run_sim_acp_agent(
                         }
                     };
                     if let Some(history) = replay_updates {
+                        {
+                            let mut st = state.lock().unwrap();
+                            st.unsolicited_senders
+                                .insert(session_id.clone(), unsolicited_tx.clone());
+                            st.last_live_session_id = Some(session_id.clone());
+                        }
+                        current_session_id = Some(session_id.clone());
                         for replay_update in history {
                             let replay_note = json!({
                                 "jsonrpc": JSONRPC_VERSION,
@@ -1278,6 +1425,10 @@ async fn run_sim_acp_agent(
         }
     }
 
+    if let Some(ref cur_sid) = current_session_id {
+        let mut st = state.lock().unwrap();
+        st.unsolicited_senders.remove(cur_sid);
+    }
     reader_task.abort();
 }
 

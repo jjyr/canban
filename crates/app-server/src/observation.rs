@@ -779,6 +779,9 @@ async fn runtime_worker_loop(
             if let Some(at) = server.reclaim_wake_deadline(&s, current_ms) {
                 due(at);
             }
+            if let Some(at) = server.idle_async_acp_settle_deadline() {
+                due(at);
+            }
             // Only queued work awaiting a scheduler slot needs retry admission.
             let max_agents = server.config().scheduler.max_agents;
             let retry_needed =
