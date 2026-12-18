@@ -212,7 +212,7 @@ pub fn desktop_queue_bar(
         .py_1p5()
         .bg(INSET)
         .border_b_1()
-        .border_color(BORDER)
+        .border_color(BORDER_SUBTLE)
         .flex_row()
         .items_center()
         .justify_between()

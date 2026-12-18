@@ -4122,7 +4122,7 @@ fn render_tool_mono_well(content: String, color: ThemeColor) -> View {
         .w_full()
         .min_w(px(0.))
         .rounded(px(6.))
-        .bg(INSET)
+        .bg(CODE_BG)
         .overflow_hidden()
         .child(
             scroll().w_full().max_h(px(220.)).child(

@@ -5819,9 +5819,17 @@ fn thread_view_inner(
                                             for (i, msg) in slice.iter().enumerate() {
                                                 let has_subsequent_user_turn =
                                                     slice[i + 1..].iter().any(|later| {
-                                                        later.sender_kind == ChatSenderKind::User
+                                                        matches!(
+                                                            later.sender_kind,
+                                                            ChatSenderKind::User
+                                                                | ChatSenderKind::External
+                                                        )
                                                     });
-                                                if msg.sender_kind == ChatSenderKind::User {
+                                                if matches!(
+                                                    msg.sender_kind,
+                                                    ChatSenderKind::User
+                                                        | ChatSenderKind::External
+                                                ) {
                                                     let joined = msg
                                                         .parts
                                                         .iter()
