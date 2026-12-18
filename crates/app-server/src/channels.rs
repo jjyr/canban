@@ -1423,6 +1423,11 @@ impl AppServer {
                         } else {
                             code.clone()
                         };
+                        let peer_display = if peer_label.trim().is_empty() {
+                            peer_user_id.as_str()
+                        } else {
+                            peer_label.trim()
+                        };
                         let action = PendingAction {
                             id: format!("act-{}", self.next_id()),
                             host_id: "local".to_owned(),
@@ -1439,10 +1444,7 @@ impl AppServer {
                             )),
                             acp_session_id: None,
                             source_trust: SourceTrust::UntrustedExternal,
-                            title: format!(
-                                "{} · {peer_label} ({peer_user_id}) · {formatted_code}",
-                                account.platform.short_code()
-                            ),
+                            title: format!("{peer_display} · {formatted_code}"),
                             payload: json!({
                                 "pairing_id": created.id,
                                 "account_id": req_acc,
@@ -1881,7 +1883,7 @@ impl AppServer {
                 chat_id: target.chat_id.clone(),
                 topic_id: target.topic_id.clone(),
                 reply_to_message_id: target.reply_to_message_id.clone(),
-                text: "Your request was interrupted by a server restart. Please resend your message to continue.".to_owned(),
+                text: "Request interrupted by a server restart. Resend to continue.".to_owned(),
                 parse_mode: None,
             });
             if send_res.is_ok() {

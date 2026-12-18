@@ -588,9 +588,9 @@ impl AppServer {
                 }
                 if bot.acp_agent != orig_acp_agent && thread.last_sequence > 0 {
                     let rt_label = match bot.acp_agent.as_str() {
-                        "agy" => "Antigravity (agy)",
-                        "codex" => "Codex (codex)",
-                        "pi" => "Pi (pi)",
+                        "agy" => "Antigravity",
+                        "codex" => "Codex",
+                        "pi" => "Pi",
                         other => other,
                     };
                     let msg = ChatMessage {

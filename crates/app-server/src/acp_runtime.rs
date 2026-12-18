@@ -4579,17 +4579,28 @@ impl AppServer {
             .get("title")
             .or_else(|| perm_req.params.tool_call.get("name"))
             .and_then(Value::as_str)
-            .map(|s| format!("Permission required: {s}"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
             .unwrap_or_else(|| "Permission required".to_owned());
+        let body = extract_permission_body(&perm_req.params.tool_call, &title);
 
         let options_card: Vec<ActionCardOption> = perm_req
             .params
             .options
             .iter()
-            .map(|o| ActionCardOption {
-                id: o.option_id.clone(),
-                label: o.name.clone(),
-                style: (!o.kind.is_empty()).then(|| o.kind.clone()),
+            .map(|o| {
+                let style = match o.kind.as_str() {
+                    "allow_once" => "primary",
+                    "allow_always" => "secondary",
+                    "reject_once" | "reject_always" => "danger",
+                    _ => "secondary",
+                };
+                ActionCardOption {
+                    id: o.option_id.clone(),
+                    label: o.name.clone(),
+                    style: Some(style.to_owned()),
+                }
             })
             .collect();
 
@@ -4654,7 +4665,7 @@ impl AppServer {
                         action_id: action_id.clone(),
                         kind: "permission".to_owned(),
                         title,
-                        body: String::new(),
+                        body,
                         status: "open".to_owned(),
                         options: options_card,
                         resource_ref,
@@ -5280,8 +5291,13 @@ impl AppServer {
                             return Ok((None, 0, Vec::new()));
                         }
                         if msg.parts.is_empty() {
+                            let trimmed = err_text.trim();
                             msg.parts.push(ChatContentPart::Text {
-                                text: format!("ACP turn failed: {err_text}"),
+                                text: if trimmed.is_empty() {
+                                    "Turn failed".to_owned()
+                                } else {
+                                    trimmed.to_owned()
+                                },
                             });
                         }
                         msg.status = ChatMessageStatus::Failed;
@@ -5653,5 +5669,137 @@ impl AppServer {
         if let Some(msg) = updated {
             self.emit_chat_delta(thread_id, &msg);
         }
+    }
+}
+
+/// Extracts a concise, single-line context preview from an ACP permission `tool_call`
+/// payload (e.g. shell command, target file path, URL, or compact argument summary).
+fn extract_permission_body(tool_call: &Value, title: &str) -> String {
+    let inputs: [&Value; 4] = [
+        tool_call.get("rawInput").unwrap_or(&Value::Null),
+        tool_call.get("input").unwrap_or(&Value::Null),
+        tool_call.get("arguments").unwrap_or(&Value::Null),
+        tool_call,
+    ];
+
+    let extract_cmd = |v: &Value| -> Option<String> {
+        let field = v.get("command").or_else(|| v.get("cmd"))?;
+        if let Some(s) = field.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.chars().take(512).collect());
+            }
+        } else if let Some(arr) = field.as_array() {
+            let parts: Vec<&str> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !parts.is_empty() {
+                return Some(parts.join(" ").chars().take(512).collect());
+            }
+        }
+        None
+    };
+
+    let extract_str = |v: &Value, keys: &[&str]| -> Option<String> {
+        for key in keys {
+            if let Some(s) = v.get(*key).and_then(Value::as_str) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.chars().take(512).collect());
+                }
+            }
+        }
+        None
+    };
+
+    let is_sensitive_key = |k: &str| {
+        let lower = k.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "token"
+                | "secret"
+                | "password"
+                | "passwd"
+                | "api_key"
+                | "apikey"
+                | "authorization"
+                | "cookie"
+                | "credential"
+                | "private_key"
+        ) || lower.contains("token")
+            || lower.contains("secret")
+            || lower.contains("password")
+            || lower.contains("api_key")
+            || lower.contains("private_key")
+    };
+
+    let candidate = inputs
+        .iter()
+        .find_map(|v| extract_cmd(v))
+        .or_else(|| {
+            inputs
+                .iter()
+                .find_map(|v| extract_str(v, &["path", "file_path", "filePath", "target_file"]))
+        })
+        .or_else(|| inputs.iter().find_map(|v| extract_str(v, &["url"])))
+        .or_else(|| {
+            tool_call
+                .get("locations")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|loc| loc.get("path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(512).collect())
+        })
+        .or_else(|| inputs.iter().find_map(|v| extract_str(v, &["cwd"])))
+        .or_else(|| {
+            inputs
+                .iter()
+                .find_map(|v| extract_str(v, &["description"]))
+                .filter(|s| s != title)
+        })
+        .or_else(|| {
+            inputs.iter().take(3).find_map(|v| {
+                let obj = v.as_object()?;
+                let mut pairs = Vec::new();
+                for (k, val) in obj {
+                    if is_sensitive_key(k) {
+                        continue;
+                    }
+                    let rendered = match val {
+                        Value::String(s) if !s.trim().is_empty() => {
+                            s.trim().chars().take(128).collect::<String>()
+                        }
+                        Value::Number(n) => n.to_string(),
+                        Value::Bool(b) => b.to_string(),
+                        _ => continue,
+                    };
+                    pairs.push(format!("{k}={rendered}"));
+                    if pairs.len() >= 3 {
+                        break;
+                    }
+                }
+                (!pairs.is_empty()).then(|| pairs.join(" · "))
+            })
+        });
+
+    let Some(raw) = candidate else {
+        return String::new();
+    };
+    let compact: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() || compact == title {
+        return String::new();
+    }
+    const MAX_CHARS: usize = 160;
+    if compact.chars().count() > MAX_CHARS {
+        let truncated: String = compact.chars().take(MAX_CHARS - 1).collect();
+        format!("{truncated}…")
+    } else {
+        compact
     }
 }

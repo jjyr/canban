@@ -1671,7 +1671,7 @@ impl AppMcpExecutor<'_> {
                     resource_ref: None,
                     acp_session_id: None,
                     source_trust: caller_trust,
-                    title: format!("Proposal: {title}"),
+                    title: title.clone(),
                     payload: payload.clone(),
                     expires_at: None,
                     created_at: now_ms,
@@ -1702,7 +1702,7 @@ impl AppMcpExecutor<'_> {
                                 parts: vec![ChatContentPart::ActionCard(ActionCard {
                                     action_id: action_id.clone(),
                                     kind: "card_proposal".into(),
-                                    title: format!("Proposal: {title}"),
+                                    title,
                                     body,
                                     status: "open".into(),
                                     options,
@@ -2026,7 +2026,7 @@ impl McpToolExecutor for AppMcpExecutor<'_> {
             resource_ref: resource_ref.clone(),
             acp_session_id: None,
             source_trust,
-            title: format!("Approve tool '{}'", tool.name),
+            title: tool.name.clone(),
             payload: payload.clone(),
             expires_at: None,
             created_at: now_ms,
@@ -2054,7 +2054,7 @@ impl McpToolExecutor for AppMcpExecutor<'_> {
                         parts: vec![ChatContentPart::ActionCard(ActionCard {
                             action_id: action_id.clone(),
                             kind: "mcp_approval".into(),
-                            title: format!("Approve tool '{}'", tool.name),
+                            title: tool.name.clone(),
                             body: reason.to_owned(),
                             status: "open".into(),
                             options: vec![
@@ -2085,7 +2085,7 @@ impl McpToolExecutor for AppMcpExecutor<'_> {
                 }
                 Ok(())
             })?;
-        let push_title = format!("Approve tool '{}'", tool.name);
+        let push_title = tool.name.clone();
         self.server.dispatch_web_push(WebPushMessage {
             title: "Approval required".to_owned(),
             body: push_title,
