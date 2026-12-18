@@ -2,6 +2,34 @@
 use super::*;
 use std::collections::VecDeque;
 
+/// Persistent per-document find/replace state preserved across tab and workbench switches.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct FindState {
+    pub(super) open: Signal<bool>,
+    pub(super) expanded: Signal<bool>,
+    pub(super) query: Signal<String>,
+    pub(super) replacement: Signal<String>,
+    pub(super) case_sensitive: Signal<bool>,
+    pub(super) whole_word: Signal<bool>,
+    pub(super) regex: Signal<bool>,
+    pub(super) results: Signal<EditorSearchResult>,
+}
+
+impl FindState {
+    pub(super) fn new() -> Self {
+        Self {
+            open: signal(false),
+            expanded: signal(false),
+            query: signal(String::new()),
+            replacement: signal(String::new()),
+            case_sensitive: signal(false),
+            whole_word: signal(false),
+            regex: signal(false),
+            results: signal(Default::default()),
+        }
+    }
+}
+
 /// A field owns its undo history only for its mounted lifetime. The document
 /// keeps its own undo stack when the user moves between the two.
 fn find_input(
@@ -53,13 +81,41 @@ fn find_input(
     .submit_behavior(SubmitBehavior::Submit)
 }
 
+fn find_option_toggle(
+    text_label: &'static str,
+    tip: &'static str,
+    active: Signal<bool>,
+) -> impl IntoElement {
+    view()
+        .flex_shrink_0()
+        .tooltip(hint_tooltip(tip).placement(Placement::Bottom))
+        .child(
+            press_target()
+                .h(px(22.))
+                .min_w(px(22.))
+                .px_1()
+                .rounded(px(4.))
+                .items_center()
+                .justify_center()
+                .bg(move || if active.get() { SELECTED } else { CLEAR })
+                .hover(|s| s.bg(INSET))
+                .focus(|s| s.border_1().border_color(ACCENT))
+                .accessibility_label(tip)
+                .selected(move || active.get())
+                .on_press(move || active.update(|v| *v = !*v))
+                .child(
+                    text(text_label)
+                        .font_family(MONO_FONT)
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || if active.get() { ACCENT } else { MUTED }),
+                ),
+        )
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct FindBar {
-    open: Signal<bool>,
-    expanded: Signal<bool>,
-    query: Signal<String>,
-    replacement: Signal<String>,
-    results: Signal<EditorSearchResult>,
+    state: FindState,
     search_input: ElementRef,
     replace_input: ElementRef,
     search_focused: Signal<bool>,
@@ -75,11 +131,7 @@ impl FindBar {
         search_input.on_focus_in(move || search_focused.set(true));
         search_input.on_focus_out(move || search_focused.set(false));
         Self {
-            open: signal(false),
-            expanded: signal(false),
-            query: signal(String::new()),
-            replacement: signal(String::new()),
-            results: signal(Default::default()),
+            state: doc.find,
             search_input,
             replace_input: element_ref(),
             search_focused,
@@ -90,11 +142,17 @@ impl FindBar {
     }
 
     pub(super) fn search(self) -> Option<EditorSearch> {
-        self.open.get().then(|| EditorSearch::new(self.query.get()))
+        self.state.open.get().then(|| {
+            let mut search = EditorSearch::new(self.state.query.get());
+            search.case_sensitive = self.state.case_sensitive.get();
+            search.whole_word = self.state.whole_word.get();
+            search.regex = self.state.regex.get();
+            search
+        })
     }
 
     pub(super) fn update(self, result: &EditorSearchResult) {
-        self.results.set(result.clone());
+        self.state.results.set(result.clone());
     }
 
     pub(super) fn writable(self) -> bool {
@@ -106,18 +164,18 @@ impl FindBar {
     }
 
     pub(super) fn show(self, replace: bool) {
-        if !self.open.get_untracked()
+        if !self.state.open.get_untracked()
             && let Some(api) = self.editor.api::<EditorApi>()
         {
             let selected = api.selected_text();
             if !selected.is_empty() && !selected.contains('\n') {
-                self.query.set(selected);
+                self.state.query.set(selected);
             }
         }
-        if replace || !self.open.get_untracked() {
-            self.expanded.set(replace);
+        if replace || !self.state.open.get_untracked() {
+            self.state.expanded.set(replace);
         }
-        self.open.set(true);
+        self.state.open.set(true);
         let target = if replace {
             self.replace_input
         } else {
@@ -130,7 +188,7 @@ impl FindBar {
     }
 
     fn close(self) {
-        self.open.set(false);
+        self.state.open.set(false);
         if let Some(api) = self.editor.api::<EditorApi>() {
             api.focus();
         }
@@ -148,7 +206,7 @@ impl FindBar {
             let chord = if apple_keys() { "alt+mod+f" } else { "ctrl+h" };
             on_key_with(chord, keys, move |_| self.show(true));
         }
-        if self.open.get() {
+        if self.state.open.get() {
             on_key_with("escape", keys, move |_| self.close());
             if self.search_focused.get() {
                 on_key_with("shift+enter", keys, move |_| {
@@ -159,32 +217,62 @@ impl FindBar {
     }
 
     fn replace(self, ui: Ui, all: bool) {
-        if !self.writable() || self.query.with_untracked(String::is_empty) {
+        if !self.writable() || self.state.query.with_untracked(String::is_empty) {
             return;
         }
         let Some(api) = self.editor.api::<EditorApi>() else {
             return;
         };
-        let replacement = self.replacement.get_untracked();
+        let replacement = self.state.replacement.get_untracked();
         if all {
             // NSH caps highlighted matches. Replace every occurrence in one undoable
             // edit when the document reaches that cap, including off-screen matches.
-            let count = if self.results.with_untracked(|r| r.count >= 10_000) {
+            let count = if self.state.results.with_untracked(|r| r.count >= 10_000) {
                 let text = api.value();
                 let query = self
+                    .state
                     .query
                     .get_untracked()
                     .replace("\r\n", "\n")
                     .replace('\r', "\n");
-                let pattern = regex::RegexBuilder::new(&regex::escape(&query))
-                    .case_insensitive(true)
+                let use_regex = self.state.regex.get_untracked();
+                let whole_word = self.state.whole_word.get_untracked();
+                let case_sensitive = self.state.case_sensitive.get_untracked();
+                let source = if use_regex {
+                    if whole_word {
+                        format!(r"\b(?:{query})\b")
+                    } else {
+                        query
+                    }
+                } else {
+                    let escaped = regex::escape(&query);
+                    if whole_word {
+                        format!(r"\b{escaped}\b")
+                    } else {
+                        escaped
+                    }
+                };
+                let Ok(pattern) = regex::RegexBuilder::new(&source)
+                    .case_insensitive(!case_sensitive)
                     .build()
-                    .expect("valid literal editor search");
+                else {
+                    ui.notify("Invalid regular expression");
+                    return;
+                };
                 let mut count = 0;
-                let changed = pattern.replace_all(&text, |_: &regex::Captures<'_>| {
-                    count += 1;
-                    replacement.as_str()
-                });
+                let changed = if use_regex {
+                    pattern.replace_all(&text, |caps: &regex::Captures<'_>| {
+                        count += 1;
+                        let mut expanded = String::new();
+                        caps.expand(&replacement, &mut expanded);
+                        expanded
+                    })
+                } else {
+                    pattern.replace_all(&text, |_: &regex::Captures<'_>| {
+                        count += 1;
+                        replacement.as_str()
+                    })
+                };
                 api.edit(vec![nsh_base::editor::EditorEdit::new(
                     nsh_base::editor::EditorRange::new(
                         EditorPosition::new(0, 0),
@@ -201,10 +289,10 @@ impl FindBar {
                 if count == 1 { "match" } else { "matches" }
             ));
         } else {
-            if self.results.with_untracked(|r| r.count == 0) {
+            if self.state.results.with_untracked(|r| r.count == 0) {
                 return;
             }
-            if self.results.with_untracked(|r| r.current.is_none()) {
+            if self.state.results.with_untracked(|r| r.current.is_none()) {
                 api.set_selections(vec![EditorSelection::caret(EditorPosition::new(0, 0))]);
                 api.run(EditorCommand::FindNext);
             } else {
@@ -214,11 +302,15 @@ impl FindBar {
     }
 
     pub(super) fn view(self, ui: Ui) -> impl IntoElement {
-        let empty = move || self.results.with(|r| r.count == 0);
+        let empty = move || self.state.results.with(|r| r.count == 0);
         when(
-            move || self.open.get(),
+            move || self.state.open.get(),
             move || {
                 view()
+                    .border_b_1()
+                    .border_color(BORDER)
+                    .py_1()
+                    .gap_1()
                     .child(
                         view()
                             .flex_row()
@@ -226,7 +318,7 @@ impl FindBar {
                             .px_2()
                             .gap_1()
                             .child(dynamic(move || {
-                                let expanded = self.expanded.get() && self.writable();
+                                let expanded = self.state.expanded.get() && self.writable();
                                 chrome_button_disabled(
                                     if expanded {
                                         Icon::ChevronDown
@@ -241,25 +333,55 @@ impl FindBar {
                                     move || !self.writable(),
                                     move |_| {
                                         if expanded {
-                                            self.expanded.set(false);
+                                            self.state.expanded.set(false);
                                         }
                                         self.show(!expanded)
                                     },
                                 )
                             }))
                             .child(
-                                find_input(self.query, self.search_input, "Find in file")
-                                    .auto_focus(!self.expanded.get_untracked())
+                                find_input(self.state.query, self.search_input, "Find in file")
+                                    .auto_focus(!self.state.expanded.get_untracked())
                                     .on_submit(move |_: &str| {
                                         self.navigate(EditorCommand::FindNext)
                                     }),
                             )
-                            .child(muted(move || {
-                                self.results.with(|r| match r.current {
-                                    Some(index) => format!("{}/{}", index + 1, r.count),
-                                    None => r.count.to_string(),
+                            .child(find_option_toggle(
+                                "Aa",
+                                "Match Case",
+                                self.state.case_sensitive,
+                            ))
+                            .child(find_option_toggle("W", "Whole Word", self.state.whole_word))
+                            .child(find_option_toggle(
+                                ".*",
+                                "Use Regular Expression",
+                                self.state.regex,
+                            ))
+                            .child(
+                                text(move || {
+                                    self.state.results.with(|r| {
+                                        if r.error.is_some() {
+                                            "Err".to_owned()
+                                        } else {
+                                            match r.current {
+                                                Some(index) => format!("{}/{}", index + 1, r.count),
+                                                None => r.count.to_string(),
+                                            }
+                                        }
+                                    })
                                 })
-                            }))
+                                .font_family(MONO_FONT)
+                                .tabular_nums()
+                                .text_size(px(11.))
+                                .text_color(move || {
+                                    if self.state.results.with(|r| r.error.is_some()) {
+                                        DANGER
+                                    } else {
+                                        MUTED
+                                    }
+                                })
+                                .flex_shrink_0(),
+                            )
                             .child(chrome_button_disabled(
                                 Icon::ArrowUp,
                                 "Previous Match",
@@ -277,7 +399,7 @@ impl FindBar {
                             })),
                     )
                     .child(when(
-                        move || self.expanded.get() && self.writable(),
+                        move || self.state.expanded.get() && self.writable(),
                         move || {
                             view()
                                 .flex_row()
@@ -286,7 +408,7 @@ impl FindBar {
                                 .gap_1()
                                 .child(
                                     find_input(
-                                        self.replacement,
+                                        self.state.replacement,
                                         self.replace_input,
                                         "Replace with",
                                     )

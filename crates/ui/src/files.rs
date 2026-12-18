@@ -3,6 +3,7 @@ mod dialogs;
 mod find;
 mod menu;
 pub mod sidebar;
+mod tree;
 mod workbench_shell;
 mod workbench_swarm;
 mod workbench_tasks;
@@ -83,6 +84,12 @@ pub struct Scope {
     pub label: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UneditableFile {
+    pub(crate) reason: String,
+    pub(crate) path: String,
+}
+
 #[derive(Clone, PartialEq)]
 struct Document {
     editor: ComponentRef<Editor>,
@@ -97,6 +104,10 @@ struct Document {
     selection: Signal<Vec<EditorSelection>>,
     jump: Signal<Option<(u32, u32)>>,
     reload_epoch: Signal<u64>,
+    find: find::FindState,
+    preview: Signal<bool>,
+    uneditable: Signal<Option<UneditableFile>>,
+    disk_status: Signal<Option<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,6 +157,8 @@ pub(crate) struct State {
     pub swarm_pinned: Signal<bool>,
     pub workbench_card_preview: Signal<Option<String>>,
     pub shell_terminal_id: Signal<String>,
+    pub(crate) tree_open: Signal<bool>,
+    pub(crate) tree: tree::TreeState,
     docs: Signal<BTreeMap<Key, Document>>,
     tabs: Signal<Vec<Key>>,
     pinned_in_project: Signal<BTreeMap<String, BTreeSet<Key>>>,
@@ -178,6 +191,8 @@ impl State {
             swarm_pinned: signal(false),
             workbench_card_preview: signal(None),
             shell_terminal_id: signal(String::new()),
+            tree_open: signal(false),
+            tree: tree::TreeState::new(),
             docs: signal(BTreeMap::new()),
             tabs: signal(Vec::new()),
             pinned_in_project: signal(BTreeMap::new()),
@@ -865,6 +880,27 @@ pub(crate) fn open_terminal_link(ui: Ui, scope: Scope, link: canban_terminal::Fi
     open_file_link(ui, scope, link.authority.as_deref(), path.to_owned(), jump);
 }
 
+fn classify_uneditable_error(error: &str) -> Option<&'static str> {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("exceeds 1 mib") || lower.contains("too large") {
+        Some("File exceeds 1 MiB")
+    } else if lower.contains("binary") {
+        Some("Binary file")
+    } else if lower.contains("not utf-8") || lower.contains("invalid utf-8") {
+        Some("Non-UTF-8 file")
+    } else {
+        None
+    }
+}
+
+fn resolve_display_path(directory: &str, path: &str) -> String {
+    if Path::new(path).is_absolute() || directory.trim().is_empty() {
+        path.to_owned()
+    } else {
+        format!("{}/{}", directory.trim_end_matches('/'), path)
+    }
+}
+
 fn create_document(
     ui: Ui,
     scope: Scope,
@@ -884,6 +920,43 @@ fn create_document(
         selection: signal(Vec::new()),
         jump: signal(jump),
         reload_epoch: signal(0),
+        find: find::FindState::new(),
+        preview: signal(false),
+        uneditable: signal(None),
+        disk_status: signal(None),
+    })
+}
+
+fn create_uneditable_document(
+    ui: Ui,
+    scope: Scope,
+    path: String,
+    reason: &'static str,
+) -> Document {
+    ui.owner.run(|| Document {
+        editor: component_ref(),
+        scope,
+        text: signal(String::new()),
+        baseline: signal(WorkspaceFile {
+            path: path.clone(),
+            text: String::new(),
+            revision: String::new(),
+        }),
+        read_only: signal(true),
+        focused: signal(false),
+        saving: signal(false),
+        changed: signal(None),
+        disk_view: signal(false),
+        selection: signal(Vec::new()),
+        jump: signal(None),
+        reload_epoch: signal(0),
+        find: find::FindState::new(),
+        preview: signal(false),
+        uneditable: signal(Some(UneditableFile {
+            reason: reason.to_owned(),
+            path,
+        })),
+        disk_status: signal(None),
     })
 }
 
@@ -918,18 +991,43 @@ pub fn open(ui: Ui, scope: Scope, path: String, jump: Option<(u32, u32)>) {
         let file = match result {
             Ok(file) => file,
             Err(error) => {
-                ui.operation_error.set(error.to_string());
+                let msg = error.to_string();
+                if let Some(reason) = classify_uneditable_error(&msg) {
+                    let resolved = resolve_display_path(&scope.directory, &path);
+                    let key = Key::file(scope.host.clone(), resolved.clone());
+                    let existing = ui.files.docs.with_untracked(|docs| docs.get(&key).cloned());
+                    if let Some(document) = existing {
+                        document.read_only.set(true);
+                        document.uneditable.set(Some(UneditableFile {
+                            reason: reason.to_owned(),
+                            path: resolved,
+                        }));
+                    } else {
+                        let document = create_uneditable_document(ui, scope, resolved, reason);
+                        ui.files.docs.update(|docs| {
+                            docs.insert(key.clone(), document);
+                        });
+                    }
+                    select_tab(ui, key);
+                } else {
+                    ui.operation_error.set(msg);
+                }
                 return;
             }
         };
         let key = Key::file(scope.host.clone(), file.path.clone());
         let existing = ui.files.docs.with_untracked(|docs| docs.get(&key).cloned());
         if let Some(document) = existing {
+            if document.uneditable.with_untracked(Option::is_some) {
+                document.uneditable.set(None);
+                document.read_only.set(false);
+            }
             if !dirty(&document) {
                 document.text.set(file.text.clone());
                 document.baseline.set(file);
                 document.changed.set(None);
                 document.disk_view.set(false);
+                document.disk_status.set(None);
             } else if document
                 .baseline
                 .with_untracked(|baseline| baseline.revision != file.revision)
@@ -1128,7 +1226,7 @@ fn is_modified_untracked(key: &Key, doc: &Document) -> bool {
 }
 
 fn can_save(key: &Key, doc: &Document) -> bool {
-    if doc.saving.get() || doc.disk_view.get() {
+    if doc.saving.get() || doc.disk_view.get() || doc.uneditable.with(Option::is_some) {
         return false;
     }
     match &key.target {
@@ -1138,7 +1236,10 @@ fn can_save(key: &Key, doc: &Document) -> bool {
 }
 
 fn can_save_untracked(key: &Key, doc: &Document) -> bool {
-    if doc.saving.get_untracked() || doc.disk_view.get_untracked() {
+    if doc.saving.get_untracked()
+        || doc.disk_view.get_untracked()
+        || doc.uneditable.with_untracked(Option::is_some)
+    {
         return false;
     }
     match &key.target {
@@ -1148,7 +1249,10 @@ fn can_save_untracked(key: &Key, doc: &Document) -> bool {
 }
 
 fn can_revert_untracked(key: &Key, doc: &Document) -> bool {
-    !key.is_untitled() && !doc.saving.get_untracked() && dirty_untracked(doc)
+    !key.is_untitled()
+        && !doc.saving.get_untracked()
+        && doc.uneditable.with_untracked(Option::is_none)
+        && dirty_untracked(doc)
 }
 
 fn any_saveable_untracked(ui: Ui) -> bool {
@@ -1235,14 +1339,114 @@ pub(super) fn has_any_focused_editor_untracked(ui: Ui) -> bool {
         .with_untracked(|docs| docs.values().any(|doc| doc.focused.get_untracked()))
 }
 
+/// Disambiguates duplicate open tab filenames using the shortest unique parent directory
+/// suffix (e.g. `files/sidebar.rs` vs `review/sidebar.rs`), appending `· <host>` only when
+/// two colliding tabs share the exact same path across different hosts.
+fn disambiguate_tab_labels(ui: Ui, keys: &[Key]) -> Vec<String> {
+    let mut name_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for key in keys {
+        *name_counts.entry(key.display_name()).or_default() += 1;
+    }
+    let mut labels = Vec::with_capacity(keys.len());
+    for (idx, key) in keys.iter().enumerate() {
+        let name = key.display_name();
+        if name_counts.get(&name).copied().unwrap_or(0) <= 1 {
+            labels.push(name);
+            continue;
+        }
+        let Some(path) = key.path() else {
+            let host = ui
+                .snapshot
+                .with_untracked(|s| s.host_display_name(&key.host).to_owned());
+            labels.push(format!("{name} · {host}"));
+            continue;
+        };
+        let segs: Vec<&str> = path.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+        let peer_segs: Vec<(usize, &str, Vec<&str>)> = keys
+            .iter()
+            .enumerate()
+            .filter(|(other_idx, other)| *other_idx != idx && other.display_name() == name)
+            .map(|(other_idx, other)| {
+                let parts = other
+                    .path()
+                    .map(|p| {
+                        p.split(['/', '\\'])
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                (other_idx, other.host.as_str(), parts)
+            })
+            .collect();
+
+        let mut chosen = None;
+        for take in 2..=segs.len() {
+            let suffix = &segs[segs.len() - take..];
+            let unique = peer_segs
+                .iter()
+                .all(|(_, _, other)| other.len() < take || &other[other.len() - take..] != suffix);
+            if unique {
+                chosen = Some(suffix.join("/"));
+                break;
+            }
+        }
+        let disambiguated = match chosen {
+            Some(label) => label,
+            None => {
+                let host = ui
+                    .snapshot
+                    .with_untracked(|s| s.host_display_name(&key.host).to_owned());
+                format!("{name} · {host}")
+            }
+        };
+        labels.push(disambiguated);
+    }
+    labels
+}
+
 pub(crate) fn chrome_scoped(ui: Ui, project_filter: Option<ProjectFileScope>) -> impl IntoElement {
     let new_file_filter = project_filter.clone();
+    let scope_dir_for_git = project_filter
+        .as_ref()
+        .map(|s| s.directory.clone())
+        .unwrap_or_default();
+    let tree_open = ui.files.tree_open;
+    let quick_open_hint = if apple_keys() { "⌘P" } else { "Ctrl+P" };
+
     view()
         .h_full()
         .min_w(px(0.))
         .flex_1()
         .flex_row()
         .items_center()
+        .px_1()
+        .gap_0p5()
+        .child(
+            view()
+                .flex_shrink_0()
+                .tooltip(hint_tooltip("Toggle File Tree").placement(Placement::Bottom))
+                .child(
+                    press_target()
+                        .w(px(24.))
+                        .h(px(24.))
+                        .rounded(px(4.))
+                        .items_center()
+                        .justify_center()
+                        .bg(move || if tree_open.get() { SELECTED } else { CLEAR })
+                        .hover(|s| s.bg(INSET))
+                        .focus(|s| s.border_1().border_color(ACCENT))
+                        .accessibility_label("Toggle File Tree")
+                        .selected(move || tree_open.get())
+                        .on_press(move || tree_open.update(|v| *v = !*v))
+                        .child(
+                            icon_tinted(Icon::Sidebar, move || {
+                                if tree_open.get() { ACCENT } else { MUTED }
+                            })
+                            .w(px(13.))
+                            .h(px(13.)),
+                        ),
+                ),
+        )
         .child(
             scroll()
                 .horizontal()
@@ -1269,79 +1473,166 @@ pub(crate) fn chrome_scoped(ui: Ui, project_filter: Option<ProjectFileScope>) ->
                     } else {
                         all_keys
                     };
+                    let labels = disambiguate_tab_labels(ui, &keys);
                     let selected = ui.files.selected.get();
-                    view().flex_row().h_full().children(keys.iter().map(|key| {
-                        let name = key.display_name();
-                        let title = if keys
-                            .iter()
-                            .filter(|other| other.display_name() == name)
-                            .count()
-                            > 1
-                        {
-                            let host = ui
-                                .snapshot
-                                .with_untracked(|s| s.host_display_name(&key.host).to_owned());
-                            format!("{name} · {host}")
-                        } else {
-                            name.clone()
-                        };
-                        let key_select = key.clone();
-                        let key_close = key.clone();
-                        let key_dirty = key.clone();
-                        let key_menu = key.clone();
-                        let active = selected.as_ref() == Some(key);
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .h_full()
-                            .bg(if active { SELECTED } else { CLEAR })
-                            .on_context_menu(move |event: &nsh_core::ContextMenuEvent| {
-                                menu::open_tab_menu(ui, key_menu.clone(), event.position);
-                            })
-                            .child(
-                                view()
-                                    .focusable(true)
-                                    .cursor_pointer()
-                                    .window_drag(false)
-                                    .px_2()
-                                    .h_full()
-                                    .justify_center()
-                                    .role(AccessibilityRole::Tab)
-                                    .accessibility_state(move || nsh_core::AccessibilityState {
-                                        selected: active,
-                                        ..Default::default()
-                                    })
-                                    .child(label(move || {
-                                        if ui.files.docs.with(|docs| {
-                                            docs.get(&key_dirty)
-                                                .is_some_and(|doc| is_modified(&key_dirty, doc))
-                                        }) {
-                                            format!("• {title}")
-                                        } else {
-                                            title.clone()
-                                        }
-                                    }))
-                                    .on_press(move || select_tab(ui, key_select.clone())),
-                            )
-                            .child(chrome_button(
-                                Icon::Close,
-                                format!("Close {name}"),
-                                move |_| request_close_tab(ui, key_close.clone()),
-                            ))
-                    }))
+                    view()
+                        .flex_row()
+                        .h_full()
+                        .children(keys.into_iter().zip(labels).map(|(key, title)| {
+                            let name = key.display_name();
+                            let key_select = key.clone();
+                            let key_close = key.clone();
+                            let key_dirty = key.clone();
+                            let key_menu = key.clone();
+                            let git_path = key.path().map(str::to_owned);
+                            let git_scope_dir = scope_dir_for_git.clone();
+                            let active = selected.as_ref() == Some(&key);
+                            let tab_tip = key.path().unwrap_or(&title).to_owned();
+
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .h_full()
+                                .flex_shrink_0()
+                                .bg(if active { SELECTED } else { CLEAR })
+                                .border_r_1()
+                                .border_color(BORDER)
+                                .tooltip(hint_tooltip(tab_tip).placement(Placement::Bottom))
+                                .on_context_menu(move |event: &nsh_core::ContextMenuEvent| {
+                                    menu::open_tab_menu(ui, key_menu.clone(), event.position);
+                                })
+                                .child(
+                                    press_target()
+                                        .pl_2()
+                                        .pr_1()
+                                        .h_full()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .hover(|s| s.bg(INSET))
+                                        .role(AccessibilityRole::Tab)
+                                        .selected(active)
+                                        .on_press(move || select_tab(ui, key_select.clone()))
+                                        .child(
+                                            text(move || {
+                                                let modified = ui.files.docs.with(|docs| {
+                                                    docs.get(&key_dirty).is_some_and(|doc| {
+                                                        is_modified(&key_dirty, doc)
+                                                    })
+                                                });
+                                                if modified {
+                                                    format!("• {title}")
+                                                } else {
+                                                    title.clone()
+                                                }
+                                            })
+                                            .text_size(px(12.))
+                                            .font_weight(if active {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if active { TEXT } else { MUTED }),
+                                        )
+                                        .child(dynamic(move || {
+                                            let Some(ref abs) = git_path else {
+                                                return view().into_element();
+                                            };
+                                            let Some(marker) = tree::git_marker_for_abs_path(
+                                                ui,
+                                                &git_scope_dir,
+                                                abs,
+                                            ) else {
+                                                return view().into_element();
+                                            };
+                                            text(marker.code())
+                                                .font_family(MONO_FONT)
+                                                .text_size(px(10.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(marker.color())
+                                                .into_element()
+                                        })),
+                                )
+                                .child(
+                                    press_target()
+                                        .w(px(20.))
+                                        .h(px(20.))
+                                        .mr_1()
+                                        .rounded(px(4.))
+                                        .items_center()
+                                        .justify_center()
+                                        .hover(|s| s.bg(INSET))
+                                        .focus(|s| s.border_1().border_color(ACCENT))
+                                        .accessibility_label(format!("Close {name}"))
+                                        .on_press(move || request_close_tab(ui, key_close.clone()))
+                                        .child(
+                                            icon_tinted(Icon::Close, MUTED).w(px(11.)).h(px(11.)),
+                                        ),
+                                )
+                        }))
                 }))),
         )
-        .child(chrome_button(Icon::Note, "New File", move |_| {
-            if let Some(scope) = new_file_filter.clone() {
-                let label = filename(&scope.directory).to_owned();
-                new_file_in_scope(ui, make_scope(scope.host, scope.directory, label));
-            } else {
-                new_file(ui);
-            }
-        }))
-        .child(chrome_button(Icon::Plus, "Open File", move |_| {
-            sidebar::picker(ui)
-        }))
+        .child(
+            view()
+                .flex_shrink_0()
+                .flex_row()
+                .items_center()
+                .gap_0p5()
+                .child(
+                    view()
+                        .flex_shrink_0()
+                        .tooltip(hint_tooltip("New File").placement(Placement::Bottom))
+                        .child(
+                            press_target()
+                                .w(px(24.))
+                                .h(px(24.))
+                                .rounded(px(4.))
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(INSET))
+                                .focus(|s| s.border_1().border_color(ACCENT))
+                                .accessibility_label("New File")
+                                .on_press(move || {
+                                    if let Some(scope) = new_file_filter.clone() {
+                                        let lbl = filename(&scope.directory).to_owned();
+                                        new_file_in_scope(
+                                            ui,
+                                            make_scope(scope.host, scope.directory, lbl),
+                                        );
+                                    } else {
+                                        new_file(ui);
+                                    }
+                                })
+                                .child(icon_tinted(Icon::Plus, MUTED).w(px(13.)).h(px(13.))),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_shrink_0()
+                        .tooltip(
+                            hint_tooltip(format!("Quick Open ({quick_open_hint})"))
+                                .placement(Placement::Bottom),
+                        )
+                        .child(
+                            press_target()
+                                .h(px(22.))
+                                .px_1p5()
+                                .rounded(px(4.))
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(INSET))
+                                .focus(|s| s.border_1().border_color(ACCENT))
+                                .accessibility_label("Open File")
+                                .on_press(move || sidebar::picker(ui))
+                                .child(
+                                    text(quick_open_hint)
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(10.5))
+                                        .text_color(MUTED),
+                                ),
+                        ),
+                ),
+        )
 }
 
 fn save(ui: Ui, key: Key, doc: Document) {
@@ -1402,6 +1693,7 @@ fn save_with_revision(
                 });
                 doc.changed.set(None);
                 doc.disk_view.set(false);
+                doc.disk_status.set(None);
                 ui.notify("File saved");
                 if let Some(remaining) = close_after {
                     force_close_tab(ui, &key);
@@ -1605,13 +1897,14 @@ fn revert(doc: Document) {
     doc.text.set(base);
     doc.changed.set(None);
     doc.disk_view.set(false);
+    doc.disk_status.set(None);
 }
 
 fn reload_from_disk(ui: Ui, key: Key, doc: Document) {
     let Some(path) = key.path().map(str::to_owned) else {
         return;
     };
-    if doc.saving.get_untracked() {
+    if doc.saving.get_untracked() || doc.uneditable.with_untracked(Option::is_some) {
         return;
     }
     let epoch = doc.reload_epoch.get_untracked().wrapping_add(1);
@@ -1644,6 +1937,7 @@ fn reload_from_disk(ui: Ui, key: Key, doc: Document) {
                     }
                     doc.changed.set(None);
                     doc.disk_view.set(false);
+                    doc.disk_status.set(None);
                     ui.notify("Reloaded from disk");
                 } else if doc.baseline.with_untracked(|b| b.revision != file.revision) {
                     doc.changed.set(Some(file));
@@ -1654,6 +1948,69 @@ fn reload_from_disk(ui: Ui, key: Key, doc: Document) {
             }
             Err(error) => {
                 ui.operation_error.set(error.to_string());
+            }
+        }
+    });
+}
+
+/// Silently checks disk revision on external Git/agent changes or tab reactivation:
+/// - Clean buffer: hot-reloads text + baseline and sets subtle `"Updated from disk"` status.
+/// - Dirty buffer: populates `doc.changed` so the compact conflict banner appears.
+fn silent_check_disk_change(ui: Ui, key: Key, doc: Document) {
+    let Some(path) = key.path().map(str::to_owned) else {
+        return;
+    };
+    if doc.saving.get_untracked()
+        || doc.uneditable.with_untracked(Option::is_some)
+        || !ui.has_rpc_dispatcher()
+    {
+        return;
+    }
+    if ui.snapshot.with_untracked(|s| s.is_host_offline(&key.host)) {
+        return;
+    }
+    let epoch = doc.reload_epoch.get_untracked().wrapping_add(1);
+    doc.reload_epoch.set(epoch);
+    let directory = doc.scope.directory.clone();
+    let host = key.host.clone();
+    ui.spawn(async move {
+        let result = ui
+            .call_pane_rpc(
+                "workspace.file.read",
+                json!({
+                    "host_id": host,
+                    "directory": directory,
+                    "path": path,
+                }),
+            )
+            .await
+            .and_then(|value| Ok(serde_json::from_value::<WorkspaceFile>(value)?));
+        if doc.reload_epoch.try_get() != Some(epoch)
+            || !ui.files.docs.with_untracked(|docs| docs.contains_key(&key))
+        {
+            return;
+        }
+        let Ok(file) = result else {
+            return;
+        };
+        let baseline_changed = doc
+            .baseline
+            .with_untracked(|b| !b.revision.is_empty() && b.revision != file.revision);
+        if !baseline_changed {
+            return;
+        }
+        if !dirty_untracked(&doc) {
+            doc.text.set(file.text.clone());
+            doc.baseline.set(file);
+            doc.changed.set(None);
+            doc.disk_view.set(false);
+            doc.disk_status.set(Some("Updated from disk".to_owned()));
+        } else {
+            let already_same = doc
+                .changed
+                .with_untracked(|c| c.as_ref().is_some_and(|f| f.revision == file.revision));
+            if !already_same {
+                doc.changed.set(Some(file));
             }
         }
     });
@@ -1731,20 +2088,263 @@ pub(crate) fn close_active_tab(ui: Ui) {
 }
 
 fn language(path: &str) -> Option<String> {
-    let ext = Path::new(path).extension()?.to_str()?;
+    let name = filename(path);
+    if name.eq_ignore_ascii_case("dockerfile")
+        || name.to_ascii_lowercase().starts_with("dockerfile.")
+    {
+        return Some("dockerfile".to_owned());
+    }
+    if matches!(name, "Makefile" | "GNUmakefile" | "makefile") {
+        return Some("makefile".to_owned());
+    }
+    if matches!(name, "Cargo.toml" | "Cargo.lock") {
+        return Some("toml".to_owned());
+    }
+    let ext = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
     Some(
-        match ext {
+        match ext.as_str() {
             "rs" => "rust",
             "py" => "python",
-            "js" | "jsx" => "javascript",
-            "ts" | "tsx" => "typescript",
-            "md" => "markdown",
-            "yml" => "yaml",
+            "js" | "jsx" | "mjs" | "cjs" => "javascript",
+            "ts" | "tsx" | "mts" | "cts" => "typescript",
+            "md" | "markdown" => "markdown",
+            "json" | "jsonc" => "json",
+            "toml" => "toml",
+            "yml" | "yaml" => "yaml",
+            "go" => "go",
+            "c" | "h" => "c",
+            "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => "cpp",
+            "swift" => "swift",
             "sh" | "bash" | "zsh" => "bash",
-            other => other,
+            "html" | "htm" => "html",
+            "css" | "scss" => "css",
+            "sql" => "sql",
+            "xml" | "svg" => "xml",
+            other => return Some(other.to_owned()),
         }
         .to_owned(),
     )
+}
+
+fn language_label(path: Option<&str>) -> &'static str {
+    let Some(path) = path else {
+        return "Plain Text";
+    };
+    match language(path).as_deref() {
+        Some("rust") => "Rust",
+        Some("python") => "Python",
+        Some("javascript") => "JavaScript",
+        Some("typescript") => "TypeScript",
+        Some("markdown") => "Markdown",
+        Some("json") => "JSON",
+        Some("toml") => "TOML",
+        Some("yaml") => "YAML",
+        Some("go") => "Go",
+        Some("c") => "C",
+        Some("cpp") => "C++",
+        Some("swift") => "Swift",
+        Some("bash") => "Shell",
+        Some("dockerfile") => "Dockerfile",
+        Some("makefile") => "Makefile",
+        Some("html") => "HTML",
+        Some("css") => "CSS",
+        Some("sql") => "SQL",
+        Some("xml") => "XML",
+        _ => "Plain Text",
+    }
+}
+
+fn is_markdown_path(path: Option<&str>) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
+}
+
+fn breadcrumbs_view(ui: Ui, key: &Key, scope: &Scope) -> impl IntoElement {
+    let Some(path) = key.path() else {
+        return view()
+            .flex_1()
+            .min_w(px(0.))
+            .flex_row()
+            .items_center()
+            .overflow_hidden()
+            .child(muted(key.display_name()).text_size(px(11.5)).truncate());
+    };
+
+    let rel = tree::relative_to_dir(path, &scope.directory);
+    let segments: Vec<String> = rel
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let total = segments.len();
+
+    let mut row = view().flex_row().items_center().gap_0p5().min_w(px(0.));
+
+    let mut acc = String::new();
+    for (idx, seg) in segments.into_iter().enumerate() {
+        let is_last = idx + 1 == total;
+        if idx > 0 {
+            row = row.child(muted("›").text_size(px(11.)).flex_shrink_0());
+        }
+        if !acc.is_empty() {
+            acc.push('/');
+        }
+        acc.push_str(&seg);
+
+        let anchor = element_ref();
+        let seg_scope = scope.clone();
+        let seg_rel = if is_last {
+            acc.rsplit_once('/')
+                .map(|(p, _)| p.to_owned())
+                .unwrap_or_default()
+        } else {
+            acc.clone()
+        };
+        let copy_rel = rel.clone();
+
+        row = row.child(
+            press_target()
+                .element_ref(&anchor)
+                .h(px(20.))
+                .px_1()
+                .rounded(px(3.))
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(INSET))
+                .focus(|s| s.border_1().border_color(ACCENT))
+                .on_press(move || {
+                    if is_last {
+                        drop(set_clipboard_text(&copy_rel));
+                        ui.notify("Copied relative path");
+                    } else {
+                        let sc = seg_scope.clone();
+                        let dir = seg_rel.clone();
+                        ui.spawn(async move {
+                            if let Some(bounds) = anchor.measure().await {
+                                tree::open_breadcrumb_dir_menu(
+                                    ui,
+                                    sc,
+                                    dir,
+                                    point(bounds.page.x, bounds.page.y + bounds.frame.size.height),
+                                );
+                            }
+                        });
+                    }
+                })
+                .child(
+                    text(seg)
+                        .text_size(px(11.5))
+                        .font_weight(if is_last {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if is_last { TEXT } else { MUTED }),
+                ),
+        );
+    }
+
+    view()
+        .flex_1()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .child(scroll().horizontal().scrollbar(false).child(row))
+}
+
+fn uneditable_placeholder(ui: Ui, key: &Key, info: UneditableFile) -> impl IntoElement {
+    let is_local = key.host == "local";
+    let name = filename(&info.path).to_owned();
+    let open_path = info.path.clone();
+    let reveal_target = info.path.clone();
+    let copy_target = info.path.clone();
+
+    let mut actions = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_center()
+        .gap_2();
+    if is_local {
+        actions = actions
+            .child(
+                action("Open in Default App", Variant::Quiet, move |_| {
+                    menu::open_in_default_app(ui, open_path.clone());
+                })
+                .accessibility_label("Open in Default App"),
+            )
+            .child(
+                action(menu::reveal_label(), Variant::Quiet, move |_| {
+                    menu::reveal_in_file_manager(ui, reveal_target.clone());
+                })
+                .accessibility_label(menu::reveal_label()),
+            );
+    } else {
+        actions = actions.child(
+            action("Copy Path", Variant::Quiet, move |_| {
+                drop(set_clipboard_text(&copy_target));
+                ui.notify("Copied path");
+            })
+            .accessibility_label("Copy Path"),
+        );
+    }
+
+    view()
+        .flex_1()
+        .min_h(px(0.))
+        .min_w(px(0.))
+        .items_center()
+        .justify_center()
+        .p_6()
+        .gap_2()
+        .child(icon_tinted(Icon::Note, MUTED).w(px(24.)).h(px(24.)))
+        .child(label(name).font_weight(FontWeight::SEMIBOLD))
+        .child(muted(info.reason).text_size(px(12.)))
+        .child(
+            muted(info.path)
+                .font_family(MONO_FONT)
+                .text_size(px(11.))
+                .max_w(Percentage(0.9))
+                .truncate(),
+        )
+        .child(view().pt_2().child(actions))
+}
+
+fn markdown_preview_view(ui: Ui, scope: Scope, doc: Document) -> impl IntoElement {
+    let text_sig = doc.text;
+    let disk_view = doc.disk_view;
+    let changed = doc.changed;
+    scroll()
+        .flex_1()
+        .min_h(px(0.))
+        .min_w(px(0.))
+        .child(view().w_full().min_w(px(0.)).p_4().child(dynamic(move || {
+            let body = if disk_view.get() {
+                changed
+                    .with(|c| c.as_ref().map(|f| f.text.clone()))
+                    .unwrap_or_default()
+            } else {
+                text_sig.get()
+            };
+            let link_scope = scope.clone();
+            canban_ui_kit::markdown::rich_reader_with_links(
+                &body,
+                move || ui.notify("Copied code"),
+                move |url| {
+                    if url.starts_with("http://") || url.starts_with("https://") {
+                        crate::github::open_url(ui, url.to_owned());
+                    } else {
+                        let (path, jump) = parse_location(url);
+                        open_file_link(ui, link_scope.clone(), None, path.to_owned(), jump);
+                    }
+                },
+            )
+        })))
 }
 
 fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
@@ -1756,7 +2356,7 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
     let blur_doc = doc.clone();
     let jump = doc.jump;
     let selection = doc.selection;
-    let text = doc.text;
+    let doc_text = doc.text;
     if jump.get_untracked().is_none() && !selection.with_untracked(Vec::is_empty) {
         ui.spawn(async move {
             next_frame().await;
@@ -1780,7 +2380,7 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
             let Some(api) = editor.api::<EditorApi>() else {
                 return;
             };
-            let (target_line, target_col) = text.with_untracked(|value| {
+            let (target_line, target_col) = doc_text.with_untracked(|value| {
                 let lines: Vec<&str> = value.split('\n').collect();
                 let max_line = lines.len().saturating_sub(1) as u32;
                 let clamped_line = line.min(max_line);
@@ -1797,6 +2397,26 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
             jump.set(None);
         });
     });
+
+    // Proactive external-change detection: watch workbench_git_revision and Files tab reactivation.
+    let sync_key = key.clone();
+    let sync_doc = doc.clone();
+    let last_git_rev = stored(ui.files.workbench_git_revision.get_untracked());
+    let was_files_visible = stored(
+        ui.files.sidebar_open.get_untracked()
+            && ui.files.workbench_tab.get_untracked() == sidebar::WorkbenchTab::Files,
+    );
+    effect(move || {
+        let git_rev = ui.files.workbench_git_revision.get();
+        let files_visible = ui.files.sidebar_open.get()
+            && ui.files.workbench_tab.get() == sidebar::WorkbenchTab::Files;
+        let prev_rev = last_git_rev.replace(git_rev);
+        let prev_visible = was_files_visible.replace(files_visible);
+        if files_visible && (prev_rev != git_rev || !prev_visible) {
+            silent_check_disk_change(ui, sync_key.clone(), sync_doc.clone());
+        }
+    });
+
     let save_doc = doc.clone();
     let save_key = key.clone();
     let save_as_doc = doc.clone();
@@ -1835,83 +2455,214 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
             on_key_with("mod+w", keys, move |_| request_close_tab(ui, key.clone()));
         }
     });
+
     let scope = doc.scope.clone();
-    let header_name = match &key.target {
-        Target::File(path) => path.clone(),
-        Target::Untitled(_) => key.display_name(),
-    };
     let bar_doc = doc.clone();
     let reload_doc = doc.clone();
     let overwrite_key = key.clone();
-    let ro_indicator_doc = doc.clone();
-    let ro_unlock_doc = doc.clone();
     let save_label_doc = doc.clone();
     let save_btn_doc = doc.clone();
     let save_btn_key = key.clone();
     let save_disabled_doc = doc.clone();
     let save_disabled_key = key.clone();
+    let save_primary_doc = doc.clone();
+    let save_primary_key = key.clone();
     let menu_doc = doc.clone();
     let menu_key = key.clone();
     let lang = key.path().and_then(language).map(SharedString::from);
+    let lang_badge = language_label(key.path());
+    let is_md = is_markdown_path(key.path());
+    let preview_sig = doc.preview;
+    let uneditable_sig = doc.uneditable;
+    let diff_rel_path = key.path().map(|p| menu::relative_display_path(p, &scope));
+
+    let body_mode = computed(move || (uneditable_sig.with(Option::is_some), preview_sig.get()));
+
+    let ro_status_doc = doc.clone();
+    let ro_toggle_doc = doc.clone();
+    let status_disk_doc = doc.clone();
+    let status_uneditable = doc.uneditable;
+
+    let mut right_actions = view().flex_row().items_center().gap_0p5().flex_shrink_0();
+
+    if let Some(rel) = diff_rel_path {
+        right_actions = right_actions.child(
+            view()
+                .flex_shrink_0()
+                .tooltip(hint_tooltip("Open in Diff").placement(Placement::Bottom))
+                .child(
+                    press_target()
+                        .w(px(22.))
+                        .h(px(22.))
+                        .rounded(px(4.))
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(INSET))
+                        .focus(|s| s.border_1().border_color(ACCENT))
+                        .accessibility_label("Open in Diff")
+                        .on_press(move || sidebar::open_diff_file(ui, rel.clone()))
+                        .child(icon_tinted(Icon::Compare, MUTED).w(px(12.5)).h(px(12.5))),
+                ),
+        );
+    }
+
+    right_actions = right_actions
+        .child({
+            let is_dirty_saveable =
+                computed(move || can_save(&save_primary_key, &save_primary_doc));
+            press_target()
+                .h(px(22.))
+                .px_1p5()
+                .rounded(px(4.))
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .bg(move || {
+                    if is_dirty_saveable.get() {
+                        ACCENT_FILL
+                    } else {
+                        CLEAR
+                    }
+                })
+                .hover(|s| s.bg(INSET))
+                .focus(|s| s.border_1().border_color(ACCENT))
+                .disabled_style(|s| s.opacity(0.45))
+                .disabled(move || !can_save(&save_disabled_key, &save_disabled_doc))
+                .accessibility_label("Save file")
+                .on_press(move || save(ui, save_btn_key.clone(), save_btn_doc.clone()))
+                .child(
+                    text(move || {
+                        if save_label_doc.saving.get() {
+                            "Saving…"
+                        } else {
+                            "Save"
+                        }
+                    })
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || {
+                        if is_dirty_saveable.get() {
+                            ON_ACCENT
+                        } else {
+                            MUTED
+                        }
+                    }),
+                )
+        })
+        .child(
+            view()
+                .flex_shrink_0()
+                .tooltip(hint_tooltip("Find in File").placement(Placement::Bottom))
+                .child(
+                    press_target()
+                        .w(px(22.))
+                        .h(px(22.))
+                        .rounded(px(4.))
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(INSET))
+                        .focus(|s| s.border_1().border_color(ACCENT))
+                        .accessibility_label("Find in File")
+                        .on_press(move || {
+                            ui.files.sidebar_focused.set(true);
+                            find.show(false);
+                        })
+                        .child(icon_tinted(Icon::Search, MUTED).w(px(12.5)).h(px(12.5))),
+                ),
+        );
+
+    if is_md {
+        right_actions = right_actions.child(when(
+            move || uneditable_sig.with(Option::is_none),
+            move || {
+                view()
+                    .flex_shrink_0()
+                    .tooltip(
+                        hint_tooltip(move || {
+                            if preview_sig.get() {
+                                "Edit Source"
+                            } else {
+                                "Preview Markdown"
+                            }
+                        })
+                        .placement(Placement::Bottom),
+                    )
+                    .child(
+                        press_target()
+                            .w(px(22.))
+                            .h(px(22.))
+                            .rounded(px(4.))
+                            .items_center()
+                            .justify_center()
+                            .bg(move || if preview_sig.get() { SELECTED } else { CLEAR })
+                            .hover(|s| s.bg(INSET))
+                            .focus(|s| s.border_1().border_color(ACCENT))
+                            .accessibility_label("Toggle Markdown Preview")
+                            .selected(move || preview_sig.get())
+                            .on_press(move || preview_sig.update(|v| *v = !*v))
+                            .child(
+                                icon_tinted(Icon::Eye, move || {
+                                    if preview_sig.get() { ACCENT } else { MUTED }
+                                })
+                                .w(px(12.5))
+                                .h(px(12.5)),
+                            ),
+                    )
+            },
+        ));
+    }
+
+    right_actions = right_actions.child(
+        view()
+            .flex_shrink_0()
+            .tooltip(hint_tooltip("Editor Actions").placement(Placement::Bottom))
+            .child(
+                press_target()
+                    .w(px(22.))
+                    .h(px(22.))
+                    .rounded(px(4.))
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(INSET))
+                    .focus(|s| s.border_1().border_color(ACCENT))
+                    .accessibility_label("Editor Actions")
+                    .on_press(move || {
+                        ui.files.sidebar_focused.set(true);
+                        menu::open_document_menu(ui, menu_key.clone(), menu_doc.clone(), find);
+                    })
+                    .child(icon_tinted(Icon::More, MUTED).w(px(12.5)).h(px(12.5))),
+            ),
+    );
+
+    let key_for_placeholder = key.clone();
+    let scope_for_md = scope.clone();
+    let doc_for_md = doc.clone();
 
     view()
         .flex_1()
         .min_h(px(0.))
         .min_w(px(0.))
+        .flex_col()
         .on_press_down(move || ui.files.sidebar_focused.set(true))
+        // Row 2: 28px Interactive Breadcrumb & Action Strip
         .child(
             view()
+                .w_full()
+                .h(px(28.))
+                .min_w(px(0.))
+                .flex_shrink_0()
                 .flex_row()
                 .items_center()
-                .gap_2()
-                .px_3()
-                .h(px(35.))
+                .justify_between()
+                .gap_1()
+                .px_2()
                 .border_b_1()
                 .border_color(BORDER)
-                .child(
-                    muted(move || format!("{} · {header_name}", scope_label(ui, &scope)))
-                        .flex_1()
-                        .min_w(px(0.))
-                        .truncate(),
-                )
-                .child(when(
-                    move || ro_indicator_doc.read_only.get(),
-                    move || {
-                        let doc = ro_unlock_doc.clone();
-                        compact_action("Read-Only", Variant::Quiet, move |_| {
-                            doc.read_only.set(false);
-                            if let Some(api) = editor.api::<EditorApi>() {
-                                api.focus();
-                            }
-                        })
-                        .accessibility_label("Disable read-only mode")
-                    },
-                ))
-                .child(
-                    action(
-                        move || {
-                            SharedString::from(if save_label_doc.saving.get() {
-                                "Saving…"
-                            } else {
-                                "Save"
-                            })
-                        },
-                        Variant::Quiet,
-                        move |_| save(ui, save_btn_key.clone(), save_btn_doc.clone()),
-                    )
-                    .accessibility_label("Save file")
-                    .disabled(move || !can_save(&save_disabled_key, &save_disabled_doc)),
-                )
-                .child(chrome_button(Icon::Search, "Find in File", move |_| {
-                    ui.files.sidebar_focused.set(true);
-                    find.show(false)
-                }))
-                .child(chrome_button(Icon::More, "Editor Actions", move |_| {
-                    ui.files.sidebar_focused.set(true);
-                    menu::open_document_menu(ui, menu_key.clone(), menu_doc.clone(), find);
-                })),
+                .child(breadcrumbs_view(ui, &key, &scope))
+                .child(right_actions),
         )
         .child(find.view(ui))
+        // Narrow-safe 2-row compact disk conflict banner (2px ATTENTION left rail)
         .child(when(
             move || bar_doc.changed.get().is_some(),
             move || {
@@ -1920,85 +2671,269 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
                 let overwrite_key = overwrite_key.clone();
                 let disk = doc.disk_view;
                 view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .flex_shrink_0()
                     .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .child(label("File changed on disk").flex_1())
-                    .child(dynamic(move || {
-                        action(
-                            if disk.get() {
-                                "View Draft"
-                            } else {
-                                "View Disk Version"
-                            },
-                            Variant::Quiet,
-                            move |_| disk.update(|show| *show = !*show),
-                        )
-                    }))
+                    .bg(ATTENTION_SURFACE)
+                    .border_b_1()
+                    .border_color(BORDER)
+                    .child(view().w(px(2.)).flex_shrink_0().bg(ATTENTION))
                     .child(
-                        action("Overwrite Disk", Variant::Quiet, move |_| {
-                            if let Some(file) = overwrite_doc.changed.get_untracked() {
-                                save_with_revision(
-                                    ui,
-                                    overwrite_key.clone(),
-                                    overwrite_doc.clone(),
-                                    file.revision,
-                                    None,
-                                );
-                            }
-                        })
-                        .accessibility_label("Overwrite Disk"),
-                    )
-                    .child(
-                        action("Reload from Disk", Variant::Quiet, move |_| {
-                            if let Some(file) = doc.changed.get_untracked() {
-                                doc.text.set(file.text.clone());
-                                doc.baseline.set(file);
-                                doc.changed.set(None);
-                                disk.set(false);
-                            }
-                        })
-                        .accessibility_label("Reload from Disk"),
+                        view()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex_col()
+                            .gap_1()
+                            .px_2()
+                            .py_1p5()
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        icon_tinted(Icon::TriangleAlert, ATTENTION)
+                                            .w(px(12.))
+                                            .h(px(12.))
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        label("File changed on disk")
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .truncate()
+                                            .min_w(px(0.)),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(dynamic(move || {
+                                        compact_action(
+                                            if disk.get() {
+                                                "View Draft"
+                                            } else {
+                                                "View Disk"
+                                            },
+                                            Variant::Quiet,
+                                            move |_| disk.update(|show| *show = !*show),
+                                        )
+                                    }))
+                                    .child(
+                                        compact_action("Keep Mine", Variant::Quiet, move |_| {
+                                            if let Some(file) =
+                                                overwrite_doc.changed.get_untracked()
+                                            {
+                                                save_with_revision(
+                                                    ui,
+                                                    overwrite_key.clone(),
+                                                    overwrite_doc.clone(),
+                                                    file.revision,
+                                                    None,
+                                                );
+                                            }
+                                        })
+                                        .accessibility_label("Overwrite Disk"),
+                                    )
+                                    .child(
+                                        compact_action("Reload", Variant::Primary, move |_| {
+                                            if let Some(file) = doc.changed.get_untracked() {
+                                                doc.text.set(file.text.clone());
+                                                doc.baseline.set(file);
+                                                doc.changed.set(None);
+                                                doc.disk_status.set(None);
+                                                disk.set(false);
+                                            }
+                                        })
+                                        .accessibility_label("Reload from Disk"),
+                                    ),
+                            ),
                     )
             },
         ))
+        // Body: Uneditable placeholder / Markdown preview / Source Editor
+        .child(dynamic(move || {
+            let (is_uneditable, is_preview) = body_mode.get();
+            if is_uneditable && let Some(info) = uneditable_sig.get_untracked() {
+                return untracked(|| {
+                    uneditable_placeholder(ui, &key_for_placeholder, info).into_element()
+                });
+            }
+            if is_preview {
+                let sc = scope_for_md.clone();
+                let md_doc = doc_for_md.clone();
+                return untracked(|| markdown_preview_view(ui, sc, md_doc).into_element());
+            }
+            let edit_doc = edit_doc.clone();
+            let value_doc = value_doc.clone();
+            let snapshot_doc = snapshot_doc.clone();
+            let focus_doc = focus_doc.clone();
+            let blur_doc = blur_doc.clone();
+            let lang = lang.clone();
+            untracked(|| {
+                nsh_base::editor()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .min_w(px(0.))
+                    .component_ref(&editor)
+                    .accessibility_label("Source file")
+                    .font_family(MONO_FONT)
+                    .language(lang)
+                    .search(move || find.search())
+                    .on_search_change(move |r: &EditorSearchResult| find.update(r))
+                    .line_numbers(true)
+                    .highlighting(true)
+                    .active_line(true)
+                    .read_only(move || edit_doc.read_only.get() || edit_doc.disk_view.get())
+                    .value(move || {
+                        if value_doc.disk_view.get() {
+                            return value_doc
+                                .changed
+                                .with(|file| file.as_ref().map(|file| file.text.clone().into()));
+                        }
+                        Some(value_doc.text.get().into())
+                    })
+                    .on_change(move |value: &SharedString| {
+                        if !snapshot_doc.disk_view.get_untracked() {
+                            snapshot_doc.text.set(value.to_string());
+                            if snapshot_doc.disk_status.with_untracked(Option::is_some) {
+                                snapshot_doc.disk_status.set(None);
+                            }
+                        }
+                    })
+                    .on_focus(move |_: &()| {
+                        focus_doc.focused.set(true);
+                        ui.files.sidebar_focused.set(true);
+                    })
+                    .on_blur(move |_: &()| blur_doc.focused.set(false))
+                    .on_selection_change(move |selections: &Vec<EditorSelection>| {
+                        selection.set(selections.clone())
+                    })
+                    .into_element()
+            })
+        }))
+        // 22px Bottom Status Bar
         .child(
-            nsh_base::editor()
-                .flex_1()
-                .min_h(px(0.))
+            view()
+                .w_full()
+                .h(px(22.))
                 .min_w(px(0.))
-                .component_ref(&editor)
-                .accessibility_label("Source file")
-                .font_family(MONO_FONT)
-                .language(lang)
-                .search(move || find.search())
-                .on_search_change(move |r: &EditorSearchResult| find.update(r))
-                .line_numbers(true)
-                .highlighting(true)
-                .active_line(true)
-                .read_only(move || edit_doc.read_only.get() || edit_doc.disk_view.get())
-                .value(move || {
-                    if value_doc.disk_view.get() {
-                        return value_doc
-                            .changed
-                            .with(|file| file.as_ref().map(|file| file.text.clone().into()));
-                    }
-                    Some(value_doc.text.get().into())
-                })
-                .on_change(move |value: &SharedString| {
-                    if !snapshot_doc.disk_view.get_untracked() {
-                        snapshot_doc.text.set(value.to_string());
-                    }
-                })
-                .on_focus(move |_: &()| {
-                    focus_doc.focused.set(true);
-                    ui.files.sidebar_focused.set(true);
-                })
-                .on_blur(move |_: &()| blur_doc.focused.set(false))
-                .on_selection_change(move |selections: &Vec<EditorSelection>| {
-                    selection.set(selections.clone())
-                }),
+                .flex_shrink_0()
+                .px_2()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .border_t_1()
+                .border_color(BORDER)
+                .bg(SURFACE)
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .child(
+                            text(move || {
+                                selection.with(|sels| {
+                                    if let Some(sel) = sels.first() {
+                                        format!(
+                                            "Ln {}, Col {}",
+                                            sel.head.line + 1,
+                                            sel.head.column + 1
+                                        )
+                                    } else {
+                                        "Ln 1, Col 1".to_owned()
+                                    }
+                                })
+                            })
+                            .font_family(MONO_FONT)
+                            .tabular_nums()
+                            .text_size(px(10.5))
+                            .text_color(MUTED)
+                            .flex_shrink_0(),
+                        )
+                        .child(when(
+                            move || status_disk_doc.disk_status.with(Option::is_some),
+                            move || {
+                                text(move || status_disk_doc.disk_status.get().unwrap_or_default())
+                                    .text_size(px(10.5))
+                                    .text_color(ACCENT)
+                                    .truncate()
+                                    .min_w(px(0.))
+                            },
+                        )),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .flex_shrink_0()
+                        .child(muted(lang_badge).text_size(px(10.5)).flex_shrink_0())
+                        .child(
+                            press_target()
+                                .h(px(18.))
+                                .px_1()
+                                .rounded(px(3.))
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(INSET))
+                                .focus(|s| s.border_1().border_color(ACCENT))
+                                .disabled(move || status_uneditable.with(Option::is_some))
+                                .accessibility_label(move || {
+                                    Some(
+                                        if ro_status_doc.read_only.get() {
+                                            "Disable read-only mode"
+                                        } else {
+                                            "Enable read-only mode"
+                                        }
+                                        .into(),
+                                    )
+                                })
+                                .on_press(move || {
+                                    let was_ro = ro_toggle_doc.read_only.get_untracked();
+                                    ro_toggle_doc.read_only.set(!was_ro);
+                                    if was_ro && let Some(api) = editor.api::<EditorApi>() {
+                                        api.focus();
+                                    }
+                                })
+                                .child(
+                                    text(move || {
+                                        if ro_status_doc.read_only.get() {
+                                            "Read-Only"
+                                        } else {
+                                            "Editable"
+                                        }
+                                    })
+                                    .text_size(px(10.5))
+                                    .text_color(move || {
+                                        if ro_status_doc.read_only.get() {
+                                            ATTENTION
+                                        } else {
+                                            MUTED
+                                        }
+                                    }),
+                                ),
+                        )
+                        .child(
+                            text(move || {
+                                status_uneditable.with(|u| match u {
+                                    Some(info) => info.reason.clone(),
+                                    None => "UTF-8".to_owned(),
+                                })
+                            })
+                            .font_family(MONO_FONT)
+                            .text_size(px(10.5))
+                            .text_color(MUTED)
+                            .flex_shrink_0(),
+                        ),
+                ),
         )
 }
 
@@ -2015,7 +2950,12 @@ pub fn screen(ui: Ui) -> impl IntoElement {
 }
 
 pub(crate) fn screen_scoped(ui: Ui, project_filter: Option<ProjectFileScope>) -> impl IntoElement {
-    let new_file_filter = project_filter.clone();
+    let tree_filter_empty = project_filter.clone();
+    let tree_filter_narrow = project_filter.clone();
+    let tree_filter_wide = project_filter.clone();
+    let panel_width = signal(0_f32);
+    let is_wide = computed(move || ui.files.workbench_wide.get() || panel_width.get() >= 560.0);
+
     let active = computed(move || {
         let selected = ui.files.selected.get();
         let tabs = ui.files.tabs.get();
@@ -2047,41 +2987,71 @@ pub(crate) fn screen_scoped(ui: Ui, project_filter: Option<ProjectFileScope>) ->
             })
         })
     });
+    let has_active = computed(move || active.with(Option::is_some));
+
     view()
         .flex_1()
         .min_h(px(0.))
         .min_w(px(0.))
-        .child(dynamic(move || {
-            let Some((key, document)) = active.get() else {
-                return view()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .child(
-                        action("Open File…", Variant::Quiet, move |_| sidebar::picker(ui))
-                            .accessibility_label("Open File…"),
-                    )
-                    .child(
-                        action("New File", Variant::Quiet, {
-                            let filter = new_file_filter.clone();
-                            move |_| {
-                                if let Some(scope) = filter.clone() {
-                                    let label = filename(&scope.directory).to_owned();
-                                    new_file_in_scope(
-                                        ui,
-                                        make_scope(scope.host, scope.directory, label),
-                                    );
-                                } else {
-                                    new_file(ui);
-                                }
-                            }
-                        })
-                        .accessibility_label("New File"),
-                    )
-                    .into_element();
-            };
-            untracked(|| source_editor(ui, key, document).into_element())
-        }))
+        .flex_col()
+        .on_layout(move |bounds: &Bounds<Points>| {
+            let w = bounds.size.width.0;
+            if (panel_width.get_untracked() - w).abs() > 1.0 {
+                panel_width.set(w);
+            }
+        })
+        // Narrow workbench: inline top drawer that auto-collapses when opening a file
+        .child(when(
+            move || has_active.get() && ui.files.tree_open.get() && !is_wide.get(),
+            move || {
+                view()
+                    .w_full()
+                    .h(px(230.))
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(BORDER)
+                    .child(tree::file_tree_view(
+                        ui,
+                        tree_filter_narrow.clone(),
+                        false,
+                        true,
+                    ))
+            },
+        ))
+        .child(
+            view()
+                .flex_1()
+                .min_h(px(0.))
+                .min_w(px(0.))
+                .flex_row()
+                // Wide workbench: persistent 200px left file-tree split alongside the editor
+                .child(when(
+                    move || has_active.get() && ui.files.tree_open.get() && is_wide.get(),
+                    move || {
+                        view()
+                            .w(px(200.))
+                            .h_full()
+                            .flex_shrink_0()
+                            .border_r_1()
+                            .border_color(BORDER)
+                            .child(tree::file_tree_view(
+                                ui,
+                                tree_filter_wide.clone(),
+                                true,
+                                false,
+                            ))
+                    },
+                ))
+                // Primary body: full-width interactive File Tree when no file is open, else Editor
+                .child(dynamic(move || {
+                    let Some((key, document)) = active.get() else {
+                        let scope = tree_filter_empty.clone();
+                        return untracked(|| {
+                            tree::file_tree_view(ui, scope, false, false).into_element()
+                        });
+                    };
+                    untracked(|| source_editor(ui, key, document).into_element())
+                })),
+        )
         .child(dialogs::render(ui))
 }
