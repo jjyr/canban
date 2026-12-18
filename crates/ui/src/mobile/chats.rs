@@ -6841,14 +6841,47 @@ fn thread_view_inner(
                             )
                             .on_press(move |_: &()| on_stop())
                     };
+                    let make_queue_btn = move |send_q: Rc<dyn Fn()>| {
+                        press_target()
+                            .app_class(format!("{} canban-keep-focus", motion::CONTROL_TRANSITION))
+                            .w(px(44.))
+                            .h(px(44.))
+                            .min_w(px(44.))
+                            .min_h(px(44.))
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_center()
+                            .active(|s| s.opacity(0.82).scale(0.96))
+                            .accessibility_label(Some(SharedString::from("Queue")))
+                            .child(
+                                view()
+                                    .w(px(36.))
+                                    .h(px(36.))
+                                    .rounded_full()
+                                    .bg(INSET)
+                                    .items_center()
+                                    .justify_center()
+                                    .pointer_events(PointerEvents::None)
+                                    .child(icon_tinted(Icon::ArrowUp, TEXT).w(px(16.)).h(px(16.))),
+                            )
+                            .on_press(move |_: &()| {
+                                let keep_focus = composer_focused.get_untracked();
+                                send_q();
+                                if keep_focus {
+                                    composer_input_ref.focus();
+                                }
+                            })
+                    };
+                    let has_draft = move || {
+                        !draft.with(|d| d.trim().is_empty()) || !attached_images.with(Vec::is_empty)
+                    };
                     if queued_stop || stopping {
+                        if has_draft() {
+                            return make_queue_btn(Rc::new(send_cb)).into_element();
+                        }
                         return compact_stop(true, Rc::new(|| {})).into_element();
                     }
                     if is_streaming.get() {
-                        let has_draft = move || {
-                            !draft.with(|d| d.trim().is_empty())
-                                || !attached_images.with(Vec::is_empty)
-                        };
                         return view()
                             .flex_row()
                             .items_center()
@@ -6856,44 +6889,7 @@ fn thread_view_inner(
                             .flex_shrink_0()
                             .child(when(has_draft, move || {
                                 let send_q = send_cb.clone();
-                                press_target()
-                                    .app_class(format!(
-                                        "{} canban-keep-focus",
-                                        motion::CONTROL_TRANSITION
-                                    ))
-                                    .w(px(44.))
-                                    .h(px(44.))
-                                    .min_w(px(44.))
-                                    .min_h(px(44.))
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .justify_center()
-                                    .active(|s| s.opacity(0.82).scale(0.96))
-                                    .accessibility_label(Some(SharedString::from("Queue")))
-                                    .child(
-                                        view()
-                                            .w(px(36.))
-                                            .h(px(36.))
-                                            .rounded_full()
-                                            .bg(INSET)
-                                            .border_1()
-                                            .border_color(BORDER)
-                                            .items_center()
-                                            .justify_center()
-                                            .pointer_events(PointerEvents::None)
-                                            .child(
-                                                icon_tinted(Icon::ArrowUp, TEXT)
-                                                    .w(px(16.))
-                                                    .h(px(16.)),
-                                            ),
-                                    )
-                                    .on_press(move |_: &()| {
-                                        let keep_focus = composer_focused.get_untracked();
-                                        send_q();
-                                        if keep_focus {
-                                            composer_input_ref.focus();
-                                        }
-                                    })
+                                make_queue_btn(Rc::new(send_q))
                             }))
                             .child(compact_stop(
                                 false,
@@ -7140,7 +7136,8 @@ fn pushed_page_shell(
     body: View,
 ) -> impl IntoElement {
     let actions_sheet_open = signal(false);
-    let scope_host_id = Some(model.with_untracked(|m| m.host_id.clone()));
+    let scope_host_id =
+        Some(model.with_untracked(|m| m.host_id.clone())).filter(|s| !s.trim().is_empty());
     let page_body = view()
         .size_full()
         .relative()

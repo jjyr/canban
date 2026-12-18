@@ -463,7 +463,7 @@ pub(crate) fn mobile_code_block(ui: Ui, language: &str, code: String) -> View {
         .child(
             view()
                 .w_full()
-                .h(px(36.))
+                .min_h(px(44.))
                 .pl_3()
                 .pr_1()
                 .border_b_1()
@@ -1831,10 +1831,8 @@ pub(crate) fn mobile_tab_bar(
             .flex_shrink_0()
             .border_t_1()
             .border_color(BORDER)
+            .bg(SURFACE)
             .child(row);
-        if !is_web {
-            bar = bar.bg(SURFACE);
-        }
         if is_web {
             bar = bar.child(
                 view()
