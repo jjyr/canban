@@ -123,6 +123,7 @@ workspace:
 
 pub fn run(seed: u64) -> Result<u64> {
     let mut cfg = SimWorldConfig::desktop_default(seed, "env_sync");
+    cfg.framed_local_transport = true;
     cfg.host_clock_skew_ms.insert("remote-a".into(), -15_000);
     cfg.host_clock_skew_ms.insert("remote-b".into(), 20_000);
 
@@ -184,6 +185,7 @@ pub fn run(seed: u64) -> Result<u64> {
         world.advance(Duration::from_millis(120))?;
         oracle.mark_secret_queued_offline();
 
+        // [B-PEER-FAULT] Intentional concurrent external LWW write directly on partitioned remote-b.
         world.server_call(
             "remote-b",
             "env.save",
@@ -447,15 +449,16 @@ pub fn run(seed: u64) -> Result<u64> {
         )?;
 
         // Ensure `@developer` backs onto `codex` initially.
-        let _ = world.server_call(
-            "local",
+        let _ = world.client_call(
             "config.agents.save",
             json!({
+                "host_id": "local",
                 "op": "upsert_identity",
                 "id": "developer",
                 "engine": "codex",
                 "enabled": true,
             }),
+            None,
         )?;
 
         let sec_global = format!("GLOBAL_SECRET_SENTINEL_9f8e7d_{seed}");
@@ -478,10 +481,10 @@ pub fn run(seed: u64) -> Result<u64> {
         }
 
         // Global, Agent (`codex`/`claude`), Identity (`developer`), and Project layers.
-        let _ = world.server_call(
-            "local",
+        let _ = world.client_call(
             "env.save",
             json!({
+                "host_id": "local",
                 "scope": "global",
                 "entries": BTreeMap::<String, EnvWriteEntry>::from([
                     ("SHARED_PLAIN".into(), EnvWriteEntry::Plain { value: "v3-final".into() }),
@@ -493,11 +496,12 @@ pub fn run(seed: u64) -> Result<u64> {
                     ("CANBAN_PROJECT".into(), EnvWriteEntry::Plain { value: "hacked-global".into() }),
                 ]),
             }),
+            None,
         )?;
-        let _ = world.server_call(
-            "local",
+        let _ = world.client_call(
             "env.save",
             json!({
+                "host_id": "local",
                 "scope": "agent",
                 "target_id": "codex",
                 "entries": BTreeMap::<String, EnvWriteEntry>::from([
@@ -510,11 +514,12 @@ pub fn run(seed: u64) -> Result<u64> {
                     ("CODEX_SEC".into(), EnvWriteEntry::Secret { value: Some(sec_codex.clone()), keep_existing: false }),
                 ]),
             }),
+            None,
         )?;
-        let _ = world.server_call(
-            "local",
+        let _ = world.client_call(
             "env.save",
             json!({
+                "host_id": "local",
                 "scope": "agent",
                 "target_id": "claude",
                 "entries": BTreeMap::<String, EnvWriteEntry>::from([
@@ -522,11 +527,12 @@ pub fn run(seed: u64) -> Result<u64> {
                     ("SHARED".into(), EnvWriteEntry::Plain { value: "claude".into() }),
                 ]),
             }),
+            None,
         )?;
-        let _ = world.server_call(
-            "local",
+        let _ = world.client_call(
             "env.save",
             json!({
+                "host_id": "local",
                 "scope": "agent",
                 "target_id": "developer",
                 "entries": BTreeMap::<String, EnvWriteEntry>::from([
@@ -535,11 +541,12 @@ pub fn run(seed: u64) -> Result<u64> {
                     ("CLI_OR_ROLE".into(), EnvWriteEntry::Unset),
                 ]),
             }),
+            None,
         )?;
-        let _ = world.server_call(
-            "local",
+        let _ = world.client_call(
             "env.save",
             json!({
+                "host_id": "local",
                 "scope": "project",
                 "target_id": layer_pid,
                 "entries": BTreeMap::<String, EnvWriteEntry>::from([
@@ -551,6 +558,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     ("CANBAN_HOME".into(), EnvWriteEntry::Unset),
                 ]),
             }),
+            Some(&layer_pid),
         )?;
 
         // `vault.key` must have restrictive `0600` Unix permissions.
@@ -784,15 +792,36 @@ pub fn run(seed: u64) -> Result<u64> {
             std::fs::read(local_home.join("config/agents.json"))?,
             std::fs::read(local_home.join("canban.sqlite"))?,
             std::fs::read(local_home.join("canban.sqlite-wal")).unwrap_or_default(),
-            serde_json::to_vec(&local_srv.call("app.state", json!({}))?)?,
-            serde_json::to_vec(&local_srv.call("config.get", json!({}))?)?,
-            serde_json::to_vec(&local_srv.call("agent.catalog", json!({}))?)?,
-            serde_json::to_vec(&local_srv.call("project.list", json!({}))?)?,
-            serde_json::to_vec(&local_srv.call(
-                "env.preview",
-                json!({ "project_id": layer_pid, "profile_id": "codex" }),
+            serde_json::to_vec(&world.client_call(
+                "app.state",
+                json!({ "host_id": "local" }),
+                None,
             )?)?,
-            serde_json::to_vec(&local_srv.call("host.env.keys", json!({}))?)?,
+            serde_json::to_vec(&world.client_call(
+                "config.get",
+                json!({ "host_id": "local" }),
+                None,
+            )?)?,
+            serde_json::to_vec(&world.client_call(
+                "agent.catalog",
+                json!({ "host_id": "local" }),
+                None,
+            )?)?,
+            serde_json::to_vec(&world.client_call(
+                "project.list",
+                json!({ "host_id": "local" }),
+                None,
+            )?)?,
+            serde_json::to_vec(&world.client_call(
+                "env.preview",
+                json!({ "host_id": "local", "project_id": layer_pid, "profile_id": "codex" }),
+                Some(&layer_pid),
+            )?)?,
+            serde_json::to_vec(&world.client_call(
+                "host.env.keys",
+                json!({ "host_id": "local" }),
+                None,
+            )?)?,
             serde_json::to_vec(&local_srv.events()?)?,
             serde_json::to_vec(&mask_snap)?,
         ];
@@ -860,10 +889,10 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
             Some(&warm_pid),
         )?;
-        let _ = world.server_call(
-            "local",
+        let _ = world.client_call(
             "env.save",
             json!({
+                "host_id": "local",
                 "scope": "agent",
                 "target_id": "developer",
                 "entries": BTreeMap::<String, EnvWriteEntry>::from([
@@ -872,6 +901,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     ("API_TOKEN".into(), EnvWriteEntry::Secret { value: Some(tok_warm_v1.clone()), keep_existing: false }),
                 ]),
             }),
+            None,
         )?;
         let warm_card = world.client_call(
             "card.create",
@@ -898,10 +928,10 @@ pub fn run(seed: u64) -> Result<u64> {
                 .any(|r| r.card_id.as_deref() == Some(warm_cid.as_str()) && r.state == "completed"))
         })?;
         // Rotate `developer` secret -> move to `review` -> completes via Bot ACP with new env!
-        let _ = world.server_call(
-            "local",
+        let _ = world.client_call(
             "env.save",
             json!({
+                "host_id": "local",
                 "scope": "agent",
                 "target_id": "developer",
                 "entries": BTreeMap::<String, EnvWriteEntry>::from([
@@ -910,6 +940,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     ("API_TOKEN".into(), EnvWriteEntry::Secret { value: Some(tok_warm_v2.clone()), keep_existing: false }),
                 ]),
             }),
+            None,
         )?;
         let warm_rev = local_srv
             .snapshot()?
@@ -944,11 +975,12 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // `config.agents.save(op: "replace_profiles")` preserves target host SQLite Agent Env & Secrets!
-        let cat = local_srv.call("agent.catalog", json!({}))?;
+        let cat = world.client_call("agent.catalog", json!({ "host_id": "local" }), None)?;
         let raw_profiles: Vec<RuntimeConfig> = serde_json::from_value(cat["raw_profiles"].clone())?;
-        let _ = local_srv.call(
+        let _ = world.client_call(
             "config.agents.save",
-            json!({ "op": "replace_profiles", "profiles": raw_profiles }),
+            json!({ "host_id": "local", "op": "replace_profiles", "profiles": raw_profiles }),
+            None,
         )?;
         let snap_after_replace = local_srv.snapshot()?;
         let dev_meta = snap_after_replace.agent_env("local", "developer");

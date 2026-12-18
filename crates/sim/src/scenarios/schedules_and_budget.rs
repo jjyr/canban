@@ -23,6 +23,7 @@ use std::time::Duration;
 pub fn run(seed: u64) -> Result<u64> {
     let mut cfg = SimWorldConfig::desktop_default(seed, "schedules_and_budget");
     cfg.remote_hosts = vec!["remote-a".into()];
+    cfg.framed_local_transport = true;
     cfg.min_latency_ms = 2;
     cfg.max_latency_ms = 18;
 
@@ -40,14 +41,13 @@ pub fn run(seed: u64) -> Result<u64> {
             None,
         )?;
         let pid = proj["id"].as_str().context("project id")?.to_owned();
-        let raw_pid = unqualified_entity_id(&pid).to_owned();
 
         // 1. Global `schedule.{create,list,toggle,delete}` validation.
         let global_card_err = world
-            .server_call(
-                "remote-a",
+            .client_call(
                 "schedule.create",
                 json!({
+                    "host_id": "remote-a",
                     "scope": "global",
                     "name": "Invalid Global Card",
                     "cron": "0 3 * * *",
@@ -55,6 +55,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     "card_column": "develop",
                     "request_key": format!("sb-gcard-err-{seed}"),
                 }),
+                None,
             )
             .expect_err("Global schedule with mode=card must fail");
         ensure!(
@@ -64,10 +65,10 @@ pub fn run(seed: u64) -> Result<u64> {
             "Unexpected global card schedule error: {global_card_err:#}"
         );
 
-        let g_created = world.server_call(
-            "remote-a",
+        let g_created = world.client_call(
             "schedule.create",
             json!({
+                "host_id": "remote-a",
                 "scope": "global",
                 "name": "Worktree GC",
                 "cron": "0 3 * * *",
@@ -79,41 +80,46 @@ pub fn run(seed: u64) -> Result<u64> {
                 "instruction": "Ask the user when dirty worktrees remain.",
                 "request_key": format!("sb-gcreate-{seed}"),
             }),
+            None,
         )?;
         let g_sched: ScheduleState = serde_json::from_value(g_created["schedule"].clone())?;
         ensure!(
-            g_sched.project_id == GLOBAL_PROJECT_ID
+            unqualified_entity_id(&g_sched.project_id) == GLOBAL_PROJECT_ID
                 && g_sched.starts_with_script
                 && g_sched.enabled,
             "Unexpected global schedule state: {g_sched:?}"
         );
-        let g_list =
-            world.server_call("remote-a", "schedule.list", json!({ "scope": "global" }))?;
+        let g_list = world.client_call(
+            "schedule.list",
+            json!({ "host_id": "remote-a", "scope": "global" }),
+            None,
+        )?;
         ensure!(
             g_list["schedules"].as_array().is_some_and(|a| a.len() == 1),
             "Expected 1 global schedule, got {g_list}"
         );
-        let g_toggled = world.server_call(
-            "remote-a",
+        let g_toggled = world.client_call(
             "schedule.toggle",
             json!({
+                "host_id": "remote-a",
                 "schedule_id": g_sched.id,
                 "enabled": false,
                 "request_key": format!("sb-gtog-{seed}"),
             }),
+            None,
         )?;
         ensure!(g_toggled["enabled"] == json!(false));
 
-        let g_wf_src = world.server_call(
-            "remote-a",
+        let g_wf_src = world.client_call(
             "workflow.sources",
-            json!({ "project_id": GLOBAL_PROJECT_ID }),
+            json!({ "host_id": "remote-a", "project_id": GLOBAL_PROJECT_ID }),
+            None,
         )?;
         let g_col_err = world
-            .server_call(
-                "remote-a",
+            .client_call(
                 "workflow.apply",
                 json!({
+                    "host_id": "remote-a",
                     "project_id": GLOBAL_PROJECT_ID,
                     "revision": g_wf_src["revision"],
                     "sources": [{
@@ -121,6 +127,7 @@ pub fn run(seed: u64) -> Result<u64> {
                         "source": "schema: 12\nid: bad\nname: Bad Global\nscope: global\ncolumns:\n  - id: backlog\n    name: Backlog\non:\n  sched:\n    cron: '0 3 * * *'\n    start_at: done\nsteps:\n  - id: done\n    uses: complete\n",
                     }],
                 }),
+                None,
             )
             .expect_err("Global workflow declaring columns must fail");
         ensure!(
@@ -128,27 +135,29 @@ pub fn run(seed: u64) -> Result<u64> {
             "Unexpected global workflow columns error: {g_col_err:#}"
         );
 
-        let g_del = world.server_call(
-            "remote-a",
+        let g_del = world.client_call(
             "schedule.delete",
-            json!({ "schedule_id": g_sched.id, "request_key": format!("sb-gdel-{seed}") }),
+            json!({ "host_id": "remote-a", "schedule_id": g_sched.id, "request_key": format!("sb-gdel-{seed}") }),
+            None,
         )?;
         ensure!(
             g_del["deleted"] == json!(true)
-                && world
-                    .server_call("remote-a", "schedule.list", json!({ "scope": "global" }))?
-                    ["schedules"]
+                && world.client_call(
+                    "schedule.list",
+                    json!({ "host_id": "remote-a", "scope": "global" }),
+                    None,
+                )?["schedules"]
                     .as_array()
                     .is_some_and(Vec::is_empty),
             "schedule.delete failed to remove global schedule"
         );
 
         // 2. Missed-tick grace window (`SCHEDULE_LATE_GRACE_MS = 120s`) via virtual clock jump!
-        let grace_created = world.server_call(
-            "remote-a",
+        let grace_created = world.client_call(
             "schedule.create",
             json!({
-                "project_id": raw_pid,
+                "host_id": "remote-a",
+                "project_id": pid,
                 "name": "Grace Window Probe",
                 "cron": "*/10 * * * *",
                 "timezone": "UTC",
@@ -158,8 +167,10 @@ pub fn run(seed: u64) -> Result<u64> {
                 "instruction": "Grace window test",
                 "request_key": format!("sb-grace-create-{seed}"),
             }),
+            Some(&pid),
         )?;
         let grace_sched: ScheduleState = serde_json::from_value(grace_created["schedule"].clone())?;
+        let raw_grace_sched_id = unqualified_entity_id(&grace_sched.id).to_owned();
         let due_1 = grace_sched
             .next_run_at
             .context("Grace schedule missing initial next_run_at")?;
@@ -176,7 +187,7 @@ pub fn run(seed: u64) -> Result<u64> {
             Ok(snap
                 .schedule_states
                 .iter()
-                .any(|s| s.id == grace_sched.id && s.run_count == 1))
+                .any(|s| s.id == raw_grace_sched_id && s.run_count == 1))
         })?;
         // Complete run #1 cleanly so schedule is idle before testing stale missed tick.
         let grace_run_1 = world
@@ -185,9 +196,10 @@ pub fn run(seed: u64) -> Result<u64> {
             .snapshot()?
             .scheduled_runs
             .into_iter()
-            .find(|r| r.schedule_id == grace_sched.id)
+            .find(|r| r.schedule_id == raw_grace_sched_id)
             .context("Grace run #1 missing")?
             .id;
+        // [B-WORKER] Server-side scheduled execution worker reporting run completion.
         let _ = world.server_call(
             "remote-a",
             "execution.report",
@@ -208,7 +220,7 @@ pub fn run(seed: u64) -> Result<u64> {
             .snapshot()?
             .schedule_states
             .into_iter()
-            .find(|s| s.id == grace_sched.id)
+            .find(|s| s.id == raw_grace_sched_id)
             .and_then(|s| s.next_run_at)
             .context("Grace schedule missing due_2")?;
         let now_b = world.server("remote-a").unwrap().now_ms();
@@ -223,14 +235,14 @@ pub fn run(seed: u64) -> Result<u64> {
             Ok(snap
                 .schedule_states
                 .iter()
-                .any(|s| s.id == grace_sched.id && s.next_run_at.is_some_and(|t| t > now)))
+                .any(|s| s.id == raw_grace_sched_id && s.next_run_at.is_some_and(|t| t > now)))
         })?;
         {
             let snap = world.server("remote-a").unwrap().snapshot()?;
             let st = snap
                 .schedule_states
                 .iter()
-                .find(|s| s.id == grace_sched.id)
+                .find(|s| s.id == raw_grace_sched_id)
                 .unwrap();
             ensure!(
                 st.run_count == 1,
@@ -239,10 +251,10 @@ pub fn run(seed: u64) -> Result<u64> {
         }
 
         // Disable before bounce, then abruptly crash & bounce `remote-a` to verify ledger durability.
-        let _ = world.server_call(
-            "remote-a",
+        let _ = world.client_call(
             "schedule.toggle",
-            json!({ "schedule_id": grace_sched.id, "enabled": false }),
+            json!({ "host_id": "remote-a", "schedule_id": grace_sched.id, "enabled": false }),
+            Some(&pid),
         )?;
         world.crash_server("remote-a")?;
         world.advance(Duration::from_millis(250))?;
@@ -260,10 +272,10 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         world.hit("schedules_budget.bounce_recovery");
 
-        let _ = world.server_call(
-            "remote-a",
+        let _ = world.client_call(
             "schedule.delete",
-            json!({ "schedule_id": grace_sched.id, "request_key": format!("sb-grace-del-{seed}") }),
+            json!({ "host_id": "remote-a", "schedule_id": grace_sched.id, "request_key": format!("sb-grace-del-{seed}") }),
+            Some(&pid),
         )?;
         world.hit("schedules_budget.crud_and_artifact_read");
 
@@ -290,11 +302,11 @@ pub fn run(seed: u64) -> Result<u64> {
 
             // (a) Active Cardless Agent run blocks archive, then `schedule.delete` cancels the run,
             //     kills its live PTY, retains durable ScheduledRun history, and clears all blockers.
-            let live_created = world.server_call(
-                "remote-a",
+            let live_created = world.client_call(
                 "schedule.create",
                 json!({
-                    "project_id": raw_arch_pid,
+                    "host_id": "remote-a",
+                    "project_id": arch_pid,
                     "name": "Archive Blocker Agent",
                     "cron": "0 4 * * *",
                     "timezone": "UTC",
@@ -304,18 +316,21 @@ pub fn run(seed: u64) -> Result<u64> {
                     "instruction": "Hold terminal open until deleted",
                     "request_key": format!("sb-arch-live-create-{seed}"),
                 }),
+                Some(&arch_pid),
             )?;
             let live_sched: ScheduleState =
                 serde_json::from_value(live_created["schedule"].clone())?;
-            let trig_res = world.server_call(
-                "remote-a",
+            let trig_res = world.client_call(
                 "schedule.trigger",
                 json!({
+                    "host_id": "remote-a",
                     "schedule_id": live_sched.id,
                     "request_key": format!("sb-arch-live-trig-{seed}"),
                 }),
+                Some(&arch_pid),
             )?;
-            let live_run_id = trig_res["id"].as_str().context("live run id")?.to_owned();
+            let live_run_id =
+                unqualified_entity_id(trig_res["id"].as_str().context("live run id")?).to_owned();
             world.wait_until(15_000, |w| {
                 let snap = w.server("remote-a").unwrap().snapshot()?;
                 let run_live = snap.scheduled_runs.iter().any(|r| {
@@ -352,13 +367,14 @@ pub fn run(seed: u64) -> Result<u64> {
                 "Expected active cardless run + live terminal to block archive: {before_blockers:?}"
             );
             let arch_err = world
-                .server_call(
-                    "remote-a",
+                .client_call(
                     "project.archive",
                     json!({
-                        "project_id": raw_arch_pid,
+                        "host_id": "remote-a",
+                        "project_id": arch_pid,
                         "request_key": format!("sb-arch-blocked-{seed}"),
                     }),
+                    Some(&arch_pid),
                 )
                 .expect_err("project.archive must fail while active cardless schedule run is live");
             ensure!(
@@ -372,22 +388,24 @@ pub fn run(seed: u64) -> Result<u64> {
             world.servers["remote-a"]
                 .herdr
                 .inject_next_kill_error("transient kill error");
-            let del_live = world.server_call(
-                "remote-a",
+            let del_live = world.client_call(
                 "schedule.delete",
                 json!({
+                    "host_id": "remote-a",
                     "schedule_id": live_sched.id,
                     "request_key": del_key,
                 }),
+                Some(&arch_pid),
             )?;
             ensure!(del_live["deleted"] == json!(true));
-            let del_replay = world.server_call(
-                "remote-a",
+            let del_replay = world.client_call(
                 "schedule.delete",
                 json!({
+                    "host_id": "remote-a",
                     "schedule_id": live_sched.id,
                     "request_key": del_key,
                 }),
+                Some(&arch_pid),
             )?;
             ensure!(del_replay["deleted"] == json!(true));
             ensure!(
@@ -428,11 +446,11 @@ pub fn run(seed: u64) -> Result<u64> {
             //      a real PTY while SQLite records `run.state="unknown"`, `rt.state="unknown"`,
             //      `rt.terminal=None`. Deleting the schedule MUST locate and kill the orphan PTY
             //      via Herdr inventory rather than silently marking finished and leaking it.
-            let unc_created = world.server_call(
-                "remote-a",
+            let unc_created = world.client_call(
                 "schedule.create",
                 json!({
-                    "project_id": raw_arch_pid,
+                    "host_id": "remote-a",
+                    "project_id": arch_pid,
                     "name": "Uncertain Launch Agent",
                     "cron": "0 4 * * *",
                     "timezone": "UTC",
@@ -442,6 +460,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     "instruction": "Uncertain receipt test",
                     "request_key": format!("sb-arch-unc-create-{seed}"),
                 }),
+                Some(&arch_pid),
             )?;
             let unc_sched: ScheduleState = serde_json::from_value(unc_created["schedule"].clone())?;
             let fp = world.failpoints("remote-a");
@@ -449,15 +468,17 @@ pub fn run(seed: u64) -> Result<u64> {
                 FP_HERDR_AFTER_TERMINAL_RUN_BEFORE_DB,
                 FailpointAction::FailOnce(format!("sb-unc-{seed}")),
             );
-            let unc_trig = world.server_call(
-                "remote-a",
+            let unc_trig = world.client_call(
                 "schedule.trigger",
                 json!({
+                    "host_id": "remote-a",
                     "schedule_id": unc_sched.id,
                     "request_key": format!("sb-arch-unc-trig-{seed}"),
                 }),
+                Some(&arch_pid),
             )?;
-            let unc_run_id = unc_trig["id"].as_str().context("unc run id")?.to_owned();
+            let unc_run_id =
+                unqualified_entity_id(unc_trig["id"].as_str().context("unc run id")?).to_owned();
             world.wait_until(15_000, |w| {
                 let snap = w.server("remote-a").unwrap().snapshot()?;
                 Ok(snap
@@ -481,13 +502,14 @@ pub fn run(seed: u64) -> Result<u64> {
                         })
                 })
                 .context("Expected real orphan Herdr PTY for LaunchReceiptUncertain run")?;
-            let _ = world.server_call(
-                "remote-a",
+            let _ = world.client_call(
                 "schedule.delete",
                 json!({
+                    "host_id": "remote-a",
                     "schedule_id": unc_sched.id,
                     "request_key": format!("sb-arch-unc-del-{seed}"),
                 }),
+                Some(&arch_pid),
             )?;
             ensure!(
                 world.servers["remote-a"]
@@ -512,10 +534,10 @@ pub fn run(seed: u64) -> Result<u64> {
             // (a3) Removing a schedule via `workflow.apply` while a Cardless run is in
             //      `waiting_bot_ask` cancels the run, cancels the PendingAction, AND updates
             //      the ChatMessage ActionCard status from `"open"` to `"cancelled"`.
-            let ask_wf_sources = world.server_call(
-                "remote-a",
+            let ask_wf_sources = world.client_call(
                 "workflow.sources",
-                json!({ "project_id": raw_arch_pid }),
+                json!({ "host_id": "remote-a", "project_id": arch_pid }),
+                Some(&arch_pid),
             )?;
             let base_sources = ask_wf_sources["sources"]
                 .as_array()
@@ -529,25 +551,28 @@ pub fn run(seed: u64) -> Result<u64> {
                     "schema: 14\nid: {ask_wf_id}\nname: Scheduled Ask Delete\nscope: project\non:\n  ask_rule:\n    cron: '0 6 * * *'\n    start_at: ask_step\nsteps:\n  - id: ask_step\n    uses: bot.ask\n    with:\n      title: Confirm deploy?\n      message: Proceed with release?\n      options:\n        - id: approve\n          label: Approve\n        - id: reject\n          label: Reject\n    next: done\n  - id: done\n    uses: complete\n"
                 ),
             }));
-            let applied_ask = world.server_call(
-                "remote-a",
+            let applied_ask = world.client_call(
                 "workflow.apply",
                 json!({
-                    "project_id": raw_arch_pid,
+                    "host_id": "remote-a",
+                    "project_id": arch_pid,
                     "revision": ask_wf_sources["revision"],
                     "sources": with_ask_sources,
                 }),
+                Some(&arch_pid),
             )?;
             let ask_sched_id = format!("schedule:{raw_arch_pid}:{ask_wf_id}:ask_rule");
-            let ask_trig = world.server_call(
-                "remote-a",
+            let ask_trig = world.client_call(
                 "schedule.trigger",
                 json!({
+                    "host_id": "remote-a",
                     "schedule_id": ask_sched_id,
                     "request_key": format!("sb-arch-ask-trig-{seed}"),
                 }),
+                Some(&arch_pid),
             )?;
-            let ask_run_id = ask_trig["id"].as_str().context("ask run id")?.to_owned();
+            let ask_run_id =
+                unqualified_entity_id(ask_trig["id"].as_str().context("ask run id")?).to_owned();
             world.wait_until(15_000, |w| {
                 let snap = w.server("remote-a").unwrap().snapshot()?;
                 let paused = snap
@@ -575,14 +600,15 @@ pub fn run(seed: u64) -> Result<u64> {
                         .is_some_and(|r| r.kind == "scheduled_run" && r.id == ask_run_id)
                 })
                 .context("open pending action missing")?;
-            let _ = world.server_call(
-                "remote-a",
+            let _ = world.client_call(
                 "workflow.apply",
                 json!({
-                    "project_id": raw_arch_pid,
+                    "host_id": "remote-a",
+                    "project_id": arch_pid,
                     "revision": applied_ask["revision"],
                     "sources": base_sources,
                 }),
+                Some(&arch_pid),
             )?;
             let after_ask_del = world.server("remote-a").unwrap().snapshot()?;
             ensure!(
@@ -599,10 +625,10 @@ pub fn run(seed: u64) -> Result<u64> {
                     .any(|pa| pa.id == open_action.id && pa.status == PendingActionStatus::Open),
                 "workflow.apply removing schedule must close open PendingAction"
             );
-            let msgs_res = world.server_call(
-                "remote-a",
+            let msgs_res = world.client_call(
                 "chat.messages.list",
-                json!({ "thread_id": open_action.thread_id, "limit": 50 }),
+                json!({ "host_id": "remote-a", "thread_id": open_action.thread_id, "limit": 50 }),
+                Some(&arch_pid),
             )?;
             let messages: Vec<ChatMessage> = serde_json::from_value(msgs_res["messages"].clone())?;
             let action_card_cancelled = messages.iter().any(|m| {
@@ -610,7 +636,8 @@ pub fn run(seed: u64) -> Result<u64> {
                     matches!(
                         part,
                         ChatContentPart::ActionCard(card)
-                            if card.action_id == open_action.id && card.status == "cancelled"
+                            if unqualified_entity_id(&card.action_id) == open_action.id
+                                && card.status == "cancelled"
                     )
                 })
             });
@@ -621,10 +648,10 @@ pub fn run(seed: u64) -> Result<u64> {
 
             // (b) Card-mode schedule run whose workflow pauses in `waiting_approval` without a live
             //     terminal reconciles to `"blocked"` (not `"running"`) and never blocks archiving.
-            let wf_sources = world.server_call(
-                "remote-a",
+            let wf_sources = world.client_call(
                 "workflow.sources",
-                json!({ "project_id": raw_arch_pid }),
+                json!({ "host_id": "remote-a", "project_id": arch_pid }),
+                Some(&arch_pid),
             )?;
             let mut next_sources = wf_sources["sources"]
                 .as_array()
@@ -637,25 +664,28 @@ pub fn run(seed: u64) -> Result<u64> {
                     "schema: 12\nid: {card_wf_id}\nname: Scheduled Card Gate\nscope: project\non:\n  nightly:\n    cron: '0 5 * * *'\n    start_at: gate\n    card:\n      column: backlog\n      title: 'Scheduled Gate Card'\nsteps:\n  - id: gate\n    uses: approval\n    with:\n      title: Approve\n    next: done\n  - id: done\n    uses: complete\n"
                 ),
             }));
-            let _ = world.server_call(
-                "remote-a",
+            let _ = world.client_call(
                 "workflow.apply",
                 json!({
-                    "project_id": raw_arch_pid,
+                    "host_id": "remote-a",
+                    "project_id": arch_pid,
                     "revision": wf_sources["revision"],
                     "sources": next_sources,
                 }),
+                Some(&arch_pid),
             )?;
             let card_sched_id = format!("schedule:{raw_arch_pid}:{card_wf_id}:nightly");
-            let card_trig = world.server_call(
-                "remote-a",
+            let card_trig = world.client_call(
                 "schedule.trigger",
                 json!({
+                    "host_id": "remote-a",
                     "schedule_id": card_sched_id,
                     "request_key": format!("sb-arch-card-trig-{seed}"),
                 }),
+                Some(&arch_pid),
             )?;
-            let card_run_id = card_trig["id"].as_str().context("card run id")?.to_owned();
+            let card_run_id =
+                unqualified_entity_id(card_trig["id"].as_str().context("card run id")?).to_owned();
             world.wait_until(15_000, |w| {
                 let snap = w.server("remote-a").unwrap().snapshot()?;
                 Ok(snap
@@ -886,13 +916,14 @@ pub fn run(seed: u64) -> Result<u64> {
                 "Expected zero client-merged archive blockers after zombie recovery: {client_recovered_blockers:?}"
             );
 
-            let archived = world.server_call(
-                "remote-a",
+            let archived = world.client_call(
                 "project.archive",
                 json!({
-                    "project_id": raw_arch_pid,
+                    "host_id": "remote-a",
+                    "project_id": arch_pid,
                     "request_key": format!("sb-arch-ok-{seed}"),
                 }),
+                Some(&arch_pid),
             )?;
             ensure!(
                 archived["archived"] == json!(true),

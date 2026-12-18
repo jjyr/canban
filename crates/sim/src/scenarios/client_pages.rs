@@ -54,7 +54,8 @@ use std::{
 
 pub fn run(seed: u64) -> Result<u64> {
     // Phase A: Desktop mode (local + remote-a + remote-b).
-    let desktop_cfg = SimWorldConfig::desktop_default(seed, "client_pages");
+    let mut desktop_cfg = SimWorldConfig::desktop_default(seed, "client_pages");
+    desktop_cfg.framed_local_transport = true;
     let desktop_digest = run_with_world(desktop_cfg, |world| {
         let mut oracle = InvariantOracle::default();
 
@@ -155,11 +156,13 @@ pub fn run(seed: u64) -> Result<u64> {
         //    Both hosts store raw ID `"colliding-raw-card"`; multi-host qualification must keep
         //    them strictly distinct and routable!
         let shared_raw = "colliding-raw-card";
+        // [B-SETUP] Seed colliding explicit raw Card ID directly on remote-a and remote-b.
         let _ = world.server_call(
             "remote-a",
             "card.create",
             json!({ "id": shared_raw, "project_id": raw_pid_a, "title": "Collision on A", "body": "host-a" }),
         )?;
+        // [B-SETUP] Seed colliding explicit raw Card ID directly on remote-b.
         let _ = world.server_call(
             "remote-b",
             "card.create",
@@ -3033,12 +3036,14 @@ steps:
                 let pend_id = old_cardless[1].id.clone();
                 // Wait until consumer deliveries exist for both, ack ONLY `old_id`, leaving
                 // `pend_id`'s consumer delivery `pending`!
+                // [B-ORACLE] Read local journal highwater before cardless pruning.
                 let ev_list = srv.call("event.list", json!({ "after": 0, "limit": 500 }))?;
                 let hw = ev_list["highwater"].as_u64().unwrap();
                 (old_id, pend_id, hw)
             };
             // Wait for consumer deliveries to be created, then ack `ev_old_id` so ONLY `ev_pending_id` stays pending.
             world.wait_until(5_000, |w| {
+                // [B-ORACLE] Poll local delivery ledger inside immutable wait_until closure.
                 let delivs: Vec<EventDelivery> =
                     serde_json::from_value(w.server("local-server").unwrap().call(
                         "subscription.deliveries",
@@ -3095,6 +3100,7 @@ steps:
             })?;
             {
                 let srv = world.server("local-server").unwrap();
+                // [B-ORACLE] Read local journal highwater after cardless pruning.
                 let hw_after =
                     srv.call("event.list", json!({ "after": 0, "limit": 1 }))?["highwater"]
                         .as_u64()
@@ -3143,10 +3149,10 @@ steps:
         {
             // Both unqualified remote IDs (non-colliding) and qualified remote IDs (colliding with
             // local) must be accepted by the local AppServer.
-            let saved_remote_unqualified = world.server_call(
-                "local-server",
+            let saved_remote_unqualified = world.client_call(
                 "utilities.configure",
-                json!({ "last_project": pid_a }),
+                json!({ "host_id": "local", "last_project": pid_a }),
+                None,
             )?;
             ensure!(
                 saved_remote_unqualified["preferences"]["last_project"].as_str()
@@ -3154,17 +3160,18 @@ steps:
                 "local AppServer must accept non-colliding remote last_project IDs: {saved_remote_unqualified}"
             );
             let qualified_remote_pid = canban_types::qualify_host_id("remote-a", &pid_local);
-            let saved_remote_qualified = world.server_call(
-                "local-server",
+            let saved_remote_qualified = world.client_call(
                 "utilities.configure",
-                json!({ "last_project": qualified_remote_pid }),
+                json!({ "host_id": "local", "last_project": qualified_remote_pid }),
+                None,
             )?;
             ensure!(
                 saved_remote_qualified["preferences"]["last_project"].as_str()
                     == Some(qualified_remote_pid.as_str()),
                 "local AppServer must accept qualified remote last_project IDs: {saved_remote_qualified}"
             );
-            let fetched_state = world.server_call("local-server", "utilities.state", json!({}))?;
+            let fetched_state =
+                world.client_call("utilities.state", json!({ "host_id": "local" }), None)?;
             ensure!(
                 fetched_state["preferences"]["last_project"].as_str()
                     == Some(qualified_remote_pid.as_str()),
@@ -3184,10 +3191,10 @@ steps:
                 "host::remote-a::bad\nid",
                 oversized.as_str(),
             ] {
-                let err = world.server_call(
-                    "local-server",
+                let err = world.client_call(
                     "utilities.configure",
-                    json!({ "last_project": invalid }),
+                    json!({ "host_id": "local", "last_project": invalid }),
+                    None,
                 );
                 ensure!(
                     err.is_err(),
@@ -3196,28 +3203,28 @@ steps:
             }
 
             // Local project ID and null clearing remain valid, then restore remote preference.
-            let saved_local = world.server_call(
-                "local-server",
+            let saved_local = world.client_call(
                 "utilities.configure",
-                json!({ "last_project": pid_local }),
+                json!({ "host_id": "local", "last_project": pid_local }),
+                None,
             )?;
             ensure!(
                 saved_local["preferences"]["last_project"].as_str() == Some(pid_local.as_str()),
                 "local last_project must still save: {saved_local}"
             );
-            let cleared = world.server_call(
-                "local-server",
+            let cleared = world.client_call(
                 "utilities.configure",
-                json!({ "last_project": Value::Null }),
+                json!({ "host_id": "local", "last_project": Value::Null }),
+                None,
             )?;
             ensure!(
                 cleared["preferences"]["last_project"].is_null(),
                 "null last_project must clear preference: {cleared}"
             );
-            let re_saved = world.server_call(
-                "local-server",
+            let re_saved = world.client_call(
                 "utilities.configure",
-                json!({ "last_project": pid_a }),
+                json!({ "host_id": "local", "last_project": pid_a }),
+                None,
             )?;
             ensure!(
                 re_saved["preferences"]["last_project"].as_str() == Some(pid_a.as_str()),

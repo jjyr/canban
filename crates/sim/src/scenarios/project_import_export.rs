@@ -132,6 +132,7 @@ fn read_all_db_cards(world: &SimWorld, host_name: &str) -> Result<Vec<Card>> {
 pub fn run(seed: u64) -> Result<u64> {
     let mut cfg = SimWorldConfig::desktop_default(seed, "project_import_export");
     cfg.remote_hosts = vec!["remote-a".into(), "remote-b".into()];
+    cfg.framed_local_transport = true;
     cfg.extra_clients = vec!["ui-client-2".into()];
     cfg.min_latency_ms = 3;
     cfg.max_latency_ms = 20;
@@ -397,6 +398,7 @@ pub fn run(seed: u64) -> Result<u64> {
             .unwrap()
             .number;
         let rep2_body = format!("# Blocked Diagnostic Report\nseed={seed}\nneeds-human-review\n");
+        // [B-WORKER] Server-side agent execution worker callback reporting blocked state.
         world.server_call(
             "local-server",
             "execution.report",
@@ -1642,13 +1644,16 @@ pub fn run(seed: u64) -> Result<u64> {
         world.heal_and_quiesce(15_000)?;
 
         // Assert exact per-host project-env isolation AND global-env convergence across all 3 hosts!
-        for (srv_host, expected_tier) in [
-            ("local-server", "source-local"),
-            ("remote-a", "remote-a-isolated"),
-            ("remote-b", "remote-b-isolated"),
+        for (srv_host, client_host, expected_tier) in [
+            ("local-server", "local", "source-local"),
+            ("remote-a", "remote-a", "remote-a-isolated"),
+            ("remote-b", "remote-b", "remote-b-isolated"),
         ] {
-            let preview =
-                world.server_call(srv_host, "env.preview", json!({ "project_id": pid_local }))?;
+            let preview = world.client_call(
+                "env.preview",
+                json!({ "host_id": client_host, "project_id": pid_local }),
+                None,
+            )?;
             let tier_val = preview["rows"]
                 .as_array()
                 .and_then(|rows| rows.iter().find(|r| r["key"].as_str() == Some("PROJ_TIER")))
@@ -1765,8 +1770,11 @@ pub fn run(seed: u64) -> Result<u64> {
                 "Unexpected blocker error on remote-b project.archive: {blocked_arch:#}"
             );
             for tid in &live_rb_tids {
-                let _ =
-                    world.server_call("remote-b", "terminal.close", json!({ "terminal_id": tid }));
+                let _ = world.client_call(
+                    "terminal.close",
+                    json!({ "host_id": "remote-b", "terminal_id": tid }),
+                    Some(&pid_b),
+                );
             }
             world.wait_until(10_000, |w| {
                 let s = w.server("remote-b").unwrap().snapshot()?;
@@ -1949,10 +1957,10 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
             "GitHub tombstone #12 was lost across remote-b project.archive -> project.restore!"
         );
-        let restored_env_b = world.server_call(
-            "remote-b",
+        let restored_env_b = world.client_call(
             "env.preview",
-            json!({ "project_id": pid_local }),
+            json!({ "host_id": "remote-b", "project_id": pid_local }),
+            Some(&pid_b),
         )?;
         let restored_tier_b = restored_env_b["rows"]
             .as_array()
@@ -2443,15 +2451,15 @@ steps:
             json!({ "card_id": cid_del, "body": "Notes on delete target" }),
             Some(&pid_del),
         )?;
-        let _ = world.server_call(
-            "remote-a",
+        let _ = world.client_call(
             "draft.save",
-            json!({ "id": format!("new-card:{raw_pid_del}"), "revision": 0, "data": { "title": "Unsaved" } }),
+            json!({ "host_id": "remote-a", "id": format!("new-card:{raw_pid_del}"), "revision": 0, "data": { "title": "Unsaved" } }),
+            Some(&pid_del),
         )?;
-        let _ = world.server_call(
-            "remote-a",
+        let _ = world.client_call(
             "utilities.configure",
             json!({
+                "host_id": "remote-a",
                 "last_project": raw_pid_del,
                 "board_filter": {
                     "account": "local",
@@ -2459,6 +2467,7 @@ steps:
                     "value": { "tags": ["alpha"] },
                 },
             }),
+            Some(&pid_del),
         )?;
         let del_meta_dir = world.servers["remote-a"]
             .home
@@ -2468,22 +2477,24 @@ steps:
         std::fs::write(del_meta_dir.join("context.txt"), "canban metadata")?;
         // Manual shell in the project must NOT block project.delete (and must survive deletion
         // intact), whereas a managed project session (`configuration:*`) MUST block until closed.
-        let del_manual_shell = world.server_call(
-            "remote-a",
+        let del_manual_shell = world.client_call(
             "terminal.create",
-            json!({ "project_id": raw_pid_del, "name": "Independent Manual Shell" }),
+            json!({ "host_id": "remote-a", "project_id": pid_del, "name": "Independent Manual Shell" }),
+            Some(&pid_del),
         )?;
         let del_manual_tid = del_manual_shell["id"].as_str().unwrap().to_owned();
-        let del_cfg_res = world.server_call(
-            "remote-a",
+        let raw_del_manual_tid = unqualified_entity_id(&del_manual_tid).to_owned();
+        let del_cfg_res = world.client_call(
             "configuration.open",
-            json!({ "project_id": raw_pid_del }),
+            json!({ "host_id": "remote-a", "project_id": pid_del }),
+            Some(&pid_del),
         )?;
         let del_cfg_tid = del_cfg_res["terminal_id"].as_str().unwrap().to_owned();
+        let raw_del_cfg_tid = unqualified_entity_id(&del_cfg_tid).to_owned();
         world.wait_until(10_000, |w| {
             let s = w.server("remote-a").unwrap().snapshot()?;
             Ok(s.terminals.iter().any(|t| {
-                t.id == del_cfg_tid
+                t.id == raw_del_cfg_tid
                     && t.runtime
                         .as_ref()
                         .is_some_and(|r| r.state == "running" && r.terminal.is_some())
@@ -2492,10 +2503,10 @@ steps:
 
         ensure!(
             world
-                .server_call(
-                    "remote-a",
+                .client_call(
                     "project.delete",
-                    json!({ "project_id": raw_pid_del, "execution": { "card_id": unqualified_entity_id(&cid_del) } }),
+                    json!({ "host_id": "remote-a", "project_id": pid_del, "execution": { "card_id": unqualified_entity_id(&cid_del) } }),
+                    Some(&pid_del),
                 )
                 .is_err(),
             "Agent execution must not delete a Project"
@@ -2511,10 +2522,10 @@ steps:
             live_del_err.to_string().contains("1 live terminal"),
             "Unexpected live terminal blocker error: {live_del_err:#}"
         );
-        let _ = world.server_call(
-            "remote-a",
+        let _ = world.client_call(
             "terminal.close",
-            json!({ "terminal_id": del_cfg_tid }),
+            json!({ "host_id": "remote-a", "terminal_id": del_cfg_tid }),
+            Some(&pid_del),
         )?;
         let del_receipt = world.client_call(
             "project.delete",
@@ -2538,30 +2549,33 @@ steps:
                 .snapshot()?
                 .terminals
                 .iter()
-                .any(|t| t.id == del_manual_tid
+                .any(|t| t.id == raw_del_manual_tid
                     && t.runtime.as_ref().is_some_and(|r| r.state == "running")),
             "independent manual shell must survive project.delete untouched"
         );
-        let _ = world.server_call(
-            "remote-a",
+        let _ = world.client_call(
             "terminal.close",
-            json!({ "terminal_id": del_manual_tid }),
+            json!({ "host_id": "remote-a", "terminal_id": del_manual_tid }),
+            None,
         )?;
         {
-            let snap = world.server("remote-a").unwrap().snapshot()?;
-            ensure!(
-                !snap.projects.iter().any(|p| p.id == raw_pid_del)
-                    && snap.projects.iter().any(|p| p.id == pid_local)
-                    && !snap.cards.iter().any(|c| c.project_id == raw_pid_del)
-                    && !snap
-                        .workflow_sources
-                        .iter()
-                        .any(|w| w.project_id == raw_pid_del),
-                "project.delete left orphan records or harmed sibling project"
-            );
-            let util = world.server_call("remote-a", "utilities.state", json!({}))?;
+            {
+                let snap = world.server("remote-a").unwrap().snapshot()?;
+                ensure!(
+                    !snap.projects.iter().any(|p| p.id == raw_pid_del)
+                        && snap.projects.iter().any(|p| p.id == pid_local)
+                        && !snap.cards.iter().any(|c| c.project_id == raw_pid_del)
+                        && !snap
+                            .workflow_sources
+                            .iter()
+                            .any(|w| w.project_id == raw_pid_del),
+                    "project.delete left orphan records or harmed sibling project"
+                );
+            }
+            let util =
+                world.client_call("utilities.state", json!({ "host_id": "remote-a" }), None)?;
             ensure!(util["preferences"]["last_project"].is_null());
-            let drafts = world.server_call("remote-a", "draft.list", json!({}))?;
+            let drafts = world.client_call("draft.list", json!({ "host_id": "remote-a" }), None)?;
             ensure!(
                 drafts.as_array().is_some_and(|a| !a
                     .iter()
@@ -2594,10 +2608,10 @@ steps:
             .join(format!("{raw_pid_arch_del}.canban.tar.zst"));
         ensure!(arch_del_bundle.is_file());
         let arch_del_agent_err = world
-            .server_call(
-                "remote-b",
+            .client_call(
                 "project.archived.delete",
-                json!({ "project_id": raw_pid_arch_del, "execution": { "agent": true } }),
+                json!({ "host_id": "remote-b", "project_id": raw_pid_arch_del, "execution": { "agent": true } }),
+                None,
             )
             .expect_err("Agent must not delete archived project bundle");
         ensure!(
@@ -2659,78 +2673,99 @@ steps:
             }),
             Some(&pid_cp1),
         )?;
-        let copy_p2: Project = serde_json::from_value(world.server_call(
-            "remote-b",
+        let copy_p2: Project = serde_json::from_value(world.client_call(
             "project.create",
             json!({
+                "host_id": "remote-b",
                 "name": "Copied Project",
                 "directory": world.project_dir(&format!("wf-copy-p2-{seed}"))?,
                 "workflow_source_project_id": raw_cp1,
             }),
+            None,
         )?)?;
+        let raw_copy_p2_id = unqualified_entity_id(&copy_p2.id).to_owned();
         ensure!(
             copy_p2.workflow.stages.len() == 4 && copy_p2.workflow.workspace.remote == "upstream"
         );
-        let copy_p3: Project = serde_json::from_value(world.server_call(
-            "remote-b",
+        let copy_p3: Project = serde_json::from_value(world.client_call(
             "project.create",
             json!({
+                "host_id": "remote-b",
                 "name": "Chained Copy",
                 "directory": world.project_dir(&format!("wf-copy-p3-{seed}"))?,
                 "workflow_mode": "project",
-                "workflow_source_project_id": copy_p2.id,
+                "workflow_source_project_id": raw_copy_p2_id,
             }),
+            None,
         )?)?;
-        let cp3_sources = world.server_call(
-            "remote-b",
+        let raw_copy_p3_id = unqualified_entity_id(&copy_p3.id).to_owned();
+        let cp3_sources = world.client_call(
             "workflow.sources",
-            json!({ "project_id": copy_p3.id }),
+            json!({ "host_id": "remote-b", "project_id": copy_p3.id }),
+            Some(&copy_p3.id),
         )?;
         ensure!(
-            cp3_sources["sources"][1]["active"]["workflow_id"] == format!("helper:{}", copy_p3.id),
+            cp3_sources["sources"][1]["active"]["workflow_id"]
+                .as_str()
+                .map(unqualified_entity_id)
+                == Some(format!("helper:{raw_copy_p3_id}").as_str()),
             "Chained copy must not accumulate :pid:pid suffixes: {cp3_sources}"
         );
         ensure!(
             world
-                .server_call(
-                    "remote-b",
+                .client_call(
                     "workflow.default.set",
-                    json!({ "project_id": raw_cp1, "execution": { "token": "agent" } }),
+                    json!({ "host_id": "remote-b", "project_id": raw_cp1, "execution": { "token": "agent" } }),
+                    None,
                 )
                 .is_err(),
             "Agent execution must not overwrite global default workflow"
         );
-        let saved_tpl: WorkflowTemplate = serde_json::from_value(world.server_call(
-            "remote-b",
+        let saved_tpl: WorkflowTemplate = serde_json::from_value(world.client_call(
             "workflow.default.set",
-            json!({ "project_id": raw_cp1 }),
+            json!({ "host_id": "remote-b", "project_id": raw_cp1 }),
+            None,
         )?)?;
-        ensure!(saved_tpl.id == DEFAULT_WORKFLOW_TEMPLATE_ID && saved_tpl.sources.len() == 2);
-        let copy_p4: Project = serde_json::from_value(world.server_call(
-            "remote-b",
+        ensure!(
+            unqualified_entity_id(&saved_tpl.id) == DEFAULT_WORKFLOW_TEMPLATE_ID
+                && saved_tpl.sources.len() == 2
+        );
+        let copy_p4: Project = serde_json::from_value(world.client_call(
             "project.create",
             json!({
+                "host_id": "remote-b",
                 "name": "Uses Global Default",
                 "directory": world.project_dir(&format!("wf-copy-p4-{seed}"))?,
             }),
+            None,
         )?)?;
         ensure!(
             copy_p4.workflow.stages.len() == 4 && copy_p4.workflow.workspace.remote == "upstream"
         );
-        let copy_p5: Project = serde_json::from_value(world.server_call(
-            "remote-b",
+        let copy_p5: Project = serde_json::from_value(world.client_call(
             "project.create",
             json!({
+                "host_id": "remote-b",
                 "name": "Uses Builtin Explicitly",
                 "directory": world.project_dir(&format!("wf-copy-p5-{seed}"))?,
                 "workflow_mode": "builtin",
             }),
+            None,
         )?)?;
+        let raw_copy_p5_id = unqualified_entity_id(&copy_p5.id).to_owned();
         ensure!(copy_p5.workflow.stages.len() == 3);
-        let wf_reset = world.server_call("remote-b", "workflow.default.reset", json!({}))?;
+        let wf_reset = world.client_call(
+            "workflow.default.reset",
+            json!({ "host_id": "remote-b" }),
+            None,
+        )?;
         ensure!(
             wf_reset["reset"] == true
-                && world.server_call("remote-b", "workflow.default.get", json!({}))?["template"]
+                && world.client_call(
+                    "workflow.default.get",
+                    json!({ "host_id": "remote-b" }),
+                    None,
+                )?["template"]
                     .is_null()
         );
 
@@ -2746,9 +2781,9 @@ steps:
             &rb_agents_path,
             serde_json::to_vec_pretty(&canban_types::Config::default())?,
         )?;
-        let _ = world.server_call("remote-b", "config.reload", json!({}))?;
+        let _ = world.client_call("config.reload", json!({ "host_id": "remote-b" }), None)?;
 
-        let catalog = world.server_call("remote-b", "agent.catalog", json!({}))?;
+        let catalog = world.client_call("agent.catalog", json!({ "host_id": "remote-b" }), None)?;
         let agents_arr = catalog["agents"].as_array().context("catalog agents")?;
         ensure!(
             agents_arr.len() >= 24
@@ -2761,14 +2796,15 @@ steps:
             "agent.catalog unexpected: len={}",
             agents_arr.len()
         );
-        let setup_res = world.server_call(
-            "remote-b",
+        let setup_res = world.client_call(
             "agent.setup",
             json!({
+                "host_id": "remote-b",
                 "enabled_agents": ["codex", "agy"],
                 "default_engine": "agy",
                 "default_agent": "developer",
             }),
+            None,
         )?;
         ensure!(
             setup_res["onboarded"] == true && setup_res["default_agent"] == "developer",
@@ -2776,24 +2812,25 @@ steps:
         );
         ensure!(
             world
-                .server_call(
-                    "remote-b",
+                .client_call(
                     "config.agents.save",
-                    json!({ "op": "delete_profile", "id": "merger" }),
+                    json!({ "host_id": "remote-b", "op": "delete_profile", "id": "merger" }),
+                    None,
                 )
                 .is_err(),
             "Built-in @merger cannot be deleted"
         );
-        let ob_card = world.server_call(
-            "remote-b",
+        let ob_card = world.client_call(
             "card.create",
-            json!({ "view": "full", "project_id": copy_p5.id, "title": "Onboarding Gating" }),
+            json!({ "host_id": "remote-b", "view": "full", "project_id": copy_p5.id, "title": "Onboarding Gating" }),
+            Some(&copy_p5.id),
         )?;
         let ob_cid = ob_card["id"].as_str().unwrap().to_owned();
-        let _ = world.server_call(
-            "remote-b",
+        let raw_ob_cid = unqualified_entity_id(&ob_cid).to_owned();
+        let _ = world.client_call(
             "comment.add",
-            json!({ "card_id": ob_cid, "body": "Hey @claude should not trigger while disabled" }),
+            json!({ "host_id": "remote-b", "card_id": ob_cid, "body": "Hey @claude should not trigger while disabled" }),
+            Some(&copy_p5.id),
         )?;
         ensure!(
             !world
@@ -2802,38 +2839,39 @@ steps:
                 .snapshot()?
                 .questions
                 .iter()
-                .any(|q| q.card_id == ob_cid && q.profile_id == "claude"),
+                .any(|q| q.card_id == raw_ob_cid && q.profile_id == "claude"),
             "Disabled @claude must not queue from prose"
         );
         let explicit_disabled_err = world
-            .server_call(
-                "remote-b",
+            .client_call(
                 "comment.add",
-                json!({ "card_id": ob_cid, "body": "Explicit @claude", "mentions": ["claude"] }),
+                json!({ "host_id": "remote-b", "card_id": ob_cid, "body": "Explicit @claude", "mentions": ["claude"] }),
+                Some(&copy_p5.id),
             )
             .expect_err("Explicit disabled @claude mention must fail");
         ensure!(explicit_disabled_err.to_string().contains("disabled"));
 
         // Custom identity `@qa` survives re-running `agent.setup`.
-        let _ = world.server_call(
-            "remote-b",
+        let _ = world.client_call(
             "config.agents.save",
             json!({
+                "host_id": "remote-b",
                 "op": "upsert_identity",
                 "id": "qa",
                 "engine": "codex",
                 "role_instruction": "Run edge-case QA checks thoroughly.",
             }),
+            None,
         )?;
-        let _ = world.server_call(
-            "remote-b",
+        let _ = world.client_call(
             "config.agents.save",
-            json!({ "op": "set_default", "default_agent": "codex" }),
+            json!({ "host_id": "remote-b", "op": "set_default", "default_agent": "codex" }),
+            None,
         )?;
-        let _ = world.server_call(
-            "remote-b",
+        let _ = world.client_call(
             "agent.setup",
-            json!({ "enabled_agents": ["codex", "agy"], "default_engine": "agy" }),
+            json!({ "host_id": "remote-b", "enabled_agents": ["codex", "agy"], "default_engine": "agy" }),
+            None,
         )?;
         {
             let cfg = world.server("remote-b").unwrap().config();
@@ -2846,75 +2884,80 @@ steps:
             ensure!(qa.is_identity() && qa.enabled && qa.command()[0] == "codex");
         }
         // Workflow with explicit `profile: null` routes to `default_agent` (`@developer -> agy`)!
-        let null_prof_proj: Project = serde_json::from_value(world.server_call(
-            "remote-b",
+        let null_prof_proj: Project = serde_json::from_value(world.client_call(
             "project.create",
             json!({
+                "host_id": "remote-b",
                 "name": "NullProfileWorkflow",
                 "directory": world.project_dir(&format!("null-prof-{seed}"))?,
                 "workspace": { "create_worktree": false, "sync_base": false },
                 "workflow_yaml": "schema: 12\nid: delivery:null-prof\nname: Development\ncolumns:\n  - id: backlog\n    name: Backlog\n  - id: develop\n    name: Develop\n  - id: review\n    name: Review\non:\n  develop:\n    event: card.column_entered\n    start_at: custom_step_name\n    match:\n      column: develop\nsteps:\n  - id: custom_step_name\n    uses: agent\n    with:\n      instruction: Run default agent.\n      profile: null\n    next: __end\n  - id: __end\n    uses: complete\nworkspace:\n  create_worktree: false\n  sync_base: false\n",
             }),
+            None,
         )?)?;
-        let null_prof_card = world.server_call(
-            "remote-b",
+        let null_prof_card = world.client_call(
             "card.create",
-            json!({ "view": "full", "project_id": null_prof_proj.id, "title": "Drag to Develop" }),
+            json!({ "host_id": "remote-b", "view": "full", "project_id": null_prof_proj.id, "title": "Drag to Develop" }),
+            Some(&null_prof_proj.id),
         )?;
         let null_prof_cid = null_prof_card["id"].as_str().unwrap().to_owned();
-        let _ = world.server_call(
-            "remote-b",
+        let raw_null_prof_cid = unqualified_entity_id(&null_prof_cid).to_owned();
+        let _ = world.client_call(
             "card.move",
-            json!({ "view": "full", "card_id": null_prof_cid, "revision": null_prof_card["revision"], "stage": "develop" }),
+            json!({ "host_id": "remote-b", "view": "full", "card_id": null_prof_cid, "revision": null_prof_card["revision"], "stage": "develop" }),
+            Some(&null_prof_proj.id),
         )?;
         world.wait_until(10_000, |w| {
             let snap = w.server("remote-b").unwrap().snapshot()?;
             Ok(snap.workflow_runs.iter().any(|r| {
-                r.card_id.as_deref() == Some(null_prof_cid.as_str()) && r.state == "completed"
+                r.card_id.as_deref() == Some(raw_null_prof_cid.as_str()) && r.state == "completed"
             }))
         })?;
 
         // `project.agents` rejects direct CLI agent & codex orchestrator, applies identity overrides!
         ensure!(
             world
-                .server_call(
-                    "remote-b",
+                .client_call(
                     "project.agents",
                     json!({
+                        "host_id": "remote-b",
                         "project_id": copy_p5.id,
                         "agent_overrides": { "codex": { "model": "gpt-6.1-sol" } },
                     }),
+                    Some(&copy_p5.id),
                 )
                 .is_err()
                 && world
-                    .server_call(
-                        "remote-b",
+                    .client_call(
                         "project.agents",
                         json!({
+                            "host_id": "remote-b",
                             "project_id": copy_p5.id,
                             "agent_overrides": { "developer": { "agent": "codex", "model": "orchestrator" } },
                         }),
+                        Some(&copy_p5.id),
                     )
                     .is_err(),
             "Direct CLI agent and codex orchestrator must be rejected in project.agents"
         );
-        let _ = world.server_call(
-            "remote-b",
+        let _ = world.client_call(
             "project.agents",
             json!({
+                "host_id": "remote-b",
                 "project_id": copy_p5.id,
                 "agent_overrides": {
                     "developer": { "agent": "codex", "model": "gpt-5.4", "effort": "high" },
                     "reviewer": { "model": "gemini-4-carbon-low", "effort": "low" },
                 },
             }),
+            Some(&copy_p5.id),
         )?;
         {
             let snap = world.server("remote-b").unwrap().snapshot()?;
             let proj = snap
                 .projects
                 .iter()
-                .find(|p| p.id == copy_p5.id)
+                .find(|p| p.id == raw_copy_p5_id)
                 .context("copy_p5 missing after project.agents")?;
             ensure!(
                 proj.agent_overrides.contains_key("developer")
@@ -2925,10 +2968,10 @@ steps:
         }
 
         // `set_profile_options`: model/effort inheritance, orchestrator mode, custom argv + reset!
-        let _ = world.server_call(
-            "remote-b",
+        let _ = world.client_call(
             "config.agents.save",
             json!({
+                "host_id": "remote-b",
                 "op": "set_profile_options",
                 "id": "agy",
                 "model": "orchestrator",
@@ -2939,43 +2982,48 @@ steps:
                     "worker_effort": "medium",
                 },
             }),
+            None,
         )?;
         ensure!(
             world
-                .server_call(
-                    "remote-b",
+                .client_call(
                     "config.agents.save",
-                    json!({ "op": "set_profile_options", "id": "codex", "model": "orchestrator" }),
+                    json!({ "host_id": "remote-b", "op": "set_profile_options", "id": "codex", "model": "orchestrator" }),
+                    None,
                 )
                 .is_err()
                 && world
-                    .server_call(
-                        "remote-b",
+                    .client_call(
                         "config.agents.save",
-                        json!({ "op": "set_profile_options", "id": "agy", "argv": [""] }),
+                        json!({ "host_id": "remote-b", "op": "set_profile_options", "id": "agy", "argv": [""] }),
+                        None,
                     )
                     .is_err(),
             "Invalid orchestrator or empty argv[0] must fail"
         );
-        let _ = world.server_call(
-            "remote-b",
+        let _ = world.client_call(
             "config.agents.save",
             json!({
+                "host_id": "remote-b",
                 "op": "set_profile_options",
                 "id": "agy",
                 "argv": ["/bin/agy-modified", "--custom-flag", "{cwd}", "-i", "{prompt}"],
             }),
+            None,
         )?;
         {
-            let cfg = world.server("remote-b").unwrap().config();
-            let rev = cfg.runtimes.iter().find(|p| p.id == "reviewer").unwrap();
-            ensure!(
-                rev.command()[0] == "/bin/agy-modified"
-                    && rev.resume_command()[0] == "/bin/agy-modified"
-                    && rev.model.as_deref() == Some("orchestrator"),
-                "agy options & custom argv must propagate to reviewer identity"
-            );
-            let cat_after_agy = world.server_call("remote-b", "agent.catalog", json!({}))?;
+            {
+                let cfg = world.server("remote-b").unwrap().config();
+                let rev = cfg.runtimes.iter().find(|p| p.id == "reviewer").unwrap();
+                ensure!(
+                    rev.command()[0] == "/bin/agy-modified"
+                        && rev.resume_command()[0] == "/bin/agy-modified"
+                        && rev.model.as_deref() == Some("orchestrator"),
+                    "agy options & custom argv must propagate to reviewer identity"
+                );
+            }
+            let cat_after_agy =
+                world.client_call("agent.catalog", json!({ "host_id": "remote-b" }), None)?;
             let raw_rev = cat_after_agy["raw_profiles"]
                 .as_array()
                 .unwrap()
@@ -2987,10 +3035,10 @@ steps:
                 "Inherited engine model must not persist as explicit identity override: {raw_rev}"
             );
         }
-        let _ = world.server_call(
-            "remote-b",
+        let _ = world.client_call(
             "config.agents.save",
-            json!({ "op": "set_profile_options", "id": "agy", "argv": Value::Null }),
+            json!({ "host_id": "remote-b", "op": "set_profile_options", "id": "agy", "argv": Value::Null }),
+            None,
         )?;
         ensure!(
             world
@@ -3007,8 +3055,8 @@ steps:
 
         // Restore `remote-b` original agents.json, close queued onboarding test terminals, & bring Herdr back online cleanly!
         std::fs::write(&rb_agents_path, &rb_agents_backup)?;
-        let _ = world.server_call("remote-b", "config.reload", json!({}))?;
-        for tid in world
+        let _ = world.client_call("config.reload", json!({ "host_id": "remote-b" }), None)?;
+        let rb_cleanup_tids: Vec<String> = world
             .server("remote-b")
             .unwrap()
             .snapshot()?
@@ -3016,12 +3064,17 @@ steps:
             .into_iter()
             .filter(|t| {
                 t.agent.as_ref().is_some_and(|a| {
-                    (a.card_id == ob_cid || a.card_id == null_prof_cid) && !a.finished()
+                    (a.card_id == raw_ob_cid || a.card_id == raw_null_prof_cid) && !a.finished()
                 })
             })
             .map(|t| t.id)
-        {
-            let _ = world.server_call("remote-b", "terminal.close", json!({ "terminal_id": tid }));
+            .collect();
+        for tid in rb_cleanup_tids {
+            let _ = world.client_call(
+                "terminal.close",
+                json!({ "host_id": "remote-b", "terminal_id": tid }),
+                None,
+            );
         }
         herdr_b.set_offline(false);
         world.advance(Duration::from_millis(500))?;

@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use canban_acp::{
     ACP_PROTOCOL_VERSION, AcpAgentCapabilities, AcpBackendKind, AcpExecutionMode, AcpLaunchConfig,
     AcpModeOption, AcpModelOption, AcpStdioClient, AgentTransport, BoxFuture, JSONRPC_VERSION,
@@ -34,6 +34,7 @@ use canban_bots::{
     OrchestratorConfig, PermissionMode, PermissionPreset,
 };
 use canban_mcp::{JsonRpcId, JsonRpcRequest, JsonRpcResponse, McpSourceTrust};
+use canban_types::unqualified_entity_id;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -72,11 +73,20 @@ fn parse_tool_json(resp: &JsonRpcResponse) -> Result<Value> {
     Ok(serde_json::from_str(text)?)
 }
 
-fn list_thread_messages(world: &SimWorld, thread_id: &str) -> Result<Vec<ChatMessage>> {
-    let srv = world.server("local-server").context("local-server down")?;
-    let res = srv.call(
+const TARGET_HOST: &str = "remote-a";
+
+fn with_target_host(mut params: Value) -> Value {
+    if let Some(obj) = params.as_object_mut() {
+        obj.insert("host_id".to_owned(), json!(TARGET_HOST));
+    }
+    params
+}
+
+fn list_thread_messages(world: &mut SimWorld, thread_id: &str) -> Result<Vec<ChatMessage>> {
+    let res = world.client_call(
         "chat.messages.list",
-        json!({ "thread_id": thread_id, "limit": 200 }),
+        json!({ "host_id": TARGET_HOST, "thread_id": thread_id, "limit": 200 }),
+        None,
     )?;
     let msgs: Vec<ChatMessage> = serde_json::from_value(res["messages"].clone())?;
     Ok(msgs)
@@ -87,21 +97,50 @@ fn wait_for_completed_assistant_count(
     thread_id: &str,
     expected_completed: usize,
 ) -> Result<()> {
-    let tid = thread_id.to_owned();
-    world.wait_until(10_000, move |w| {
-        let msgs = list_thread_messages(w, &tid)?;
+    let start_ms = world.elapsed_ms();
+    loop {
+        let msgs = list_thread_messages(world, thread_id)?;
         let count = msgs
             .iter()
             .filter(|m| {
                 m.sender_kind == ChatSenderKind::Bot && m.status == ChatMessageStatus::Completed
             })
             .count();
-        Ok(count >= expected_completed)
-    })
+        if count >= expected_completed {
+            return Ok(());
+        }
+        if world.elapsed_ms().saturating_sub(start_ms) >= 10_000 {
+            bail!(
+                "timed out waiting for {expected_completed} completed assistant messages on {thread_id} (got {count})"
+            );
+        }
+        world.advance(Duration::from_millis(50))?;
+    }
+}
+
+fn wait_for_completed_message_id(
+    world: &mut SimWorld,
+    thread_id: &str,
+    msg_id: &str,
+) -> Result<()> {
+    let raw_target = unqualified_entity_id(msg_id);
+    let start_ms = world.elapsed_ms();
+    loop {
+        let msgs = list_thread_messages(world, thread_id)?;
+        if msgs.iter().any(|m| {
+            unqualified_entity_id(&m.id) == raw_target && m.status == ChatMessageStatus::Completed
+        }) {
+            return Ok(());
+        }
+        if world.elapsed_ms().saturating_sub(start_ms) >= 10_000 {
+            bail!("timed out waiting for completed message {msg_id} on {thread_id}");
+        }
+        world.advance(Duration::from_millis(50))?;
+    }
 }
 
 fn vault_keys_for_account(world: &SimWorld, account_id: &str) -> Result<Vec<String>> {
-    let home = &world.servers["local-server"].home;
+    let home = &world.servers[TARGET_HOST].home;
     let conn = rusqlite::Connection::open(home.join("canban.sqlite"))?;
     let mut stmt = conn.prepare(
         "SELECT key FROM vault_entries \
@@ -608,16 +647,18 @@ impl AgentTransport for AgyEffortVariantsTransport {
 }
 
 pub fn run(seed: u64) -> Result<u64> {
-    let cfg = SimWorldConfig::desktop_default(seed, "channel_multiplatform_and_acp_mode");
+    let mut cfg = SimWorldConfig::desktop_default(seed, "channel_multiplatform_and_acp_mode");
+    cfg.remote_hosts = vec![TARGET_HOST.into()];
+    cfg.framed_local_transport = true;
     run_with_world(cfg, |world| {
         let mut oracle = InvariantOracle::default();
 
         let channel = world
-            .channel_transport("local-server")
-            .context("local-server SimChannelTransport missing")?;
+            .channel_transport(TARGET_HOST)
+            .context("remote-a SimChannelTransport missing")?;
         let acp = world
-            .acp("local-server")
-            .context("local-server SimAcpTransport missing")?;
+            .acp(TARGET_HOST)
+            .context("remote-a SimAcpTransport missing")?;
 
         // =========================================================================
         // Part 1: Pure Platform Parsers & Feishu Proto3 Codec
@@ -631,52 +672,56 @@ pub fn run(seed: u64) -> Result<u64> {
         // Negative credential validation checks
         ensure!(
             world
-                .server_call(
-                    "local-server",
+                .client_call(
                     "channel.account.verify",
-                    json!({ "platform": "slack", "token": "xoxb-missing-app-token" }),
+                    json!({ "host_id": TARGET_HOST, "platform": "slack", "token": "xoxb-missing-app-token" }),
+                    None,
                 )
                 .is_err(),
             "Slack verify without app_token must be rejected"
         );
         ensure!(
             world
-                .server_call(
-                    "local-server",
+                .client_call(
                     "channel.account.verify",
-                    json!({ "platform": "feishu", "app_id": "cli_missing_secret" }),
+                    json!({ "host_id": TARGET_HOST, "platform": "feishu", "app_id": "cli_missing_secret" }),
+                    None,
                 )
                 .is_err(),
             "Feishu verify without app_secret must be rejected"
         );
         ensure!(
             world
-                .server_call(
-                    "local-server",
+                .client_call(
                     "channel.account.create",
                     json!({
+                        "host_id": TARGET_HOST,
                         "platform": "discord",
                         "name": "Missing Token Discord",
                         "default_bot_id": MAIN_BOT_ID,
                     }),
+                    None,
                 )
                 .is_err(),
             "Discord create without bot_token must be rejected"
         );
 
-        let multi_bot_res = world.server_call(
-            "local-server",
+        let multi_bot_res = world.client_call(
             "bot.create",
             json!({
+                "host_id": TARGET_HOST,
                 "name": "MultiChannel Bot",
                 "slug": format!("multichannel-bot-{seed}"),
                 "scope": "specialist",
             }),
+            None,
         )?;
-        let multi_bot_id = multi_bot_res["bot"]["id"]
-            .as_str()
-            .context("multi_bot id missing")?
-            .to_owned();
+        let multi_bot_id = unqualified_entity_id(
+            multi_bot_res["bot"]["id"]
+                .as_str()
+                .context("multi_bot id missing")?,
+        )
+        .to_owned();
 
         // Exercise Discord, Slack, and Feishu end-to-end: verify -> create -> vault check ->
         // bind -> inbound -> bot turn -> outbound reply -> delete -> vault cleanup check.
@@ -792,10 +837,10 @@ pub fn run(seed: u64) -> Result<u64> {
         ];
 
         for case in &cases {
-            let verify_res = world.server_call(
-                "local-server",
+            let verify_res = world.client_call(
                 "channel.account.verify",
-                case.verify_params.clone(),
+                with_target_host(case.verify_params.clone()),
+                None,
             )?;
             ensure!(
                 verify_res["ok"].as_bool() == Some(true)
@@ -804,16 +849,18 @@ pub fn run(seed: u64) -> Result<u64> {
                 case.platform_str
             );
 
-            let created = world.server_call(
-                "local-server",
+            let created = world.client_call(
                 "channel.account.create",
-                case.create_params.clone(),
+                with_target_host(case.create_params.clone()),
+                None,
             )?;
             let acc = &created["account"];
-            let account_id = acc["id"]
-                .as_str()
-                .context("created channel account id missing")?
-                .to_owned();
+            let account_id = unqualified_entity_id(
+                acc["id"]
+                    .as_str()
+                    .context("created channel account id missing")?,
+            )
+            .to_owned();
             ensure!(
                 acc["platform"].as_str() == Some(case.platform_str)
                     && acc["status"].as_str() == Some("connected")
@@ -855,13 +902,12 @@ pub fn run(seed: u64) -> Result<u64> {
             }
 
             let summary_json = serde_json::to_string(acc)?;
-            let list_json = serde_json::to_string(&world.server_call(
-                "local-server",
+            let list_json = serde_json::to_string(&world.client_call(
                 "channel.account.list",
-                json!({}),
+                json!({ "host_id": TARGET_HOST }),
+                None,
             )?)?;
-            let snap_json =
-                serde_json::to_string(&world.server("local-server").unwrap().snapshot()?)?;
+            let snap_json = serde_json::to_string(&world.server(TARGET_HOST).unwrap().snapshot()?)?;
             for secret in &case.raw_secrets {
                 ensure!(
                     !summary_json.contains(secret)
@@ -890,14 +936,15 @@ pub fn run(seed: u64) -> Result<u64> {
             );
 
             // Bind custom bot -> send owner DM -> bot turn -> outbound reply.
-            world.server_call(
-                "local-server",
+            world.client_call(
                 "channel.binding.upsert",
                 json!({
+                    "host_id": TARGET_HOST,
                     "account_id": account_id,
                     "bot_id": multi_bot_id,
                     "kind": "account",
                 }),
+                None,
             )?;
 
             let owner_id = match case.platform {
@@ -916,7 +963,7 @@ pub fn run(seed: u64) -> Result<u64> {
             });
 
             let outbound_before = channel.recorded_for(&account_id).len();
-            let now_ms = world.server("local-server").unwrap().now_ms();
+            let now_ms = world.server(TARGET_HOST).unwrap().now_ms();
             channel.push_inbound(InboundEvent {
                 update_id: case.update_id,
                 account_id: account_id.clone(),
@@ -938,7 +985,7 @@ pub fn run(seed: u64) -> Result<u64> {
             });
 
             ensure!(
-                world.server("local-server").unwrap().poll_channels_once()? == 1,
+                world.server(TARGET_HOST).unwrap().poll_channels_once()? == 1,
                 "expected 1 inbound update polled for {}",
                 case.platform_str
             );
@@ -964,7 +1011,7 @@ pub fn run(seed: u64) -> Result<u64> {
             // Second poll on the same account must reuse cached live transport (zero extra builds).
             let builds_after_first = channel.recorded_builds_for(&account_id).len();
             ensure!(
-                world.server("local-server").unwrap().poll_channels_once()? == 0,
+                world.server(TARGET_HOST).unwrap().poll_channels_once()? == 0,
                 "expected 0 updates on idle second poll for {}",
                 case.platform_str
             );
@@ -975,10 +1022,10 @@ pub fn run(seed: u64) -> Result<u64> {
             );
 
             // Delete account and verify ALL vault entries are cleaned up.
-            world.server_call(
-                "local-server",
+            world.client_call(
                 "channel.account.delete",
-                json!({ "account_id": account_id }),
+                json!({ "host_id": TARGET_HOST, "account_id": account_id }),
+                None,
             )?;
             let remaining_keys = vault_keys_for_account(world, &account_id)?;
             ensure!(
@@ -1117,15 +1164,17 @@ pub fn run(seed: u64) -> Result<u64> {
 
         let mut proto_account_ids: Vec<(ChannelPlatform, String)> = Vec::new();
         for pcase in &proto_cases {
-            let created = world.server_call(
-                "local-server",
+            let created = world.client_call(
                 "channel.account.create",
-                pcase.create_params.clone(),
+                with_target_host(pcase.create_params.clone()),
+                None,
             )?;
-            let account_id = created["account"]["id"]
-                .as_str()
-                .context("proto channel account id missing")?
-                .to_owned();
+            let account_id = unqualified_entity_id(
+                created["account"]["id"]
+                    .as_str()
+                    .context("proto channel account id missing")?,
+            )
+            .to_owned();
             proto_account_ids.push((pcase.platform, account_id.clone()));
 
             acp.enqueue_turn(SimAcpScriptedTurn {
@@ -1153,13 +1202,13 @@ pub fn run(seed: u64) -> Result<u64> {
                 mentions_bot: false,
                 reply_to_bot: false,
                 text: format!("Send long formatted report over {}", pcase.platform_str),
-                received_at_ms: world.server("local-server").unwrap().now_ms(),
+                received_at_ms: world.server(TARGET_HOST).unwrap().now_ms(),
             };
 
             let before_count = channel.recorded_for(&account_id).len();
             channel.push_inbound(inbound_ev.clone());
             ensure!(
-                world.server("local-server").unwrap().poll_channels_once()? == 1,
+                world.server(TARGET_HOST).unwrap().poll_channels_once()? == 1,
                 "expected 1 inbound update polled for {} long-reply test",
                 pcase.platform_str
             );
@@ -1239,12 +1288,12 @@ pub fn run(seed: u64) -> Result<u64> {
             let ops_after_first = channel.recorded_for(&account_id).len();
             channel.push_inbound(inbound_ev);
             ensure!(
-                world.server("local-server").unwrap().poll_channels_once()? == 0,
+                world.server(TARGET_HOST).unwrap().poll_channels_once()? == 0,
                 "replayed {} update_id must be ignored on poll #1",
                 pcase.platform_str
             );
             ensure!(
-                world.server("local-server").unwrap().poll_channels_once()? == 0,
+                world.server(TARGET_HOST).unwrap().poll_channels_once()? == 0,
                 "repeated {} poll #2 must process 0 updates",
                 pcase.platform_str
             );
@@ -1297,10 +1346,10 @@ pub fn run(seed: u64) -> Result<u64> {
             mentions_bot: false,
             reply_to_bot: false,
             text: "Trigger Telegram HTML entity parse fallback".to_owned(),
-            received_at_ms: world.server("local-server").unwrap().now_ms(),
+            received_at_ms: world.server(TARGET_HOST).unwrap().now_ms(),
         });
         ensure!(
-            world.server("local-server").unwrap().poll_channels_once()? == 1,
+            world.server(TARGET_HOST).unwrap().poll_channels_once()? == 1,
             "expected 1 inbound update for Telegram fallback test"
         );
         let proto_tg_thread =
@@ -1327,10 +1376,10 @@ pub fn run(seed: u64) -> Result<u64> {
 
         oracle.check_step_invariants(world)?;
         for (_, acc_id) in &proto_account_ids {
-            world.server_call(
-                "local-server",
+            world.client_call(
                 "channel.account.delete",
-                json!({ "account_id": acc_id }),
+                json!({ "host_id": TARGET_HOST, "account_id": acc_id }),
+                None,
             )?;
         }
         world.hit("channel.protocol_and_dedup_verified");
@@ -1338,20 +1387,23 @@ pub fn run(seed: u64) -> Result<u64> {
         // =========================================================================
         // Part 3: `SourceTrust::UntrustedExternal` Hard Guardrail Under Default `Auto` Bot Mode
         // =========================================================================
-        let default_auto_bot = world.server_call(
-            "local-server",
+        let default_auto_bot = world.client_call(
             "bot.create",
             json!({
+                "host_id": TARGET_HOST,
                 "name": "Default Auto Bot",
                 "slug": format!("default-auto-bot-{seed}"),
                 "scope": "specialist",
                 "enabled_toolsets": ["core", "schedule", "kanban"],
             }),
+            None,
         )?;
-        let auto_bot_id = default_auto_bot["bot"]["id"]
-            .as_str()
-            .context("default auto bot id missing")?
-            .to_owned();
+        let auto_bot_id = unqualified_entity_id(
+            default_auto_bot["bot"]["id"]
+                .as_str()
+                .context("default auto bot id missing")?,
+        )
+        .to_owned();
         let auto_bot_policy: canban_bots::PermissionPolicy =
             serde_json::from_value(default_auto_bot["bot"]["permission_policy"].clone())?;
         ensure!(
@@ -1362,10 +1414,10 @@ pub fn run(seed: u64) -> Result<u64> {
             "bot.create with omitted permission_mode must default to Auto, got: {auto_bot_policy:?}"
         );
 
-        let dc_guard_acc = world.server_call(
-            "local-server",
+        let dc_guard_acc = world.client_call(
             "channel.account.create",
             json!({
+                "host_id": TARGET_HOST,
                 "platform": "discord",
                 "name": "Untrusted Guard Discord",
                 "token": "MTIz-guard-discord-token",
@@ -1379,11 +1431,14 @@ pub fn run(seed: u64) -> Result<u64> {
                     "owner_user_ids": ["dc-guard-owner"],
                 },
             }),
+            None,
         )?;
-        let guard_account_id = dc_guard_acc["account"]["id"]
-            .as_str()
-            .context("guard account id missing")?
-            .to_owned();
+        let guard_account_id = unqualified_entity_id(
+            dc_guard_acc["account"]["id"]
+                .as_str()
+                .context("guard account id missing")?,
+        )
+        .to_owned();
 
         let guard_group_thread =
             channel_thread_id(&guard_account_id, &auto_bot_id, "dc-guild-untrusted", None);
@@ -1411,9 +1466,9 @@ pub fn run(seed: u64) -> Result<u64> {
             mentions_bot: true,
             reply_to_bot: false,
             text: "@bot create a schedule for me".to_owned(),
-            received_at_ms: world.server("local-server").unwrap().now_ms(),
+            received_at_ms: world.server(TARGET_HOST).unwrap().now_ms(),
         });
-        ensure!(world.server("local-server").unwrap().poll_channels_once()? == 1);
+        ensure!(world.server(TARGET_HOST).unwrap().poll_channels_once()? == 1);
         wait_for_completed_assistant_count(world, &guard_group_thread, 1)?;
         world.advance(Duration::from_millis(50))?;
 
@@ -1442,7 +1497,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 || untrusted_mode.as_deref() == Some("on-request"),
             "UntrustedExternal ACP turn must clamp execution mode to Strict (plan/on-request) even on default Auto bot, got: {untrusted_mode:?}"
         );
-        let srv = world.server("local-server").unwrap();
+        let srv = world.server(TARGET_HOST).unwrap();
         let claims = srv
             .mcp_registry()
             .verify(&untrusted_token)
@@ -1452,6 +1507,7 @@ pub fn run(seed: u64) -> Result<u64> {
             "external Discord group sender must receive UntrustedExternal claims even under default Auto bot, got: {:?}",
             claims.source_trust
         );
+        // [B-INTERNAL] Server-internal MCP tool invocation verifying UntrustedExternal guardrail.
         let mcp_resp = srv
             .mcp_call_in_process(
                 &untrusted_token,
@@ -1850,10 +1906,10 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // 4b. `bot.create` / `bot.update` / `chat.thread.update` reasoning_effort persistence,
         //     normalization (`max` -> `xhigh`), invalid rejection, and clear (`""` / `null`).
-        let codex_bot_res = world.server_call(
-            "local-server",
+        let codex_bot_res = world.client_call(
             "bot.create",
             json!({
+                "host_id": TARGET_HOST,
                 "name": "Codex Mode Effort Bot",
                 "slug": format!("codex-effort-bot-{seed}"),
                 "scope": "specialist",
@@ -1861,11 +1917,14 @@ pub fn run(seed: u64) -> Result<u64> {
                 "mode": "strict",
                 "reasoning_effort": "max",
             }),
+            None,
         )?;
-        let codex_bot_id = codex_bot_res["bot"]["id"]
-            .as_str()
-            .context("codex bot id missing")?
-            .to_owned();
+        let codex_bot_id = unqualified_entity_id(
+            codex_bot_res["bot"]["id"]
+                .as_str()
+                .context("codex bot id missing")?,
+        )
+        .to_owned();
         ensure!(
             codex_bot_res["bot"]["reasoning_effort"].as_str() == Some("xhigh")
                 && codex_bot_res["bot"]["mode"].as_str() == Some("strict"),
@@ -1873,10 +1932,10 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         ensure!(
             world
-                .server_call(
-                    "local-server",
+                .client_call(
                     "bot.update",
-                    json!({ "bot_id": codex_bot_id, "reasoning_effort": "turbo" }),
+                    json!({ "host_id": TARGET_HOST, "bot_id": codex_bot_id, "reasoning_effort": "turbo" }),
+                    None,
                 )
                 .is_err(),
             "bot.update must reject invalid reasoning_effort"
@@ -1890,10 +1949,10 @@ pub fn run(seed: u64) -> Result<u64> {
             ("max", Some("xhigh")),
             ("", None),
         ] {
-            let upd = world.server_call(
-                "local-server",
+            let upd = world.client_call(
                 "bot.update",
-                json!({ "bot_id": codex_bot_id, "reasoning_effort": raw }),
+                json!({ "host_id": TARGET_HOST, "bot_id": codex_bot_id, "reasoning_effort": raw }),
+                None,
             )?;
             ensure!(
                 upd["bot"]["reasoning_effort"].as_str() == expected,
@@ -1901,15 +1960,15 @@ pub fn run(seed: u64) -> Result<u64> {
             );
         }
         // Set back to "high" and clear via `null`
-        world.server_call(
-            "local-server",
+        world.client_call(
             "bot.update",
-            json!({ "bot_id": codex_bot_id, "reasoning_effort": "high" }),
+            json!({ "host_id": TARGET_HOST, "bot_id": codex_bot_id, "reasoning_effort": "high" }),
+            None,
         )?;
-        let cleared_null = world.server_call(
-            "local-server",
+        let cleared_null = world.client_call(
             "bot.update",
-            json!({ "bot_id": codex_bot_id, "reasoning_effort": null }),
+            json!({ "host_id": TARGET_HOST, "bot_id": codex_bot_id, "reasoning_effort": null }),
+            None,
         )?;
         ensure!(
             cleared_null["bot"]["reasoning_effort"].is_null(),
@@ -1918,14 +1977,15 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // Set bot default reasoning_effort = "high", mode = "strict" -> Codex `turn/start`
         // must receive `approvalPolicy: "on-request"` and `effort: "high"`.
-        world.server_call(
-            "local-server",
+        world.client_call(
             "bot.update",
             json!({
+                "host_id": TARGET_HOST,
                 "bot_id": codex_bot_id,
                 "mode": "strict",
                 "reasoning_effort": "high",
             }),
+            None,
         )?;
         let codex_thread_id = format!("thread:bot:{codex_bot_id}");
 
@@ -1938,27 +1998,22 @@ pub fn run(seed: u64) -> Result<u64> {
                 })],
                 ..SimAcpScriptedTurn::default()
             });
-            let send = w.server_call(
-                "local-server",
+            let send = w.client_call(
                 "chat.send",
                 json!({
+                    "host_id": TARGET_HOST,
                     "thread_id": codex_thread_id,
                     "client_request_key": key,
                     "text": text,
                     "trigger_turn": true,
                 }),
+                None,
             )?;
             let aid = send["assistant_message_id"]
                 .as_str()
                 .context("codex assistant_message_id missing")?
                 .to_owned();
-            let tid = codex_thread_id.clone();
-            w.wait_until(10_000, move |w| {
-                let msgs = list_thread_messages(w, &tid)?;
-                Ok(msgs
-                    .iter()
-                    .any(|m| m.id == aid && m.status == ChatMessageStatus::Completed))
-            })?;
+            wait_for_completed_message_id(w, &codex_thread_id, &aid)?;
             let st = acp.state().lock().unwrap();
             let turn_params = st.received_requests[reqs_before..]
                 .iter()
@@ -1977,21 +2032,21 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // Turn 2: Update bot mode -> "balanced", override thread reasoning_effort -> "low"
-        world.server_call(
-            "local-server",
+        world.client_call(
             "bot.update",
-            json!({ "bot_id": codex_bot_id, "mode": "balanced" }),
+            json!({ "host_id": TARGET_HOST, "bot_id": codex_bot_id, "mode": "balanced" }),
+            None,
         )?;
-        let thr_upd = world.server_call(
-            "local-server",
+        let thr_upd = world.client_call(
             "chat.thread.update",
-            json!({ "thread_id": codex_thread_id, "reasoning_effort": "low" }),
+            json!({ "host_id": TARGET_HOST, "thread_id": codex_thread_id, "reasoning_effort": "low" }),
+            None,
         )?;
         ensure!(
             thr_upd["thread"]["reasoning_effort"].as_str() == Some("low"),
             "chat.thread.update must persist reasoning_effort=low: {thr_upd}"
         );
-        let snap_effort = world.server("local-server").unwrap().snapshot()?;
+        let snap_effort = world.server(TARGET_HOST).unwrap().snapshot()?;
         ensure!(
             snap_effort
                 .chat_threads
@@ -2007,15 +2062,15 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // Turn 3: Update bot mode -> "auto", clear thread reasoning_effort via "" -> falls back to bot's "high"
-        world.server_call(
-            "local-server",
+        world.client_call(
             "bot.update",
-            json!({ "bot_id": codex_bot_id, "mode": "auto" }),
+            json!({ "host_id": TARGET_HOST, "bot_id": codex_bot_id, "mode": "auto" }),
+            None,
         )?;
-        let thr_clear = world.server_call(
-            "local-server",
+        let thr_clear = world.client_call(
             "chat.thread.update",
-            json!({ "thread_id": codex_thread_id, "reasoning_effort": "" }),
+            json!({ "host_id": TARGET_HOST, "thread_id": codex_thread_id, "reasoning_effort": "" }),
+            None,
         )?;
         ensure!(
             thr_clear["thread"]["reasoning_effort"].is_null(),
@@ -2032,15 +2087,15 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // Turn 4: Clear thread via `null` and bot effort via `null` -> effort omitted
-        world.server_call(
-            "local-server",
+        world.client_call(
             "chat.thread.update",
-            json!({ "thread_id": codex_thread_id, "reasoning_effort": null }),
+            json!({ "host_id": TARGET_HOST, "thread_id": codex_thread_id, "reasoning_effort": null }),
+            None,
         )?;
-        world.server_call(
-            "local-server",
+        world.client_call(
             "bot.update",
-            json!({ "bot_id": codex_bot_id, "reasoning_effort": null }),
+            json!({ "host_id": TARGET_HOST, "bot_id": codex_bot_id, "reasoning_effort": null }),
+            None,
         )?;
         let t4 = run_codex_turn(
             world,
@@ -2054,10 +2109,10 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // 4c. Agy ACP backend: verify `Strict` maps to `"plan"` via `session/set_mode`
         //     and `AcpLaunchConfig.reasoning_effort` receives `"medium"`.
-        let agy_bot_res = world.server_call(
-            "local-server",
+        let agy_bot_res = world.client_call(
             "bot.create",
             json!({
+                "host_id": TARGET_HOST,
                 "name": "Agy Mode Bot",
                 "slug": format!("agy-mode-bot-{seed}"),
                 "scope": "specialist",
@@ -2065,11 +2120,14 @@ pub fn run(seed: u64) -> Result<u64> {
                 "mode": "strict",
                 "reasoning_effort": "medium",
             }),
+            None,
         )?;
-        let agy_bot_id = agy_bot_res["bot"]["id"]
-            .as_str()
-            .context("agy bot id missing")?
-            .to_owned();
+        let agy_bot_id = unqualified_entity_id(
+            agy_bot_res["bot"]["id"]
+                .as_str()
+                .context("agy bot id missing")?,
+        )
+        .to_owned();
         let agy_thread_id = format!("thread:bot:{agy_bot_id}");
         let launches_before_agy = acp.state().lock().unwrap().launched_configs.len();
         let reqs_before_agy = acp.state().lock().unwrap().received_requests.len();
@@ -2080,29 +2138,22 @@ pub fn run(seed: u64) -> Result<u64> {
             })],
             ..SimAcpScriptedTurn::default()
         });
-        let agy_send = world.server_call(
-            "local-server",
+        let agy_send = world.client_call(
             "chat.send",
             json!({
+                "host_id": TARGET_HOST,
                 "thread_id": agy_thread_id,
                 "client_request_key": format!("agy-mode-1-{seed}"),
                 "text": "Run agy strict mode",
                 "trigger_turn": true,
             }),
+            None,
         )?;
         let agy_aid = agy_send["assistant_message_id"]
             .as_str()
             .context("agy assistant_message_id missing")?
             .to_owned();
-        {
-            let tid = agy_thread_id.clone();
-            world.wait_until(10_000, move |w| {
-                let msgs = list_thread_messages(w, &tid)?;
-                Ok(msgs
-                    .iter()
-                    .any(|m| m.id == agy_aid && m.status == ChatMessageStatus::Completed))
-            })?;
-        }
+        wait_for_completed_message_id(world, &agy_thread_id, &agy_aid)?;
         {
             let st = acp.state().lock().unwrap();
             let cfg = st
@@ -2134,14 +2185,14 @@ pub fn run(seed: u64) -> Result<u64> {
         //     `reasoning_effort = "max"` dispatches `session/set_model("gemini-4-neon-xhigh")`).
         let effort_transport = Arc::new(AgyEffortVariantsTransport::default());
         world
-            .server("local-server")
+            .server(TARGET_HOST)
             .unwrap()
             .set_acp_transport(Arc::clone(&effort_transport) as Arc<dyn AgentTransport>);
 
-        let agy_effort_bot_res = world.server_call(
-            "local-server",
+        let agy_effort_bot_res = world.client_call(
             "bot.create",
             json!({
+                "host_id": TARGET_HOST,
                 "name": "Agy Base Model Effort Bot",
                 "slug": format!("agy-base-effort-bot-{seed}"),
                 "scope": "specialist",
@@ -2150,36 +2201,32 @@ pub fn run(seed: u64) -> Result<u64> {
                 "mode": "balanced",
                 "reasoning_effort": "high",
             }),
+            None,
         )?;
-        let agy_effort_bot_id = agy_effort_bot_res["bot"]["id"]
-            .as_str()
-            .context("agy effort bot id missing")?
-            .to_owned();
+        let agy_effort_bot_id = unqualified_entity_id(
+            agy_effort_bot_res["bot"]["id"]
+                .as_str()
+                .context("agy effort bot id missing")?,
+        )
+        .to_owned();
         let agy_effort_thread_id = format!("thread:bot:{agy_effort_bot_id}");
 
-        let send_high = world.server_call(
-            "local-server",
+        let send_high = world.client_call(
             "chat.send",
             json!({
+                "host_id": TARGET_HOST,
                 "thread_id": agy_effort_thread_id,
                 "client_request_key": format!("agy-effort-high-{seed}"),
                 "text": "Resolve base model + high effort",
                 "trigger_turn": true,
             }),
+            None,
         )?;
         let high_aid = send_high["assistant_message_id"]
             .as_str()
             .context("agy effort high assistant_message_id missing")?
             .to_owned();
-        {
-            let tid = agy_effort_thread_id.clone();
-            world.wait_until(10_000, move |w| {
-                let msgs = list_thread_messages(w, &tid)?;
-                Ok(msgs
-                    .iter()
-                    .any(|m| m.id == high_aid && m.status == ChatMessageStatus::Completed))
-            })?;
-        }
+        wait_for_completed_message_id(world, &agy_effort_thread_id, &high_aid)?;
         let set_models_after_high = effort_transport.set_model_calls();
         ensure!(
             set_models_after_high
@@ -2189,37 +2236,31 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // Warm session override: thread reasoning_effort = "max" -> session/set_model("gemini-4-neon-xhigh")
-        world.server_call(
-            "local-server",
+        world.client_call(
             "chat.thread.update",
             json!({
+                "host_id": TARGET_HOST,
                 "thread_id": agy_effort_thread_id,
                 "reasoning_effort": "max",
             }),
+            None,
         )?;
-        let send_max = world.server_call(
-            "local-server",
+        let send_max = world.client_call(
             "chat.send",
             json!({
+                "host_id": TARGET_HOST,
                 "thread_id": agy_effort_thread_id,
                 "client_request_key": format!("agy-effort-max-{seed}"),
                 "text": "Resolve base model + max effort on warm session",
                 "trigger_turn": true,
             }),
+            None,
         )?;
         let max_aid = send_max["assistant_message_id"]
             .as_str()
             .context("agy effort max assistant_message_id missing")?
             .to_owned();
-        {
-            let tid = agy_effort_thread_id.clone();
-            world.wait_until(10_000, move |w| {
-                let msgs = list_thread_messages(w, &tid)?;
-                Ok(msgs
-                    .iter()
-                    .any(|m| m.id == max_aid && m.status == ChatMessageStatus::Completed))
-            })?;
-        }
+        wait_for_completed_message_id(world, &agy_effort_thread_id, &max_aid)?;
         let set_models_after_max = effort_transport.set_model_calls();
         ensure!(
             set_models_after_max
@@ -2232,10 +2273,10 @@ pub fn run(seed: u64) -> Result<u64> {
         //     and per-model effort clamping (`gpt-oss-120b-medium` on Agy, `pi-default` on Pi).
         // First run a Pi turn on `effort_transport` so `pi`'s unadvertised-effort capabilities
         // are cached on the server alongside `agy` and `codex`.
-        let pi_bot_res = world.server_call(
-            "local-server",
+        let pi_bot_res = world.client_call(
             "bot.create",
             json!({
+                "host_id": TARGET_HOST,
                 "name": "Pi Effort Clamp Bot",
                 "slug": format!("pi-clamp-bot-{seed}"),
                 "scope": "specialist",
@@ -2244,38 +2285,35 @@ pub fn run(seed: u64) -> Result<u64> {
                 "mode": "balanced",
                 "reasoning_effort": "high",
             }),
+            None,
         )?;
-        let pi_bot_id = pi_bot_res["bot"]["id"]
-            .as_str()
-            .context("pi bot id missing")?
-            .to_owned();
+        let pi_bot_id = unqualified_entity_id(
+            pi_bot_res["bot"]["id"]
+                .as_str()
+                .context("pi bot id missing")?,
+        )
+        .to_owned();
         let pi_thread_id = format!("thread:bot:{pi_bot_id}");
-        let pi_send_1 = world.server_call(
-            "local-server",
+        let pi_send_1 = world.client_call(
             "chat.send",
             json!({
+                "host_id": TARGET_HOST,
                 "thread_id": pi_thread_id,
                 "client_request_key": format!("pi-clamp-1-{seed}"),
                 "text": "Populate Pi capabilities cache",
                 "trigger_turn": true,
             }),
+            None,
         )?;
         let pi_aid_1 = pi_send_1["assistant_message_id"]
             .as_str()
             .context("pi assistant_message_id missing")?
             .to_owned();
-        {
-            let tid = pi_thread_id.clone();
-            world.wait_until(10_000, move |w| {
-                let msgs = list_thread_messages(w, &tid)?;
-                Ok(msgs
-                    .iter()
-                    .any(|m| m.id == pi_aid_1 && m.status == ChatMessageStatus::Completed))
-            })?;
-        }
+        wait_for_completed_message_id(world, &pi_thread_id, &pi_aid_1)?;
 
         // Verify `acp.runtimes.list` normalized capabilities & `supports_orchestrator`.
-        let runtimes_res = world.server_call("local-server", "acp.runtimes.list", json!({}))?;
+        let runtimes_res =
+            world.client_call("acp.runtimes.list", json!({ "host_id": TARGET_HOST }), None)?;
         let runtimes = runtimes_res["runtimes"]
             .as_array()
             .context("acp.runtimes.list missing runtimes array")?;
@@ -2374,10 +2412,10 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // Per-model effort clamping: Agy fixed-tier `gpt-oss-120b-medium` with unsupported
         // `reasoning_effort = "high"` must clamp effort to None and keep modelId = `gpt-oss-120b-medium`.
-        let agy_oss_bot_res = world.server_call(
-            "local-server",
+        let agy_oss_bot_res = world.client_call(
             "bot.create",
             json!({
+                "host_id": TARGET_HOST,
                 "name": "Agy Fixed Tier Bot",
                 "slug": format!("agy-fixed-tier-bot-{seed}"),
                 "scope": "specialist",
@@ -2386,37 +2424,33 @@ pub fn run(seed: u64) -> Result<u64> {
                 "mode": "balanced",
                 "reasoning_effort": "high",
             }),
+            None,
         )?;
-        let agy_oss_bot_id = agy_oss_bot_res["bot"]["id"]
-            .as_str()
-            .context("agy oss bot id missing")?
-            .to_owned();
+        let agy_oss_bot_id = unqualified_entity_id(
+            agy_oss_bot_res["bot"]["id"]
+                .as_str()
+                .context("agy oss bot id missing")?,
+        )
+        .to_owned();
         let agy_oss_thread_id = format!("thread:bot:{agy_oss_bot_id}");
         let launches_before_oss = effort_transport.launched_configs().len();
         let set_models_before_oss = effort_transport.set_model_calls().len();
-        let send_oss = world.server_call(
-            "local-server",
+        let send_oss = world.client_call(
             "chat.send",
             json!({
+                "host_id": TARGET_HOST,
                 "thread_id": agy_oss_thread_id,
                 "client_request_key": format!("agy-oss-clamp-{seed}"),
                 "text": "Run fixed-tier gpt-oss-120b-medium with unsupported high effort",
                 "trigger_turn": true,
             }),
+            None,
         )?;
         let oss_aid = send_oss["assistant_message_id"]
             .as_str()
             .context("oss assistant_message_id missing")?
             .to_owned();
-        {
-            let tid = agy_oss_thread_id.clone();
-            world.wait_until(10_000, move |w| {
-                let msgs = list_thread_messages(w, &tid)?;
-                Ok(msgs
-                    .iter()
-                    .any(|m| m.id == oss_aid && m.status == ChatMessageStatus::Completed))
-            })?;
-        }
+        wait_for_completed_message_id(world, &agy_oss_thread_id, &oss_aid)?;
         let oss_launches = effort_transport.launched_configs();
         let oss_cfg = oss_launches
             .get(launches_before_oss)
@@ -2435,45 +2469,41 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // Per-model effort clamping on Pi: now that Pi's unadvertised-effort model is cached,
         // a fresh Pi thread requesting `reasoning_effort = "xhigh"` must clamp effort to None.
-        let pi_thread_2_res = world.server_call(
-            "local-server",
+        let pi_thread_2_res = world.client_call(
             "chat.thread.create",
             json!({
+                "host_id": TARGET_HOST,
                 "title": "Pi Clamped Effort Thread",
                 "bot_id": pi_bot_id,
                 "acp_agent": "pi",
                 "acp_model": "pi-default",
                 "reasoning_effort": "xhigh",
             }),
+            None,
         )?;
-        let pi_thread_2_id = pi_thread_2_res["thread"]["id"]
-            .as_str()
-            .context("pi thread 2 id missing")?
-            .to_owned();
+        let pi_thread_2_id = unqualified_entity_id(
+            pi_thread_2_res["thread"]["id"]
+                .as_str()
+                .context("pi thread 2 id missing")?,
+        )
+        .to_owned();
         let launches_before_pi_2 = effort_transport.launched_configs().len();
-        let pi_send_2 = world.server_call(
-            "local-server",
+        let pi_send_2 = world.client_call(
             "chat.send",
             json!({
+                "host_id": TARGET_HOST,
                 "thread_id": pi_thread_2_id,
                 "client_request_key": format!("pi-clamp-2-{seed}"),
                 "text": "Verify Pi clamps unsupported xhigh effort",
                 "trigger_turn": true,
             }),
+            None,
         )?;
         let pi_aid_2 = pi_send_2["assistant_message_id"]
             .as_str()
             .context("pi aid 2 missing")?
             .to_owned();
-        {
-            let tid = pi_thread_2_id.clone();
-            world.wait_until(10_000, move |w| {
-                let msgs = list_thread_messages(w, &tid)?;
-                Ok(msgs
-                    .iter()
-                    .any(|m| m.id == pi_aid_2 && m.status == ChatMessageStatus::Completed))
-            })?;
-        }
+        wait_for_completed_message_id(world, &pi_thread_2_id, &pi_aid_2)?;
         let pi_launches = effort_transport.launched_configs();
         let pi_cfg_2 = pi_launches
             .get(launches_before_pi_2)
@@ -2493,10 +2523,10 @@ pub fn run(seed: u64) -> Result<u64> {
             worker_model: Some("gemini-4-hydrogen".to_owned()),
             worker_effort: Some("high".to_owned()),
         };
-        let orch_bot_res = world.server_call(
-            "local-server",
+        let orch_bot_res = world.client_call(
             "bot.create",
             json!({
+                "host_id": TARGET_HOST,
                 "name": "Agy Orchestrator Bot",
                 "slug": format!("agy-orch-bot-{seed}"),
                 "scope": "specialist",
@@ -2505,11 +2535,14 @@ pub fn run(seed: u64) -> Result<u64> {
                 "mode": "balanced",
                 "orchestrator": initial_orch,
             }),
+            None,
         )?;
-        let orch_bot_id = orch_bot_res["bot"]["id"]
-            .as_str()
-            .context("orch bot id missing")?
-            .to_owned();
+        let orch_bot_id = unqualified_entity_id(
+            orch_bot_res["bot"]["id"]
+                .as_str()
+                .context("orch bot id missing")?,
+        )
+        .to_owned();
         let created_orch: Option<OrchestratorConfig> =
             serde_json::from_value(orch_bot_res["bot"]["orchestrator"].clone())?;
         ensure!(
@@ -2524,13 +2557,14 @@ pub fn run(seed: u64) -> Result<u64> {
             worker_model: Some("gemini-4-hydrogen".to_owned()),
             worker_effort: Some("medium".to_owned()),
         };
-        let orch_bot_upd = world.server_call(
-            "local-server",
+        let orch_bot_upd = world.client_call(
             "bot.update",
             json!({
+                "host_id": TARGET_HOST,
                 "bot_id": orch_bot_id,
                 "orchestrator": updated_bot_orch,
             }),
+            None,
         )?;
         let persisted_bot_orch: Option<OrchestratorConfig> =
             serde_json::from_value(orch_bot_upd["bot"]["orchestrator"].clone())?;
@@ -2538,7 +2572,7 @@ pub fn run(seed: u64) -> Result<u64> {
             persisted_bot_orch.as_ref() == Some(&updated_bot_orch),
             "bot.update must persist updated orchestrator config, got: {persisted_bot_orch:?}"
         );
-        let snap_bot_orch = world.server("local-server").unwrap().snapshot()?;
+        let snap_bot_orch = world.server(TARGET_HOST).unwrap().snapshot()?;
         ensure!(
             snap_bot_orch
                 .bots
@@ -2551,29 +2585,22 @@ pub fn run(seed: u64) -> Result<u64> {
         let orch_thread_id = format!("thread:bot:{orch_bot_id}");
         let launches_before_orch_1 = effort_transport.launched_configs().len();
         let set_models_before_orch_1 = effort_transport.set_model_calls().len();
-        let orch_send_1 = world.server_call(
-            "local-server",
+        let orch_send_1 = world.client_call(
             "chat.send",
             json!({
+                "host_id": TARGET_HOST,
                 "thread_id": orch_thread_id,
                 "client_request_key": format!("agy-orch-1-{seed}"),
                 "text": "Run orchestrator inheriting bot config",
                 "trigger_turn": true,
             }),
+            None,
         )?;
         let orch_aid_1 = orch_send_1["assistant_message_id"]
             .as_str()
             .context("orch aid 1 missing")?
             .to_owned();
-        {
-            let tid = orch_thread_id.clone();
-            world.wait_until(10_000, move |w| {
-                let msgs = list_thread_messages(w, &tid)?;
-                Ok(msgs
-                    .iter()
-                    .any(|m| m.id == orch_aid_1 && m.status == ChatMessageStatus::Completed))
-            })?;
-        }
+        wait_for_completed_message_id(world, &orch_thread_id, &orch_aid_1)?;
         let orch_launches_1 = effort_transport.launched_configs();
         ensure!(
             orch_launches_1.len() == launches_before_orch_1 + 1,
@@ -2608,13 +2635,14 @@ pub fn run(seed: u64) -> Result<u64> {
             worker_model: Some("gemini-4-hydrogen".to_owned()),
             worker_effort: Some("xhigh".to_owned()),
         };
-        let orch_thr_upd = world.server_call(
-            "local-server",
+        let orch_thr_upd = world.client_call(
             "chat.thread.update",
             json!({
+                "host_id": TARGET_HOST,
                 "thread_id": orch_thread_id,
                 "orchestrator": thread_override_orch,
             }),
+            None,
         )?;
         let persisted_thr_orch: Option<OrchestratorConfig> =
             serde_json::from_value(orch_thr_upd["thread"]["orchestrator"].clone())?;
@@ -2622,7 +2650,7 @@ pub fn run(seed: u64) -> Result<u64> {
             persisted_thr_orch.as_ref() == Some(&thread_override_orch),
             "chat.thread.update must persist orchestrator override, got: {persisted_thr_orch:?}"
         );
-        let snap_thr_orch = world.server("local-server").unwrap().snapshot()?;
+        let snap_thr_orch = world.server(TARGET_HOST).unwrap().snapshot()?;
         ensure!(
             snap_thr_orch.chat_threads.iter().any(|t| {
                 t.id == orch_thread_id && t.orchestrator.as_ref() == Some(&thread_override_orch)
@@ -2631,29 +2659,22 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         let launches_before_orch_2 = effort_transport.launched_configs().len();
-        let orch_send_2 = world.server_call(
-            "local-server",
+        let orch_send_2 = world.client_call(
             "chat.send",
             json!({
+                "host_id": TARGET_HOST,
                 "thread_id": orch_thread_id,
                 "client_request_key": format!("agy-orch-2-{seed}"),
                 "text": "Run orchestrator after thread override to trigger warm eviction",
                 "trigger_turn": true,
             }),
+            None,
         )?;
         let orch_aid_2 = orch_send_2["assistant_message_id"]
             .as_str()
             .context("orch aid 2 missing")?
             .to_owned();
-        {
-            let tid = orch_thread_id.clone();
-            world.wait_until(10_000, move |w| {
-                let msgs = list_thread_messages(w, &tid)?;
-                Ok(msgs
-                    .iter()
-                    .any(|m| m.id == orch_aid_2 && m.status == ChatMessageStatus::Completed))
-            })?;
-        }
+        wait_for_completed_message_id(world, &orch_thread_id, &orch_aid_2)?;
         let orch_launches_2 = effort_transport.launched_configs();
         ensure!(
             orch_launches_2.len() == launches_before_orch_2 + 1,
@@ -2676,31 +2697,33 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // Switching model away from `orchestrator` clears `orchestrator` cleanly on both
         // Conversation thread and Bot.
-        let thr_switch = world.server_call(
-            "local-server",
+        let thr_switch = world.client_call(
             "chat.thread.update",
             json!({
+                "host_id": TARGET_HOST,
                 "thread_id": orch_thread_id,
                 "acp_model": "gemini-4-neon",
             }),
+            None,
         )?;
         ensure!(
             thr_switch["thread"]["orchestrator"].is_null(),
             "switching thread acp_model away from orchestrator must clear thread.orchestrator: {thr_switch}"
         );
-        let bot_switch = world.server_call(
-            "local-server",
+        let bot_switch = world.client_call(
             "bot.update",
             json!({
+                "host_id": TARGET_HOST,
                 "bot_id": orch_bot_id,
                 "model": "gemini-4-neon",
             }),
+            None,
         )?;
         ensure!(
             bot_switch["bot"]["orchestrator"].is_null(),
             "switching bot model away from orchestrator must clear bot.orchestrator: {bot_switch}"
         );
-        let snap_cleared = world.server("local-server").unwrap().snapshot()?;
+        let snap_cleared = world.server(TARGET_HOST).unwrap().snapshot()?;
         ensure!(
             snap_cleared
                 .chat_threads
@@ -2713,8 +2736,8 @@ pub fn run(seed: u64) -> Result<u64> {
             "Snapshot must reflect cleared orchestrator after switching away from orchestrator model"
         );
 
-        // Restore default SimAcpTransport on local-server before final quiesce.
-        world.server("local-server").unwrap().set_acp_transport(acp);
+        // Restore default SimAcpTransport on target host before final quiesce.
+        world.server(TARGET_HOST).unwrap().set_acp_transport(acp);
 
         oracle.check_step_invariants(world)?;
         world.hit("acp.mode_and_reasoning_effort_verified");

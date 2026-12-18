@@ -293,14 +293,20 @@ fn wait_bot_turn_paused(world: &mut SimWorld, host: &str, raw_cid: &str) -> Resu
 }
 
 fn release_bot_turn(world: &mut SimWorld, host: &str, action_id: &str, key: &str) -> Result<()> {
-    let _ = world.server_call(
-        host,
+    let client_host = if host == "local-server" {
+        "local"
+    } else {
+        host
+    };
+    let _ = world.client_call(
         "action.resolve",
         json!({
+            "host_id": client_host,
             "action_id": action_id,
             "option_id": "allow_once",
             "resolution_request_key": key,
         }),
+        None,
     )?;
     Ok(())
 }
@@ -308,6 +314,7 @@ fn release_bot_turn(world: &mut SimWorld, host: &str, action_id: &str, key: &str
 pub fn run(seed: u64) -> Result<u64> {
     let mut cfg = SimWorldConfig::desktop_default(seed, "workspaces_delivery");
     cfg.remote_hosts = vec!["remote-a".into(), "remote-b".into()];
+    cfg.framed_local_transport = true;
     cfg.host_script_execution_modes
         .insert("remote-b".into(), ScriptExecutionMode::Herdr);
     cfg.min_latency_ms = 2;
@@ -674,6 +681,7 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // `@merger` fixes the failing test in `_merge_queue` and reports `batch.report(completed)`.
         let _fix_sha = exec.resolve_worktree_and_commit(&batch_wt)?;
+        // [B-WORKER] `@merger` server-side worker callback reporting merge batch completion.
         let batch_done = world.server_call(
             "remote-a",
             "batch.report",
@@ -1045,6 +1053,7 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // Safety check: reporting `completed --evict` BEFORE aborting the in-progress cherry-pick
         // conflict inside `_merge_queue` MUST be rejected by `verify_clean_batch_worktree`!
+        // [B-WORKER] `@merger` server-side worker callback rejected on dirty worktree.
         let dirty_report = world.server_call(
             "remote-a",
             "batch.report",
@@ -1064,6 +1073,7 @@ pub fn run(seed: u64) -> Result<u64> {
         // `@merger` aborts Card 4's conflicting cherry-pick (leaving `_merge_queue` cleanly at
         // Card 3's integrated commit) and calls `batch.report(completed, evict: [c4_num])`.
         exec.abort_worktree_conflict(&conflict_batch_wt)?;
+        // [B-WORKER] `@merger` server-side worker callback reporting evicted batch completion.
         let evict_reply = world.server_call(
             "remote-a",
             "batch.report",
@@ -1149,24 +1159,34 @@ pub fn run(seed: u64) -> Result<u64> {
         )?;
         hold_next_bot_turn(world, "remote-a");
         let _c4_fix = exec.commit_in_worktree(&wt4_path, "fix: resolve shared_api conflict")?;
-        world.wait_until(12_000, |w| {
-            let srv = w.server("remote-a").unwrap();
-            let snap = srv.snapshot()?;
-            if let Some(act) = snap.pending_actions.last() {
-                let _ = srv.call(
-                    "action.resolve",
-                    json!({
-                        "action_id": act.id,
-                        "option_id": "allow_once",
-                        "resolution_request_key": format!("ws-c4-rework-done-{seed}"),
-                    }),
+        let c4_rework_start = world.elapsed_ms();
+        loop {
+            let (pending_act_id, reached_delivery) = {
+                let snap = world.server("remote-a").unwrap().snapshot()?;
+                let act = snap.pending_actions.last().map(|a| a.id.clone());
+                let done = snap.workflow_runs.iter().any(|r| {
+                    r.card_id.as_deref() == Some(raw_cid4.as_str())
+                        && matches!(r.state.as_str(), "waiting_delivery" | "completed")
+                });
+                (act, done)
+            };
+            if let Some(act_id) = pending_act_id {
+                let _ = release_bot_turn(
+                    world,
+                    "remote-a",
+                    &act_id,
+                    &format!("ws-c4-rework-done-{seed}"),
                 );
             }
-            Ok(snap.workflow_runs.iter().any(|r| {
-                r.card_id.as_deref() == Some(raw_cid4.as_str())
-                    && matches!(r.state.as_str(), "waiting_delivery" | "completed")
-            }))
-        })?;
+            if reached_delivery {
+                break;
+            }
+            ensure!(
+                world.elapsed_ms().saturating_sub(c4_rework_start) < 12_000,
+                "timed out waiting for reworked Card 4 to reach waiting_delivery/completed"
+            );
+            world.advance(Duration::from_millis(50))?;
+        }
         world.wait_until(12_000, |w| {
             let snap = w.server("remote-a").unwrap().snapshot()?;
             Ok(snap.cards.iter().any(|c| {
@@ -1256,15 +1276,16 @@ pub fn run(seed: u64) -> Result<u64> {
                 found.context("Card 5 active MergeBatch with active ACP session missing")?
             };
 
-            // Archive the active `MergeBatch` thread directly — previously deadlocked on re-entrant
-            // `std::sync::Mutex` `thread_lock`!
-            let arch_res = world.server_call(
-                "remote-a",
+            // Archive the active `MergeBatch` thread via `MultiHostClient` — previously deadlocked
+            // on re-entrant `std::sync::Mutex` `thread_lock`!
+            let arch_res = world.client_call(
                 "chat.thread.update",
                 json!({
+                    "host_id": "remote-a",
                     "thread_id": arch_batch_tid,
                     "archived": true,
                 }),
+                Some(&pid),
             )?;
             ensure!(
                 arch_res["thread"]["archived"].as_bool() == Some(true),
@@ -1888,10 +1909,10 @@ pub fn run(seed: u64) -> Result<u64> {
                 .find(|c| c.id == raw_g4)
                 .is_some_and(|c| c.resolution.as_ref().map(|r| r.kind.as_str()) == Some("merged")))
         })?;
-        let gc_res = world.server_call(
-            "remote-a",
+        let gc_res = world.client_call(
             "worktree.gc",
-            json!({ "merged_before": "7d", "project_id": raw_pid_edges }),
+            json!({ "host_id": "remote-a", "merged_before": "7d", "project_id": pid_edges }),
+            Some(&pid_edges),
         )?;
         let gc_removed = gc_res["removed"]
             .as_array()
@@ -1905,22 +1926,22 @@ pub fn run(seed: u64) -> Result<u64> {
         ensure!(
             gc_removed
                 .iter()
-                .any(|x| x["card_id"].as_str() == Some(raw_g1.as_str()))
+                .any(|x| x["card_id"].as_str().map(strip_host) == Some(raw_g1.clone()))
                 && gc_removed
                     .iter()
-                    .any(|x| x["card_id"].as_str() == Some(raw_g3.as_str())),
+                    .any(|x| x["card_id"].as_str().map(strip_host) == Some(raw_g3.clone())),
             "Expected clean old merged G1 & G3 removed by worktree.gc: {gc_res}"
         );
         ensure!(
             gc_dirty.iter().any(|x| {
-                x["card_id"].as_str() == Some(raw_g2.as_str())
+                x["card_id"].as_str().map(strip_host) == Some(raw_g2.clone())
                     && x["reason"].as_str() == Some("uncommitted_changes")
             }),
             "Expected dirty merged G2 preserved in dirty with uncommitted_changes: {gc_res}"
         );
         ensure!(
             gc_skipped.iter().any(|x| {
-                x["card_id"].as_str() == Some(raw_g4.as_str())
+                x["card_id"].as_str().map(strip_host) == Some(raw_g4.clone())
                     && x["reason"].as_str() == Some("merged_within_retention")
             }),
             "Expected recent merged G4 skipped with merged_within_retention: {gc_res}"
@@ -2050,15 +2071,15 @@ pub fn run(seed: u64) -> Result<u64> {
                 )?;
                 let cid = c["id"].as_str().unwrap().to_owned();
                 let raw_cid = strip_host(&cid);
-                let sh = w.server_call(
-                    "remote-a",
+                let sh = w.client_call(
                     "terminal.create",
-                    json!({ "project_id": raw_pid_iso, "card_id": raw_cid }),
+                    json!({ "host_id": "remote-a", "project_id": pid_iso, "card_id": cid }),
+                    Some(&pid_iso),
                 )?;
-                let _ = w.server_call(
-                    "remote-a",
+                let _ = w.client_call(
                     "terminal.close",
-                    json!({ "terminal_id": sh["id"] }),
+                    json!({ "host_id": "remote-a", "terminal_id": sh["id"] }),
+                    Some(&pid_iso),
                 )?;
                 let card = w
                     .server("remote-a")

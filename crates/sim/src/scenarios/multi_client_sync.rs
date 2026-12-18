@@ -400,10 +400,11 @@ pub fn run(seed: u64) -> Result<u64> {
         //    Changing theme or daily cutoff on a pure-remote (mobile) client must persist locally
         //    on that client (even offline and across client restarts) and NEVER mutate the
         //    connected remote host or other clients.
-        let _ = world.server_call(
-            "remote-a",
+        let _ = world.client_call_on(
+            "ui-client",
             "utilities.configure",
-            json!({ "theme": "nord" }),
+            json!({ "host_id": "remote-a", "theme": "nord" }),
+            None,
         )?;
         let c1_handle = world.client_named("ui-client").unwrap();
         ensure!(
@@ -454,18 +455,23 @@ pub fn run(seed: u64) -> Result<u64> {
         world.quiesce_natural(20_000)?;
 
         // Connected host must remain untouched ("nord").
-        let remote_prefs_after_mobile =
-            world.server_call("remote-a", "utilities.state", json!({}))?;
+        let remote_prefs_after_mobile = world.client_call_on(
+            "ui-client",
+            "utilities.state",
+            json!({ "host_id": "remote-a" }),
+            None,
+        )?;
         ensure!(
             remote_prefs_after_mobile["preferences"]["theme"].as_str() == Some("nord"),
             "Mobile utilities.configure leaked onto remote-a: {remote_prefs_after_mobile}"
         );
 
         // Remote host theme change must NOT overwrite either mobile client's theme.
-        let _ = world.server_call(
-            "remote-a",
+        let _ = world.client_call_on(
+            "ui-client",
             "utilities.configure",
-            json!({ "theme": "gruvbox" }),
+            json!({ "host_id": "remote-a", "theme": "gruvbox" }),
+            None,
         )?;
         world.advance(Duration::from_millis(250))?;
         let c1_local_state = world
@@ -498,7 +504,12 @@ pub fn run(seed: u64) -> Result<u64> {
             c1_after_restart["preferences"]["theme"].as_str() == Some("dracula"),
             "ui-client device-local preferences lost across restart: {c1_after_restart}"
         );
-        let remote_prefs_final = world.server_call("remote-a", "utilities.state", json!({}))?;
+        let remote_prefs_final = world.client_call_on(
+            "ui-client",
+            "utilities.state",
+            json!({ "host_id": "remote-a" }),
+            None,
+        )?;
         ensure!(
             remote_prefs_final["preferences"]["theme"].as_str() == Some("gruvbox"),
             "remote-a theme unexpectedly changed after ui-client restart: {remote_prefs_final}"
@@ -520,7 +531,12 @@ pub fn run(seed: u64) -> Result<u64> {
             Ok(s1.projects.iter().any(|p| p.id == pid2))
         })?;
 
-        let remote_last_before = world.server_call("remote-a", "utilities.state", json!({}))?;
+        let remote_last_before = world.client_call_on(
+            "ui-client",
+            "utilities.state",
+            json!({ "host_id": "remote-a" }),
+            None,
+        )?;
         let c1_saved_unqual = world.client_call_on(
             "ui-client",
             "utilities.configure",
@@ -544,7 +560,12 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // Verify host and peer isolation.
-        let remote_last_after = world.server_call("remote-a", "utilities.state", json!({}))?;
+        let remote_last_after = world.client_call_on(
+            "ui-client",
+            "utilities.state",
+            json!({ "host_id": "remote-a" }),
+            None,
+        )?;
         ensure!(
             remote_last_after["preferences"]["last_project"]
                 == remote_last_before["preferences"]["last_project"],

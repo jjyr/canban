@@ -108,6 +108,7 @@ steps:
 pub fn run(seed: u64) -> Result<u64> {
     let mut cfg = SimWorldConfig::desktop_default(seed, "workflow_faults");
     cfg.remote_hosts = vec!["remote-a".into()];
+    cfg.framed_local_transport = true;
     cfg.min_latency_ms = 5;
     cfg.max_latency_ms = 35;
 
@@ -278,15 +279,21 @@ pub fn run(seed: u64) -> Result<u64> {
                     Some(&pid),
                 )?;
             } else if wf.state == "waiting_agent" {
-                for action in &snap.pending_actions {
-                    let _ = world.server_call(
-                        "remote-a",
+                let action_ids: Vec<String> = snap
+                    .pending_actions
+                    .iter()
+                    .map(|action| action.id.clone())
+                    .collect();
+                for aid in action_ids {
+                    let _ = world.client_call(
                         "action.resolve",
                         json!({
-                            "action_id": action.id,
+                            "host_id": "remote-a",
+                            "action_id": aid,
                             "decision": "allow_once",
-                            "resolution_request_key": format!("wff-perm-{}-{seed}", action.id),
+                            "resolution_request_key": format!("wff-perm-{aid}-{seed}"),
                         }),
+                        Some(&pid),
                     );
                 }
             }
@@ -486,17 +493,18 @@ pub fn run(seed: u64) -> Result<u64> {
         )?;
         world.client_sync_global_env_now()?;
         world.heal_and_quiesce(15_000)?;
-        let _ = world.server_call(
-            "remote-a",
+        let _ = world.client_call(
             "env.save",
             json!({
+                "host_id": "remote-a",
                 "scope": "project",
-                "target_id": raw_pid,
+                "target_id": pid,
                 "entries": BTreeMap::<String, EnvWriteEntry>::from([
                     ("SAFE_PLAIN".into(), EnvWriteEntry::Plain { value: "SAFE_PLAIN_VAL".into() }),
                     ("PROJ_SEC".into(), EnvWriteEntry::Secret { value: Some(sec_proj_ext.clone()), keep_existing: false }),
                 ]),
             }),
+            Some(&pid),
         )?;
         let exec_remote = world
             .exec_runner("remote-a")

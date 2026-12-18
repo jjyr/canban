@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use canban_app_server::{ChannelTransportCredentials, ChannelTransportFactory};
 use canban_bot_connector::{
     ChannelTransportError, InboundEvent, OutboundSend, PAIRING_CODE_ALPHABET, PAIRING_CODE_TTL_MS,
@@ -20,6 +20,7 @@ use canban_bots::{
     PermissionPolicy,
 };
 use canban_mcp::{JsonRpcId, JsonRpcRequest, JsonRpcResponse, McpSourceTrust};
+use canban_types::unqualified_entity_id;
 use serde_json::{Value, json};
 
 use crate::{
@@ -57,13 +58,15 @@ fn parse_tool_json(resp: &JsonRpcResponse) -> Result<Value> {
     Ok(serde_json::from_str(text)?)
 }
 
+const TARGET_HOST: &str = "remote-a";
+
 fn count_ambient_rows(
     world: &SimWorld,
     account_id: &str,
     chat_id: &str,
     topic_id: Option<&str>,
 ) -> Result<usize> {
-    let home = &world.servers["local-server"].home;
+    let home = &world.servers[TARGET_HOST].home;
     let conn = rusqlite::Connection::open(home.join("canban.sqlite"))?;
     let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM channel_ambient_messages \
@@ -74,11 +77,11 @@ fn count_ambient_rows(
     Ok(count as usize)
 }
 
-fn list_thread_messages(world: &SimWorld, thread_id: &str) -> Result<Vec<ChatMessage>> {
-    let srv = world.server("local-server").context("local-server down")?;
-    let res = srv.call(
+fn list_thread_messages(world: &mut SimWorld, thread_id: &str) -> Result<Vec<ChatMessage>> {
+    let res = world.client_call(
         "chat.messages.list",
-        json!({ "thread_id": thread_id, "limit": 200 }),
+        json!({ "host_id": TARGET_HOST, "thread_id": thread_id, "limit": 200 }),
+        None,
     )?;
     let msgs: Vec<ChatMessage> = serde_json::from_value(res["messages"].clone())?;
     Ok(msgs)
@@ -89,30 +92,40 @@ fn wait_for_completed_assistant_count(
     thread_id: &str,
     expected_completed: usize,
 ) -> Result<()> {
-    let tid = thread_id.to_owned();
-    world.wait_until(10_000, move |w| {
-        let msgs = list_thread_messages(w, &tid)?;
+    let start_ms = world.elapsed_ms();
+    loop {
+        let msgs = list_thread_messages(world, thread_id)?;
         let count = msgs
             .iter()
             .filter(|m| {
                 m.sender_kind == ChatSenderKind::Bot && m.status == ChatMessageStatus::Completed
             })
             .count();
-        Ok(count >= expected_completed)
-    })
+        if count >= expected_completed {
+            return Ok(());
+        }
+        if world.elapsed_ms().saturating_sub(start_ms) >= 10_000 {
+            bail!(
+                "timed out waiting for {expected_completed} completed assistant messages on {thread_id} (got {count})"
+            );
+        }
+        world.advance(Duration::from_millis(50))?;
+    }
 }
 
 pub fn run(seed: u64) -> Result<u64> {
-    let cfg = SimWorldConfig::desktop_default(seed, "channel_security_and_formatting");
+    let mut cfg = SimWorldConfig::desktop_default(seed, "channel_security_and_formatting");
+    cfg.remote_hosts = vec![TARGET_HOST.into()];
+    cfg.framed_local_transport = true;
     run_with_world(cfg, |world| {
         let mut oracle = InvariantOracle::default();
 
         let channel = world
-            .channel_transport("local-server")
-            .context("local-server SimChannelTransport missing")?;
+            .channel_transport(TARGET_HOST)
+            .context("remote-a SimChannelTransport missing")?;
         let acp = world
-            .acp("local-server")
-            .context("local-server SimAcpTransport missing")?;
+            .acp(TARGET_HOST)
+            .context("remote-a SimAcpTransport missing")?;
 
         // Configure `MAIN_BOT_ID` with `PermissionPreset::Auto` (all AutoApprove) so Part 2
         // proves the `UntrustedExternal` hard wall holds even under maximally permissive config.
@@ -123,20 +136,21 @@ pub fn run(seed: u64) -> Result<u64> {
             decision: PermissionMode::AutoApprove,
             config: PermissionMode::AutoApprove,
         };
-        world.server_call(
-            "local-server",
+        world.client_call(
             "bot.update",
             json!({
+                "host_id": TARGET_HOST,
                 "bot_id": MAIN_BOT_ID,
                 "enabled_toolsets": ["core", "schedule", "workflow", "kanban"],
                 "permission_policy": auto_policy,
             }),
+            None,
         )?;
 
-        let created_acc = world.server_call(
-            "local-server",
+        let created_acc = world.client_call(
             "channel.account.create",
             json!({
+                "host_id": TARGET_HOST,
                 "platform": "telegram",
                 "name": "Security Telegram",
                 "token": "7999999:AAH-sim-secret-token-security",
@@ -153,16 +167,19 @@ pub fn run(seed: u64) -> Result<u64> {
                     "max_bot_hops": 2,
                 },
             }),
+            None,
         )?;
-        let account_id = created_acc["account"]["id"]
-            .as_str()
-            .context("account id missing")?
-            .to_owned();
+        let account_id = unqualified_entity_id(
+            created_acc["account"]["id"]
+                .as_str()
+                .context("account id missing")?,
+        )
+        .to_owned();
 
         // =========================================================================
         // Part 1: Pairing Lifecycle, Rate-Limit, Expiry & Approval
         // =========================================================================
-        let now_ms = world.server("local-server").unwrap().now_ms();
+        let now_ms = world.server(TARGET_HOST).unwrap().now_ms();
         channel.push_inbound(InboundEvent {
             update_id: 201,
             account_id: account_id.clone(),
@@ -182,23 +199,23 @@ pub fn run(seed: u64) -> Result<u64> {
             text: "Hello, can I pair?".to_owned(),
             received_at_ms: now_ms,
         });
-        ensure!(world.server("local-server").unwrap().poll_channels_once()? == 1);
+        ensure!(world.server(TARGET_HOST).unwrap().poll_channels_once()? == 1);
         world.advance(Duration::from_millis(100))?;
 
         ensure!(
             acp.state().lock().unwrap().sessions.is_empty()
                 && world
-                    .server("local-server")
+                    .server(TARGET_HOST)
                     .unwrap()
                     .snapshot()?
                     .acp_sessions
                     .is_empty(),
             "unknown DM must not start any ACP turn before pairing"
         );
-        let pairings_1 = world.server_call(
-            "local-server",
+        let pairings_1 = world.client_call(
             "channel.pairing.list",
-            json!({ "account_id": account_id, "status": "pending" }),
+            json!({ "host_id": TARGET_HOST, "account_id": account_id, "status": "pending" }),
+            None,
         )?;
         let p_list_1 = pairings_1["pairings"]
             .as_array()
@@ -207,10 +224,9 @@ pub fn run(seed: u64) -> Result<u64> {
             p_list_1.len() == 1,
             "expected 1 pending pairing, got: {pairings_1}"
         );
-        let expired_pairing_id = p_list_1[0]["id"]
-            .as_str()
-            .context("pairing id missing")?
-            .to_owned();
+        let expired_pairing_id =
+            unqualified_entity_id(p_list_1[0]["id"].as_str().context("pairing id missing")?)
+                .to_owned();
         let expired_code = p_list_1[0]["code"]
             .as_str()
             .context("pairing code missing")?
@@ -222,7 +238,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     .all(|b| PAIRING_CODE_ALPHABET.contains(&b)),
             "pairing code must be 6 chars from PAIRING_CODE_ALPHABET, got '{expired_code}'"
         );
-        let snap_1 = world.server("local-server").unwrap().snapshot()?;
+        let snap_1 = world.server(TARGET_HOST).unwrap().snapshot()?;
         ensure!(
             snap_1.pending_actions.iter().any(|a| {
                 a.kind == "channel_pairing"
@@ -238,7 +254,7 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // Rapid repeat DM within cooldown (5s < 60s) must be rate-limited (no duplicate reply).
-        world.servers["local-server"].clock.jump_ms(5_000);
+        world.servers[TARGET_HOST].clock.jump_ms(5_000);
         channel.push_inbound(InboundEvent {
             update_id: 202,
             account_id: account_id.clone(),
@@ -256,30 +272,30 @@ pub fn run(seed: u64) -> Result<u64> {
             mentions_bot: false,
             reply_to_bot: false,
             text: "Hello again immediately!".to_owned(),
-            received_at_ms: world.server("local-server").unwrap().now_ms(),
+            received_at_ms: world.server(TARGET_HOST).unwrap().now_ms(),
         });
-        ensure!(world.server("local-server").unwrap().poll_channels_once()? == 1);
+        ensure!(world.server(TARGET_HOST).unwrap().poll_channels_once()? == 1);
         ensure!(
             channel.recorded_for(&account_id).len() == outbound_after_first_pairing,
             "rapid repeat DM must be rate-limited (no second pairing reply within cooldown)"
         );
 
         // Advance virtual Clock past `PAIRING_CODE_TTL_MS` (1h) -> approval must reject expired code.
-        world.servers["local-server"]
+        world.servers[TARGET_HOST]
             .clock
             .jump_ms((PAIRING_CODE_TTL_MS + 5_000) as i64);
         let _ = world
-            .server_call(
-                "local-server",
+            .client_call(
                 "channel.pairing.approve",
-                json!({ "pairing_id": expired_pairing_id }),
+                json!({ "host_id": TARGET_HOST, "pairing_id": expired_pairing_id }),
+                None,
             )
             .expect_err("approving expired pairing by id must be rejected");
         let _ = world
-            .server_call(
-                "local-server",
+            .client_call(
                 "channel.pairing.approve",
-                json!({ "account_id": account_id, "code": expired_code }),
+                json!({ "host_id": TARGET_HOST, "account_id": account_id, "code": expired_code }),
+                None,
             )
             .expect_err("approving expired pairing by code must be rejected");
 
@@ -301,10 +317,10 @@ pub fn run(seed: u64) -> Result<u64> {
             mentions_bot: false,
             reply_to_bot: false,
             text: "Requesting fresh pairing code".to_owned(),
-            received_at_ms: world.server("local-server").unwrap().now_ms(),
+            received_at_ms: world.server(TARGET_HOST).unwrap().now_ms(),
         });
-        ensure!(world.server("local-server").unwrap().poll_channels_once()? == 1);
-        let snap_2 = world.server("local-server").unwrap().snapshot()?;
+        ensure!(world.server(TARGET_HOST).unwrap().poll_channels_once()? == 1);
+        let snap_2 = world.server(TARGET_HOST).unwrap().snapshot()?;
         let fresh_action = snap_2
             .pending_actions
             .iter()
@@ -316,24 +332,29 @@ pub fn run(seed: u64) -> Result<u64> {
             .context("fresh channel_pairing PendingAction missing")?
             .clone();
 
-        world.server_call(
-            "local-server",
+        world.client_call(
             "action.resolve",
             json!({
+                "host_id": TARGET_HOST,
                 "action_id": fresh_action.id,
                 "resolution_request_key": format!("approve-pair-{seed}"),
                 "decision": "approve",
                 "resolution": { "approved": true, "decision": "approve" },
             }),
+            None,
         )?;
 
         // Verify peer is now allowlisted and subsequent DM dispatches cleanly into isolated thread.
-        let acc_list = world.server_call("local-server", "channel.account.list", json!({}))?;
+        let acc_list = world.client_call(
+            "channel.account.list",
+            json!({ "host_id": TARGET_HOST }),
+            None,
+        )?;
         let acc_entry = acc_list["accounts"]
             .as_array()
             .context("accounts array")?
             .iter()
-            .find(|a| a["id"].as_str() == Some(account_id.as_str()))
+            .find(|a| a["id"].as_str().map(unqualified_entity_id) == Some(account_id.as_str()))
             .context("account missing")?;
         ensure!(
             acc_entry["policy"]["allowlisted_user_ids"]
@@ -367,9 +388,9 @@ pub fn run(seed: u64) -> Result<u64> {
             mentions_bot: false,
             reply_to_bot: false,
             text: "Now I am paired!".to_owned(),
-            received_at_ms: world.server("local-server").unwrap().now_ms(),
+            received_at_ms: world.server(TARGET_HOST).unwrap().now_ms(),
         });
-        ensure!(world.server("local-server").unwrap().poll_channels_once()? == 1);
+        ensure!(world.server(TARGET_HOST).unwrap().poll_channels_once()? == 1);
         wait_for_completed_assistant_count(world, &stranger_thread, 1)?;
         oracle.check_step_invariants(world)?;
         world.hit("channel.pairing_expiry_and_approval_verified");
@@ -406,10 +427,10 @@ pub fn run(seed: u64) -> Result<u64> {
                 mentions_bot: false,
                 reply_to_bot: false,
                 text: format!("ambient chatter #{i}"),
-                received_at_ms: world.server("local-server").unwrap().now_ms() + u64::from(i),
+                received_at_ms: world.server(TARGET_HOST).unwrap().now_ms() + u64::from(i),
             });
         }
-        ensure!(world.server("local-server").unwrap().poll_channels_once()? == 25);
+        ensure!(world.server(TARGET_HOST).unwrap().poll_channels_once()? == 25);
         world.advance(Duration::from_millis(100))?;
 
         let prompts_after_ambient: usize = acp
@@ -456,9 +477,9 @@ pub fn run(seed: u64) -> Result<u64> {
             mentions_bot: true,
             reply_to_bot: false,
             text: "@canban_sim_bot summarize the alerts".to_owned(),
-            received_at_ms: world.server("local-server").unwrap().now_ms() + 100,
+            received_at_ms: world.server(TARGET_HOST).unwrap().now_ms() + 100,
         });
-        ensure!(world.server("local-server").unwrap().poll_channels_once()? == 1);
+        ensure!(world.server(TARGET_HOST).unwrap().poll_channels_once()? == 1);
         wait_for_completed_assistant_count(world, &group_thread_id, 1)?;
         ensure!(
             count_ambient_rows(world, &account_id, "grp-ops", None)? == 0,
@@ -501,7 +522,7 @@ pub fn run(seed: u64) -> Result<u64> {
             "group prompt must contain capped 20-msg ambient buffer with [Sender] labels, got:\n{group_prompt}"
         );
 
-        let srv = world.server("local-server").unwrap();
+        let srv = world.server(TARGET_HOST).unwrap();
         let claims = srv
             .mcp_registry()
             .verify(&group_mcp_token)
@@ -511,6 +532,7 @@ pub fn run(seed: u64) -> Result<u64> {
             "non-owner group mention must run as UntrustedExternal, got: {:?}",
             claims.source_trust
         );
+        // [B-INTERNAL] Server-internal MCP tool invocation verifying UntrustedExternal hard wall.
         let mcp_resp = srv
             .mcp_call_in_process(
                 &group_mcp_token,
@@ -557,10 +579,10 @@ pub fn run(seed: u64) -> Result<u64> {
             mentions_bot: true,
             reply_to_bot: true,
             text: "@canban_sim_bot ping pong loop".to_owned(),
-            received_at_ms: world.server("local-server").unwrap().now_ms() + 200,
+            received_at_ms: world.server(TARGET_HOST).unwrap().now_ms() + 200,
         });
         let group_msgs_before_loop = list_thread_messages(world, &group_thread_id)?.len();
-        ensure!(world.server("local-server").unwrap().poll_channels_once()? == 1);
+        ensure!(world.server(TARGET_HOST).unwrap().poll_channels_once()? == 1);
         world.advance(Duration::from_millis(100))?;
         let prompts_after_loop = acp
             .state()
@@ -657,9 +679,9 @@ pub fn run(seed: u64) -> Result<u64> {
             mentions_bot: true,
             reply_to_bot: false,
             text: "@canban_sim_bot dump full diagnostics".to_owned(),
-            received_at_ms: world.server("local-server").unwrap().now_ms(),
+            received_at_ms: world.server(TARGET_HOST).unwrap().now_ms(),
         });
-        ensure!(world.server("local-server").unwrap().poll_channels_once()? == 1);
+        ensure!(world.server(TARGET_HOST).unwrap().poll_channels_once()? == 1);
         wait_for_completed_assistant_count(world, &forum_thread, 1)?;
         world.wait_until(5_000, |_| Ok(channel.recorded_for(&account_id).len() >= 3))?;
 

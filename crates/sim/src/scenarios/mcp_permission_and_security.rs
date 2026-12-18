@@ -24,6 +24,7 @@ use canban_mcp::{
     ERR_METHOD_NOT_FOUND, ERR_UNAUTHORIZED, JSONRPC_VERSION, JsonRpcId, JsonRpcRequest,
     McpActorKind, McpSourceTrust, McpTokenClaims,
 };
+use canban_types::unqualified_entity_id;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -56,17 +57,25 @@ fn parse_tool_json(resp: &canban_mcp::JsonRpcResponse) -> Result<Value> {
     Ok(serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_owned())))
 }
 
+const TARGET_HOST: &str = "remote-a";
+
 pub fn run(seed: u64) -> Result<u64> {
-    let cfg = SimWorldConfig::desktop_default(seed, "mcp_permission_and_security");
+    let mut cfg = SimWorldConfig::desktop_default(seed, "mcp_permission_and_security");
+    cfg.remote_hosts = vec![TARGET_HOST.into()];
+    cfg.framed_local_transport = true;
     run_with_world(cfg, |world| {
         let mut oracle = InvariantOracle::default();
 
         // Verify unified custom `bot.create` (`builtin: false`) succeeds, `scope: "project"` is
         // rejected, and `main` (`builtin: true`) cannot be deleted or disabled.
-        let created_custom = world.server_call(
-            "local-server",
+        let created_custom = world.client_call(
             "bot.create",
-            json!({ "name": "Security Custom Bot", "scope": "specialist" }),
+            json!({
+                "host_id": TARGET_HOST,
+                "name": "Security Custom Bot",
+                "scope": "specialist",
+            }),
+            None,
         )?;
         ensure!(
             created_custom["bot"]["builtin"].as_bool() == Some(false),
@@ -77,10 +86,14 @@ pub fn run(seed: u64) -> Result<u64> {
             .context("custom bot id")?
             .to_owned();
         let retired_project = world
-            .server_call(
-                "local-server",
+            .client_call(
                 "bot.create",
-                json!({ "name": "Retired Project Bot", "scope": "project" }),
+                json!({
+                    "host_id": TARGET_HOST,
+                    "name": "Retired Project Bot",
+                    "scope": "project",
+                }),
+                None,
             )
             .expect_err("bot.create with scope=project must be rejected");
         ensure!(
@@ -88,23 +101,23 @@ pub fn run(seed: u64) -> Result<u64> {
             "unexpected project bot.create error: {retired_project:#}"
         );
         let _ = world
-            .server_call(
-                "local-server",
+            .client_call(
                 "bot.delete",
-                json!({ "bot_id": MAIN_BOT_ID }),
+                json!({ "host_id": TARGET_HOST, "bot_id": MAIN_BOT_ID }),
+                None,
             )
             .expect_err("bot.delete on built-in main must be rejected");
         let _ = world
-            .server_call(
-                "local-server",
+            .client_call(
                 "bot.update",
-                json!({ "bot_id": MAIN_BOT_ID, "enabled": false }),
+                json!({ "host_id": TARGET_HOST, "bot_id": MAIN_BOT_ID, "enabled": false }),
+                None,
             )
             .expect_err("disabling built-in main must be rejected");
-        world.server_call(
-            "local-server",
+        world.client_call(
             "bot.delete",
-            json!({ "bot_id": custom_bot_id }),
+            json!({ "host_id": TARGET_HOST, "bot_id": custom_bot_id }),
+            None,
         )?;
 
         let permissive_policy = PermissionPolicy {
@@ -121,19 +134,20 @@ pub fn run(seed: u64) -> Result<u64> {
             decision: PermissionMode::RequireApproval,
             config: PermissionMode::RequireApproval,
         };
-        world.server_call(
-            "local-server",
+        world.client_call(
             "bot.update",
             json!({
+                "host_id": TARGET_HOST,
                 "bot_id": MAIN_BOT_ID,
                 "enabled_toolsets": ["core", "schedule", "workflow", "kanban", "cross_host"],
                 "permission_policy": permissive_policy,
             }),
+            None,
         )?;
 
-        // 1. `app.sock` MUST reject `mcp.call`.
+        // 1. `app.sock` / remote RPC transport MUST reject `mcp.call`.
         let app_sock_err = world
-            .server_call("local-server", "mcp.call", json!({}))
+            .client_call("mcp.call", json!({ "host_id": TARGET_HOST }), None)
             .expect_err("app.sock must reject mcp.call");
         ensure!(
             app_sock_err.to_string().contains("mcp.sock"),
@@ -141,7 +155,7 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // 2. `mcp.sock` stream isolation via real `AppServer::serve_mcp_stream_io` over duplex.
-        let srv = world.server("local-server").unwrap();
+        let srv = world.server(TARGET_HOST).unwrap();
         let now_ms = srv.now_ms() as i64;
         let trusted_token = srv.mcp_registry().issue_token(
             "sess-trusted-main",
@@ -244,6 +258,7 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("mcp.sock_isolation_verified");
 
         // 3. Forged, expired, and revoked tokens rejected.
+        // [B-INTERNAL] Direct MCP server boundary check via `mcp_call_in_process`.
         let forged_resp = srv
             .mcp_call_in_process(
                 "forged-token-000",
@@ -336,14 +351,16 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // Switch `MAIN_BOT_ID` to conservative policy (`require_approval` for Dispatch/Config).
-        world.server_call(
-            "local-server",
+        world.client_call(
             "bot.update",
             json!({
+                "host_id": TARGET_HOST,
                 "bot_id": MAIN_BOT_ID,
                 "permission_policy": conservative_policy,
             }),
+            None,
         )?;
+        // [B-INTERNAL] Server-internal MCP call testing require_approval gate.
         let req_app_post = srv
             .mcp_call_in_process(
                 &trusted_token,
@@ -368,23 +385,24 @@ pub fn run(seed: u64) -> Result<u64> {
             .to_owned();
 
         // Approve the pending post and verify it executes cleanly.
-        let resolved_post = world.server_call(
-            "local-server",
+        let resolved_post = world.client_call(
             "action.resolve",
             json!({
+                "host_id": TARGET_HOST,
                 "action_id": post_action_id,
                 "resolution_request_key": format!("approve-main-post-{seed}"),
                 "decision": "approve",
             }),
+            None,
         )?;
         ensure!(
             resolved_post["side_effect"]["executed"].as_bool() == Some(true),
             "expected approved post to execute, got: {resolved_post}"
         );
-        let main_msgs_after = world.server_call(
-            "local-server",
+        let main_msgs_after = world.client_call(
             "chat.messages.list",
-            json!({ "thread_id": MAIN_THREAD_ID, "limit": 50 }),
+            json!({ "host_id": TARGET_HOST, "thread_id": MAIN_THREAD_ID, "limit": 50 }),
+            None,
         )?;
         ensure!(
             serde_json::to_string(&main_msgs_after)?
@@ -395,13 +413,14 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // 5. `UntrustedExternal` hard wall: even when `MAIN_BOT_ID` has all `auto_approve`,
         //    Decision and Config tools MUST NOT auto-execute.
-        world.server_call(
-            "local-server",
+        world.client_call(
             "bot.update",
             json!({
+                "host_id": TARGET_HOST,
                 "bot_id": MAIN_BOT_ID,
                 "permission_policy": permissive_policy,
             }),
+            None,
         )?;
         let untrusted_token = srv.mcp_registry().issue_token(
             "sess-untrusted-main",
@@ -456,7 +475,8 @@ pub fn run(seed: u64) -> Result<u64> {
             }
         }
         // Confirm the untrusted schedule was NOT created without approval.
-        let scheds_before = world.server_call("local-server", "bot.schedule.list", json!({}))?;
+        let scheds_before =
+            world.client_call("bot.schedule.list", json!({ "host_id": TARGET_HOST }), None)?;
         ensure!(
             scheds_before["schedules"]
                 .as_array()
@@ -539,16 +559,16 @@ pub fn run(seed: u64) -> Result<u64> {
         let sched_action_id =
             untrusted_sched_action_id.context("missing untrusted schedule approval action_id")?;
         let open_before: Vec<PendingAction> = serde_json::from_value(
-            world.server_call(
-                "local-server",
+            world.client_call(
                 "action.list",
-                json!({ "status": "open", "limit": 100 }),
+                json!({ "host_id": TARGET_HOST, "status": "open", "limit": 100 }),
+                None,
             )?["actions"]
                 .clone(),
         )?;
         let sched_act = open_before
             .iter()
-            .find(|a| a.id == sched_action_id)
+            .find(|a| unqualified_entity_id(&a.id) == unqualified_entity_id(&sched_action_id))
             .context("untrusted schedule action missing from open actions")?;
         ensure!(
             sched_act.source_trust == SourceTrust::UntrustedExternal,
@@ -556,24 +576,25 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         let open_count_before = open_before.len();
 
-        let approve_sched = world.server_call(
-            "local-server",
+        let approve_sched = world.client_call(
             "action.resolve",
             json!({
+                "host_id": TARGET_HOST,
                 "action_id": sched_action_id,
                 "resolution_request_key": format!("approve-untrusted-sched-{seed}"),
                 "decision": "approve",
             }),
+            None,
         )?;
         ensure!(
             approve_sched["side_effect"]["executed"].as_bool() == Some(true),
             "expected approved untrusted schedule create to execute, got: {approve_sched}"
         );
         let open_after: Vec<PendingAction> = serde_json::from_value(
-            world.server_call(
-                "local-server",
+            world.client_call(
                 "action.list",
-                json!({ "status": "open", "limit": 100 }),
+                json!({ "host_id": TARGET_HOST, "status": "open", "limit": 100 }),
+                None,
             )?["actions"]
                 .clone(),
         )?;
@@ -582,7 +603,8 @@ pub fn run(seed: u64) -> Result<u64> {
             "approving untrusted action must NOT double-prompt (before={open_count_before}, after={})",
             open_after.len()
         );
-        let scheds_after = world.server_call("local-server", "bot.schedule.list", json!({}))?;
+        let scheds_after =
+            world.client_call("bot.schedule.list", json!({ "host_id": TARGET_HOST }), None)?;
         ensure!(
             scheds_after["schedules"]
                 .as_array()
@@ -592,9 +614,12 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("mcp.route_taint_propagation_no_double_prompt");
 
         // Ensure MAIN_BOT_ID is still intact and healthy.
-        let main_get =
-            world.server_call("local-server", "bot.get", json!({ "bot_id": MAIN_BOT_ID }))?;
-        ensure!(main_get["bot"]["id"].as_str() == Some(MAIN_BOT_ID));
+        let main_get = world.client_call(
+            "bot.get",
+            json!({ "host_id": TARGET_HOST, "bot_id": MAIN_BOT_ID }),
+            None,
+        )?;
+        ensure!(main_get["bot"]["id"].as_str().map(unqualified_entity_id) == Some(MAIN_BOT_ID));
 
         world.heal_and_quiesce(15_000)?;
         oracle.check_quiescent_invariants(world)?;

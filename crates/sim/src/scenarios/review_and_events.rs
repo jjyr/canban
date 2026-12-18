@@ -187,6 +187,7 @@ fn assert_unique_deliveries(deliveries: &[Value], context: &str) -> Result<()> {
 pub fn run(seed: u64) -> Result<u64> {
     let mut cfg = SimWorldConfig::desktop_default(seed, "review_and_events");
     cfg.remote_hosts = vec!["remote-a".into()];
+    cfg.framed_local_transport = true;
     cfg.min_latency_ms = 2;
     cfg.max_latency_ms = 12;
 
@@ -1856,10 +1857,12 @@ pub fn run(seed: u64) -> Result<u64> {
         //      and transitions to `state == "failed"`.
         world.wait_until(60_000, |w| {
             let srv = w.server("remote-a").unwrap();
+            // [B-ORACLE] Poll subscription delivery state inside immutable wait_until closure.
             let c_deliv = srv.call(
                 "subscription.deliveries",
                 json!({ "subscription_id": sub_consumer_id }),
             )?;
+            // [B-ORACLE] Poll workflow subscription delivery state inside immutable wait_until closure.
             let w_deliv = srv.call(
                 "subscription.deliveries",
                 json!({ "subscription_id": sub_workflow_id }),
@@ -1980,6 +1983,7 @@ pub fn run(seed: u64) -> Result<u64> {
         // Wait for the retried workflow delivery to execute and converge to `completed`!
         world.wait_until(15_000, |w| {
             let srv = w.server("remote-a").unwrap();
+            // [B-ORACLE] Poll retried workflow delivery state inside immutable wait_until closure.
             let list = srv.call(
                 "subscription.deliveries",
                 json!({ "subscription_id": sub_workflow_id }),
@@ -2014,6 +2018,7 @@ pub fn run(seed: u64) -> Result<u64> {
         oracle.record_committed_comment("remote-a", &raw_cid_d1, comment_3);
         world.wait_until(15_000, |w| {
             let srv = w.server("remote-a").unwrap();
+            // [B-ORACLE] Poll consumer deliveries inside immutable wait_until closure.
             let c_deliv = srv.call(
                 "subscription.deliveries",
                 json!({ "subscription_id": sub_consumer_id }),
@@ -2075,10 +2080,10 @@ pub fn run(seed: u64) -> Result<u64> {
         //          Immutability, & Review Activity Warnings (persisted across `bounce_server`)
         // =====================================================================
         finish_all_live_herdr_terminals(world, "remote-a")?;
-        let _ = world.server_call(
-            "remote-a",
+        let _ = world.client_call(
             "scheduler.configure",
-            json!({ "max_agents": 4 }),
+            json!({ "host_id": "remote-a", "max_agents": 4 }),
+            None,
         )?;
         let cnt_dir = world.project_dir(&format!("cnt-proj-{seed}"))?;
         let foreign_dir = world.project_dir(&format!("cnt-foreign-{seed}"))?;
@@ -2241,10 +2246,10 @@ pub fn run(seed: u64) -> Result<u64> {
             "comment.update / replay mismatch: first={upd_res} replay={upd_replay}"
         );
         {
-            let tl = world.server_call(
-                "remote-a",
+            let tl = world.client_call(
                 "timeline.list",
-                json!({ "card_id": raw_cid_e1, "limit": 50, "view": "full" }),
+                json!({ "host_id": "remote-a", "card_id": cid_e1, "limit": 50, "view": "full" }),
+                Some(&pid_cnt),
             )?;
             let edited_ev = tl["events"]
                 .as_array()
@@ -2325,28 +2330,30 @@ pub fn run(seed: u64) -> Result<u64> {
             "Deleting an already-deleted comment with a new key must fail"
         );
         {
-            let snap = world.server("remote-a").unwrap().snapshot()?;
-            ensure!(
-                snap.questions
-                    .iter()
-                    .find(|q| q.comment_id == cmt_del_id)
-                    .is_some_and(|q| q.state == "cancelled"),
-                "comment.delete must cancel pending Question"
-            );
-            ensure!(
-                snap.terminals.iter().any(|t| {
-                    t.agent.as_ref().is_some_and(|a| {
-                        a.card_id == raw_cid_e1
-                            && a.profile.id == "planner"
-                            && a.state == "cancelled"
-                    })
-                }),
-                "comment.delete must cancel still-queued AgentRun"
-            );
-            let tl = world.server_call(
-                "remote-a",
+            {
+                let snap = world.server("remote-a").unwrap().snapshot()?;
+                ensure!(
+                    snap.questions
+                        .iter()
+                        .find(|q| q.comment_id == cmt_del_id)
+                        .is_some_and(|q| q.state == "cancelled"),
+                    "comment.delete must cancel pending Question"
+                );
+                ensure!(
+                    snap.terminals.iter().any(|t| {
+                        t.agent.as_ref().is_some_and(|a| {
+                            a.card_id == raw_cid_e1
+                                && a.profile.id == "planner"
+                                && a.state == "cancelled"
+                        })
+                    }),
+                    "comment.delete must cancel still-queued AgentRun"
+                );
+            }
+            let tl = world.client_call(
                 "timeline.list",
-                json!({ "card_id": raw_cid_e1, "limit": 50, "view": "full" }),
+                json!({ "host_id": "remote-a", "card_id": cid_e1, "limit": 50, "view": "full" }),
+                Some(&pid_cnt),
             )?;
             let tomb = tl["events"]
                 .as_array()
@@ -2438,13 +2445,14 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // `note.write` with idempotent `request_key` + `note.revision(1)` + `note.read`!
         let write_payload = json!({
-            "note_id": raw_note_b_id,
+            "host_id": "remote-a",
+            "note_id": note_b.id,
             "revision": renamed_b.revision,
             "body": format!("Updated by Agent ({seed})"),
             "request_key": format!("cnt-note-agent-{seed}"),
         });
-        let written_b = world.server_call("remote-a", "note.write", write_payload.clone())?;
-        let written_b_replay = world.server_call("remote-a", "note.write", write_payload)?;
+        let written_b = world.client_call("note.write", write_payload.clone(), Some(&pid_cnt))?;
+        let written_b_replay = world.client_call("note.write", write_payload, Some(&pid_cnt))?;
         ensure!(
             written_b == written_b_replay,
             "Idempotent note.write replay diverged"
@@ -2478,22 +2486,23 @@ pub fn run(seed: u64) -> Result<u64> {
         // Reject stale revision, unknown terminal_id, and cross-project foreign note links!
         ensure!(
             world
-                .server_call(
-                    "remote-a",
+                .client_call(
                     "note.write",
-                    json!({ "note_id": raw_note_b_id, "revision": renamed_b.revision, "body": "Stale" }),
+                    json!({ "host_id": "remote-a", "note_id": note_b.id, "revision": renamed_b.revision, "body": "Stale" }),
+                    Some(&pid_cnt),
                 )
                 .is_err()
                 && world
-                    .server_call(
-                        "remote-a",
+                    .client_call(
                         "note.write",
                         json!({
-                            "note_id": raw_note_b_id,
+                            "host_id": "remote-a",
+                            "note_id": note_b.id,
                             "revision": written_b["revision"],
                             "body": "Bad exec",
                             "execution": { "terminal_id": "missing-terminal" },
                         }),
+                        Some(&pid_cnt),
                     )
                     .is_err(),
             "Stale revision and invalid execution terminal_id must fail note.write"
@@ -2506,14 +2515,15 @@ pub fn run(seed: u64) -> Result<u64> {
         let raw_foreign_note_id = strip_host(&foreign_note.id);
         ensure!(
             world
-                .server_call(
-                    "remote-a",
+                .client_call(
                     "note.write",
                     json!({
-                        "note_id": raw_note_b_id,
+                        "host_id": "remote-a",
+                        "note_id": note_b.id,
                         "revision": written_b["revision"],
                         "body": format!("[x](note:{raw_foreign_note_id})"),
                     }),
+                    Some(&pid_cnt),
                 )
                 .is_err()
                 && world
@@ -2606,10 +2616,10 @@ pub fn run(seed: u64) -> Result<u64> {
                 Some(&pid_cnt),
             )?;
             ensure!(rev1_after["body"] == "Original");
-            let tl_after = world.server_call(
-                "remote-a",
+            let tl_after = world.client_call(
                 "timeline.list",
-                json!({ "card_id": raw_cid_e1, "limit": 50, "view": "full" }),
+                json!({ "host_id": "remote-a", "card_id": cid_e1, "limit": 50, "view": "full" }),
+                Some(&pid_cnt),
             )?;
             let evs = tl_after["events"].as_array().context("tl events")?;
             ensure!(
@@ -2655,24 +2665,26 @@ pub fn run(seed: u64) -> Result<u64> {
                 )
                 .is_err()
                 && world
-                    .server_call(
-                        "remote-a",
+                    .client_call(
                         "git.stage",
                         json!({
-                            "project_id": strip_host(&pid_git),
+                            "host_id": "remote-a",
+                            "project_id": pid_git,
                             "all": true,
                             "execution": { "request_id": "agent-denied" },
                         }),
+                        Some(&pid_git),
                     )
                     .is_err()
                 && world
-                    .server_call(
-                        "remote-a",
+                    .client_call(
                         "git.sync",
                         json!({
-                            "project_id": strip_host(&pid_git),
+                            "host_id": "remote-a",
+                            "project_id": pid_git,
                             "execution": { "request_id": "agent-denied" },
                         }),
+                        Some(&pid_git),
                     )
                     .is_err()
                 && world

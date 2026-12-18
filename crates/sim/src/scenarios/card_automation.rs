@@ -149,6 +149,7 @@ steps:
 pub fn run(seed: u64) -> Result<u64> {
     let mut cfg = SimWorldConfig::desktop_default(seed, "card_automation");
     cfg.remote_hosts = vec!["remote-a".into()];
+    cfg.framed_local_transport = true;
     cfg.min_latency_ms = 5;
     cfg.max_latency_ms = 35;
 
@@ -1149,14 +1150,15 @@ steps:
 
         // 2. Agent is rejected from reopening (`card.reopen` requires explicit user decision).
         let agent_reopen_err = world
-            .server_call(
-                "remote-a",
+            .client_call(
                 "card.reopen",
                 json!({
-                    "card_id": raw_r1,
+                    "host_id": "remote-a",
+                    "card_id": cid_r1,
                     "revision": r1_res_rev,
                     "execution": { "agent": true, "profile_id": "developer" },
                 }),
+                Some(&pid_res),
             )
             .expect_err("Agent must be rejected from card.reopen");
         ensure!(
@@ -1256,16 +1258,17 @@ steps:
             !resolve_preview["warnings"].as_array().unwrap().is_empty(),
             "card.resolve.preview must warn about active workflow: {resolve_preview}"
         );
-        let _ = world.server_call(
-            "remote-a",
+        let _ = world.client_call(
             "card.resolve",
             json!({
+                "host_id": "remote-a",
                 "card": r1_num,
-                "project_id": raw_pid_res,
+                "project_id": pid_res,
                 "profile_id": "developer",
                 "message": "Duplicate of #130",
                 "request_key": format!("agent-resolve-r1-{seed}"),
             }),
+            Some(&pid_res),
         )?;
         {
             let snap = world.server("remote-a").unwrap().snapshot()?;
@@ -1441,10 +1444,10 @@ steps:
 
             // 2. Create a custom enabled Bot (`sec-auditor`) on `remote-a` with explicit
             //    engine, model, reasoning effort, and role instruction.
-            let sec_bot_resp = world.server_call(
-                "remote-a",
+            let sec_bot_resp = world.client_call(
                 "bot.create",
                 json!({
+                    "host_id": "remote-a",
                     "name": "Sec Auditor",
                     "slug": "sec-auditor",
                     "acp_agent": "agy",
@@ -1452,11 +1455,13 @@ steps:
                     "reasoning_effort": "high",
                     "role_instruction": "Audit security boundaries strictly.",
                 }),
+                None,
             )?;
-            let sec_bot_id = sec_bot_resp["bot"]["id"]
-                .as_str()
-                .context("bot.create missing bot.id")?
-                .to_owned();
+            let sec_bot_id = strip(
+                sec_bot_resp["bot"]["id"]
+                    .as_str()
+                    .context("bot.create missing bot.id")?,
+            );
 
             let unified_dir = world.project_dir(&format!("unified-rt-{seed}"))?;
             exec_remote.register_git_repo(&unified_dir, SimGitRepo::default());
@@ -1576,10 +1581,10 @@ steps:
                 );
             }
             // Disabled Bot must be rejected when explicitly mentioned, then re-enabled.
-            let _ = world.server_call(
-                "remote-a",
+            let _ = world.client_call(
                 "bot.update",
-                json!({ "bot_id": sec_bot_id, "enabled": false }),
+                json!({ "host_id": "remote-a", "bot_id": sec_bot_id, "enabled": false }),
+                None,
             )?;
             let disabled_err = world
                 .client_call(
@@ -1598,10 +1603,10 @@ steps:
                     .contains("disabled"),
                 "expected disabled Bot error, got: {disabled_err:#}"
             );
-            let _ = world.server_call(
-                "remote-a",
+            let _ = world.client_call(
                 "bot.update",
-                json!({ "bot_id": sec_bot_id, "enabled": true }),
+                json!({ "host_id": "remote-a", "bot_id": sec_bot_id, "enabled": true }),
+                None,
             )?;
             world.hit("card_automation.card_bot_slug_mention");
 
@@ -1679,22 +1684,25 @@ steps:
                 }))
             })?;
             {
-                let snap = world.server("remote-a").unwrap().snapshot()?;
-                let card_thread = snap
-                    .chat_threads
-                    .iter()
-                    .find(|t| {
-                        matches!(
-                            &t.owner,
-                            canban_bots::ThreadOwner::Resource(r)
-                                if r.kind == "card" && r.id == raw_cwf
-                        )
-                    })
-                    .context("role-free workflow card thread missing")?;
-                let msgs_resp = world.server_call(
-                    "remote-a",
+                let (card_thread_id, card_thread_bot_id) = {
+                    let snap = world.server("remote-a").unwrap().snapshot()?;
+                    let card_thread = snap
+                        .chat_threads
+                        .iter()
+                        .find(|t| {
+                            matches!(
+                                &t.owner,
+                                canban_bots::ThreadOwner::Resource(r)
+                                    if r.kind == "card" && r.id == raw_cwf
+                            )
+                        })
+                        .context("role-free workflow card thread missing")?;
+                    (card_thread.id.clone(), card_thread.bot_id.clone())
+                };
+                let msgs_resp = world.client_call(
                     "chat.messages.list",
-                    json!({ "thread_id": card_thread.id }),
+                    json!({ "host_id": "remote-a", "thread_id": card_thread_id }),
+                    Some(&pid_u),
                 )?;
                 let msgs: Vec<canban_bots::ChatMessage> =
                     serde_json::from_value(msgs_resp["messages"].clone())
@@ -1708,13 +1716,13 @@ steps:
                 let has_sec_bot = msgs.iter().any(|m| {
                     m.sender_kind == canban_bots::ChatSenderKind::Bot
                         && m.status == canban_bots::ChatMessageStatus::Completed
-                        && m.sender_id == sec_bot_id
+                        && strip(&m.sender_id) == sec_bot_id
                         && m.profile_id.as_deref() == Some("agy")
                 });
                 ensure!(
-                    card_thread.bot_id.is_none(),
+                    card_thread_bot_id.is_none(),
                     "Card thread must remain bot_id=None, got {:?}",
-                    card_thread.bot_id
+                    card_thread_bot_id
                 );
                 ensure!(
                     has_role_free_codex && has_sec_bot,
@@ -1728,21 +1736,24 @@ steps:
             //        (`bot_id == None`, `ChatSenderKind::Agent`, no Bot identity/role leakage).
             //    (b) Targeting a disabled Runtime via `chat.send` is rejected cleanly.
             let card_tid = format!("thread:card:{raw_cwf}");
-            let bot_chat = world.server_call(
-                "remote-a",
+            let bot_chat = world.client_call(
                 "chat.send",
                 json!({
+                    "host_id": "remote-a",
                     "thread_id": card_tid,
                     "bot_id": sec_bot_id,
                     "text": "Audit this card before role-free follow-up",
                     "trigger_turn": true,
                 }),
+                Some(&pid_u),
             )?;
-            let bot_asst_id = bot_chat["assistant_message_id"]
-                .as_str()
-                .context("bot chat.send missing assistant_message_id")?
-                .to_owned();
+            let bot_asst_id = strip(
+                bot_chat["assistant_message_id"]
+                    .as_str()
+                    .context("bot chat.send missing assistant_message_id")?,
+            );
             world.wait_until(10_000, |w| {
+                // [B-ORACLE] Authoritative poll of remote-a thread messages inside immutable wait_until.
                 let resp = w
                     .server("remote-a")
                     .unwrap()
@@ -1754,20 +1765,23 @@ steps:
                 }))
             })?;
 
-            let rt_chat = world.server_call(
-                "remote-a",
+            let rt_chat = world.client_call(
                 "chat.send",
                 json!({
+                    "host_id": "remote-a",
                     "thread_id": card_tid,
                     "text": "@codex check role-free dispatch after bot turn",
                     "trigger_turn": true,
                 }),
+                Some(&pid_u),
             )?;
-            let rt_asst_id = rt_chat["assistant_message_id"]
-                .as_str()
-                .context("runtime chat.send missing assistant_message_id")?
-                .to_owned();
+            let rt_asst_id = strip(
+                rt_chat["assistant_message_id"]
+                    .as_str()
+                    .context("runtime chat.send missing assistant_message_id")?,
+            );
             world.wait_until(10_000, |w| {
+                // [B-ORACLE] Authoritative poll of remote-a thread messages inside immutable wait_until.
                 let resp = w
                     .server("remote-a")
                     .unwrap()
@@ -1779,27 +1793,29 @@ steps:
                 }))
             })?;
             {
-                let snap = world.server("remote-a").unwrap().snapshot()?;
-                let ct = snap
-                    .chat_threads
-                    .iter()
-                    .find(|t| t.id == card_tid)
-                    .context("card thread missing after chat.send")?;
-                ensure!(
-                    ct.bot_id.is_none(),
-                    "Card thread bot_id must stay None after Bot + @codex chat turns, got {:?}",
-                    ct.bot_id
-                );
-                let resp = world.server_call(
-                    "remote-a",
+                {
+                    let snap = world.server("remote-a").unwrap().snapshot()?;
+                    let ct = snap
+                        .chat_threads
+                        .iter()
+                        .find(|t| t.id == card_tid)
+                        .context("card thread missing after chat.send")?;
+                    ensure!(
+                        ct.bot_id.is_none(),
+                        "Card thread bot_id must stay None after Bot + @codex chat turns, got {:?}",
+                        ct.bot_id
+                    );
+                }
+                let resp = world.client_call(
                     "chat.messages.list",
-                    json!({ "thread_id": card_tid }),
+                    json!({ "host_id": "remote-a", "thread_id": card_tid }),
+                    Some(&pid_u),
                 )?;
                 let msgs: Vec<canban_bots::ChatMessage> =
                     serde_json::from_value(resp["messages"].clone())?;
                 let rt_msg = msgs
                     .iter()
-                    .find(|m| m.id == rt_asst_id)
+                    .find(|m| strip(&m.id) == rt_asst_id)
                     .context("role-free @codex chat reply missing")?;
                 ensure!(
                     rt_msg.sender_kind == canban_bots::ChatSenderKind::Agent
@@ -1809,25 +1825,27 @@ steps:
                 );
             }
 
-            let _ = world.server_call(
-                "remote-a",
+            let _ = world.client_call(
                 "config.agents.save",
                 json!({
+                    "host_id": "remote-a",
                     "op": "toggle_agent",
                     "id": "claude",
                     "enabled": false,
                 }),
+                None,
             )?;
             let disabled_rt_err = world
-                .server_call(
-                    "remote-a",
+                .client_call(
                     "chat.send",
                     json!({
+                        "host_id": "remote-a",
                         "thread_id": card_tid,
                         "profile_id": "claude",
                         "text": "Should fail while claude runtime is disabled",
                         "trigger_turn": true,
                     }),
+                    Some(&pid_u),
                 )
                 .expect_err("chat.send targeting a disabled Runtime must be rejected");
             ensure!(
@@ -1836,14 +1854,15 @@ steps:
                     .contains("disabled"),
                 "expected disabled Runtime error from chat.send, got: {disabled_rt_err:#}"
             );
-            let _ = world.server_call(
-                "remote-a",
+            let _ = world.client_call(
                 "config.agents.save",
                 json!({
+                    "host_id": "remote-a",
                     "op": "toggle_agent",
                     "id": "claude",
                     "enabled": true,
                 }),
+                None,
             )?;
         }
 

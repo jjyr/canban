@@ -18,14 +18,18 @@
 //!    `MultiHostClient` routing for `acp.runtimes.list`, `bot.create`, `bot.update`,
 //!    `bot.memory.*`, `bot.schedule.*`, and `chat.send`.
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, UNIX_EPOCH};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use canban_bots::{BotScope, MAIN_BOT_ID, MAIN_THREAD_ID, bot_thread_id};
 use canban_mcp::{
     JSONRPC_VERSION, JsonRpcId, JsonRpcRequest, McpActorKind, McpSourceTrust, McpTokenClaims,
 };
+use canban_transport::{ClientTransport, TcpAuthMode};
 use canban_types::{
     AcpSessionRecord, AcpSessionState, Bot, BotSchedule, ChannelAccountStatus,
     ChannelAccountSummary, ChannelBinding, ChannelBindingKind, ChannelPlatform,
@@ -51,7 +55,7 @@ use serde_json::{Value, json};
 use crate::{
     oracle::InvariantOracle,
     scenarios::finalize_digest,
-    world::{SimWorldConfig, run_with_world},
+    world::{SIM_PORT, SimWorldConfig, run_with_world},
 };
 
 fn verify_sqlite_v30_migration(seed: u64) -> Result<()> {
@@ -1688,6 +1692,7 @@ pub fn run(seed: u64) -> Result<u64> {
 
     let mut cfg = SimWorldConfig::desktop_default(seed, "multihost_chief_aggregation");
     cfg.remote_hosts = vec!["remote-a".into(), "remote-b".into()];
+    cfg.framed_local_transport = true;
     run_with_world(cfg, |world| {
         let mut oracle = InvariantOracle::default();
         world.hit("multihost_chief.sqlite_v30_migration_verified");
@@ -1719,18 +1724,21 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // Retired `host.set_primary` compatibility RPC must remain a non-destructive no-op that
         // keeps `remote-a`'s `main` bot enabled.
-        let retired_resp = world.server_call(
-            "remote-a",
+        let retired_resp = world.client_call(
             "host.set_primary",
-            json!({ "host_id": "local-server", "force": true }),
+            json!({ "host_id": "remote-a", "force": true }),
+            None,
         )?;
         ensure!(
             retired_resp["retired"].as_bool() == Some(true)
                 && retired_resp["is_primary"].as_bool() == Some(true),
             "expected retired host.set_primary compatibility response, got: {retired_resp}"
         );
-        let remote_a_main =
-            world.server_call("remote-a", "bot.get", json!({ "bot_id": MAIN_BOT_ID }))?;
+        let remote_a_main = world.client_call(
+            "bot.get",
+            json!({ "host_id": "remote-a", "bot_id": MAIN_BOT_ID }),
+            None,
+        )?;
         ensure!(
             remote_a_main["bot"]["enabled"].as_bool() == Some(true),
             "remote-a main bot must stay enabled after retired host.set_primary"
@@ -1756,10 +1764,10 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // Confirm `project.create` never auto-provisions a project bot and `bot.create` rejects `scope: "project"`.
-        let remote_a_proj_bots = world.server_call(
-            "remote-a",
+        let remote_a_proj_bots = world.client_call(
             "bot.list",
-            json!({ "scope": "project", "scope_id": pid_a_raw }),
+            json!({ "host_id": "remote-a", "scope": "project", "scope_id": pid_a_raw }),
+            None,
         )?;
         ensure!(
             remote_a_proj_bots["bots"]
@@ -1846,10 +1854,10 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
             None,
         )?;
-        let remote_a_msgs = world.server_call(
-            "remote-a",
+        let remote_a_msgs = world.client_call(
             "chat.messages.list",
-            json!({ "thread_id": remote_a_thread_id_raw, "limit": 50 }),
+            json!({ "host_id": "remote-a", "thread_id": remote_a_thread_id_qual, "limit": 50 }),
+            None,
         )?;
         ensure!(
             serde_json::to_string(&remote_a_msgs)?.contains(&routed_msg_text),
@@ -1870,15 +1878,15 @@ pub fn run(seed: u64) -> Result<u64> {
             .exec_runner("remote-a")
             .unwrap()
             .register_executable("codex", "/sim/bin/codex");
-        world.server_call(
-            "local-server",
+        world.client_call(
             "acp.runtimes.set_default",
-            json!({ "agent": "agy" }),
+            json!({ "host_id": "local", "agent": "agy" }),
+            None,
         )?;
-        world.server_call(
-            "remote-a",
+        world.client_call(
             "acp.runtimes.set_default",
-            json!({ "agent": "codex" }),
+            json!({ "host_id": "remote-a", "agent": "codex" }),
+            None,
         )?;
         let local_rt = world.client_call(
             "acp.runtimes.list",
@@ -1924,7 +1932,6 @@ pub fn run(seed: u64) -> Result<u64> {
             .map(str::to_owned)
             .unwrap_or_else(|| bot_thread_id(&remote_bot_id));
         let remote_bot_raw_id = canban_types::unqualified_entity_id(&remote_bot_id).to_owned();
-        let remote_bot_raw_tid = canban_types::unqualified_entity_id(&remote_bot_tid).to_owned();
 
         ensure!(
             world
@@ -2104,10 +2111,10 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
             None,
         )?;
-        let remote_bot_msgs = world.server_call(
-            "remote-a",
+        let remote_bot_msgs = world.client_call(
             "chat.messages.list",
-            json!({ "thread_id": remote_bot_raw_tid, "limit": 20 }),
+            json!({ "host_id": "remote-a", "thread_id": remote_bot_tid, "limit": 20 }),
+            None,
         )?;
         ensure!(
             serde_json::to_string(&remote_bot_msgs)?.contains(&remote_bot_msg),
@@ -2159,15 +2166,15 @@ pub fn run(seed: u64) -> Result<u64> {
                 .is_some_and(|b| b.name == local_main_name_before),
             "remote-a main bot.update leaked onto local-server main bot"
         );
-        let remote_a_main_msgs_check = world.server_call(
-            "remote-a",
+        let remote_a_main_msgs_check = world.client_call(
             "chat.messages.list",
-            json!({ "thread_id": MAIN_THREAD_ID, "limit": 20 }),
+            json!({ "host_id": "remote-a", "thread_id": remote_a_main_tid_qual, "limit": 20 }),
+            None,
         )?;
-        let local_main_msgs_check = world.server_call(
-            "local-server",
+        let local_main_msgs_check = world.client_call(
             "chat.messages.list",
-            json!({ "thread_id": MAIN_THREAD_ID, "limit": 20 }),
+            json!({ "host_id": "local", "thread_id": MAIN_THREAD_ID, "limit": 20 }),
+            None,
         )?;
         ensure!(
             serde_json::to_string(&remote_a_main_msgs_check)?.contains(&remote_a_main_msg)
@@ -2188,13 +2195,14 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("multihost_chief.host_routed_acp_runtimes_and_bot_ops");
 
         // 3. Cross-host direct `canban_dispatch_card` on `remote-a` via `MAIN_BOT_ID`.
-        world.server_call(
-            "remote-a",
+        world.client_call(
             "bot.update",
             json!({
-                "bot_id": MAIN_BOT_ID,
+                "host_id": "remote-a",
+                "bot_id": qualify_host_id("remote-a", MAIN_BOT_ID),
                 "permission_mode": "auto",
             }),
+            None,
         )?;
         let srv_a = world.server("remote-a").unwrap();
         let tok_a = srv_a.mcp_registry().issue_token(
@@ -2210,6 +2218,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 expires_at: srv_a.now_ms() as i64 + 600_000,
             },
         )?;
+        // [B-INTERNAL] Server-internal MCP tool invocation for `canban_dispatch_card`.
         let disp_a_resp = srv_a
             .mcp_call_in_process(
                 &tok_a,
@@ -2250,17 +2259,23 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("multihost_chief.cross_host_dispatch_verified");
 
         // 3b. Verify `canban_list_hosts` and `canban_remote_call` end-to-end on `local-server`
-        //     with a paired `remote-a` peer in `hosts.json` + deterministic `PeerForwarder`.
+        //     with a paired `remote-a` peer in `hosts.json` + real Noise_XX + zstd + yamux
+        //     `PeerForwarder` over `turmoil::net::TcpStream` (`local-server` -> `remote-a:SIM_PORT`).
         {
             let local_srv = world.server("local-server").unwrap();
             let remote_a_srv = world.server("remote-a").unwrap();
+            let remote_a_pubkey = remote_a_srv.server_pubkey();
+            let peer_kp = world.ephemeral_keypair("peer-forwarder-local-to-remote-a")?;
+            let peer_noise_rng = world.noise_rng("peer-forwarder-local-to-remote-a");
+            remote_a_srv.authorize_device_pubkey("local-server-peer", &peer_kp.public_b64())?;
+            let peer_addr = format!("remote-a:{SIM_PORT}");
             let paired_hosts = canban_types::HostsFile {
                 hosts: vec![canban_types::SavedHost {
                     id: "remote-a".to_owned(),
                     name: "Remote A".to_owned(),
                     transport: canban_types::HostTransport::Tcp {
-                        addr: "10.0.0.2:7742".to_owned(),
-                        server_pubkey: Some("sim-remote-a-pubkey".to_owned()),
+                        addr: peer_addr.clone(),
+                        server_pubkey: Some(remote_a_pubkey.clone()),
                         tailscale_auth: false,
                     },
                     ssh_target: None,
@@ -2274,13 +2289,90 @@ pub fn run(seed: u64) -> Result<u64> {
                 local_srv.home.join("config/hosts.json"),
                 serde_json::to_vec_pretty(&paired_hosts)?,
             )?;
-            let remote_a_clone = remote_a_srv.clone();
-            local_srv.set_peer_forwarder(Some(std::sync::Arc::new(
-                move |peer, method, params, _req_key| {
-                    ensure!(peer.id == "remote-a", "unexpected peer {}", peer.id);
-                    remote_a_clone.call(method, params)
-                },
-            )));
+
+            // Dial `remote-a:SIM_PORT` from `local-server`'s Turmoil runtime over real
+            // `turmoil::net::TcpStream` + Noise_XX + zstd + yamux.
+            let local_rt = world.servers["local-server"]
+                .rt_handle
+                .lock()
+                .unwrap()
+                .clone()
+                .context("local-server Tokio runtime handle missing")?;
+            let (conn_tx, mut conn_rx) = tokio::sync::oneshot::channel();
+            {
+                let addr_dial = peer_addr.clone();
+                let pk_dial = remote_a_pubkey.clone();
+                let kp_dial = Arc::clone(&peer_kp);
+                let rng_dial = Arc::clone(&peer_noise_rng);
+                local_rt.spawn(async move {
+                    let res = async {
+                        let stream = turmoil::net::TcpStream::connect(addr_dial.as_str())
+                            .await
+                            .with_context(|| format!("turmoil peer connect {addr_dial}"))?;
+                        let transport = ClientTransport::connect_stream_async(
+                            stream,
+                            addr_dial,
+                            Some(pk_dial),
+                            TcpAuthMode::Key,
+                            "local-server-peer".into(),
+                            kp_dial.as_ref(),
+                            rng_dial.as_ref(),
+                        )
+                        .await?;
+                        Ok::<_, anyhow::Error>(Arc::new(transport))
+                    }
+                    .await;
+                    let _ = conn_tx.send(res);
+                });
+            }
+            let conn_start = world.elapsed_ms();
+            let peer_transport = loop {
+                match conn_rx.try_recv() {
+                    Ok(res) => break res?,
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                        if world.elapsed_ms().saturating_sub(conn_start) >= 15_000 {
+                            bail!("timed out dialing peer transport local-server -> {peer_addr}");
+                        }
+                        world.step_once()?;
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                        bail!("peer transport connect task cancelled");
+                    }
+                }
+            };
+
+            // Synchronization primitives ensuring deterministic step count when driving
+            // synchronous `PeerForwarder` over the simulated Turmoil network.
+            let spawned_flag = Arc::new(AtomicBool::new(false));
+            let reply_sent_flag = Arc::new(AtomicBool::new(false));
+            let (stage_tx, stage_rx) = std::sync::mpsc::channel::<()>();
+
+            {
+                let peer_tx = Arc::clone(&peer_transport);
+                let forward_rt = local_rt.clone();
+                let spawned_cb = Arc::clone(&spawned_flag);
+                let reply_sent_cb = Arc::clone(&reply_sent_flag);
+                let stage_cb = stage_tx.clone();
+                local_srv.set_peer_forwarder(Some(Arc::new(
+                    move |peer, method, params, _req_key| {
+                        ensure!(peer.id == "remote-a", "unexpected peer {}", peer.id);
+                        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+                        let tx = Arc::clone(&peer_tx);
+                        let m = method.to_owned();
+                        let reply_flag = Arc::clone(&reply_sent_cb);
+                        forward_rt.spawn(async move {
+                            let res = tx.call_async(&m, &params).await;
+                            let _ = reply_tx.send(res);
+                            reply_flag.store(true, Ordering::SeqCst);
+                        });
+                        spawned_cb.store(true, Ordering::SeqCst);
+                        let _ = stage_cb.send(());
+                        reply_rx
+                            .recv_timeout(Duration::from_secs(30))
+                            .map_err(|e| anyhow::anyhow!("peer forward {method} timed out: {e}"))?
+                    },
+                )));
+            }
 
             let tok_local = local_srv.mcp_registry().issue_token(
                 "sess-local-main",
@@ -2295,6 +2387,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     expires_at: local_srv.now_ms() as i64 + 600_000,
                 },
             )?;
+            // [B-INTERNAL] Server-internal MCP tool invocation for `canban_list_hosts`.
             let list_hosts_resp = local_srv
                 .mcp_call_in_process(
                     &tok_local,
@@ -2316,9 +2409,18 @@ pub fn run(seed: u64) -> Result<u64> {
                 "canban_list_hosts must include paired peer remote-a: {list_hosts_text}"
             );
 
-            let remote_call_resp = local_srv
-                .mcp_call_in_process(
-                    &tok_local,
+            let wire_before = peer_transport
+                .transport_wire_stats()
+                .context("peer transport wire stats missing before forward")?;
+            let (mcp_tx, mcp_rx) = std::sync::mpsc::channel();
+            let srv_for_mcp = Arc::clone(&local_srv);
+            let tok_for_mcp = tok_local.clone();
+            let stage_done = stage_tx.clone();
+            let mcp_join = std::thread::spawn(move || {
+                // [B-INTERNAL] Server-internal MCP tool invocation whose `PeerForwarder`
+                // traverses real `turmoil::net::TcpStream` + Noise_XX + zstd + yamux.
+                let res = srv_for_mcp.mcp_call_in_process(
+                    &tok_for_mcp,
                     JsonRpcRequest {
                         jsonrpc: JSONRPC_VERSION.to_owned(),
                         id: Some(JsonRpcId::Number(102)),
@@ -2332,8 +2434,41 @@ pub fn run(seed: u64) -> Result<u64> {
                             }
                         }),
                     },
-                )
+                );
+                let _ = mcp_tx.send(res);
+                let _ = stage_done.send(());
+            });
+            // Wait deterministically until `PeerForwarder` has queued the async RPC on `local_rt`
+            // (or the MCP call returned early on error) before stepping `turmoil::Sim`.
+            stage_rx
+                .recv_timeout(Duration::from_secs(10))
+                .context("waiting for PeerForwarder spawn barrier")?;
+            let fwd_start = world.elapsed_ms();
+            if spawned_flag.load(Ordering::SeqCst) {
+                while !reply_sent_flag.load(Ordering::SeqCst) {
+                    if world.elapsed_ms().saturating_sub(fwd_start) >= 15_000 {
+                        bail!("timed out pumping turmoil peer forward to remote-a");
+                    }
+                    world.step_once()?;
+                }
+            }
+            let remote_call_resp = mcp_rx
+                .recv_timeout(Duration::from_secs(10))
+                .context("canban_remote_call worker channel closed")?
                 .context("canban_remote_call response missing")?;
+            mcp_join
+                .join()
+                .map_err(|_| anyhow::anyhow!("canban_remote_call worker thread panicked"))?;
+
+            let wire_after = peer_transport
+                .transport_wire_stats()
+                .context("peer transport wire stats missing after forward")?;
+            ensure!(
+                wire_after.wire_bytes > wire_before.wire_bytes
+                    && wire_after.total_frames > wire_before.total_frames,
+                "PeerForwarder must send/receive real Noise+yamux frames over turmoil TCP: before={wire_before:?} after={wire_after:?}"
+            );
+
             let remote_call_text = remote_call_resp
                 .result
                 .as_ref()
@@ -2352,13 +2487,14 @@ pub fn run(seed: u64) -> Result<u64> {
         }
 
         // 4. Host disconnect (`host_offline == true`) & reconnect idempotency on `remote-b`.
-        world.server_call(
-            "remote-b",
+        world.client_call(
             "bot.update",
             json!({
-                "bot_id": MAIN_BOT_ID,
+                "host_id": "remote-b",
+                "bot_id": qualify_host_id("remote-b", MAIN_BOT_ID),
                 "permission_mode": "auto",
             }),
+            None,
         )?;
         let srv_b = world.server("remote-b").unwrap();
         let tok_b = srv_b.mcp_registry().issue_token(
@@ -2374,6 +2510,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 expires_at: srv_b.now_ms() as i64 + 600_000,
             },
         )?;
+        // [B-INTERNAL] Server-internal MCP tool invocation for `canban_ask_user`.
         let ask_b_resp = srv_b
             .mcp_call_in_process(
                 &tok_b,
@@ -2461,25 +2598,26 @@ pub fn run(seed: u64) -> Result<u64> {
             );
         }
 
-        let act_b_raw = canban_types::unqualified_entity_id(&act_b_qual).to_owned();
         let req_key_b = format!("mh-reconnect-idemp-{seed}");
-        let res_b1 = world.server_call(
-            "remote-b",
+        let res_b1 = world.client_call(
             "action.resolve",
             json!({
-                "action_id": act_b_raw,
+                "host_id": "remote-b",
+                "action_id": act_b_qual,
                 "resolution_request_key": req_key_b,
                 "choice": "approve",
             }),
+            None,
         )?;
-        let res_b2 = world.server_call(
-            "remote-b",
+        let res_b2 = world.client_call(
             "action.resolve",
             json!({
-                "action_id": act_b_raw,
+                "host_id": "remote-b",
+                "action_id": act_b_qual,
                 "resolution_request_key": req_key_b,
                 "choice": "approve",
             }),
+            None,
         )?;
         ensure!(
             res_b1["idempotent"].as_bool() == Some(false)
@@ -2504,10 +2642,10 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
             Some(&pid_a_qual),
         )?;
-        let local_main_msgs = world.server_call(
-            "local-server",
+        let local_main_msgs = world.client_call(
             "chat.messages.list",
-            json!({ "thread_id": MAIN_THREAD_ID, "limit": 20 }),
+            json!({ "host_id": "local", "thread_id": MAIN_THREAD_ID, "limit": 20 }),
+            None,
         )?;
         ensure!(
             local_main_msgs["messages"]
@@ -2515,10 +2653,10 @@ pub fn run(seed: u64) -> Result<u64> {
                 .is_some_and(|arr| arr.iter().any(|m| m.to_string().contains(&local_main_msg))),
             "chat.send to local MAIN_THREAD_ID with remote active_project_id must route to local: {local_main_msgs}"
         );
-        let remote_a_main_msgs = world.server_call(
-            "remote-a",
+        let remote_a_main_msgs = world.client_call(
             "chat.messages.list",
-            json!({ "thread_id": MAIN_THREAD_ID, "limit": 20 }),
+            json!({ "host_id": "remote-a", "thread_id": remote_a_main_tid_qual, "limit": 20 }),
+            None,
         )?;
         ensure!(
             !remote_a_main_msgs["messages"]
