@@ -1,22 +1,15 @@
-use super::mobile_ui::Mounted;
-use crate::{exec::SimGitRepo, world::SimWorld};
+use crate::{
+    exec::SimGitRepo,
+    ui_probe::{SimMountedTree, SimPropHandle, new_headless_core},
+    world::SimWorld,
+};
 use anyhow::{Context, Result, ensure};
 use canban_types::Snapshot;
 use canban_ui::{navigation, presenter::Ui, review, terminals};
 use canban_ui_kit::{Variant, action};
-use nsh_core::{
-    ApproxTextEngine, Core,
-    element::{JsHost, JsIn, JsOwned, JsValue, Local, PropError, Root, TsTypes},
-    geometry::size,
-    prelude::*,
-    time::Clock,
-};
+use nsh_core::{ApproxTextEngine, Core, element::Root, prelude::*, time::Clock};
 use serde_json::{Value, json};
-use std::{
-    collections::VecDeque,
-    sync::{Arc, Mutex},
-    time::{Duration, UNIX_EPOCH},
-};
+use std::collections::VecDeque;
 use tokio::sync::oneshot;
 
 struct Request {
@@ -35,28 +28,7 @@ struct Observation {
     files: Vec<String>,
 }
 
-#[derive(Clone, Default)]
-struct Probe(Arc<Mutex<Observation>>);
-
-impl PartialEq for Probe {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl Local for Probe {}
-
-impl JsValue for Probe {
-    fn ts_type(_: &mut TsTypes) -> String {
-        "never".into()
-    }
-    fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
-        Err(PropError("Rust-only simulation result".into()))
-    }
-    fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
-        Err(PropError("Rust-only simulation result".into()))
-    }
-}
+type Probe = SimPropHandle<Observation>;
 
 #[derive(Clone, PartialEq, Props)]
 struct GitWorkspaceProps {
@@ -200,7 +172,7 @@ fn complete(world: &mut SimWorld, request: Request) -> Result<Value> {
 fn drain(
     world: &mut SimWorld,
     core: &mut Core<ApproxTextEngine>,
-    mounted: &mut Mounted,
+    mounted: &mut SimMountedTree,
     clock: &Clock,
     probe: &Probe,
     mut hold: impl FnMut(&Request) -> bool,
@@ -359,10 +331,8 @@ pub(super) fn verify(world: &mut SimWorld) -> Result<()> {
     );
     let now_ms = world.now_ms();
     let seed = world.trace.seed();
-    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+    let (mut core, clock) = new_headless_core(1440., 900., now_ms);
     let _clock = clock.enter();
-    let mut core = Core::new(ApproxTextEngine, size(px(1440.), px(900.)));
-    core.set_components(nsh_base::registry());
     let probe = Probe::default();
     let capture = probe.clone();
     let before_cd = json!(before);
@@ -378,7 +348,7 @@ pub(super) fn verify(world: &mut SimWorld) -> Result<()> {
         seed: seed.into(),
         now_ms: now_ms.into(),
     }));
-    let mut mounted = Mounted::default();
+    let mut mounted = SimMountedTree::default();
     mounted.pump(&mut core, &clock);
     let diff_button = "View terminal changes in Git";
     if mounted.node(diff_button).is_some() {

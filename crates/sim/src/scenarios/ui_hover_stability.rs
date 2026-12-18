@@ -1,5 +1,8 @@
 //! Mount desktop views and preserve their interaction identity during background updates.
-use crate::trace::{EventTrace, record_coverage_hit};
+use crate::{
+    trace::{EventTrace, record_coverage_hit},
+    ui_probe::{SimMountedTree, SimPropHandle},
+};
 use anyhow::{Context, Result, ensure};
 use canban_types::{
     Bot, BotScope, Card, ChatContentPart, ChatDeltaPatch, ChatMessage, ChatMessageStatus,
@@ -12,12 +15,8 @@ use canban_ui::{
     workflows,
 };
 use nsh_core::{
-    ApproxTextEngine, Core, EventKind, EventMask, EventPayload, MountItem, NodeId,
-    element::{JsHost, JsIn, JsOwned, JsValue, Local, PropError, Root, TsTypes},
-    geometry::size,
-    prelude::*,
-    tailwind::state,
-    time::Clock,
+    ApproxTextEngine, Core, EventKind, EventPayload, NodeId, element::Root, geometry::size,
+    prelude::*, tailwind::state, time::Clock,
 };
 use serde_json::{Value, json};
 use std::{
@@ -687,229 +686,7 @@ fn review_preview() -> ReviewPreview {
     })
 }
 
-#[derive(Default)]
-struct Node {
-    label: Option<String>,
-    text: String,
-    max_lines: u32,
-    ellipsize: Option<nsh_core::EllipsizeMode>,
-    overflow_hidden: bool,
-    hidden: bool,
-    opacity_zero: bool,
-    events: EventMask,
-    states: u16,
-    selected: bool,
-    disabled: bool,
-    input_value: String,
-    parent: Option<NodeId>,
-    frame: Option<nsh_core::geometry::Bounds<nsh_core::geometry::Points>>,
-}
-
-impl Node {
-    fn hoverable(&self) -> bool {
-        self.states & state::HOVERED != 0
-    }
-
-    fn interactive(&self) -> bool {
-        self.label.as_deref() != Some(APPLY)
-            && (self.hoverable() || self.events.contains(EventKind::Press))
-    }
-}
-
-#[derive(Default)]
-struct Mounted {
-    nodes: BTreeMap<NodeId, Node>,
-    order: Vec<NodeId>,
-    keymap: Arc<nsh_core::keymap::Keymap>,
-}
-
-#[derive(Default)]
-struct Changes {
-    created: Vec<NodeId>,
-    detached: Vec<NodeId>,
-    deleted: Vec<NodeId>,
-    hover_tracking_lost: BTreeSet<NodeId>,
-}
-
-impl Mounted {
-    fn pump(&mut self, core: &mut Core<ApproxTextEngine>, clock: &Clock) -> Result<Changes> {
-        let mut changes = Changes::default();
-        for _ in 0..32 {
-            clock.advance_to(clock.now() + Duration::from_millis(16));
-            core.run_frame(clock.now());
-            core.run_component_tasks();
-            let Some(batch) = core.commit() else {
-                if !core.wants_frame() {
-                    return Ok(changes);
-                }
-                continue;
-            };
-            for item in batch.items {
-                match item {
-                    MountItem::TreeOrder(order) => self.order = order,
-                    MountItem::Create { id, .. } => {
-                        changes.created.push(id);
-                        self.nodes.insert(id, Node::default());
-                    }
-                    MountItem::Remove { id } => {
-                        changes.detached.push(id);
-                        self.nodes.entry(id).or_default().parent = None;
-                    }
-                    MountItem::Delete { id } => {
-                        changes.deleted.push(id);
-                        self.nodes.remove(&id);
-                    }
-                    MountItem::Insert { child, parent, .. } => {
-                        self.nodes.entry(child).or_default().parent = Some(parent);
-                    }
-                    MountItem::TrackStates { id, states } => {
-                        let node = self.nodes.entry(id).or_default();
-                        // NSH forgets reported state bits as soon as they stop being tracked.
-                        if node.hoverable() && states & state::HOVERED == 0 {
-                            changes.hover_tracking_lost.insert(id);
-                        }
-                        node.states = states;
-                    }
-                    MountItem::Events { id, events } => {
-                        self.nodes.entry(id).or_default().events = events;
-                    }
-                    MountItem::ProjectStates { id, states } => {
-                        self.nodes.entry(id).or_default().selected = states & state::SELECTED != 0;
-                    }
-                    MountItem::ViewProps { id, props } => {
-                        let node = self.nodes.entry(id).or_default();
-                        node.label = props.accessibility.label.as_ref().map(ToString::to_string);
-                        node.disabled = props.accessibility.state.disabled;
-                        if props.accessibility.state.selected {
-                            node.selected = true;
-                        }
-                    }
-                    MountItem::InputValue { id, text, .. } => {
-                        self.nodes.entry(id).or_default().input_value = text;
-                    }
-                    MountItem::AccessibilityLabel { id, label } => {
-                        self.nodes.entry(id).or_default().label =
-                            label.as_ref().map(ToString::to_string);
-                    }
-                    MountItem::ViewStyle { id, style } => {
-                        let node = self.nodes.entry(id).or_default();
-                        node.overflow_hidden = style.overflow_hidden;
-                        node.hidden = style.hidden;
-                        node.opacity_zero = style.opacity == 0.0;
-                    }
-                    MountItem::Text { id, text, .. } => {
-                        let node = self.nodes.entry(id).or_default();
-                        node.text.clone_from(&text.text);
-                        node.max_lines = text.max_lines;
-                        node.ellipsize = Some(text.ellipsize);
-                    }
-                    MountItem::Keymap(keys) => self.keymap = keys,
-                    MountItem::Frame { id, frame } => {
-                        self.nodes.entry(id).or_default().frame = Some(frame);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        anyhow::bail!("headless mount did not settle within 32 manual frames")
-    }
-
-    fn pump_with_layout(
-        &mut self,
-        core: &mut Core<ApproxTextEngine>,
-        clock: &Clock,
-    ) -> Result<Changes> {
-        let mut total_changes = Changes::default();
-        let mut events = Vec::new();
-        for _ in 0..8 {
-            let changes = self.pump(core, clock)?;
-            total_changes.created.extend(changes.created);
-            total_changes.detached.extend(changes.detached);
-            total_changes.deleted.extend(changes.deleted);
-            total_changes
-                .hover_tracking_lost
-                .extend(changes.hover_tracking_lost);
-            events.clear();
-            core.take_events(&mut events);
-            let mut dispatched = false;
-            for ev in events.drain(..) {
-                if let nsh_core::element::JsEvent::Event(id, kind, payload) = ev
-                    && kind == EventKind::Layout
-                {
-                    dispatched |= core.component_event(id, kind, &payload);
-                }
-            }
-            if !dispatched && !core.wants_frame() {
-                return Ok(total_changes);
-            }
-        }
-        Ok(total_changes)
-    }
-
-    fn has_text(&self, expected: &str) -> bool {
-        self.nodes.values().any(|node| node.text == expected)
-    }
-
-    fn abs_rect(&self, id: NodeId) -> Option<(f32, f32, f32, f32)> {
-        let frame = self.nodes.get(&id)?.frame?;
-        let mut x = frame.origin.x.0;
-        let mut y = frame.origin.y.0;
-        let mut cur = self.nodes.get(&id)?.parent;
-        while let Some(pid) = cur {
-            let Some(pnode) = self.nodes.get(&pid) else {
-                break;
-            };
-            if let Some(pframe) = pnode.frame {
-                x += pframe.origin.x.0;
-                y += pframe.origin.y.0;
-            }
-            cur = pnode.parent;
-        }
-        Some((x, y, frame.size.width.0, frame.size.height.0))
-    }
-
-    fn controls(&self) -> BTreeMap<NodeId, String> {
-        let mut names = BTreeMap::new();
-        for &id in &self.order {
-            if let Some(node) = self.nodes.get(&id)
-                && node.interactive()
-                && let Some(label) = &node.label
-            {
-                names.insert(id, label.clone());
-            }
-        }
-        // Text buttons can expose their name as a child text node instead of a label.
-        // Walk the native tree in order and use the first readable text owned by each control.
-        for id in &self.order {
-            let Some(node) = self.nodes.get(id) else {
-                continue;
-            };
-            let text = node.text.trim();
-            if !text.chars().any(char::is_alphabetic) {
-                continue;
-            }
-            let mut ancestor = Some(*id);
-            while let Some(id) = ancestor {
-                let Some(node) = self.nodes.get(&id) else {
-                    break;
-                };
-                if node.interactive() {
-                    names.entry(id).or_insert_with(|| text.to_owned());
-                    break;
-                }
-                ancestor = node.parent;
-            }
-        }
-        for &id in &self.order {
-            if self.nodes.get(&id).is_some_and(Node::interactive) {
-                names
-                    .entry(id)
-                    .or_insert_with(|| "Unlabelled control".into());
-            }
-        }
-        names
-    }
-}
+type Mounted = SimMountedTree;
 
 pub(super) fn run(seed: u64) -> Result<u64> {
     // Noon UTC, away from the 06:00 Inbox cutoff.
@@ -1127,7 +904,7 @@ fn verify_rail_long_title_geometry(now_ms: u64, trace: &mut EventTrace) -> Resul
     }));
     let mut mounted = Mounted::default();
     mounted
-        .pump(&mut core, &clock)
+        .pump_changes(&mut core, &clock)
         .context("initial mount of RailLongTitleProbe")?;
 
     let sidebar_width = canban_ui::rail::WORKSPACE_SIDEBAR_WIDTH;
@@ -1227,7 +1004,7 @@ fn verify_rail_long_title_geometry(now_ms: u64, trace: &mut EventTrace) -> Resul
             "MouseEnter was not handled on {row_kind} ({hover_row_id})"
         );
         mounted
-            .pump(&mut core, &clock)
+            .pump_changes(&mut core, &clock)
             .with_context(|| format!("pump after MouseEnter on {row_kind}"))?;
 
         let row_after = mounted
@@ -1417,7 +1194,7 @@ fn verify_chat_running_command_geometry(now_ms: u64, trace: &mut EventTrace) -> 
     }));
     let mut mounted = Mounted::default();
     mounted
-        .pump(&mut core, &clock)
+        .pump_changes(&mut core, &clock)
         .context("initial mount of ChatRunningCommandProbe")?;
 
     let summary_text_id = mounted
@@ -1440,7 +1217,7 @@ fn verify_chat_running_command_geometry(now_ms: u64, trace: &mut EventTrace) -> 
     let mut summary_btn_id = None;
     while let Some(pid) = cur {
         if let Some(pnode) = mounted.nodes.get(&pid) {
-            if pnode.interactive() {
+            if pnode.interactive_excluding(Some(APPLY)) {
                 summary_btn_id = Some(pid);
                 break;
             }
@@ -1707,7 +1484,7 @@ fn verify_chrome_bar_long_title_geometry(now_ms: u64, trace: &mut EventTrace) ->
     let mut open_task_btn_id = None;
     while let Some(pid) = cur {
         if let Some(pnode) = mounted.nodes.get(&pid) {
-            if pnode.interactive() {
+            if pnode.interactive_excluding(Some(APPLY)) {
                 open_task_btn_id = Some(pid);
                 break;
             }
@@ -1954,7 +1731,7 @@ fn verify_task_brief_and_outcome_report(now_ms: u64, trace: &mut EventTrace) -> 
     }));
     let mut mounted = Mounted::default();
     mounted
-        .pump(&mut core, &clock)
+        .pump_changes(&mut core, &clock)
         .context("initial mount of TaskBriefOutcomeProbe")?;
 
     let check_bounded = |id: NodeId, what: &str| -> Result<(f32, f32, f32, f32)> {
@@ -2077,7 +1854,9 @@ fn inspect_surface(
         now_ms: now_ms.into(),
     }));
     let mut mounted = Mounted::default();
-    mounted.pump(&mut core, &clock).context("initial mount")?;
+    mounted
+        .pump_changes(&mut core, &clock)
+        .context("initial mount")?;
     let driver = mounted
         .nodes
         .iter()
@@ -2086,7 +1865,7 @@ fn inspect_surface(
     validate_fixture(surface, &mounted)?;
 
     for (step, perturbation) in Perturbation::for_surface(surface).enumerate() {
-        let before = mounted.controls();
+        let before = mounted.controls(Some(APPLY));
         let mut hovered = BTreeSet::new();
         for &id in before.keys() {
             if mounted.nodes[&id].hoverable() {
@@ -2100,7 +1879,7 @@ fn inspect_surface(
             perturbation.name()
         );
         let arming = mounted
-            .pump(&mut core, &clock)
+            .pump_changes(&mut core, &clock)
             .context("set hover states")?;
         ensure!(
             hovered.iter().all(|id| !arming.deleted.contains(id)
@@ -2115,7 +1894,7 @@ fn inspect_surface(
             perturbation.name(),
         );
         let changes = mounted
-            .pump(&mut core, &clock)
+            .pump_changes(&mut core, &clock)
             .with_context(|| perturbation.name())?;
         let expected_text: &[&str] = match (surface, perturbation) {
             (Surface::UtilityBar, Perturbation::UtilityClock) => {
@@ -2140,7 +1919,7 @@ fn inspect_surface(
                 "UtilityBar must display Gemini weekly summary on the agy chip, not exhausted 3p-weekly"
             );
         }
-        let after = mounted.controls();
+        let after = mounted.controls(Some(APPLY));
         let start = violations.len();
         for (&id, label) in &before {
             let deleted = changes.deleted.contains(&id);
@@ -2210,7 +1989,7 @@ fn validate_fixture(surface: Surface, mounted: &Mounted) -> Result<()> {
         Surface::Schedules => &["Run now"],
         _ => &[],
     };
-    let controls = mounted.controls();
+    let controls = mounted.controls(Some(APPLY));
     for label in expected {
         ensure!(
             controls.iter().any(|(id, name)| (name == label
@@ -2290,7 +2069,7 @@ fn verify_chat_composer_height_geometry(now_ms: u64, trace: &mut EventTrace) -> 
     }));
     let mut mounted = Mounted::default();
     mounted
-        .pump(&mut core, &clock)
+        .pump_changes(&mut core, &clock)
         .context("initial mount of ChatComposerHeightProbe")?;
 
     let apply_id = mounted
@@ -2313,7 +2092,7 @@ fn verify_chat_composer_height_geometry(now_ms: u64, trace: &mut EventTrace) -> 
                 "composer step trigger did not handle press"
             );
             mounted
-                .pump(&mut core, &clock)
+                .pump_changes(&mut core, &clock)
                 .with_context(|| format!("pump composer step {idx}"))?;
         }
         let msg_id = mounted
@@ -2652,7 +2431,7 @@ fn verify_composer_queue_bar_geometry(now_ms: u64, trace: &mut EventTrace) -> Re
         }));
         let mut mounted = Mounted::default();
         mounted
-            .pump(&mut core, &clock)
+            .pump_changes(&mut core, &clock)
             .with_context(|| format!("mount Chats composer at width={viewport_w}"))?;
 
         for forbidden in ["Steer", "Queue"] {
@@ -2698,7 +2477,7 @@ fn verify_composer_queue_bar_geometry(now_ms: u64, trace: &mut EventTrace) -> Re
         }));
         let mut mounted = Mounted::default();
         mounted
-            .pump(&mut core, &clock)
+            .pump_changes(&mut core, &clock)
             .context("mount idle Task Conversation composer")?;
 
         let send_id = mounted
@@ -2732,7 +2511,7 @@ fn verify_composer_queue_bar_geometry(now_ms: u64, trace: &mut EventTrace) -> Re
         }));
         let mut mounted = Mounted::default();
         mounted
-            .pump(&mut core, &clock)
+            .pump_changes(&mut core, &clock)
             .with_context(|| format!("mount streaming Task Conversation at width={viewport_w}"))?;
 
         for forbidden in ["Steer", "Queue"] {
@@ -2779,7 +2558,7 @@ fn verify_composer_queue_bar_geometry(now_ms: u64, trace: &mut EventTrace) -> Re
             core.component_event(queue_btn_id, EventKind::Press, &EventPayload::None),
             "[task-streaming width={viewport_w}] pressing Queue button was not handled"
         );
-        mounted.pump(&mut core, &clock).with_context(|| {
+        mounted.pump_changes(&mut core, &clock).with_context(|| {
             format!("pump after enqueueing in Task Conversation at width={viewport_w}")
         })?;
         assert_desktop_queue_bar_layers(&mounted, "task-streaming", viewport_w, &quoted_preview)?;
@@ -2810,28 +2589,7 @@ struct ChromeSyncRpcRequest {
     response: oneshot::Sender<Result<Value>>,
 }
 
-#[derive(Clone, Default)]
-struct ChromeSyncRpcHarness(Arc<Mutex<VecDeque<ChromeSyncRpcRequest>>>);
-
-impl PartialEq for ChromeSyncRpcHarness {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl Local for ChromeSyncRpcHarness {}
-
-impl JsValue for ChromeSyncRpcHarness {
-    fn ts_type(_: &mut TsTypes) -> String {
-        "never".into()
-    }
-    fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
-        Err(PropError("Rust-only simulation harness".into()))
-    }
-    fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
-        Err(PropError("Rust-only simulation harness".into()))
-    }
-}
+type ChromeSyncRpcHarness = SimPropHandle<VecDeque<ChromeSyncRpcRequest>>;
 
 #[derive(Clone, PartialEq, Props)]
 struct ChromeBarGitSyncProps {
@@ -3048,7 +2806,7 @@ fn verify_chrome_bar_git_sync_and_task_btn(
         let mut cur = mounted.nodes.get(&child_id)?.parent;
         while let Some(pid) = cur {
             let pnode = mounted.nodes.get(&pid)?;
-            if pnode.interactive() {
+            if pnode.interactive_excluding(Some(APPLY)) {
                 return Some(pid);
             }
             cur = pnode.parent;
@@ -3190,7 +2948,8 @@ fn verify_chrome_bar_git_sync_and_task_btn(
 
     // Verify unrelated controls remain live (not frozen) while git.sync is in flight.
     ensure!(
-        mounted.nodes.contains_key(&task_btn_id) && mounted.nodes[&task_btn_id].interactive(),
+        mounted.nodes.contains_key(&task_btn_id)
+            && mounted.nodes[&task_btn_id].interactive_excluding(Some(APPLY)),
         "'Task ↗' button must remain interactive while git.sync is in flight"
     );
     ensure!(
@@ -3312,28 +3071,7 @@ struct RailArchiveRpcRequest {
     response: oneshot::Sender<Result<Value>>,
 }
 
-#[derive(Clone, Default)]
-struct RailArchiveRpcQueue(Arc<Mutex<VecDeque<RailArchiveRpcRequest>>>);
-
-impl PartialEq for RailArchiveRpcQueue {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl Local for RailArchiveRpcQueue {}
-
-impl JsValue for RailArchiveRpcQueue {
-    fn ts_type(_: &mut TsTypes) -> String {
-        "never".into()
-    }
-    fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
-        Err(PropError("Rust-only simulation RPC queue".into()))
-    }
-    fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
-        Err(PropError("Rust-only simulation RPC queue".into()))
-    }
-}
+type RailArchiveRpcQueue = SimPropHandle<VecDeque<RailArchiveRpcRequest>>;
 
 #[derive(Clone, PartialEq, Props)]
 struct RailOrderArchiveProps {
@@ -3569,7 +3307,7 @@ fn verify_rail_stable_order_and_task_archive(now_ms: u64, trace: &mut EventTrace
     }));
     let mut mounted = Mounted::default();
     mounted
-        .pump(&mut core, &clock)
+        .pump_changes(&mut core, &clock)
         .context("initial mount of RailOrderArchiveProbe")?;
 
     let sidebar_width = canban_ui::rail::WORKSPACE_SIDEBAR_WIDTH;
@@ -3626,7 +3364,7 @@ fn verify_rail_stable_order_and_task_archive(now_ms: u64, trace: &mut EventTrace
         "rail bump trigger did not handle press"
     );
     mounted
-        .pump(&mut core, &clock)
+        .pump_changes(&mut core, &clock)
         .context("pump after older thread last_message_at bump")?;
     assert_stable_order(&mounted, "after-last-message-bump")?;
 
@@ -3669,7 +3407,7 @@ fn verify_rail_stable_order_and_task_archive(now_ms: u64, trace: &mut EventTrace
         "task row did not handle MouseEnter"
     );
     mounted
-        .pump(&mut core, &clock)
+        .pump_changes(&mut core, &clock)
         .context("pump after task row hover")?;
 
     let text_after = mounted
@@ -3702,7 +3440,7 @@ fn verify_rail_stable_order_and_task_archive(now_ms: u64, trace: &mut EventTrace
         "'Archive task' button did not handle press"
     );
     mounted
-        .pump(&mut core, &clock)
+        .pump_changes(&mut core, &clock)
         .context("pump after clicking 'Archive task' (in-flight)")?;
 
     let req1 = rpc
@@ -3733,7 +3471,7 @@ fn verify_rail_stable_order_and_task_archive(now_ms: u64, trace: &mut EventTrace
         .response
         .send(Err(anyhow::anyhow!("simulated card.archive failure")));
     mounted
-        .pump(&mut core, &clock)
+        .pump_changes(&mut core, &clock)
         .context("pump after card.archive RPC error rollback")?;
 
     ensure!(
@@ -3758,7 +3496,7 @@ fn verify_rail_stable_order_and_task_archive(now_ms: u64, trace: &mut EventTrace
         "'Archive task' button did not handle second press"
     );
     mounted
-        .pump(&mut core, &clock)
+        .pump_changes(&mut core, &clock)
         .context("pump after second 'Archive task' press")?;
 
     let req2 = rpc
@@ -3785,7 +3523,7 @@ fn verify_rail_stable_order_and_task_archive(now_ms: u64, trace: &mut EventTrace
         .response
         .send(Ok(serde_json::to_value(&archived_card)?));
     mounted
-        .pump(&mut core, &clock)
+        .pump_changes(&mut core, &clock)
         .context("pump after card.archive RPC Ok completion")?;
 
     ensure!(
@@ -4006,7 +3744,7 @@ fn verify_branch_diff_summary_geometry(now_ms: u64, trace: &mut EventTrace) -> R
     }));
     let mut mounted = Mounted::default();
     mounted
-        .pump(&mut core, &clock)
+        .pump_changes(&mut core, &clock)
         .context("initial mount of BranchDiffSummaryProbe")?;
 
     let check_bounded = |mounted: &Mounted,
@@ -4086,7 +3824,7 @@ fn verify_branch_diff_summary_geometry(now_ms: u64, trace: &mut EventTrace) -> R
         "DiffSummary expand toggle did not handle Press"
     );
     mounted
-        .pump(&mut core, &clock)
+        .pump_changes(&mut core, &clock)
         .context("pump after expanding DiffSummary")?;
 
     let expanded_toggle_id = mounted
@@ -4147,7 +3885,7 @@ fn verify_branch_diff_summary_geometry(now_ms: u64, trace: &mut EventTrace) -> R
         "'Show 2 more files ▸' row did not handle Press"
     );
     mounted
-        .pump(&mut core, &clock)
+        .pump_changes(&mut core, &clock)
         .context("pump after clicking Show 2 more files")?;
 
     for extra_file in ["diff_summary.rs", "ui_hover_stability.rs"] {
@@ -4194,7 +3932,7 @@ fn verify_branch_diff_summary_geometry(now_ms: u64, trace: &mut EventTrace) -> R
         "DIFF_WB_INSPECT probe did not handle Press"
     );
     mounted
-        .pump(&mut core, &clock)
+        .pump_changes(&mut core, &clock)
         .context("pump after clicking 'view.rs' file row")?;
 
     ensure!(
@@ -4222,7 +3960,7 @@ fn verify_branch_diff_summary_geometry(now_ms: u64, trace: &mut EventTrace) -> R
         "DIFF_WB_INSPECT probe did not handle Press after Open Diff"
     );
     mounted
-        .pump(&mut core, &clock)
+        .pump_changes(&mut core, &clock)
         .context("pump after clicking 'Open Diff'")?;
     ensure!(
         mounted
@@ -4239,7 +3977,7 @@ fn verify_branch_diff_summary_geometry(now_ms: u64, trace: &mut EventTrace) -> R
         "DIFF_FOCUS_CHECK probe did not handle Press"
     );
     mounted
-        .pump(&mut core, &clock)
+        .pump_changes(&mut core, &clock)
         .context("pump after DIFF_FOCUS_CHECK")?;
     ensure!(
         mounted.nodes.values().any(|node| {
@@ -4261,7 +3999,7 @@ fn verify_branch_diff_summary_geometry(now_ms: u64, trace: &mut EventTrace) -> R
         "DiffSummary collapse toggle did not handle Press"
     );
     mounted
-        .pump(&mut core, &clock)
+        .pump_changes(&mut core, &clock)
         .context("pump after collapsing DiffSummary")?;
 
     ensure!(
@@ -4504,7 +4242,7 @@ fn verify_task_merge_failure_attention_icon(now_ms: u64, trace: &mut EventTrace)
     }));
     let mut mounted = Mounted::default();
     mounted
-        .pump(&mut core, &clock)
+        .pump_changes(&mut core, &clock)
         .context("initial mount of TaskAttentionIconProbe")?;
 
     let assert_attention_on_all_three_surfaces = |mounted: &Mounted,
@@ -4568,7 +4306,7 @@ fn verify_task_merge_failure_attention_icon(now_ms: u64, trace: &mut EventTrace)
         "TASK_ATTENTION_SWITCH_CONFLICT did not handle Press"
     );
     mounted
-        .pump(&mut core, &clock)
+        .pump_changes(&mut core, &clock)
         .context("pump after switching to merge conflict")?;
     let (s2, c2, b2) =
         assert_attention_on_all_three_surfaces(&mounted, "Merge conflict — needs attention")?;
@@ -4591,7 +4329,7 @@ fn verify_task_merge_failure_attention_icon(now_ms: u64, trace: &mut EventTrace)
         "TASK_ATTENTION_CLEAR did not handle Press"
     );
     mounted
-        .pump(&mut core, &clock)
+        .pump_changes(&mut core, &clock)
         .context("pump after clearing task attention")?;
     for stale_label in [
         "Auto-merge failed — needs attention",
@@ -5047,7 +4785,7 @@ fn verify_shortcuts_and_new_task_modal(now_ms: u64, trace: &mut EventTrace) -> R
             }
         }
         mounted
-            .pump(&mut core, &clock)
+            .pump_changes(&mut core, &clock)
             .context("pump after focusing ComposerShortcutProbe editor")?;
 
         let dispatch_key = |chord: &str,
@@ -5070,7 +4808,7 @@ fn verify_shortcuts_and_new_task_modal(now_ms: u64, trace: &mut EventTrace) -> R
                 "KeyCommand for {chord:?} was not handled"
             );
             mounted
-                .pump(core, clock)
+                .pump_changes(core, clock)
                 .with_context(|| format!("pump after dispatching {chord:?}"))?;
             Ok(())
         };
@@ -6141,7 +5879,7 @@ fn verify_rail_single_slot_status_indicators(now_ms: u64, trace: &mut EventTrace
     }));
     let mut mounted = Mounted::default();
     mounted
-        .pump(&mut core, &clock)
+        .pump_changes(&mut core, &clock)
         .context("initial mount of RailStatusIndicatorProbe")?;
 
     let sidebar_w = canban_ui::rail::WORKSPACE_SIDEBAR_WIDTH;
@@ -6227,7 +5965,7 @@ fn verify_rail_single_slot_status_indicators(now_ms: u64, trace: &mut EventTrace
         core.component_event(send_stream_id, EventKind::Press, &EventPayload::None),
         "failed to trigger streaming delta"
     );
-    mounted.pump(&mut core, &clock)?;
+    mounted.pump_changes(&mut core, &clock)?;
     ensure!(
         rpc.0.lock().unwrap().is_empty(),
         "incoming Streaming delta must NOT call chat.mark_read"
@@ -6244,7 +5982,7 @@ fn verify_rail_single_slot_status_indicators(now_ms: u64, trace: &mut EventTrace
         core.component_event(settle_id, EventKind::Press, &EventPayload::None),
         "failed to trigger settled completed delta"
     );
-    mounted.pump(&mut core, &clock)?;
+    mounted.pump_changes(&mut core, &clock)?;
     let mark_req = rpc
         .0
         .lock()
@@ -6265,7 +6003,7 @@ fn verify_rail_single_slot_status_indicators(now_ms: u64, trace: &mut EventTrace
             "updated_at": now_ms,
         }
     })));
-    mounted.pump(&mut core, &clock)?;
+    mounted.pump_changes(&mut core, &clock)?;
 
     // 4. Clicking Conv Replied and Conv Failed marks them read and clears their indicators,
     //    while clicking Conv Permission keeps the amber permission indicator until resolved.
@@ -6300,7 +6038,7 @@ fn verify_rail_single_slot_status_indicators(now_ms: u64, trace: &mut EventTrace
 
     // Click Conv Replied -> optimistic ThreadMarkRead clears its "New reply" dot (2 -> 1).
     click_row_by_title(&mut core, &mounted, "Conv Replied")?;
-    mounted.pump(&mut core, &clock)?;
+    mounted.pump_changes(&mut core, &clock)?;
     while let Some(req) = rpc.0.lock().unwrap().pop_front() {
         let tid = req.params["thread_id"]
             .as_str()
@@ -6311,7 +6049,7 @@ fn verify_rail_single_slot_status_indicators(now_ms: u64, trace: &mut EventTrace
             "read_cursor": { "thread_id": tid, "last_read_sequence": seq, "updated_at": now_ms }
         })));
     }
-    mounted.pump(&mut core, &clock)?;
+    mounted.pump_changes(&mut core, &clock)?;
     ensure!(
         count_labels(&mounted, "New reply") == 1,
         "clicking Conv Replied must clear its New reply dot (expected 1 remaining, got {})",
@@ -6320,7 +6058,7 @@ fn verify_rail_single_slot_status_indicators(now_ms: u64, trace: &mut EventTrace
 
     // Click Conv Failed -> optimistic ThreadMarkRead clears its Failed indicator (1 -> 0).
     click_row_by_title(&mut core, &mounted, "Conv Failed")?;
-    mounted.pump(&mut core, &clock)?;
+    mounted.pump_changes(&mut core, &clock)?;
     while let Some(req) = rpc.0.lock().unwrap().pop_front() {
         let tid = req.params["thread_id"]
             .as_str()
@@ -6331,7 +6069,7 @@ fn verify_rail_single_slot_status_indicators(now_ms: u64, trace: &mut EventTrace
             "read_cursor": { "thread_id": tid, "last_read_sequence": seq, "updated_at": now_ms }
         })));
     }
-    mounted.pump(&mut core, &clock)?;
+    mounted.pump_changes(&mut core, &clock)?;
     ensure!(
         count_labels(&mounted, "Provider rate limited") == 0,
         "clicking Conv Failed must clear its Failed indicator (got {})",
@@ -6340,7 +6078,7 @@ fn verify_rail_single_slot_status_indicators(now_ms: u64, trace: &mut EventTrace
 
     // Click Conv Permission -> Permission indicator MUST persist until the action is resolved.
     click_row_by_title(&mut core, &mounted, "Conv Permission")?;
-    mounted.pump(&mut core, &clock)?;
+    mounted.pump_changes(&mut core, &clock)?;
     while let Some(req) = rpc.0.lock().unwrap().pop_front() {
         let tid = req.params["thread_id"]
             .as_str()
@@ -6351,7 +6089,7 @@ fn verify_rail_single_slot_status_indicators(now_ms: u64, trace: &mut EventTrace
             "read_cursor": { "thread_id": tid, "last_read_sequence": seq, "updated_at": now_ms }
         })));
     }
-    mounted.pump(&mut core, &clock)?;
+    mounted.pump_changes(&mut core, &clock)?;
     ensure!(
         count_labels(&mounted, "Allow bash command?") == 1,
         "clicking Conv Permission without resolving must preserve Permission indicator"
@@ -6733,7 +6471,10 @@ fn verify_sidebar_new_project_flow(now_ms: u64, trace: &mut EventTrace) -> Resul
             && !is_host_segment_selected(&mounted, "devpc"),
         "removing selected remote host devpc must reset target_host to local ('This Mac')"
     );
-    let cleared_dir = mounted.nodes.values().all(|n| n.input_value != "/srv/demo");
+    let cleared_dir = mounted
+        .nodes
+        .values()
+        .all(|n| n.input_value.as_deref() != Some("/srv/demo"));
     ensure!(
         cleared_dir,
         "removing selected remote host devpc must clear stale remote directory input"
@@ -6782,32 +6523,14 @@ const DESKTOP_CHAT_UX_STEP_ACT: &str = "__desktop_chat_ux_step_act";
 
 type DesktopUiAct = Box<dyn FnOnce(Ui) + Send>;
 
-#[derive(Clone, Default)]
-struct DesktopChatUxDriver {
-    sent_rpcs: Arc<Mutex<Vec<(&'static str, Value)>>>,
-    messages: Arc<Mutex<Vec<ChatMessage>>>,
-    next_act: Arc<Mutex<Option<DesktopUiAct>>>,
+#[derive(Default)]
+struct DesktopChatUxDriverState {
+    sent_rpcs: Vec<(&'static str, Value)>,
+    messages: Vec<ChatMessage>,
+    next_act: Option<DesktopUiAct>,
 }
 
-impl PartialEq for DesktopChatUxDriver {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.sent_rpcs, &other.sent_rpcs)
-    }
-}
-
-impl Local for DesktopChatUxDriver {}
-
-impl JsValue for DesktopChatUxDriver {
-    fn ts_type(_: &mut TsTypes) -> String {
-        "never".into()
-    }
-    fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
-        Err(PropError("Rust-only simulation harness".into()))
-    }
-    fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
-        Err(PropError("Rust-only simulation harness".into()))
-    }
-}
+type DesktopChatUxDriver = SimPropHandle<DesktopChatUxDriverState>;
 
 #[derive(Clone, PartialEq, Props)]
 struct DesktopChatUxProps {
@@ -6826,17 +6549,18 @@ fn DesktopChatUxProbe(props: DesktopChatUxProps) -> impl IntoElement {
     let now_ms = props.now_ms.get_untracked();
     let driver = props.driver.get_untracked();
     let ui = Ui::with_clock(move || now_ms);
-    let rpcs = driver.sent_rpcs.clone();
-    let msgs_for_rpc = driver.messages.clone();
+    let rpc_driver = driver.clone();
     ui.set_rpc_dispatcher(
         canban_types::deterministic_id_gen(seed ^ 0x471e),
         move |method, params, _project| {
-            rpcs.lock().unwrap().push((method, params));
-            let resp = if method == "chat.messages.list" {
-                let list = msgs_for_rpc.lock().unwrap().clone();
-                json!({ "messages": list, "has_more": false })
-            } else {
-                json!({ "ok": true })
+            let resp = {
+                let mut state = rpc_driver.lock();
+                state.sent_rpcs.push((method, params));
+                if method == "chat.messages.list" {
+                    json!({ "messages": state.messages.clone(), "has_more": false })
+                } else {
+                    json!({ "ok": true })
+                }
             };
             async move { Ok(resp) }
         },
@@ -6849,7 +6573,6 @@ fn DesktopChatUxProbe(props: DesktopChatUxProps) -> impl IntoElement {
     ui.snapshot.set(snapshot(now_ms));
     ui.chats.selected_thread.set(MAIN_THREAD_ID.into());
 
-    let act_queue = driver.next_act.clone();
     view()
         .w(px(900.))
         .h(px(900.))
@@ -6858,7 +6581,8 @@ fn DesktopChatUxProbe(props: DesktopChatUxProps) -> impl IntoElement {
                 .absolute()
                 .label(DESKTOP_CHAT_UX_STEP_ACT)
                 .on_press(move |_: &()| {
-                    if let Some(f) = act_queue.lock().unwrap().take() {
+                    let act = driver.lock().next_act.take();
+                    if let Some(f) = act {
                         f(ui);
                     }
                 }),
@@ -6943,7 +6667,7 @@ fn verify_desktop_chat_ux_and_theme_invariants(
     }));
     let mut mounted = Mounted::default();
     mounted
-        .pump(&mut core, &clock)
+        .pump_changes(&mut core, &clock)
         .context("initial mount of DesktopChatUxProbe")?;
 
     let act_id = mounted
@@ -6956,12 +6680,12 @@ fn verify_desktop_chat_ux_and_theme_invariants(
                     mounted: &mut Mounted,
                     f: Box<dyn FnOnce(Ui) + Send>|
      -> Result<()> {
-        driver.next_act.lock().unwrap().replace(f);
+        driver.lock().next_act.replace(f);
         ensure!(
             core.component_event(act_id, EventKind::Press, &EventPayload::None),
             "DesktopChatUxProbe act node rejected press"
         );
-        mounted.pump(core, &clock)?;
+        mounted.pump_changes(core, &clock)?;
         Ok(())
     };
 
@@ -7138,7 +6862,7 @@ fn verify_desktop_chat_ux_and_theme_invariants(
             }],
         ),
     ];
-    *driver.messages.lock().unwrap() = step_a_msgs.clone();
+    driver.lock().messages = step_a_msgs.clone();
     apply_ui(
         &mut core,
         &mut mounted,
@@ -7212,19 +6936,19 @@ fn verify_desktop_chat_ux_and_theme_invariants(
     // Click "Continue" -> verify "Continue." dispatched without clobbering composer draft!
     let continue_btn = find_button_by_text(&mounted, "Continue")
         .context("missing clickable Desktop 'Continue' button")?;
-    driver.sent_rpcs.lock().unwrap().clear();
+    driver.lock().sent_rpcs.clear();
     ensure!(
         core.component_event(continue_btn, EventKind::Press, &EventPayload::None),
         "Desktop 'Continue' button rejected press"
     );
-    mounted.pump(&mut core, &clock)?;
-    let sent_continue = driver.sent_rpcs.lock().unwrap().iter().any(|(m, p)| {
+    mounted.pump_changes(&mut core, &clock)?;
+    let sent_continue = driver.lock().sent_rpcs.iter().any(|(m, p)| {
         *m == "chat.send" && p.get("text").and_then(Value::as_str) == Some("Continue.")
     });
     ensure!(
         sent_continue,
         "Clicking Desktop 'Continue' must dispatch chat.send with text='Continue.', got {:?}",
-        driver.sent_rpcs.lock().unwrap()
+        driver.lock().sent_rpcs
     );
     let draft_preserved = Arc::new(Mutex::new(String::new()));
     let draft_out = draft_preserved.clone();

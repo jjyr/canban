@@ -1,4 +1,5 @@
 use crate::trace::record_coverage_hit;
+use crate::ui_probe::{SimMountedTree, SimPropHandle};
 use crate::world::{PRIMARY_CLIENT, SimWorld};
 use anyhow::{Context, Result, ensure};
 use canban_terminal::{AccessoryKey, MobileTerminalSink, mobile_bar::encode_accessory_key};
@@ -17,16 +18,16 @@ use canban_ui::{
 };
 use nsh_base::TerminalModes;
 use nsh_core::{
-    ApproxTextEngine, Command, Core, EllipsizeMode, EventKind, EventMask, EventPayload,
-    InputConfig, MountItem, NodeId, SubmitBehavior, ViewKind,
+    ApproxTextEngine, Core, EllipsizeMode, EventKind, EventPayload, NodeId, SubmitBehavior,
+    ViewKind,
     element::{Environment, Root},
-    geometry::{Bounds, Points, point, size},
+    geometry::{point, size},
     prelude::*,
     time::Clock,
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex},
     time::{Duration, UNIX_EPOCH},
 };
@@ -176,261 +177,7 @@ fn MobileChatProbe(props: MobileChatProbeProps) -> impl IntoElement {
         .child(mobile::screen(ui, state))
 }
 
-#[derive(Default)]
-pub(super) struct Mounted {
-    pub(super) keymap: std::sync::Arc<nsh_core::keymap::Keymap>,
-    labels: HashMap<NodeId, String>,
-    texts: HashMap<NodeId, String>,
-    kinds: HashMap<NodeId, ViewKind>,
-    parent: HashMap<NodeId, NodeId>,
-    frames: HashMap<NodeId, Bounds<Points>>,
-    overflow_hidden: HashMap<NodeId, bool>,
-    pointer_events_none: HashMap<NodeId, bool>,
-    text_lines: HashMap<NodeId, (Option<usize>, EllipsizeMode)>,
-    pub(super) input_configs: HashMap<NodeId, InputConfig>,
-    events: HashMap<NodeId, EventMask>,
-    input_values: HashMap<NodeId, String>,
-    focus_requests: usize,
-    blur_requests: usize,
-    last_focus_node: Option<NodeId>,
-    refresh_animations: usize,
-    pub(super) file_requests: Vec<(u32, nsh_core::file_dialog::FileRequest)>,
-}
-
-impl Mounted {
-    pub(super) fn pump(&mut self, core: &mut Core<ApproxTextEngine>, clock: &Clock) {
-        let mut quiet = 0;
-        for _ in 0..16 {
-            clock.advance_to(clock.now() + Duration::from_millis(16));
-            core.run_frame(clock.now());
-            core.run_component_tasks();
-            let Some(batch) = core.commit() else {
-                quiet += 1;
-                if quiet >= 3 && !core.wants_frame() {
-                    return;
-                }
-                continue;
-            };
-            quiet = 0;
-            for item in batch.items {
-                match item {
-                    MountItem::Keymap(keys) => self.keymap = keys,
-                    MountItem::Create { id, kind } => {
-                        self.kinds.insert(id, kind);
-                    }
-                    MountItem::Insert { child, parent, .. } => {
-                        self.parent.insert(child, parent);
-                    }
-                    MountItem::Remove { id } => {
-                        self.parent.remove(&id);
-                    }
-                    MountItem::Delete { id } => {
-                        self.labels.remove(&id);
-                        self.texts.remove(&id);
-                        self.kinds.remove(&id);
-                        self.parent.remove(&id);
-                        self.frames.remove(&id);
-                        self.overflow_hidden.remove(&id);
-                        self.pointer_events_none.remove(&id);
-                        self.text_lines.remove(&id);
-                        self.input_configs.remove(&id);
-                        self.events.remove(&id);
-                        self.input_values.remove(&id);
-                    }
-                    MountItem::Frame { id, frame } => {
-                        self.frames.insert(id, frame);
-                    }
-                    MountItem::ViewStyle { id, style } => {
-                        self.overflow_hidden.insert(id, style.overflow_hidden);
-                    }
-                    MountItem::Text { id, text, .. } => {
-                        self.texts.insert(id, text.text.clone());
-                        self.text_lines.insert(
-                            id,
-                            (
-                                (text.max_lines > 0).then_some(text.max_lines as usize),
-                                text.ellipsize,
-                            ),
-                        );
-                    }
-                    MountItem::Input { id, config } => {
-                        self.input_configs.insert(id, *config);
-                    }
-                    MountItem::InputValue { id, text, .. } => {
-                        self.input_values.insert(id, text);
-                    }
-                    MountItem::Events { id, events } => {
-                        self.events.insert(id, events);
-                    }
-                    MountItem::ViewProps { id, props } => {
-                        self.pointer_events_none
-                            .insert(id, props.pointer_events == nsh_core::PointerEvents::None);
-                        self.labels.remove(&id);
-                        if let Some(label) = &props.accessibility.label {
-                            self.labels.insert(id, label.to_string());
-                        }
-                    }
-                    MountItem::AccessibilityLabel { id, label } => {
-                        self.labels.remove(&id);
-                        if let Some(label) = label {
-                            self.labels.insert(id, label.to_string());
-                        }
-                    }
-                    MountItem::Command {
-                        id,
-                        command: Command::Focus,
-                    } => {
-                        self.focus_requests += 1;
-                        self.last_focus_node = Some(id);
-                    }
-                    MountItem::Command {
-                        command: Command::Blur,
-                        ..
-                    } => {
-                        self.blur_requests += 1;
-                    }
-                    MountItem::Refreshing {
-                        refreshing: true, ..
-                    } => self.refresh_animations += 1,
-                    MountItem::Command {
-                        command: Command::FileRequest { id, request },
-                        ..
-                    } => self.file_requests.push((id, *request)),
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    pub(super) fn node(&self, label: &str) -> Option<NodeId> {
-        self.labels
-            .iter()
-            .find_map(|(id, found)| (found == label).then_some(*id))
-    }
-
-    fn contains_text(&self, needle: &str) -> bool {
-        self.texts.values().any(|t| t.contains(needle))
-    }
-
-    fn has_text(&self, expected: &str) -> bool {
-        self.texts.values().any(|t| t == expected)
-    }
-
-    fn text_node(&self, expected: &str) -> Option<NodeId> {
-        self.texts
-            .iter()
-            .find_map(|(&id, text)| (text == expected).then_some(id))
-    }
-
-    fn abs_rect(&self, id: NodeId) -> Option<(f32, f32, f32, f32)> {
-        let frame = *self.frames.get(&id)?;
-        let mut x = frame.origin.x.0;
-        let mut y = frame.origin.y.0;
-        let mut cur = self.parent.get(&id).copied();
-        while let Some(pid) = cur {
-            if let Some(pframe) = self.frames.get(&pid) {
-                x += pframe.origin.x.0;
-                y += pframe.origin.y.0;
-            }
-            cur = self.parent.get(&pid).copied();
-        }
-        Some((x, y, frame.size.width.0, frame.size.height.0))
-    }
-
-    pub(super) fn focus_changes(&self) -> (usize, usize) {
-        (self.focus_requests, self.blur_requests)
-    }
-
-    fn terminal_input(&self) -> Option<NodeId> {
-        self.labels.iter().find_map(|(id, label)| {
-            (label == "Terminal" && self.kinds.get(id) == Some(&ViewKind::Input)).then_some(*id)
-        })
-    }
-
-    pub(super) fn press(
-        &mut self,
-        core: &mut Core<ApproxTextEngine>,
-        clock: &Clock,
-        label: &str,
-    ) -> Result<()> {
-        let node = self
-            .node(label)
-            .with_context(|| format!("missing {label}"))?;
-        ensure!(
-            core.component_event(node, EventKind::Press, &EventPayload::None),
-            "no press handler for {label}"
-        );
-        self.pump(core, clock);
-        Ok(())
-    }
-
-    pub(super) fn all_texts(&self) -> Vec<String> {
-        self.texts.values().cloned().collect()
-    }
-
-    pub(super) fn press_label(
-        &mut self,
-        core: &mut Core<ApproxTextEngine>,
-        clock: &Clock,
-        label: &str,
-    ) -> Result<()> {
-        self.press(core, clock, label)
-    }
-
-    pub(super) fn press_text_exact(
-        &mut self,
-        core: &mut Core<ApproxTextEngine>,
-        clock: &Clock,
-        expected: &str,
-    ) -> Result<()> {
-        let candidates: Vec<NodeId> = self
-            .texts
-            .iter()
-            .filter_map(|(&id, txt)| (txt == expected).then_some(id))
-            .collect();
-        ensure!(!candidates.is_empty(), "missing exact text '{expected}'");
-        for start in candidates {
-            let mut cur = Some(start);
-            while let Some(node) = cur {
-                if core.listens(node, EventKind::Press)
-                    && core.component_event(node, EventKind::Press, &EventPayload::None)
-                {
-                    self.pump(core, clock);
-                    return Ok(());
-                }
-                cur = self.parent.get(&node).copied();
-            }
-        }
-        anyhow::bail!("no press handler on or above exact text '{expected}'")
-    }
-
-    pub(super) fn press_text_contains(
-        &mut self,
-        core: &mut Core<ApproxTextEngine>,
-        clock: &Clock,
-        needle: &str,
-    ) -> Result<()> {
-        let candidates: Vec<NodeId> = self
-            .texts
-            .iter()
-            .filter_map(|(&id, txt)| txt.contains(needle).then_some(id))
-            .collect();
-        ensure!(!candidates.is_empty(), "missing text containing '{needle}'");
-        for start in candidates {
-            let mut cur = Some(start);
-            while let Some(node) = cur {
-                if core.listens(node, EventKind::Press)
-                    && core.component_event(node, EventKind::Press, &EventPayload::None)
-                {
-                    self.pump(core, clock);
-                    return Ok(());
-                }
-                cur = self.parent.get(&node).copied();
-            }
-        }
-        anyhow::bail!("no press handler on or above text '{needle}'")
-    }
-}
+pub(super) type Mounted = SimMountedTree;
 
 pub(super) fn verify(world: &mut SimWorld, card_id: &str, project_id: &str) -> Result<()> {
     let cwd = world.project_dir("mob-a")?;
@@ -587,8 +334,8 @@ fn verify_card(now_ms: u64, terminal_id: &str, card_id: &str, frames: &[Snapshot
     mounted.press(&mut core, &clock, "Show Shell")?;
     // Advance the headless Carousel scroll offset to slide 2 (Shell) so off-screen
     // accessory controls beyond 2x viewport width materialize, matching native paging.
-    for (&id, &kind) in &mounted.kinds {
-        if kind == ViewKind::Scroll {
+    for (&id, node) in &mounted.nodes {
+        if node.kind == Some(ViewKind::Scroll) {
             core.set_scroll_offset(id, point(px(824.), px(0.)), 0);
         }
     }
@@ -636,9 +383,8 @@ pub(super) fn verify_comment(
         "Mobile Card Send button escaped 412px mobile viewport: {send_rect:?}"
     );
     let input = mounted
-        .input_configs
-        .iter()
-        .find_map(|(&id, cfg)| {
+        .input_configs()
+        .find_map(|(id, cfg)| {
             (cfg.placeholder == "Message, #Task, @agent, /command…"
                 || cfg.placeholder == "Queue follow-up…"
                 || cfg.placeholder == "Message (queues offline)…"
@@ -659,7 +405,7 @@ pub(super) fn verify_comment(
             draft.push_str(&format!(" reply {piece}"));
             // Native text precedes the ChangeText event. A later controlled value
             // overrides it just as it would on the host.
-            mounted.input_values.insert(input, draft.clone());
+            mounted.set_input_value(input, draft.clone());
             ensure!(
                 core.component_event(
                     input,
@@ -677,8 +423,8 @@ pub(super) fn verify_comment(
             mounted.press(&mut core, &clock, APPLY)?;
         }
         ensure!(
-            mounted.input_configs.contains_key(&input)
-                && mounted.input_values.get(&input) == Some(&draft),
+            mounted.input_config(input).is_some()
+                && mounted.input_value(input) == Some(draft.as_str()),
             "snapshot reset the Card comment input or draft"
         );
         ensure!(
@@ -718,8 +464,7 @@ fn verify_mounted_terminal_sink(
     terminal: NodeId,
 ) -> Result<()> {
     let cfg = mounted
-        .input_configs
-        .get(&terminal)
+        .input_config(terminal)
         .context("mobile Terminal input config")?;
     ensure!(
         cfg.multiline && cfg.submit() == SubmitBehavior::Submit,
@@ -728,9 +473,9 @@ fn verify_mounted_terminal_sink(
         cfg.submit()
     );
     let mask = mounted
-        .events
+        .nodes
         .get(&terminal)
-        .copied()
+        .map(|n| n.events)
         .context("mobile Terminal event mask")?;
     ensure!(
         mask.contains(EventKind::SubmitEditing)
@@ -1143,17 +888,14 @@ fn verify_mobile_composer_queue_bar(now_ms: u64, base_snapshot: &Snapshot) -> Re
         mounted.pump(&mut core, &clock);
 
         let input_id = mounted
-            .input_configs
-            .iter()
-            .find_map(|(&id, cfg)| (cfg.placeholder == "Queue follow-up…").then_some(id))
+            .input_configs()
+            .find_map(|(id, cfg)| (cfg.placeholder == "Queue follow-up…").then_some(id))
             .with_context(|| {
                 format!(
                     "[mobile width={viewport_w}] missing streaming chat composer input ('Queue follow-up…')"
                 )
             })?;
-        mounted
-            .input_values
-            .insert(input_id, LONG_MOBILE_QUEUED.to_owned());
+        mounted.set_input_value(input_id, LONG_MOBILE_QUEUED);
         ensure!(
             core.component_event(
                 input_id,
@@ -1216,29 +958,38 @@ fn verify_mobile_composer_queue_bar(now_ms: u64, base_snapshot: &Snapshot) -> Re
         }
 
         let pill_text_id = mounted
-            .text_node("Queued")
+            .exact_text_node("Queued")
             .with_context(|| format!("[mobile width={viewport_w}] missing Queued pill text"))?;
-        let preview_id = mounted.text_node(&normalized_preview).with_context(|| {
-            format!("[mobile width={viewport_w}] missing mobile Queue Bar preview")
-        })?;
+        let preview_id = mounted
+            .exact_text_node(&normalized_preview)
+            .with_context(|| {
+                format!("[mobile width={viewport_w}] missing mobile Queue Bar preview")
+            })?;
 
         ensure!(
-            mounted.text_lines.get(&preview_id) == Some(&(Some(1), EllipsizeMode::Tail)),
+            mounted.nodes.get(&preview_id).and_then(|n| n.text_lines())
+                == Some((Some(1), EllipsizeMode::Tail)),
             "[mobile width={viewport_w}] mobile Queue Bar preview must have max_lines=Some(1) and ellipsize=Tail, got {:?}",
-            mounted.text_lines.get(&preview_id)
+            mounted.nodes.get(&preview_id).and_then(|n| n.text_lines())
         );
-        let left_container_id = *mounted.parent.get(&preview_id).with_context(|| {
+        let left_container_id = mounted.parent_of(preview_id).with_context(|| {
             format!("[mobile width={viewport_w}] preview missing left container parent")
         })?;
         ensure!(
-            mounted.overflow_hidden.get(&left_container_id) == Some(&true),
+            mounted
+                .nodes
+                .get(&left_container_id)
+                .is_some_and(|n| n.overflow_hidden),
             "[mobile width={viewport_w}] mobile Queue Bar left container must have overflow_hidden=true"
         );
-        let outer_bar_id = *mounted.parent.get(&left_container_id).with_context(|| {
+        let outer_bar_id = mounted.parent_of(left_container_id).with_context(|| {
             format!("[mobile width={viewport_w}] left container missing outer Queue Bar parent")
         })?;
         ensure!(
-            mounted.overflow_hidden.get(&outer_bar_id) == Some(&true),
+            mounted
+                .nodes
+                .get(&outer_bar_id)
+                .is_some_and(|n| n.overflow_hidden),
             "[mobile width={viewport_w}] mobile outer Queue Bar must have overflow_hidden=true"
         );
 
@@ -2083,7 +1834,7 @@ fn verify_mobile_multihost_bots_parity(now_ms: u64) -> Result<()> {
         "tapping '1 other host bot' must expand and reveal collapsed gpu-box bot: {:?}",
         mounted.all_texts()
     );
-    for (&id, text_val) in &mounted.texts {
+    for (id, text_val) in mounted.text_nodes() {
         if let Some((x, _y, w, h)) = mounted.abs_rect(id)
             && w > 0.0
             && h > 0.0
@@ -2134,7 +1885,7 @@ fn verify_mobile_multihost_bots_parity(now_ms: u64) -> Result<()> {
         mounted_long.contains_text("Very Long Named Remote Specialist Bot"),
         "mounted long-hostname Mobile Chats missing remote specialist bot"
     );
-    for (&id, text_val) in &mounted_long.texts {
+    for (id, text_val) in mounted_long.text_nodes() {
         if let Some((x, _y, w, h)) = mounted_long.abs_rect(id)
             && w > 0.0
             && h > 0.0
@@ -2383,7 +2134,7 @@ fn verify_mobile_chats_hierarchy_layout(now_ms: u64, template_project: &Project)
     mounted.pump(&mut core, &clock);
 
     // 1. Zero horizontal overflow across all rendered text nodes on 390px viewport.
-    for (&id, text_val) in &mounted.texts {
+    for (id, text_val) in mounted.text_nodes() {
         if let Some((x, _y, w, h)) = mounted.abs_rect(id)
             && w > 0.0
             && h > 0.0
@@ -2397,11 +2148,11 @@ fn verify_mobile_chats_hierarchy_layout(now_ms: u64, template_project: &Project)
 
     // No legacy top-level "GENERAL" section heading, and disabled remote hosts must be hidden.
     ensure!(
-        mounted.text_node("GENERAL").is_none(),
+        mounted.exact_text_node("GENERAL").is_none(),
         "Mobile Chats must not render legacy top-level 'GENERAL' section"
     );
     ensure!(
-        mounted.text_node("DISABLED BOX").is_none()
+        mounted.exact_text_node("DISABLED BOX").is_none()
             && mounted
                 .node(&canban_ui::chats::general_create_button_label(
                     "Disabled Box"
@@ -2412,24 +2163,20 @@ fn verify_mobile_chats_hierarchy_layout(now_ms: u64, template_project: &Project)
 
     // 2. Machine header (`DEVPC`) and Project header (`canban-remote`) leading rows align at x ≈ 16px.
     let devpc_text_id = mounted
-        .text_node("DEVPC")
+        .exact_text_node("DEVPC")
         .context("missing DEVPC machine header text")?;
     let devpc_leading_id = mounted
-        .parent
-        .get(&devpc_text_id)
-        .copied()
+        .parent_of(devpc_text_id)
         .context("missing DEVPC machine header leading container")?;
     let devpc_leading_rect = mounted
         .abs_rect(devpc_leading_id)
         .context("missing DEVPC machine header rect")?;
 
     let proj_text_id = mounted
-        .text_node("canban-remote")
+        .exact_text_node("canban-remote")
         .context("missing canban-remote project header text")?;
     let proj_leading_id = mounted
-        .parent
-        .get(&proj_text_id)
-        .copied()
+        .parent_of(proj_text_id)
         .context("missing canban-remote project header leading container")?;
     let proj_leading_rect = mounted
         .abs_rect(proj_leading_id)
@@ -2450,13 +2197,13 @@ fn verify_mobile_chats_hierarchy_layout(now_ms: u64, template_project: &Project)
 
     // 3. Child Conversation rows under both General and Projects are indented to x ≈ 32px.
     let proj_conv1_id = mounted
-        .text_node("Refactor Mobile Chats Hierarchy")
+        .exact_text_node("Refactor Mobile Chats Hierarchy")
         .context("missing project child conversation 1 text")?;
     let proj_conv1_rect = mounted
         .abs_rect(proj_conv1_id)
         .context("missing project child conversation 1 rect")?;
     let proj_conv2_id = mounted
-        .text_node("Verify Divider Inset")
+        .exact_text_node("Verify Divider Inset")
         .context("missing project child conversation 2 text")?;
     let proj_conv2_rect = mounted
         .abs_rect(proj_conv2_id)
@@ -2474,7 +2221,7 @@ fn verify_mobile_chats_hierarchy_layout(now_ms: u64, template_project: &Project)
 
     // 4. Per-machine General child conversations share the same 32px left inset as Project conversations.
     let gen_conv_id = mounted
-        .text_node("General Sync Check")
+        .exact_text_node("General Sync Check")
         .context("missing remote General conversation text")?;
     let gen_conv_rect = mounted
         .abs_rect(gen_conv_id)
@@ -2498,7 +2245,7 @@ fn verify_mobile_chats_hierarchy_layout(now_ms: u64, template_project: &Project)
     let mut rects = Vec::with_capacity(ordered_labels.len());
     for label in ordered_labels {
         let id = mounted
-            .text_node(label)
+            .exact_text_node(label)
             .with_context(|| format!("missing Mobile Chats label '{label}'"))?;
         let rect = mounted
             .abs_rect(id)
@@ -2516,10 +2263,9 @@ fn verify_mobile_chats_hierarchy_layout(now_ms: u64, template_project: &Project)
 
     // 5b. Exact per-machine "General" sub-heading Y-ordering (zero orphan "General" above first machine).
     let mut general_heading_ys: Vec<f32> = mounted
-        .texts
-        .iter()
-        .filter(|(_, text)| text.as_str() == "General")
-        .filter_map(|(&id, _)| mounted.abs_rect(id).map(|r| r.1))
+        .text_nodes()
+        .filter(|(_, text)| *text == "General")
+        .filter_map(|(id, _)| mounted.abs_rect(id).map(|r| r.1))
         .collect();
     general_heading_ys.sort_by(f32::total_cmp);
     ensure!(
@@ -2589,10 +2335,10 @@ fn verify_mobile_chats_hierarchy_layout(now_ms: u64, template_project: &Project)
     clock.advance_to(clock.now() + Duration::from_millis(150));
     mounted.pump(&mut core, &clock);
     ensure!(
-        mounted.text_node("DEVPC").is_some()
-            && mounted.text_node("General Sync Check").is_some()
-            && mounted.text_node("THIS MAC").is_none()
-            && mounted.text_node("Local General Check").is_none(),
+        mounted.exact_text_node("DEVPC").is_some()
+            && mounted.exact_text_node("General Sync Check").is_some()
+            && mounted.exact_text_node("THIS MAC").is_none()
+            && mounted.exact_text_node("Local General Check").is_none(),
         "searching by machine name 'devpc' must match devpc General conversations and omit non-matching machines"
     );
     mounted.press(&mut core, &clock, MOBILE_CHATS_SEARCH_CLEAR)?;
@@ -2626,39 +2372,7 @@ struct NewConvDriverInner {
     creating_op_general: bool,
 }
 
-#[derive(Clone, Default)]
-struct NewConvDriver {
-    inner: Arc<Mutex<NewConvDriverInner>>,
-}
-
-impl PartialEq for NewConvDriver {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner)
-    }
-}
-
-impl nsh_core::element::Local for NewConvDriver {}
-
-impl nsh_core::element::JsValue for NewConvDriver {
-    fn ts_type(_: &mut nsh_core::element::TsTypes) -> String {
-        "never".into()
-    }
-    fn from_js(
-        _: nsh_core::element::JsIn<'_>,
-    ) -> std::result::Result<Self, nsh_core::element::PropError> {
-        Err(nsh_core::element::PropError(
-            "Rust-only mobile_ui probe".into(),
-        ))
-    }
-    fn to_js<'a>(
-        &self,
-        _: &'a dyn nsh_core::element::JsHost,
-    ) -> std::result::Result<nsh_core::element::JsOwned<'a>, nsh_core::element::PropError> {
-        Err(nsh_core::element::PropError(
-            "Rust-only mobile_ui probe".into(),
-        ))
-    }
-}
+type NewConvDriver = SimPropHandle<NewConvDriverInner>;
 
 #[derive(Clone, PartialEq, Props)]
 struct MobileNewConvProbeProps {
@@ -2682,7 +2396,7 @@ fn MobileNewConvProbe(props: MobileNewConvProbeProps) -> impl IntoElement {
     let now_ms = props.now_ms.get_untracked();
     let driver = props.driver.get_untracked();
     let ui = Ui::with_clock(move || now_ms);
-    let rpc_driver = driver.inner.clone();
+    let rpc_driver = driver.0.clone();
     ui.set_rpc_dispatcher(
         canban_types::deterministic_id_gen(42),
         move |method, params, _project| {
@@ -2719,7 +2433,7 @@ fn MobileNewConvProbe(props: MobileNewConvProbeProps) -> impl IntoElement {
         ui.snapshot.set(snapshot);
     });
 
-    let observe_driver = driver.inner.clone();
+    let observe_driver = driver.0.clone();
     effect(move || {
         let tab = state.tab.get();
         let stack = state.stack.get();
@@ -2873,7 +2587,7 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
         "verify_mobile_new_conversation_flow expects remote-only mobile snapshot (op_host={op_host:?})"
     );
     ensure!(
-        mounted.text_node("LOCAL").is_none()
+        mounted.exact_text_node("LOCAL").is_none()
             && mounted
                 .node(&canban_ui::chats::general_create_button_label("Local"))
                 .is_none(),
@@ -2899,7 +2613,7 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
     //     without spawning a phantom LOCAL machine and deduplicates across both forms.
     mounted.press(&mut core, &clock, NEW_CONV_CREATE_UNQUALIFIED_GLOBAL)?;
     let call_unqual =
-        driver.inner.lock().unwrap().requests.pop_front().context(
+        driver.0.lock().unwrap().requests.pop_front().context(
             "unqualified GLOBAL_PROJECT_ID create on remote-only client must dispatch RPC",
         )?;
     ensure!(
@@ -2910,7 +2624,7 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
         call_unqual.params
     );
     {
-        let st = driver.inner.lock().unwrap();
+        let st = driver.0.lock().unwrap();
         ensure!(
             st.creating_global && st.creating_op_general,
             "unqualified GLOBAL_PROJECT_ID on remote-only client must mark both GLOBAL_PROJECT_ID and general_scope_for_host(op_host) as creating (global={}, op={})",
@@ -2919,13 +2633,13 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
         );
     }
     ensure!(
-        mounted.text_node("LOCAL").is_none(),
+        mounted.exact_text_node("LOCAL").is_none(),
         "in-flight unqualified GLOBAL_PROJECT_ID on remote-only client must NOT spawn phantom LOCAL machine"
     );
     // Empty-string scope must dedup silently while in flight.
     mounted.press(&mut core, &clock, NEW_CONV_CREATE_EMPTY_SCOPE)?;
     ensure!(
-        driver.inner.lock().unwrap().requests.is_empty(),
+        driver.0.lock().unwrap().requests.is_empty(),
         "empty-string scope must dedup against in-flight unqualified GLOBAL_PROJECT_ID on remote-only client"
     );
     let unqual_tid = "thread:conv-remote-only-unqual-1".to_owned();
@@ -2951,14 +2665,14 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
         .send(Ok(json!({ "thread": unqual_thread })));
     mounted.pump(&mut core, &clock);
     {
-        let st = driver.inner.lock().unwrap();
+        let st = driver.0.lock().unwrap();
         ensure!(
             !st.creating_global && !st.creating_op_general,
             "completing unqualified GLOBAL_PROJECT_ID must clear creating state"
         );
     }
     ensure!(
-        mounted.text_node("LOCAL").is_none(),
+        mounted.exact_text_node("LOCAL").is_none(),
         "completed unqualified GLOBAL_PROJECT_ID on remote-only client must NOT spawn phantom LOCAL machine"
     );
 
@@ -2967,7 +2681,7 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
     //    must NOT yank the user back off Board or pollute Board's stack when the RPC resolves.
     mounted.press(&mut core, &clock, &primary_gen_btn)?;
     let call = driver
-        .inner
+        .0
         .lock()
         .unwrap()
         .requests
@@ -2991,7 +2705,7 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
     );
     let expected_opt_tid = qualify_host_id(&op_host, &client_bare_tid);
     {
-        let st = driver.inner.lock().unwrap();
+        let st = driver.0.lock().unwrap();
         ensure!(
             st.tab == MobileTab::Chats
                 && st.stack
@@ -3029,7 +2743,7 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
     mounted.pump(&mut core, &clock);
 
     {
-        let st = driver.inner.lock().unwrap();
+        let st = driver.0.lock().unwrap();
         ensure!(
             st.tab == MobileTab::Board,
             "chat.thread.create completion must NOT yank user away from MobileTab::Board after mid-RPC tab switch, got {:?}",
@@ -3063,7 +2777,7 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
     //     and opens chat detail with "General · Remote Box" attribution.
     mounted.press(&mut core, &clock, &remote_online_btn)?;
     let call_remote = driver
-        .inner
+        .0
         .lock()
         .unwrap()
         .requests
@@ -3106,7 +2820,7 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
     );
     ensure!(
         driver
-            .inner
+            .0
             .lock()
             .unwrap()
             .acp_runtime_hosts
@@ -3121,7 +2835,7 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
     //     synthetic offline thread with "General · Offline Box" attribution without error.
     mounted.press(&mut core, &clock, &remote_offline_btn)?;
     let call_offline_remote = driver
-        .inner
+        .0
         .lock()
         .unwrap()
         .requests
@@ -3158,7 +2872,7 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
     })));
     mounted.pump(&mut core, &clock);
     {
-        let st = driver.inner.lock().unwrap();
+        let st = driver.0.lock().unwrap();
         ensure!(
             st.operation_error.is_empty(),
             "offline-queued remote General (+) must not set operation_error, got {:?}",
@@ -3175,7 +2889,7 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
     //    client-ID Chat route cleanly without clobbering navigation or setting an error.
     mounted.press(&mut core, &clock, &primary_gen_btn)?;
     let call_minimal = driver
-        .inner
+        .0
         .lock()
         .unwrap()
         .requests
@@ -3190,7 +2904,7 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
     let _ = call_minimal.response.send(Ok(json!({ "thread": {} })));
     mounted.pump(&mut core, &clock);
     {
-        let st = driver.inner.lock().unwrap();
+        let st = driver.0.lock().unwrap();
         ensure!(
             st.stack
                 == vec![MobileRoute::Chat {
@@ -3210,14 +2924,14 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
     // 4. Genuine RPC error rolls back the empty optimistic thread, pops Chat route, and surfaces error.
     mounted.press(&mut core, &clock, &primary_gen_btn)?;
     let call_err = driver
-        .inner
+        .0
         .lock()
         .unwrap()
         .requests
         .pop_front()
         .context("third New conversation tap must dispatch chat.thread.create")?;
     {
-        let st = driver.inner.lock().unwrap();
+        let st = driver.0.lock().unwrap();
         ensure!(
             matches!(st.stack.last(), Some(MobileRoute::Chat { .. })),
             "tapping General (+) must optimistically open Chat before RPC settles, got {:?}",
@@ -3229,7 +2943,7 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
         .send(Err(anyhow::anyhow!("simulated WAN timeout")));
     mounted.pump(&mut core, &clock);
     {
-        let st = driver.inner.lock().unwrap();
+        let st = driver.0.lock().unwrap();
         ensure!(
             st.stack.is_empty(),
             "failed chat.thread.create must roll back empty optimistic thread and pop Chat route, got {:?}",
@@ -3404,25 +3118,25 @@ fn verify_rapid_navigation_dom_bound(
     let mut baseline_peak: Option<usize> = None;
 
     for cycle in 1..=10usize {
-        let mut cycle_peak = mounted.kinds.len();
+        let mut cycle_peak = mounted.live_nodes();
 
         mounted.press(&mut core, &clock, NAV_TAB_CHATS)?;
         mounted.press(&mut core, &clock, NAV_PUSH_CHAT)?;
-        cycle_peak = cycle_peak.max(mounted.kinds.len());
+        cycle_peak = cycle_peak.max(mounted.live_nodes());
         mounted.press(&mut core, &clock, NAV_POP)?;
 
         mounted.press(&mut core, &clock, NAV_TAB_BOARD)?;
         mounted.press(&mut core, &clock, NAV_PUSH_CARD)?;
-        cycle_peak = cycle_peak.max(mounted.kinds.len());
+        cycle_peak = cycle_peak.max(mounted.live_nodes());
         mounted.press(&mut core, &clock, NAV_POP)?;
 
         mounted.press(&mut core, &clock, NAV_TAB_SETTINGS)?;
         mounted.press(&mut core, &clock, NAV_PUSH_TERM)?;
-        cycle_peak = cycle_peak.max(mounted.kinds.len());
+        cycle_peak = cycle_peak.max(mounted.live_nodes());
         mounted.press(&mut core, &clock, NAV_POP)?;
 
         mounted.press(&mut core, &clock, NAV_TAB_CHATS)?;
-        let settled = mounted.kinds.len();
+        let settled = mounted.live_nodes();
         ensure!(
             settled > 0,
             "mobile rapid-nav stress cycle {cycle} ended with 0 mounted nodes"
@@ -3634,7 +3348,7 @@ fn verify_mobile_settings_layout_and_push_status(
     }
 
     // Every rendered text node must stay within the 390px viewport width.
-    for (&id, text_val) in &mounted.texts {
+    for (id, text_val) in mounted.text_nodes() {
         if let Some((x, _y, w, h)) = mounted.abs_rect(id)
             && w > 0.0
             && h > 0.0
@@ -3653,7 +3367,7 @@ fn verify_mobile_settings_layout_and_push_status(
         .into_iter()
         .map(|label| {
             let id = mounted
-                .text_node(label)
+                .exact_text_node(label)
                 .with_context(|| format!("missing section header node '{label}'"))?;
             let rect = mounted
                 .abs_rect(id)
@@ -3675,7 +3389,7 @@ fn verify_mobile_settings_layout_and_push_status(
         .into_iter()
         .map(|label| {
             let id = mounted
-                .text_node(label)
+                .exact_text_node(label)
                 .with_context(|| format!("missing ACP runtime row '{label}'"))?;
             let rect = mounted
                 .abs_rect(id)
@@ -3704,7 +3418,7 @@ fn verify_mobile_settings_layout_and_push_status(
         .into_iter()
         .map(|label| {
             let id = mounted
-                .text_node(label)
+                .exact_text_node(label)
                 .with_context(|| format!("missing preference row '{label}'"))?;
             let rect = mounted
                 .abs_rect(id)
@@ -3732,33 +3446,15 @@ fn verify_mobile_settings_layout_and_push_status(
 
 fn verify_mobile_create_card_flow(now_ms: u64, base_snapshot: &Snapshot) -> Result<()> {
     use canban_ui::mobile::{DeepLinkTarget, MobileSheet};
-    use nsh_core::element::{JsHost, JsIn, JsOwned, JsValue, Local, PropError, TsTypes};
-
     type CreateRpcReq = (&'static str, Value, String, oneshot::Sender<Result<Value>>);
     type BoardAction = Box<dyn FnOnce(Ui, MobileState) + Send>;
 
-    #[derive(Clone, Default)]
-    struct BoardCreateDriver {
-        next: Arc<Mutex<Option<BoardAction>>>,
-        requests: Arc<Mutex<VecDeque<CreateRpcReq>>>,
+    #[derive(Default)]
+    struct BoardCreateDriverState {
+        next: Option<BoardAction>,
+        requests: VecDeque<CreateRpcReq>,
     }
-    impl PartialEq for BoardCreateDriver {
-        fn eq(&self, other: &Self) -> bool {
-            Arc::ptr_eq(&self.next, &other.next)
-        }
-    }
-    impl Local for BoardCreateDriver {}
-    impl JsValue for BoardCreateDriver {
-        fn ts_type(_: &mut TsTypes) -> String {
-            "never".into()
-        }
-        fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
-            Err(PropError("Rust-only mobile board create probe".into()))
-        }
-        fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
-            Err(PropError("Rust-only mobile board create probe".into()))
-        }
-    }
+    type BoardCreateDriver = SimPropHandle<BoardCreateDriverState>;
 
     #[derive(Clone, PartialEq, Props)]
     struct MobileBoardCreateProbeProps {
@@ -3779,14 +3475,14 @@ fn verify_mobile_create_card_flow(now_ms: u64, base_snapshot: &Snapshot) -> Resu
         let driver = props.driver.get_untracked();
         let ui = Ui::with_clock(move || now_ms);
         let state = MobileState::new();
-        let requests = driver.requests.clone();
+        let req_driver = driver.clone();
         ui.set_rpc_dispatcher(
             canban_types::deterministic_id_gen(2026),
             move |method, params, project| {
                 let (tx, rx) = oneshot::channel();
-                requests
+                req_driver
                     .lock()
-                    .unwrap()
+                    .requests
                     .push_back((method, params, project, tx));
                 async move { rx.await? }
             },
@@ -3813,9 +3509,8 @@ fn verify_mobile_create_card_flow(now_ms: u64, base_snapshot: &Snapshot) -> Resu
                     .label("__board_create_act")
                     .on_press(move |_: &()| {
                         let action = driver
-                            .next
                             .lock()
-                            .unwrap()
+                            .next
                             .take()
                             .expect("queued mobile board action");
                         action(ui, state);
@@ -3874,7 +3569,7 @@ fn verify_mobile_create_card_flow(now_ms: u64, base_snapshot: &Snapshot) -> Resu
 
     let act =
         |core: &mut Core<ApproxTextEngine>, mounted: &mut Mounted, f: BoardAction| -> Result<()> {
-            driver.next.lock().unwrap().replace(f);
+            driver.lock().next.replace(f);
             mounted.press(core, &clock, "__board_create_act")
         };
     type ObservedBoardState = (
@@ -3917,20 +3612,20 @@ fn verify_mobile_create_card_flow(now_ms: u64, base_snapshot: &Snapshot) -> Resu
     let press_text_ancestor =
         |core: &mut Core<ApproxTextEngine>, mounted: &mut Mounted, label: &str| -> Result<()> {
             let text_id = mounted
-                .text_node(label)
+                .exact_text_node(label)
                 .with_context(|| format!("missing text node {label:?}"))?;
             let mut cur = Some(text_id);
             let mut target = None;
             while let Some(id) = cur {
                 if mounted
-                    .events
+                    .nodes
                     .get(&id)
-                    .is_some_and(|mask| mask.contains(EventKind::Press))
+                    .is_some_and(|n| n.events.contains(EventKind::Press))
                 {
                     target = Some(id);
                     break;
                 }
-                cur = mounted.parent.get(&id).copied();
+                cur = mounted.parent_of(id);
             }
             let press_id =
                 target.with_context(|| format!("no press ancestor for text {label:?}"))?;
@@ -3945,9 +3640,8 @@ fn verify_mobile_create_card_flow(now_ms: u64, base_snapshot: &Snapshot) -> Resu
     // 1. Viewing "develop" stage -> tap "New Card" -> initial stage defaults to "develop".
     mounted.press(&mut core, &clock, "New Card")?;
     let title_input = mounted
-        .input_configs
-        .iter()
-        .find_map(|(&id, cfg)| (cfg.placeholder == "Card title").then_some(id))
+        .input_configs()
+        .find_map(|(id, cfg)| (cfg.placeholder == "Card title").then_some(id))
         .context("missing Card title input in CreateCard sheet")?;
     ensure!(
         core.component_event(
@@ -3983,7 +3677,8 @@ fn verify_mobile_create_card_flow(now_ms: u64, base_snapshot: &Snapshot) -> Resu
         "optimistic card 'Ship Mobile Board Fix' must be immediately visible on Board at t=0ms before RPC completes"
     );
     let create_req = {
-        let mut q = driver.requests.lock().unwrap();
+        let mut st = driver.lock();
+        let q = &mut st.requests;
         ensure!(
             q.len() == 1,
             "expected exactly 1 RPC on Create Card submit, got {}",
@@ -4017,13 +3712,7 @@ fn verify_mobile_create_card_flow(now_ms: u64, base_snapshot: &Snapshot) -> Resu
     let _ = create_req.3.send(Ok(created_card_json));
     mounted.pump(&mut core, &clock);
 
-    let stray_rpcs: Vec<&'static str> = driver
-        .requests
-        .lock()
-        .unwrap()
-        .drain(..)
-        .map(|r| r.0)
-        .collect();
+    let stray_rpcs: Vec<&'static str> = driver.lock().requests.drain(..).map(|r| r.0).collect();
     ensure!(
         !stray_rpcs.contains(&"timeline.list"),
         "Mobile card.create leaked desktop open_card and dispatched timeline.list: {stray_rpcs:?}"
@@ -4048,9 +3737,8 @@ fn verify_mobile_create_card_flow(now_ms: u64, base_snapshot: &Snapshot) -> Resu
     // 4. Mid-RPC sheet dismiss + tab switch -> must not close unrelated sheet or push onto wrong tab.
     mounted.press(&mut core, &clock, "New Card")?;
     let title_input_2 = mounted
-        .input_configs
-        .iter()
-        .find_map(|(&id, cfg)| (cfg.placeholder == "Card title").then_some(id))
+        .input_configs()
+        .find_map(|(id, cfg)| (cfg.placeholder == "Card title").then_some(id))
         .context("missing Card title input on second CreateCard sheet")?;
     ensure!(
         core.component_event(
@@ -4066,9 +3754,8 @@ fn verify_mobile_create_card_flow(now_ms: u64, base_snapshot: &Snapshot) -> Resu
     mounted.pump(&mut core, &clock);
     press_text_ancestor(&mut core, &mut mounted, "Create Card")?;
     let create_req_2 = driver
-        .requests
         .lock()
-        .unwrap()
+        .requests
         .pop_front()
         .context("expected second card.create RPC")?;
     ensure!(create_req_2.0 == "card.create");
@@ -4116,28 +3803,28 @@ fn verify_mobile_create_card_flow(now_ms: u64, base_snapshot: &Snapshot) -> Resu
         }),
     )?;
     let card_title_node = mounted
-        .text_node("Ship Mobile Board Fix")
+        .exact_text_node("Ship Mobile Board Fix")
         .context("missing Card #42 title node on Board")?;
     let mut cur = Some(card_title_node);
     let mut card_press_node = None;
     while let Some(id) = cur {
         if mounted
-            .events
+            .nodes
             .get(&id)
-            .is_some_and(|mask| mask.contains(EventKind::Press))
+            .is_some_and(|n| n.events.contains(EventKind::Press))
         {
             card_press_node = Some(id);
             break;
         }
-        cur = mounted.parent.get(&id).copied();
+        cur = mounted.parent_of(id);
     }
     let card_surface_id =
         card_press_node.context("missing press_target ancestor for Board card row")?;
     ensure!(
         mounted
-            .events
+            .nodes
             .get(&card_surface_id)
-            .is_some_and(|mask| mask.contains(EventKind::LongPress)),
+            .is_some_and(|n| n.events.contains(EventKind::LongPress)),
         "Board card row must attach on_long_press directly onto card_surface (same node as on_press)"
     );
     ensure!(
@@ -4152,25 +3839,24 @@ fn verify_mobile_create_card_flow(now_ms: u64, base_snapshot: &Snapshot) -> Resu
     );
 
     // Move card #42 to "Review" from MoveCard sheet -> stays on "develop" stage + toast "Moved #42 to Review".
-    let _ = driver.requests.lock().unwrap().drain(..);
+    let _ = driver.lock().requests.drain(..);
     let review_text_id = mounted
-        .texts
-        .iter()
-        .filter_map(|(&id, t)| (t == "Review").then_some(id))
+        .text_nodes()
+        .filter_map(|(id, t)| (t == "Review").then_some(id))
         .max()
         .context("missing Review option in MoveCard sheet")?;
     let mut cur = Some(review_text_id);
     let mut review_press_id = None;
     while let Some(id) = cur {
         if mounted
-            .events
+            .nodes
             .get(&id)
-            .is_some_and(|mask| mask.contains(EventKind::Press))
+            .is_some_and(|n| n.events.contains(EventKind::Press))
         {
             review_press_id = Some(id);
             break;
         }
-        cur = mounted.parent.get(&id).copied();
+        cur = mounted.parent_of(id);
     }
     let review_btn = review_press_id.context("missing press target for Review stage row")?;
     ensure!(
@@ -4179,9 +3865,8 @@ fn verify_mobile_create_card_flow(now_ms: u64, base_snapshot: &Snapshot) -> Resu
     );
     mounted.pump(&mut core, &clock);
     let move_req = driver
-        .requests
         .lock()
-        .unwrap()
+        .requests
         .pop_front()
         .context("expected card.move RPC from MoveCard sheet")?;
     ensure!(
@@ -4250,13 +3935,12 @@ fn verify_mobile_create_card_flow(now_ms: u64, base_snapshot: &Snapshot) -> Resu
             st.select_tab(MobileTab::Board);
         }),
     )?;
-    let _ = driver.requests.lock().unwrap().drain(..);
+    let _ = driver.lock().requests.drain(..);
 
     mounted.press(&mut core, &clock, "New Card")?;
     let title_input_cid = mounted
-        .input_configs
-        .iter()
-        .find_map(|(&id, cfg)| (cfg.placeholder == "Card title").then_some(id))
+        .input_configs()
+        .find_map(|(id, cfg)| (cfg.placeholder == "Card title").then_some(id))
         .context("missing Card title input for client-chosen ID create check")?;
     ensure!(
         core.component_event(
@@ -4273,9 +3957,8 @@ fn verify_mobile_create_card_flow(now_ms: u64, base_snapshot: &Snapshot) -> Resu
     press_text_ancestor(&mut core, &mut mounted, "Create Card")?;
 
     let cid_req = driver
-        .requests
         .lock()
-        .unwrap()
+        .requests
         .pop_front()
         .context("expected card.create RPC for client-chosen ID check")?;
     ensure!(
@@ -4377,7 +4060,6 @@ fn verify_mobile_offline_empty_acp_runtimes_composer(
 ) -> Result<()> {
     use canban_types::{SyncAction, SyncItemView};
     use canban_ui::backend::{BackendEvent, UiBackend};
-    use nsh_core::element::{JsHost, JsIn, JsOwned, JsValue, Local, PropError, TsTypes};
     use std::path::PathBuf;
     use tokio::sync::mpsc;
 
@@ -4452,28 +4134,12 @@ fn verify_mobile_offline_empty_acp_runtimes_composer(
     type OfflineRpcReq = (&'static str, Value, String, oneshot::Sender<Result<Value>>);
     type OfflineAction = Box<dyn FnOnce(Ui, MobileState) + Send>;
 
-    #[derive(Clone, Default)]
-    struct OfflineComposerDriver {
-        next: Arc<Mutex<Option<OfflineAction>>>,
-        requests: Arc<Mutex<VecDeque<OfflineRpcReq>>>,
+    #[derive(Default)]
+    struct OfflineComposerDriverState {
+        next: Option<OfflineAction>,
+        requests: VecDeque<OfflineRpcReq>,
     }
-    impl PartialEq for OfflineComposerDriver {
-        fn eq(&self, other: &Self) -> bool {
-            Arc::ptr_eq(&self.next, &other.next)
-        }
-    }
-    impl Local for OfflineComposerDriver {}
-    impl JsValue for OfflineComposerDriver {
-        fn ts_type(_: &mut TsTypes) -> String {
-            "never".into()
-        }
-        fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
-            Err(PropError("Rust-only mobile offline composer probe".into()))
-        }
-        fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
-            Err(PropError("Rust-only mobile offline composer probe".into()))
-        }
-    }
+    type OfflineComposerDriver = SimPropHandle<OfflineComposerDriverState>;
 
     #[derive(Clone, PartialEq, Props)]
     struct MobileOfflineComposerProbeProps {
@@ -4493,7 +4159,7 @@ fn verify_mobile_offline_empty_acp_runtimes_composer(
         let ui = Ui::with_clock(move || now_ms);
         ui.set_backend(Arc::new(OfflineComposerBackend));
         let state = MobileState::new();
-        let requests = driver.requests.clone();
+        let req_driver = driver.clone();
         ui.set_rpc_dispatcher(
             canban_types::deterministic_id_gen(2026),
             move |method, params, project| {
@@ -4501,9 +4167,9 @@ fn verify_mobile_offline_empty_acp_runtimes_composer(
                 if method == "acp.runtimes.list" {
                     let _ = tx.send(Err(anyhow::anyhow!("host offline")));
                 } else {
-                    requests
+                    req_driver
                         .lock()
-                        .unwrap()
+                        .requests
                         .push_back((method, params, project, tx));
                 }
                 async move { rx.await? }
@@ -4549,9 +4215,8 @@ fn verify_mobile_offline_empty_acp_runtimes_composer(
                     .label("__offline_composer_act")
                     .on_press(move |_: &()| {
                         let action = driver
-                            .next
                             .lock()
-                            .unwrap()
+                            .next
                             .take()
                             .expect("queued offline composer action");
                         action(ui, state);
@@ -4656,7 +4321,7 @@ fn verify_mobile_offline_empty_acp_runtimes_composer(
                mounted: &mut Mounted,
                f: OfflineAction|
      -> Result<()> {
-        driver.next.lock().unwrap().replace(f);
+        driver.lock().next.replace(f);
         mounted.press(core, &clock, "__offline_composer_act")
     };
 
@@ -4670,19 +4335,9 @@ fn verify_mobile_offline_empty_acp_runtimes_composer(
         "offline empty acp_runtimes must keep Chat composer usable instead of showing 'No ACP Runtime detected'"
     );
     let composer_input = mounted
-        .input_configs
-        .keys()
-        .copied()
-        .find(|&id| {
-            let mut cur = Some(id);
-            while let Some(n) = cur {
-                if n == composer_root {
-                    return true;
-                }
-                cur = mounted.parent.get(&n).copied();
-            }
-            false
-        })
+        .input_configs()
+        .map(|(id, _)| id)
+        .find(|&id| mounted.ancestors(id).any(|n| n == composer_root))
         .context(
             "missing composer text input under 'Chat composer' when offline with empty acp_runtimes",
         )?;
@@ -4698,16 +4353,11 @@ fn verify_mobile_offline_empty_acp_runtimes_composer(
         "offline composer input rejected text"
     );
     mounted.pump(&mut core, &clock);
-    let _ = driver.requests.lock().unwrap().drain(..);
+    let _ = driver.lock().requests.drain(..);
     mounted.press(&mut core, &clock, "Send")?;
-    let sent_chat_rpc = driver
-        .requests
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|(m, params, _, _)| {
-            *m == "chat.send" && params["text"] == "Offline draft with empty runtimes"
-        });
+    let sent_chat_rpc = driver.lock().requests.iter().any(|(m, params, _, _)| {
+        *m == "chat.send" && params["text"] == "Offline draft with empty runtimes"
+    });
     ensure!(
         sent_chat_rpc,
         "pressing Send in offline empty-acp_runtimes composer must dispatch chat.send"
@@ -4787,11 +4437,7 @@ fn verify_mobile_web_layout_and_safe_areas(
         },
         web_sync::WebSyncEngine,
     };
-    use nsh_core::{
-        EdgeInsets,
-        element::{JsHost, JsIn, JsOwned, JsValue, Local, PropError, TsTypes},
-        platform::Idiom,
-    };
+    use nsh_core::{EdgeInsets, platform::Idiom};
     use std::path::PathBuf;
     use tokio::sync::mpsc;
 
@@ -4904,29 +4550,13 @@ fn verify_mobile_web_layout_and_safe_areas(
         }
     }
 
-    #[derive(Clone, Default)]
-    struct MobileWebDriver {
-        next: Arc<Mutex<Option<WebAction>>>,
-        requests: Arc<Mutex<VecDeque<WebRpcReq>>>,
+    #[derive(Default)]
+    struct MobileWebDriverState {
+        next: Option<WebAction>,
+        requests: VecDeque<WebRpcReq>,
         sync_engine: Arc<Mutex<WebSyncEngine>>,
     }
-    impl PartialEq for MobileWebDriver {
-        fn eq(&self, other: &Self) -> bool {
-            Arc::ptr_eq(&self.next, &other.next)
-        }
-    }
-    impl Local for MobileWebDriver {}
-    impl JsValue for MobileWebDriver {
-        fn ts_type(_: &mut TsTypes) -> String {
-            "never".into()
-        }
-        fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
-            Err(PropError("Rust-only mobile web layout probe".into()))
-        }
-        fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
-            Err(PropError("Rust-only mobile web layout probe".into()))
-        }
-    }
+    type MobileWebDriver = SimPropHandle<MobileWebDriverState>;
 
     #[derive(Clone, PartialEq, Props)]
     struct MobileWebProbeProps {
@@ -4949,17 +4579,17 @@ fn verify_mobile_web_layout_and_safe_areas(
         let state = MobileState::new();
         state.set_web_layout_preview(true);
         ui.set_backend(Arc::new(MobileWebCacheBackend {
-            engine: driver.sync_engine.clone(),
+            engine: driver.lock().sync_engine.clone(),
             now_ms,
         }));
-        let requests = driver.requests.clone();
+        let req_driver = driver.clone();
         ui.set_rpc_dispatcher(
             canban_types::deterministic_id_gen(2026),
             move |method, params, project| {
                 let (tx, rx) = oneshot::channel();
-                requests
+                req_driver
                     .lock()
-                    .unwrap()
+                    .requests
                     .push_back((method, params, project, tx));
                 async move { rx.await? }
             },
@@ -4986,12 +4616,7 @@ fn verify_mobile_web_layout_and_safe_areas(
                     .absolute()
                     .label("__web_act")
                     .on_press(move |_: &()| {
-                        let action = driver
-                            .next
-                            .lock()
-                            .unwrap()
-                            .take()
-                            .expect("queued mobile web action");
+                        let action = driver.lock().next.take().expect("queued mobile web action");
                         action(ui, state);
                     }),
             )
@@ -4999,20 +4624,20 @@ fn verify_mobile_web_layout_and_safe_areas(
     }
 
     let is_visible_node = |mounted: &Mounted, id: NodeId| -> bool {
-        let Some(frame) = mounted.frames.get(&id) else {
+        let Some(frame) = mounted.nodes.get(&id).and_then(|n| n.frame) else {
             return false;
         };
         if frame.size.width.0 <= 0.5 || frame.size.height.0 <= 0.5 {
             return false;
         }
-        let mut cur = mounted.parent.get(&id).copied();
+        let mut cur = mounted.parent_of(id);
         while let Some(pid) = cur {
-            if let Some(pf) = mounted.frames.get(&pid)
+            if let Some(pf) = mounted.nodes.get(&pid).and_then(|n| n.frame)
                 && (pf.size.width.0 <= 0.5 || pf.size.height.0 <= 0.5)
             {
                 return false;
             }
-            cur = mounted.parent.get(&pid).copied();
+            cur = mounted.parent_of(pid);
         }
         true
     };
@@ -5022,11 +4647,11 @@ fn verify_mobile_web_layout_and_safe_areas(
                                              screen_name: &str,
                                              viewport_w: f32|
      -> Result<()> {
-        for (&id, &mask) in &mounted.events {
-            if !mask.contains(EventKind::Press) {
+        for (&id, node) in &mounted.nodes {
+            if !node.events.contains(EventKind::Press) {
                 continue;
             }
-            if mounted.labels.get(&id).map(String::as_str) == Some("__web_act") {
+            if node.label.as_deref() == Some("__web_act") {
                 continue;
             }
             if !is_visible_node(mounted, id) {
@@ -5035,11 +4660,7 @@ fn verify_mobile_web_layout_and_safe_areas(
             let Some(rect) = mounted.abs_rect(id) else {
                 continue;
             };
-            let lbl = mounted
-                .labels
-                .get(&id)
-                .map(String::as_str)
-                .unwrap_or("<pressable>");
+            let lbl = node.label.as_deref().unwrap_or("<pressable>");
             ensure!(
                 rect.2 >= 43.5 && rect.3 >= 43.5,
                 "[{device} · {screen_name}] interactive target {lbl:?} ({id:?}) below 44x44 minimum: {rect:?}"
@@ -5054,20 +4675,20 @@ fn verify_mobile_web_layout_and_safe_areas(
 
     let press_ancestor_rect = |mounted: &Mounted, label: &str| -> Result<(f32, f32, f32, f32)> {
         let text_id = mounted
-            .text_node(label)
+            .exact_text_node(label)
             .with_context(|| format!("missing text node {label:?}"))?;
         let mut cur = Some(text_id);
         while let Some(id) = cur {
             if mounted
-                .events
+                .nodes
                 .get(&id)
-                .is_some_and(|mask| mask.contains(EventKind::Press))
+                .is_some_and(|n| n.events.contains(EventKind::Press))
             {
                 return mounted
                     .abs_rect(id)
                     .with_context(|| format!("missing rect for press ancestor of {label:?}"));
             }
-            cur = mounted.parent.get(&id).copied();
+            cur = mounted.parent_of(id);
         }
         anyhow::bail!("no press ancestor found for {label:?}")
     };
@@ -5195,11 +4816,17 @@ fn verify_mobile_web_layout_and_safe_areas(
     };
 
     let drain_default_rpcs = |driver: &MobileWebDriver, diff_payload: &Value, msg: &ChatMessage| {
-        let mut q = driver.requests.lock().unwrap();
-        while let Some((method, params, _, tx)) = q.pop_front() {
+        let (pending, sync_engine) = {
+            let mut state = driver.lock();
+            (
+                state.requests.drain(..).collect::<Vec<_>>(),
+                state.sync_engine.clone(),
+            )
+        };
+        for (method, params, _, tx) in pending {
             match method {
                 "git.compare" => {
-                    let _ = driver.sync_engine.lock().unwrap().record_online_read(
+                    let _ = sync_engine.lock().unwrap().record_online_read(
                         "git.compare",
                         &params,
                         diff_payload,
@@ -5209,7 +4836,7 @@ fn verify_mobile_web_layout_and_safe_areas(
                 }
                 "chat.messages.list" => {
                     let resp = json!({ "messages": [msg] });
-                    let _ = driver.sync_engine.lock().unwrap().record_online_read(
+                    let _ = sync_engine.lock().unwrap().record_online_read(
                         "chat.messages.list",
                         &params,
                         &resp,
@@ -5263,11 +4890,11 @@ fn verify_mobile_web_layout_and_safe_areas(
         let header_limit_y = safe_top + 60.0;
         type HeaderBtn = (NodeId, String, (f32, f32, f32, f32));
         let mut header_btns: Vec<HeaderBtn> = Vec::new();
-        for (&id, &mask) in &mounted.events {
-            if !mask.contains(EventKind::Press) {
+        for (&id, node) in &mounted.nodes {
+            if !node.events.contains(EventKind::Press) {
                 continue;
             }
-            if mounted.labels.get(&id).map(String::as_str) == Some("__web_act") {
+            if node.label.as_deref() == Some("__web_act") {
                 continue;
             }
             if !is_visible_node(mounted, id) {
@@ -5277,11 +4904,7 @@ fn verify_mobile_web_layout_and_safe_areas(
                 continue;
             };
             if rect.1 < header_limit_y && rect.1 + rect.3 <= header_limit_y + 24.0 {
-                let lbl = mounted
-                    .labels
-                    .get(&id)
-                    .cloned()
-                    .unwrap_or_else(|| format!("{id:?}"));
+                let lbl = node.label.clone().unwrap_or_else(|| format!("{id:?}"));
                 ensure!(
                     rect.0 >= -0.5 && rect.0 + rect.2 <= viewport_w + 0.5,
                     "[{device} · {screen_name}] header button {lbl:?} overflowed {viewport_w}px: {rect:?}"
@@ -5293,7 +4916,7 @@ fn verify_mobile_web_layout_and_safe_areas(
         // skipping ancestor/descendant pairs and occluded controls on lower NavStack pages.
         let ancestors = |mut id: NodeId| -> Vec<NodeId> {
             let mut out = Vec::new();
-            while let Some(p) = mounted.parent.get(&id).copied() {
+            while let Some(p) = mounted.parent_of(id) {
                 out.push(p);
                 id = p;
             }
@@ -5306,8 +4929,9 @@ fn verify_mobile_web_layout_and_safe_areas(
             for p in anc_a {
                 if anc_b.contains(&p) {
                     return mounted
-                        .frames
+                        .nodes
                         .get(&p)
+                        .and_then(|n| n.frame)
                         .is_some_and(|f| f.size.height.0 <= 80.0);
                 }
             }
@@ -5381,7 +5005,7 @@ fn verify_mobile_web_layout_and_safe_areas(
                    mounted: &mut Mounted,
                    f: WebAction|
          -> Result<()> {
-            driver.next.lock().unwrap().replace(f);
+            driver.lock().next.replace(f);
             mounted.press(core, &clock, "__web_act")
         };
 
@@ -5402,10 +5026,10 @@ fn verify_mobile_web_layout_and_safe_areas(
             "[{device}] Mobile tab bar must sit flush at bottom {h}, got {tab_bar_rect:?}"
         );
         let chats_scroll_id = mounted
-            .kinds
+            .nodes
             .iter()
-            .filter_map(|(&id, &kind)| {
-                (kind == ViewKind::Scroll && is_visible_node(&mounted, id))
+            .filter_map(|(&id, node)| {
+                (node.kind == Some(ViewKind::Scroll) && is_visible_node(&mounted, id))
                     .then(|| mounted.abs_rect(id).map(|r| (id, r.3)))
                     .flatten()
             })
@@ -5621,14 +5245,12 @@ fn verify_mobile_web_layout_and_safe_areas(
         });
         mounted.pump(&mut core, &clock);
         let is_pointer_events_none = |mounted: &Mounted, id: NodeId| -> bool {
-            let mut cur = Some(id);
-            while let Some(nid) = cur {
-                if mounted.pointer_events_none.get(&nid) == Some(&true) {
-                    return true;
-                }
-                cur = mounted.parent.get(&nid).copied();
-            }
-            false
+            mounted.ancestors(id).any(|nid| {
+                mounted
+                    .nodes
+                    .get(&nid)
+                    .is_some_and(|n| n.pointer_events_none)
+            })
         };
         let tab_bar_hidden = mounted.node("Mobile tab bar").is_none_or(|id| {
             !is_visible_node(&mounted, id) || is_pointer_events_none(&mounted, id)
@@ -5683,9 +5305,8 @@ fn verify_mobile_web_layout_and_safe_areas(
         mounted.pump(&mut core, &clock);
 
         let composer_input = mounted
-            .input_configs
-            .iter()
-            .find_map(|(&id, cfg)| {
+            .input_configs()
+            .find_map(|(id, cfg)| {
                 (cfg.placeholder == "Message, #Task, @agent, /command…"
                     || cfg.placeholder == "Queue follow-up…"
                     || cfg.placeholder == "Message (queues offline)…"
@@ -5694,7 +5315,9 @@ fn verify_mobile_web_layout_and_safe_areas(
             })
             .with_context(|| format!("[{device}] missing mobile chat composer input"))?;
         ensure!(
-            mounted.input_configs[&composer_input].submit() == SubmitBehavior::Newline,
+            mounted
+                .input_config(composer_input)
+                .is_some_and(|c| c.submit() == SubmitBehavior::Newline),
             "[{device}] mobile chat composer must use SubmitBehavior::Newline"
         );
         let send_id = mounted
@@ -5725,9 +5348,7 @@ fn verify_mobile_web_layout_and_safe_areas(
 
         // 2d-ii. Chat composer draft survives navigating Back and returning to the same thread.
         let draft_text = format!("Mobile draft survives nav on {device}");
-        mounted
-            .input_values
-            .insert(composer_input, draft_text.clone());
+        mounted.set_input_value(composer_input, draft_text.clone());
         ensure!(
             core.component_event(
                 composer_input,
@@ -5750,9 +5371,8 @@ fn verify_mobile_web_layout_and_safe_areas(
         drain_default_rpcs(&driver, &diff_response, &chat_msg);
         mounted.pump(&mut core, &clock);
         let reopened_composer = mounted
-            .input_configs
-            .iter()
-            .find_map(|(&id, cfg)| {
+            .input_configs()
+            .find_map(|(id, cfg)| {
                 (cfg.placeholder == "Message, #Task, @agent, /command…"
                     || cfg.placeholder == "Queue follow-up…"
                     || cfg.placeholder == "Message (queues offline)…"
@@ -5761,18 +5381,12 @@ fn verify_mobile_web_layout_and_safe_areas(
             })
             .with_context(|| format!("[{device}] missing reopened mobile chat composer input"))?;
         ensure!(
-            mounted
-                .input_values
-                .get(&reopened_composer)
-                .map(String::as_str)
-                == Some(draft_text.as_str()),
+            mounted.input_value(reopened_composer) == Some(draft_text.as_str()),
             "[{device}] chat composer draft lost across Back + re-open: got {:?}",
-            mounted.input_values.get(&reopened_composer)
+            mounted.input_value(reopened_composer)
         );
         // Clear draft so keyboard check runs cleanly on the same thread.
-        mounted
-            .input_values
-            .insert(reopened_composer, String::new());
+        mounted.set_input_value(reopened_composer, String::new());
         let _ = core.component_event(
             reopened_composer,
             EventKind::ChangeText,
@@ -5788,11 +5402,12 @@ fn verify_mobile_web_layout_and_safe_areas(
 
         // 2d-iii. Pushed `MobileRoute::Swarm` renders its OWN fixed 44x44 ambient status button in its header.
         let ambient_before_swarm: std::collections::BTreeSet<NodeId> = mounted
-            .labels
+            .nodes
             .iter()
-            .filter_map(|(&id, lbl)| {
-                (lbl == MOBILE_HEADER_RECONNECT_A11Y_LABEL && is_visible_node(&mounted, id))
-                    .then_some(id)
+            .filter_map(|(&id, node)| {
+                (node.label.as_deref() == Some(MOBILE_HEADER_RECONNECT_A11Y_LABEL)
+                    && is_visible_node(&mounted, id))
+                .then_some(id)
             })
             .collect();
         let swarm_tid = chat_tid.clone();
@@ -5810,10 +5425,10 @@ fn verify_mobile_web_layout_and_safe_areas(
         drain_default_rpcs(&driver, &diff_response, &chat_msg);
         mounted.pump(&mut core, &clock);
         let swarm_ambient_id = mounted
-            .labels
+            .nodes
             .iter()
-            .find_map(|(&id, lbl)| {
-                (lbl == MOBILE_HEADER_RECONNECT_A11Y_LABEL
+            .find_map(|(&id, node)| {
+                (node.label.as_deref() == Some(MOBILE_HEADER_RECONNECT_A11Y_LABEL)
                     && is_visible_node(&mounted, id)
                     && !ambient_before_swarm.contains(&id))
                 .then_some(id)
@@ -5942,7 +5557,7 @@ fn verify_mobile_web_layout_and_safe_areas(
                 });
             }),
         )?;
-        driver.requests.lock().unwrap().clear();
+        driver.lock().requests.clear();
         act(
             &mut core,
             &mut mounted,
@@ -5950,13 +5565,8 @@ fn verify_mobile_web_layout_and_safe_areas(
                 st.push_card(diff_cid_offline, CardSegment::Diff);
             }),
         )?;
-        let offline_diff_rpcs: Vec<&'static str> = driver
-            .requests
-            .lock()
-            .unwrap()
-            .drain(..)
-            .map(|r| r.0)
-            .collect();
+        let offline_diff_rpcs: Vec<&'static str> =
+            driver.lock().requests.drain(..).map(|r| r.0).collect();
         ensure!(
             !offline_diff_rpcs.contains(&"git.compare"),
             "[{device}] offline cached Diff must NOT dispatch git.compare RPC: {offline_diff_rpcs:?}"
@@ -6003,7 +5613,7 @@ fn verify_mobile_web_layout_and_safe_areas(
                    mounted: &mut Mounted,
                    f: WebAction|
          -> Result<()> {
-            driver.next.lock().unwrap().replace(f);
+            driver.lock().next.replace(f);
             mounted.press(core, &clock, "__web_act")
         };
 
@@ -6017,7 +5627,8 @@ fn verify_mobile_web_layout_and_safe_areas(
         // Fail initial `chat.messages.list` transiently.
         let mut failed_initial = false;
         {
-            let mut q = driver.requests.lock().unwrap();
+            let mut st = driver.lock();
+            let q = &mut st.requests;
             while let Some((method, _, _, tx)) = q.pop_front() {
                 if method == "chat.messages.list" {
                     let _ = tx.send(Err(anyhow::anyhow!("transient gateway drop")));
@@ -6071,7 +5682,8 @@ fn verify_mobile_web_layout_and_safe_areas(
         };
         let mut retried_list = false;
         {
-            let mut q = driver.requests.lock().unwrap();
+            let mut st = driver.lock();
+            let q = &mut st.requests;
             while let Some((method, _, _, tx)) = q.pop_front() {
                 if method == "chat.messages.list" {
                     let _ = tx.send(Ok(json!({ "messages": [recovered_msg.clone()] })));
@@ -6113,7 +5725,8 @@ fn verify_mobile_web_layout_and_safe_areas(
         )?;
         let mut retried_cached_list = false;
         {
-            let mut q = driver.requests.lock().unwrap();
+            let mut st = driver.lock();
+            let q = &mut st.requests;
             while let Some((method, _, _, tx)) = q.pop_front() {
                 if method == "chat.messages.list" {
                     let _ = tx.send(Err(anyhow::anyhow!("transient cached refresh drop")));
@@ -6160,7 +5773,8 @@ fn verify_mobile_web_layout_and_safe_areas(
         )?;
         let mut failed_diff = false;
         {
-            let mut q = driver.requests.lock().unwrap();
+            let mut st = driver.lock();
+            let q = &mut st.requests;
             while let Some((method, _, _, tx)) = q.pop_front() {
                 if method == "git.compare" {
                     let _ = tx.send(Err(anyhow::anyhow!("transient diff gateway drop")));
@@ -6187,7 +5801,8 @@ fn verify_mobile_web_layout_and_safe_areas(
         )?;
         let mut retried_diff = false;
         {
-            let mut q = driver.requests.lock().unwrap();
+            let mut st = driver.lock();
+            let q = &mut st.requests;
             while let Some((method, _, _, tx)) = q.pop_front() {
                 if method == "git.compare" {
                     let _ = tx.send(Ok(diff_response.clone()));
@@ -6222,34 +5837,16 @@ fn verify_mobile_chat_ux_regressions(
     base_snapshot: &Snapshot,
 ) -> Result<()> {
     use canban_ui::mobile::CardSegment;
-    use nsh_core::element::{JsHost, JsIn, JsOwned, JsValue, Local, PropError, TsTypes};
-
     type MobUxRpcReq = (&'static str, Value, oneshot::Sender<Result<Value>>);
     type MobUxAct = Box<dyn FnOnce(Ui, MobileState) + Send>;
 
-    #[derive(Clone, Default)]
-    struct MobUxDriver {
-        requests: Arc<Mutex<VecDeque<MobUxRpcReq>>>,
-        sent_log: Arc<Mutex<Vec<(&'static str, Value)>>>,
-        next: Arc<Mutex<Option<MobUxAct>>>,
+    #[derive(Default)]
+    struct MobUxDriverState {
+        requests: VecDeque<MobUxRpcReq>,
+        sent_log: Vec<(&'static str, Value)>,
+        next: Option<MobUxAct>,
     }
-    impl PartialEq for MobUxDriver {
-        fn eq(&self, other: &Self) -> bool {
-            Arc::ptr_eq(&self.requests, &other.requests)
-        }
-    }
-    impl Local for MobUxDriver {}
-    impl JsValue for MobUxDriver {
-        fn ts_type(_: &mut TsTypes) -> String {
-            "never".into()
-        }
-        fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
-            Err(PropError("Rust-only simulation harness".into()))
-        }
-        fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
-            Err(PropError("Rust-only simulation harness".into()))
-        }
-    }
+    type MobUxDriver = SimPropHandle<MobUxDriverState>;
 
     #[derive(Clone, PartialEq, Props)]
     struct MobUxProps {
@@ -6299,14 +5896,16 @@ fn verify_mobile_chat_ux_regressions(
         let driver = props.driver.get_untracked();
         let ui = Ui::with_clock(move || now_ms);
         ui.set_backend(Arc::new(MobUxBackend));
-        let reqs = driver.requests.clone();
-        let log = driver.sent_log.clone();
+        let rpc_driver = driver.clone();
         ui.set_rpc_dispatcher(
             canban_types::deterministic_id_gen(0x60b1_0001),
             move |method, params, _project| {
-                log.lock().unwrap().push((method, params.clone()));
                 let (tx, rx) = oneshot::channel();
-                reqs.lock().unwrap().push_back((method, params, tx));
+                {
+                    let mut st = rpc_driver.lock();
+                    st.sent_log.push((method, params.clone()));
+                    st.requests.push_back((method, params, tx));
+                }
                 async move { rx.await? }
             },
         );
@@ -6320,7 +5919,6 @@ fn verify_mobile_chat_ux_regressions(
         let mut runtimes = AcpRuntimesState::fallback_preview();
         runtimes.loaded = true;
         ui.chats.acp_runtimes.set(runtimes);
-        let act_next = driver.next.clone();
         view()
             .size_full()
             .relative()
@@ -6329,7 +5927,8 @@ fn verify_mobile_chat_ux_regressions(
                     .absolute()
                     .label("__mob_ux_act")
                     .on_press(move |_: &()| {
-                        if let Some(f) = act_next.lock().unwrap().take() {
+                        let act = driver.lock().next.take();
+                        if let Some(f) = act {
                             f(ui, state);
                         }
                     }),
@@ -6531,7 +6130,8 @@ fn verify_mobile_chat_ux_regressions(
     mounted.pump(&mut core, &clock);
 
     let drain_rpcs = |driver: &MobUxDriver, msgs_ref: &Arc<Mutex<Vec<ChatMessage>>>| {
-        let mut q = driver.requests.lock().unwrap();
+        let mut st = driver.lock();
+        let q = &mut st.requests;
         while let Some((method, _params, tx)) = q.pop_front() {
             let resp = match method {
                 "chat.messages.list" => {
@@ -6556,7 +6156,7 @@ fn verify_mobile_chat_ux_regressions(
     };
     let act =
         |core: &mut Core<ApproxTextEngine>, mounted: &mut Mounted, f: MobUxAct| -> Result<()> {
-            driver.next.lock().unwrap().replace(f);
+            driver.lock().next.replace(f);
             mounted.press(core, &clock, "__mob_ux_act")
         };
 
@@ -6587,9 +6187,8 @@ fn verify_mobile_chat_ux_regressions(
 
     let count_text = |mounted: &Mounted, needle: &str| -> usize {
         mounted
-            .texts
-            .values()
-            .filter(|t| t.trim() == needle)
+            .text_nodes()
+            .filter(|(_, t)| t.trim() == needle)
             .count()
     };
 
@@ -6640,24 +6239,20 @@ fn verify_mobile_chat_ux_regressions(
 
     // State-aware composer placeholder (Idle online) + Continue click preserves draft!
     let composer_id = mounted
-        .input_configs
-        .iter()
-        .find_map(|(&id, cfg)| {
+        .input_configs()
+        .find_map(|(id, cfg)| {
             (cfg.placeholder == "Message, #Task, @agent, /command…").then_some(id)
         })
         .with_context(|| {
             let placeholders: Vec<&str> = mounted
-                .input_configs
-                .values()
-                .map(|c| c.placeholder.as_str())
+                .input_configs()
+                .map(|(_, c)| c.placeholder.as_str())
                 .collect();
             format!(
                 "Mobile idle online composer must show 'Message, #Task, @agent, /command…' (got placeholders={placeholders:?})"
             )
         })?;
-    mounted
-        .input_values
-        .insert(composer_id, "Mobile unsent draft".to_owned());
+    mounted.set_input_value(composer_id, "Mobile unsent draft");
     ensure!(
         core.component_event(
             composer_id,
@@ -6670,22 +6265,22 @@ fn verify_mobile_chat_ux_regressions(
         "Mobile composer rejected draft text"
     );
     mounted.pump(&mut core, &clock);
-    driver.sent_log.lock().unwrap().clear();
+    driver.lock().sent_log.clear();
     mounted.press(&mut core, &clock, "Continue")?;
     drain_rpcs(&driver, &current_msgs);
     mounted.pump(&mut core, &clock);
-    let mob_sent_continue = driver.sent_log.lock().unwrap().iter().any(|(m, p)| {
+    let mob_sent_continue = driver.lock().sent_log.iter().any(|(m, p)| {
         *m == "chat.send" && p.get("text").and_then(Value::as_str) == Some("Continue.")
     });
     ensure!(
         mob_sent_continue,
         "Clicking Mobile 'Continue' must dispatch chat.send with text='Continue.', got {:?}",
-        driver.sent_log.lock().unwrap()
+        driver.lock().sent_log
     );
     ensure!(
-        mounted.input_values.get(&composer_id).map(String::as_str) == Some("Mobile unsent draft"),
+        mounted.input_value(composer_id) == Some("Mobile unsent draft"),
         "Clicking Mobile 'Continue' must NOT clobber composer draft, got {:?}",
-        mounted.input_values.get(&composer_id)
+        mounted.input_value(composer_id)
     );
 
     // State-aware composer placeholder transitions: Streaming -> "Queue follow-up…", Offline -> "Message (queues offline)…".
@@ -6703,9 +6298,8 @@ fn verify_mobile_chat_ux_regressions(
     )?;
     ensure!(
         mounted
-            .input_configs
-            .values()
-            .any(|cfg| cfg.placeholder == "Queue follow-up…"),
+            .input_configs()
+            .any(|(_, cfg)| cfg.placeholder == "Queue follow-up…"),
         "Mobile streaming composer must show 'Queue follow-up…' placeholder"
     );
     let mut offline_host = online_host.clone();
@@ -6730,9 +6324,8 @@ fn verify_mobile_chat_ux_regressions(
     )?;
     ensure!(
         mounted
-            .input_configs
-            .values()
-            .any(|cfg| cfg.placeholder == "Message (queues offline)…"),
+            .input_configs()
+            .any(|(_, cfg)| cfg.placeholder == "Message (queues offline)…"),
         "Mobile offline composer must show 'Message (queues offline)…' placeholder"
     );
     // Restore online host.

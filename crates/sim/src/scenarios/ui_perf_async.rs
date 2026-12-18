@@ -7,6 +7,7 @@
 use crate::{
     exec::SimGitRepo,
     oracle::InvariantOracle,
+    ui_probe::{OpCounts, SimMountedTree, SimPropHandle, new_headless_core},
     world::{SimWorld, SimWorldConfig, run_with_world},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -36,261 +37,18 @@ use canban_ui::{
     review, terminals,
 };
 use nsh_core::{
-    ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId, ViewKind,
-    element::{JsEvent, JsHost, JsIn, JsOwned, JsValue, Local, PropError, Root, TsTypes},
-    geometry::{point, size},
-    prelude::*,
-    time::Clock,
+    ApproxTextEngine, Core, EventKind, EventPayload, NodeId, element::Root, geometry::point,
+    prelude::*, time::Clock,
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     sync::{Arc, Mutex},
-    time::{Duration, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::sync::oneshot;
 
 const ACT_CONTROL: &str = "__perf_control";
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct OpCounts {
-    creates: usize,
-    deletes: usize,
-    removes: usize,
-    inserts: usize,
-    set_attrs: usize,
-    text_updates: usize,
-    total_items: usize,
-    frames: usize,
-}
-
-impl OpCounts {
-    fn add_assign(&mut self, other: &OpCounts) {
-        self.creates += other.creates;
-        self.deletes += other.deletes;
-        self.removes += other.removes;
-        self.inserts += other.inserts;
-        self.set_attrs += other.set_attrs;
-        self.text_updates += other.text_updates;
-        self.total_items += other.total_items;
-        self.frames += other.frames;
-    }
-
-    fn structural(&self) -> usize {
-        self.creates + self.deletes
-    }
-}
-
-#[derive(Default)]
-struct PerfMounted {
-    kinds: HashMap<NodeId, ViewKind>,
-    labels: HashMap<NodeId, String>,
-    disabled: HashMap<NodeId, bool>,
-    texts: HashMap<NodeId, String>,
-    attached: Vec<NodeId>,
-    parents: HashMap<NodeId, NodeId>,
-    transparent: HashMap<NodeId, bool>,
-    node_frames: HashMap<NodeId, Bounds<Points>>,
-    frames: Vec<Vec<String>>,
-    counts: OpCounts,
-}
-
-impl PerfMounted {
-    fn pump(&mut self, core: &mut Core<ApproxTextEngine>, clock: &Clock) -> Result<OpCounts> {
-        self.frames.clear();
-        let mut counts = OpCounts::default();
-        let mut quiet = 0;
-        let mut events = Vec::new();
-        for _ in 0..120 {
-            clock.advance_to(clock.now() + Duration::from_millis(16));
-            core.run_frame(clock.now());
-            // Deliver Core's generated layout and scroll events as the window host does.
-            core.take_events(&mut events);
-            for event in events.drain(..) {
-                match event {
-                    JsEvent::Event(id, kind, payload) => {
-                        core.component_event(id, kind, &payload);
-                    }
-                    JsEvent::LayoutListener {
-                        host,
-                        id,
-                        listener,
-                        frame,
-                    } => {
-                        core.component_layout(host, id, &listener, frame);
-                    }
-                    _ => {}
-                }
-            }
-            core.run_component_tasks();
-            let Some(batch) = core.commit() else {
-                quiet += 1;
-                if quiet == 3 {
-                    self.counts.add_assign(&counts);
-                    return Ok(counts);
-                }
-                continue;
-            };
-            quiet = 0;
-            counts.frames += 1;
-            for item in batch.items {
-                counts.total_items += 1;
-                match item {
-                    MountItem::TreeOrder(order) => self.attached = order,
-                    MountItem::Create { id, kind } => {
-                        counts.creates += 1;
-                        self.kinds.insert(id, kind);
-                    }
-                    MountItem::Delete { id } => {
-                        counts.deletes += 1;
-                        self.kinds.remove(&id);
-                        self.parents.remove(&id);
-                        self.transparent.remove(&id);
-                        self.labels.remove(&id);
-                        self.disabled.remove(&id);
-                        self.texts.remove(&id);
-                        self.node_frames.remove(&id);
-                    }
-                    MountItem::Remove { id } => {
-                        counts.removes += 1;
-                        self.parents.remove(&id);
-                    }
-                    MountItem::Insert { parent, child, .. } => {
-                        counts.inserts += 1;
-                        self.parents.insert(child, parent);
-                    }
-                    MountItem::Text { id, text, .. } => {
-                        counts.set_attrs += 1;
-                        counts.text_updates += 1;
-                        self.texts.insert(id, text.text.clone());
-                    }
-                    MountItem::ViewProps { id, props } => {
-                        counts.set_attrs += 1;
-                        self.disabled.insert(id, props.accessibility.state.disabled);
-                        self.labels.remove(&id);
-                        if let Some(label) = &props.accessibility.label {
-                            self.labels.insert(id, label.to_string());
-                        }
-                    }
-                    MountItem::AccessibilityLabel { id, label } => {
-                        counts.set_attrs += 1;
-                        self.labels.remove(&id);
-                        if let Some(label) = label {
-                            self.labels.insert(id, label.to_string());
-                        }
-                    }
-                    MountItem::ViewStyle { id, style } => {
-                        counts.set_attrs += 1;
-                        self.transparent
-                            .insert(id, style.opacity == 0. || style.hidden);
-                    }
-                    MountItem::Frame { id, frame } => {
-                        counts.set_attrs += 1;
-                        self.node_frames.insert(id, frame);
-                    }
-                    MountItem::Events { .. }
-                    | MountItem::Image { .. }
-                    | MountItem::ScrollConfig { .. }
-                    | MountItem::ScrollContent { .. }
-                    | MountItem::Input { .. }
-                    | MountItem::InputValue { .. }
-                    | MountItem::TrackStates { .. }
-                    | MountItem::ProjectStates { .. }
-                    | MountItem::Overflow { .. }
-                    | MountItem::Refreshing { .. } => {
-                        counts.set_attrs += 1;
-                    }
-                    _ => {}
-                }
-            }
-            self.frames.push(
-                self.attached
-                    .iter()
-                    .filter(|id| self.visible(**id))
-                    .filter_map(|id| self.texts.get(id).cloned())
-                    .collect(),
-            );
-        }
-        anyhow::bail!("UI did not settle within 120 manual frames")
-    }
-
-    fn visible(&self, mut id: NodeId) -> bool {
-        loop {
-            if self.transparent.get(&id) == Some(&true) {
-                return false;
-            }
-            let Some(parent) = self.parents.get(&id) else {
-                return true;
-            };
-            id = *parent;
-        }
-    }
-
-    fn live_nodes(&self) -> usize {
-        self.kinds.len()
-    }
-
-    fn is_disabled(&self, id: NodeId) -> bool {
-        self.ancestors(id)
-            .any(|id| self.disabled.get(&id) == Some(&true))
-    }
-
-    fn ancestors(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
-        std::iter::successors(Some(id), |id| self.parents.get(id).copied())
-    }
-
-    fn node(&self, label: &str) -> Option<NodeId> {
-        self.attached
-            .iter()
-            .copied()
-            .find(|id| self.visible(*id) && self.labels.get(id).is_some_and(|found| found == label))
-    }
-
-    fn text_node(&self, needle: &str) -> Option<NodeId> {
-        self.attached.iter().copied().find(|id| {
-            self.visible(*id) && self.texts.get(id).is_some_and(|text| text.contains(needle))
-        })
-    }
-
-    fn text(&self, needle: &str) -> bool {
-        self.text_node(needle).is_some()
-    }
-
-    fn abs_rect(&self, id: NodeId) -> Option<(f32, f32, f32, f32)> {
-        let frame = *self.node_frames.get(&id)?;
-        let mut x = frame.origin.x.0;
-        let mut y = frame.origin.y.0;
-        let mut cur = self.parents.get(&id).copied();
-        while let Some(pid) = cur {
-            if let Some(pframe) = self.node_frames.get(&pid) {
-                x += pframe.origin.x.0;
-                y += pframe.origin.y.0;
-            }
-            cur = self.parents.get(&pid).copied();
-        }
-        Some((x, y, frame.size.width.0, frame.size.height.0))
-    }
-
-    fn text_node_in_x_range(&self, needle: &str, min_x: f32) -> Option<NodeId> {
-        self.attached.iter().copied().find(|id| {
-            self.visible(*id)
-                && self.texts.get(id).is_some_and(|text| text.contains(needle))
-                && self.abs_rect(*id).is_some_and(|(x, _, _, _)| x >= min_x)
-        })
-    }
-
-    fn no_flash(&self, needles: &[&str]) -> Result<()> {
-        for frame in &self.frames {
-            for needle in needles {
-                ensure!(
-                    !frame.iter().any(|text| text == needle),
-                    "flashed {needle:?}"
-                );
-            }
-        }
-        Ok(())
-    }
-}
 
 struct RpcRequest {
     method: &'static str,
@@ -301,32 +59,14 @@ struct RpcRequest {
 
 type UiAction = Box<dyn FnOnce(Ui) + Send>;
 
-#[derive(Clone, Default)]
-struct Driver {
-    next: Arc<Mutex<Option<UiAction>>>,
-    requests: Arc<Mutex<VecDeque<RpcRequest>>>,
+#[derive(Default)]
+struct DriverState {
+    next: Option<UiAction>,
+    requests: VecDeque<RpcRequest>,
     clock: Clock,
 }
 
-impl PartialEq for Driver {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.next, &other.next)
-    }
-}
-
-impl Local for Driver {}
-
-impl JsValue for Driver {
-    fn ts_type(_: &mut TsTypes) -> String {
-        "never".into()
-    }
-    fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
-        Err(PropError("Rust-only perf probe".into()))
-    }
-    fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
-        Err(PropError("Rust-only perf probe".into()))
-    }
-}
+type Driver = SimPropHandle<DriverState>;
 
 #[derive(Clone, PartialEq, Props)]
 struct PerfAppProps {
@@ -353,14 +93,14 @@ fn PerfApp(props: PerfAppProps) -> impl IntoElement {
     canban_ui_kit::tokens::install_theme();
     let now_ms = props.now_ms.get_untracked();
     let driver = props.driver.get_untracked();
-    let clock_ms = driver.clock.clone();
+    let clock_ms = driver.lock().clock.clone();
     let ui = Ui::with_clock(move || clock_ms.unix_ms() as u64);
-    let requests = driver.requests.clone();
+    let req_driver = driver.clone();
     ui.set_rpc_dispatcher(
         canban_types::deterministic_id_gen(props.seed.get_untracked()),
         move |method, params, project| {
             let (response, receive) = oneshot::channel();
-            requests.lock().unwrap().push_back(RpcRequest {
+            req_driver.lock().requests.push_back(RpcRequest {
                 method,
                 params,
                 project,
@@ -421,12 +161,7 @@ fn PerfApp(props: PerfAppProps) -> impl IntoElement {
                 .h(px(0.))
                 .label(ACT_CONTROL)
                 .on_press(move |_: &()| {
-                    let action = driver
-                        .next
-                        .lock()
-                        .unwrap()
-                        .take()
-                        .expect("queued UI action");
+                    let action = driver.lock().next.take().expect("queued UI action");
                     action(ui);
                 }),
         )
@@ -435,7 +170,7 @@ fn PerfApp(props: PerfAppProps) -> impl IntoElement {
 
 struct PerfSession {
     core: Core<ApproxTextEngine>,
-    mounted: PerfMounted,
+    mounted: SimMountedTree,
     clock: Clock,
     runtime: tokio::runtime::Runtime,
     driver: Driver,
@@ -468,16 +203,14 @@ impl PerfSession {
         viewport: (f32, f32),
     ) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+        let (mut core, clock) = new_headless_core(viewport.0, viewport.1, now_ms);
         let _time = clock.enter();
         let _rt = runtime.enter();
-        let mut core = Core::new(ApproxTextEngine, size(px(viewport.0), px(viewport.1)));
-        core.set_components(nsh_base::registry());
         core.set_tree_order_tracking(true);
-        let driver = Driver {
+        let driver = Driver::new(DriverState {
             clock: clock.clone(),
             ..Default::default()
-        };
+        });
         let capture = driver.clone();
         let initial_val = serde_json::to_value(initial)?;
         let page = initial_page.to_owned();
@@ -491,8 +224,8 @@ impl PerfSession {
             viewport_w: viewport.0.into(),
             viewport_h: viewport.1.into(),
         }));
-        let mut mounted = PerfMounted::default();
-        mounted.pump(&mut core, &clock)?;
+        let mut mounted = SimMountedTree::default();
+        mounted.pump_perf(&mut core, &clock)?;
         drop(_rt);
         Ok(Self {
             core,
@@ -510,7 +243,7 @@ impl PerfSession {
             self.core.component_event(node, kind, payload),
             "{kind:?} handler missing on {node:?}"
         );
-        self.mounted.pump(&mut self.core, &self.clock)
+        self.mounted.pump_perf(&mut self.core, &self.clock)
     }
 
     fn press(&mut self, label: &str) -> Result<OpCounts> {
@@ -527,13 +260,9 @@ impl PerfSession {
     }
 
     fn text_action(&self, label: &str, within: Option<NodeId>) -> Option<NodeId> {
-        self.mounted.attached.iter().copied().find_map(|id| {
+        self.mounted.order.iter().copied().find_map(|id| {
             if self.mounted.visible(id)
-                && self
-                    .mounted
-                    .texts
-                    .get(&id)
-                    .is_some_and(|text| text == label)
+                && self.mounted.text_of(id).is_some_and(|text| text == label)
                 && within.is_none_or(|root| self.mounted.ancestors(id).any(|id| id == root))
             {
                 self.mounted
@@ -548,11 +277,11 @@ impl PerfSession {
     fn pump(&mut self) -> Result<OpCounts> {
         let _time = self.clock.enter();
         let _rt = self.runtime.enter();
-        self.mounted.pump(&mut self.core, &self.clock)
+        self.mounted.pump_perf(&mut self.core, &self.clock)
     }
 
     fn act(&mut self, action: impl FnOnce(Ui) + Send + 'static) -> Result<OpCounts> {
-        self.driver.next.lock().unwrap().replace(Box::new(action));
+        self.driver.lock().next.replace(Box::new(action));
         self.press(ACT_CONTROL)
     }
 
@@ -599,7 +328,7 @@ impl PerfSession {
     }
 
     fn requests(&self) -> Vec<RpcRequest> {
-        self.driver.requests.lock().unwrap().drain(..).collect()
+        self.driver.lock().requests.drain(..).collect()
     }
 
     fn request(&self, method: &str) -> Result<RpcRequest> {
@@ -622,11 +351,11 @@ impl PerfSession {
     }
 
     fn idle(&self) -> Result<()> {
-        let requests = self.driver.requests.lock().unwrap();
+        let driver = self.driver.lock();
         ensure!(
-            requests.is_empty(),
+            driver.requests.is_empty(),
             "unexpected queued RPCs: {:?}",
-            requests.iter().map(|r| r.method).collect::<Vec<_>>()
+            driver.requests.iter().map(|r| r.method).collect::<Vec<_>>()
         );
         Ok(())
     }
@@ -1062,8 +791,9 @@ fn measure_surface(
                 s.mounted.node(&label).is_some(),
                 "Review {scale}x missing {label}; labels={:?}",
                 s.mounted
-                    .labels
+                    .nodes
                     .values()
+                    .filter_map(|n| n.label.as_deref())
                     .filter(|l| l.contains(" file "))
                     .take(12)
                     .collect::<Vec<_>>()
@@ -1177,13 +907,12 @@ fn board_regression(world: &mut SimWorld, now_ms: u64, seed: u64) -> Result<()> 
     let board_row = |s: &PerfSession, number: usize| -> Result<NodeId> {
         let prefix = format!("Card #{} {}", number + 1, card_title(number));
         s.mounted
-            .attached
+            .order
             .iter()
             .copied()
             .find(|id| {
                 s.mounted
-                    .labels
-                    .get(id)
+                    .label_of(*id)
                     .is_some_and(|label| label.starts_with(&prefix))
             })
             .with_context(|| format!("Board row missing {prefix}"))
@@ -1219,11 +948,11 @@ fn board_regression(world: &mut SimWorld, now_ms: u64, seed: u64) -> Result<()> 
     s.event(source, EventKind::PanStart, &pan(point(px(0.), px(0.))))?;
     let ghost = s
         .mounted
-        .text_node(&card_title(0))
+        .visible_text_node(&card_title(0))
         .context("drag ghost did not appear")?;
     let column = s
         .mounted
-        .text_node("In Progress")
+        .visible_text_node("In Progress")
         .context("Board column missing")?;
     fixture.projects[0]
         .github
@@ -1242,8 +971,8 @@ fn board_regression(world: &mut SimWorld, now_ms: u64, seed: u64) -> Result<()> 
     ensure!(
         board_row(&s, 0)? == source
             && board_row(&s, 1)? == destination
-            && s.mounted.text_node("In Progress") == Some(column)
-            && s.mounted.text_node(&card_title(0)) == Some(ghost),
+            && s.mounted.visible_text_node("In Progress") == Some(column)
+            && s.mounted.visible_text_node(&card_title(0)) == Some(ghost),
         "Board metadata rebuild interrupted a real drag"
     );
     s.event(source, EventKind::PanEnd, &pan(translation))?;
@@ -1289,7 +1018,7 @@ fn review_regressions(world: &mut SimWorld, now_ms: u64, seed: u64) -> Result<()
     git.drain(world, &mut s)?;
     let hunk = s
         .mounted
-        .text_node("fixture base 00")
+        .visible_text_node("fixture base 00")
         .context("initial Review hunk missing")?;
     // Exercise the supported refs fallback with a settled compare response.
     s.act(|ui| {
@@ -1297,7 +1026,10 @@ fn review_regressions(world: &mut SimWorld, now_ms: u64, seed: u64) -> Result<()
             data.as_object_mut().unwrap().remove("status_files");
         })
     })?;
-    let hunk = s.mounted.text_node("fixture base 00").unwrap_or(hunk);
+    let hunk = s
+        .mounted
+        .visible_text_node("fixture base 00")
+        .unwrap_or(hunk);
     let ops = s.act(|ui| {
         ui.review_state.refs_data.update(|data| {
             data["ahead"] = json!(9);
@@ -1306,7 +1038,7 @@ fn review_regressions(world: &mut SimWorld, now_ms: u64, seed: u64) -> Result<()
     })?;
     ensure!(
         s.read(|ui| ui.review_state.refs_data.with(|data| data["ahead"] == 9))?
-            && s.mounted.text_node("fixture base 00") == Some(hunk),
+            && s.mounted.visible_text_node("fixture base 00") == Some(hunk),
         "refs-only update remounted diff content: {ops:?}"
     );
     world.hit("ui_perf_async.review_refs_identity");
@@ -1324,7 +1056,7 @@ fn review_regressions(world: &mut SimWorld, now_ms: u64, seed: u64) -> Result<()
                 .node("Stage file base_03.txt")
                 .is_some_and(|id| s.mounted.is_disabled(id))
             && s.mounted
-                .text_node("+ Stage All")
+                .visible_text_node("+ Stage All")
                 .is_some_and(|id| s.mounted.is_disabled(id))
             && s.mounted
                 .node("Unstage file base_00.txt")
@@ -1363,7 +1095,7 @@ fn review_regressions(world: &mut SimWorld, now_ms: u64, seed: u64) -> Result<()
                 .node("Unstage file base_00.txt")
                 .is_some_and(|id| s.mounted.is_disabled(id))
             && s.mounted
-                .text_node("− Unstage All")
+                .visible_text_node("− Unstage All")
                 .is_some_and(|id| s.mounted.is_disabled(id)),
         "Unstage did not disable matching controls while preserving row-specific feedback"
     );
@@ -1418,13 +1150,13 @@ fn review_regressions(world: &mut SimWorld, now_ms: u64, seed: u64) -> Result<()
     git.drain(world, &mut s)?;
     let b = s
         .mounted
-        .text_node("fixture beta 00")
+        .visible_text_node("fixture beta 00")
         .context("checkout B hunk did not mount")?;
     for request in late {
         let value = git.call(world, &request)?;
         s.respond(request, Ok(value))?;
         ensure!(
-            s.mounted.text_node("fixture beta 00") == Some(b)
+            s.mounted.visible_text_node("fixture beta 00") == Some(b)
                 && !s.mounted.text("fixture alpha 00"),
             "stale checkout A changed B's diff"
         );
@@ -3742,19 +3474,21 @@ fn desktop_workbench_tasks_ux_regressions(
     let panel_min_x = 800.0_f32;
     ensure!(
         s.mounted
-            .text_node_in_x_range("Tasks", panel_min_x)
+            .visible_text_node_in_x_range("Tasks", panel_min_x)
             .is_some(),
         "expected 'Tasks' tab label inside Right Workbench"
     );
     for pill in ["All", "Active", "Needs"] {
         ensure!(
-            s.mounted.text_node_in_x_range(pill, panel_min_x).is_some(),
+            s.mounted
+                .visible_text_node_in_x_range(pill, panel_min_x)
+                .is_some(),
             "expected '{pill}' filter pill in Right Workbench Tasks toolbar"
         );
     }
     ensure!(
         s.mounted
-            .text_node_in_x_range("Open Task Bot", panel_min_x)
+            .visible_text_node_in_x_range("Open Task Bot", panel_min_x)
             .is_none(),
         "unexpected legacy 'Open Task Bot' label inside Right Workbench"
     );
@@ -3770,7 +3504,7 @@ fn desktop_workbench_tasks_ux_regressions(
     ] {
         let node = s
             .mounted
-            .text_node_in_x_range(needle, panel_min_x)
+            .visible_text_node_in_x_range(needle, panel_min_x)
             .with_context(|| format!("missing {desc} ({needle:?}) inside Right Workbench"))?;
         let (x, _y, w, h) = s
             .mounted
@@ -3794,7 +3528,7 @@ fn desktop_workbench_tasks_ux_regressions(
     }
     let mini_title_node = s
         .mounted
-        .text_node_in_x_range("Implement deterministic right workbench", panel_min_x)
+        .visible_text_node_in_x_range("Implement deterministic right workbench", panel_min_x)
         .context("missing long task title in Right Workbench MiniCardRow")?;
     let (mx, _my, mw, mh) = s
         .mounted
@@ -3858,7 +3592,7 @@ fn desktop_workbench_tasks_ux_regressions(
     ] {
         let node = s
             .mounted
-            .text_node_in_x_range(needle, panel_min_x)
+            .visible_text_node_in_x_range(needle, panel_min_x)
             .with_context(|| {
                 format!("missing {desc} ({needle:?}) inside Right Workbench Task tab")
             })?;
@@ -3872,10 +3606,9 @@ fn desktop_workbench_tasks_ux_regressions(
             x + w
         );
     }
-    let duplicate_drawer_node = s.mounted.attached.iter().copied().find(|id| {
+    let duplicate_drawer_node = s.mounted.order.iter().copied().find(|id| {
         s.mounted
-            .texts
-            .get(id)
+            .text_of(*id)
             .is_some_and(|t| t.contains("Open Conversation →"))
             && s.mounted
                 .abs_rect(*id)
@@ -3940,7 +3673,7 @@ fn desktop_workbench_tasks_ux_regressions(
     ] {
         let node = s
             .mounted
-            .text_node_in_x_range(needle, panel_min_x)
+            .visible_text_node_in_x_range(needle, panel_min_x)
             .with_context(|| {
                 format!("missing {desc} ({needle:?}) inside Right Workbench on #404 conversation")
             })?;
@@ -3956,7 +3689,7 @@ fn desktop_workbench_tasks_ux_regressions(
     }
     ensure!(
         s.mounted
-            .text_node_in_x_range("Open Conversation →", panel_min_x)
+            .visible_text_node_in_x_range("Open Conversation →", panel_min_x)
             .is_none(),
         "Open Conversation button should be hidden when already viewing that Task's conversation"
     );
@@ -4237,11 +3970,10 @@ fn wan_card_edit_optimistic_and_unblocked(
         "t=0ms: optimistic title and body must appear immediately in rendered UI"
     );
     // Board tile (left of Right Workbench x < 800) must also show the optimistic title at t=0ms!
-    let board_tile_has_new_title = s.mounted.attached.iter().copied().any(|id| {
+    let board_tile_has_new_title = s.mounted.order.iter().copied().any(|id| {
         s.mounted.visible(id)
             && s.mounted
-                .texts
-                .get(&id)
+                .text_of(id)
                 .is_some_and(|t| t.contains("WAN Task Optimistic Title"))
             && s.mounted
                 .abs_rect(id)
@@ -4960,10 +4692,9 @@ fn conversation_create_multihost_feedback_and_concurrency(
     );
     ensure!(
         !s.mounted
-            .attached
+            .order
             .iter()
-            .any(|id| s.mounted.visible(*id)
-                && s.mounted.texts.get(id).is_some_and(|t| t == "GENERAL")),
+            .any(|id| s.mounted.visible(*id) && s.mounted.text_of(*id) == Some("GENERAL")),
         "Desktop sidebar must not render legacy top-level 'GENERAL' heading"
     );
 
@@ -5293,12 +5024,10 @@ fn conversation_create_multihost_feedback_and_concurrency(
     let sidebar_y = |s: &PerfSession, needle: &str| -> Result<f32> {
         let rect = s
             .mounted
-            .attached
+            .order
             .iter()
             .copied()
-            .filter(|id| {
-                s.mounted.visible(*id) && s.mounted.texts.get(id).is_some_and(|t| t == needle)
-            })
+            .filter(|id| s.mounted.visible(*id) && s.mounted.text_of(*id) == Some(needle))
             .filter_map(|id| s.mounted.abs_rect(id))
             .find(|rect| rect.0 < canban_ui::rail::WORKSPACE_SIDEBAR_WIDTH)
             .with_context(|| format!("missing Desktop sidebar text {needle:?}"))?;
@@ -5306,12 +5035,10 @@ fn conversation_create_multihost_feedback_and_concurrency(
     };
     let mut sidebar_general_hdr_ys: Vec<f32> = s
         .mounted
-        .attached
+        .order
         .iter()
         .copied()
-        .filter(|id| {
-            s.mounted.visible(*id) && s.mounted.texts.get(id).is_some_and(|t| t == "General")
-        })
+        .filter(|id| s.mounted.visible(*id) && s.mounted.text_of(*id) == Some("General"))
         .filter_map(|id| s.mounted.abs_rect(id))
         .filter(|rect| rect.0 < canban_ui::rail::WORKSPACE_SIDEBAR_WIDTH)
         .map(|rect| rect.1)
@@ -5911,32 +5638,14 @@ fn conversation_create_multihost_feedback_and_concurrency(
 
 type MobileUiAction = Box<dyn FnOnce(Ui, MobileState) + Send>;
 
-#[derive(Clone, Default)]
-struct MobileDriver {
-    next: Arc<Mutex<Option<MobileUiAction>>>,
-    requests: Arc<Mutex<VecDeque<RpcRequest>>>,
+#[derive(Default)]
+struct MobileDriverState {
+    next: Option<MobileUiAction>,
+    requests: VecDeque<RpcRequest>,
     clock: Clock,
 }
 
-impl PartialEq for MobileDriver {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.next, &other.next)
-    }
-}
-
-impl Local for MobileDriver {}
-
-impl JsValue for MobileDriver {
-    fn ts_type(_: &mut TsTypes) -> String {
-        "never".into()
-    }
-    fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
-        Err(PropError("Rust-only mobile perf probe".into()))
-    }
-    fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
-        Err(PropError("Rust-only mobile perf probe".into()))
-    }
-}
+type MobileDriver = SimPropHandle<MobileDriverState>;
 
 #[derive(Clone, PartialEq, Props)]
 struct MobilePerfAppProps {
@@ -5955,15 +5664,15 @@ fn MobilePerfApp(props: MobilePerfAppProps) -> impl IntoElement {
     canban_ui_kit::tokens::install_theme();
     let now_ms = props.now_ms.get_untracked();
     let driver = props.driver.get_untracked();
-    let clock_ms = driver.clock.clone();
+    let clock_ms = driver.lock().clock.clone();
     let ui = Ui::with_clock(move || clock_ms.unix_ms() as u64);
     let state = MobileState::new();
-    let requests = driver.requests.clone();
+    let req_driver = driver.clone();
     ui.set_rpc_dispatcher(
         canban_types::deterministic_id_gen(props.seed.get_untracked()),
         move |method, params, project| {
             let (response, receive) = oneshot::channel();
-            requests.lock().unwrap().push_back(RpcRequest {
+            req_driver.lock().requests.push_back(RpcRequest {
                 method,
                 params,
                 project,
@@ -5996,12 +5705,7 @@ fn MobilePerfApp(props: MobilePerfAppProps) -> impl IntoElement {
                 .h(px(0.))
                 .label(ACT_CONTROL)
                 .on_press(move |_: &()| {
-                    let action = driver
-                        .next
-                        .lock()
-                        .unwrap()
-                        .take()
-                        .expect("queued mobile UI action");
+                    let action = driver.lock().next.take().expect("queued mobile UI action");
                     action(ui, state);
                 }),
         )
@@ -6010,7 +5714,7 @@ fn MobilePerfApp(props: MobilePerfAppProps) -> impl IntoElement {
 
 struct MobilePerfSession {
     core: Core<ApproxTextEngine>,
-    mounted: PerfMounted,
+    mounted: SimMountedTree,
     clock: Clock,
     runtime: tokio::runtime::Runtime,
     driver: MobileDriver,
@@ -6019,16 +5723,14 @@ struct MobilePerfSession {
 impl MobilePerfSession {
     fn new(now_ms: u64, seed: u64, initial: Snapshot) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+        let (mut core, clock) = new_headless_core(412.0, 1800.0, now_ms);
         let _time = clock.enter();
         let _rt = runtime.enter();
-        let mut core = Core::new(ApproxTextEngine, size(px(412.0), px(1800.0)));
-        core.set_components(nsh_base::registry());
         core.set_tree_order_tracking(true);
-        let driver = MobileDriver {
+        let driver = MobileDriver::new(MobileDriverState {
             clock: clock.clone(),
             ..Default::default()
-        };
+        });
         let capture = driver.clone();
         let initial_val = serde_json::to_value(initial)?;
         core.mount_root(&Root::new::<MobilePerfApp>(move || MobilePerfAppProps {
@@ -6037,8 +5739,8 @@ impl MobilePerfSession {
             seed: seed.into(),
             driver: capture.clone().into(),
         }));
-        let mut mounted = PerfMounted::default();
-        mounted.pump(&mut core, &clock)?;
+        let mut mounted = SimMountedTree::default();
+        mounted.pump_perf(&mut core, &clock)?;
         drop(_rt);
         Ok(Self {
             core,
@@ -6061,17 +5763,17 @@ impl MobilePerfSession {
                 .component_event(node, EventKind::Press, &EventPayload::None),
             "Press handler missing on {node:?} ({label:?})"
         );
-        self.mounted.pump(&mut self.core, &self.clock)
+        self.mounted.pump_perf(&mut self.core, &self.clock)
     }
 
     fn pump(&mut self) -> Result<OpCounts> {
         let _time = self.clock.enter();
         let _rt = self.runtime.enter();
-        self.mounted.pump(&mut self.core, &self.clock)
+        self.mounted.pump_perf(&mut self.core, &self.clock)
     }
 
     fn act(&mut self, action: impl FnOnce(Ui, MobileState) + Send + 'static) -> Result<OpCounts> {
-        self.driver.next.lock().unwrap().replace(Box::new(action));
+        self.driver.lock().next.replace(Box::new(action));
         self.press(ACT_CONTROL)
     }
 
@@ -6092,7 +5794,7 @@ impl MobilePerfSession {
     }
 
     fn requests(&self) -> Vec<RpcRequest> {
-        self.driver.requests.lock().unwrap().drain(..).collect()
+        self.driver.lock().requests.drain(..).collect()
     }
 }
 

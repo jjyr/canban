@@ -19,10 +19,10 @@
 //!    `bot.memory.*`, `bot.schedule.*`, and `chat.send`.
 use std::collections::BTreeSet;
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use canban_bots::{BotScope, MAIN_BOT_ID, MAIN_THREAD_ID, bot_thread_id};
@@ -42,19 +42,14 @@ use canban_ui::{
     presenter::{CommittedWrites, Ui},
     references::{ReferenceFormat, local_candidates_with_format},
 };
-use nsh_core::{
-    ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId,
-    element::{JsHost, JsIn, JsOwned, JsValue, Local, PropError, Root, TsTypes},
-    geometry::size,
-    prelude::*,
-    time::Clock,
-};
+use nsh_core::{element::Root, prelude::*};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
 use crate::{
     oracle::InvariantOracle,
     scenarios::finalize_digest,
+    ui_probe::{SimMountedTree, SimPropHandle, new_headless_core},
     world::{SIM_PORT, SimWorldConfig, run_with_world},
 };
 
@@ -1186,30 +1181,7 @@ struct RedTeamUiProbeState {
     overlay_remote_present: bool,
 }
 
-#[derive(Clone, Default)]
-struct RedTeamUiProbeDriver {
-    inner: Arc<Mutex<RedTeamUiProbeState>>,
-}
-
-impl PartialEq for RedTeamUiProbeDriver {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner)
-    }
-}
-
-impl Local for RedTeamUiProbeDriver {}
-
-impl JsValue for RedTeamUiProbeDriver {
-    fn ts_type(_: &mut TsTypes) -> String {
-        "never".into()
-    }
-    fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
-        Err(PropError("Rust-only DST probe".into()))
-    }
-    fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
-        Err(PropError("Rust-only DST probe".into()))
-    }
-}
+type RedTeamUiProbeDriver = SimPropHandle<RedTeamUiProbeState>;
 
 #[derive(Clone, PartialEq, Props)]
 struct RedTeamUiProbeProps {
@@ -1229,7 +1201,7 @@ fn RedTeamUiProbe(props: RedTeamUiProbeProps) -> impl IntoElement {
     let now_ms = props.now_ms.get_untracked();
     let driver = props.driver.get_untracked();
     let ui = Ui::with_clock(move || now_ms);
-    let rpc_driver = driver.inner.clone();
+    let rpc_driver = driver.clone();
     ui.set_rpc_dispatcher(
         canban_types::deterministic_id_gen(777),
         move |method, params, _project| {
@@ -1237,7 +1209,7 @@ fn RedTeamUiProbe(props: RedTeamUiProbeProps) -> impl IntoElement {
             async move {
                 if method == "acp.runtimes.list" {
                     let host = params["host_id"].as_str().unwrap_or("").to_owned();
-                    rpc_driver.lock().unwrap().rpc_hosts.push(host.clone());
+                    rpc_driver.lock().rpc_hosts.push(host.clone());
                     let default_agent = if host == "remote-a" { "codex" } else { "agy" };
                     return Ok(json!({
                         "default_acp_agent": default_agent,
@@ -1275,9 +1247,9 @@ fn RedTeamUiProbe(props: RedTeamUiProbeProps) -> impl IntoElement {
         ui.snapshot.set(initial);
     });
 
-    let d_failover = driver.inner.clone();
-    let d_check_b = driver.inner.clone();
-    let d_collide = driver.inner.clone();
+    let d_failover = driver.clone();
+    let d_check_b = driver.clone();
+    let d_collide = driver.clone();
 
     view()
         .size_full()
@@ -1330,7 +1302,7 @@ fn RedTeamUiProbe(props: RedTeamUiProbeProps) -> impl IntoElement {
                     });
                     let before_b = ui_chat_state::acp_runtimes_for_host_untracked(ui, "remote-b");
                     {
-                        let mut st = d_failover.lock().unwrap();
+                        let mut st = d_failover.lock();
                         st.remote_a_default = ra.default_acp_agent;
                         st.remote_b_loaded_before_fetch = before_b.loaded;
                     }
@@ -1344,7 +1316,7 @@ fn RedTeamUiProbe(props: RedTeamUiProbeProps) -> impl IntoElement {
                 .on_press(move |_: &()| {
                     let rb = ui_chat_state::acp_runtimes_for_host_untracked(ui, "remote-b");
                     let ra = ui_chat_state::acp_runtimes_for_host_untracked(ui, "remote-a");
-                    let mut st = d_check_b.lock().unwrap();
+                    let mut st = d_check_b.lock();
                     st.remote_b_default_after_fetch = rb.default_acp_agent;
                     st.remote_a_default_after_failover = ra.default_acp_agent;
                 }),
@@ -1411,7 +1383,7 @@ fn RedTeamUiProbe(props: RedTeamUiProbeProps) -> impl IntoElement {
                     let after = ui.snapshot.get_untracked();
                     let expected_bid = qualify_host_id("remote-a", "bot-shared-1");
 
-                    let mut st = d_collide.lock().unwrap();
+                    let mut st = d_collide.lock();
                     st.hydrated_bot_id = bid;
                     st.hydrated_thread_id = tid;
                     st.local_bot_preserved = after.bots.iter().any(|b| {
@@ -1575,10 +1547,8 @@ fn verify_red_team_multihost_regressions(seed: u64) -> Result<()> {
     }
 
     // 2 & 3. Remote-only operating-host failover + colliding remote `bot.create` overlay.
-    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+    let (mut core, clock) = new_headless_core(800., 600., now_ms);
     let _clock = clock.enter();
-    let mut core = Core::new(ApproxTextEngine, size(px(800.), px(600.)));
-    core.set_components(nsh_base::registry());
     let driver = RedTeamUiProbeDriver::default();
     let probe_driver = driver.clone();
     core.mount_root(&Root::new::<RedTeamUiProbe>(move || RedTeamUiProbeProps {
@@ -1586,63 +1556,14 @@ fn verify_red_team_multihost_regressions(seed: u64) -> Result<()> {
         driver: probe_driver.clone().into(),
     }));
 
-    let mut labels: std::collections::HashMap<NodeId, String> = std::collections::HashMap::new();
-    let pump = |core: &mut Core<ApproxTextEngine>,
-                labels: &mut std::collections::HashMap<NodeId, String>| {
-        for _ in 0..16 {
-            clock.advance_to(clock.now() + Duration::from_millis(16));
-            core.run_frame(clock.now());
-            core.run_component_tasks();
-            if let Some(batch) = core.commit() {
-                for item in batch.items {
-                    match item {
-                        MountItem::ViewProps { id, props } => {
-                            labels.remove(&id);
-                            if let Some(l) = &props.accessibility.label {
-                                labels.insert(id, l.to_string());
-                            }
-                        }
-                        MountItem::AccessibilityLabel { id, label } => {
-                            labels.remove(&id);
-                            if let Some(l) = label {
-                                labels.insert(id, l.to_string());
-                            }
-                        }
-                        MountItem::Delete { id } => {
-                            labels.remove(&id);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-    };
-    let press_label = |core: &mut Core<ApproxTextEngine>,
-                       labels: &std::collections::HashMap<NodeId, String>,
-                       target: &str|
-     -> Result<()> {
-        let node = labels
-            .iter()
-            .find_map(|(&id, lbl)| (lbl == target).then_some(id))
-            .with_context(|| format!("missing probe node '{target}'"))?;
-        ensure!(
-            core.component_event(node, EventKind::Press, &EventPayload::None),
-            "probe node '{target}' rejected Press"
-        );
-        Ok(())
-    };
+    let mut mounted = SimMountedTree::default();
+    mounted.pump(&mut core, &clock);
+    mounted.press(&mut core, &clock, RT_PROBE_LOAD_A)?;
+    mounted.press(&mut core, &clock, RT_PROBE_FAILOVER_B)?;
+    mounted.press(&mut core, &clock, RT_PROBE_CHECK_B)?;
+    mounted.press(&mut core, &clock, RT_PROBE_COLLIDE_CREATE)?;
 
-    pump(&mut core, &mut labels);
-    press_label(&mut core, &labels, RT_PROBE_LOAD_A)?;
-    pump(&mut core, &mut labels);
-    press_label(&mut core, &labels, RT_PROBE_FAILOVER_B)?;
-    pump(&mut core, &mut labels);
-    press_label(&mut core, &labels, RT_PROBE_CHECK_B)?;
-    pump(&mut core, &mut labels);
-    press_label(&mut core, &labels, RT_PROBE_COLLIDE_CREATE)?;
-    pump(&mut core, &mut labels);
-
-    let st = driver.inner.lock().unwrap();
+    let st = driver.lock();
     ensure!(
         st.remote_a_default == "codex",
         "expected remote-a initial default_acp_agent='codex', got {:?}",

@@ -25,13 +25,13 @@
 //!    reconnect indicator (`MOBILE_HEADER_RECONNECT_A11Y_LABEL` + `compute_mobile_header_reconnect_status`).
 
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{BTreeSet, VecDeque},
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, UNIX_EPOCH},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -55,12 +55,7 @@ use canban_ui::{
 };
 use canban_ui_kit::Tone;
 use nsh_core::{
-    ApproxTextEngine, Core, EventKind, EventMask, EventPayload, InputConfig, MountItem, NodeId,
-    ViewKind,
-    element::{JsEvent, JsHost, JsIn, JsOwned, JsValue, Local, PropError, Root, TsTypes},
-    geometry::size,
-    prelude::*,
-    time::Clock,
+    ApproxTextEngine, Core, EventKind, EventPayload, NodeId, element::Root, prelude::*, time::Clock,
 };
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -77,6 +72,7 @@ use crate::{
         assert_chat_messages_content_complete, check_bots_invariants,
     },
     scenarios::finalize_digest,
+    ui_probe::{SimMountedTree, SimPropHandle, new_headless_core},
     webui_sim::{WebUiSimSession, web_msg_text},
     wire_telemetry::WireChannel,
     world::{
@@ -272,264 +268,7 @@ impl UiBackend for SimUiBackend {
     }
 }
 
-#[derive(Default)]
-struct MountedTree {
-    keymap: Arc<nsh_core::keymap::Keymap>,
-    kinds: HashMap<NodeId, ViewKind>,
-    labels: HashMap<NodeId, String>,
-    disabled: HashMap<NodeId, bool>,
-    texts: HashMap<NodeId, String>,
-    events: HashMap<NodeId, EventMask>,
-    input_configs: HashMap<NodeId, InputConfig>,
-    input_values: HashMap<NodeId, String>,
-    attached: Vec<NodeId>,
-    parents: HashMap<NodeId, NodeId>,
-    transparent: HashMap<NodeId, bool>,
-    frames: HashMap<NodeId, nsh_core::geometry::Bounds<nsh_core::geometry::Points>>,
-}
-
-impl MountedTree {
-    fn pump(&mut self, core: &mut Core<ApproxTextEngine>, clock: &Clock) -> Result<()> {
-        self.pump_impl(core, clock, true)
-    }
-
-    fn pump_at_now(&mut self, core: &mut Core<ApproxTextEngine>, clock: &Clock) -> Result<()> {
-        self.pump_impl(core, clock, false)
-    }
-
-    fn pump_impl(
-        &mut self,
-        core: &mut Core<ApproxTextEngine>,
-        clock: &Clock,
-        advance_clock: bool,
-    ) -> Result<()> {
-        let mut quiet = 0;
-        let mut events = Vec::new();
-        for _ in 0..160 {
-            if advance_clock {
-                clock.advance_to(clock.now() + Duration::from_millis(16));
-            }
-            core.run_frame(clock.now());
-            core.take_events(&mut events);
-            for event in events.drain(..) {
-                match event {
-                    JsEvent::Event(id, kind, payload) => {
-                        core.component_event(id, kind, &payload);
-                    }
-                    JsEvent::LayoutListener {
-                        host,
-                        id,
-                        listener,
-                        frame,
-                    } => {
-                        core.component_layout(host, id, &listener, frame);
-                    }
-                    _ => {}
-                }
-            }
-            core.run_component_tasks();
-            let Some(batch) = core.commit() else {
-                quiet += 1;
-                if quiet == 3 {
-                    return Ok(());
-                }
-                continue;
-            };
-            quiet = 0;
-            for item in batch.items {
-                match item {
-                    MountItem::Keymap(keys) => self.keymap = keys,
-                    MountItem::TreeOrder(order) => self.attached = order,
-                    MountItem::Create { id, kind } => {
-                        self.kinds.insert(id, kind);
-                    }
-                    MountItem::Delete { id } => {
-                        self.kinds.remove(&id);
-                        self.parents.remove(&id);
-                        self.transparent.remove(&id);
-                        self.labels.remove(&id);
-                        self.disabled.remove(&id);
-                        self.texts.remove(&id);
-                        self.events.remove(&id);
-                        self.input_configs.remove(&id);
-                        self.input_values.remove(&id);
-                        self.frames.remove(&id);
-                    }
-                    MountItem::Frame { id, frame } => {
-                        self.frames.insert(id, frame);
-                    }
-                    MountItem::Remove { id } => {
-                        self.parents.remove(&id);
-                    }
-                    MountItem::Insert { parent, child, .. } => {
-                        self.parents.insert(child, parent);
-                    }
-                    MountItem::Text { id, text, .. } => {
-                        self.texts.insert(id, text.text.clone());
-                    }
-                    MountItem::Events { id, events } => {
-                        self.events.insert(id, events);
-                    }
-                    MountItem::Input { id, config } => {
-                        self.input_configs.insert(id, *config);
-                    }
-                    MountItem::InputValue { id, text, .. } => {
-                        self.input_values.insert(id, text);
-                    }
-                    MountItem::ViewProps { id, props } => {
-                        self.disabled.insert(id, props.accessibility.state.disabled);
-                        self.labels.remove(&id);
-                        if let Some(label) = &props.accessibility.label {
-                            self.labels.insert(id, label.to_string());
-                        }
-                    }
-                    MountItem::AccessibilityLabel { id, label } => {
-                        self.labels.remove(&id);
-                        if let Some(label) = label {
-                            self.labels.insert(id, label.to_string());
-                        }
-                    }
-                    MountItem::ViewStyle { id, style } => {
-                        self.transparent
-                            .insert(id, style.opacity == 0. || style.hidden);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        bail!("Mounted UI did not settle within 160 manual frames")
-    }
-
-    fn focusable_nodes(&self) -> Vec<NodeId> {
-        self.attached
-            .iter()
-            .copied()
-            .filter(|id| {
-                self.visible(*id)
-                    && self
-                        .events
-                        .get(id)
-                        .is_some_and(|mask| mask.contains(EventKind::Focus))
-            })
-            .collect()
-    }
-
-    fn input_by_placeholder(&self, needle: &str) -> Option<NodeId> {
-        self.attached.iter().copied().find(|id| {
-            self.visible(*id)
-                && self
-                    .input_configs
-                    .get(id)
-                    .is_some_and(|cfg| cfg.placeholder.contains(needle))
-        })
-    }
-
-    fn abs_rect(&self, id: NodeId) -> Option<(f32, f32, f32, f32)> {
-        let frame = *self.frames.get(&id)?;
-        let mut x = frame.origin.x.0;
-        let mut y = frame.origin.y.0;
-        let mut cur = self.parents.get(&id).copied();
-        while let Some(pid) = cur {
-            if let Some(pframe) = self.frames.get(&pid) {
-                x += pframe.origin.x.0;
-                y += pframe.origin.y.0;
-            }
-            cur = self.parents.get(&pid).copied();
-        }
-        Some((x, y, frame.size.width.0, frame.size.height.0))
-    }
-
-    fn visible(&self, mut id: NodeId) -> bool {
-        loop {
-            if self.transparent.get(&id) == Some(&true) {
-                return false;
-            }
-            let Some(parent) = self.parents.get(&id) else {
-                return true;
-            };
-            id = *parent;
-        }
-    }
-
-    fn node(&self, label: &str) -> Option<NodeId> {
-        self.attached
-            .iter()
-            .copied()
-            .find(|id| self.visible(*id) && self.labels.get(id).is_some_and(|found| found == label))
-    }
-
-    fn node_prefix(&self, prefix: &str) -> Option<NodeId> {
-        self.attached.iter().copied().find(|id| {
-            self.visible(*id)
-                && self
-                    .labels
-                    .get(id)
-                    .is_some_and(|found| found.starts_with(prefix))
-        })
-    }
-
-    fn is_disabled(&self, mut id: NodeId) -> bool {
-        loop {
-            if self.disabled.get(&id) == Some(&true) {
-                return true;
-            }
-            let Some(parent) = self.parents.get(&id) else {
-                return false;
-            };
-            id = *parent;
-        }
-    }
-
-    /// Finds a visible pressable button matching either accessibility label or inner text `label`.
-    fn find_button(&self, label: &str) -> Option<NodeId> {
-        if let Some(id) = self.node(label)
-            && self
-                .events
-                .get(&id)
-                .is_some_and(|m| m.contains(EventKind::Press))
-        {
-            return Some(id);
-        }
-        for &id in &self.attached {
-            if !self.visible(id) {
-                continue;
-            }
-            if self.texts.get(&id).is_some_and(|t| t.trim() == label) {
-                let mut cur = id;
-                loop {
-                    if self
-                        .events
-                        .get(&cur)
-                        .is_some_and(|m| m.contains(EventKind::Press))
-                    {
-                        return Some(cur);
-                    }
-                    let Some(&p) = self.parents.get(&cur) else {
-                        break;
-                    };
-                    cur = p;
-                }
-            }
-        }
-        None
-    }
-
-    fn text(&self, needle: &str) -> bool {
-        self.attached
-            .iter()
-            .copied()
-            .any(|id| self.visible(id) && self.texts.get(&id).is_some_and(|t| t.contains(needle)))
-    }
-
-    fn all_visible_texts(&self) -> Vec<String> {
-        self.attached
-            .iter()
-            .copied()
-            .filter(|id| self.visible(*id))
-            .filter_map(|id| self.texts.get(&id).cloned())
-            .collect()
-    }
-}
+type MountedTree = SimMountedTree;
 
 struct RpcRequest {
     method: &'static str,
@@ -559,34 +298,16 @@ struct CompletedRpc {
 
 type DesktopAction = Box<dyn FnOnce(Ui) + Send>;
 
-#[derive(Clone, Default)]
-struct DesktopDriver {
+#[derive(Default)]
+struct DesktopDriverState {
     backend: Option<Arc<SimUiBackend>>,
-    next: Arc<Mutex<Option<DesktopAction>>>,
-    requests: Arc<Mutex<VecDeque<RpcRequest>>>,
-    backend_rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<BackendEvent>>>>,
+    next: Option<DesktopAction>,
+    requests: VecDeque<RpcRequest>,
+    backend_rx: Option<mpsc::UnboundedReceiver<BackendEvent>>,
     world_now_ms: Arc<AtomicU64>,
 }
 
-impl PartialEq for DesktopDriver {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.next, &other.next)
-    }
-}
-
-impl Local for DesktopDriver {}
-
-impl JsValue for DesktopDriver {
-    fn ts_type(_: &mut TsTypes) -> String {
-        "never".into()
-    }
-    fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
-        Err(PropError("Rust-only DST driver".into()))
-    }
-    fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
-        Err(PropError("Rust-only DST driver".into()))
-    }
-}
+type DesktopDriver = SimPropHandle<DesktopDriverState>;
 
 #[derive(Clone, PartialEq, Props)]
 struct DesktopAppProps {
@@ -604,20 +325,25 @@ fn DesktopSimApp(props: DesktopAppProps) -> impl IntoElement {
     canban_ui_kit::tokens::install_theme();
     let now_ms = props.now_ms.get_untracked();
     let driver = props.driver.get_untracked();
-    let world_now_ms = driver.world_now_ms.clone();
+    let (world_now_ms, backend) = {
+        let state = driver.lock();
+        (
+            state.world_now_ms.clone(),
+            state
+                .backend
+                .clone()
+                .expect("DesktopDriver backend initialized"),
+        )
+    };
     let ui = Ui::with_clock(move || world_now_ms.load(Ordering::SeqCst));
-    let backend = driver
-        .backend
-        .clone()
-        .expect("DesktopDriver backend initialized");
     let backend_arc: Arc<dyn UiBackend> = backend.clone();
     ui.set_backend(backend_arc);
-    let requests = driver.requests.clone();
+    let req_driver = driver.clone();
     ui.set_rpc_dispatcher(
         canban_types::deterministic_id_gen(props.seed.get_untracked()),
         move |method, params, project| {
             let (response, receive) = oneshot::channel();
-            requests.lock().unwrap().push_back(RpcRequest {
+            req_driver.lock().requests.push_back(RpcRequest {
                 method,
                 params,
                 project,
@@ -627,7 +353,7 @@ fn DesktopSimApp(props: DesktopAppProps) -> impl IntoElement {
         },
     );
     if let Some(rx) = ui.subscribe_backend() {
-        *driver.backend_rx.lock().unwrap() = Some(rx);
+        driver.lock().backend_rx = Some(rx);
     }
 
     let initial: Snapshot =
@@ -669,12 +395,7 @@ fn DesktopSimApp(props: DesktopAppProps) -> impl IntoElement {
                 .h(px(0.))
                 .label(ACT_CONTROL)
                 .on_press(move |_: &()| {
-                    let action = driver
-                        .next
-                        .lock()
-                        .unwrap()
-                        .take()
-                        .expect("queued Desktop UI action");
+                    let action = driver.lock().next.take().expect("queued Desktop UI action");
                     action(ui);
                 }),
         )
@@ -700,23 +421,21 @@ impl DesktopSimSession {
         let now_ms = world.now_ms();
         let initial = world.client_merged_snapshot()?;
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+        let (mut core, clock) = new_headless_core(1440., 1800., now_ms);
         let _time = clock.enter();
         let _rt = runtime.enter();
-        let mut core = Core::new(ApproxTextEngine, size(px(1440.), px(1800.)));
-        core.set_components(nsh_base::registry());
         core.set_tree_order_tracking(true);
         let backend = Arc::new(SimUiBackend::new(
             world.client(),
             world.client_local_dispatcher(PRIMARY_CLIENT),
         ));
-        let driver = DesktopDriver {
+        let driver = DesktopDriver::new(DesktopDriverState {
             backend: Some(backend),
-            next: Arc::new(Mutex::new(None)),
-            requests: Arc::new(Mutex::new(VecDeque::new())),
-            backend_rx: Arc::new(Mutex::new(None)),
+            next: None,
+            requests: VecDeque::new(),
+            backend_rx: None,
             world_now_ms: Arc::new(AtomicU64::new(now_ms)),
-        };
+        });
         let capture = driver.clone();
         let initial_val = serde_json::to_value(initial)?;
         core.mount_root(&Root::new::<DesktopSimApp>(move || DesktopAppProps {
@@ -726,7 +445,7 @@ impl DesktopSimSession {
             driver: capture.clone().into(),
         }));
         let mut mounted = MountedTree::default();
-        mounted.pump(&mut core, &clock)?;
+        mounted.pump_settled(&mut core, &clock)?;
         drop(_rt);
         Ok(Self {
             core,
@@ -746,13 +465,14 @@ impl DesktopSimSession {
     fn pump(&mut self) -> Result<()> {
         let _time = self.clock.enter();
         let _rt = self.runtime.enter();
-        self.mounted.pump(&mut self.core, &self.clock)
+        self.mounted.pump_settled(&mut self.core, &self.clock)
     }
 
     fn pump_at_now(&mut self) -> Result<()> {
         let _time = self.clock.enter();
         let _rt = self.runtime.enter();
-        self.mounted.pump_at_now(&mut self.core, &self.clock)
+        self.mounted
+            .pump_settled_at_now(&mut self.core, &self.clock)
     }
 
     fn event(&mut self, node: NodeId, kind: EventKind, payload: &EventPayload) -> Result<()> {
@@ -762,7 +482,7 @@ impl DesktopSimSession {
             self.core.component_event(node, kind, payload),
             "{kind:?} handler missing on {node:?}"
         );
-        self.mounted.pump(&mut self.core, &self.clock)
+        self.mounted.pump_settled(&mut self.core, &self.clock)
     }
 
     fn event_at_now(
@@ -777,7 +497,8 @@ impl DesktopSimSession {
             self.core.component_event(node, kind, payload),
             "{kind:?} handler missing on {node:?}"
         );
-        self.mounted.pump_at_now(&mut self.core, &self.clock)
+        self.mounted
+            .pump_settled_at_now(&mut self.core, &self.clock)
     }
 
     fn press(&mut self, label: &str) -> Result<()> {
@@ -809,12 +530,12 @@ impl DesktopSimSession {
     }
 
     fn act(&mut self, action: impl FnOnce(Ui) + Send + 'static) -> Result<()> {
-        self.driver.next.lock().unwrap().replace(Box::new(action));
+        self.driver.lock().next.replace(Box::new(action));
         self.press(ACT_CONTROL)
     }
 
     fn act_at_now(&mut self, action: impl FnOnce(Ui) + Send + 'static) -> Result<()> {
-        self.driver.next.lock().unwrap().replace(Box::new(action));
+        self.driver.lock().next.replace(Box::new(action));
         let node = self
             .mounted
             .node(ACT_CONTROL)
@@ -904,16 +625,15 @@ impl DesktopSimSession {
 
     fn queued_rpc_count(&self, method: &str) -> usize {
         self.driver
-            .requests
             .lock()
-            .unwrap()
+            .requests
             .iter()
             .filter(|r| r.method == method)
             .count()
     }
 
     fn flush_queued_rpcs_to_world(&mut self, world: &mut SimWorld) -> Result<usize> {
-        let queued: Vec<RpcRequest> = self.driver.requests.lock().unwrap().drain(..).collect();
+        let queued: Vec<RpcRequest> = self.driver.lock().requests.drain(..).collect();
         let count = queued.len();
         let now_ms = world.now_ms();
         let mut delivered_override = false;
@@ -947,8 +667,8 @@ impl DesktopSimSession {
 
     fn drop_backend_events(&mut self) -> usize {
         let mut dropped = 0;
-        let mut guard = self.driver.backend_rx.lock().unwrap();
-        if let Some(rx) = guard.as_mut() {
+        let mut guard = self.driver.lock();
+        if let Some(rx) = guard.backend_rx.as_mut() {
             while rx.try_recv().is_ok() {
                 dropped += 1;
             }
@@ -959,8 +679,8 @@ impl DesktopSimSession {
     fn drain_backend_events(&mut self, include_host_events: bool) -> Result<usize> {
         let mut drained = Vec::new();
         {
-            let mut guard = self.driver.backend_rx.lock().unwrap();
-            if let Some(rx) = guard.as_mut() {
+            let mut guard = self.driver.lock();
+            if let Some(rx) = guard.backend_rx.as_mut() {
                 while let Ok(ev) = rx.try_recv() {
                     if matches!(ev, BackendEvent::ChatDelta { .. }) {
                         self.chat_deltas_delivered += 1;
@@ -988,6 +708,7 @@ impl DesktopSimSession {
     fn wait_refresh_settled(&mut self) -> Result<()> {
         let backend = self
             .driver
+            .lock()
             .backend
             .clone()
             .context("Desktop backend missing")?;
@@ -1003,7 +724,10 @@ impl DesktopSimSession {
     }
 
     fn sync_clock_to(&self, target_ms: u64) {
-        self.driver.world_now_ms.store(target_ms, Ordering::SeqCst);
+        self.driver
+            .lock()
+            .world_now_ms
+            .store(target_ms, Ordering::SeqCst);
         let cur = self.clock.unix_ms() as u64;
         if target_ms > cur {
             self.clock
@@ -1087,34 +811,16 @@ impl DesktopSimSession {
 
 type MobileAction = Box<dyn FnOnce(Ui, MobileState) + Send>;
 
-#[derive(Clone, Default)]
-struct MobileDriver {
+#[derive(Default)]
+struct MobileDriverState {
     backend: Option<Arc<SimUiBackend>>,
-    next: Arc<Mutex<Option<MobileAction>>>,
-    requests: Arc<Mutex<VecDeque<RpcRequest>>>,
-    backend_rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<BackendEvent>>>>,
+    next: Option<MobileAction>,
+    requests: VecDeque<RpcRequest>,
+    backend_rx: Option<mpsc::UnboundedReceiver<BackendEvent>>,
     world_now_ms: Arc<AtomicU64>,
 }
 
-impl PartialEq for MobileDriver {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.next, &other.next)
-    }
-}
-
-impl Local for MobileDriver {}
-
-impl JsValue for MobileDriver {
-    fn ts_type(_: &mut TsTypes) -> String {
-        "never".into()
-    }
-    fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
-        Err(PropError("Rust-only Mobile DST driver".into()))
-    }
-    fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
-        Err(PropError("Rust-only Mobile DST driver".into()))
-    }
-}
+type MobileDriver = SimPropHandle<MobileDriverState>;
 
 #[derive(Clone, PartialEq, Props)]
 struct MobileAppProps {
@@ -1132,21 +838,26 @@ fn MobileSimApp(props: MobileAppProps) -> impl IntoElement {
     canban_ui_kit::tokens::install_theme();
     let now_ms = props.now_ms.get_untracked();
     let driver = props.driver.get_untracked();
-    let world_now_ms = driver.world_now_ms.clone();
+    let (world_now_ms, backend) = {
+        let state = driver.lock();
+        (
+            state.world_now_ms.clone(),
+            state
+                .backend
+                .clone()
+                .expect("MobileDriver backend initialized"),
+        )
+    };
     let ui = Ui::with_clock(move || world_now_ms.load(Ordering::SeqCst));
     let state = MobileState::new();
-    let backend = driver
-        .backend
-        .clone()
-        .expect("MobileDriver backend initialized");
     let backend_arc: Arc<dyn UiBackend> = backend.clone();
     ui.set_backend(backend_arc);
-    let requests = driver.requests.clone();
+    let req_driver = driver.clone();
     ui.set_rpc_dispatcher(
         canban_types::deterministic_id_gen(props.seed.get_untracked()),
         move |method, params, project| {
             let (response, receive) = oneshot::channel();
-            requests.lock().unwrap().push_back(RpcRequest {
+            req_driver.lock().requests.push_back(RpcRequest {
                 method,
                 params,
                 project,
@@ -1156,7 +867,7 @@ fn MobileSimApp(props: MobileAppProps) -> impl IntoElement {
         },
     );
     if let Some(rx) = ui.subscribe_backend() {
-        *driver.backend_rx.lock().unwrap() = Some(rx);
+        driver.lock().backend_rx = Some(rx);
     }
 
     let initial: Snapshot =
@@ -1197,12 +908,7 @@ fn MobileSimApp(props: MobileAppProps) -> impl IntoElement {
                 .h(px(0.))
                 .label(ACT_CONTROL)
                 .on_press(move |_: &()| {
-                    let action = driver
-                        .next
-                        .lock()
-                        .unwrap()
-                        .take()
-                        .expect("queued Mobile UI action");
+                    let action = driver.lock().next.take().expect("queued Mobile UI action");
                     action(ui, state);
                 }),
         )
@@ -1228,23 +934,21 @@ impl MobileSimSession {
         let now_ms = world.now_ms();
         let initial = world.client_merged_snapshot()?;
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+        let (mut core, clock) = new_headless_core(393., 852., now_ms);
         let _time = clock.enter();
         let _rt = runtime.enter();
-        let mut core = Core::new(ApproxTextEngine, size(px(393.), px(852.)));
-        core.set_components(nsh_base::registry());
         core.set_tree_order_tracking(true);
         let backend = Arc::new(SimUiBackend::new(
             world.client(),
             world.client_local_dispatcher(PRIMARY_CLIENT),
         ));
-        let driver = MobileDriver {
+        let driver = MobileDriver::new(MobileDriverState {
             backend: Some(backend),
-            next: Arc::new(Mutex::new(None)),
-            requests: Arc::new(Mutex::new(VecDeque::new())),
-            backend_rx: Arc::new(Mutex::new(None)),
+            next: None,
+            requests: VecDeque::new(),
+            backend_rx: None,
             world_now_ms: Arc::new(AtomicU64::new(now_ms)),
-        };
+        });
         let capture = driver.clone();
         let initial_val = serde_json::to_value(initial)?;
         core.mount_root(&Root::new::<MobileSimApp>(move || MobileAppProps {
@@ -1254,7 +958,7 @@ impl MobileSimSession {
             driver: capture.clone().into(),
         }));
         let mut mounted = MountedTree::default();
-        mounted.pump(&mut core, &clock)?;
+        mounted.pump_settled(&mut core, &clock)?;
         drop(_rt);
         Ok(Self {
             core,
@@ -1274,13 +978,14 @@ impl MobileSimSession {
     fn pump(&mut self) -> Result<()> {
         let _time = self.clock.enter();
         let _rt = self.runtime.enter();
-        self.mounted.pump(&mut self.core, &self.clock)
+        self.mounted.pump_settled(&mut self.core, &self.clock)
     }
 
     fn pump_at_now(&mut self) -> Result<()> {
         let _time = self.clock.enter();
         let _rt = self.runtime.enter();
-        self.mounted.pump_at_now(&mut self.core, &self.clock)
+        self.mounted
+            .pump_settled_at_now(&mut self.core, &self.clock)
     }
 
     fn event(&mut self, node: NodeId, kind: EventKind, payload: &EventPayload) -> Result<()> {
@@ -1290,7 +995,7 @@ impl MobileSimSession {
             self.core.component_event(node, kind, payload),
             "{kind:?} handler missing on {node:?}"
         );
-        self.mounted.pump(&mut self.core, &self.clock)
+        self.mounted.pump_settled(&mut self.core, &self.clock)
     }
 
     fn event_at_now(
@@ -1305,7 +1010,8 @@ impl MobileSimSession {
             self.core.component_event(node, kind, payload),
             "{kind:?} handler missing on {node:?}"
         );
-        self.mounted.pump_at_now(&mut self.core, &self.clock)
+        self.mounted
+            .pump_settled_at_now(&mut self.core, &self.clock)
     }
 
     fn press(&mut self, label: &str) -> Result<()> {
@@ -1340,7 +1046,7 @@ impl MobileSimSession {
             .or_else(|| self.mounted.input_by_placeholder("Reply as @"))
             .context("missing mounted Mobile chat composer input")?;
         self.text_input_seq = self.text_input_seq.wrapping_add(1);
-        self.mounted.input_values.insert(input, text.to_owned());
+        self.mounted.set_input_value(input, text);
         self.event(
             input,
             EventKind::ChangeText,
@@ -1352,12 +1058,12 @@ impl MobileSimSession {
     }
 
     fn act(&mut self, action: impl FnOnce(Ui, MobileState) + Send + 'static) -> Result<()> {
-        self.driver.next.lock().unwrap().replace(Box::new(action));
+        self.driver.lock().next.replace(Box::new(action));
         self.press(ACT_CONTROL)
     }
 
     fn act_at_now(&mut self, action: impl FnOnce(Ui, MobileState) + Send + 'static) -> Result<()> {
-        self.driver.next.lock().unwrap().replace(Box::new(action));
+        self.driver.lock().next.replace(Box::new(action));
         let node = self
             .mounted
             .node(ACT_CONTROL)
@@ -1410,7 +1116,7 @@ impl MobileSimSession {
     }
 
     fn flush_queued_rpcs_to_world(&mut self, world: &mut SimWorld) -> Result<usize> {
-        let queued: Vec<RpcRequest> = self.driver.requests.lock().unwrap().drain(..).collect();
+        let queued: Vec<RpcRequest> = self.driver.lock().requests.drain(..).collect();
         let count = queued.len();
         let now_ms = world.now_ms();
         let mut delivered_override = false;
@@ -1444,8 +1150,8 @@ impl MobileSimSession {
 
     fn drop_backend_events(&mut self) -> usize {
         let mut dropped = 0;
-        let mut guard = self.driver.backend_rx.lock().unwrap();
-        if let Some(rx) = guard.as_mut() {
+        let mut guard = self.driver.lock();
+        if let Some(rx) = guard.backend_rx.as_mut() {
             while rx.try_recv().is_ok() {
                 dropped += 1;
             }
@@ -1456,8 +1162,8 @@ impl MobileSimSession {
     fn drain_backend_events(&mut self, include_host_events: bool) -> Result<usize> {
         let mut drained = Vec::new();
         {
-            let mut guard = self.driver.backend_rx.lock().unwrap();
-            if let Some(rx) = guard.as_mut() {
+            let mut guard = self.driver.lock();
+            if let Some(rx) = guard.backend_rx.as_mut() {
                 while let Ok(ev) = rx.try_recv() {
                     if matches!(ev, BackendEvent::ChatDelta { .. }) {
                         self.chat_deltas_delivered += 1;
@@ -1483,6 +1189,7 @@ impl MobileSimSession {
     fn wait_refresh_settled(&mut self) -> Result<()> {
         let backend = self
             .driver
+            .lock()
             .backend
             .clone()
             .context("Mobile backend missing")?;
@@ -1498,7 +1205,10 @@ impl MobileSimSession {
     }
 
     fn sync_clock_to(&self, target_ms: u64) {
-        self.driver.world_now_ms.store(target_ms, Ordering::SeqCst);
+        self.driver
+            .lock()
+            .world_now_ms
+            .store(target_ms, Ordering::SeqCst);
         let cur = self.clock.unix_ms() as u64;
         if target_ms > cur {
             self.clock
@@ -3300,6 +3010,7 @@ pub fn run(seed: u64) -> Result<u64> {
         // Press `"Retry now"` in sidebar rail -> assert `SimUiBackend::reconnect_host(Some("devpc"))`!
         let desktop_backend = s
             .driver
+            .lock()
             .backend
             .clone()
             .expect("desktop backend initialized");
@@ -3457,15 +3168,12 @@ pub fn run(seed: u64) -> Result<u64> {
                                     min_count: usize|
          -> Result<(f32, f32, f32, f32)> {
             let btns: Vec<NodeId> = mounted
-                .attached
+                .order
                 .iter()
                 .copied()
                 .filter(|id| {
                     mounted.visible(*id)
-                        && mounted
-                            .labels
-                            .get(id)
-                            .is_some_and(|l| l == MOBILE_HEADER_RECONNECT_A11Y_LABEL)
+                        && mounted.label_of(*id) == Some(MOBILE_HEADER_RECONNECT_A11Y_LABEL)
                 })
                 .collect();
             ensure!(
@@ -3489,6 +3197,7 @@ pub fn run(seed: u64) -> Result<u64> {
         let offline_ambient_rect = assert_ambient_44x44(&ms.mounted, "root-offline", 1)?;
         let mobile_backend = ms
             .driver
+            .lock()
             .backend
             .clone()
             .expect("mobile backend initialized");
@@ -3618,7 +3327,7 @@ pub fn run(seed: u64) -> Result<u64> {
         // Drain initial `chat.messages.list` RPC from pushing `MobileRoute::Chat` on fast link.
         world.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(5));
         ms.pump_until(world, 15_000, false, |sess, _| {
-            Ok(sess.in_flight.is_empty() && sess.driver.requests.lock().unwrap().is_empty())
+            Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
         })?;
         // Ensure `ui.chats.threads` is empty (cold) right before sending on Mobile so we directly
         // catch P0 #1 (`apply_chat_delta_event` clearing `pending_turns` even when `!is_initialized`).
@@ -3694,7 +3403,7 @@ pub fn run(seed: u64) -> Result<u64> {
         ms.sync_world_snapshot(world)?;
         ms.pump_until(world, 10_000, false, |sess, _| {
             Ok(sess.in_flight.is_empty()
-                && sess.driver.requests.lock().unwrap().is_empty()
+                && sess.driver.lock().requests.is_empty()
                 && sess.mounted.node(composer_ui::STOP_TOOLTIP).is_none()
                 && sess.mounted.node("Send").is_some())
         })?;
@@ -3764,10 +3473,10 @@ pub fn run(seed: u64) -> Result<u64> {
         let stopping_btn = ms.mounted.node("Stopping").with_context(|| {
             let labels: Vec<&str> = ms
                 .mounted
-                .attached
+                .order
                 .iter()
                 .filter(|id| ms.mounted.visible(**id))
-                .filter_map(|id| ms.mounted.labels.get(id).map(String::as_str))
+                .filter_map(|id| ms.mounted.label_of(*id))
                 .collect();
             format!(
                 "Issue 5d Mobile offline Stop must render disabled 'Stopping' button (visible labels={labels:?})"
@@ -3791,9 +3500,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 .client_sync_items()
                 .iter()
                 .any(|item| item.host_id == "devpc" && item.kind == "Send Chat Message");
-            Ok(queued
-                && sess.in_flight.is_empty()
-                && sess.driver.requests.lock().unwrap().is_empty())
+            Ok(queued && sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
         })?;
         // Re-push `MobileRoute::Chat` while offline so Mobile executes `chat.messages.list`
         // (which includes the synthetic `sequence: u64::MAX` optimistic message) & `chat.mark_read`!
@@ -3808,7 +3515,7 @@ pub fn run(seed: u64) -> Result<u64> {
         ms.pump_until(world, 5_000, false, |sess, _| {
             Ok(sess.rpc_count("chat.messages.list") > list_before_reopen
                 && sess.in_flight.is_empty()
-                && sess.driver.requests.lock().unwrap().is_empty())
+                && sess.driver.lock().requests.is_empty())
         })?;
         ensure!(
             ms.rpc_count("chat.mark_read") > 0,
@@ -4828,7 +4535,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 })?;
                 Ok(q_len == 0
                     && sess.in_flight.is_empty()
-                    && sess.driver.requests.lock().unwrap().is_empty())
+                    && sess.driver.lock().requests.is_empty())
             })?;
         }
         let queued_keys: Vec<String> = s
@@ -4974,7 +4681,7 @@ pub fn run(seed: u64) -> Result<u64> {
         }
         s.pump_until(world, 5_000, true, |sess, _| {
             Ok(sess.in_flight.is_empty()
-                && sess.driver.requests.lock().unwrap().is_empty()
+                && sess.driver.lock().requests.is_empty()
                 && sess.mounted.find_button("Allow once").is_some())
         })?;
         world.partition(PRIMARY_CLIENT, "devpc");
@@ -4989,7 +4696,7 @@ pub fn run(seed: u64) -> Result<u64> {
         s.press_enabled_button("Allow once")?;
         s.pump_until(world, 5_000, false, |sess, w| {
             Ok(sess.in_flight.is_empty()
-                && sess.driver.requests.lock().unwrap().is_empty()
+                && sess.driver.lock().requests.is_empty()
                 && w.client_sync_items()
                     .iter()
                     .any(|it| it.host_id == "devpc" && it.card_id == devpc_action_id))
@@ -5022,7 +4729,7 @@ pub fn run(seed: u64) -> Result<u64> {
             s.act(move |ui| chats_state::open_thread(ui, tid))?;
         }
         s.pump_until(world, 5_000, true, |sess, _| {
-            Ok(sess.in_flight.is_empty() && sess.driver.requests.lock().unwrap().is_empty())
+            Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
         })?;
 
         // Phase 7d-2: Native Mobile REAL mounted-control offline `action.resolve`!
@@ -5086,7 +4793,7 @@ pub fn run(seed: u64) -> Result<u64> {
             }
             ms.pump_until(world, 5_000, true, |sess, _| {
                 Ok(sess.in_flight.is_empty()
-                    && sess.driver.requests.lock().unwrap().is_empty()
+                    && sess.driver.lock().requests.is_empty()
                     && sess.mounted.find_button("Allow once").is_some())
             })?;
             world.partition(PRIMARY_CLIENT, "devpc");
@@ -5101,7 +4808,7 @@ pub fn run(seed: u64) -> Result<u64> {
             ms.press_enabled_button("Allow once")?;
             ms.pump_until(world, 5_000, false, |sess, w| {
                 Ok(sess.in_flight.is_empty()
-                    && sess.driver.requests.lock().unwrap().is_empty()
+                    && sess.driver.lock().requests.is_empty()
                     && w.client_sync_items()
                         .iter()
                         .any(|it| it.host_id == "devpc" && it.card_id == mob_action_id))
@@ -5184,7 +4891,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 s.in_flight.len()
             );
             s.pump_until(world, 15_000, true, |sess, _| {
-                Ok(sess.in_flight.is_empty() && sess.driver.requests.lock().unwrap().is_empty())
+                Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
             })?;
             // Let `ui-client`'s merged snapshot catch up to Desktop's updated revisions (`rev=2`)
             // before testing Mobile concurrent edits on the same cards!
@@ -5215,7 +4922,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 ms.in_flight.len()
             );
             ms.pump_until(world, 15_000, true, |sess, _| {
-                Ok(sess.in_flight.is_empty() && sess.driver.requests.lock().unwrap().is_empty())
+                Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
             })?;
             world.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(5));
             world.heal_and_quiesce(10_000)?;
@@ -5254,7 +4961,7 @@ pub fn run(seed: u64) -> Result<u64> {
             })?;
         }
         ms.pump_until(world, 10_000, true, |sess, _| {
-            Ok(sess.in_flight.is_empty() && sess.driver.requests.lock().unwrap().is_empty())
+            Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
         })?;
         ms.clear_rpc_log();
 
@@ -5380,7 +5087,7 @@ pub fn run(seed: u64) -> Result<u64> {
             })?;
         }
         ms.pump_until(world, 10_000, true, |sess, _| {
-            Ok(sess.in_flight.is_empty() && sess.driver.requests.lock().unwrap().is_empty())
+            Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
         })?;
         ms.type_composer("Mobile re-entry unique key send")?;
         ms.press("Send")?;
@@ -5525,9 +5232,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 });
                 loaded && !syncing
             })?;
-            Ok(ready
-                && sess.in_flight.is_empty()
-                && sess.driver.requests.lock().unwrap().is_empty())
+            Ok(ready && sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
         })?;
         let desk_list_before_8b = s.rpc_count("chat.messages.list");
         s.stale_chat_list_override = Some(stale_devpc_list.clone());
@@ -5559,7 +5264,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 && !loading
                 && !syncing
                 && sess.in_flight.is_empty()
-                && sess.driver.requests.lock().unwrap().is_empty())
+                && sess.driver.lock().requests.is_empty())
         })?;
         let desk_list_delta_8b = s
             .rpc_count("chat.messages.list")
@@ -5614,9 +5319,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     })
                 })
             })?;
-            Ok(loaded
-                && sess.in_flight.is_empty()
-                && sess.driver.requests.lock().unwrap().is_empty())
+            Ok(loaded && sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
         })?;
         // Explicit pre-override assertion on Mobile!
         let mob_pre_override_loaded = {
@@ -5664,7 +5367,7 @@ pub fn run(seed: u64) -> Result<u64> {
             Ok(sess.stale_chat_list_override.is_none()
                 && !loading
                 && sess.in_flight.is_empty()
-                && sess.driver.requests.lock().unwrap().is_empty())
+                && sess.driver.lock().requests.is_empty())
         })?;
         let mob_monotonic_ok = {
             let tid = phase7_tid.clone();
@@ -5798,7 +5501,7 @@ pub fn run(seed: u64) -> Result<u64> {
         //     `chat.messages.list` RPCs, AND `if_none_match` (`unchanged: true`, `<= 160B`) on `devpc`
         //     (kills Sabotage P7B!).
         s.pump_until(world, 5_000, true, |sess, _| {
-            Ok(sess.in_flight.is_empty() && sess.driver.requests.lock().unwrap().is_empty())
+            Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
         })?;
         for _ in 0..3 {
             s.step_world(world, true)?;
@@ -5973,10 +5676,10 @@ pub fn run(seed: u64) -> Result<u64> {
             web.step_world(world, true)?;
         }
         s.pump_until(world, 5_000, true, |sess, _| {
-            Ok(sess.in_flight.is_empty() && sess.driver.requests.lock().unwrap().is_empty())
+            Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
         })?;
         ms.pump_until(world, 5_000, true, |sess, _| {
-            Ok(sess.in_flight.is_empty() && sess.driver.requests.lock().unwrap().is_empty())
+            Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
         })?;
         web.pump_until(world, 5_000, true, |sess, _| {
             Ok(!sess.has_in_flight_or_pending())
@@ -6387,7 +6090,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 })
             })?;
             ms.pump_until(world, 10_000, true, |sess, _| {
-                Ok(sess.in_flight.is_empty() && sess.driver.requests.lock().unwrap().is_empty())
+                Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
             })?;
             web_devpc.pump_until(world, 10_000, true, |sess, _| {
                 Ok(!sess.has_in_flight_or_pending())
@@ -6495,12 +6198,12 @@ pub fn run(seed: u64) -> Result<u64> {
             }
             s.pump_until(world, 10_000, true, |sess, _| {
                 Ok(sess.in_flight.is_empty()
-                    && sess.driver.requests.lock().unwrap().is_empty()
+                    && sess.driver.lock().requests.is_empty()
                     && sess.mounted.text("ExtremePart-09|"))
             })?;
             ms.pump_until(world, 10_000, true, |sess, _| {
                 Ok(sess.in_flight.is_empty()
-                    && sess.driver.requests.lock().unwrap().is_empty()
+                    && sess.driver.lock().requests.is_empty()
                     && sess.mounted.text("ExtremePart-09|"))
             })?;
             web_devpc.pump_until(world, 10_000, true, |sess, _| {
@@ -6963,7 +6666,7 @@ fn run_phase_10_stuck_writing_regressions(
         })?;
     }
     ms.pump_until(world, 8_000, true, |sess, _| {
-        Ok(sess.in_flight.is_empty() && sess.driver.requests.lock().unwrap().is_empty())
+        Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
     })?;
     web_devpc.pump_until(world, 8_000, true, |sess, _| {
         Ok(!sess.has_in_flight_or_pending())
@@ -7077,7 +6780,7 @@ fn run_phase_10_stuck_writing_regressions(
     })?;
     ms.pump_until(world, 10_000, true, |sess, _| {
         Ok(sess.in_flight.is_empty()
-            && sess.driver.requests.lock().unwrap().is_empty()
+            && sess.driver.lock().requests.is_empty()
             && sess.mounted.text(&p10a_final))
     })?;
     let mob_lists_after_10a = ms.rpc_count("chat.messages.list");
@@ -7171,7 +6874,7 @@ fn run_phase_10_stuck_writing_regressions(
         })
     })?;
     ms.pump_until(world, 8_000, true, |sess, _| {
-        Ok(sess.in_flight.is_empty() && sess.driver.requests.lock().unwrap().is_empty())
+        Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
     })?;
 
     clear_devpc_acp(world);
@@ -7331,12 +7034,12 @@ fn run_phase_10_stuck_writing_regressions(
     })?;
     s.pump_until(world, 10_000, true, |sess, _| {
         Ok(sess.in_flight.is_empty()
-            && sess.driver.requests.lock().unwrap().is_empty()
+            && sess.driver.lock().requests.is_empty()
             && sess.mounted.text(&p10b_final))
     })?;
     ms.pump_until(world, 10_000, true, |sess, _| {
         Ok(sess.in_flight.is_empty()
-            && sess.driver.requests.lock().unwrap().is_empty()
+            && sess.driver.lock().requests.is_empty()
             && sess.mounted.text(&p10b_final))
     })?;
 
@@ -7527,7 +7230,7 @@ fn run_phase_10_stuck_writing_regressions(
     })?;
     s.pump_until(world, 10_000, true, |sess, _| {
         Ok(sess.in_flight.is_empty()
-            && sess.driver.requests.lock().unwrap().is_empty()
+            && sess.driver.lock().requests.is_empty()
             && sess.mounted.text(&p10c_final))
     })?;
     ensure!(
@@ -7578,7 +7281,7 @@ fn run_phase_10_stuck_writing_regressions(
         })?;
     }
     ms.pump_until(world, 8_000, true, |sess, _| {
-        Ok(sess.in_flight.is_empty() && sess.driver.requests.lock().unwrap().is_empty())
+        Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
     })?;
 
     clear_devpc_acp(world);
@@ -7643,7 +7346,7 @@ fn run_phase_10_stuck_writing_regressions(
     })?;
     ms.pump_until(world, 10_000, true, |sess, _| {
         Ok(sess.in_flight.is_empty()
-            && sess.driver.requests.lock().unwrap().is_empty()
+            && sess.driver.lock().requests.is_empty()
             && sess.mounted.text(&p10d_final))
     })?;
     let mob_10d_completed = {
@@ -8115,7 +7818,7 @@ fn run_phase_10_stuck_writing_regressions(
     })?;
     s.pump_until(world, 10_000, true, |sess, _| {
         Ok(sess.in_flight.is_empty()
-            && sess.driver.requests.lock().unwrap().is_empty()
+            && sess.driver.lock().requests.is_empty()
             && sess.mounted.text(&p10e_right_final))
     })?;
     ensure!(
@@ -8157,7 +7860,7 @@ fn run_phase_10_stuck_writing_regressions(
         })
     })?;
     ms.pump_until(world, 8_000, true, |sess, _| {
-        Ok(sess.in_flight.is_empty() && sess.driver.requests.lock().unwrap().is_empty())
+        Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
     })?;
     web_devpc.pump_until(world, 8_000, true, |sess, _| {
         Ok(!sess.has_in_flight_or_pending())
@@ -8245,7 +7948,7 @@ fn run_phase_10_stuck_writing_regressions(
     // Cancel via REAL mounted Desktop Stop button!
     s.press(composer_ui::STOP_TOOLTIP)?;
     s.pump_until(world, 10_000, true, |sess, _| {
-        Ok(sess.in_flight.is_empty() && sess.driver.requests.lock().unwrap().is_empty())
+        Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
     })?;
     world.wait_until(10_000, |w| {
         let snap = w.server("devpc").unwrap().snapshot()?;
@@ -8822,7 +8525,7 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
             })?;
             desk.press(composer_ui::STOP_TOOLTIP)?;
             desk.pump_until(world, 15_000, true, |sess, _| {
-                Ok(sess.in_flight.is_empty() && sess.driver.requests.lock().unwrap().is_empty())
+                Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
             })?;
         } else {
             desk.act(move |ui| {
@@ -8860,7 +8563,7 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
             mob.act(move |_, st| st.push_chat(tid))?;
         }
         mob.pump_until(world, 8_000, true, |sess, _| {
-            Ok(sess.in_flight.is_empty() && sess.driver.requests.lock().unwrap().is_empty())
+            Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
         })?;
         if let Some(acp) = world.acp(acp_server_key) {
             acp.failpoints().clear();

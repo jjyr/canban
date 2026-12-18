@@ -1,4 +1,4 @@
-use super::mobile_ui::Mounted;
+use crate::ui_probe::{SimMountedTree, SimPropHandle};
 use anyhow::{Context, Result, ensure};
 use canban_types::{
     AcpSessionRecord, AcpSessionState, Bot, BotScope, ChatContentPart, ChatMessage,
@@ -15,18 +15,13 @@ use canban_ui::{
 };
 use nsh_base::editor::{EditorPosition, EditorRange, EditorSelection};
 use nsh_core::{
-    ApproxTextEngine, Core, EventKind, EventPayload, ROOT_ID,
-    element::{JsHost, JsIn, JsOwned, JsValue, Local, PropError, Root, TsTypes},
-    file_dialog::FileRequest,
-    geometry::size,
-    prelude::*,
-    time::Clock,
+    ApproxTextEngine, Core, EventKind, EventPayload, ROOT_ID, element::Root,
+    file_dialog::FileRequest, geometry::size, prelude::*, time::Clock,
 };
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{Arc, Mutex},
     time::{Duration, UNIX_EPOCH},
 };
 use tokio::sync::oneshot;
@@ -64,25 +59,7 @@ struct Input {
     release: Option<oneshot::Sender<()>>,
 }
 
-#[derive(Default, Clone)]
-struct Driver(Arc<Mutex<Input>>);
-impl PartialEq for Driver {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-impl Local for Driver {}
-impl JsValue for Driver {
-    fn ts_type(_: &mut TsTypes) -> String {
-        "never".into()
-    }
-    fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
-        Err(PropError("Rust-only file probe".into()))
-    }
-    fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
-        Err(PropError("Rust-only file probe".into()))
-    }
-}
+type Driver = SimPropHandle<Input>;
 
 #[derive(Clone, PartialEq, Props)]
 struct FileProbeProps {
@@ -290,7 +267,7 @@ fn FileProbe(props: FileProbeProps) -> impl IntoElement {
 
 pub(super) struct EditorSession {
     core: Core<ApproxTextEngine>,
-    mounted: Mounted,
+    mounted: SimMountedTree,
     clock: Clock,
     runtime: tokio::runtime::Runtime,
     driver: Driver,
@@ -333,7 +310,7 @@ impl EditorSession {
             seed: seed.into(),
             driver: capture.clone().into(),
         }));
-        let mut mounted = Mounted::default();
+        let mut mounted = SimMountedTree::default();
         mounted.pump(&mut core, &clock);
         drop(_rt);
         let session = Self {
@@ -587,7 +564,9 @@ impl EditorSession {
             .node("Find in file")
             .context("missing search input")?;
         ensure!(
-            self.mounted.input_configs[&input].submit() == nsh_core::SubmitBehavior::Submit,
+            self.mounted
+                .input_config(input)
+                .is_some_and(|c| c.submit() == nsh_core::SubmitBehavior::Submit),
             "Enter must submit without blurring the search input"
         );
         let focus = self.mounted.focus_changes();
@@ -934,25 +913,7 @@ struct WbInput {
     shell_seq: u64,
 }
 
-#[derive(Default, Clone)]
-struct WbDriver(Arc<Mutex<WbInput>>);
-impl PartialEq for WbDriver {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-impl Local for WbDriver {}
-impl JsValue for WbDriver {
-    fn ts_type(_: &mut TsTypes) -> String {
-        "never".into()
-    }
-    fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
-        Err(PropError("Rust-only workbench probe".into()))
-    }
-    fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
-        Err(PropError("Rust-only workbench probe".into()))
-    }
-}
+type WbDriver = SimPropHandle<WbInput>;
 
 #[derive(Clone, PartialEq, Props)]
 struct WorkbenchProbeProps {
@@ -1135,79 +1096,9 @@ fn WorkbenchProbe(props: WorkbenchProbeProps) -> impl IntoElement {
         .child(canban_ui::frame::screen(ui))
 }
 
-#[derive(Default)]
-struct WbMounted {
-    labels: std::collections::HashMap<nsh_core::NodeId, String>,
-    texts: std::collections::HashMap<nsh_core::NodeId, String>,
-}
-
-impl WbMounted {
-    fn pump(&mut self, core: &mut Core<ApproxTextEngine>, clock: &Clock) {
-        for _ in 0..8 {
-            clock.advance_to(clock.now() + Duration::from_millis(16));
-            core.run_frame(clock.now());
-            core.run_component_tasks();
-            let Some(batch) = core.commit() else {
-                return;
-            };
-            for item in batch.items {
-                match item {
-                    nsh_core::MountItem::Delete { id } => {
-                        self.labels.remove(&id);
-                        self.texts.remove(&id);
-                    }
-                    nsh_core::MountItem::ViewProps { id, props } => {
-                        self.labels.remove(&id);
-                        if let Some(label) = &props.accessibility.label {
-                            self.labels.insert(id, label.to_string());
-                        }
-                    }
-                    nsh_core::MountItem::AccessibilityLabel { id, label } => {
-                        self.labels.remove(&id);
-                        if let Some(label) = label {
-                            self.labels.insert(id, label.to_string());
-                        }
-                    }
-                    nsh_core::MountItem::Text { id, text, .. } => {
-                        self.texts.insert(id, text.text.clone());
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    fn node(&self, label: &str) -> Option<nsh_core::NodeId> {
-        self.labels
-            .iter()
-            .find_map(|(id, found)| (found == label).then_some(*id))
-    }
-
-    fn has_text(&self, text: &str) -> bool {
-        self.texts.values().any(|found| found == text)
-    }
-
-    fn press(
-        &mut self,
-        core: &mut Core<ApproxTextEngine>,
-        clock: &Clock,
-        label: &str,
-    ) -> Result<()> {
-        let node = self
-            .node(label)
-            .with_context(|| format!("missing {label}"))?;
-        ensure!(
-            core.component_event(node, EventKind::Press, &EventPayload::None),
-            "no press handler for {label}"
-        );
-        self.pump(core, clock);
-        Ok(())
-    }
-}
-
 struct WorkbenchSession {
     core: Core<ApproxTextEngine>,
-    mounted: WbMounted,
+    mounted: SimMountedTree,
     clock: Clock,
     runtime: tokio::runtime::Runtime,
     driver: WbDriver,
@@ -1303,8 +1194,8 @@ impl WorkbenchSession {
             seed: seed.into(),
             driver: capture.clone().into(),
         }));
-        let mut mounted = WbMounted::default();
-        mounted.pump(&mut core, &clock);
+        let mut mounted = SimMountedTree::default();
+        mounted.pump_short(&mut core, &clock);
         drop(_rt);
         Ok(Self {
             core,
@@ -1318,7 +1209,7 @@ impl WorkbenchSession {
     fn press(&mut self, label: &str) -> Result<()> {
         let _time = self.clock.enter();
         let _rt = self.runtime.enter();
-        self.mounted.press(&mut self.core, &self.clock, label)
+        self.mounted.press_short(&mut self.core, &self.clock, label)
     }
 
     fn command(&mut self, id: &str) -> Result<()> {
@@ -1547,25 +1438,7 @@ struct ChatLinksInput {
     ui_state: Option<ChatLinksUiState>,
 }
 
-#[derive(Default, Clone)]
-struct ChatLinksDriver(Arc<Mutex<ChatLinksInput>>);
-impl PartialEq for ChatLinksDriver {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-impl Local for ChatLinksDriver {}
-impl JsValue for ChatLinksDriver {
-    fn ts_type(_: &mut TsTypes) -> String {
-        "never".into()
-    }
-    fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
-        Err(PropError("Rust-only chat links probe".into()))
-    }
-    fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
-        Err(PropError("Rust-only chat links probe".into()))
-    }
-}
+type ChatLinksDriver = SimPropHandle<ChatLinksInput>;
 
 #[derive(Clone, PartialEq, Props)]
 struct DesktopChatLinksProbeProps {
@@ -1821,167 +1694,6 @@ fn MobileChatLinksProbe(props: MobileChatLinksProbeProps) -> impl IntoElement {
                 }),
         )
         .child(mobile::screen(ui, state))
-}
-
-#[derive(Default)]
-struct ChatLinksMounted {
-    labels: std::collections::HashMap<nsh_core::NodeId, String>,
-    texts: std::collections::HashMap<nsh_core::NodeId, String>,
-    text_links: std::collections::HashMap<
-        nsh_core::NodeId,
-        Vec<(String, nsh_core::NodeId, nsh_core::EventMask)>,
-    >,
-    parent: std::collections::HashMap<nsh_core::NodeId, nsh_core::NodeId>,
-    events: std::collections::HashMap<nsh_core::NodeId, nsh_core::EventMask>,
-}
-
-fn utf16_slice(text: &str, start: u32, end: u32) -> Option<String> {
-    let units: Vec<u16> = text.encode_utf16().collect();
-    let s = start as usize;
-    let e = end as usize;
-    if s > e || e > units.len() {
-        return None;
-    }
-    String::from_utf16(&units[s..e]).ok()
-}
-
-impl ChatLinksMounted {
-    fn pump(&mut self, core: &mut Core<ApproxTextEngine>, clock: &Clock) {
-        let mut quiet = 0;
-        for _ in 0..64 {
-            clock.advance_to(clock.now() + Duration::from_millis(16));
-            core.run_frame(clock.now());
-            core.run_component_tasks();
-            let Some(batch) = core.commit() else {
-                quiet += 1;
-                if quiet >= 3 && !core.wants_frame() && !core.has_paced_mounts() {
-                    return;
-                }
-                continue;
-            };
-            quiet = 0;
-            for item in batch.items {
-                match item {
-                    nsh_core::MountItem::Insert { child, parent, .. } => {
-                        self.parent.insert(child, parent);
-                    }
-                    nsh_core::MountItem::Remove { id } => {
-                        self.parent.remove(&id);
-                    }
-                    nsh_core::MountItem::Delete { id } => {
-                        self.labels.remove(&id);
-                        self.texts.remove(&id);
-                        self.text_links.remove(&id);
-                        self.parent.remove(&id);
-                        self.events.remove(&id);
-                    }
-                    nsh_core::MountItem::Events { id, events } => {
-                        self.events.insert(id, events);
-                    }
-                    nsh_core::MountItem::ViewProps { id, props } => {
-                        self.labels.remove(&id);
-                        if let Some(label) = &props.accessibility.label {
-                            self.labels.insert(id, label.to_string());
-                        }
-                    }
-                    nsh_core::MountItem::AccessibilityLabel { id, label } => {
-                        self.labels.remove(&id);
-                        if let Some(label) = label {
-                            self.labels.insert(id, label.to_string());
-                        }
-                    }
-                    nsh_core::MountItem::Text { id, text, .. } => {
-                        let links: Vec<_> = text
-                            .links
-                            .iter()
-                            .filter_map(|link| {
-                                utf16_slice(&text.text, link.start, link.end)
-                                    .map(|label| (label, link.node, link.events))
-                            })
-                            .collect();
-                        if links.is_empty() {
-                            self.text_links.remove(&id);
-                        } else {
-                            self.text_links.insert(id, links);
-                        }
-                        self.texts.insert(id, text.text.clone());
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    fn node(&self, label: &str) -> Option<nsh_core::NodeId> {
-        self.labels
-            .iter()
-            .find_map(|(id, found)| (found == label).then_some(*id))
-    }
-
-    fn has_text(&self, text: &str) -> bool {
-        self.texts.values().any(|found| found == text)
-    }
-
-    fn press_label(
-        &mut self,
-        core: &mut Core<ApproxTextEngine>,
-        clock: &Clock,
-        label: &str,
-    ) -> Result<()> {
-        let node = self
-            .node(label)
-            .with_context(|| format!("missing labeled node {label}"))?;
-        ensure!(
-            core.component_event(node, EventKind::Press, &EventPayload::None),
-            "no press handler for {label}"
-        );
-        self.pump(core, clock);
-        Ok(())
-    }
-
-    fn find_pressable_text(&self, text: &str) -> Option<nsh_core::NodeId> {
-        for links in self.text_links.values() {
-            for (label, node, events) in links {
-                if label == text && events.contains(EventKind::Press) {
-                    return Some(*node);
-                }
-            }
-        }
-        for (&id, found) in &self.texts {
-            if found != text {
-                continue;
-            }
-            let mut cur = Some(id);
-            while let Some(nid) = cur {
-                if self
-                    .events
-                    .get(&nid)
-                    .is_some_and(|mask| mask.contains(EventKind::Press))
-                {
-                    return Some(nid);
-                }
-                cur = self.parent.get(&nid).copied();
-            }
-        }
-        None
-    }
-
-    fn press_link_text(
-        &mut self,
-        core: &mut Core<ApproxTextEngine>,
-        clock: &Clock,
-        link_text: &str,
-    ) -> Result<()> {
-        let node = self
-            .find_pressable_text(link_text)
-            .with_context(|| format!("missing pressable link text `{link_text}`"))?;
-        ensure!(
-            core.component_event(node, EventKind::Press, &EventPayload::None),
-            "failed to dispatch Press to link `{link_text}`"
-        );
-        self.pump(core, clock);
-        Ok(())
-    }
 }
 
 fn numbered_file(path: &str, tag: &str) -> WorkspaceFile {
@@ -2631,14 +2343,14 @@ fn verify_chat_links(now: u64, seed: u64) -> Result<()> {
             }
         }));
     }
-    let mut mounted = ChatLinksMounted::default();
+    let mut mounted = SimMountedTree::default();
     {
         let _time = clock.enter();
         let _rt = runtime.enter();
-        mounted.pump(&mut core, &clock);
+        mounted.pump_paced(&mut core, &clock);
     }
 
-    let read_editor_until = |mounted: &mut ChatLinksMounted,
+    let read_editor_until = |mounted: &mut SimMountedTree,
                              core: &mut Core<ApproxTextEngine>,
                              expected_tag: &str,
                              expected_pos: EditorPosition|
@@ -2649,7 +2361,7 @@ fn verify_chat_links(now: u64, seed: u64) -> Result<()> {
             {
                 let _time = clock.enter();
                 let _rt = runtime.enter();
-                mounted.press_label(core, &clock, CL_READ_EDITOR)?;
+                mounted.press_label_paced(core, &clock, CL_READ_EDITOR)?;
             }
             let reading = driver.0.lock().unwrap().editor_reading.take();
             if let Some(ref r) = reading
@@ -2698,7 +2410,7 @@ fn verify_chat_links(now: u64, seed: u64) -> Result<()> {
         mounted.node("Close my notes.rs").is_some(),
         mounted.has_text("my notes.rs"),
         driver.0.lock().unwrap().file_reads,
-        mounted.texts.values().collect::<Vec<_>>()
+        mounted.all_texts()
     );
     read_editor_until(
         &mut mounted,
@@ -2731,9 +2443,9 @@ fn verify_chat_links(now: u64, seed: u64) -> Result<()> {
         }
         let _time = clock.enter();
         let _rt = runtime.enter();
-        mounted.press_label(&mut core, &clock, CL_SET_DRAWER_AND_TAB)?;
+        mounted.press_label_paced(&mut core, &clock, CL_SET_DRAWER_AND_TAB)?;
         mounted.press_link_text(&mut core, &clock, "Percent Note Again")?;
-        mounted.press_label(&mut core, &clock, CL_OBSERVE_UI)?;
+        mounted.press_label_paced(&mut core, &clock, CL_OBSERVE_UI)?;
     }
     {
         let obs = driver
@@ -2812,7 +2524,7 @@ fn verify_chat_links(now: u64, seed: u64) -> Result<()> {
             let _time = clock.enter();
             let _rt = runtime.enter();
             mounted.press_link_text(&mut core, &clock, bad_remote_link)?;
-            mounted.press_label(&mut core, &clock, CL_READ_TOAST)?;
+            mounted.press_label_paced(&mut core, &clock, CL_READ_TOAST)?;
         }
         let d = driver.0.lock().unwrap();
         ensure!(
@@ -2835,7 +2547,7 @@ fn verify_chat_links(now: u64, seed: u64) -> Result<()> {
                 d.thread_id = remote_general_tid.clone();
                 d.direct_url = unsafe_url.into();
             }
-            mounted.press_label(&mut core, &clock, CL_DIRECT_OPEN)?;
+            mounted.press_label_paced(&mut core, &clock, CL_DIRECT_OPEN)?;
         }
     }
     {
@@ -2935,7 +2647,7 @@ fn verify_chat_links(now: u64, seed: u64) -> Result<()> {
         driver.0.lock().unwrap().thread_id = remote_proj_tid.clone();
         let _time = clock.enter();
         let _rt = runtime.enter();
-        mounted.press_label(&mut core, &clock, CL_SELECT_THREAD)?;
+        mounted.press_label_paced(&mut core, &clock, CL_SELECT_THREAD)?;
         mounted.press_link_text(&mut core, &clock, "Workspace Relative")?;
     }
     read_editor_until(
@@ -2984,9 +2696,9 @@ fn verify_chat_links(now: u64, seed: u64) -> Result<()> {
         driver.0.lock().unwrap().thread_id = remote_proj_b_tid.clone();
         let _time = clock.enter();
         let _rt = runtime.enter();
-        mounted.press_label(&mut core, &clock, CL_SELECT_THREAD)?;
+        mounted.press_label_paced(&mut core, &clock, CL_SELECT_THREAD)?;
         let _ = release_stale.send(());
-        mounted.pump(&mut core, &clock);
+        mounted.pump_paced(&mut core, &clock);
     }
     ensure!(
         mounted.node("Close stale.log").is_none() && !mounted.has_text("stale.log"),
@@ -3017,7 +2729,7 @@ fn verify_chat_links(now: u64, seed: u64) -> Result<()> {
         driver.0.lock().unwrap().thread_id = local_general_tid.clone();
         let _time = clock.enter();
         let _rt = runtime.enter();
-        mounted.press_label(&mut core, &clock, CL_SELECT_THREAD)?;
+        mounted.press_label_paced(&mut core, &clock, CL_SELECT_THREAD)?;
     }
     let reads_before_local = driver.0.lock().unwrap().file_reads.len();
     let urls_before_local = driver.0.lock().unwrap().opened_urls.len();
@@ -3030,7 +2742,7 @@ fn verify_chat_links(now: u64, seed: u64) -> Result<()> {
             let _time = clock.enter();
             let _rt = runtime.enter();
             mounted.press_link_text(&mut core, &clock, bad_local_link)?;
-            mounted.press_label(&mut core, &clock, CL_READ_TOAST)?;
+            mounted.press_label_paced(&mut core, &clock, CL_READ_TOAST)?;
         }
         let d = driver.0.lock().unwrap();
         ensure!(
@@ -3102,11 +2814,11 @@ fn verify_chat_links(now: u64, seed: u64) -> Result<()> {
             }
         }));
     }
-    let mut mobile_mounted = ChatLinksMounted::default();
+    let mut mobile_mounted = SimMountedTree::default();
     {
         let _time = clock.enter();
         let _rt = runtime.enter();
-        mobile_mounted.pump(&mut mobile_core, &clock);
+        mobile_mounted.pump_paced(&mut mobile_core, &clock);
         mobile_mounted.press_link_text(&mut mobile_core, &clock, "Mobile Web")?;
         mobile_mounted.press_link_text(&mut mobile_core, &clock, "Mobile File")?;
         for blocked in [
@@ -3115,7 +2827,7 @@ fn verify_chat_links(now: u64, seed: u64) -> Result<()> {
             "data:text/html,hi",
         ] {
             mobile_driver.0.lock().unwrap().direct_url = blocked.into();
-            mobile_mounted.press_label(&mut mobile_core, &clock, CL_DIRECT_MOBILE_OPEN)?;
+            mobile_mounted.press_label_paced(&mut mobile_core, &clock, CL_DIRECT_MOBILE_OPEN)?;
         }
     }
     {

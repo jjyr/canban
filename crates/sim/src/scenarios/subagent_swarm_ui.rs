@@ -6,8 +6,8 @@
 //! Mobile pushed `MobileRoute::Swarm` + `MobileSheet::AgentRun` Large Sheet, auto-collapse/pin
 //! semantics, and Desktop/Mobile sidebar `active_orchestration` badge parity.
 
-use super::mobile_ui::Mounted;
 use crate::trace::{EventTrace, record_coverage_hit};
+use crate::ui_probe::{SimMountedTree, new_headless_core};
 use anyhow::{Context, Result, ensure};
 use canban_runtimes::{InteractiveControlCaps, RuntimeOrchestrationCaps};
 use canban_types::{
@@ -1488,12 +1488,10 @@ fn mount_desktop_probe(
     thread_id: &str,
     mode: &str,
     log: RecordedRpcLog,
-) -> (Core<ApproxTextEngine>, Clock, Mounted) {
+) -> (Core<ApproxTextEngine>, Clock, SimMountedTree) {
     PROBE_LOG.with(|cell| *cell.borrow_mut() = Some(log));
-    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(NOW_MS));
+    let (mut core, clock) = new_headless_core(1360.0, 900.0, NOW_MS);
     let _enter = clock.enter();
-    let mut core = Core::new(ApproxTextEngine, size(px(1360.0), px(900.0)));
-    core.set_components(nsh_base::registry());
     let tid = thread_id.to_owned();
     let mode_owned = mode.to_owned();
     core.mount_root(&Root::new::<DesktopOrchProbe>(move || {
@@ -1502,7 +1500,7 @@ fn mount_desktop_probe(
             mode: mode_owned.clone().into(),
         }
     }));
-    let mut mounted = Mounted::default();
+    let mut mounted = SimMountedTree::default();
     mounted.pump(&mut core, &clock);
     (core, clock, mounted)
 }
@@ -1510,19 +1508,17 @@ fn mount_desktop_probe(
 fn mount_mobile_probe(
     push_chat_thread: &str,
     log: RecordedRpcLog,
-) -> (Core<ApproxTextEngine>, Clock, Mounted) {
+) -> (Core<ApproxTextEngine>, Clock, SimMountedTree) {
     PROBE_LOG.with(|cell| *cell.borrow_mut() = Some(log));
-    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(NOW_MS));
+    let (mut core, clock) = new_headless_core(390.0, 844.0, NOW_MS);
     let _enter = clock.enter();
-    let mut core = Core::new(ApproxTextEngine, size(px(390.0), px(844.0)));
-    core.set_components(nsh_base::registry());
     let tid = push_chat_thread.to_owned();
     core.mount_root(&Root::new::<MobileOrchProbe>(move || {
         MobileOrchProbeProps {
             push_chat_thread: tid.clone().into(),
         }
     }));
-    let mut mounted = Mounted::default();
+    let mut mounted = SimMountedTree::default();
     mounted.pump(&mut core, &clock);
     (core, clock, mounted)
 }
@@ -2192,10 +2188,10 @@ fn verify_hardening_and_concurrency(trace: &mut EventTrace) -> Result<()> {
     let mut core = Core::new(ApproxTextEngine, size(px(800.0), px(600.0)));
     core.set_components(nsh_base::registry());
     core.mount_root(&Root::new::<HardeningProbe>(|| HardeningProbeProps {}));
-    let mut mounted = Mounted::default();
+    let mut mounted = SimMountedTree::default();
     mounted.pump(&mut core, &clock);
 
-    let read_state = |m: &Mounted| -> String {
+    let read_state = |m: &SimMountedTree| -> String {
         m.all_texts()
             .into_iter()
             .find(|t| t.starts_with("STATE|"))
@@ -2267,7 +2263,7 @@ fn verify_hardening_and_concurrency(trace: &mut EventTrace) -> Result<()> {
         thread_id: SWARM_THREAD_ID.to_owned().into(),
         mode: "narrow_swarm".to_owned().into(),
     }));
-    let mut nmounted = Mounted::default();
+    let mut nmounted = SimMountedTree::default();
     nmounted.pump(&mut ncore, &clock);
     nmounted.press_text_exact(&mut ncore, &clock, "Inspect ↗")?;
     nmounted.press_text_exact(&mut ncore, &clock, "Roster")?;

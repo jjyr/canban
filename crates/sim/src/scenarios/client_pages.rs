@@ -4483,45 +4483,23 @@ fn verify_selection_remember_coalescing(
     seed: u64,
     base_snapshot: &Snapshot,
 ) -> Result<()> {
-    use nsh_core::{
-        ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId,
-        element::{JsHost, JsIn, JsOwned, JsValue, Local, PropError, Root, TsTypes},
-        geometry::size,
-        prelude::*,
-        time::Clock,
-    };
+    use crate::ui_probe::{SimMountedTree, SimPropHandle, new_headless_core};
+    use nsh_core::{ApproxTextEngine, Core, element::Root, prelude::*};
     use std::{
         collections::VecDeque,
         sync::{Arc, Mutex},
-        time::UNIX_EPOCH,
     };
     use tokio::sync::oneshot;
 
     type RememberReq = (&'static str, Value, oneshot::Sender<Result<Value>>);
     type RememberAction = Box<dyn FnOnce(canban_ui::presenter::Ui) + Send>;
 
-    #[derive(Clone, Default)]
-    struct RememberDriver {
-        next: Arc<Mutex<Option<RememberAction>>>,
-        requests: Arc<Mutex<VecDeque<RememberReq>>>,
+    #[derive(Default)]
+    struct RememberDriverState {
+        next: Option<RememberAction>,
+        requests: VecDeque<RememberReq>,
     }
-    impl PartialEq for RememberDriver {
-        fn eq(&self, other: &Self) -> bool {
-            Arc::ptr_eq(&self.next, &other.next)
-        }
-    }
-    impl Local for RememberDriver {}
-    impl JsValue for RememberDriver {
-        fn ts_type(_: &mut TsTypes) -> String {
-            "never".into()
-        }
-        fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
-            Err(PropError("Rust-only remember probe".into()))
-        }
-        fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
-            Err(PropError("Rust-only remember probe".into()))
-        }
-    }
+    type RememberDriver = SimPropHandle<RememberDriverState>;
 
     #[derive(Clone, PartialEq, Props)]
     struct RememberProbeProps {
@@ -4540,12 +4518,12 @@ fn verify_selection_remember_coalescing(
         let now_ms = props.now_ms.get_untracked();
         let driver = props.driver.get_untracked();
         let ui = canban_ui::presenter::Ui::with_clock(move || now_ms);
-        let requests = driver.requests.clone();
+        let req_driver = driver.clone();
         ui.set_rpc_dispatcher(
             canban_types::deterministic_id_gen(props.seed.get_untracked()),
             move |method, params, _project| {
                 let (tx, rx) = oneshot::channel();
-                requests.lock().unwrap().push_back((method, params, tx));
+                req_driver.lock().requests.push_back((method, params, tx));
                 async move { rx.await? }
             },
         );
@@ -4569,12 +4547,7 @@ fn verify_selection_remember_coalescing(
                     .absolute()
                     .label("__remember_act")
                     .on_press(move |_: &()| {
-                        let action = driver
-                            .next
-                            .lock()
-                            .unwrap()
-                            .take()
-                            .expect("queued remember action");
+                        let action = driver.lock().next.take().expect("queued remember action");
                         action(ui);
                     }),
             )
@@ -4595,11 +4568,9 @@ fn verify_selection_remember_coalescing(
     }
 
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+    let (mut core, clock) = new_headless_core(400., 300., now_ms);
     let _time = clock.enter();
     let _rt = runtime.enter();
-    let mut core = Core::new(ApproxTextEngine, size(px(400.), px(300.)));
-    core.set_components(nsh_base::registry());
     let driver = RememberDriver::default();
     let cap = driver.clone();
     let snap_val = serde_json::to_value(&snap)?;
@@ -4610,65 +4581,37 @@ fn verify_selection_remember_coalescing(
         driver: cap.clone().into(),
     }));
 
-    let mut act_node: Option<NodeId> = None;
-    let pump = |core: &mut Core<ApproxTextEngine>, act_slot: &mut Option<NodeId>| {
-        let mut quiet = 0;
-        for _ in 0..24 {
-            clock.advance_to(clock.now() + Duration::from_millis(16));
-            core.run_frame(clock.now());
-            core.run_component_tasks();
-            let Some(batch) = core.commit() else {
-                quiet += 1;
-                if quiet >= 3 && !core.wants_frame() {
-                    return;
-                }
-                continue;
-            };
-            quiet = 0;
-            for item in batch.items {
-                match item {
-                    MountItem::ViewProps { id, props }
-                        if props.accessibility.label.as_deref() == Some("__remember_act") =>
-                    {
-                        *act_slot = Some(id);
-                    }
-                    MountItem::AccessibilityLabel { id, label }
-                        if label.as_deref() == Some("__remember_act") =>
-                    {
-                        *act_slot = Some(id);
-                    }
-                    _ => {}
-                }
-            }
-        }
-    };
-    pump(&mut core, &mut act_node);
-    let act_id = act_node.context("missing remember probe action node")?;
-    let run_act = |core: &mut Core<ApproxTextEngine>, f: RememberAction| -> Result<()> {
-        driver.next.lock().unwrap().replace(f);
-        ensure!(
-            core.component_event(act_id, EventKind::Press, &EventPayload::None),
-            "remember probe action press failed"
-        );
-        let mut ignored = None;
-        pump(core, &mut ignored);
-        Ok(())
+    let mut mounted = SimMountedTree::default();
+    mounted.pump(&mut core, &clock);
+    let run_act = |core: &mut Core<ApproxTextEngine>,
+                   mounted: &mut SimMountedTree,
+                   f: RememberAction|
+     -> Result<()> {
+        driver.lock().next.replace(f);
+        mounted.press(core, &clock, "__remember_act")
     };
 
     // 1. While snapshot_ready == false, switching projects must not dispatch any write.
-    run_act(&mut core, Box::new(|ui| ui.project.set("rem-b".into())))?;
+    run_act(
+        &mut core,
+        &mut mounted,
+        Box::new(|ui| ui.project.set("rem-b".into())),
+    )?;
     ensure!(
-        driver.requests.lock().unwrap().is_empty(),
+        driver.lock().requests.is_empty(),
         "selection::remember must wait until snapshot_ready is true"
     );
 
     // 2. Enabling snapshot_ready triggers saving rem-b, and rapid switches while in-flight
     //    coalesce intermediate rem-c so only the latest rem-d is persisted next.
-    run_act(&mut core, Box::new(|ui| ui.snapshot_ready.set(true)))?;
+    run_act(
+        &mut core,
+        &mut mounted,
+        Box::new(|ui| ui.snapshot_ready.set(true)),
+    )?;
     let first_req = driver
-        .requests
         .lock()
-        .unwrap()
+        .requests
         .pop_front()
         .context("expected utilities.configure for rem-b once snapshot_ready=true")?;
     ensure!(
@@ -4677,19 +4620,26 @@ fn verify_selection_remember_coalescing(
         first_req.0,
         first_req.1
     );
-    run_act(&mut core, Box::new(|ui| ui.project.set("rem-c".into())))?;
-    run_act(&mut core, Box::new(|ui| ui.project.set("rem-d".into())))?;
+    run_act(
+        &mut core,
+        &mut mounted,
+        Box::new(|ui| ui.project.set("rem-c".into())),
+    )?;
+    run_act(
+        &mut core,
+        &mut mounted,
+        Box::new(|ui| ui.project.set("rem-d".into())),
+    )?;
     ensure!(
-        driver.requests.lock().unwrap().is_empty(),
+        driver.lock().requests.is_empty(),
         "selection::remember must keep at most one utilities.configure write in flight"
     );
     let _ = first_req.2.send(Ok(json!({})));
-    pump(&mut core, &mut None);
+    mounted.pump(&mut core, &clock);
 
     let coalesced_req = driver
-        .requests
         .lock()
-        .unwrap()
+        .requests
         .pop_front()
         .context("expected coalesced utilities.configure for rem-d")?;
     ensure!(
@@ -4703,11 +4653,12 @@ fn verify_selection_remember_coalescing(
     let _ = coalesced_req
         .2
         .send(Err(anyhow::anyhow!("Network request failed: timeout")));
-    pump(&mut core, &mut None);
+    mounted.pump(&mut core, &clock);
     let err_after_transient = Arc::new(Mutex::new(String::new()));
     let err_slot = err_after_transient.clone();
     run_act(
         &mut core,
+        &mut mounted,
         Box::new(move |ui| {
             *err_slot.lock().unwrap() = ui.operation_error.get_untracked();
         }),
@@ -4716,11 +4667,14 @@ fn verify_selection_remember_coalescing(
         err_after_transient.lock().unwrap().is_empty(),
         "transient utilities.configure failure must not pop operation_error"
     );
-    run_act(&mut core, Box::new(|ui| ui.bump_reconnect_epoch()))?;
+    run_act(
+        &mut core,
+        &mut mounted,
+        Box::new(|ui| ui.bump_reconnect_epoch()),
+    )?;
     let retried_req = driver
-        .requests
         .lock()
-        .unwrap()
+        .requests
         .pop_front()
         .context("expected selection::remember retry after reconnect_epoch bump")?;
     ensure!(
@@ -4730,26 +4684,30 @@ fn verify_selection_remember_coalescing(
         retried_req.1
     );
     let _ = retried_req.2.send(Ok(json!({})));
-    pump(&mut core, &mut None);
+    mounted.pump(&mut core, &clock);
     ensure!(
-        driver.requests.lock().unwrap().is_empty(),
+        driver.lock().requests.is_empty(),
         "expected remember queue idle after successful retry"
     );
 
     // 4. Permanent error surfaces operation_error with operation_error_transient == false.
-    run_act(&mut core, Box::new(|ui| ui.project.set("rem-a".into())))?;
+    run_act(
+        &mut core,
+        &mut mounted,
+        Box::new(|ui| ui.project.set("rem-a".into())),
+    )?;
     let perm_req = driver
-        .requests
         .lock()
-        .unwrap()
+        .requests
         .pop_front()
         .context("expected utilities.configure for rem-a")?;
     let _ = perm_req.2.send(Err(anyhow::anyhow!("HTTP 403 Forbidden")));
-    pump(&mut core, &mut None);
+    mounted.pump(&mut core, &clock);
     let perm_state = Arc::new(Mutex::new((String::new(), true)));
     let perm_slot = perm_state.clone();
     run_act(
         &mut core,
+        &mut mounted,
         Box::new(move |ui| {
             *perm_slot.lock().unwrap() = (
                 ui.operation_error.get_untracked(),
@@ -4766,45 +4724,23 @@ fn verify_selection_remember_coalescing(
 }
 
 fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -> Result<()> {
-    use nsh_core::{
-        ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId,
-        element::{JsHost, JsIn, JsOwned, JsValue, Local, PropError, Root, TsTypes},
-        geometry::size,
-        prelude::*,
-        time::Clock,
-    };
+    use crate::ui_probe::{SimMountedTree, SimPropHandle, new_headless_core, sim_host_summary};
+    use nsh_core::{ApproxTextEngine, Core, element::Root, prelude::*};
     use std::{
         collections::VecDeque,
         sync::{Arc, Mutex},
-        time::UNIX_EPOCH,
     };
     use tokio::sync::oneshot;
 
     type UsageReq = (&'static str, Value, oneshot::Sender<Result<Value>>);
     type UsageAction = Box<dyn FnOnce(canban_ui::presenter::Ui) + Send>;
 
-    #[derive(Clone, Default)]
-    struct UsageDriver {
-        next: Arc<Mutex<Option<UsageAction>>>,
-        requests: Arc<Mutex<VecDeque<UsageReq>>>,
+    #[derive(Default)]
+    struct UsageDriverState {
+        next: Option<UsageAction>,
+        requests: VecDeque<UsageReq>,
     }
-    impl PartialEq for UsageDriver {
-        fn eq(&self, other: &Self) -> bool {
-            Arc::ptr_eq(&self.next, &other.next)
-        }
-    }
-    impl Local for UsageDriver {}
-    impl JsValue for UsageDriver {
-        fn ts_type(_: &mut TsTypes) -> String {
-            "never".into()
-        }
-        fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
-            Err(PropError("Rust-only usage probe".into()))
-        }
-        fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
-            Err(PropError("Rust-only usage probe".into()))
-        }
-    }
+    type UsageDriver = SimPropHandle<UsageDriverState>;
 
     #[derive(Clone, PartialEq, Props)]
     struct UsageProbeProps {
@@ -4824,12 +4760,12 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
         let now_ms = props.now_ms.get_untracked();
         let driver = props.driver.get_untracked();
         let ui = canban_ui::presenter::Ui::with_clock(move || now_ms);
-        let requests = driver.requests.clone();
+        let req_driver = driver.clone();
         ui.set_rpc_dispatcher(
             canban_types::deterministic_id_gen(props.seed.get_untracked()),
             move |method, params, _project| {
                 let (tx, rx) = oneshot::channel();
-                requests.lock().unwrap().push_back((method, params, tx));
+                req_driver.lock().requests.push_back((method, params, tx));
                 async move { rx.await? }
             },
         );
@@ -4848,12 +4784,7 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
                     .absolute()
                     .label("__usage_act")
                     .on_press(move |_: &()| {
-                        let action = driver
-                            .next
-                            .lock()
-                            .unwrap()
-                            .take()
-                            .expect("queued usage action");
+                        let action = driver.lock().next.take().expect("queued usage action");
                         action(ui);
                     }),
             )
@@ -4886,37 +4817,27 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
     snap.host_summaries.insert(
         "remote-a".into(),
         canban_types::HostSummary {
-            id: "remote-a".into(),
-            name: "Remote A".into(),
-            is_local: false,
             transport_label: "tcp".into(),
             endpoint_label: "remote-a".into(),
-            ssh_target: None,
-            server_id: Some("srv-remote-a".into()),
-            server_pubkey_fingerprint: None,
-            connection: HostConnectionState::Connected {
-                rtt_ms: 12,
-                api_version: 1,
-                version: "0.1.0".into(),
-                platform: "linux".into(),
-            },
-            active_agents: 0,
-            max_agents: 4,
-            project_count: 1,
-            reconnect_count: 0,
-            last_synced_at: Some(now_ms),
-            pending_mutations: 0,
-            sync_conflicts: 0,
-            next_retry_at: None,
+            ..sim_host_summary(
+                "remote-a",
+                "Remote A",
+                false,
+                HostConnectionState::Connected {
+                    rtt_ms: 12,
+                    api_version: 1,
+                    version: "0.1.0".into(),
+                    platform: "linux".into(),
+                },
+                now_ms,
+            )
         },
     );
 
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+    let (mut core, clock) = new_headless_core(400., 300., now_ms);
     let _time = clock.enter();
     let _rt = runtime.enter();
-    let mut core = Core::new(ApproxTextEngine, size(px(400.), px(300.)));
-    core.set_components(nsh_base::registry());
     let driver = UsageDriver::default();
     let cap = driver.clone();
     let snap_val = serde_json::to_value(&snap)?;
@@ -4927,63 +4848,37 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
         driver: cap.clone().into(),
     }));
 
-    let mut act_node: Option<NodeId> = None;
-    let seen_labels: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
-    let seen_labels_pump = seen_labels.clone();
-    let pump = |core: &mut Core<ApproxTextEngine>, act_slot: &mut Option<NodeId>| {
-        let mut quiet = 0;
-        for _ in 0..24 {
-            clock.advance_to(clock.now() + Duration::from_millis(16));
-            core.run_frame(clock.now());
-            core.run_component_tasks();
-            let Some(batch) = core.commit() else {
-                quiet += 1;
-                if quiet >= 3 && !core.wants_frame() {
-                    return;
-                }
-                continue;
-            };
-            quiet = 0;
-            for item in batch.items {
-                match item {
-                    MountItem::ViewProps { id, props } => {
-                        if let Some(lbl) = props.accessibility.label.as_deref() {
-                            seen_labels_pump.lock().unwrap().insert(lbl.to_owned());
-                            if lbl == "__usage_act" {
-                                *act_slot = Some(id);
-                            }
-                        }
-                    }
-                    MountItem::AccessibilityLabel { id, label } => {
-                        if let Some(lbl) = label.as_deref() {
-                            seen_labels_pump.lock().unwrap().insert(lbl.to_owned());
-                            if lbl == "__usage_act" {
-                                *act_slot = Some(id);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+    let mut mounted = SimMountedTree::default();
+    let mut seen_labels: BTreeSet<String> = BTreeSet::new();
+    let record_labels = |mounted: &SimMountedTree, seen: &mut BTreeSet<String>| {
+        for n in mounted.nodes.values() {
+            if let Some(lbl) = n.label.as_deref() {
+                seen.insert(lbl.to_owned());
             }
         }
     };
-    pump(&mut core, &mut act_node);
-    let act_id = act_node.context("missing usage probe action node")?;
-    let run_act = |core: &mut Core<ApproxTextEngine>, action: UsageAction| -> Result<()> {
-        driver.next.lock().unwrap().replace(action);
-        ensure!(
-            core.component_event(act_id, EventKind::Press, &EventPayload::None),
-            "usage probe action press failed"
-        );
-        let mut ignored = None;
-        pump(core, &mut ignored);
+    mounted.pump(&mut core, &clock);
+    record_labels(&mounted, &mut seen_labels);
+    let run_act = |core: &mut Core<ApproxTextEngine>,
+                   mounted: &mut SimMountedTree,
+                   seen: &mut BTreeSet<String>,
+                   action: UsageAction|
+     -> Result<()> {
+        driver.lock().next.replace(action);
+        mounted.press(core, &clock, "__usage_act")?;
+        record_labels(mounted, seen);
         Ok(())
     };
-    let read_usage = |core: &mut Core<ApproxTextEngine>| -> Result<Value> {
+    let read_usage = |core: &mut Core<ApproxTextEngine>,
+                      mounted: &mut SimMountedTree,
+                      seen: &mut BTreeSet<String>|
+     -> Result<Value> {
         let out = Arc::new(Mutex::new(Value::Null));
         let slot = out.clone();
         run_act(
             core,
+            mounted,
+            seen,
             Box::new(move |ui| {
                 *slot.lock().unwrap() = ui.usage.get_untracked();
             }),
@@ -4994,9 +4889,8 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
 
     // 1. Cold boot with empty project must request `usage.status` for "local".
     let local_req = driver
-        .requests
         .lock()
-        .unwrap()
+        .requests
         .pop_front()
         .context("expected initial usage.status for local on mount")?;
     ensure!(
@@ -5010,11 +4904,13 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
     let remote_a_for_switch = remote_a_id.clone();
     run_act(
         &mut core,
+        &mut mounted,
+        &mut seen_labels,
         Box::new(move |ui| {
             ui.project.set(remote_a_for_switch);
         }),
     )?;
-    let remote_a_req = driver.requests.lock().unwrap().pop_front().context(
+    let remote_a_req = driver.lock().requests.pop_front().context(
         "switching to remote-a project must reactively request usage.status for remote-a",
     )?;
     ensure!(
@@ -5053,6 +4949,8 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
     let pushed_for_remote = pushed_state.clone();
     run_act(
         &mut core,
+        &mut mounted,
+        &mut seen_labels,
         Box::new(move |ui| {
             canban_ui::handle_backend_events(
                 ui,
@@ -5086,8 +4984,9 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
         "updated_at": null,
         "error": null
     })));
-    pump(&mut core, &mut None);
-    let after_race = read_usage(&mut core)?;
+    mounted.pump(&mut core, &clock);
+    record_labels(&mounted, &mut seen_labels);
+    let after_race = read_usage(&mut core, &mut mounted, &mut seen_labels)?;
     let providers: Vec<&str> = after_race["readings"]
         .as_array()
         .into_iter()
@@ -5102,6 +5001,8 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
     // 4. Stale older push is rejected; newer signed-out empty push clears readings.
     run_act(
         &mut core,
+        &mut mounted,
+        &mut seen_labels,
         Box::new(|ui| {
             canban_ui::handle_backend_events(
                 ui,
@@ -5117,7 +5018,7 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
             );
         }),
     )?;
-    let after_stale = read_usage(&mut core)?;
+    let after_stale = read_usage(&mut core, &mut mounted, &mut seen_labels)?;
     ensure!(
         after_stale["readings"]
             .as_array()
@@ -5126,6 +5027,8 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
     );
     run_act(
         &mut core,
+        &mut mounted,
+        &mut seen_labels,
         Box::new(|ui| {
             canban_ui::handle_backend_events(
                 ui,
@@ -5141,7 +5044,7 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
             );
         }),
     )?;
-    let after_logout = read_usage(&mut core)?;
+    let after_logout = read_usage(&mut core, &mut mounted, &mut seen_labels)?;
     ensure!(
         after_logout["readings"]
             .as_array()
@@ -5152,6 +5055,8 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
     // 5. `resync` event refreshes usage ONLY when it matches the active usage host.
     run_act(
         &mut core,
+        &mut mounted,
+        &mut seen_labels,
         Box::new(|ui| {
             canban_ui::handle_backend_events(
                 ui,
@@ -5166,11 +5071,13 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
         }),
     )?;
     ensure!(
-        driver.requests.lock().unwrap().is_empty(),
+        driver.lock().requests.is_empty(),
         "resync for inactive host remote-b must not trigger usage.status"
     );
     run_act(
         &mut core,
+        &mut mounted,
+        &mut seen_labels,
         Box::new(|ui| {
             canban_ui::handle_backend_events(
                 ui,
@@ -5185,9 +5092,8 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
         }),
     )?;
     let resync_req = driver
-        .requests
         .lock()
-        .unwrap()
+        .requests
         .pop_front()
         .context("resync for active host remote-a must trigger usage.status")?;
     ensure!(
@@ -5202,8 +5108,9 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
         "updated_at": 4000,
         "error": null
     })));
-    pump(&mut core, &mut None);
-    let after_resync = read_usage(&mut core)?;
+    mounted.pump(&mut core, &clock);
+    record_labels(&mounted, &mut seen_labels);
+    let after_resync = read_usage(&mut core, &mut mounted, &mut seen_labels)?;
     let resync_providers: Vec<&str> = after_resync["readings"]
         .as_array()
         .into_iter()
@@ -5214,18 +5121,17 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
         resync_providers == vec!["codex", "agy"],
         "resync recovery must restore codex and agy readings: {after_resync:?}"
     );
-    {
-        let labels = seen_labels.lock().unwrap();
-        ensure!(
-            labels.contains("Refresh Codex subscription usage")
-                && labels.contains("Refresh Antigravity subscription usage"),
-            "utilities::bar must render both Codex and Antigravity usage chips once populated; seen={labels:?}"
-        );
-    }
+    ensure!(
+        seen_labels.contains("Refresh Codex subscription usage")
+            && seen_labels.contains("Refresh Antigravity subscription usage"),
+        "utilities::bar must render both Codex and Antigravity usage chips once populated; seen={seen_labels:?}"
+    );
 
     // 5b. Unrelated snapshot update on the same host must NOT over-invalidate `target` or emit new RPCs.
     run_act(
         &mut core,
+        &mut mounted,
+        &mut seen_labels,
         Box::new(|ui| {
             ui.snapshot.update(|s| {
                 if let Some(proj) = s.projects.first_mut() {
@@ -5235,7 +5141,7 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
         }),
     )?;
     ensure!(
-        driver.requests.lock().unwrap().is_empty(),
+        driver.lock().requests.is_empty(),
         "unrelated snapshot mutation on the same host must not trigger redundant usage.status RPC"
     );
 
@@ -5248,18 +5154,21 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
     //     - Resolving the earlier hung poll afterwards with empty readings is ignored via epoch.
     run_act(
         &mut core,
+        &mut mounted,
+        &mut seen_labels,
         Box::new(|ui| {
             canban_ui::utilities::usage(ui, "remote-a".into(), false);
         }),
     )?;
     let hung_poll = driver
-        .requests
         .lock()
-        .unwrap()
+        .requests
         .pop_front()
         .context("expected in-flight poll usage.status for remote-a")?;
     run_act(
         &mut core,
+        &mut mounted,
+        &mut seen_labels,
         Box::new(|ui| {
             canban_ui::handle_backend_events(
                 ui,
@@ -5273,7 +5182,7 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
             );
         }),
     )?;
-    let superseding_resync = driver.requests.lock().unwrap().pop_front().context(
+    let superseding_resync = driver.lock().requests.pop_front().context(
         "resync must supersede an in-flight hung usage_loading poll for the active host",
     )?;
     ensure!(
@@ -5294,12 +5203,15 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
         "updated_at": 9999,
         "error": null
     })));
-    pump(&mut core, &mut None);
+    mounted.pump(&mut core, &clock);
+    record_labels(&mounted, &mut seen_labels);
     let (after_busy_rpc, loading_after_busy_rpc) = {
         let out = Arc::new(Mutex::new((Value::Null, true)));
         let slot = out.clone();
         run_act(
             &mut core,
+            &mut mounted,
+            &mut seen_labels,
             Box::new(move |ui| {
                 *slot.lock().unwrap() =
                     (ui.usage.get_untracked(), ui.usage_loading.get_untracked());
@@ -5322,14 +5234,15 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
     //     is accepted instead of pinning stale readings forever.
     run_act(
         &mut core,
+        &mut mounted,
+        &mut seen_labels,
         Box::new(|ui| {
             canban_ui::utilities::usage(ui, "remote-a".into(), true);
         }),
     )?;
     let manual_req = driver
-        .requests
         .lock()
-        .unwrap()
+        .requests
         .pop_front()
         .context("expected manual usage.refresh for remote-a")?;
     ensure!(
@@ -5352,8 +5265,9 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
         "updated_at": 3500,
         "error": null
     })));
-    pump(&mut core, &mut None);
-    let after_clock_step = read_usage(&mut core)?;
+    mounted.pump(&mut core, &clock);
+    record_labels(&mounted, &mut seen_labels);
+    let after_clock_step = read_usage(&mut core, &mut mounted, &mut seen_labels)?;
     ensure!(
         after_clock_step["updated_at"] == 3500
             && after_clock_step["readings"][0]["windows"][0]["remaining"] == 90.0,
@@ -5364,11 +5278,13 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
     //     readings, reset `usage_loading`, and bump `usage_epoch`.
     run_act(
         &mut core,
+        &mut mounted,
+        &mut seen_labels,
         Box::new(|ui| {
             canban_ui::utilities::usage(ui, String::new(), false);
         }),
     )?;
-    let after_empty_host = read_usage(&mut core)?;
+    let after_empty_host = read_usage(&mut core, &mut mounted, &mut seen_labels)?;
     ensure!(
         after_empty_host["readings"]
             .as_array()
@@ -5382,15 +5298,16 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
     let remote_b_for_switch = remote_b_id.clone();
     run_act(
         &mut core,
+        &mut mounted,
+        &mut seen_labels,
         Box::new(move |ui| {
             ui.project.set(remote_b_for_switch);
         }),
     )?;
     // Before snapshot knows about `remote-b`, `project_host` falls back to `"local"`.
     let fallback_req = driver
-        .requests
         .lock()
-        .unwrap()
+        .requests
         .pop_front()
         .context("expected fallback local usage.status before remote-b snapshot arrives")?;
     ensure!(
@@ -5409,6 +5326,8 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
     let template_for_b = template.clone();
     run_act(
         &mut core,
+        &mut mounted,
+        &mut seen_labels,
         Box::new(move |ui| {
             ui.snapshot.update(|s| {
                 let mut proj = template_for_b;
@@ -5419,34 +5338,26 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
                 s.host_summaries.insert(
                     "remote-b".into(),
                     canban_types::HostSummary {
-                        id: "remote-b".into(),
-                        name: "Remote B".into(),
-                        is_local: false,
                         transport_label: "tcp".into(),
                         endpoint_label: "remote-b".into(),
-                        ssh_target: None,
-                        server_id: Some("srv-remote-b".into()),
-                        server_pubkey_fingerprint: None,
-                        connection: HostConnectionState::Connected {
-                            rtt_ms: 15,
-                            api_version: 1,
-                            version: "0.1.0".into(),
-                            platform: "linux".into(),
-                        },
-                        active_agents: 0,
-                        max_agents: 4,
-                        project_count: 1,
-                        reconnect_count: 0,
-                        last_synced_at: Some(now_ms),
-                        pending_mutations: 0,
-                        sync_conflicts: 0,
-                        next_retry_at: None,
+                        ..sim_host_summary(
+                            "remote-b",
+                            "Remote B",
+                            false,
+                            HostConnectionState::Connected {
+                                rtt_ms: 15,
+                                api_version: 1,
+                                version: "0.1.0".into(),
+                                platform: "linux".into(),
+                            },
+                            now_ms,
+                        )
                     },
                 );
             });
         }),
     )?;
-    let remote_b_req = driver.requests.lock().unwrap().pop_front().context(
+    let remote_b_req = driver.lock().requests.pop_front().context(
         "snapshot arrival for remote-b must reactively trigger usage.status for remote-b",
     )?;
     ensure!(
@@ -5461,6 +5372,6 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
         "updated_at": 4200,
         "error": null
     })));
-    pump(&mut core, &mut None);
+    mounted.pump(&mut core, &clock);
     Ok(())
 }

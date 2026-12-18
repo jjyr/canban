@@ -14,13 +14,13 @@
 //! iteration order hazards, and zero `OnceLock` global backend usage.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, UNIX_EPOCH},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -38,12 +38,7 @@ use canban_ui::{
 };
 use canban_web::SESSION_COOKIE_NAME;
 use nsh_core::{
-    ApproxTextEngine, Core, EventKind, EventMask, EventPayload, InputConfig, MountItem, NodeId,
-    ViewKind,
-    element::{JsEvent, JsHost, JsIn, JsOwned, JsValue, Local, PropError, Root, TsTypes},
-    geometry::size,
-    prelude::*,
-    time::Clock,
+    ApproxTextEngine, Core, EventKind, EventPayload, NodeId, element::Root, prelude::*, time::Clock,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -52,6 +47,7 @@ use tokio::{
 };
 
 use crate::{
+    ui_probe::{SimMountedTree, SimPropHandle, new_headless_core},
     wire_telemetry::{WireChannel, WireDedupAudit},
     world::{SIM_WEB_PORT, SimHttpRequest, SimWorld, WEB_CLIENT_HOST, WebHttpWireCall, WebWireLog},
 };
@@ -876,226 +872,20 @@ impl UiBackend for SimWebUiBackend {
     }
 }
 
-#[derive(Default)]
-pub struct WebMountedTree {
-    keymap: Arc<nsh_core::keymap::Keymap>,
-    kinds: BTreeMap<NodeId, ViewKind>,
-    labels: BTreeMap<NodeId, String>,
-    disabled: BTreeMap<NodeId, bool>,
-    texts: BTreeMap<NodeId, String>,
-    events: BTreeMap<NodeId, EventMask>,
-    input_configs: BTreeMap<NodeId, InputConfig>,
-    pub input_values: BTreeMap<NodeId, String>,
-    attached: Vec<NodeId>,
-    parents: BTreeMap<NodeId, NodeId>,
-    transparent: BTreeMap<NodeId, bool>,
-}
-
-impl WebMountedTree {
-    fn pump(&mut self, core: &mut Core<ApproxTextEngine>, clock: &Clock) -> Result<()> {
-        let mut quiet = 0;
-        let mut events = Vec::new();
-        for _ in 0..160 {
-            clock.advance_to(clock.now() + Duration::from_millis(16));
-            core.run_frame(clock.now());
-            core.take_events(&mut events);
-            for event in events.drain(..) {
-                match event {
-                    JsEvent::Event(id, kind, payload) => {
-                        core.component_event(id, kind, &payload);
-                    }
-                    JsEvent::LayoutListener {
-                        host,
-                        id,
-                        listener,
-                        frame,
-                    } => {
-                        core.component_layout(host, id, &listener, frame);
-                    }
-                    _ => {}
-                }
-            }
-            core.run_component_tasks();
-            let Some(batch) = core.commit() else {
-                quiet += 1;
-                if quiet == 3 {
-                    return Ok(());
-                }
-                continue;
-            };
-            quiet = 0;
-            for item in batch.items {
-                match item {
-                    MountItem::Keymap(keys) => self.keymap = keys,
-                    MountItem::TreeOrder(order) => self.attached = order,
-                    MountItem::Create { id, kind } => {
-                        self.kinds.insert(id, kind);
-                    }
-                    MountItem::Delete { id } => {
-                        self.kinds.remove(&id);
-                        self.parents.remove(&id);
-                        self.transparent.remove(&id);
-                        self.labels.remove(&id);
-                        self.disabled.remove(&id);
-                        self.texts.remove(&id);
-                        self.events.remove(&id);
-                        self.input_configs.remove(&id);
-                        self.input_values.remove(&id);
-                    }
-                    MountItem::Remove { id } => {
-                        self.parents.remove(&id);
-                    }
-                    MountItem::Insert { parent, child, .. } => {
-                        self.parents.insert(child, parent);
-                    }
-                    MountItem::Text { id, text, .. } => {
-                        self.texts.insert(id, text.text.clone());
-                    }
-                    MountItem::Events { id, events } => {
-                        self.events.insert(id, events);
-                    }
-                    MountItem::Input { id, config } => {
-                        self.input_configs.insert(id, *config);
-                    }
-                    MountItem::InputValue { id, text, .. } => {
-                        self.input_values.insert(id, text);
-                    }
-                    MountItem::ViewProps { id, props } => {
-                        self.disabled.insert(id, props.accessibility.state.disabled);
-                        self.labels.remove(&id);
-                        if let Some(label) = &props.accessibility.label {
-                            self.labels.insert(id, label.to_string());
-                        }
-                    }
-                    MountItem::AccessibilityLabel { id, label } => {
-                        self.labels.remove(&id);
-                        if let Some(label) = label {
-                            self.labels.insert(id, label.to_string());
-                        }
-                    }
-                    MountItem::ViewStyle { id, style } => {
-                        self.transparent
-                            .insert(id, style.opacity == 0. || style.hidden);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn visible(&self, mut id: NodeId) -> bool {
-        loop {
-            if self.transparent.get(&id) == Some(&true) {
-                return false;
-            }
-            let Some(parent) = self.parents.get(&id) else {
-                return true;
-            };
-            id = *parent;
-        }
-    }
-
-    pub fn node(&self, label: &str) -> Option<NodeId> {
-        self.attached
-            .iter()
-            .copied()
-            .find(|id| self.visible(*id) && self.labels.get(id).is_some_and(|l| l == label))
-    }
-
-    pub fn is_disabled(&self, mut id: NodeId) -> bool {
-        loop {
-            if self.disabled.get(&id) == Some(&true) {
-                return true;
-            }
-            let Some(parent) = self.parents.get(&id) else {
-                return false;
-            };
-            id = *parent;
-        }
-    }
-
-    /// Finds a visible pressable button matching either accessibility label or inner text `label`.
-    pub fn find_button(&self, label: &str) -> Option<NodeId> {
-        if let Some(id) = self.node(label)
-            && self
-                .events
-                .get(&id)
-                .is_some_and(|m| m.contains(EventKind::Press))
-        {
-            return Some(id);
-        }
-        for &id in &self.attached {
-            if !self.visible(id) {
-                continue;
-            }
-            if self.texts.get(&id).is_some_and(|t| t.trim() == label) {
-                let mut cur = id;
-                loop {
-                    if self
-                        .events
-                        .get(&cur)
-                        .is_some_and(|m| m.contains(EventKind::Press))
-                    {
-                        return Some(cur);
-                    }
-                    let Some(&p) = self.parents.get(&cur) else {
-                        break;
-                    };
-                    cur = p;
-                }
-            }
-        }
-        None
-    }
-
-    pub fn text(&self, needle: &str) -> bool {
-        self.attached
-            .iter()
-            .any(|id| self.visible(*id) && self.texts.get(id).is_some_and(|t| t.contains(needle)))
-    }
-
-    pub fn input_by_placeholder(&self, needle: &str) -> Option<NodeId> {
-        self.attached.iter().copied().find(|id| {
-            self.visible(*id)
-                && self
-                    .input_configs
-                    .get(id)
-                    .is_some_and(|cfg| cfg.placeholder.contains(needle))
-        })
-    }
-}
+pub type WebMountedTree = SimMountedTree;
 
 type WebMobileAction = Box<dyn FnOnce(Ui, MobileState) + Send>;
 
-#[derive(Clone, Default)]
-struct WebUiDriver {
+#[derive(Default)]
+struct WebUiDriverState {
     backend: Option<Arc<SimWebUiBackend>>,
-    next: Arc<Mutex<Option<WebMobileAction>>>,
-    requests: Arc<Mutex<VecDeque<WebRpcRequest>>>,
-    backend_rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<BackendEvent>>>>,
+    next: Option<WebMobileAction>,
+    requests: VecDeque<WebRpcRequest>,
+    backend_rx: Option<mpsc::UnboundedReceiver<BackendEvent>>,
     world_now_ms: Arc<AtomicU64>,
 }
 
-impl PartialEq for WebUiDriver {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.next, &other.next)
-    }
-}
-
-impl Local for WebUiDriver {}
-
-impl JsValue for WebUiDriver {
-    fn ts_type(_: &mut TsTypes) -> String {
-        "never".into()
-    }
-    fn from_js(_: JsIn<'_>) -> std::result::Result<Self, PropError> {
-        Err(PropError("Rust-only WebUI DST driver".into()))
-    }
-    fn to_js<'a>(&self, _: &'a dyn JsHost) -> std::result::Result<JsOwned<'a>, PropError> {
-        Err(PropError("Rust-only WebUI DST driver".into()))
-    }
-}
+type WebUiDriver = SimPropHandle<WebUiDriverState>;
 
 #[derive(Clone, PartialEq, Props)]
 struct WebUiSimAppProps {
@@ -1113,21 +903,26 @@ fn WebUiSimApp(props: WebUiSimAppProps) -> impl IntoElement {
     canban_ui_kit::tokens::install_theme();
     let now_ms = props.now_ms.get_untracked();
     let driver = props.driver.get_untracked();
-    let world_now_ms = driver.world_now_ms.clone();
+    let (world_now_ms, backend) = {
+        let state = driver.lock();
+        (
+            state.world_now_ms.clone(),
+            state
+                .backend
+                .clone()
+                .expect("WebUiDriver backend initialized"),
+        )
+    };
     let ui = Ui::with_clock(move || world_now_ms.load(Ordering::SeqCst));
     let state = MobileState::new();
-    let backend = driver
-        .backend
-        .clone()
-        .expect("WebUiDriver backend initialized");
     let backend_arc: Arc<dyn UiBackend> = backend.clone();
     ui.set_backend(backend_arc);
-    let requests = driver.requests.clone();
+    let req_driver = driver.clone();
     ui.set_rpc_dispatcher(
         canban_types::deterministic_id_gen(props.seed.get_untracked()),
         move |method, params, _project| {
             let (response, mut receive) = mpsc::unbounded_channel();
-            requests.lock().unwrap().push_back(WebRpcRequest {
+            req_driver.lock().requests.push_back(WebRpcRequest {
                 method,
                 params,
                 response,
@@ -1141,7 +936,7 @@ fn WebUiSimApp(props: WebUiSimAppProps) -> impl IntoElement {
         },
     );
     if let Some(rx) = ui.subscribe_backend() {
-        *driver.backend_rx.lock().unwrap() = Some(rx);
+        driver.lock().backend_rx = Some(rx);
     }
 
     let initial: Snapshot =
@@ -1182,12 +977,7 @@ fn WebUiSimApp(props: WebUiSimAppProps) -> impl IntoElement {
                 .h(px(0.))
                 .label(WEBUI_ACT_CONTROL)
                 .on_press(move |_: &()| {
-                    let action = driver
-                        .next
-                        .lock()
-                        .unwrap()
-                        .take()
-                        .expect("queued WebUI action");
+                    let action = driver.lock().next.take().expect("queued WebUI action");
                     action(ui, state);
                 }),
         )
@@ -1333,20 +1123,18 @@ impl WebUiSimSession {
             target_host.clone(),
         ));
 
-        let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+        let (mut core, clock) = new_headless_core(393., 852., now_ms);
         let _time = clock.enter();
         let _rt = runtime.enter();
-        let mut core = Core::new(ApproxTextEngine, size(px(393.), px(852.)));
-        core.set_components(nsh_base::registry());
         core.set_tree_order_tracking(true);
 
-        let driver = WebUiDriver {
+        let driver = WebUiDriver::new(WebUiDriverState {
             backend: Some(backend),
-            next: Arc::new(Mutex::new(None)),
-            requests: Arc::new(Mutex::new(VecDeque::new())),
-            backend_rx: Arc::new(Mutex::new(None)),
+            next: None,
+            requests: VecDeque::new(),
+            backend_rx: None,
             world_now_ms,
-        };
+        });
         let capture = driver.clone();
         let initial_val = serde_json::to_value(initial_snap)?;
         core.mount_root(&Root::new::<WebUiSimApp>(move || WebUiSimAppProps {
@@ -1356,7 +1144,7 @@ impl WebUiSimSession {
             driver: capture.clone().into(),
         }));
         let mut mounted = WebMountedTree::default();
-        mounted.pump(&mut core, &clock)?;
+        mounted.pump_web(&mut core, &clock)?;
         drop(_rt);
 
         let mut session = Self {
@@ -1592,6 +1380,7 @@ impl WebUiSimSession {
     pub fn push_projected_snapshot_to_ui(&mut self, now_ms: u64) -> Result<()> {
         let backend = self
             .driver
+            .lock()
             .backend
             .clone()
             .context("WebUI backend missing")?;
@@ -1646,6 +1435,7 @@ impl WebUiSimSession {
         }
         let etag = self
             .driver
+            .lock()
             .backend
             .as_ref()
             .and_then(|b| b.last_state_hash());
@@ -1677,7 +1467,7 @@ impl WebUiSimSession {
         if val["unchanged"].as_bool() == Some(true) {
             self.http_app_state_unchanged.fetch_add(1, Ordering::SeqCst);
             if let Some(h) = val["state_hash"].as_str()
-                && let Some(backend) = self.driver.backend.as_ref()
+                && let Some(backend) = self.driver.lock().backend.clone()
             {
                 backend.set_state_hash(Some(h.to_owned()));
             }
@@ -1689,7 +1479,7 @@ impl WebUiSimSession {
             return Ok((true, result_bytes));
         }
         let snap: Snapshot = serde_json::from_value(val["snapshot"].clone())?;
-        if let Some(backend) = self.driver.backend.as_ref() {
+        if let Some(backend) = self.driver.lock().backend.clone() {
             backend.set_state_hash(
                 val["state_hash"]
                     .as_str()
@@ -1708,7 +1498,7 @@ impl WebUiSimSession {
     pub fn pump(&mut self) -> Result<()> {
         let _time = self.clock.enter();
         let _rt = self.runtime.enter();
-        self.mounted.pump(&mut self.core, &self.clock)
+        self.mounted.pump_web(&mut self.core, &self.clock)
     }
 
     fn event(&mut self, node: NodeId, kind: EventKind, payload: &EventPayload) -> Result<()> {
@@ -1718,7 +1508,7 @@ impl WebUiSimSession {
             self.core.component_event(node, kind, payload),
             "{kind:?} handler missing on {node:?}"
         );
-        self.mounted.pump(&mut self.core, &self.clock)
+        self.mounted.pump_web(&mut self.core, &self.clock)
     }
 
     pub fn press(&mut self, label: &str) -> Result<()> {
@@ -1754,7 +1544,7 @@ impl WebUiSimSession {
             .or_else(|| self.mounted.input_by_placeholder("Reply as @"))
             .context("missing mounted WebUI chat composer input")?;
         self.text_input_seq = self.text_input_seq.wrapping_add(1);
-        self.mounted.input_values.insert(input, text.to_owned());
+        self.mounted.set_input_value(input, text);
         self.event(
             input,
             EventKind::ChangeText,
@@ -1766,7 +1556,7 @@ impl WebUiSimSession {
     }
 
     pub fn act(&mut self, action: impl FnOnce(Ui, MobileState) + Send + 'static) -> Result<()> {
-        self.driver.next.lock().unwrap().replace(Box::new(action));
+        self.driver.lock().next.replace(Box::new(action));
         self.press(WEBUI_ACT_CONTROL)
     }
 
@@ -1787,7 +1577,10 @@ impl WebUiSimSession {
     }
 
     fn sync_clock_to(&self, target_ms: u64) {
-        self.driver.world_now_ms.store(target_ms, Ordering::SeqCst);
+        self.driver
+            .lock()
+            .world_now_ms
+            .store(target_ms, Ordering::SeqCst);
         let cur = self.clock.unix_ms() as u64;
         if target_ms > cur {
             self.clock
@@ -1796,7 +1589,7 @@ impl WebUiSimSession {
     }
 
     fn flush_ui_requests(&mut self, now_ms: u64) -> Result<bool> {
-        let queued: Vec<WebRpcRequest> = self.driver.requests.lock().unwrap().drain(..).collect();
+        let queued: Vec<WebRpcRequest> = self.driver.lock().requests.drain(..).collect();
         if queued.is_empty() {
             return Ok(false);
         }
@@ -1972,6 +1765,7 @@ impl WebUiSimSession {
         }
         let etag = self
             .driver
+            .lock()
             .backend
             .as_ref()
             .and_then(|b| b.last_state_hash());
@@ -2031,6 +1825,7 @@ impl WebUiSimSession {
         }
         let backend = self
             .driver
+            .lock()
             .backend
             .clone()
             .context("WebUI backend missing")?;
@@ -2067,8 +1862,8 @@ impl WebUiSimSession {
 
         let mut drained = Vec::new();
         {
-            let mut guard = self.driver.backend_rx.lock().unwrap();
-            if let Some(rx) = guard.as_mut() {
+            let mut guard = self.driver.lock();
+            if let Some(rx) = guard.backend_rx.as_mut() {
                 while let Ok(ev) = rx.try_recv() {
                     drained.push(ev);
                 }
@@ -2097,6 +1892,7 @@ impl WebUiSimSession {
     fn wait_refresh_settled(&mut self) -> Result<()> {
         let backend = self
             .driver
+            .lock()
             .backend
             .clone()
             .context("WebUI backend missing")?;
@@ -2406,7 +2202,7 @@ impl WebUiSimSession {
                     if val["unchanged"].as_bool() == Some(true) {
                         self.http_app_state_unchanged.fetch_add(1, Ordering::SeqCst);
                         if let Some(h) = val["state_hash"].as_str()
-                            && let Some(backend) = self.driver.backend.as_ref()
+                            && let Some(backend) = self.driver.lock().backend.clone()
                         {
                             backend.set_state_hash(Some(h.to_owned()));
                         }
@@ -2419,7 +2215,7 @@ impl WebUiSimSession {
                         serde_json::from_value::<Snapshot>(val["snapshot"].clone())
                     {
                         if let Some(h) = val["state_hash"].as_str().or(snap.state_hash.as_deref())
-                            && let Some(backend) = self.driver.backend.as_ref()
+                            && let Some(backend) = self.driver.lock().backend.clone()
                         {
                             backend.set_state_hash(Some(h.to_owned()));
                         }
@@ -2460,7 +2256,7 @@ impl WebUiSimSession {
                     }
                 }
                 if let Some((tid, msg_val)) = replay_delta
-                    && let Some(backend) = self.driver.backend.as_ref()
+                    && let Some(backend) = self.driver.lock().backend.clone()
                 {
                     backend.push_event(BackendEvent::ChatDelta {
                         host_id: "local".to_owned(),
@@ -2538,7 +2334,7 @@ impl WebUiSimSession {
     pub fn has_in_flight_or_pending(&self) -> bool {
         !self.in_flight.is_empty()
             || self.refresh_requested.load(Ordering::SeqCst)
-            || !self.driver.requests.lock().unwrap().is_empty()
+            || !self.driver.lock().requests.is_empty()
             || self.engine.lock().unwrap().pending_count() > 0
     }
 }
