@@ -23,12 +23,18 @@ pub(crate) use header::{advance_stage, next_stage_for_ui};
 use nsh_core::prelude::*;
 #[cfg(not(target_arch = "wasm32"))]
 use nsh_core::{TouchEvent, TouchPhase};
+#[cfg(target_arch = "wasm32")]
+pub(crate) use quick_merge::start as quick_merge_start;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use quick_merge::{
     busy as quick_merge_busy, eligible as quick_merge_eligible, start as quick_merge_start,
 };
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use resolve::{
     ResolveConfirm, busy as resolve_busy, reopen as resolve_reopen, start as resolve_start,
 };
+#[cfg(target_arch = "wasm32")]
+pub(crate) use resolve::{ResolveConfirm, reopen as resolve_reopen, start as resolve_start};
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]

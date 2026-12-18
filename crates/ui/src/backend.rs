@@ -202,6 +202,9 @@ pub enum BackendEvent {
         run_id: Option<String>,
         board_head_seq: Option<u64>,
     },
+    /// Lightweight host connection / outbox badge update that refreshes `ui.hosts`
+    /// without triggering a full `app.state` HTTP/RPC refresh.
+    HostStatusChanged,
 }
 
 impl BackendEvent {
@@ -274,6 +277,7 @@ impl BackendEvent {
             | Self::HerdrInstall { host_id, .. }
             | Self::ChatDelta { host_id, .. }
             | Self::OrchestrationDelta { host_id, .. } => host_id,
+            Self::HostStatusChanged => "local",
         }
     }
 
@@ -1063,12 +1067,34 @@ pub fn local_home() -> Option<PathBuf> {
     }
 }
 
+pub fn cached_read(method: &str, params: &Value, active_project_id: Option<&str>) -> Option<Value> {
+    #[cfg(feature = "native-client")]
+    {
+        BACKEND
+            .get()
+            .and_then(|b| b.cached_read(method, params, active_project_id))
+    }
+    #[cfg(all(not(feature = "native-client"), target_arch = "wasm32"))]
+    {
+        crate::backend_web::cached_read(method, params, active_project_id)
+    }
+    #[cfg(all(not(feature = "native-client"), not(target_arch = "wasm32")))]
+    {
+        let _ = (method, params, active_project_id);
+        None
+    }
+}
+
 pub fn sync_items() -> Vec<SyncItemView> {
     #[cfg(feature = "native-client")]
     {
         BACKEND.get().map(|b| b.sync_items()).unwrap_or_default()
     }
-    #[cfg(not(feature = "native-client"))]
+    #[cfg(all(not(feature = "native-client"), target_arch = "wasm32"))]
+    {
+        crate::backend_web::sync_items()
+    }
+    #[cfg(all(not(feature = "native-client"), not(target_arch = "wasm32")))]
     {
         Vec::new()
     }
@@ -1082,7 +1108,11 @@ pub fn sync_action(host_id: &str, mutation_id: &str, action: SyncAction) -> Resu
             .ok_or_else(|| anyhow::anyhow!("Gallery preview: no AppServer connected"))?;
         backend.sync_action(host_id, mutation_id, action)
     }
-    #[cfg(not(feature = "native-client"))]
+    #[cfg(all(not(feature = "native-client"), target_arch = "wasm32"))]
+    {
+        crate::backend_web::sync_action(host_id, mutation_id, action)
+    }
+    #[cfg(all(not(feature = "native-client"), not(target_arch = "wasm32")))]
     {
         let _ = (host_id, mutation_id, action);
         anyhow::bail!("Offline sync is not supported on this target")

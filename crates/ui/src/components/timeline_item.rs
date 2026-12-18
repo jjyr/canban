@@ -773,6 +773,8 @@ fn render_narrative(
     let save_card_id = card.clone();
     let save_comment_id = comment_id.clone();
     let edit_project_id = project_id;
+    #[cfg(target_arch = "wasm32")]
+    let _ = edit_project_id;
     let message_card = view()
         .min_w(px(0.))
         .border_1()

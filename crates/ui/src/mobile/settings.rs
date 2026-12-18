@@ -165,7 +165,15 @@ fn dispatch_sync(ui: Ui, host_id: String, mutation_id: String, action: SyncActio
         });
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = (host_id, mutation_id, action);
+    match ui.sync_action(&host_id, &mutation_id, action) {
+        Ok(()) => {
+            ui.notify("Sync queue updated");
+            refresh(ui);
+        }
+        Err(e) => {
+            let _ = ui.operation_error.try_set(format!("{e:#}"));
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -332,7 +340,6 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
     let hosts_memo = computed(move || mobile_hosts(ui));
     let theme_name_memo = computed(move || current_theme_name(ui));
 
-    #[cfg(not(target_arch = "wasm32"))]
     let sync_memo = computed(move || {
         let items = sync_items_for_ui(ui);
         let conflicts = items
@@ -1102,7 +1109,6 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             .child(account_section)
     };
 
-    #[cfg(not(target_arch = "wasm32"))]
     let sync_section = dynamic(move || {
         let (total_sync, conflicts, failed) = sync_memo.get();
         let sync_tone = if conflicts > 0 || failed > 0 {
@@ -1181,6 +1187,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         .child(hosts_section)
         .child(when(move || hydrate_stage.get() >= 1, acp_runtimes_section))
         .child(prefs_section)
+        .child(sync_section)
         .child(when(
             move || hydrate_stage.get() >= 2,
             notifications_and_account,

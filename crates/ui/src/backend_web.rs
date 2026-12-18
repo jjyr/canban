@@ -1,25 +1,27 @@
-//! Browser WASM backend (`#[cfg(target_arch = "wasm32")]`) adapting [`crate::web_engine::WebClientEngine`]
-//! to the Canban Web Gateway and `nsh_core` host bridge:
+//! Browser WASM backend (`#[cfg(target_arch = "wasm32")]`) talking to the Canban Web Gateway:
 //! - `GET /api/auth/session`, `POST /api/auth/pair`, `POST /api/auth/logout`
-//! - `POST /api/rpc` via `nsh_core::prelude::fetch` with request timeout & typed errors
-//! - Local interception of `utilities.state` and `utilities.configure` backed by `localStorage`
-//! - `GET /api/events` WebSocket via `nsh_core` host bridge (`canban:ws:*`, `canban:net:state`)
-//!   with monotonic `socket_gen` fencing, sleep-wake ping probing, and outbox resilience.
+//! - `POST /api/rpc` via `nsh_core::prelude::fetch`
+//! - `GET /api/events` WebSocket via `nsh_core` host bridge (`canban:ws:*`) with exponential
+//!   backoff reconnect and foreground presence updates.
+//! - Unified offline outbox, snapshot projection, conflict handling, read cache, and `ChatDelta`
+//!   delivery delegated to [`crate::web_sync::WebSyncEngine`] (`canban-sync`).
 
 #![cfg(target_arch = "wasm32")]
 
-pub use crate::web_engine::{WebChatDeltaEvent, WebRpcError, WebSessionStatus, WsConnectionState};
+pub use crate::web_engine::{WebRpcError, WebSessionStatus, WsConnectionState};
 use crate::{
     backend::BackendEvent,
     web_engine::{
-        StorageWriteError, WebClientEngine, WebFuture, WebHost, WebHttpRequest, WebHttpResponse,
-        WsAction, into_anyhow_rpc_error, parse_chat_delta_payload,
+        WEB_DEVICE_PREFS_STORAGE_KEY, WEB_SESSION_PREFS_STORAGE_KEY, WebPreferences,
+        into_anyhow_rpc_error,
     },
+    web_sync::{ReplayOutcome, WebSyncEngine, WsReconnectPlan},
 };
 use anyhow::{Context, Result, anyhow};
+use canban_sync::QueueDecision;
 use canban_types::{
-    AppEvent, ChatCacheMergeOutcome, ChatDeltaPatch, ChatMessage, ChatSyncPlan, Config,
-    HostConnectionState, HostSummary, QueuedChatSend, RuntimeState, Snapshot,
+    AppEvent, ChatDeltaPatch, Config, HostConnectionState, HostSummary, ReconnectCoalescer,
+    RuntimeState, Snapshot, SyncAction, SyncItemView,
 };
 use nsh_core::{
     platform::{HttpBody, HttpCache, HttpRequest},
@@ -29,13 +31,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeSet,
     rc::Rc,
     time::Duration,
 };
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::{
+    mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    oneshot,
+};
 
 const DEFAULT_ORIGIN: &str = "http://127.0.0.1:7421";
+const INITIAL_RECONNECT_MS: u64 = 500;
+const MAX_RECONNECT_MS: u64 = 15_000;
+const WEB_OUTBOX_STORAGE_KEY: &str = "canban_web_outbox_v2";
+const WEB_READ_CACHE_STORAGE_KEY: &str = "canban_web_read_cache_v2";
+const LEGACY_CHAT_OUTBOX_STORAGE_KEY: &str = "canban_chat_outbox_v1";
+const LEGACY_CHAT_CACHE_STORAGE_KEY: &str = "canban_chat_cache_v1";
 
 pub fn now_ms() -> u64 {
     nsh_core::time::unix_ms().max(0.0) as u64
@@ -71,216 +81,54 @@ struct WebPushTestResult {
     last_error: Option<String>,
 }
 
-#[derive(Clone, Copy, Default)]
-struct BrowserWebHost;
-
-impl WebHost for BrowserWebHost {
-    fn http_fetch(
-        &self,
-        req: WebHttpRequest,
-    ) -> WebFuture<std::result::Result<WebHttpResponse, WebRpcError>> {
-        Box::pin(async move {
-            if !ONLINE.with(Cell::get) {
-                return Err(WebRpcError::Offline("Network offline".to_owned()));
-            }
-            let origin = resolve_origin().await;
-            let url = format!("{origin}{}", req.path);
-            let mut http_req = HttpRequest::new(&req.method, url);
-            http_req.cache = HttpCache::NoStore;
-            http_req
-                .headers
-                .push(("Accept".into(), "application/json".into()));
-            if let Some(payload) = req.body {
-                let bytes = serde_json::to_vec(&payload)
-                    .map_err(|e| WebRpcError::RpcDomain(format!("encode request body: {e}")))?;
-                http_req
-                    .headers
-                    .push(("Content-Type".into(), "application/json".into()));
-                http_req.body = HttpBody::Bytes(bytes);
-            }
-
-            let timeout_ms = req.timeout_ms.max(1_000);
-            let (tx, mut rx) =
-                unbounded_channel::<std::result::Result<WebHttpResponse, WebRpcError>>();
-            let tx_timeout = tx.clone();
-            let timeout_handle = set_timeout_root(Duration::from_millis(timeout_ms), move || {
-                let _ = tx_timeout.send(Err(WebRpcError::NetworkTimeout(format!(
-                    "Request timed out after {timeout_ms}ms"
-                ))));
-            });
-
-            let fetch_task = spawn_root(async move {
-                let res = match fetch(http_req).await {
-                    Ok(resp) => {
-                        let status = resp.status();
-                        let parsed: Value = if resp.body.is_empty() {
-                            Value::Null
-                        } else {
-                            serde_json::from_slice(&resp.body).unwrap_or_else(|_| {
-                                json!({
-                                    "error": {
-                                        "message": String::from_utf8_lossy(&resp.body).trim().to_owned()
-                                    }
-                                })
-                            })
-                        };
-                        Ok(WebHttpResponse {
-                            status,
-                            body: parsed,
-                        })
-                    }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        if !ONLINE.with(Cell::get) {
-                            Err(WebRpcError::Offline(msg))
-                        } else {
-                            Err(WebRpcError::NetworkTimeout(format!(
-                                "Network request failed: {msg}"
-                            )))
-                        }
-                    }
-                };
-                let _ = tx.send(res);
-            });
-
-            // RAII cancel guard ensures both timeout timer and in-flight fetch task are
-            // genuinely cancelled via `Spawned::cancel()` whether we finish or get cancelled.
-            let _cancel_timeout = CancelOnDrop(Some(timeout_handle));
-            let _cancel_fetch = CancelOnDrop(Some(fetch_task));
-
-            rx.recv().await.unwrap_or_else(|| {
-                Err(WebRpcError::NetworkTimeout(
-                    "Network request cancelled".to_owned(),
-                ))
-            })
-        })
-    }
-
-    fn ws_connect(&self, socket_gen: u64, path: &str) {
-        host_post(
-            "canban:ws:connect",
-            json!({ "path": path, "gen": socket_gen }),
-        );
-    }
-
-    fn ws_send(&self, socket_gen: u64, payload: Value) -> bool {
-        host_post(
-            "canban:ws:send",
-            json!({ "gen": socket_gen, "payload": payload }),
-        );
-        true
-    }
-
-    fn ws_close(&self, socket_gen: u64) {
-        host_post("canban:ws:close", json!({ "gen": socket_gen }));
-    }
-
-    fn storage_get(&self, key: &str) -> WebFuture<Option<String>> {
-        let key = key.to_owned();
-        Box::pin(async move {
-            host_call("canban:storage:get", json!({ "key": key }))
-                .await
-                .ok()
-                .and_then(|val| val.get("value").and_then(Value::as_str).map(str::to_owned))
-        })
-    }
-
-    fn storage_set(
-        &self,
-        key: &str,
-        value: Option<String>,
-    ) -> WebFuture<std::result::Result<(), StorageWriteError>> {
-        let key = key.to_owned();
-        Box::pin(async move {
-            let payload = match value {
-                Some(v) => json!({ "key": key, "value": v }),
-                None => json!({ "key": key, "value": Value::Null }),
-            };
-            match host_call("canban:storage:set", payload).await {
-                Ok(val) => {
-                    if val.get("ok").and_then(Value::as_bool) == Some(true) {
-                        Ok(())
-                    } else if val.get("quota_exceeded").and_then(Value::as_bool) == Some(true) {
-                        Err(StorageWriteError::QuotaExceeded)
-                    } else {
-                        Err(StorageWriteError::Unavailable(
-                            "storage write failed".to_owned(),
-                        ))
-                    }
-                }
-                Err(err) => Err(StorageWriteError::Unavailable(err.to_string())),
-            }
-        })
-    }
-
-    fn now_ms(&self) -> u64 {
-        now_ms()
-    }
-
-    fn tab_id(&self) -> u64 {
-        TAB_ID.with(|id| {
-            let cur = id.get();
-            if cur != 0 {
-                cur
-            } else {
-                let generated = (uuid::Uuid::new_v4().as_u128() as u64).max(1);
-                id.set(generated);
-                generated
-            }
-        })
-    }
-
-    fn is_online(&self) -> bool {
-        ONLINE.with(Cell::get)
-    }
-
-    fn is_foreground(&self) -> bool {
-        FOREGROUND.with(Cell::get)
-    }
-
-    fn on_theme_sync(&self, payload: Value) {
-        host_post("canban:theme:sync", payload);
-    }
-}
-
-struct CancelOnDrop(Option<Spawned<()>>);
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.cancel();
-        }
-    }
-}
-
-struct OutboxFlushGuard;
-
-impl Drop for OutboxFlushGuard {
-    fn drop(&mut self) {
-        let _ = STATE.try_with(|s| {
-            if let Ok(mut st) = s.try_borrow_mut() {
-                st.outbox_flushing = false;
-            }
-        });
-    }
+enum RpcCallError {
+    Unauthorized,
+    Transport(String),
+    Server(String),
 }
 
 struct WebState {
     origin: Option<String>,
-    root_owner: Option<Owner>,
-    engine: WebClientEngine<BrowserWebHost>,
+    authenticated: bool,
+    cached_config: Config,
+    cached_hosts: Vec<HostSummary>,
+    last_state_hash: Option<String>,
+    projection_dirty: bool,
     subscribers: Vec<UnboundedSender<BackendEvent>>,
-    next_chat_delta_sub_id: u64,
-    chat_delta_subscribers: Vec<(u64, UnboundedSender<WebChatDeltaEvent>)>,
     ws_installed: bool,
+    ws_connected: bool,
+    ws_had_open: bool,
+    ws_had_disconnect: bool,
+    ws_wanted: bool,
+    ws_attempt_failed: bool,
     ws_state: Option<Signal<WsConnectionState>>,
     ws_state_value: WsConnectionState,
     ws_banner_visible: Option<Signal<bool>>,
+    ws_banner_visible_value: bool,
     reconnect_epoch: Option<Signal<u64>>,
-    outbox_version: Option<Signal<u64>>,
+    reconnect_epoch_value: u64,
+    ws_banner_timer_gen: u64,
+    ws_deferred_resync_timer_gen: u64,
+    consecutive_ws_failures: u32,
+    reconnect_ms: u64,
+    reconnect_scheduled: bool,
+    reconnect_timer_gen: u64,
+    next_retry_at: Option<u64>,
+    sync: WebSyncEngine,
+    prefs: WebPreferences,
+    prefs_loaded: bool,
+    root_owner: Option<Owner>,
+    session_gen: u64,
+    flush_gen: u64,
+    outbox_loaded: bool,
+    outbox_loading: bool,
+    outbox_load_waiters: Vec<oneshot::Sender<()>>,
+    cache_loaded: bool,
+    cache_loading: bool,
+    flush_running: bool,
     outbox_retry_timer_gen: u64,
-    outbox_flushing: bool,
-    auth_listener: Option<Rc<dyn Fn()>>,
+    auth_checking: bool,
+    auth_listener: Option<Box<dyn Fn()>>,
     push_installed: bool,
     push_status: Option<Signal<WebPushStatus>>,
     push_busy: Option<Signal<bool>>,
@@ -298,19 +146,45 @@ impl Default for WebState {
     fn default() -> Self {
         Self {
             origin: None,
-            root_owner: None,
-            engine: WebClientEngine::new(BrowserWebHost),
+            authenticated: false,
+            cached_config: Config::default(),
+            cached_hosts: Vec::new(),
+            last_state_hash: None,
+            projection_dirty: false,
             subscribers: Vec::new(),
-            next_chat_delta_sub_id: 0,
-            chat_delta_subscribers: Vec::new(),
             ws_installed: false,
+            ws_connected: false,
+            ws_had_open: false,
+            ws_had_disconnect: false,
+            ws_wanted: false,
+            ws_attempt_failed: false,
             ws_state: None,
             ws_state_value: WsConnectionState::Disconnected,
             ws_banner_visible: None,
+            ws_banner_visible_value: false,
             reconnect_epoch: None,
-            outbox_version: None,
+            reconnect_epoch_value: 0,
+            ws_banner_timer_gen: 0,
+            ws_deferred_resync_timer_gen: 0,
+            consecutive_ws_failures: 0,
+            reconnect_ms: INITIAL_RECONNECT_MS,
+            reconnect_scheduled: false,
+            reconnect_timer_gen: 0,
+            next_retry_at: None,
+            sync: WebSyncEngine::new(),
+            prefs: WebPreferences::default(),
+            prefs_loaded: false,
+            root_owner: None,
+            session_gen: 0,
+            flush_gen: 0,
+            outbox_loaded: false,
+            outbox_loading: false,
+            outbox_load_waiters: Vec::new(),
+            cache_loaded: false,
+            cache_loading: false,
+            flush_running: false,
             outbox_retry_timer_gen: 0,
-            outbox_flushing: false,
+            auth_checking: false,
             auth_listener: None,
             push_installed: false,
             push_status: None,
@@ -330,12 +204,10 @@ impl Default for WebState {
 thread_local! {
     static STATE: RefCell<WebState> = RefCell::new(WebState::default());
     static FOREGROUND: Cell<bool> = const { Cell::new(true) };
-    static ONLINE: Cell<bool> = const { Cell::new(true) };
-    static TAB_ID: Cell<u64> = const { Cell::new(0) };
 }
 
-fn engine() -> WebClientEngine<BrowserWebHost> {
-    STATE.with(|s| s.borrow().engine.clone())
+fn is_offline(st: &WebState) -> bool {
+    !st.ws_connected && (st.ws_had_disconnect || st.ws_attempt_failed)
 }
 
 /// Captures the persistent root reactive `Owner` (called on `CanbanWeb` mount) so
@@ -360,79 +232,167 @@ fn run_in_root_owner<R>(f: impl FnOnce() -> R) -> R {
     }
 }
 
-fn spawn_root(fut: impl std::future::Future<Output = ()> + 'static) -> Spawned<()> {
-    run_in_root_owner(move || spawn(fut))
-}
-
-fn set_timeout_root(dur: Duration, f: impl FnOnce() + 'static) -> Spawned<()> {
-    run_in_root_owner(move || set_timeout(dur, f))
-}
-
 pub fn set_on_unauthorized(cb: impl Fn() + 'static) {
     STATE.with(|s| {
-        s.borrow_mut().auth_listener = Some(Rc::new(cb));
+        s.borrow_mut().auth_listener = Some(Box::new(cb));
     });
 }
 
-fn sync_ws_signals() {
-    let eng = engine();
-    let ws_state = eng.ws_state();
-    let banner = eng.ws_banner_visible();
-    let epoch = eng.reconnect_epoch();
-    set_ws_state(ws_state);
-    set_ws_banner_visible(banner);
-    set_reconnect_epoch(epoch);
+fn clear_storage_key(key: &str) {
+    host_post(
+        "canban:storage:set",
+        json!({ "key": key, "value": Value::Null }),
+    );
 }
 
-fn drain_engine_emissions() {
-    let eng = engine();
-    for ev in eng.take_emitted_events() {
-        broadcast_event(ev);
-    }
-    for delta in eng.take_emitted_chat_deltas() {
-        broadcast_chat_delta(delta);
+fn persist_outbox_storage(sync: &WebSyncEngine) {
+    match sync.export_outbox_json() {
+        Some(raw) => host_post(
+            "canban:storage:set",
+            json!({ "key": WEB_OUTBOX_STORAGE_KEY, "value": raw }),
+        ),
+        None => clear_storage_key(WEB_OUTBOX_STORAGE_KEY),
     }
 }
 
-fn notify_unauthorized_callbacks() {
+fn persist_cache_storage(sync: &WebSyncEngine) {
+    match sync.export_cache_json() {
+        Some(raw) => host_post(
+            "canban:storage:set",
+            json!({ "key": WEB_READ_CACHE_STORAGE_KEY, "value": raw }),
+        ),
+        None => clear_storage_key(WEB_READ_CACHE_STORAGE_KEY),
+    }
+}
+
+fn persist_outbox_storage_if_ready(st: &WebState) {
+    if !st.authenticated || !st.outbox_loaded {
+        return;
+    }
+    persist_outbox_storage(&st.sync);
+}
+
+fn persist_cache_storage_if_ready(st: &WebState) {
+    if !st.authenticated || !st.cache_loaded {
+        return;
+    }
+    persist_cache_storage(&st.sync);
+}
+
+fn clear_cached_state(st: &mut WebState) {
+    st.last_state_hash = None;
+    st.projection_dirty = false;
+    st.cached_config = Config::default();
+    st.cached_hosts.clear();
+    st.sync.last_ws_seq = None;
+    st.sync.last_delta_seq = None;
+    st.sync.seq_at_disconnect = None;
+    st.sync.awaiting_post_reconnect_frame = false;
+    st.sync.last_server_snapshot = None;
+    st.vapid_public_key = None;
+    st.vapid_prefetching = false;
+}
+
+fn reset_sync_for_session(st: &mut WebState, next_session: Option<String>) {
+    st.session_gen = st.session_gen.wrapping_add(1);
+    st.flush_gen = st.flush_gen.wrapping_add(1);
+    st.ws_deferred_resync_timer_gen = st.ws_deferred_resync_timer_gen.wrapping_add(1);
+    st.consecutive_ws_failures = 0;
+    st.auth_checking = false;
+    st.sync.reset_for_session(next_session);
+    st.outbox_loaded = false;
+    st.outbox_loading = false;
+    for waiter in st.outbox_load_waiters.drain(..) {
+        let _ = waiter.send(());
+    }
+    st.cache_loaded = false;
+    st.cache_loading = false;
+    st.flush_running = false;
+    st.projection_dirty = false;
+    st.outbox_retry_timer_gen = st.outbox_retry_timer_gen.wrapping_add(1);
+    st.prefs.session.session_id = st.sync.session_id.clone();
+    st.prefs.session.last_project = None;
+    clear_storage_key(WEB_SESSION_PREFS_STORAGE_KEY);
+    clear_storage_key(WEB_OUTBOX_STORAGE_KEY);
+    clear_storage_key(WEB_READ_CACHE_STORAGE_KEY);
+    clear_storage_key(LEGACY_CHAT_OUTBOX_STORAGE_KEY);
+    clear_storage_key(LEGACY_CHAT_CACHE_STORAGE_KEY);
+}
+
+fn notify_unauthorized() {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
-        st.vapid_public_key = None;
-        st.vapid_prefetching = false;
-        st.outbox_retry_timer_gen = st.outbox_retry_timer_gen.wrapping_add(1);
+        st.authenticated = false;
+        st.ws_wanted = false;
+        clear_cached_state(&mut st);
+        reset_sync_for_session(&mut st, None);
     });
-    sync_ws_signals();
-    bump_outbox_version();
-    let cb = STATE.with(|s| s.borrow().auth_listener.clone());
-    if let Some(cb) = cb {
-        cb();
-    }
+    disconnect_events();
+    STATE.with(|s| {
+        if let Some(cb) = s.borrow().auth_listener.as_ref() {
+            cb();
+        }
+    });
 }
 
 pub fn set_authenticated(status: &WebSessionStatus) {
-    let status = status.clone();
-    let _ = spawn_root(async move {
-        engine().set_authenticated(&status).await;
-        sync_ws_signals();
-        bump_outbox_version();
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let next_session = if status.authenticated {
+            status.session_id.clone()
+        } else {
+            None
+        };
+        let session_switched = st.sync.session_id.is_some() && st.sync.session_id != next_session;
+        let auth_changed = !status.authenticated
+            || st.authenticated != status.authenticated
+            || st.sync.session_id != next_session;
+        st.authenticated = status.authenticated;
+        if auth_changed {
+            clear_cached_state(&mut st);
+        }
+        if !status.authenticated || session_switched {
+            reset_sync_for_session(&mut st, next_session);
+        } else if auth_changed {
+            st.session_gen = st.session_gen.wrapping_add(1);
+            st.auth_checking = false;
+            st.sync.session_id = next_session;
+            st.prefs_loaded = false;
+            st.outbox_loading = false;
+            st.cache_loading = false;
+            for waiter in st.outbox_load_waiters.drain(..) {
+                let _ = waiter.send(());
+            }
+        }
+        if let Some(name) = status.host_name.clone().filter(|n| !n.trim().is_empty()) {
+            st.sync.host_name = name;
+        }
     });
+    if status.authenticated {
+        init_sync_storage();
+    }
 }
 
 pub fn commit_snapshot_hash(hash: Option<String>) {
-    engine().commit_snapshot_hash(hash);
+    STATE.with(|s| {
+        s.borrow_mut().last_state_hash = hash;
+    });
 }
 
 pub fn clear_snapshot_hash() {
-    engine().clear_snapshot_hash();
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.last_state_hash = None;
+        st.sync.last_server_snapshot = None;
+    });
 }
 
 pub fn is_connected() -> bool {
-    engine().is_authenticated()
+    STATE.with(|s| s.borrow().authenticated)
 }
 
-fn local_ws_connection_state() -> (HostConnectionState, Option<u64>) {
-    let eng = engine();
-    if eng.ws_is_connected() {
+fn local_ws_connection_state(st: &WebState) -> (HostConnectionState, Option<u64>) {
+    if st.ws_connected {
         (
             HostConnectionState::Connected {
                 rtt_ms: 0,
@@ -442,7 +402,7 @@ fn local_ws_connection_state() -> (HostConnectionState, Option<u64>) {
             },
             None,
         )
-    } else if let Some(retry_at) = eng.ws_next_retry_at_ms() {
+    } else if let Some(retry_at) = st.next_retry_at {
         (
             HostConnectionState::Offline {
                 error: "Disconnected from gateway".into(),
@@ -450,7 +410,7 @@ fn local_ws_connection_state() -> (HostConnectionState, Option<u64>) {
             },
             Some(retry_at),
         )
-    } else if eng.ws_is_wanted() && eng.is_authenticated() {
+    } else if st.ws_wanted && st.authenticated {
         (HostConnectionState::Connecting, None)
     } else {
         (
@@ -464,52 +424,53 @@ fn local_ws_connection_state() -> (HostConnectionState, Option<u64>) {
 }
 
 pub fn host_summaries() -> Vec<HostSummary> {
-    // Subscribe reactive readers to WS state transitions without triggering HTTP refresh storms.
-    let _ = ensure_ws_state_signal().try_get();
-    let eng = engine();
-    let (ws_conn, ws_retry_at) = local_ws_connection_state();
-    let cached_hosts = eng.cached_hosts();
-    if !cached_hosts.is_empty() {
-        let mut hosts = cached_hosts;
-        if !eng.ws_is_connected() {
+    STATE.with(|s| {
+        let st = s.borrow();
+        let (ws_conn, ws_retry_at) = local_ws_connection_state(&st);
+        let pending_mutations = st.sync.pending_count();
+        let sync_conflicts = st.sync.conflict_count();
+        if !st.cached_hosts.is_empty() {
+            let mut hosts = st.cached_hosts.clone();
             for host in &mut hosts {
-                if host.is_local {
-                    host.connection = ws_conn.clone();
-                    host.next_retry_at = ws_retry_at;
+                if host.is_local || host.id == st.sync.host_id {
+                    if !st.ws_connected {
+                        host.connection = ws_conn.clone();
+                        host.next_retry_at = ws_retry_at;
+                    }
+                    host.pending_mutations =
+                        host.pending_mutations.saturating_add(pending_mutations);
+                    host.sync_conflicts = host.sync_conflicts.saturating_add(sync_conflicts);
                 }
             }
+            return hosts;
         }
-        return hosts;
-    }
-    if !eng.is_authenticated() {
-        return Vec::new();
-    }
-    let origin = STATE
-        .with(|s| s.borrow().origin.clone())
-        .unwrap_or_default();
-    vec![HostSummary {
-        id: "local".into(),
-        name: eng.host_name().unwrap_or_else(|| "Canban".into()),
-        is_local: true,
-        transport_label: "Web".into(),
-        endpoint_label: origin,
-        ssh_target: None,
-        server_id: None,
-        server_pubkey_fingerprint: None,
-        connection: ws_conn,
-        active_agents: 0,
-        max_agents: 0,
-        project_count: 0,
-        reconnect_count: 0,
-        last_synced_at: None,
-        pending_mutations: 0,
-        sync_conflicts: 0,
-        next_retry_at: ws_retry_at,
-    }]
+        if !st.authenticated {
+            return Vec::new();
+        }
+        vec![HostSummary {
+            id: st.sync.host_id.clone(),
+            name: st.sync.host_name.clone(),
+            is_local: true,
+            transport_label: "Web".into(),
+            endpoint_label: st.origin.clone().unwrap_or_default(),
+            ssh_target: None,
+            server_id: None,
+            server_pubkey_fingerprint: None,
+            connection: ws_conn,
+            active_agents: 0,
+            max_agents: 0,
+            project_count: 0,
+            reconnect_count: 0,
+            last_synced_at: None,
+            pending_mutations,
+            sync_conflicts,
+            next_retry_at: ws_retry_at,
+        }]
+    })
 }
 
 pub fn config_for_host(_host_id: &str) -> Config {
-    engine().cached_config()
+    STATE.with(|s| s.borrow().cached_config.clone())
 }
 
 pub fn resolve_target_host(
@@ -540,48 +501,45 @@ pub fn subscribe() -> Option<UnboundedReceiver<BackendEvent>> {
     Some(rx)
 }
 
-/// Drop-scoped subscription guard that removes the subscriber sender from `STATE`
-/// on drop, immediately closing its channel and waking any parked receiver task.
-pub struct ChatDeltaSubscription {
-    id: u64,
+pub fn cached_read(
+    method: &str,
+    params: &Value,
+    _active_project_id: Option<&str>,
+) -> Option<Value> {
+    init_sync_storage();
+    let now = now_ms();
+    STATE.with(|s| s.borrow_mut().sync.cached_read(method, params, now))
 }
 
-impl Drop for ChatDeltaSubscription {
-    fn drop(&mut self) {
-        let id = self.id;
-        let _ = STATE.try_with(|s| {
-            if let Ok(mut st) = s.try_borrow_mut() {
-                st.chat_delta_subscribers
-                    .retain(|(sub_id, _)| *sub_id != id);
-            }
-        });
-    }
+pub fn sync_items() -> Vec<SyncItemView> {
+    STATE.with(|s| s.borrow().sync.sync_items())
 }
 
-pub fn subscribe_chat_deltas() -> (UnboundedReceiver<WebChatDeltaEvent>, ChatDeltaSubscription) {
-    let (tx, rx) = unbounded_channel();
-    let id = STATE.with(|s| {
+pub fn sync_action(_host_id: &str, mutation_id: &str, action: SyncAction) -> Result<()> {
+    let now = now_ms();
+    let should_flush = STATE.with(|s| -> Result<bool> {
         let mut st = s.borrow_mut();
-        st.next_chat_delta_sub_id = st.next_chat_delta_sub_id.wrapping_add(1);
-        let id = st.next_chat_delta_sub_id;
-        st.chat_delta_subscribers.push((id, tx));
-        id
-    });
-    (rx, ChatDeltaSubscription { id })
+        st.sync.sync_action(mutation_id, action, now)?;
+        st.projection_dirty = true;
+        persist_outbox_storage_if_ready(&st);
+        persist_cache_storage_if_ready(&st);
+        Ok(st.authenticated && st.sync.has_queued_ops() && !is_offline(&st))
+    })?;
+    broadcast_event(BackendEvent::local(AppEvent::Changed {
+        topic: "application",
+        card_id: None,
+    }));
+    broadcast_event(BackendEvent::HostStatusChanged);
+    if should_flush {
+        flush_outbox();
+    }
+    Ok(())
 }
 
 fn broadcast_event(ev: BackendEvent) {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         st.subscribers.retain(|tx| tx.send(ev.clone()).is_ok());
-    });
-}
-
-fn broadcast_chat_delta(ev: WebChatDeltaEvent) {
-    STATE.with(|s| {
-        let mut st = s.borrow_mut();
-        st.chat_delta_subscribers
-            .retain(|(_, tx)| tx.send(ev.clone()).is_ok());
     });
 }
 
@@ -619,17 +577,154 @@ pub fn clear_pair_query_param() {
     host_post("canban:location:clear_pair", json!({}));
 }
 
+async fn fetch_json(method: &str, path: &str, body: Option<Value>) -> Result<(u16, Value)> {
+    let origin = resolve_origin().await;
+    let url = format!("{origin}{path}");
+    let mut req = HttpRequest::new(method, url);
+    req.cache = HttpCache::NoStore;
+    req.headers
+        .push(("Accept".into(), "application/json".into()));
+    if let Some(payload) = body {
+        let bytes = serde_json::to_vec(&payload).context("encode request body")?;
+        req.headers
+            .push(("Content-Type".into(), "application/json".into()));
+        req.body = HttpBody::Bytes(bytes);
+    }
+    let resp = fetch(req)
+        .await
+        .map_err(|err| anyhow!("Network request failed: {err}"))?;
+    let status = resp.status();
+    let parsed: Value = if resp.body.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&resp.body).unwrap_or_else(|_| {
+            json!({
+                "error": {
+                    "message": String::from_utf8_lossy(&resp.body).trim().to_owned()
+                }
+            })
+        })
+    };
+    Ok((status, parsed))
+}
+
+fn extract_error_message(val: &Value, status: u16) -> String {
+    val.get("error")
+        .and_then(|e| {
+            e.get("message")
+                .and_then(Value::as_str)
+                .or_else(|| e.as_str())
+        })
+        .or_else(|| val.get("message").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("HTTP {status}"))
+}
+
+async fn raw_rpc_call(method: &str, params: &Value) -> std::result::Result<Value, RpcCallError> {
+    let (status, val) = fetch_json(
+        "POST",
+        "/api/rpc",
+        Some(json!({
+            "method": method,
+            "params": params,
+        })),
+    )
+    .await
+    .map_err(|err| RpcCallError::Transport(err.to_string()))?;
+
+    if status == 401 {
+        notify_unauthorized();
+        return Err(RpcCallError::Unauthorized);
+    }
+    if !(200..300).contains(&status) {
+        let msg = extract_error_message(&val, status);
+        if matches!(status, 502..=504) {
+            return Err(RpcCallError::Transport(format!("HTTP {status}: {msg}")));
+        }
+        if (400..500).contains(&status) && !matches!(status, 408 | 429) {
+            return Err(RpcCallError::Server(format!("HTTP {status}: {msg}")));
+        }
+        return Err(RpcCallError::Server(format!("HTTP {status}: {msg}")));
+    }
+    if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .or_else(|| err.as_str())
+            .unwrap_or("RPC failed")
+            .to_owned();
+        return Err(RpcCallError::Server(msg));
+    }
+    Ok(val.get("result").cloned().unwrap_or(Value::Null))
+}
+
+async fn load_storage_string(key: &str) -> Option<String> {
+    host_call("canban:storage:get", json!({ "key": key }))
+        .await
+        .ok()
+        .and_then(|v| v.get("value").and_then(Value::as_str).map(str::to_owned))
+}
+
+async fn ensure_preferences_loaded() {
+    let (already_loaded, expected_session) = STATE.with(|s| {
+        let st = s.borrow();
+        (st.prefs_loaded, st.sync.session_id.clone())
+    });
+    if already_loaded {
+        return;
+    }
+    let device_raw = load_storage_string(WEB_DEVICE_PREFS_STORAGE_KEY).await;
+    let session_raw = load_storage_string(WEB_SESSION_PREFS_STORAGE_KEY).await;
+    let theme_sync = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if !st.prefs_loaded {
+            let sid = st.sync.session_id.clone().or(expected_session);
+            st.prefs = WebPreferences::from_storage_lossy(
+                device_raw.as_deref(),
+                session_raw.as_deref(),
+                sid.as_deref(),
+            );
+            st.prefs_loaded = true;
+        }
+        st.prefs.theme_sync_payload()
+    });
+    host_post("canban:theme:sync", theme_sync);
+}
+
 /// Pre-loads device-local web preferences (e.g. `theme`) before auth completes so the
 /// Pairing screen immediately renders with the user's saved theme.
 pub async fn preload_preferences() -> Value {
-    engine().local_utilities_state().await
+    ensure_preferences_loaded().await;
+    STATE.with(|s| s.borrow().prefs.utilities_state_json())
+}
+
+async fn probe_auth_session_typed() -> std::result::Result<WebSessionStatus, WebRpcError> {
+    let (status, val) = fetch_json("GET", "/api/auth/session", None)
+        .await
+        .map_err(|err| WebRpcError::Offline(err.to_string()))?;
+    if !(200..300).contains(&status) {
+        if status == 401 {
+            return Ok(WebSessionStatus::default());
+        }
+        let msg = extract_error_message(&val, status);
+        return Err(WebRpcError::from_http_status(status, msg));
+    }
+    serde_json::from_value(val)
+        .map_err(|err| WebRpcError::RpcDomain(format!("decode /api/auth/session: {err}")))
+}
+
+async fn probe_auth_session() -> Result<WebSessionStatus> {
+    probe_auth_session_typed()
+        .await
+        .map_err(into_anyhow_rpc_error)
 }
 
 pub async fn auth_session_typed() -> std::result::Result<WebSessionStatus, WebRpcError> {
-    let res = engine().auth_session().await;
-    sync_ws_signals();
-    bump_outbox_version();
-    res
+    let session = probe_auth_session_typed().await?;
+    set_authenticated(&session);
+    Ok(session)
 }
 
 pub async fn auth_session() -> Result<WebSessionStatus> {
@@ -637,19 +732,47 @@ pub async fn auth_session() -> Result<WebSessionStatus> {
 }
 
 pub async fn auth_pair(code: &str, device_label: &str) -> Result<WebSessionStatus> {
-    let res = engine()
-        .auth_pair(code, device_label)
-        .await
-        .map_err(into_anyhow_rpc_error);
-    sync_ws_signals();
-    bump_outbox_version();
-    res
+    let (status, val) = fetch_json(
+        "POST",
+        "/api/auth/pair",
+        Some(json!({
+            "code": code.trim(),
+            "device_label": device_label,
+        })),
+    )
+    .await?;
+    if !(200..300).contains(&status) {
+        let msg = extract_error_message(&val, status);
+        if (400..500).contains(&status) && !matches!(status, 401 | 408 | 429) {
+            anyhow::bail!("HTTP {status}: {msg}");
+        }
+        anyhow::bail!("{msg}");
+    }
+    let session: WebSessionStatus = serde_json::from_value(val).context("decode /api/auth/pair")?;
+    set_authenticated(&session);
+    Ok(session)
 }
 
 pub async fn auth_logout() -> Result<()> {
-    engine().auth_logout().await;
-    notify_unauthorized_callbacks();
+    let _ = fetch_json("POST", "/api/auth/logout", Some(json!({}))).await;
+    notify_unauthorized();
     Ok(())
+}
+
+async fn ensure_outbox_loaded() {
+    let rx_opt = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if !st.authenticated || st.outbox_loaded {
+            return None;
+        }
+        let (tx, rx) = oneshot::channel();
+        st.outbox_load_waiters.push(tx);
+        Some(rx)
+    });
+    if let Some(rx) = rx_opt {
+        init_sync_storage();
+        let _ = rx.await;
+    }
 }
 
 pub async fn call_routed(
@@ -657,13 +780,207 @@ pub async fn call_routed(
     params: Value,
     _active_project_id: Option<&str>,
 ) -> Result<Value> {
-    match engine().call_routed(method, params).await {
-        Ok(val) => Ok(val),
-        Err(err) => {
-            if err.is_unauthorized() {
-                notify_unauthorized_callbacks();
+    if method == "utilities.state" {
+        ensure_preferences_loaded().await;
+        return Ok(STATE.with(|s| s.borrow().prefs.utilities_state_json()));
+    }
+    if method == "utilities.configure" {
+        ensure_preferences_loaded().await;
+        let (result, device_raw, session_raw, theme_sync) = STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            let res = st.prefs.configure(&params)?;
+            let d = if res.device_changed {
+                st.prefs.device_json().ok()
+            } else {
+                None
+            };
+            let sess = if res.session_changed {
+                st.prefs.session_json().ok()
+            } else {
+                None
+            };
+            let theme = if res.theme_changed {
+                Some(st.prefs.theme_sync_payload())
+            } else {
+                None
+            };
+            Ok::<_, anyhow::Error>((res, d, sess, theme))
+        })?;
+        if let Some(raw) = device_raw {
+            host_post(
+                "canban:storage:set",
+                json!({ "key": WEB_DEVICE_PREFS_STORAGE_KEY, "value": raw }),
+            );
+        }
+        if let Some(raw) = session_raw {
+            host_post(
+                "canban:storage:set",
+                json!({ "key": WEB_SESSION_PREFS_STORAGE_KEY, "value": raw }),
+            );
+        }
+        if let Some(payload) = theme_sync {
+            host_post("canban:theme:sync", payload);
+        }
+        broadcast_event(BackendEvent::UtilitiesChanged {
+            host_id: "local".to_owned(),
+            state: result.state.clone(),
+        });
+        return Ok(result.state);
+    }
+    let params = crate::with_ui_projection(method, params);
+    let is_queueable = !matches!(
+        canban_sync::classify_remote_mutation(method, &params),
+        QueueDecision::NotQueueable
+    );
+    if is_queueable {
+        ensure_outbox_loaded().await;
+    }
+    let now = now_ms();
+
+    enum PreCallAction {
+        Return(Result<Value>),
+        Enqueued {
+            res: Result<Value>,
+            kick_flush: bool,
+        },
+        SendOnline {
+            wire_params: Value,
+            session_gen: u64,
+        },
+    }
+
+    let pre = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let offline = is_offline(&st);
+        if offline && method == "card.resolve.preview" {
+            let cid = params["card_id"].as_str().unwrap_or("");
+            return PreCallAction::Return(st.sync.offline_resolve_preview(cid));
+        }
+        let has_pending_entity = st.sync.has_pending_ops_for_entity(method, &params);
+        if (offline || has_pending_entity)
+            && is_queueable
+            && let Some(res) = st.sync.try_enqueue_offline(method, &params, now)
+        {
+            if res.is_ok() {
+                st.projection_dirty = true;
+                persist_outbox_storage_if_ready(&st);
+                persist_cache_storage_if_ready(&st);
             }
-            Err(into_anyhow_rpc_error(err))
+            return PreCallAction::Enqueued {
+                res,
+                kick_flush: !offline && st.authenticated,
+            };
+        }
+        if offline
+            && canban_sync::is_read_cacheable_method(method)
+            && let Some(cached) = st.sync.cached_read(method, &params, now)
+        {
+            return PreCallAction::Return(Ok(cached));
+        }
+        let session_gen = st.session_gen;
+        let wire_params = st.sync.prepare_online_mutation_params(method, params, now);
+        PreCallAction::SendOnline {
+            wire_params,
+            session_gen,
+        }
+    });
+
+    let (wire_params, captured_session_gen) = match pre {
+        PreCallAction::Return(res) => return res,
+        PreCallAction::Enqueued { res, kick_flush } => {
+            if res.is_ok() {
+                broadcast_event(BackendEvent::local(AppEvent::Changed {
+                    topic: "application",
+                    card_id: None,
+                }));
+                broadcast_event(BackendEvent::HostStatusChanged);
+                if kick_flush {
+                    flush_outbox();
+                } else {
+                    schedule_outbox_retry();
+                }
+            }
+            return res;
+        }
+        PreCallAction::SendOnline {
+            wire_params,
+            session_gen,
+        } => (wire_params, session_gen),
+    };
+
+    match raw_rpc_call(method, &wire_params).await {
+        Ok(mut result) => {
+            let done_now = now_ms();
+            let stale_session = STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                if st.session_gen != captured_session_gen || !st.authenticated {
+                    return true;
+                }
+                if canban_sync::is_read_cacheable_method(method) {
+                    if st
+                        .sync
+                        .record_online_read(method, &wire_params, &result, done_now)
+                    {
+                        persist_cache_storage_if_ready(&st);
+                    }
+                    st.sync
+                        .augment_online_read_response(method, &wire_params, &mut result);
+                } else if st
+                    .sync
+                    .record_online_mutation(method, &wire_params, &result, done_now)
+                {
+                    persist_cache_storage_if_ready(&st);
+                }
+                false
+            });
+            if stale_session {
+                anyhow::bail!("Session changed");
+            }
+            Ok(result)
+        }
+        Err(RpcCallError::Unauthorized) => anyhow::bail!("Session expired"),
+        Err(RpcCallError::Server(msg)) => anyhow::bail!("{msg}"),
+        Err(RpcCallError::Transport(err_msg)) => {
+            let err_now = now_ms();
+            let fallback = STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                if st.session_gen != captured_session_gen || !st.authenticated {
+                    return None;
+                }
+                if let Some(res) = st
+                    .sync
+                    .enqueue_on_transport_error(method, &wire_params, err_now)
+                {
+                    if res.is_ok() {
+                        st.projection_dirty = true;
+                        persist_outbox_storage_if_ready(&st);
+                        persist_cache_storage_if_ready(&st);
+                    }
+                    return Some((res, true));
+                }
+                if canban_sync::is_read_cacheable_method(method)
+                    && let Some(cached) = st.sync.cached_read(method, &wire_params, err_now)
+                {
+                    return Some((Ok(cached), false));
+                }
+                if method == "card.resolve.preview" {
+                    let cid = wire_params["card_id"].as_str().unwrap_or("");
+                    return Some((st.sync.offline_resolve_preview(cid), false));
+                }
+                None
+            });
+            if let Some((res, enqueued)) = fallback {
+                if enqueued && res.is_ok() {
+                    broadcast_event(BackendEvent::local(AppEvent::Changed {
+                        topic: "application",
+                        card_id: None,
+                    }));
+                    broadcast_event(BackendEvent::HostStatusChanged);
+                    schedule_outbox_retry();
+                }
+                return res;
+            }
+            anyhow::bail!("{err_msg}")
         }
     }
 }
@@ -676,16 +993,123 @@ pub async fn call_all_hosts(method: &str, params: Value) -> Vec<(String, Result<
     vec![("local".to_owned(), call_routed(method, params, None).await)]
 }
 
-pub async fn merged_snapshot_if_changed() -> Result<Option<Snapshot>> {
-    match engine().merged_snapshot_if_changed().await {
-        Ok(snap) => Ok(snap),
-        Err(err) => {
-            if err.is_unauthorized() {
-                notify_unauthorized_callbacks();
-            }
-            Err(into_anyhow_rpc_error(err))
-        }
+fn decode_snapshot_envelope(val: Value) -> Result<(Option<Config>, Snapshot)> {
+    let config = val
+        .get("config")
+        .and_then(|c| serde_json::from_value::<Config>(c.clone()).ok());
+    let envelope_hash = val
+        .get("state_hash")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let snap_val = val.get("snapshot").cloned().unwrap_or(val);
+    let mut snapshot: Snapshot =
+        serde_json::from_value(snap_val).context("decode app.state snapshot")?;
+    if snapshot.state_hash.is_none() {
+        snapshot.state_hash = envelope_hash;
     }
+    Ok((config, snapshot))
+}
+
+pub async fn merged_snapshot_if_changed() -> Result<Option<Snapshot>> {
+    let (offline_projected, last_hash, captured_session_gen) = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let session_gen = st.session_gen;
+        if is_offline(&st)
+            && let Some(projected) = st
+                .sync
+                .last_server_snapshot
+                .as_ref()
+                .map(|snap| st.sync.project_snapshot(snap))
+        {
+            st.projection_dirty = false;
+            return (Some(projected), None, session_gen);
+        }
+        (None, st.last_state_hash.clone(), session_gen)
+    });
+    if let Some(projected) = offline_projected {
+        return Ok(Some(projected));
+    }
+
+    let mut params = json!({ "view": "mobile" });
+    if let Some(hash) = last_hash {
+        params["if_none_match"] = json!(hash);
+    }
+    let val = match raw_rpc_call("app.state", &params).await {
+        Ok(v) => v,
+        Err(RpcCallError::Unauthorized) => anyhow::bail!("Session expired"),
+        Err(RpcCallError::Server(msg)) => anyhow::bail!("{msg}"),
+        Err(RpcCallError::Transport(msg)) => {
+            if let Some(projected) = STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                if st.session_gen != captured_session_gen || !st.authenticated {
+                    return None;
+                }
+                st.projection_dirty = false;
+                st.sync
+                    .last_server_snapshot
+                    .as_ref()
+                    .map(|snap| st.sync.project_snapshot(snap))
+            }) {
+                return Ok(Some(projected));
+            }
+            anyhow::bail!("{msg}")
+        }
+    };
+    if val.get("unchanged").and_then(Value::as_bool) == Some(true) {
+        let projected_if_dirty = STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            if st.session_gen != captured_session_gen || !st.authenticated {
+                return None;
+            }
+            if let Some(hash) = val.get("state_hash").and_then(Value::as_str) {
+                st.last_state_hash = Some(hash.to_owned());
+            }
+            st.ws_deferred_resync_timer_gen = st.ws_deferred_resync_timer_gen.wrapping_add(1);
+            st.sync.mark_resynced(now_ms());
+            if st.projection_dirty
+                && let Some(projected) = st
+                    .sync
+                    .last_server_snapshot
+                    .as_ref()
+                    .map(|snap| st.sync.project_snapshot(snap))
+            {
+                st.projection_dirty = false;
+                return Some(projected);
+            }
+            None
+        });
+        return Ok(projected_if_dirty);
+    }
+    let (config, snapshot) = decode_snapshot_envelope(val)?;
+    let projected = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if st.session_gen != captured_session_gen || !st.authenticated {
+            return None;
+        }
+        if let Some(cfg) = config {
+            st.cached_config = cfg;
+        }
+        // Do NOT commit `last_state_hash` here: `presenter` commits it only after
+        // verifying `snapshot_epoch` so stale-epoch discards never poison `if_none_match`.
+        st.sync.update_server_snapshot(snapshot.clone());
+        st.projection_dirty = false;
+        st.ws_deferred_resync_timer_gen = st.ws_deferred_resync_timer_gen.wrapping_add(1);
+        st.sync.mark_resynced(now_ms());
+        if !snapshot.host_summaries.is_empty() {
+            let mut hosts: Vec<HostSummary> = snapshot.host_summaries.values().cloned().collect();
+            hosts.sort_by(|a, b| {
+                b.is_local
+                    .cmp(&a.is_local)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+            st.cached_hosts = hosts;
+        }
+        Some(st.sync.project_snapshot(&snapshot))
+    });
+    let Some(projected) = projected else {
+        anyhow::bail!("Session changed");
+    };
+    Ok(Some(projected))
 }
 
 pub async fn merged_snapshot() -> Result<Snapshot> {
@@ -693,7 +1117,13 @@ pub async fn merged_snapshot() -> Result<Snapshot> {
         commit_snapshot_hash(snapshot.state_hash.clone());
         return Ok(snapshot);
     }
-    if let Some(cached) = engine().cached_snapshot() {
+    if let Some(cached) = STATE.with(|s| {
+        let st = s.borrow();
+        st.sync
+            .last_server_snapshot
+            .as_ref()
+            .map(|snap| st.sync.project_snapshot(snap))
+    }) {
         return Ok(cached);
     }
     // Cache was cleared while unchanged was returned; force an unconditional fetch.
@@ -713,38 +1143,7 @@ pub async fn merged_runtime_state() -> Result<Option<RuntimeState>> {
                 serde_json::from_value(rt_val).context("decode runtime.state")?;
             Ok(Some(state))
         }
-        Err(err) => {
-            if err
-                .downcast_ref::<WebRpcError>()
-                .is_some_and(WebRpcError::is_transient)
-            {
-                Err(err)
-            } else {
-                Ok(None)
-            }
-        }
-    }
-}
-
-fn static_topic(raw: &str) -> &'static str {
-    match raw {
-        "chat" | "chat.delta" | "chat.message" | "bot_commands" | "bot" | "bots" => "chat",
-        "orchestration" | "orchestration.delta" => "orchestration",
-        "github" => "github",
-        "terminals" => "terminals",
-        "reclaim" => "reclaim",
-        "resync" => "resync",
-        "global_env_sync" => "global_env_sync",
-        "configuration" => "configuration",
-        "host" => "host",
-        "card" | "cards" => "card",
-        "project" | "projects" => "project",
-        "schedule" | "schedules" => "schedule",
-        "reminder" | "reminders" => "reminder",
-        "action" | "actions" => "action",
-        "workflow" | "workflows" => "workflow",
-        "review" | "diff" => "review",
-        _ => "state",
+        Err(_) => Ok(None),
     }
 }
 
@@ -756,8 +1155,14 @@ fn ensure_ws_state_signal() -> Signal<WsConnectionState> {
         {
             sig
         } else {
-            let initial = st.engine.ws_state();
-            let sig = signal(initial);
+            let initial = if st.ws_connected {
+                WsConnectionState::Connected
+            } else if st.ws_wanted && st.authenticated {
+                WsConnectionState::Reconnecting
+            } else {
+                st.ws_state_value
+            };
+            let sig = run_in_root_owner(|| signal(initial));
             st.ws_state = Some(sig);
             st.ws_state_value = initial;
             sig
@@ -773,7 +1178,7 @@ fn ensure_ws_banner_signal() -> Signal<bool> {
         {
             sig
         } else {
-            let sig = signal(st.engine.ws_banner_visible());
+            let sig = run_in_root_owner(|| signal(st.ws_banner_visible_value));
             st.ws_banner_visible = Some(sig);
             sig
         }
@@ -783,12 +1188,11 @@ fn ensure_ws_banner_signal() -> Signal<bool> {
 fn ensure_reconnect_epoch_signal() -> Signal<u64> {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
-        if let Some(sig) = st.reconnect_epoch
-            && untracked(|| sig.try_get()).is_some()
-        {
+        if let Some(sig) = st.reconnect_epoch {
             sig
         } else {
-            let sig = signal(st.engine.reconnect_epoch());
+            let val = st.reconnect_epoch_value;
+            let sig = run_in_root_owner(|| signal(val));
             st.reconnect_epoch = Some(sig);
             sig
         }
@@ -803,6 +1207,24 @@ pub fn init_ws_signals() {
     let _ = ensure_reconnect_epoch_signal();
 }
 
+fn bump_reconnect_epoch() {
+    let (sig, next) = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.reconnect_epoch_value = st.reconnect_epoch_value.wrapping_add(1);
+        (st.reconnect_epoch, st.reconnect_epoch_value)
+    });
+    if let Some(sig) = sig {
+        let _ = sig.try_set(next);
+    }
+}
+
+/// Monotonic counter incremented on every WebSocket reconnection recovery.
+/// Reactive views (e.g. Chats, Diff) can read this inside effects to auto-recover
+/// from transient load errors without manual Retry clicks.
+pub fn reconnect_epoch() -> u64 {
+    ensure_reconnect_epoch_signal().get()
+}
+
 fn set_ws_state(next: WsConnectionState) {
     let sig = STATE.with(|s| {
         let mut st = s.borrow_mut();
@@ -815,16 +1237,13 @@ fn set_ws_state(next: WsConnectionState) {
 }
 
 fn set_ws_banner_visible(visible: bool) {
-    let sig = STATE.with(|s| s.borrow().ws_banner_visible);
+    let sig = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.ws_banner_visible_value = visible;
+        st.ws_banner_visible
+    });
     if let Some(sig) = sig {
         let _ = sig.try_set(visible);
-    }
-}
-
-fn set_reconnect_epoch(epoch: u64) {
-    let sig = STATE.with(|s| s.borrow().reconnect_epoch);
-    if let Some(sig) = sig {
-        let _ = sig.try_set(epoch);
     }
 }
 
@@ -836,92 +1255,87 @@ pub fn ws_banner_visible() -> bool {
     ensure_ws_banner_signal().get()
 }
 
-/// Monotonic counter incremented on every WebSocket reconnection recovery.
-/// Reactive views (e.g. Chats, Diff) can read this inside effects to auto-recover
-/// from transient load errors without manual Retry clicks.
-pub fn reconnect_epoch() -> u64 {
-    ensure_reconnect_epoch_signal().get()
-}
-
-fn execute_ws_actions(actions: Vec<WsAction>) {
-    sync_ws_signals();
-    drain_engine_emissions();
-
-    for action in actions {
-        match action {
-            WsAction::ScheduleBannerGrace {
-                timer_gen,
-                delay_ms,
-            } => {
-                let _ = set_timeout_root(Duration::from_millis(delay_ms.max(1)), move || {
-                    if engine().on_ws_banner_timer(timer_gen) {
-                        sync_ws_signals();
-                    }
-                });
-            }
-            WsAction::ScheduleReconnect {
-                timer_gen,
-                delay_ms,
-            } => {
-                let _ = set_timeout_root(Duration::from_millis(delay_ms.max(1)), move || {
-                    let next = engine().on_ws_reconnect_timer(timer_gen);
-                    execute_ws_actions(next);
-                });
-            }
-            WsAction::SchedulePingTimeout {
-                probe_gen,
-                delay_ms,
-            } => {
-                let _ = set_timeout_root(Duration::from_millis(delay_ms.max(1)), move || {
-                    let next = engine().on_ws_ping_timeout(probe_gen);
-                    execute_ws_actions(next);
-                });
-            }
-            WsAction::CheckAuthSession => {
-                let _ = spawn_root(async move {
-                    let res = auth_session_typed().await;
-                    let next = engine().on_auth_check_complete(&res).await;
-                    execute_ws_actions(next);
-                });
-            }
-            WsAction::SessionRevoked => {
-                notify_unauthorized_callbacks();
-            }
-            WsAction::OutboxOnReconnect { .. } | WsAction::FlushOutbox => {
-                bump_outbox_version();
-                flush_chat_outbox();
-            }
-            WsAction::SetOutboxOffline(offline) => {
-                bump_outbox_version();
-                if !offline {
-                    flush_chat_outbox();
-                }
-            }
-            WsAction::Connect { .. }
-            | WsAction::CloseSocket { .. }
-            | WsAction::SendPing { .. }
-            | WsAction::SendPresence
-            | WsAction::Resync => {}
-        }
-    }
-}
-
 pub fn reconnect_now() {
     install_ws_bridge();
-    let actions = engine().reconnect_now();
-    execute_ws_actions(actions);
+    let (should_connect, already_connected) = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if !st.authenticated {
+            return (false, false);
+        }
+        st.ws_wanted = true;
+        st.ws_attempt_failed = false;
+        st.consecutive_ws_failures = 0;
+        st.reconnect_ms = INITIAL_RECONNECT_MS;
+        st.reconnect_scheduled = false;
+        st.reconnect_timer_gen = st.reconnect_timer_gen.wrapping_add(1);
+        st.next_retry_at = None;
+        if st.ws_connected {
+            (false, true)
+        } else {
+            (true, false)
+        }
+    });
+    if should_connect {
+        set_ws_state(WsConnectionState::Reconnecting);
+        broadcast_event(BackendEvent::HostStatusChanged);
+        host_post("canban:ws:connect", json!({ "path": "/api/events" }));
+    } else if already_connected {
+        outbox_on_reconnect(now_ms());
+        broadcast_event(BackendEvent::local(AppEvent::Changed {
+            topic: "resync",
+            card_id: None,
+        }));
+    }
 }
 
 pub fn retry_ws_connect() {
     reconnect_now();
 }
 
+fn schedule_reconnect() {
+    let scheduled = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if !st.ws_wanted || !st.authenticated || st.reconnect_scheduled {
+            return None;
+        }
+        st.reconnect_scheduled = true;
+        st.reconnect_timer_gen = st.reconnect_timer_gen.wrapping_add(1);
+        let timer_gen = st.reconnect_timer_gen;
+        let current = st.reconnect_ms;
+        st.reconnect_ms = (current.saturating_mul(2)).min(MAX_RECONNECT_MS);
+        st.next_retry_at = Some(now_ms().saturating_add(current));
+        Some((timer_gen, current))
+    });
+    if let Some((timer_gen, ms)) = scheduled {
+        set_ws_state(WsConnectionState::Reconnecting);
+        broadcast_event(BackendEvent::HostStatusChanged);
+        set_timeout(Duration::from_millis(ms), move || {
+            let should_connect = STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                if st.reconnect_timer_gen != timer_gen {
+                    return false;
+                }
+                st.reconnect_scheduled = false;
+                st.next_retry_at = None;
+                if st.ws_wanted && st.authenticated && !st.ws_connected {
+                    st.ws_attempt_failed = false;
+                    true
+                } else {
+                    false
+                }
+            });
+            if should_connect {
+                set_ws_state(WsConnectionState::Reconnecting);
+                broadcast_event(BackendEvent::HostStatusChanged);
+                host_post("canban:ws:connect", json!({ "path": "/api/events" }));
+            }
+        });
+    }
+}
+
 pub fn install_ws_bridge() {
-    install_root_owner();
     let _ = ensure_ws_state_signal();
     let _ = ensure_ws_banner_signal();
-    let _ = ensure_reconnect_epoch_signal();
-    let _ = ensure_outbox_version_signal();
     let already = STATE.with(|s| {
         let mut st = s.borrow_mut();
         if st.ws_installed {
@@ -936,176 +1350,318 @@ pub fn install_ws_bridge() {
     }
 
     on_host_event("canban:ws:event", |payload| {
-        let eng = engine();
-        let ev_gen = payload.get("gen").and_then(Value::as_u64);
-        if let Some(g) = ev_gen
-            && g != eng.active_socket_gen()
-        {
-            return;
-        }
-        let kind = payload.get("type").and_then(Value::as_str).unwrap_or("");
-        if kind == "pong" {
-            let g = ev_gen.unwrap_or_else(|| eng.active_socket_gen());
-            let actions = eng.on_ws_pong(g);
-            execute_ws_actions(actions);
-            return;
-        }
-        if kind != "event" {
-            return;
-        }
-        let seq = payload.get("id").and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-        });
-        if let Some(seq_val) = seq {
-            eng.on_ws_event_seq(seq_val);
-        }
-        let topic_raw = payload
-            .get("topic")
-            .and_then(Value::as_str)
-            .unwrap_or("state");
-        let inner = payload.get("payload").cloned().unwrap_or(Value::Null);
-        if topic_raw == "chat.delta" {
-            if let Some(seq_val) = seq
-                && eng.is_duplicate_chat_delta_seq(seq_val)
-            {
-                return;
+        let now = now_ms();
+        let (event, gap_resync) = STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            let frame_seq = WebSyncEngine::extract_ws_frame_seq(payload);
+            let gap = st.sync.check_post_reconnect_frame_gap(frame_seq, now);
+            if gap {
+                st.ws_deferred_resync_timer_gen = st.ws_deferred_resync_timer_gen.wrapping_add(1);
             }
-            if let Some(delta) = parse_chat_delta_payload(&inner, seq) {
-                broadcast_chat_delta(delta);
-                return;
-            }
-            // Fall through on unparseable `chat.delta` so `"chat"` triggers a safe reload.
-        }
-        let host_id = inner
-            .get("host_id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("local")
-            .to_owned();
-        let event = match topic_raw {
-            "utilities.changed" => BackendEvent::UtilitiesChanged {
-                host_id,
-                state: inner,
-            },
-            "usage.changed" => BackendEvent::UsageChanged {
-                host_id,
-                state: inner,
-            },
-            "update.changed" => BackendEvent::UpdateChanged {
-                host_id,
-                state: inner,
-            },
-            "herdr.install" => BackendEvent::HerdrInstall {
-                host_id,
-                state: inner,
-            },
-            "orchestration.delta" => BackendEvent::OrchestrationDelta {
-                host_id,
-                seq: seq.unwrap_or(0),
-                thread_id: inner
-                    .get("thread_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-                swarm_id: inner
-                    .get("swarm_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                run_id: inner
-                    .get("run_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                board_head_seq: inner.get("board_head_seq").and_then(Value::as_u64),
-            },
-            _ => {
-                let card_id = inner
-                    .get("card_id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                BackendEvent::Host {
-                    host_id,
-                    event: AppEvent::Changed {
-                        topic: static_topic(topic_raw),
-                        card_id,
-                    },
+            let ev = st.sync.parse_ws_event_frame(payload, now);
+            if let Some(BackendEvent::ChatDelta { ref patch, .. }) = ev {
+                let should_persist = patch.as_ref().is_none_or(|p| {
+                    serde_json::from_value::<ChatDeltaPatch>(p.clone())
+                        .is_ok_and(|dp| matches!(dp, ChatDeltaPatch::FullMessage { .. }))
+                });
+                if should_persist {
+                    persist_cache_storage_if_ready(&st);
                 }
             }
-        };
-        broadcast_event(event);
+            (ev, gap)
+        });
+        let already_resync = event.as_ref().is_some_and(|ev| {
+            matches!(
+                ev.app_event(),
+                Some(AppEvent::Changed {
+                    topic: "resync",
+                    ..
+                })
+            )
+        });
+        if let Some(ev) = event {
+            broadcast_event(ev);
+        }
+        if gap_resync && !already_resync {
+            broadcast_event(BackendEvent::local(AppEvent::Changed {
+                topic: "resync",
+                card_id: None,
+            }));
+        }
     });
 
     on_host_event("canban:ws:state", |payload| {
-        let eng = engine();
         let state = payload.get("state").and_then(Value::as_str).unwrap_or("");
-        let sock_gen = payload
-            .get("gen")
-            .and_then(Value::as_u64)
-            .unwrap_or_else(|| eng.active_socket_gen());
-        let close_code = payload
-            .get("code")
-            .and_then(Value::as_u64)
-            .and_then(|c| u16::try_from(c).ok());
+        let now = now_ms();
         match state {
             "open" => {
-                let actions = eng.on_ws_open(sock_gen);
-                execute_ws_actions(actions);
-            }
-            "closed" => {
-                let _ = spawn_root(async move {
-                    let actions = eng.on_ws_closed(sock_gen, close_code).await;
-                    execute_ws_actions(actions);
+                let (plan, deferred_timer, is_reconnect) = STATE.with(|s| {
+                    let mut st = s.borrow_mut();
+                    st.ws_connected = true;
+                    st.ws_attempt_failed = false;
+                    st.consecutive_ws_failures = 0;
+                    st.reconnect_ms = INITIAL_RECONNECT_MS;
+                    st.reconnect_scheduled = false;
+                    st.reconnect_timer_gen = st.reconnect_timer_gen.wrapping_add(1);
+                    st.next_retry_at = None;
+                    st.ws_banner_timer_gen = st.ws_banner_timer_gen.wrapping_add(1);
+                    st.ws_deferred_resync_timer_gen =
+                        st.ws_deferred_resync_timer_gen.wrapping_add(1);
+                    let is_reconnect = st.ws_had_open || st.ws_had_disconnect;
+                    st.ws_had_open = true;
+                    st.ws_had_disconnect = false;
+                    let plan = st.sync.on_ws_open_plan(is_reconnect, now);
+                    let timer = match plan {
+                        WsReconnectPlan::DeferredResync(delay_ms) => Some((
+                            st.ws_deferred_resync_timer_gen,
+                            st.session_gen,
+                            delay_ms.max(1),
+                        )),
+                        WsReconnectPlan::ImmediateResync | WsReconnectPlan::NoResync => None,
+                    };
+                    (plan, timer, is_reconnect)
                 });
+                set_ws_state(WsConnectionState::Connected);
+                set_ws_banner_visible(false);
+                if is_reconnect {
+                    bump_reconnect_epoch();
+                }
+                broadcast_event(BackendEvent::HostStatusChanged);
+                send_presence(FOREGROUND.with(Cell::get));
+                outbox_on_reconnect(now);
+                match plan {
+                    WsReconnectPlan::ImmediateResync => {
+                        broadcast_event(BackendEvent::local(AppEvent::Changed {
+                            topic: "resync",
+                            card_id: None,
+                        }));
+                    }
+                    WsReconnectPlan::DeferredResync(_) => {
+                        if let Some((timer_gen, captured_session_gen, delay_ms)) = deferred_timer {
+                            set_timeout(Duration::from_millis(delay_ms), move || {
+                                let should_fire = STATE.with(|s| {
+                                    let mut st = s.borrow_mut();
+                                    if st.ws_deferred_resync_timer_gen != timer_gen
+                                        || st.session_gen != captured_session_gen
+                                        || !st.authenticated
+                                        || !st.ws_connected
+                                        || !st.sync.awaiting_post_reconnect_frame
+                                    {
+                                        return false;
+                                    }
+                                    st.sync.awaiting_post_reconnect_frame = false;
+                                    st.sync.seq_at_disconnect = None;
+                                    st.sync.coalescer.should_resync_on_reconnect(now_ms(), true)
+                                });
+                                if should_fire {
+                                    broadcast_event(BackendEvent::local(AppEvent::Changed {
+                                        topic: "resync",
+                                        card_id: None,
+                                    }));
+                                }
+                            });
+                        }
+                    }
+                    WsReconnectPlan::NoResync => {}
+                }
             }
-            "error" => {
-                let actions = eng.on_ws_error(sock_gen);
-                execute_ws_actions(actions);
+            "closed" | "error" => {
+                let close_code = payload.get("code").and_then(Value::as_u64);
+                let is_auth_close = matches!(close_code, Some(4401 | 4001 | 1008));
+                let (
+                    auth_check_mode,
+                    captured_session_gen,
+                    next_state,
+                    show_banner_now,
+                    banner_grace_timer,
+                ) = STATE.with(|s| {
+                    let mut st = s.borrow_mut();
+                    st.ws_connected = false;
+                    st.ws_had_disconnect = true;
+                    st.ws_deferred_resync_timer_gen =
+                        st.ws_deferred_resync_timer_gen.wrapping_add(1);
+                    if st.authenticated && st.ws_wanted {
+                        st.consecutive_ws_failures = st.consecutive_ws_failures.saturating_add(1);
+                    }
+                    if !st.ws_attempt_failed {
+                        st.ws_attempt_failed = true;
+                        st.sync.on_ws_disconnect(now);
+                    }
+                    let next = if st.authenticated && st.ws_wanted {
+                        WsConnectionState::Reconnecting
+                    } else {
+                        WsConnectionState::Disconnected
+                    };
+                    let show_now = st.authenticated
+                        && st.ws_wanted
+                        && st.sync.coalescer.should_show_banner(now);
+                    let grace_timer = if !show_now && st.authenticated && st.ws_wanted {
+                        let delay = st
+                            .sync
+                            .coalescer
+                            .disconnected_since_ms()
+                            .map(|since| {
+                                since
+                                    .saturating_add(st.sync.coalescer.banner_grace_ms)
+                                    .saturating_sub(now)
+                            })
+                            .unwrap_or(st.sync.coalescer.banner_grace_ms)
+                            .max(1);
+                        st.ws_banner_timer_gen = st.ws_banner_timer_gen.wrapping_add(1);
+                        Some((st.ws_banner_timer_gen, delay))
+                    } else {
+                        None
+                    };
+                    // 0 = none, 1 = blocking auth check (explicit auth close code),
+                    // 2 = non-blocking background auth check (repeated WS failures >= 2, e.g. HTTP 401 -> 1006).
+                    let mode: u8 = if st.authenticated && st.ws_wanted && !st.auth_checking {
+                        if is_auth_close {
+                            st.auth_checking = true;
+                            1
+                        } else if st.consecutive_ws_failures >= 2 {
+                            st.auth_checking = true;
+                            2
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    (mode, st.session_gen, next, show_now, grace_timer)
+                });
+                set_ws_state(next_state);
+                set_ws_banner_visible(show_banner_now);
+                broadcast_event(BackendEvent::HostStatusChanged);
+                if let Some((timer_gen, delay_ms)) = banner_grace_timer {
+                    set_timeout(Duration::from_millis(delay_ms), move || {
+                        let should_show = STATE.with(|s| {
+                            let st = s.borrow();
+                            st.ws_banner_timer_gen == timer_gen
+                                && st.authenticated
+                                && st.ws_wanted
+                                && !st.ws_connected
+                                && st.sync.coalescer.should_show_banner(now_ms())
+                        });
+                        if should_show {
+                            set_ws_banner_visible(true);
+                        }
+                    });
+                }
+                match auth_check_mode {
+                    1 => {
+                        // Explicit auth close code (4401/4001/1008): verify session before reconnecting.
+                        spawn(async move {
+                            let res = probe_auth_session().await;
+                            let still_same_session = STATE.with(|s| {
+                                let mut st = s.borrow_mut();
+                                if st.session_gen != captured_session_gen {
+                                    return false;
+                                }
+                                st.auth_checking = false;
+                                true
+                            });
+                            if !still_same_session {
+                                return;
+                            }
+                            match res {
+                                Ok(session) if !session.authenticated => {
+                                    notify_unauthorized();
+                                }
+                                Ok(session) => {
+                                    set_authenticated(&session);
+                                    schedule_reconnect();
+                                }
+                                Err(_) => {
+                                    schedule_reconnect();
+                                }
+                            }
+                        });
+                    }
+                    2 => {
+                        // Repeated failures (>= 2, e.g. HTTP 401 upgrade -> browser close code 1006):
+                        // schedule reconnect non-blockingly AND probe auth session in background so
+                        // revoked/expired sessions still cleanly log out and clear localStorage.
+                        schedule_reconnect();
+                        spawn(async move {
+                            let res = probe_auth_session().await;
+                            let still_same_session = STATE.with(|s| {
+                                let mut st = s.borrow_mut();
+                                if st.session_gen != captured_session_gen {
+                                    return false;
+                                }
+                                st.auth_checking = false;
+                                true
+                            });
+                            if !still_same_session {
+                                return;
+                            }
+                            if let Ok(session) = res {
+                                if !session.authenticated {
+                                    notify_unauthorized();
+                                } else {
+                                    set_authenticated(&session);
+                                }
+                            }
+                        });
+                    }
+                    _ => {
+                        schedule_reconnect();
+                    }
+                }
             }
             _ => {}
-        }
-    });
-
-    on_host_event("canban:net:state", |payload| {
-        let online = payload
-            .get("online")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        let pageshow = payload
-            .get("pageshow")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let was_online = ONLINE.with(|o| o.replace(online));
-        if pageshow && online && was_online {
-            // Already online: run single foreground liveness check without double connect/ping.
-            on_foreground();
-        } else {
-            let actions = engine().on_network_change(online);
-            execute_ws_actions(actions);
         }
     });
 }
 
 pub fn connect_events() {
     install_ws_bridge();
-    init_chat_outbox();
-    init_chat_cache();
-    let actions = engine().connect_ws();
-    execute_ws_actions(actions);
+    init_sync_storage();
+    let already_connected = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.ws_wanted = true;
+        st.ws_attempt_failed = false;
+        st.consecutive_ws_failures = 0;
+        st.reconnect_ms = INITIAL_RECONNECT_MS;
+        st.reconnect_scheduled = false;
+        st.reconnect_timer_gen = st.reconnect_timer_gen.wrapping_add(1);
+        st.next_retry_at = None;
+        st.ws_connected
+    });
+    if !already_connected {
+        set_ws_state(WsConnectionState::Reconnecting);
+    }
+    host_post("canban:ws:connect", json!({ "path": "/api/events" }));
 }
 
 pub fn disconnect_events() {
-    let actions = engine().disconnect_ws();
-    execute_ws_actions(actions);
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.ws_wanted = false;
+        st.ws_connected = false;
+        st.ws_had_disconnect = false;
+        st.ws_attempt_failed = false;
+        st.consecutive_ws_failures = 0;
+        st.reconnect_scheduled = false;
+        st.reconnect_timer_gen = st.reconnect_timer_gen.wrapping_add(1);
+        st.next_retry_at = None;
+        st.ws_banner_timer_gen = st.ws_banner_timer_gen.wrapping_add(1);
+        st.ws_deferred_resync_timer_gen = st.ws_deferred_resync_timer_gen.wrapping_add(1);
+        st.sync.coalescer = ReconnectCoalescer::default();
+        st.sync.seq_at_disconnect = None;
+        st.sync.awaiting_post_reconnect_frame = false;
+    });
+    set_ws_state(WsConnectionState::Disconnected);
+    set_ws_banner_visible(false);
+    host_post("canban:ws:close", json!({}));
 }
 
 pub fn send_presence(foreground: bool) {
     FOREGROUND.with(|f| f.set(foreground));
-    let eng = engine();
-    if eng.ws_is_connected() {
-        let sock_gen = eng.active_socket_gen();
-        let _ = BrowserWebHost.ws_send(
-            sock_gen,
+    let connected = STATE.with(|s| s.borrow().ws_connected);
+    if connected {
+        host_post(
+            "canban:ws:send",
             json!({
                 "type": "presence",
                 "foreground": foreground,
@@ -1115,187 +1671,386 @@ pub fn send_presence(foreground: bool) {
 }
 
 pub fn on_foreground() {
-    FOREGROUND.with(|f| f.set(true));
-    let actions = engine().on_foreground();
-    execute_ws_actions(actions);
+    send_presence(true);
+    let should_reconnect = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if st.authenticated && st.ws_wanted && !st.ws_connected {
+            st.ws_attempt_failed = false;
+            true
+        } else {
+            false
+        }
+    });
+    if should_reconnect {
+        set_ws_state(WsConnectionState::Reconnecting);
+        host_post("canban:ws:connect", json!({ "path": "/api/events" }));
+    } else {
+        if STATE.with(|s| s.borrow().ws_connected) {
+            host_post("canban:ws:send", json!({ "type": "ping" }));
+        }
+        outbox_on_reconnect(now_ms());
+    }
     if STATE.with(|s| s.borrow().push_installed) {
         request_push_status();
     }
 }
 
-fn ensure_outbox_version_signal() -> Signal<u64> {
-    STATE.with(|s| {
+fn init_sync_storage() {
+    let (load_outbox, load_cache) = STATE.with(|s| {
         let mut st = s.borrow_mut();
-        if let Some(sig) = st.outbox_version {
-            sig
-        } else {
-            let sig = signal(0u64);
-            st.outbox_version = Some(sig);
-            sig
+        if !st.authenticated {
+            return (None, None);
         }
-    })
-}
-
-fn bump_outbox_version() {
-    let sig = ensure_outbox_version_signal();
-    let next = sig.get_untracked().wrapping_add(1);
-    let _ = sig.try_set(next);
-}
-
-pub fn init_chat_outbox() {
-    let _ = ensure_outbox_version_signal();
-    if engine().is_storage_loaded() {
-        return;
-    }
-    let _ = spawn_root(async move {
-        engine().ensure_storage_loaded().await;
-        bump_outbox_version();
-        flush_chat_outbox();
+        let session_gen = st.session_gen;
+        let outbox_session = if !st.outbox_loaded && !st.outbox_loading {
+            st.outbox_loading = true;
+            Some((st.sync.session_id.clone(), session_gen))
+        } else {
+            None
+        };
+        let cache_session = if !st.cache_loaded && !st.cache_loading {
+            st.cache_loading = true;
+            Some((st.sync.session_id.clone(), session_gen))
+        } else {
+            None
+        };
+        (outbox_session, cache_session)
     });
-}
 
-pub fn enqueue_chat_send(thread_id: String, content: String, steer: bool) -> String {
-    init_chat_outbox();
-    let (key, loaded) = engine().enqueue_chat_send_sync(thread_id, content, steer);
-    bump_outbox_version();
-    if loaded {
-        let _ = spawn_root(async move {
-            engine().persist_outbox_now().await;
+    if let Some((expected_session, captured_session_gen)) = load_outbox {
+        spawn(async move {
+            let raw_opt = host_call(
+                "canban:storage:get",
+                json!({ "key": WEB_OUTBOX_STORAGE_KEY }),
+            )
+            .await
+            .ok()
+            .and_then(|val| val.get("value").and_then(Value::as_str).map(str::to_owned));
+
+            let (imported, should_flush) = STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                if st.session_gen != captured_session_gen {
+                    return (false, false);
+                }
+                st.outbox_loading = false;
+                if !st.authenticated || st.sync.session_id != expected_session {
+                    for waiter in st.outbox_load_waiters.drain(..) {
+                        let _ = waiter.send(());
+                    }
+                    return (false, false);
+                }
+                st.outbox_loaded = true;
+                let mut changed = false;
+                if let Some(raw) = raw_opt {
+                    if st.sync.import_outbox_json(&raw) {
+                        changed = !st.sync.outbox.is_empty();
+                    } else {
+                        // Drop corrupt or mismatched-session persisted outbox cleanly.
+                        persist_outbox_storage(&st.sync);
+                    }
+                }
+                if !st.sync.outbox.is_empty() {
+                    st.projection_dirty = true;
+                    persist_outbox_storage(&st.sync);
+                }
+                for waiter in st.outbox_load_waiters.drain(..) {
+                    let _ = waiter.send(());
+                }
+                (changed, true)
+            });
+            if imported {
+                broadcast_event(BackendEvent::local(AppEvent::Changed {
+                    topic: "application",
+                    card_id: None,
+                }));
+                broadcast_event(BackendEvent::HostStatusChanged);
+            }
+            if should_flush {
+                flush_outbox();
+            }
         });
     }
-    flush_chat_outbox();
-    key
-}
 
-pub fn pending_chat_outbox_for_thread(thread_id: &str) -> Vec<(QueuedChatSend, bool)> {
-    let _ = ensure_outbox_version_signal().get();
-    engine().pending_outbox_for_thread(thread_id)
+    if let Some((expected_session, captured_session_gen)) = load_cache {
+        spawn(async move {
+            let raw_opt = host_call(
+                "canban:storage:get",
+                json!({ "key": WEB_READ_CACHE_STORAGE_KEY }),
+            )
+            .await
+            .ok()
+            .and_then(|val| val.get("value").and_then(Value::as_str).map(str::to_owned));
+
+            STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                if st.session_gen != captured_session_gen {
+                    return;
+                }
+                st.cache_loading = false;
+                if !st.authenticated || st.sync.session_id != expected_session {
+                    return;
+                }
+                st.cache_loaded = true;
+                if let Some(raw) = raw_opt
+                    && !st.sync.import_cache_json(&raw)
+                {
+                    persist_cache_storage(&st.sync);
+                }
+                if !st.sync.reads.is_empty() {
+                    persist_cache_storage(&st.sync);
+                }
+            });
+        });
+    }
 }
 
 fn schedule_outbox_retry() {
     let next_timer = STATE.with(|s| {
         let mut st = s.borrow_mut();
-        let wakeup_ms = st.engine.next_outbox_wakeup_ms()?;
-        let delay_ms = wakeup_ms.saturating_sub(now_ms()).max(50);
+        if !st.authenticated || is_offline(&st) {
+            return None;
+        }
+        let wakeup_ms = st.sync.next_retry_wakeup_ms()?;
+        let delay_ms = wakeup_ms.saturating_sub(now_ms());
         st.outbox_retry_timer_gen = st.outbox_retry_timer_gen.wrapping_add(1);
         Some((st.outbox_retry_timer_gen, delay_ms))
     });
     if let Some((timer_gen, delay_ms)) = next_timer {
-        let _ = set_timeout_root(Duration::from_millis(delay_ms), move || {
+        set_timeout(Duration::from_millis(delay_ms), move || {
             let still_current = STATE.with(|s| s.borrow().outbox_retry_timer_gen == timer_gen);
             if still_current {
-                flush_chat_outbox();
+                flush_outbox();
             }
         });
     }
 }
 
-pub fn flush_chat_outbox() {
-    let already = STATE.with(|s| {
+fn outbox_on_reconnect(now: u64) {
+    let has_items = STATE.with(|s| {
         let mut st = s.borrow_mut();
-        if st.outbox_flushing || !st.engine.is_authenticated() {
-            true
-        } else {
-            st.outbox_flushing = true;
-            false
+        if !st.authenticated || st.sync.outbox.is_empty() {
+            return false;
+        }
+        st.sync.on_reconnect(now);
+        true
+    });
+    if has_items {
+        flush_outbox();
+    }
+}
+
+pub fn flush_outbox() {
+    enum FlushStart {
+        Run { session_gen: u64, flush_gen: u64 },
+        NeedLoad,
+        Skip,
+    }
+    let start = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if !st.authenticated || st.flush_running || is_offline(&st) {
+            return FlushStart::Skip;
+        }
+        if !st.outbox_loaded {
+            return FlushStart::NeedLoad;
+        }
+        if st.sync.outbox.is_empty() {
+            return FlushStart::Skip;
+        }
+        st.flush_running = true;
+        st.flush_gen = st.flush_gen.wrapping_add(1);
+        FlushStart::Run {
+            session_gen: st.session_gen,
+            flush_gen: st.flush_gen,
         }
     });
-    if already {
-        return;
-    }
-    let _ = spawn_root(async move {
-        let _guard = OutboxFlushGuard;
-        let (acked, transient, permanent) = engine().flush_outbox_once().await;
-        drop(_guard);
-        drain_engine_emissions();
-        if acked > 0 || transient > 0 || permanent > 0 {
-            bump_outbox_version();
+    let (captured_session_gen, captured_flush_gen) = match start {
+        FlushStart::Run {
+            session_gen,
+            flush_gen,
+        } => (session_gen, flush_gen),
+        FlushStart::NeedLoad => {
+            init_sync_storage();
+            return;
         }
-        if !engine().is_authenticated() {
-            notify_unauthorized_callbacks();
-        } else {
+        FlushStart::Skip => {
+            schedule_outbox_retry();
+            return;
+        }
+    };
+
+    spawn(async move {
+        let mut any_changed = false;
+        loop {
+            let step = STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                if st.session_gen != captured_session_gen
+                    || st.flush_gen != captured_flush_gen
+                    || !st.authenticated
+                    || !st.outbox_loaded
+                    || is_offline(&st)
+                {
+                    return None;
+                }
+                st.sync.next_ready_replay(now_ms())
+            });
+            let Some(step) = step else {
+                break;
+            };
+            match raw_rpc_call(step.method, &step.params).await {
+                Ok(reply) => {
+                    let now = now_ms();
+                    let applied = STATE.with(|s| {
+                        let mut st = s.borrow_mut();
+                        if st.session_gen != captured_session_gen
+                            || st.flush_gen != captured_flush_gen
+                            || !st.authenticated
+                        {
+                            return None;
+                        }
+                        let outcome = st.sync.record_replay_ok(&step.mutation_id, &reply, now);
+                        st.projection_dirty = true;
+                        persist_outbox_storage_if_ready(&st);
+                        persist_cache_storage_if_ready(&st);
+                        Some((outcome, st.sync.host_id.clone()))
+                    });
+                    let Some((outcome, host_id)) = applied else {
+                        break;
+                    };
+                    any_changed = true;
+                    if let ReplayOutcome::Applied {
+                        method,
+                        emitted_chat_delta,
+                    } = outcome
+                    {
+                        if emitted_chat_delta
+                            && let Some(msg_val) = reply.get("message")
+                            && let Some(tid) = msg_val
+                                .get("thread_id")
+                                .and_then(Value::as_str)
+                                .or_else(|| step.params.get("thread_id").and_then(Value::as_str))
+                        {
+                            broadcast_event(BackendEvent::ChatDelta {
+                                host_id: host_id.clone(),
+                                thread_id: tid.to_owned(),
+                                patch: None,
+                                message: Some(msg_val.clone()),
+                            });
+                        }
+                        if method.starts_with("chat.") {
+                            broadcast_event(BackendEvent::local(AppEvent::Changed {
+                                topic: "chat",
+                                card_id: None,
+                            }));
+                        }
+                    }
+                }
+                Err(RpcCallError::Unauthorized) => {
+                    break;
+                }
+                Err(RpcCallError::Transport(err_msg)) => {
+                    let now = now_ms();
+                    let still_current = STATE.with(|s| {
+                        let mut st = s.borrow_mut();
+                        if st.session_gen != captured_session_gen
+                            || st.flush_gen != captured_flush_gen
+                            || !st.authenticated
+                        {
+                            return false;
+                        }
+                        let _ = st
+                            .sync
+                            .record_replay_err(&step.mutation_id, &err_msg, true, now);
+                        st.projection_dirty = true;
+                        persist_outbox_storage_if_ready(&st);
+                        true
+                    });
+                    if still_current {
+                        any_changed = true;
+                    }
+                    break;
+                }
+                Err(RpcCallError::Server(err_msg)) => {
+                    let mut refreshed_snap: Option<Snapshot> = None;
+                    let mut refresh_transport_err = false;
+                    if WebSyncEngine::needs_snapshot_refresh(&err_msg) {
+                        match raw_rpc_call("app.state", &json!({ "view": "mobile" })).await {
+                            Ok(val) => {
+                                if let Ok((cfg, snap)) = decode_snapshot_envelope(val) {
+                                    let still_current = STATE.with(|s| {
+                                        let mut st = s.borrow_mut();
+                                        if st.session_gen != captured_session_gen
+                                            || st.flush_gen != captured_flush_gen
+                                            || !st.authenticated
+                                        {
+                                            return false;
+                                        }
+                                        if let Some(cfg) = cfg {
+                                            st.cached_config = cfg;
+                                        }
+                                        true
+                                    });
+                                    if !still_current {
+                                        break;
+                                    }
+                                    refreshed_snap = Some(snap);
+                                }
+                            }
+                            Err(RpcCallError::Unauthorized) => break,
+                            Err(RpcCallError::Transport(_)) => {
+                                refresh_transport_err = true;
+                            }
+                            Err(RpcCallError::Server(_)) => {}
+                        }
+                    }
+                    let now = now_ms();
+                    let recorded = STATE.with(|s| {
+                        let mut st = s.borrow_mut();
+                        if st.session_gen != captured_session_gen
+                            || st.flush_gen != captured_flush_gen
+                            || !st.authenticated
+                        {
+                            return None;
+                        }
+                        let outcome = st.sync.record_replay_err_with_snapshot(
+                            &step.mutation_id,
+                            &err_msg,
+                            refresh_transport_err,
+                            refreshed_snap,
+                            now,
+                        );
+                        st.projection_dirty = true;
+                        persist_outbox_storage_if_ready(&st);
+                        Some(outcome)
+                    });
+                    let Some(outcome) = recorded else {
+                        break;
+                    };
+                    any_changed = true;
+                    if matches!(outcome, ReplayOutcome::StoppedConnection) {
+                        break;
+                    }
+                }
+            }
+        }
+        let still_current = STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            if st.flush_gen == captured_flush_gen {
+                st.flush_running = false;
+            }
+            st.session_gen == captured_session_gen && st.flush_gen == captured_flush_gen
+        });
+        if still_current {
+            if any_changed {
+                broadcast_event(BackendEvent::local(AppEvent::Changed {
+                    topic: "application",
+                    card_id: None,
+                }));
+                broadcast_event(BackendEvent::HostStatusChanged);
+            }
             schedule_outbox_retry();
         }
     });
 }
-
-pub fn init_chat_cache() {
-    if engine().is_storage_loaded() {
-        return;
-    }
-    let _ = spawn_root(async move {
-        engine().ensure_storage_loaded().await;
-    });
-}
-
-pub fn cached_chat_messages(thread_id: &str) -> Vec<ChatMessage> {
-    init_chat_cache();
-    engine().cached_chat_messages(thread_id)
-}
-
-pub fn plan_chat_thread_sync(
-    thread_id: &str,
-    server_last_seq: u64,
-    open_actions_changed: bool,
-    force_full: bool,
-) -> ChatSyncPlan {
-    init_chat_cache();
-    engine().plan_chat_thread_sync(thread_id, server_last_seq, open_actions_changed, force_full)
-}
-
-pub fn store_chat_full_page(thread_id: &str, messages: Vec<ChatMessage>) {
-    if engine().store_chat_full_page_sync(thread_id, messages) {
-        let _ = spawn_root(async move {
-            engine().persist_chat_cache_now().await;
-        });
-    }
-}
-
-pub fn merge_chat_incremental_page(
-    thread_id: &str,
-    after_sequence: u64,
-    fetched: Vec<ChatMessage>,
-) -> (ChatCacheMergeOutcome, Vec<ChatMessage>) {
-    let (outcome, merged, should_persist) =
-        engine().merge_chat_incremental_page_sync(thread_id, after_sequence, fetched);
-    if should_persist {
-        let _ = spawn_root(async move {
-            engine().persist_chat_cache_now().await;
-        });
-    }
-    (outcome, merged)
-}
-
-pub fn prepend_chat_earlier_page(thread_id: &str, fetched: Vec<ChatMessage>) -> Vec<ChatMessage> {
-    let (merged, should_persist) = engine().prepend_chat_earlier_page_sync(thread_id, fetched);
-    if should_persist {
-        let _ = spawn_root(async move {
-            engine().persist_chat_cache_now().await;
-        });
-    }
-    merged
-}
-
-pub fn apply_cached_chat_delta(thread_id: &str, patch: &ChatDeltaPatch) {
-    let (_, should_persist) = engine().apply_cached_chat_delta_sync(thread_id, patch);
-    if should_persist {
-        let _ = spawn_root(async move {
-            engine().persist_chat_cache_now().await;
-        });
-    }
-}
-
-pub fn prune_chat_cache_threads(valid_ids: &BTreeSet<String>) {
-    if engine().prune_chat_cache_threads_sync(valid_ids) {
-        let _ = spawn_root(async move {
-            engine().persist_chat_cache_now().await;
-        });
-    }
-}
-
-// ============================================================================
-// Web Push Bridge & ServiceWorker Deep-Link Navigation
-// ============================================================================
 
 fn set_push_status_val(status: WebPushStatus) {
     let sig = STATE.with(|s| s.borrow().push_status);
@@ -1556,7 +2311,7 @@ pub fn request_push_status() {
     host_post("canban:push:status", json!({}));
     let should_prefetch = STATE.with(|s| {
         let mut st = s.borrow_mut();
-        if st.engine.is_authenticated() && st.vapid_public_key.is_none() && !st.vapid_prefetching {
+        if st.authenticated && st.vapid_public_key.is_none() && !st.vapid_prefetching {
             st.vapid_prefetching = true;
             true
         } else {

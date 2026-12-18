@@ -193,11 +193,13 @@ pub fn terminal_font(ui: Ui) -> Value {
 
 /// Pre-warms the installed terminal font catalog on a background thread without blocking UI frames.
 pub fn ensure_fonts_loaded(ui: Ui) {
-    if ui.installed_fonts.with_untracked(Option::is_some) {
-        return;
-    }
+    #[cfg(not(feature = "native-client"))]
+    let _ = ui;
     #[cfg(feature = "native-client")]
     {
+        if ui.installed_fonts.with_untracked(Option::is_some) {
+            return;
+        }
         if let Some(cached) = canban_terminal::try_installed_fonts() {
             ui.installed_fonts.set(Some(cached));
             return;

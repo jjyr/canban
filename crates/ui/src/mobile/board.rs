@@ -1887,16 +1887,21 @@ pub(crate) fn create_card_sheet_body(
                     if let Some(a) = asg {
                         params["assignee"] = json!(a);
                     }
-                    dispatch_complete(ui, "card.create", params, move |res| {
+                    dispatch_complete_concurrent(ui, "card.create", params, move |res| {
                         let _ = busy.try_set(false);
-                        if res.is_ok() {
-                            let _ = state.board_stage.try_set(next_stage.clone());
-                            let _ = state.recent_created_stage.try_set(Some(next_stage));
-                            if matches!(
-                                state.sheet.try_get().flatten(),
-                                Some(MobileSheet::CreateCard(_))
-                            ) {
-                                state.close_sheet();
+                        match res {
+                            Ok(_) => {
+                                let _ = state.board_stage.try_set(next_stage.clone());
+                                let _ = state.recent_created_stage.try_set(Some(next_stage));
+                                if matches!(
+                                    state.sheet.try_get().flatten(),
+                                    Some(MobileSheet::CreateCard(_))
+                                ) {
+                                    state.close_sheet();
+                                }
+                            }
+                            Err(err) => {
+                                ui.notify_error(format!("Failed to create Card: {err}"));
                             }
                         }
                     });

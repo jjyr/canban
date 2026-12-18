@@ -2,11 +2,13 @@
 //! `SegmentedControl`, reusing the shared Conversation thread & composer from `mobile/chats.rs`
 //! alongside Task workflow retry/review banners, Edit Card sheet, and Rework sheet.
 #[cfg(not(target_arch = "wasm32"))]
+use super::chrome::empty_state;
+#[cfg(not(target_arch = "wasm32"))]
 use super::terminals;
 use super::{
     CardSegment, MobileSheet, MobileState,
     chrome::{
-        MOBILE_BODY, empty_state, hairline_divider, ios_header_reconnect_item, is_ios, mobile_body,
+        MOBILE_BODY, hairline_divider, ios_header_reconnect_item, is_ios, mobile_body,
         mobile_button, mobile_field, mobile_footnote, mobile_header_reconnect_indicator,
         mobile_inline_button, mobile_segmented_control, mobile_subhead, mobile_title,
         section_header, surface_block, trigger_haptic,
@@ -230,10 +232,11 @@ fn deliver_card(ui: Ui, card_id: &str, rev: u64, has_deliver_run: bool) {
         return;
     }
     if has_deliver_run {
-        dispatch(
+        dispatch_complete_concurrent(
             ui,
             "workflow.deliver",
             json!({"card_id": card_id, "revision": rev}),
+            |_| {},
         );
     } else if let Some(card) = ui
         .snapshot
@@ -310,20 +313,22 @@ fn conversation_view(
                                 }
                                 match &retry_kind {
                                     WorkflowRetryKind::Deliver => {
-                                        dispatch(
+                                        dispatch_complete_concurrent(
                                             ui,
                                             "workflow.deliver",
                                             json!({
                                                 "card_id": cid_retry,
                                                 "revision": rev_retry,
                                             }),
+                                            |_| {},
                                         );
                                     }
                                     WorkflowRetryKind::Agent(tid) => {
-                                        dispatch(
+                                        dispatch_complete_concurrent(
                                             ui,
                                             "execution.retry",
                                             json!({ "terminal_id": tid }),
+                                            |_| {},
                                         );
                                     }
                                 }
@@ -357,7 +362,7 @@ fn conversation_view(
                             if is_deliver {
                                 deliver_card(ui, &cid_deliver, rev, true);
                             } else {
-                                dispatch(
+                                dispatch_complete_concurrent(
                                     ui,
                                     "workflow.decide",
                                     json!({
@@ -366,6 +371,7 @@ fn conversation_view(
                                         "revision": rev,
                                         "decision": "approve",
                                     }),
+                                    |_| {},
                                 );
                             }
                         },
@@ -1136,10 +1142,7 @@ pub(crate) fn edit_card_sheet_body(
         .child(
             mobile_button("Save", Variant::Primary, move |_| {
                 let t = title.get_untracked().trim().to_owned();
-                if t.is_empty()
-                    || ui.is_entity_pending_untracked(&card_id)
-                    || ui.is_method_pending("card.update")
-                {
+                if t.is_empty() || ui.is_entity_pending_untracked(&card_id) {
                     return;
                 }
                 let b = body.get_untracked();
@@ -1175,7 +1178,7 @@ pub(crate) fn edit_card_sheet_body(
                 let pid_cb = init_project_id.clone();
                 let t_cb = t.clone();
                 let b_cb = b.clone();
-                dispatch_complete(
+                dispatch_complete_concurrent(
                     ui,
                     "card.update",
                     json!({
@@ -1215,11 +1218,7 @@ pub(crate) fn edit_card_sheet_body(
                     },
                 );
             })
-            .disabled(move || {
-                ui.is_entity_pending(&cid_disabled)
-                    || ui.is_method_pending("card.update")
-                    || title.get().trim().is_empty()
-            }),
+            .disabled(move || ui.is_entity_pending(&cid_disabled) || title.get().trim().is_empty()),
         )
 }
 
@@ -1285,8 +1284,8 @@ pub(crate) fn rework_sheet_body(ui: Ui, state: MobileState, card_id: String) -> 
                             return;
                         }
                         if let Some((run_id, visit)) = &run_opt {
-                            busy.set(true);
-                            dispatch_complete(
+                            state.close_sheet();
+                            dispatch_complete_concurrent(
                                 ui,
                                 "workflow.decide",
                                 json!({
@@ -1296,20 +1295,26 @@ pub(crate) fn rework_sheet_body(ui: Ui, state: MobileState, card_id: String) -> 
                                     "decision": "rework",
                                     "feedback": note,
                                 }),
-                                move |_| {
-                                    busy.try_set(false);
-                                    state.close_sheet();
+                                move |res| {
+                                    let _ = busy.try_set(false);
+                                    if let Err(err) = res {
+                                        ui.notify_error(format!(
+                                            "Failed to return for rework: {err}"
+                                        ));
+                                    }
                                 },
                             );
                         } else if !note.trim().is_empty() {
-                            busy.set(true);
-                            dispatch_complete(
+                            state.close_sheet();
+                            dispatch_complete_concurrent(
                                 ui,
                                 "comment.add",
                                 json!({"card_id": cid_submit, "body": format!("Return for rework:\n\n{note}")}),
-                                move |_| {
-                                    busy.try_set(false);
-                                    state.close_sheet();
+                                move |res| {
+                                    let _ = busy.try_set(false);
+                                    if let Err(err) = res {
+                                        ui.notify_error(format!("Failed to add comment: {err}"));
+                                    }
                                 },
                             );
                         } else {

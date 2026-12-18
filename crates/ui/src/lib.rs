@@ -1,4 +1,5 @@
 //! Production UI components and desktop host, shared with standalone examples.
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 use anyhow::Result;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod activity;
@@ -59,6 +60,7 @@ mod screens;
 pub mod updates;
 pub mod utilities;
 pub mod web_engine;
+pub mod web_sync;
 #[cfg(not(target_arch = "wasm32"))]
 pub use rail::sidebar;
 #[cfg(not(target_arch = "wasm32"))]
@@ -316,6 +318,7 @@ pub struct BackendEventPlan {
     pub chat_deltas: Vec<ChatDeltaPush>,
     pub orchestration_deltas: Vec<OrchestrationDeltaPush>,
     pub host_events: Vec<backend::BackendEvent>,
+    pub refresh_hosts: bool,
     pub notification_resync: bool,
     pub refresh_local_side_channels: bool,
     pub bump_github_epoch: bool,
@@ -387,6 +390,9 @@ pub fn plan_backend_events(
                     run_id,
                     board_head_seq,
                 });
+            }
+            backend::BackendEvent::HostStatusChanged => {
+                plan.refresh_hosts = true;
             }
             ev @ backend::BackendEvent::Host { .. } => {
                 plan.host_events.push(ev);
@@ -506,6 +512,12 @@ pub fn handle_backend_events(ui: Ui, events: Vec<backend::BackendEvent>) {
                 delta.run_id.as_deref(),
                 delta.board_head_seq,
             );
+        }
+    }
+    if plan.refresh_hosts {
+        let summaries = ui.host_summaries();
+        if !summaries.is_empty() {
+            ui.apply_hosts(summaries);
         }
     }
     if plan.host_events.is_empty() {

@@ -978,6 +978,7 @@ dependencies = [
  "canban-profiler",
  "canban-runtimes",
  "canban-scheduler",
+ "canban-sync",
  "canban-terminal",
  "canban-themes",
  "canban-types",

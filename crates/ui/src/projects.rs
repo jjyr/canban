@@ -2,9 +2,9 @@
 //! automatic project naming until explicitly edited.
 pub mod selection;
 use crate::presenter::*;
-use canban_types::{
-    DEFAULT_WORKFLOW_TEMPLATE_ID, DetectedGitHub, Project, Snapshot, WorkflowTemplateFile,
-};
+#[cfg(not(target_arch = "wasm32"))]
+use canban_types::{DEFAULT_WORKFLOW_TEMPLATE_ID, DetectedGitHub, WorkflowTemplateFile};
+use canban_types::{Project, Snapshot};
 use canban_ui_kit::{tokens::*, *};
 use nsh_core::prelude::*;
 use serde_json::{Value, json};

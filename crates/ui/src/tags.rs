@@ -4,6 +4,7 @@ use crate::presenter::Ui;
 use crate::presenter::blocking;
 use canban_types::{Card, Snapshot, normalize_tag};
 use nsh_base::text_view::{Block, Inline, Parser};
+#[cfg(not(target_arch = "wasm32"))]
 use nsh_core::prelude::*;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};

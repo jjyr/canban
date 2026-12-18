@@ -42,6 +42,7 @@ base64.workspace = true
 nsh-core.workspace = true
 nsh-base.workspace = true
 canban-exec = { workspace = true, optional = true }
+canban-sync.workspace = true
 canban-types.workspace = true
 canban-runtimes = { workspace = true, default-features = false }
 canban-scheduler = { workspace = true, optional = true }

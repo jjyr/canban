@@ -510,6 +510,7 @@ impl Ui {
     }
 
     pub(crate) fn commit_base_and_overlay(self, mut snapshot: Snapshot) -> Snapshot {
+        crate::chats::state::reconcile_settled_turns_with_snapshot(self, &snapshot);
         let has_in_flight = self
             .in_flight_mutations
             .try_with(|m| !m.is_empty())
@@ -1063,8 +1064,10 @@ impl Ui {
         {
             return Some(val);
         }
-        self.backend()
-            .and_then(|b| b.cached_read(method, params, active_project))
+        match self.backend() {
+            Some(b) => b.cached_read(method, params, active_project),
+            None => crate::backend::cached_read(method, params, active_project),
+        }
     }
 
     /// Returns `true` when either a `Ui`-scoped backend or the global process/web backend is connected.
@@ -2243,25 +2246,28 @@ impl Ui {
                 }
             }
             let tab = self.card_tab.get_untracked();
+            #[cfg(not(target_arch = "wasm32"))]
             if !tab.is_empty() {
-                #[cfg(not(target_arch = "wasm32"))]
                 crate::terminals::open_shell_in_workbench(self, tab);
-                true
-            } else {
-                false
+                return true;
             }
+            !tab.is_empty()
         });
-        if open_existing {
-            return;
-        }
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(c) = self
-            .index
-            .with_untracked(|idx| idx.cards.get(&card_id).cloned())
-            .filter(|c| c.archived_at.is_none())
         {
-            crate::terminals::create_in_card(self, c.project_id, c.id, false);
+            if open_existing {
+                return;
+            }
+            if let Some(c) = self
+                .index
+                .with_untracked(|idx| idx.cards.get(&card_id).cloned())
+                .filter(|c| c.archived_at.is_none())
+            {
+                crate::terminals::create_in_card(self, c.project_id, c.id, false);
+            }
         }
+        #[cfg(target_arch = "wasm32")]
+        let _ = open_existing;
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub fn back(self) {
@@ -2505,6 +2511,10 @@ pub fn refresh(ui: Ui) {
         match result {
             Ok(Ok(None)) => {
                 on_refresh_recovered(ui);
+                let summaries = ui.host_summaries();
+                if !summaries.is_empty() {
+                    ui.apply_hosts(summaries);
+                }
             }
             Ok(Ok(Some((mut snapshot, config, summaries, saved_project)))) => {
                 crate::backend::commit_snapshot_hash(snapshot.state_hash.clone());
@@ -3205,7 +3215,7 @@ pub fn move_card(ui: Ui, card_id: &str, target: &str) {
             });
             return;
         }
-        if ui.is_method_pending("card.move") || ui.is_entity_pending_untracked(&c.id) {
+        if ui.is_entity_pending_untracked(&c.id) {
             return;
         }
         let op_id = ui.begin_in_flight(
@@ -3214,7 +3224,7 @@ pub fn move_card(ui: Ui, card_id: &str, target: &str) {
                 stage: target_stage,
             },
         );
-        dispatch_complete(
+        dispatch_complete_concurrent(
             ui,
             "card.move",
             json!({"card_id":c.id,"revision":c.revision,"stage":target}),
@@ -3244,7 +3254,7 @@ pub fn hold_auto_merge(ui: Ui, card_id: &str, fallback_revision: u64, hold: bool
         });
         return;
     }
-    if ui.is_method_pending("card.hold_auto_merge") || ui.is_entity_pending_untracked(card_id) {
+    if ui.is_entity_pending_untracked(card_id) {
         return;
     }
     let cid = card_id.to_owned();
@@ -3252,7 +3262,7 @@ pub fn hold_auto_merge(ui: Ui, card_id: &str, fallback_revision: u64, hold: bool
         cid.clone(),
         submission::InFlightMutationKind::CardHoldAutoMerge { hold },
     );
-    dispatch_complete(
+    dispatch_complete_concurrent(
         ui,
         "card.hold_auto_merge",
         json!({"card_id":cid,"revision":revision,"hold":hold}),
@@ -3287,7 +3297,7 @@ pub fn assign_card(ui: Ui, card_id: &str, assignee: Option<&str>) {
         });
         return;
     }
-    if ui.is_method_pending("card.update") || ui.is_entity_pending_untracked(&prev_card.id) {
+    if ui.is_entity_pending_untracked(&prev_card.id) {
         return;
     }
     let cid = prev_card.id.clone();
@@ -3298,7 +3308,7 @@ pub fn assign_card(ui: Ui, card_id: &str, assignee: Option<&str>) {
             assignee: next_assignee.clone(),
         },
     );
-    dispatch_complete(
+    dispatch_complete_concurrent(
         ui,
         "card.update",
         json!({"card_id": cid, "revision": rev, "assignee": next_assignee}),

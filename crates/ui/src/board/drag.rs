@@ -64,7 +64,7 @@ pub(super) struct BoardDrag {
     compact: Memo<bool>,
     initialized: Stored<bool>,
     last_filter: Stored<BoardFilter>,
-    pending_move: Stored<Option<PendingMove>>,
+    pending_moves: Stored<BTreeMap<String, PendingMove>>,
     pub cards: Signal<Vec<Card>>,
     pub layout: Signal<Layout>,
     viewports: Signal<BTreeMap<String, (f32, f32)>>,
@@ -134,7 +134,7 @@ impl BoardDrag {
             compact,
             initialized: stored(false),
             last_filter: stored(initial_filter),
-            pending_move: stored(None),
+            pending_moves: stored(BTreeMap::new()),
             cards: signal(Vec::new()),
             layout: signal(Layout::default()),
             viewports: signal(BTreeMap::new()),
@@ -351,15 +351,12 @@ impl BoardDrag {
             .with_untracked(|m| m.get(&project).cloned().unwrap_or_default());
         let started = now();
         let changed = self.ui.snapshot.with_untracked(|s| {
-            if let Some(pending) = self.pending_move.get() {
-                let clear_pending = match s.cards.iter().find(|c| c.id == pending.card_id) {
-                    None => true,
-                    Some(c) => !c.active() || c.revision > pending.base_revision,
-                };
-                if clear_pending {
-                    self.pending_move.replace(None);
-                }
-            }
+            self.pending_moves.with(|pms| {
+                pms.retain(|cid, pending| match s.cards.iter().find(|c| c.id == *cid) {
+                    None => false,
+                    Some(c) => c.active() && c.revision <= pending.base_revision,
+                });
+            });
             let mut new_cards: Vec<Card> = s
                 .cards
                 .iter()
@@ -370,8 +367,11 @@ impl BoardDrag {
                 })
                 .cloned()
                 .collect();
-            if let Some(pending) = self.pending_move.get() {
-                model::apply_pending_move(&mut new_cards, &pending);
+            let active_pending: Vec<PendingMove> = self
+                .pending_moves
+                .with(|pms| pms.values().cloned().collect());
+            for pending in &active_pending {
+                model::apply_pending_move(&mut new_cards, pending);
             }
             let was_initialized = self.initialized.get();
             let cards_unchanged =
@@ -1058,25 +1058,6 @@ impl BoardDrag {
         };
         let card_id = intent.card_id.clone();
         let base_revision = intent.revision;
-        let on_complete = move |result: Result<serde_json::Value, String>| {
-            if self.phase.try_get().is_none() {
-                return;
-            }
-            let matched = self.pending_move.with(|pm| {
-                if pm
-                    .as_ref()
-                    .is_some_and(|p| p.card_id == card_id && p.base_revision == base_revision)
-                {
-                    *pm = None;
-                    true
-                } else {
-                    false
-                }
-            });
-            if result.is_err() && matched {
-                self.sync_with(true);
-            }
-        };
         if let Some(handler) = self.ui.board_move.get() {
             batch(|| {
                 self.session.replace(None);
@@ -1089,12 +1070,43 @@ impl BoardDrag {
                 self.sync_internal(true, Some(release));
             });
         } else {
-            self.pending_move.replace(Some(PendingMove {
-                card_id: intent.card_id.clone(),
-                base_revision: intent.revision,
-                target_stage: target.stage,
-                before_card_id: before,
-            }));
+            let op_id = self.ui.begin_in_flight(
+                intent.card_id.clone(),
+                InFlightMutationKind::CardMove {
+                    stage: intent.stage.clone(),
+                },
+            );
+            let on_complete = move |result: Result<serde_json::Value, String>| {
+                self.ui.finish_in_flight(op_id, result.is_ok(), None);
+                if self.phase.try_get().is_none() {
+                    return;
+                }
+                let matched = self.pending_moves.with(|pms| {
+                    if pms
+                        .get(&card_id)
+                        .is_some_and(|p| p.base_revision == base_revision)
+                    {
+                        pms.remove(&card_id);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if result.is_err() && matched {
+                    self.sync_with(true);
+                }
+            };
+            self.pending_moves.with(|pms| {
+                pms.insert(
+                    intent.card_id.clone(),
+                    PendingMove {
+                        card_id: intent.card_id.clone(),
+                        base_revision: intent.revision,
+                        target_stage: target.stage,
+                        before_card_id: before,
+                    },
+                );
+            });
             batch(|| {
                 self.session.replace(None);
                 self.ghost.set(None);
@@ -1112,7 +1124,7 @@ impl BoardDrag {
         intent: Drop,
         after: impl FnOnce(Result<serde_json::Value, String>) + 'static,
     ) {
-        dispatch_complete(
+        dispatch_complete_concurrent(
             self.ui,
             "card.move",
             serde_json::json!({

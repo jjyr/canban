@@ -2399,11 +2399,6 @@ pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElem
                                     error: String::new(),
                                 });
                         });
-                        #[cfg(target_arch = "wasm32")]
-                        {
-                            crate::backend_web::init_chat_cache();
-                            crate::backend_web::store_chat_full_page(&new_tid, Vec::new());
-                        }
                     }
                     crate::presenter::refresh(ui);
                     if !new_tid.is_empty() {

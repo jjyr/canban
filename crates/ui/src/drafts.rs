@@ -130,7 +130,7 @@ pub fn save(ui: Ui, key: String, draft: Signal<Draft>, method: &'static str, par
     } else {
         None
     };
-    dispatch_complete(ui, method, params, move |result| {
+    dispatch_complete_concurrent(ui, method, params, move |result| {
         let mut value = draft.try_get().unwrap_or_else(|| {
             ui.drafts
                 .with(|m| m.get(&key).cloned().unwrap_or(submitted.clone()))
@@ -209,7 +209,6 @@ pub fn capture_scroll(ui: Ui, key: String, e: &ScrollEvent) {
 pub fn save_card(ui: Ui, id: String, draft: Signal<Draft>) {
     let value = draft.get_untracked();
     if ui.is_entity_pending_untracked(&id)
-        || ui.is_method_pending("card.update")
         || value.title.trim().is_empty()
         || crate::card::attachments::busy(draft, false)
     {

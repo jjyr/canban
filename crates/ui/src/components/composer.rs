@@ -387,6 +387,7 @@ pub fn mobile_stop_button(on_press: impl Fn(&()) + 'static) -> nsh_base::ButtonE
         .justify_center()
         .flex_shrink_0()
         .active(|s| s.opacity(0.72).scale(0.94))
+        .disabled_style(|s| s.opacity(0.4))
         .accessibility_label(Some(SharedString::from(STOP_TOOLTIP)))
         .child(icon_tinted(Icon::Stop, ON_ACCENT).w(px(16.)).h(px(16.)))
         .on_press(on_press)

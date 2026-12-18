@@ -80,7 +80,7 @@ pub fn apply(ui: Ui, card: Card, action: Action) {
         Action::Remove => "card.remove",
         Action::Restore => "card.restore",
     };
-    if ui.is_entity_pending_untracked(&id) || ui.is_method_pending(method) {
+    if ui.is_entity_pending_untracked(&id) {
         return;
     }
     let kind = match action {
@@ -110,7 +110,7 @@ pub fn apply(ui: Ui, card: Card, action: Action) {
         Action::Remove => "remove",
         Action::Restore => "restore",
     };
-    dispatch_complete(
+    dispatch_complete_concurrent(
         ui,
         method,
         json!({"card_id":id,"revision":card.revision}),
@@ -190,7 +190,7 @@ pub fn items(ui: Ui, card: Card) -> Vec<MenuItem> {
                 let checked = card.assignee.as_deref() == Some(pid.as_str());
                 MenuItem::new(format!("@{label_id}"))
                     .checked(checked)
-                    .disabled(entity_busy || ui.is_method_pending("card.update"))
+                    .disabled(entity_busy)
                     .on_select(move || crate::presenter::assign_card(ui, &cid, Some(&pid)))
             })
             .collect();
@@ -201,7 +201,7 @@ pub fn items(ui: Ui, card: Card) -> Vec<MenuItem> {
             }
             assign_items.push(
                 MenuItem::new("Unassign")
-                    .disabled(entity_busy || ui.is_method_pending("card.update"))
+                    .disabled(entity_busy)
                     .on_select(move || crate::presenter::assign_card(ui, &cid, None)),
             );
         }

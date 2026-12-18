@@ -27,10 +27,11 @@ use canban_types::HostTransport;
 use canban_types::{DiscoveredCanbanHost, HostSummary};
 use canban_ui_kit::{tokens::*, *};
 use nsh_base::{nav_page, nav_stack};
+#[cfg(not(target_arch = "wasm32"))]
+use nsh_core::platform::Lifecycle;
 use nsh_core::{
     Haptic, HeaderTitleAlign,
     element::{desktop::MenuItem, header::HeaderItem},
-    platform::Lifecycle,
     prelude::*,
 };
 use std::{collections::BTreeSet, rc::Rc};

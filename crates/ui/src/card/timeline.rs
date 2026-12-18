@@ -1,10 +1,15 @@
 #![allow(dead_code)]
+#[cfg(not(target_arch = "wasm32"))]
 use super::*;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::components::timeline_item::{
     MilestoneFold, Spine, is_alert_kind, render_connected_interactive,
 };
+#[cfg(target_arch = "wasm32")]
+use crate::components::timeline_item::{Spine, is_alert_kind};
 use canban_types::Event;
 use std::collections::BTreeSet;
+#[cfg(not(target_arch = "wasm32"))]
 use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

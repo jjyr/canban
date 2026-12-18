@@ -19,7 +19,9 @@ pub use model::{
 
 use crate::presenter::*;
 use canban_types::{Card, ReviewPreview};
+#[cfg(not(target_arch = "wasm32"))]
 use canban_ui_kit::tokens::*;
+#[cfg(not(target_arch = "wasm32"))]
 use canban_ui_kit::*;
 use nsh_core::prelude::*;
 use serde_json::{Value, json};

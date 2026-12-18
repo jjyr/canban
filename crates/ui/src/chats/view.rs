@@ -1838,9 +1838,7 @@ fn render_strip_open_action(ui: Ui, act: PendingAction) -> impl IntoElement {
             compact_action(opt.label.clone(), variant, move |_| {
                 state::resolve_action(ui, aid.clone(), opt_id.clone(), opt_label.clone());
             })
-            .disabled(move || {
-                host_offline || ui.chats.resolving_actions.with(|s| s.contains(&aid_busy))
-            }),
+            .disabled(move || ui.chats.resolving_actions.with(|s| s.contains(&aid_busy))),
         );
     }
 
@@ -5042,9 +5040,7 @@ fn render_action_card(ui: Ui, card: &ActionCard, live: Option<&PendingAction>) -
                 compact_action(opt.label.clone(), variant, move |_| {
                     state::resolve_action(ui, aid.clone(), opt_id.clone(), opt_label.clone());
                 })
-                .disabled(move || {
-                    host_offline || ui.chats.resolving_actions.with(|s| s.contains(&aid_busy))
-                }),
+                .disabled(move || ui.chats.resolving_actions.with(|s| s.contains(&aid_busy))),
             );
         }
         box_view = box_view.child(btn_row);
@@ -5371,27 +5367,18 @@ fn composer(ui: Ui) -> impl IntoElement {
         });
         let runtimes = state::acp_runtimes_for_host(ui, &thread_host);
         let has_acp_runtime = state::has_available_acp_runtime(&runtimes, &profiles);
-        let pending_turn = ui.chats.pending_turns.with(|m| m.contains_key(&thread_id));
         let stopping = ui.chats.stopping_threads.with(|s| s.contains(&thread_id));
         let queued_stop = ui
             .chats
             .queued_stop_threads
             .with(|s| s.contains(&thread_id));
-        let msg_streaming = ui.chats.threads.with(|m| {
-            m.get(&thread_id).is_some_and(|st| {
-                st.messages
-                    .iter()
-                    .any(|msg| msg.status == ChatMessageStatus::Streaming)
-            })
-        });
+        let streaming = state::thread_is_streaming_reactive(ui, &thread_id);
         ui.snapshot.with(|snap| {
             let thread = snap.chat_threads.iter().find(|t| t.id == thread_id);
             let bot = state::bot_for_thread(snap, &thread_id);
             let bot_id = bot.as_ref().map(|b| b.id.clone());
             let bot_enabled = bot.as_ref().is_none_or(|b| b.enabled);
             let supports_image = state::thread_supports_image(&runtimes, thread, bot.as_ref());
-            let streaming =
-                pending_turn || msg_streaming || state::thread_is_streaming(snap, &thread_id, &[]);
             ComposerFooterModel {
                 thread_id,
                 bot_id,
