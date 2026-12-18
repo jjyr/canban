@@ -6,12 +6,20 @@ Concrete commands, budgets, telemetry redlines, and file-ownership rules for `ca
 
 ## 1. External State, Smart `TMPDIR`, Shared Build Cache & Checkpoint Continuity
 
-Keep all temporary artifacts and Cargo/DST build caches outside the repository on a **non-tmpfs** filesystem with `>= 20 GiB` free space (prefer `/var/tmp` over `/tmp` tmpfs to avoid `os error 122` disk-quota exhaustion during parallel builds and WASM compilation):
+Keep all temporary artifacts and Cargo/DST build caches outside the repository on a **non-tmpfs** filesystem with `>= 20 GiB` free space (dynamically checking `/var/tmp` then `"$HOME/.cache"` before falling back to `${TMPDIR:-/tmp}`, avoiding both `/tmp` tmpfs `os error 122` and `ENOSPC` on constrained root `/` partitions):
 
 ```bash
-# Prefer /var/tmp if non-tmpfs and >= 20 GiB free; otherwise pick another non-tmpfs volume
-df -T -BG /var/tmp /tmp
-BASE_TMP="/var/tmp"
+# Pick the first non-tmpfs directory among /var/tmp and $HOME/.cache with >= 20 GiB free
+BASE_TMP=""
+for cand in /var/tmp "$HOME/.cache"; do
+  mkdir -p "$cand" 2>/dev/null || continue
+  read -r fstype avail_gb < <(df -T -BG "$cand" | awk 'NR==2 { gsub(/G$/, "", $5); print $2, $5 }')
+  if [ "$fstype" != "tmpfs" ] && [ "${avail_gb:-0}" -ge 20 ]; then
+    BASE_TMP="$cand"
+    break
+  fi
+done
+BASE_TMP="${BASE_TMP:-${TMPDIR:-/tmp}}"
 export TMP_ROOT="${BASE_TMP}/canban-dst-loop"
 export CARGO_TARGET_DIR="${BASE_TMP}/canban-dst-target"
 export CANBAN_UPDATES_DISABLED=1
@@ -125,9 +133,9 @@ Always pick a **fresh** `--master-seed` never used in prior rounds (e.g., `$(dat
 Any scenario or chaos seed whose wall-clock runtime exceeds `10s` (where third-party wall-clock timers such as `yamux`-style 10s timeouts or `spawn_blocking` thread-pool jitter can surface) MUST be executed twice with identical arguments and verified for identical pass/fail + coverage telemetry:
 
 ```bash
-"$SIM_BIN" run --scenario <heavy_scenario> --seed <SEED> --report-json "$OUT/det-run1.json"
-"$SIM_BIN" run --scenario <heavy_scenario> --seed <SEED> --report-json "$OUT/det-run2.json"
-# Confirm identical pass/fail outcomes and coverage hit counts across both runs
+"$SIM_BIN" run --scenario <heavy_scenario> --seed <SEED> --ops <OPS> --report-json "$OUT/det-run1.json"
+"$SIM_BIN" run --scenario <heavy_scenario> --seed <SEED> --ops <OPS> --report-json "$OUT/det-run2.json"
+# Confirm identical pass/fail outcomes and coverage hit counts across both runs (omit --ops only when the scenario uses default ops)
 ```
 
 ### Scoped Fast Local Checks & Shrinker (Step 3 Worker Loop)
@@ -193,7 +201,9 @@ Every Phase 2 verification and `@evaluator` check enforces these concrete redlin
      ```bash
      rg -n 'server_call\(|oneshot\(|tokio::io::duplex|tokio::net::|std::thread::scope|subscribe_push\(|framed_local_transport:\s*false' crates/sim/src/
      ```
-     Every match MUST sit inside an explicitly annotated `[B-ORACLE]`, `[B-SETUP]`, `[B-WORKER]`, `[B-ADMIN]`, `[B-PEER-FAULT]`, or `[B-INTERNAL]` helper; zero unannotated user-facing RPC, HTTP/WS, or peer-forward bypasses.
+     Every **new or touched** match MUST sit inside an explicitly annotated `[B-ORACLE]`, `[B-SETUP]`, `[B-WORKER]`, `[B-ADMIN]`, `[B-PEER-FAULT]`, or `[B-INTERNAL]` helper; zero unannotated user-facing RPC, HTTP/WS, or peer-forward bypasses.
+     - **Documented non-bypass infrastructure exclusions**: `crates/sim/src/bin/canban-sim.rs` (CLI seed pool `std::thread::scope`), `crates/sim/src/acp_fake.rs` (fake ACP stdio `duplex`), `SimWorldConfig::mobile_default` (`framed_local_transport: false`), `#[cfg(test)]` blocks, and `pub fn server_call` definitions/doc comments.
+     - **Pre-existing unannotated scenario calls** (outside the round's diff) are logged in Step 1 Discovery / `Pre-Existing Watchlist` for follow-up hardening rather than triggering a false-positive Phase 1 `NO-GO` on unrelated tracks.
    - All WAN latency & offline simulation (`WebUiSimSession::set_wan_latency`, `set_offline`, chaos WAN ops) MUST drive real Turmoil topology (`world.set_link_latency`, `world.partition`, `world.repair`) rather than software-only delay queues or boolean gates.
    - New scenarios and fault paths MUST report positive `WireDedupAudit` / `WebWireLog` frame counts proving traffic traversed the real framed transport & Turmoil wire.
 3. **Third-Party & Runtime Determinism Scan**:
