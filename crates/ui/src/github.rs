@@ -380,20 +380,6 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
                 !draft.get().title.trim().is_empty()
             }
     });
-    let start_after_create = stored(false);
-    let start_stage_for_target = computed(move || {
-        let pid = target.get();
-        ui.snapshot.with(|s| {
-            s.projects.iter().find(|p| p.id == pid).and_then(|p| {
-                p.workflow
-                    .stages
-                    .iter()
-                    .find(|st| st.id == "develop")
-                    .or_else(|| p.workflow.stages.get(1))
-                    .map(|st| (st.id.clone(), st.name.clone()))
-            })
-        })
-    });
     let instructions_suppressed = signal(Vec::<String>::new());
     // Button, command help and keyboard all dispatch the same scoped form intent.
     let seen_submit = stored(ui.card_submit.get_untracked());
@@ -405,49 +391,33 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
             || ui.quick_open.get_untracked()
             || !can_create.get_untracked()
         {
-            start_after_create.replace(false);
             return;
         }
         let d = draft.get_untracked();
         let is_github = kind.get_untracked() != "local";
         let submit_project = target.get_untracked();
         let profiles = ui.runtimes.get_untracked();
-        let start_stage = start_after_create
-            .replace(false)
-            .then(|| start_stage_for_target.get_untracked().map(|(id, _)| id))
-            .flatten();
         let mut params = if is_github {
-            let mentions = if start_stage.is_some() {
-                Vec::new()
-            } else {
-                crate::runtimes::active_recipients_with_assignee(
-                    &[&d.instructions],
-                    &[],
-                    d.assignee.as_deref(),
-                    &instructions_suppressed.get_untracked(),
-                    &profiles,
-                )
-            };
+            let mentions = crate::runtimes::active_recipients_with_assignee(
+                &[&d.instructions],
+                &[],
+                d.assignee.as_deref(),
+                &instructions_suppressed.get_untracked(),
+                &profiles,
+            );
             json!({"project_id":submit_project,"number":d.selected_issue.as_ref().map(|r|&r["issue"]["number"]),"source_generation":d.selected_issue.as_ref().map(|r|&r["source_generation"]),"instructions":d.instructions,"kind":kind.get_untracked(),"mentions":mentions})
         } else {
-            let mentions = if start_stage.is_some() {
-                Vec::new()
-            } else {
-                crate::runtimes::active_recipients_with_assignee(
-                    &[&d.title, &d.body],
-                    &d.recipients,
-                    d.assignee.as_deref(),
-                    &d.suppressed_recipients,
-                    &profiles,
-                )
-            };
+            let mentions = crate::runtimes::active_recipients_with_assignee(
+                &[&d.title, &d.body],
+                &d.recipients,
+                d.assignee.as_deref(),
+                &d.suppressed_recipients,
+                &profiles,
+            );
             json!({"project_id":submit_project,"title":d.title,"body":d.body,"mentions":mentions})
         };
         if let Some(assignee) = d.assignee.as_deref() {
             params["assignee"] = json!(assignee);
-        }
-        if let Some(stage_id) = start_stage {
-            params["stage"] = json!(stage_id);
         }
         params["request_key"] = json!(format!(
             "{}:{}",
@@ -561,7 +531,7 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
             instructions_suppressed.set(next);
         }
     });
-    let height = signal(220.);
+    let height = signal(280.);
     let active = computed(move || ui.page.get() == "new-card");
     let on_local_mention: std::rc::Rc<dyn Fn(String)> = std::rc::Rc::new(move |id| {
         draft.update(|d| {
@@ -616,7 +586,12 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
         .min_h(px(0.))
         .min_w(px(0.))
         .bg(canban_ui_kit::tokens::SURFACE)
-        .on_layout(move |b: &Bounds<Points>| height.set((b.size.height.0 - 300.).clamp(140., 360.)))
+        .on_layout(move |b: &Bounds<Points>| {
+            let next = (b.size.height.0 - 320.).clamp(180., 380.);
+            if (height.get_untracked() - next).abs() > 0.5 {
+                height.set(next);
+            }
+        })
         .child(
             view()
                 .flex_row()
@@ -917,26 +892,8 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
                     drafts::remove(ui, &key);
                     ui.navigate("board");
                 }))
-                .child(when(
-                    move || start_stage_for_target.get().is_some(),
-                    move || {
-                        compact_action(
-                            move || match start_stage_for_target.get() {
-                                Some((_, name)) => format!("Create & Start ({name})"),
-                                None => "Create & Start".to_owned(),
-                            },
-                            Variant::Secondary,
-                            move |_| {
-                                start_after_create.replace(true);
-                                ui.card_submit.update(|n| *n += 1);
-                            },
-                        )
-                        .disabled(move || !can_create.get())
-                    },
-                ))
                 .child(
                     compact_action("Create", Variant::Primary, move |_| {
-                        start_after_create.replace(false);
                         ui.card_submit.update(|n| *n += 1);
                     })
                     .disabled(move || !can_create.get()),
@@ -982,6 +939,7 @@ pub fn new_card_modal(ui: Ui) -> impl IntoElement {
                         view()
                             .w(px(640.))
                             .max_w(Percentage(0.92))
+                            .h(px(620.))
                             .max_h(Percentage(0.86))
                             .min_h(px(360.))
                             .rounded(px(10.))
