@@ -4616,6 +4616,40 @@ pub fn init(ui: Ui) {
         ensure_acp_runtimes_for_host(ui, &op_host);
     });
 
+    // Keep the Right split-pane's selected thread synchronized on `ui.chats.epoch` / `resync`
+    // bumps and Right-pane thread switches (even when the Left pane is on another page/thread).
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let right_selected = computed(move || {
+            let ready = ui.snapshot_ready.get();
+            let epoch = ui.chats.epoch.get();
+            let other = ui.other_visible_pane().and_then(|pane| {
+                let on_chats = pane.page.get() == "chats";
+                let tid = pane.chats.selected_thread.get();
+                (on_chats && !tid.is_empty()).then_some(tid)
+            });
+            (ready, epoch, other)
+        });
+        effect(move || {
+            let (ready, _epoch, Some(other_tid)) = right_selected.get() else {
+                return;
+            };
+            if !ready {
+                return;
+            }
+            let offline_and_initialized = ui
+                .snapshot
+                .with_untracked(|s| s.is_host_offline(s.host_of(&other_tid)))
+                && ui
+                    .chats
+                    .threads
+                    .with_untracked(|m| m.get(&other_tid).is_some_and(|st| st.initialized));
+            if !offline_and_initialized {
+                load_thread_messages_inner(ui, other_tid, true, false);
+            }
+        });
+    }
+
     // Listen for `bot_commands` push events so the active Bot's slash command list
     // refreshes live whenever an ACP session advertises updated commands/skills.
     if let Some(mut events_rx) = ui.subscribe_backend() {
@@ -4748,8 +4782,46 @@ fn touch_thread_lru(ui: Ui, thread_id: &str) {
     });
 }
 
-fn is_placeholder_message(msg: &ChatMessage) -> bool {
+pub(crate) fn is_placeholder_message(msg: &ChatMessage) -> bool {
     msg.id.starts_with("optimistic:") || msg.id.starts_with("offline:") || msg.sequence == u64::MAX
+}
+
+/// Computes the incremental `chat.messages.list` cursor (`after_sequence = cursor.saturating_sub(1)`).
+/// Always rewinds to the lowest still-`Streaming` non-placeholder message sequence so newer messages
+/// (`RichEmbed`, `ActionCard`, system/workflow notices, `chat.steer`, external channel messages) at
+/// `seq > N` never advance `after_sequence` past an in-place-updated streaming message at `seq == N`.
+pub(crate) fn incremental_fetch_cursor(messages: &[ChatMessage], highwater: u64) -> u64 {
+    let min_streaming_seq = messages
+        .iter()
+        .filter(|m| !is_placeholder_message(m) && m.status == ChatMessageStatus::Streaming)
+        .map(|m| m.sequence)
+        .min();
+    min_streaming_seq.map_or(highwater, |s| s.min(highwater))
+}
+
+fn other_pane_selected_thread(ui: Ui) -> Option<(String, bool)> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        ui.other_visible_pane().map(|other| {
+            let tid = other.chats.selected_thread.try_get().unwrap_or_default();
+            let on_chats = other.page.try_get().as_deref() == Some("chats");
+            (tid, on_chats)
+        })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = ui;
+        None
+    }
+}
+
+fn is_thread_viewed_on_chats(ui: Ui, thread_id: &str) -> bool {
+    let left = ui.page.try_get().as_deref() == Some("chats")
+        && ui.chats.selected_thread.try_get().as_deref() == Some(thread_id);
+    if left {
+        return true;
+    }
+    other_pane_selected_thread(ui).is_some_and(|(tid, on_chats)| on_chats && tid == thread_id)
 }
 
 fn trim_thread_messages(entry: &mut ThreadMessagesState) {
@@ -4772,6 +4844,9 @@ pub(crate) fn evict_chat_thread_cache_lru(ui: Ui) {
         return;
     }
     let selected_tid = ui.chats.selected_thread.try_get().unwrap_or_default();
+    let other_selected_tid = other_pane_selected_thread(ui)
+        .map(|(tid, _)| tid)
+        .unwrap_or_default();
     let needs_work = ui.chats.threads.with_untracked(|map| {
         map.len() > DESKTOP_CHAT_CACHE_MAX_THREADS
             || map
@@ -4789,6 +4864,7 @@ pub(crate) fn evict_chat_thread_cache_lru(ui: Ui) {
         while map.len() > DESKTOP_CHAT_CACHE_MAX_THREADS {
             let can_evict = |id: &str| {
                 id != selected_tid.as_str()
+                    && (other_selected_tid.is_empty() || id != other_selected_tid.as_str())
                     && !syncing_snapshot.contains(id)
                     && map.get(id).is_some_and(|st| {
                         !st.loading && !st.messages.iter().any(is_placeholder_message)
@@ -4891,14 +4967,33 @@ pub fn apply_chat_delta_event(
         return;
     }
     let selected_tid = ui.chats.selected_thread.try_get().unwrap_or_default();
+    let other_pane = other_pane_selected_thread(ui);
+    let other_selected_tid = other_pane
+        .as_ref()
+        .map(|(tid, _)| tid.as_str())
+        .unwrap_or("");
     let qualified_tid = ui.snapshot.with_untracked(|snap| {
         ui.chats.threads.with_untracked(|cached| {
-            resolve_chat_delta_thread_key(snap, cached, &selected_tid, host_id, tid)
+            let primary = resolve_chat_delta_thread_key(snap, cached, &selected_tid, host_id, tid);
+            if primary != selected_tid
+                && !other_selected_tid.is_empty()
+                && other_selected_tid != selected_tid
+            {
+                let alt =
+                    resolve_chat_delta_thread_key(snap, cached, other_selected_tid, host_id, tid);
+                if alt == other_selected_tid {
+                    return alt;
+                }
+            }
+            primary
         })
     });
 
-    let on_chats = ui.page.try_get().as_deref() == Some("chats");
-    let is_selected = selected_tid == qualified_tid;
+    let left_selected = selected_tid == qualified_tid;
+    let right_selected = !other_selected_tid.is_empty() && other_selected_tid == qualified_tid;
+    let is_selected = left_selected || right_selected;
+    let on_chats = (left_selected && ui.page.try_get().as_deref() == Some("chats"))
+        || (right_selected && other_pane.as_ref().is_some_and(|(_, on)| *on));
 
     let parsed_patch = patch
         .and_then(|v| serde_json::from_value::<ChatDeltaPatch>(v).ok())
@@ -5006,7 +5101,7 @@ pub fn apply_chat_delta_event(
             .chats
             .pending_turns
             .with_untracked(|m| m.contains_key(&qualified_tid));
-        if let Some(marker) = terminal_settlement {
+        if let Some(mut marker) = terminal_settlement {
             let has_streaming_now = ui.chats.threads.with_untracked(|map| {
                 map.get(&qualified_tid).is_some_and(|st| {
                     st.messages
@@ -5015,7 +5110,22 @@ pub fn apply_chat_delta_event(
                 })
             });
             if !has_streaming_now && !has_active_pending_turn {
+                if let ChatDeltaPatch::FullMessage { ref message } = delta_patch {
+                    let computed_seq = ui.snapshot.with_untracked(|snap| {
+                        ui.chats.threads.with_untracked(|map| {
+                            let msgs = map
+                                .get(&qualified_tid)
+                                .map(|st| st.messages.as_slice())
+                                .unwrap_or(&[]);
+                            compute_settled_turn_sequence(snap, &qualified_tid, msgs, message)
+                        })
+                    });
+                    marker.sequence = marker.sequence.max(computed_seq);
+                }
                 ui.chats.settled_turns.update(|m| {
+                    if let Some(prev) = m.get(&qualified_tid) {
+                        marker.sequence = marker.sequence.max(prev.sequence);
+                    }
                     m.insert(qualified_tid.clone(), marker);
                 });
             }
@@ -5161,9 +5271,24 @@ pub fn apply_chat_delta_event(
         .chats
         .pending_turns
         .with_untracked(|m| m.contains_key(&qualified_tid));
-    if let Some(marker) = terminal_settlement {
+    if let Some(mut marker) = terminal_settlement {
         if !has_streaming_after_apply && !has_active_pending_turn {
+            if let ChatDeltaPatch::FullMessage { ref message } = delta_patch {
+                let computed_seq = ui.snapshot.with_untracked(|snap| {
+                    ui.chats.threads.with_untracked(|map| {
+                        let msgs = map
+                            .get(&qualified_tid)
+                            .map(|st| st.messages.as_slice())
+                            .unwrap_or(&[]);
+                        compute_settled_turn_sequence(snap, &qualified_tid, msgs, message)
+                    })
+                });
+                marker.sequence = marker.sequence.max(computed_seq);
+            }
             ui.chats.settled_turns.update(|m| {
+                if let Some(prev) = m.get(&qualified_tid) {
+                    marker.sequence = marker.sequence.max(prev.sequence);
+                }
                 m.insert(qualified_tid.clone(), marker);
             });
         }
@@ -5465,6 +5590,64 @@ pub(crate) fn queue_items_request_key(items: &[QueuedChatMessage]) -> Option<Str
     }
 }
 
+/// Computes the effective settled sequence for `settled_msg`, accounting for concurrent mid-turn
+/// `N+1` messages (`RichEmbed`, `ActionCard`, system/workflow notices, or pre-finalization
+/// `chat.steer`) without absorbing genuinely newer user/external turns started at or after
+/// `settled_msg.updated_at`.
+pub(crate) fn compute_settled_turn_sequence(
+    snapshot: &Snapshot,
+    thread_id: &str,
+    messages: &[ChatMessage],
+    settled_msg: &ChatMessage,
+) -> u64 {
+    let post_settlement_user_seq = messages
+        .iter()
+        .filter(|m| {
+            !is_placeholder_message(m)
+                && m.sequence > settled_msg.sequence
+                && matches!(
+                    m.sender_kind,
+                    ChatSenderKind::User | ChatSenderKind::External
+                )
+                && !(m.created_at > 0
+                    && settled_msg.updated_at > 0
+                    && m.created_at < settled_msg.updated_at)
+        })
+        .map(|m| m.sequence)
+        .min();
+
+    let mut seq = settled_msg.sequence;
+    for msg in messages {
+        if is_placeholder_message(msg) || msg.sequence <= seq {
+            continue;
+        }
+        if post_settlement_user_seq.is_some_and(|bound| msg.sequence >= bound) {
+            continue;
+        }
+        let is_user_like = matches!(
+            msg.sender_kind,
+            ChatSenderKind::User | ChatSenderKind::External
+        );
+        if !is_user_like
+            || (msg.created_at > 0
+                && settled_msg.updated_at > 0
+                && msg.created_at < settled_msg.updated_at)
+        {
+            seq = seq.max(msg.sequence);
+        }
+    }
+    if post_settlement_user_seq.is_none()
+        && let Some(summary) = snapshot.chat_threads.iter().find(|t| t.id == thread_id)
+        && summary.last_sequence > seq
+        && summary.last_message_at > 0
+        && settled_msg.updated_at > 0
+        && summary.last_message_at < settled_msg.updated_at
+    {
+        seq = seq.max(summary.last_sequence);
+    }
+    seq
+}
+
 /// Whether `marker` from a terminal `ChatDelta` supersedes stale `active_acp_state` in `snapshot`.
 pub fn snapshot_active_suppressed_by_settled(
     snapshot: &Snapshot,
@@ -5609,8 +5792,7 @@ fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, forc
                 .map(|st| settled_highwater_sequence(&st.messages))
                 .unwrap_or(0)
         });
-        let still_viewing = ui.page.with_untracked(|p| p == "chats")
-            && ui.chats.selected_thread.with_untracked(|t| t == &thread_id);
+        let still_viewing = is_thread_viewed_on_chats(ui, &thread_id);
         if highwater > 0 && still_viewing {
             mark_thread_read(ui, thread_id, highwater);
         }
@@ -5625,7 +5807,8 @@ fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, forc
         let init = st.is_some_and(|s| s.initialized);
         let after = if incremental {
             st.filter(|s| s.initialized && s.highwater_sequence > 0)
-                .map(|s| s.highwater_sequence)
+                .map(|s| incremental_fetch_cursor(&s.messages, s.highwater_sequence))
+                .filter(|&cursor| cursor > 0)
         } else {
             None
         };
@@ -5666,6 +5849,7 @@ fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, forc
                 let mut latest_seq = 0u64;
                 let mut confirmed_keys: Vec<String> = Vec::new();
                 let mut saw_real_assistant = false;
+                let mut newly_settled: Option<(ChatMessage, Vec<ChatMessage>)> = None;
                 let alive = if ui.chats.epoch.try_get().is_some() {
                     let pending_turn = ui
                         .chats
@@ -5677,6 +5861,16 @@ fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, forc
                     ui.chats.threads.update(|map| {
                         let entry = map.entry(tid_cb.clone()).or_default();
                         let prev_highwater = entry.highwater_sequence;
+                        let prev_streaming_ids: Vec<String> = entry
+                            .messages
+                            .iter()
+                            .filter(|m| {
+                                !is_placeholder_message(m)
+                                    && m.sender_kind != ChatSenderKind::User
+                                    && m.status == ChatMessageStatus::Streaming
+                            })
+                            .map(|m| m.id.clone())
+                            .collect();
                         entry.loading = false;
                         entry.initialized = true;
                         entry.error.clear();
@@ -5712,11 +5906,58 @@ fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, forc
                             .unwrap_or(entry.highwater_sequence);
                         trim_thread_messages(entry);
                         latest_seq = settled_highwater_sequence(&entry.messages);
+                        let has_streaming_after = entry
+                            .messages
+                            .iter()
+                            .any(|m| m.status == ChatMessageStatus::Streaming);
+                        if !prev_streaming_ids.is_empty()
+                            && !has_streaming_after
+                            && let Some(settled_msg) = entry
+                                .messages
+                                .iter()
+                                .filter(|m| {
+                                    prev_streaming_ids.iter().any(|id| id == &m.id)
+                                        && m.status != ChatMessageStatus::Streaming
+                                })
+                                .max_by_key(|m| m.sequence)
+                                .cloned()
+                        {
+                            newly_settled = Some((settled_msg, entry.messages.clone()));
+                        }
                     });
                     if saw_real_assistant {
                         ui.chats.pending_turns.update(|m| {
                             m.remove(&tid_cb);
                         });
+                    }
+                    if let Some((settled_msg, msgs)) = newly_settled {
+                        let has_active_pending_turn = ui
+                            .chats
+                            .pending_turns
+                            .with_untracked(|m| m.contains_key(&tid_cb));
+                        if !has_active_pending_turn {
+                            let settled_seq = ui.snapshot.with_untracked(|snap| {
+                                compute_settled_turn_sequence(snap, &tid_cb, &msgs, &settled_msg)
+                            });
+                            ui.chats.settled_turns.update(|m| {
+                                let seq = m
+                                    .get(&tid_cb)
+                                    .map_or(settled_seq, |prev| settled_seq.max(prev.sequence));
+                                m.insert(
+                                    tid_cb.clone(),
+                                    SettledTurnMarker {
+                                        message_id: settled_msg.id,
+                                        sequence: seq,
+                                    },
+                                );
+                            });
+                            ui.chats.stopping_threads.update(|s| {
+                                s.remove(&tid_cb);
+                            });
+                            ui.chats.queued_stop_threads.update(|s| {
+                                s.remove(&tid_cb);
+                            });
+                        }
                     }
                     if !confirmed_keys.is_empty() {
                         ui.chats.offline_queued_messages.update(|m| {
@@ -5737,8 +5978,7 @@ fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, forc
                 } else {
                     false
                 };
-                let still_viewing = ui.page.try_get().as_deref() == Some("chats")
-                    && ui.chats.selected_thread.try_get().as_deref() == Some(tid_cb.as_str());
+                let still_viewing = is_thread_viewed_on_chats(ui, &tid_cb);
                 if latest_seq > 0 && still_viewing {
                     mark_thread_read(ui, tid_cb.clone(), latest_seq);
                 }

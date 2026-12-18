@@ -4122,6 +4122,7 @@ fn thread_view_inner(
     let last_seen_delta_seq = stored(ui.chats.delta_seq.get_untracked());
     let pending_delta_patches: std::rc::Rc<std::cell::RefCell<Vec<canban_types::ChatDeltaPatch>>> =
         std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let pending_delta_rolled_over = std::rc::Rc::new(std::cell::Cell::new(false));
     let last_delta_flush_ms = std::rc::Rc::new(std::cell::Cell::new(0_u64));
     let delta_flush_timer: std::rc::Rc<std::cell::RefCell<Option<Spawned<()>>>> =
         std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -4129,18 +4130,22 @@ fn thread_view_inner(
     {
         let delta_flush_timer = std::rc::Rc::clone(&delta_flush_timer);
         let pending_delta_patches = std::rc::Rc::clone(&pending_delta_patches);
+        let pending_delta_rolled_over = std::rc::Rc::clone(&pending_delta_rolled_over);
         let delta_disposed = std::rc::Rc::clone(&delta_disposed);
         cleanup(move || {
             delta_disposed.set(true);
             pending_delta_patches.borrow_mut().clear();
+            pending_delta_rolled_over.set(false);
             if let Some(handle) = delta_flush_timer.borrow_mut().take() {
                 handle.cancel();
             }
         });
     }
     let flush_pending_deltas = {
+        let tid_flush = thread_id.clone();
         let delta_flush_timer = std::rc::Rc::clone(&delta_flush_timer);
         let pending_delta_patches = std::rc::Rc::clone(&pending_delta_patches);
+        let pending_delta_rolled_over = std::rc::Rc::clone(&pending_delta_rolled_over);
         let last_delta_flush_ms = std::rc::Rc::clone(&last_delta_flush_ms);
         let delta_disposed = std::rc::Rc::clone(&delta_disposed);
         std::rc::Rc::new(move || {
@@ -4149,16 +4154,39 @@ fn thread_view_inner(
             }
             if delta_disposed.get() {
                 pending_delta_patches.borrow_mut().clear();
+                pending_delta_rolled_over.set(false);
                 return;
             }
             let patches = std::mem::take(&mut *pending_delta_patches.borrow_mut());
-            if patches.is_empty() {
+            let rolled_over = pending_delta_rolled_over.replace(false);
+            if !rolled_over && patches.is_empty() {
                 return;
             }
             let Some(mut list) = messages.try_get() else {
                 return;
             };
+            let list_before = rolled_over.then(|| list.clone());
             let mut needs_fallback = false;
+            if rolled_over {
+                // `delta_log` evicted entries between `prev_seq + 1` and `log.front()`; merge
+                // monotonically from `ui.chats.threads[tid]` (updated inline by
+                // `apply_chat_delta_event`) and request a fallback reload if the thread cache is
+                // uninitialized or any message remains `Streaming`.
+                let cached_entry = ui.chats.threads.with_untracked(|map| {
+                    map.get(&tid_flush)
+                        .map(|st| (st.initialized, st.messages.clone()))
+                });
+                if let Some((initialized, cached_msgs)) = cached_entry {
+                    if !cached_msgs.is_empty() {
+                        chat_state::merge_chat_messages_monotonic(&mut list, cached_msgs, false);
+                    }
+                    if !initialized {
+                        needs_fallback = true;
+                    }
+                } else {
+                    needs_fallback = true;
+                }
+            }
             for patch in patches {
                 if let canban_types::ChatDeltaPatch::FullMessage { message } = patch {
                     if let Some(key) = message.client_request_key.as_deref() {
@@ -4181,9 +4209,19 @@ fn thread_view_inner(
                     }
                 }
             }
+            if rolled_over
+                && list
+                    .iter()
+                    .any(|m| m.status == ChatMessageStatus::Streaming)
+            {
+                needs_fallback = true;
+            }
             last_delta_flush_ms.set(ui.now_ms());
-            let _ = messages.try_set(list);
-            let _ = hydrated.try_set(true);
+            let list_changed = list_before.as_ref().is_none_or(|before| before != &list);
+            if list_changed {
+                let _ = messages.try_set(list);
+                let _ = hydrated.try_set(true);
+            }
             if needs_fallback && let Some(n) = force_reload_tick.try_get() {
                 let _ = force_reload_tick.try_set(n.wrapping_add(1));
             }
@@ -4192,6 +4230,7 @@ fn thread_view_inner(
     {
         let tid_delta = thread_id.clone();
         let pending_delta_patches = std::rc::Rc::clone(&pending_delta_patches);
+        let pending_delta_rolled_over = std::rc::Rc::clone(&pending_delta_rolled_over);
         let last_delta_flush_ms = std::rc::Rc::clone(&last_delta_flush_ms);
         let delta_flush_timer = std::rc::Rc::clone(&delta_flush_timer);
         let flush_pending_deltas = std::rc::Rc::clone(&flush_pending_deltas);
@@ -4202,30 +4241,39 @@ fn thread_view_inner(
                 return;
             }
             last_seen_delta_seq.replace(cur_seq);
-            let matching: Vec<canban_types::ChatDeltaPatch> = ui
+            let (rolled_over, matching): (bool, Vec<canban_types::ChatDeltaPatch>) = ui
                 .chats
                 .delta_log
                 .try_with(|log| {
-                    log.iter()
+                    let rolled = log
+                        .front()
+                        .is_some_and(|(first, _, _)| *first > prev_seq.saturating_add(1));
+                    let patches = log
+                        .iter()
                         .filter(|(seq, ev_tid, _)| {
                             *seq > prev_seq
                                 && (ev_tid == &tid_delta
                                     || strip_host_prefix(ev_tid) == strip_host_prefix(&tid_delta))
                         })
                         .map(|(_, _, patch)| patch.clone())
-                        .collect()
+                        .collect();
+                    (rolled, patches)
                 })
-                .unwrap_or_default();
-            if matching.is_empty() {
+                .unwrap_or((false, Vec::new()));
+            if !rolled_over && matching.is_empty() {
                 return;
             }
-            let has_immediate_patch = matching.iter().any(|patch| {
-                !matches!(
-                    patch,
-                    canban_types::ChatDeltaPatch::AppendText { .. }
-                        | canban_types::ChatDeltaPatch::AppendThinking { .. }
-                )
-            });
+            if rolled_over {
+                pending_delta_rolled_over.set(true);
+            }
+            let has_immediate_patch = rolled_over
+                || matching.iter().any(|patch| {
+                    !matches!(
+                        patch,
+                        canban_types::ChatDeltaPatch::AppendText { .. }
+                            | canban_types::ChatDeltaPatch::AppendThinking { .. }
+                    )
+                });
             pending_delta_patches.borrow_mut().extend(matching);
             let now_ms = ui.now_ms();
             let last_ms = last_delta_flush_ms.get();
@@ -4279,13 +4327,22 @@ fn thread_view_inner(
     }
 
     let fetch_inputs = computed(move || {
-        model.with(|m| (m.thread_id.clone(), m.last_sequence, m.open_actions.len()))
+        let chat_epoch = ui.chats.epoch.get();
+        model.with(|m| {
+            (
+                m.thread_id.clone(),
+                m.last_sequence,
+                m.open_actions.len(),
+                m.active_acp_state,
+                chat_epoch,
+            )
+        })
     });
     let last_force_tick = stored(0u64);
     let last_actions_by_thread: Stored<BTreeMap<String, Vec<(String, PendingActionStatus)>>> =
         stored(BTreeMap::new());
     effect(move || {
-        let (tid, seq, _open_actions_len) = fetch_inputs.get();
+        let (tid, seq, _open_actions_len, _active_acp_state, _chat_epoch) = fetch_inputs.get();
         let _r_tick = retry_tick.get();
         let r_epoch = ui.reconnect_epoch.get();
         let reconnect_bumped = last_reconnect_epoch.replace(r_epoch) != r_epoch;
@@ -4331,6 +4388,10 @@ fn thread_view_inner(
             return;
         }
 
+        let local_has_streaming = messages.with_untracked(|list| {
+            list.iter()
+                .any(|msg| msg.status == ChatMessageStatus::Streaming)
+        });
         let local_highwater = messages.with_untracked(|list| {
             list.iter()
                 .filter(|msg| !msg.id.starts_with("optimistic:") && msg.sequence != u64::MAX)
@@ -4339,6 +4400,7 @@ fn thread_view_inner(
                 .unwrap_or(0)
         });
         let caught_up_during_turn = !must_reload
+            && !local_has_streaming
             && hydrated.get_untracked()
             && ui.chats.pending_turns.with_untracked(|map| {
                 map.get(&tid).is_some_and(|pending| {
@@ -4348,12 +4410,13 @@ fn thread_view_inner(
                         >= seq
                 })
             });
-        let skip_fetch = caught_up_during_turn
-            || ui.chats.threads.with_untracked(|map| {
-                map.get(&tid).is_some_and(|entry| {
-                    chat_state::should_skip_thread_fetch_in_ui(ui, &tid, entry, must_reload)
-                })
-            });
+        let skip_fetch = !local_has_streaming
+            && (caught_up_during_turn
+                || ui.chats.threads.with_untracked(|map| {
+                    map.get(&tid).is_some_and(|entry| {
+                        chat_state::should_skip_thread_fetch_in_ui(ui, &tid, entry, must_reload)
+                    })
+                }));
         if skip_fetch {
             if !caught_up_during_turn {
                 let cached = ui.chats.threads.with_untracked(|map| {
@@ -4361,7 +4424,9 @@ fn thread_view_inner(
                         .map(|st| (st.messages.clone(), st.highwater_sequence))
                         .unwrap_or_default()
                 });
-                if !cached.0.is_empty() || messages.with_untracked(Vec::is_empty) {
+                if (!cached.0.is_empty() || messages.with_untracked(Vec::is_empty))
+                    && messages.with_untracked(|cur| cur != &cached.0)
+                {
                     messages.set(cached.0);
                 }
                 loading.set(false);
@@ -4408,10 +4473,24 @@ fn thread_view_inner(
         let ticket = fetch_epoch.get().wrapping_add(1);
         fetch_epoch.replace(ticket);
 
+        let local_min_streaming = messages.with_untracked(|list| {
+            list.iter()
+                .filter(|m| {
+                    !chat_state::is_placeholder_message(m)
+                        && m.status == ChatMessageStatus::Streaming
+                })
+                .map(|m| m.sequence)
+                .min()
+        });
         let after_seq = ui.chats.threads.with_untracked(|map| {
             map.get(&tid)
                 .filter(|st| st.initialized && st.highwater_sequence > 0)
-                .map(|st| st.highwater_sequence)
+                .map(|st| {
+                    let cursor =
+                        chat_state::incremental_fetch_cursor(&st.messages, st.highwater_sequence);
+                    local_min_streaming.map_or(cursor, |s| s.min(cursor))
+                })
+                .filter(|&cursor| cursor > 0)
         });
         if messages.with_untracked(Vec::is_empty) {
             loading.set(true);
@@ -4447,13 +4526,34 @@ fn thread_view_inner(
                     let mut merged_list: Vec<ChatMessage> = Vec::new();
                     let mut last_seq = 0u64;
                     let mut confirmed_keys: Vec<String> = Vec::new();
+                    let mut newly_settled: Option<ChatMessage> = None;
                     for msg in &parsed {
                         if let Some(key) = msg.client_request_key.as_deref() {
                             confirmed_keys.push(key.to_owned());
                         }
                     }
+                    let local_prev_streaming_ids: Vec<String> = messages.with_untracked(|list| {
+                        list.iter()
+                            .filter(|m| {
+                                !chat_state::is_placeholder_message(m)
+                                    && m.sender_kind != ChatSenderKind::User
+                                    && m.status == ChatMessageStatus::Streaming
+                            })
+                            .map(|m| m.id.clone())
+                            .collect()
+                    });
                     ui.chats.threads.update(|map| {
                         let entry = map.entry(tid.clone()).or_default();
+                        let mut prev_streaming_ids = local_prev_streaming_ids;
+                        for m in &entry.messages {
+                            if !chat_state::is_placeholder_message(m)
+                                && m.sender_kind != ChatSenderKind::User
+                                && m.status == ChatMessageStatus::Streaming
+                                && !prev_streaming_ids.iter().any(|id| id == &m.id)
+                            {
+                                prev_streaming_ids.push(m.id.clone());
+                            }
+                        }
                         chat_state::merge_chat_messages_monotonic(
                             &mut entry.messages,
                             parsed,
@@ -4476,6 +4576,21 @@ fn thread_view_inner(
                             });
                         entry.error.clear();
                         last_seq = entry.highwater_sequence;
+                        let has_streaming_after = entry
+                            .messages
+                            .iter()
+                            .any(|m| m.status == ChatMessageStatus::Streaming);
+                        if !prev_streaming_ids.is_empty() && !has_streaming_after {
+                            newly_settled = entry
+                                .messages
+                                .iter()
+                                .filter(|m| {
+                                    prev_streaming_ids.iter().any(|id| id == &m.id)
+                                        && m.status != ChatMessageStatus::Streaming
+                                })
+                                .max_by_key(|m| m.sequence)
+                                .cloned();
+                        }
                         merged_list = entry.messages.clone();
                     });
                     if !confirmed_keys.is_empty() {
@@ -4571,32 +4686,70 @@ fn thread_view_inner(
                         handle.cancel();
                     }
                     pending_delta_patches.borrow_mut().clear();
+                    let settled_msgs_for_marker =
+                        newly_settled.as_ref().map(|_| merged_list.clone());
                     if !messages.try_set(merged_list) {
                         return;
-                    }
-                    if let Some(marker) = latest_terminal_assistant {
-                        let snap_behind_or_active = acp_active
-                            || ui.snapshot.with_untracked(|s| {
-                                s.chat_threads
-                                    .iter()
-                                    .find(|t| t.id == tid)
-                                    .is_none_or(|t| t.last_sequence < marker.sequence)
-                            });
-                        if snap_behind_or_active {
-                            ui.chats.settled_turns.update(|map| {
-                                let replace = map
-                                    .get(&tid)
-                                    .is_none_or(|cur| marker.sequence >= cur.sequence);
-                                if replace {
-                                    map.insert(tid.clone(), marker);
-                                }
-                            });
-                        }
                     }
                     if clear_pending_turn {
                         ui.chats.pending_turns.update(|map| {
                             map.remove(&tid);
                         });
+                    }
+                    if let (Some(settled_msg), Some(msgs)) =
+                        (newly_settled, settled_msgs_for_marker)
+                    {
+                        let has_active_pending = ui
+                            .chats
+                            .pending_turns
+                            .with_untracked(|map| map.contains_key(&tid));
+                        if !has_active_pending {
+                            let settled_seq = ui.snapshot.with_untracked(|snap| {
+                                chat_state::compute_settled_turn_sequence(
+                                    snap,
+                                    &tid,
+                                    &msgs,
+                                    &settled_msg,
+                                )
+                            });
+                            ui.chats.settled_turns.update(|m| {
+                                let seq = m
+                                    .get(&tid)
+                                    .map_or(settled_seq, |prev| settled_seq.max(prev.sequence));
+                                m.insert(
+                                    tid.clone(),
+                                    chat_state::SettledTurnMarker {
+                                        message_id: settled_msg.id,
+                                        sequence: seq,
+                                    },
+                                );
+                            });
+                            clear_stop_intent = true;
+                        }
+                    } else if let Some(marker) = latest_terminal_assistant {
+                        let has_active_pending = ui
+                            .chats
+                            .pending_turns
+                            .with_untracked(|map| map.contains_key(&tid));
+                        if !has_active_pending {
+                            let snap_behind_or_active = acp_active
+                                || ui.snapshot.with_untracked(|s| {
+                                    s.chat_threads
+                                        .iter()
+                                        .find(|t| t.id == tid)
+                                        .is_none_or(|t| t.last_sequence < marker.sequence)
+                                });
+                            if snap_behind_or_active {
+                                ui.chats.settled_turns.update(|map| {
+                                    let replace = map
+                                        .get(&tid)
+                                        .is_none_or(|cur| marker.sequence >= cur.sequence);
+                                    if replace {
+                                        map.insert(tid.clone(), marker);
+                                    }
+                                });
+                            }
+                        }
                     }
                     if clear_stop_intent {
                         ui.chats.stopping_threads.update(|s| {

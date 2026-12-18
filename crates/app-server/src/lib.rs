@@ -979,7 +979,7 @@ impl AppServer {
         let github_revision = Arc::new(AtomicU64::new(0));
         let observed_at = Arc::new(AtomicU64::new(0));
         let push_seq = Arc::new(AtomicU64::new(0));
-        let (push_tx, _) = tokio::sync::broadcast::channel(256);
+        let (push_tx, _) = tokio::sync::broadcast::channel(2048);
         let (stop_tx, _) = tokio::sync::watch::channel(false);
         let fs_sync = fs_durability == canban_context::FsDurability::Full;
         let noise_rng = noise_rng.unwrap_or_else(canban_transport::system_noise_rng);

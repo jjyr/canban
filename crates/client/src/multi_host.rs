@@ -1227,7 +1227,7 @@ impl MultiHostClient {
             slots.insert(slot.saved.id.clone(), slot);
         }
 
-        let (events, _) = broadcast::channel(512);
+        let (events, _) = broadcast::channel(2048);
         let (shutdown_tx, _) = watch::channel(false);
         let local_preferences = local_host
             .is_none()
@@ -1609,6 +1609,8 @@ impl MultiHostClient {
         F: Fn(ClientEvent) -> T + Send + Sync + 'static,
     {
         let mut rx = self.events.subscribe();
+        let weak = self.self_weak.get().cloned();
+        let has_local = self.local_host.is_some();
         let (tx, out_rx) = mpsc::unbounded_channel();
         self.runtime_handle.spawn(async move {
             loop {
@@ -1618,7 +1620,45 @@ impl MultiHostClient {
                             break;
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // A lagged broadcast window may have dropped `ChatDelta(Completed)` or
+                        // `StateChanged` frames; synthesize `topic: "resync"` so subscribers
+                        // bump `ui.chats.epoch` and perform a full snapshot + thread reconcile.
+                        let mut host_ids: Vec<String> = Vec::new();
+                        if has_local {
+                            host_ids.push("local".into());
+                        }
+                        if let Some(rc) = weak.as_ref().and_then(Weak::upgrade) {
+                            let guard = rc.hosts.read().unwrap();
+                            for (id, slot) in guard.iter() {
+                                if slot.saved.enabled {
+                                    host_ids.push(id.clone());
+                                }
+                            }
+                        }
+                        if host_ids.is_empty() {
+                            host_ids.push("local".into());
+                        }
+                        let mut receiver_closed = false;
+                        for host_id in host_ids {
+                            if tx
+                                .send(map(ClientEvent::Host {
+                                    host_id,
+                                    event: AppEvent::Changed {
+                                        topic: "resync",
+                                        card_id: None,
+                                    },
+                                }))
+                                .is_err()
+                            {
+                                receiver_closed = true;
+                                break;
+                            }
+                        }
+                        if receiver_closed {
+                            break;
+                        }
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
