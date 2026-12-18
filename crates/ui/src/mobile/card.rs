@@ -9,9 +9,9 @@ use super::{
     CardSegment, MobileSheet, MobileState,
     chrome::{
         MOBILE_BODY, hairline_divider, ios_header_reconnect_item, is_ios, mobile_body,
-        mobile_button, mobile_field, mobile_footnote, mobile_inline_button, mobile_pushed_header,
-        mobile_segmented_control, mobile_subhead, mobile_title, section_header, surface_block,
-        trigger_haptic,
+        mobile_button, mobile_code_block, mobile_connection_alert_strip, mobile_field,
+        mobile_footnote, mobile_inline_button, mobile_pushed_header, mobile_segmented_control,
+        mobile_subhead, mobile_title, section_header, surface_block, trigger_haptic,
     },
     diff,
 };
@@ -266,106 +266,7 @@ fn render_mobile_card_body(ui: Ui, source: &str) -> View {
                 );
             }
             CardBodySegment::CodeBlock { language, code } => {
-                let lang_label = if language.is_empty() {
-                    "code".to_owned()
-                } else {
-                    language
-                };
-                let code_copy = code.clone();
-                let copied = signal(false);
-                let epoch = signal(0_u64);
-                let copy_btn = press_target()
-                    .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
-                    .min_h(px(44.))
-                    .min_w(px(44.))
-                    .px_2p5()
-                    .flex_shrink_0()
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .gap_1()
-                    .cursor_pointer()
-                    .active(|s| s.opacity(0.65).scale(0.96))
-                    .accessibility_label(Some(SharedString::from("Copy code")))
-                    .child(dynamic(move || {
-                        if copied.get() {
-                            text("Copied")
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(SUCCESS)
-                                .pointer_events(PointerEvents::None)
-                                .into_element()
-                        } else {
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .pointer_events(PointerEvents::None)
-                                .child(icon_tinted(Icon::Copy, ACCENT).w(px(13.)).h(px(13.)))
-                                .child(
-                                    text("Copy")
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(ACCENT),
-                                )
-                                .into_element()
-                        }
-                    }))
-                    .on_press(move |_: &()| {
-                        trigger_haptic(Haptic::Selection);
-                        copy_text(ui, code_copy.clone());
-                        let next = epoch.get_untracked().wrapping_add(1);
-                        epoch.set(next);
-                        copied.set(true);
-                        set_timeout(std::time::Duration::from_millis(1500), move || {
-                            if epoch.try_get() == Some(next) {
-                                let _ = copied.try_set(false);
-                            }
-                        });
-                    });
-
-                col = col.child(
-                    view()
-                        .w_full()
-                        .min_w(px(0.))
-                        .rounded(px(8.))
-                        .bg(INSET)
-                        .overflow_hidden()
-                        .child(
-                            view()
-                                .w_full()
-                                .min_h(px(44.))
-                                .pl_3()
-                                .pr_1()
-                                .border_b_1()
-                                .border_color(BORDER)
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    text(lang_label)
-                                        .font_family(MONO_FONT)
-                                        .text_size(px(11.5))
-                                        .text_color(MUTED)
-                                        .truncate()
-                                        .min_w(px(0.)),
-                                )
-                                .child(copy_btn),
-                        )
-                        .child(
-                            scroll().horizontal().w_full().min_w(px(0.)).child(
-                                view().px_3().py_2p5().child(
-                                    text(code)
-                                        .font_family(MONO_FONT)
-                                        .text_size(px(12.5))
-                                        .line_height(px(19.))
-                                        .text_color(TEXT)
-                                        .select_text(),
-                                ),
-                            ),
-                        ),
-                );
+                col = col.child(mobile_code_block(ui, &language, code));
             }
         }
     }
@@ -734,16 +635,23 @@ fn conversation_view(
     state: MobileState,
     card_id: String,
     model: Memo<Option<CardHeaderModel>>,
+    acp_settings_open: Signal<bool>,
 ) -> impl IntoElement {
     let thread_id = ui
         .snapshot
         .with_untracked(|s| crate::chats::state::resolve_card_thread_id(s, &card_id));
     let user_toggled_details = signal(Option::<bool>::None);
+    let tid_msgs = thread_id.clone();
+    let has_messages = computed(move || {
+        ui.chats
+            .threads
+            .with(|map| map.get(&tid_msgs).is_some_and(|st| !st.messages.is_empty()))
+    });
 
     let details_open = computed(move || {
-        user_toggled_details
-            .get()
-            .unwrap_or_else(|| model.get().is_some_and(|m| !m.body.trim().is_empty()))
+        user_toggled_details.get().unwrap_or_else(|| {
+            !has_messages.get() && model.get().is_some_and(|m| !m.body.trim().is_empty())
+        })
     });
 
     let task_context_slot = dynamic(move || {
@@ -1049,42 +957,49 @@ fn conversation_view(
                 .child(wf_header);
 
             if !wf.steps.is_empty() {
-                wf_strip = wf_strip.child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1p5()
-                        .children(wf.steps.into_iter().map(|step| {
-                            let (ic, fg, bg) = match step.status {
-                                MobileStepStatus::Done => (Icon::Check, SUCCESS, SUCCESS_SURFACE),
-                                MobileStepStatus::Active => (Icon::Zap, ACCENT, SELECTED),
-                                MobileStepStatus::Waiting => {
-                                    (Icon::CirclePause, ATTENTION, ATTENTION_SURFACE)
-                                }
-                                MobileStepStatus::Failed => {
-                                    (Icon::TriangleAlert, DANGER, DANGER_SURFACE)
-                                }
-                                MobileStepStatus::Pending => (Icon::Clock, MUTED, SURFACE),
-                            };
-                            view()
-                                .px_2()
-                                .py_1()
-                                .rounded(px(6.))
-                                .bg(bg)
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .child(icon_tinted(ic, fg).w(px(12.)).h(px(12.)).flex_shrink_0())
-                                .child(
-                                    text(step.label)
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(fg),
-                                )
-                        })),
-                );
+                let mut steps_row = view()
+                    .w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1();
+                for (idx, step) in wf.steps.into_iter().enumerate() {
+                    if idx > 0 {
+                        steps_row = steps_row.child(
+                            text("›")
+                                .text_size(px(13.))
+                                .text_color(MUTED)
+                                .flex_shrink_0(),
+                        );
+                    }
+                    let (ic, fg, bg) = match step.status {
+                        MobileStepStatus::Done => (Icon::Check, SUCCESS, SUCCESS_SURFACE),
+                        MobileStepStatus::Active => (Icon::Zap, ACCENT, SELECTED),
+                        MobileStepStatus::Waiting => {
+                            (Icon::CirclePause, ATTENTION, ATTENTION_SURFACE)
+                        }
+                        MobileStepStatus::Failed => (Icon::TriangleAlert, DANGER, DANGER_SURFACE),
+                        MobileStepStatus::Pending => (Icon::Clock, MUTED, SURFACE),
+                    };
+                    steps_row = steps_row.child(
+                        view()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(6.))
+                            .bg(bg)
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(icon_tinted(ic, fg).w(px(12.)).h(px(12.)).flex_shrink_0())
+                            .child(
+                                text(step.label)
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(fg),
+                            ),
+                    );
+                }
+                wf_strip = wf_strip.child(steps_row);
             }
 
             let mut wf_actions = view()
@@ -1237,7 +1152,13 @@ fn conversation_view(
     })
     .into_element();
 
-    super::chats::embedded_thread_view(ui, state, thread_id, Some(task_context_slot))
+    super::chats::embedded_thread_view_with_settings(
+        ui,
+        state,
+        thread_id,
+        Some(task_context_slot),
+        acp_settings_open,
+    )
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1478,6 +1399,15 @@ pub(crate) fn pushed_page(
     let cid_conv = card_id.clone();
     let cid_term = card_id.clone();
     let cid_diff = card_id.clone();
+    let card_thread_id = ui
+        .snapshot
+        .with_untracked(|s| crate::chats::state::resolve_card_thread_id(s, &card_id));
+    let acp_settings_open = signal(false);
+    let acp_label = computed({
+        let tid = card_thread_id.clone();
+        move || super::chats::thread_acp_label(ui, &tid)
+    });
+    let scope_host_id = model.with_untracked(|m| m.as_ref().map(|c| c.host_id.clone()));
 
     let title_fn = move || {
         model
@@ -1514,15 +1444,20 @@ pub(crate) fn pushed_page(
                 })
                 .collect();
 
-            let mut items =
-                vec![
-                    MenuItem::new("Edit Card")
-                        .symbol("pencil")
-                        .on_select(move || {
-                            trigger_haptic(Haptic::Selection);
-                            state.open_sheet(MobileSheet::EditCard(cid_edit.clone()));
-                        }),
-                ];
+            let mut items = vec![
+                MenuItem::new("Switch Engine / Model")
+                    .symbol("slider.horizontal.3")
+                    .on_select(move || {
+                        trigger_haptic(Haptic::Selection);
+                        acp_settings_open.set(true);
+                    }),
+                MenuItem::new("Edit Card")
+                    .symbol("pencil")
+                    .on_select(move || {
+                        trigger_haptic(Haptic::Selection);
+                        state.open_sheet(MobileSheet::EditCard(cid_edit.clone()));
+                    }),
+            ];
             if !stage_items.is_empty() {
                 items.push(MenuItem::submenu("Move to…", stage_items).symbol("arrow.right.circle"));
             }
@@ -1582,23 +1517,79 @@ pub(crate) fn pushed_page(
     };
 
     let move_cid_gallery = cid_actions.clone();
+    let header_center = dynamic(move || {
+        let title_el = text(title_fn())
+            .text_size(px(16.))
+            .line_height(px(21.))
+            .letter_spacing(px(-0.2))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(TEXT)
+            .truncate()
+            .min_w(px(0.));
+        let sub = acp_label.get();
+        let show_acp = segment_sig.get() == CardSegment::Conversation && !sub.trim().is_empty();
+        if show_acp {
+            press_target()
+                .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                .w_full()
+                .min_w(px(0.))
+                .min_h(px(44.))
+                .px_1p5()
+                .rounded(px(8.))
+                .overflow_hidden()
+                .items_center()
+                .justify_center()
+                .active(|s| s.opacity(0.82).scale(0.96))
+                .accessibility_label(Some(SharedString::from("Switch Engine or Model")))
+                .child(title_el)
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap_0p5()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .child(
+                            text(sub)
+                                .text_size(px(11.5))
+                                .text_color(MUTED)
+                                .truncate()
+                                .min_w(px(0.)),
+                        )
+                        .child(
+                            icon_tinted(Icon::ChevronDown, MUTED)
+                                .w(px(11.))
+                                .h(px(11.))
+                                .flex_shrink_0(),
+                        ),
+                )
+                .on_press(move |_: &()| {
+                    trigger_haptic(Haptic::Selection);
+                    acp_settings_open.set(true);
+                })
+                .into_element()
+        } else {
+            title_el.into_element()
+        }
+    });
     let desktop_header = mobile_pushed_header(
         ui,
         state,
-        None,
+        scope_host_id.clone(),
         move || SharedString::from(state.back_label()),
         move || state.pop(),
-        mobile_title(title_fn).truncate().min_w(px(0.)),
+        header_center,
         Some(
             press_target()
                 .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
                 .w(px(44.))
                 .h(px(44.))
                 .flex_shrink_0()
-                .rounded(px(10.))
+                .rounded_full()
                 .items_center()
                 .justify_center()
-                .active(|s| s.opacity(0.65).scale(0.94))
+                .active(|s| s.opacity(0.82).scale(0.96))
                 .accessibility_label(Some(SharedString::from("Card actions")))
                 .child(icon_tinted(Icon::More, MUTED).w(px(18.)).h(px(18.)))
                 .on_press(move |_: &()| {
@@ -1623,6 +1614,7 @@ pub(crate) fn pushed_page(
         });
 
     if is_ios() {
+        let scope_ios = scope_host_id.clone();
         page = page.header_right_items(move || {
             let mut items = vec![
                 HeaderItem::symbol("ellipsis.circle")
@@ -1630,7 +1622,7 @@ pub(crate) fn pushed_page(
                     .label("Card actions")
                     .menu(more_menu()),
             ];
-            if let Some(item) = ios_header_reconnect_item(ui, state, None) {
+            if let Some(item) = ios_header_reconnect_item(ui, state, scope_ios.as_deref()) {
                 items.push(item);
             }
             items
@@ -1649,7 +1641,13 @@ pub(crate) fn pushed_page(
             move || has_repo_sig.get() && segment_sig.get() != CardSegment::Conversation,
             |s| s.hidden(),
         )
-        .child(conversation_view(ui, state, cid_conv, model));
+        .child(conversation_view(
+            ui,
+            state,
+            cid_conv,
+            model,
+            acp_settings_open,
+        ));
 
     let diff_mounted = signal(initial_segment == CardSegment::Diff);
     effect(move || {
@@ -1702,6 +1700,7 @@ pub(crate) fn pushed_page(
             .flex_col()
             .min_h(px(0.))
             .bg(BACKGROUND)
+            .child(mobile_connection_alert_strip(ui, state, scope_host_id))
             .child(when(
                 move || !state.terminal_fullscreen.get() && has_repo_sig.get(),
                 move || {

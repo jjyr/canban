@@ -33,8 +33,8 @@ use crate::chats::{
 use crate::presenter::Ui;
 use canban_types::{
     ActionCardOption, AgentRunControlAction, AgentRunRecord, AgentRunStatus, ChatContentPart,
-    ChildTranscriptItem, PendingAction, SwarmBoardPreview, SwarmPlanProgress, SwarmStatus,
-    SwarmWorkerSummary,
+    ChildTranscriptItem, PendingAction, PendingActionStatus, SwarmBoardPreview, SwarmPlanProgress,
+    SwarmStatus, SwarmWorkerSummary,
 };
 use canban_ui_kit::{tokens::*, *};
 use nsh_base::nav_page;
@@ -187,6 +187,111 @@ fn resolve_mobile_pending_action(
     chat_state::resolve_action(ui, action_id.to_owned(), option_id, decision_label);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InlineApprovalOutcome {
+    Approved,
+    Denied,
+    Superseded,
+    Expired,
+}
+
+fn classify_option_is_reject(id: &str, label: &str, style: Option<&str>) -> bool {
+    if style.is_some_and(|s| s.eq_ignore_ascii_case("danger") || s.starts_with("reject")) {
+        return true;
+    }
+    let id_l = id.trim().to_ascii_lowercase();
+    let lbl_l = label.trim().to_ascii_lowercase();
+    id_l.contains("reject")
+        || id_l.contains("deny")
+        || id_l.contains("cancel")
+        || id_l == "no"
+        || lbl_l.contains("reject")
+        || lbl_l.contains("deny")
+}
+
+fn inline_approval_outcome(action: &PendingAction) -> Option<InlineApprovalOutcome> {
+    match action.status {
+        PendingActionStatus::Open => None,
+        PendingActionStatus::Superseded => Some(InlineApprovalOutcome::Superseded),
+        PendingActionStatus::Expired => Some(InlineApprovalOutcome::Expired),
+        PendingActionStatus::Cancelled => Some(InlineApprovalOutcome::Denied),
+        PendingActionStatus::Resolved => {
+            let res_str = action
+                .resolution
+                .as_ref()
+                .and_then(|v| {
+                    v.get("option_id")
+                        .or_else(|| v.get("decision"))
+                        .or_else(|| v.get("kind"))
+                        .or_else(|| v.get("outcome"))
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| v.as_str())
+                })
+                .unwrap_or("");
+            if classify_option_is_reject(res_str, res_str, None) {
+                Some(InlineApprovalOutcome::Denied)
+            } else {
+                Some(InlineApprovalOutcome::Approved)
+            }
+        }
+    }
+}
+
+fn inline_approval_option_variant(opt: &ActionCardOption) -> Variant {
+    let style_l = opt
+        .style
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let id_l = opt.id.trim().to_ascii_lowercase();
+    if style_l == "primary" || style_l.starts_with("allow") || id_l == "allow_once" {
+        Variant::Primary
+    } else if style_l == "danger"
+        || style_l.starts_with("reject")
+        || id_l.starts_with("reject")
+        || id_l == "deny"
+    {
+        Variant::Danger
+    } else {
+        Variant::Secondary
+    }
+}
+
+fn inline_approval_tool_preview(payload: &serde_json::Value) -> Option<String> {
+    let tc = payload.get("tool_call")?;
+    let cmd = tc
+        .get("command")
+        .or_else(|| tc.get("cmd"))
+        .or_else(|| tc.get("path"))
+        .or_else(|| tc.get("file_path"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(c) = cmd {
+        return Some(c.to_owned());
+    }
+    if let Some(raw) = tc
+        .get("rawInput")
+        .or_else(|| tc.get("arguments"))
+        .or_else(|| tc.get("args"))
+    {
+        if let Some(s) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(s.to_owned());
+        }
+        if !raw.is_null() {
+            let formatted = serde_json::to_string(raw).unwrap_or_default();
+            if !formatted.is_empty() && formatted != "{}" && formatted != "[]" {
+                return Some(formatted);
+            }
+        }
+    }
+    tc.get("title")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 fn render_mobile_inline_approval(
     ui: Ui,
     action_id: String,
@@ -207,19 +312,59 @@ fn render_mobile_inline_approval(
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     });
+    let tool_preview: Option<String> = if body.is_none() {
+        pending_action
+            .as_ref()
+            .and_then(|a| inline_approval_tool_preview(&a.payload))
+    } else {
+        None
+    };
+    let parsed_options: Vec<ActionCardOption> = pending_action
+        .as_ref()
+        .and_then(|a| a.payload.get("options"))
+        .and_then(|v| serde_json::from_value::<Vec<ActionCardOption>>(v.clone()).ok())
+        .filter(|opts| !opts.is_empty())
+        .unwrap_or_else(|| {
+            vec![
+                ActionCardOption {
+                    id: "approve".to_owned(),
+                    label: "Approve".to_owned(),
+                    style: Some("primary".to_owned()),
+                },
+                ActionCardOption {
+                    id: "reject".to_owned(),
+                    label: "Deny".to_owned(),
+                    style: Some("danger".to_owned()),
+                },
+            ]
+        });
+    let init_offline = pending_action.as_ref().is_some_and(|a| a.host_offline);
     let had_snapshot_action = pending_action.is_some();
-    let locally_resolved = signal(false);
-    let aid_open = action_id.clone();
-    let is_open = computed(move || {
-        let snap_open = ui.snapshot.with(|s| {
+    let locally_resolved = signal(Option::<InlineApprovalOutcome>::None);
+    let aid_state = action_id.clone();
+    let live_state = computed(move || {
+        let snap = ui.snapshot.with(|s| {
             s.pending_actions
                 .iter()
-                .find(|a| a.id == aid_open)
-                .map(|a| a.status.is_open())
+                .find(|a| a.id == aid_state)
+                .map(|a| {
+                    (
+                        a.status.is_open(),
+                        inline_approval_outcome(a),
+                        a.host_offline,
+                    )
+                })
         });
-        match snap_open {
-            Some(open) => open,
-            None => !had_snapshot_action && !locally_resolved.get(),
+        match snap {
+            Some((open, outcome, offline)) => (open, outcome, offline),
+            None => match locally_resolved.get() {
+                Some(outcome) => (false, Some(outcome), init_offline),
+                None => (
+                    !had_snapshot_action,
+                    Some(InlineApprovalOutcome::Approved),
+                    init_offline,
+                ),
+            },
         }
     });
     let aid_busy = action_id.clone();
@@ -229,80 +374,115 @@ fn render_mobile_inline_approval(
     effect(move || {
         let now_busy = busy.get();
         let prev_busy = was_busy.replace(now_busy);
-        if prev_busy && !now_busy && locally_resolved.get_untracked() {
+        if prev_busy && !now_busy && locally_resolved.get_untracked().is_some() {
             let failed = ui
                 .chats
                 .resolution_keys
                 .try_with(|map| map.keys().any(|(id, _)| id == &aid_err))
                 .unwrap_or(false);
             if failed {
-                locally_resolved.set(false);
+                locally_resolved.set(None);
             }
         }
     });
 
     view().w_full().min_w(px(0.)).child(dynamic(move || {
-        if !is_open.get() {
+        let (is_open, outcome, host_offline) = live_state.get();
+        if !is_open {
+            let (glyph, label_text, color) = match outcome {
+                Some(InlineApprovalOutcome::Denied) => ("×", "Denied", DANGER),
+                Some(InlineApprovalOutcome::Superseded) => ("—", "Superseded", MUTED),
+                Some(InlineApprovalOutcome::Expired) => ("—", "Expired", MUTED),
+                Some(InlineApprovalOutcome::Approved) | None => ("✓", "Approved", SUCCESS),
+            };
             return view()
                 .w_full()
                 .min_w(px(0.))
                 .pt_1()
                 .gap_1p5()
                 .child(hairline_divider())
-                .child(status("Resolved", Tone::Success))
+                .child(
+                    view().flex_row().items_center().gap_1p5().child(
+                        text(format!("{glyph} {label_text}"))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color),
+                    ),
+                )
                 .into_element();
         }
-        let aid_approve = action_id.clone();
-        let aid_reject = action_id.clone();
-        let pa_approve = pending_action.clone();
-        let pa_reject = pending_action.clone();
+        let mut header = view()
+            .w_full()
+            .min_w(px(0.))
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                text(title.clone())
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(TEXT)
+                    .flex_1()
+                    .min_w(px(0.)),
+            );
+        if host_offline {
+            header = header.child(status("Offline", Tone::Neutral));
+        }
         let mut block = view()
             .w_full()
             .min_w(px(0.))
             .pt_1()
             .gap_1p5()
             .child(hairline_divider())
-            .child(
-                text(title.clone())
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(TEXT),
-            );
+            .child(header);
         if let Some(ref b) = body {
             block = block.child(mobile_footnote(truncate_inline(b, 140)));
+        } else if let Some(ref preview) = tool_preview {
+            block = block.child(
+                text(truncate_inline(preview, 140))
+                    .font_family(MONO_FONT)
+                    .text_size(px(12.))
+                    .text_color(MUTED)
+                    .w_full()
+                    .min_w(px(0.)),
+            );
         }
-        block
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        mobile_inline_button("Approve", Variant::Primary, move |_| {
-                            locally_resolved.set(true);
-                            resolve_mobile_pending_action(
-                                ui,
-                                pa_approve.as_ref(),
-                                &aid_approve,
-                                true,
-                            );
-                        })
-                        .disabled(move || busy.get()),
-                    )
-                    .child(
-                        mobile_inline_button("Reject", Variant::Secondary, move |_| {
-                            locally_resolved.set(true);
-                            resolve_mobile_pending_action(
-                                ui,
-                                pa_reject.as_ref(),
-                                &aid_reject,
-                                false,
-                            );
-                        })
-                        .disabled(move || busy.get()),
-                    ),
-            )
-            .into_element()
+        let mut btn_row = view().flex_row().flex_wrap().items_center().gap_2();
+        for opt in &parsed_options {
+            let aid = action_id.clone();
+            let opt_id = opt.id.clone();
+            let opt_label = opt.label.clone();
+            let variant = inline_approval_option_variant(opt);
+            let is_reject = classify_option_is_reject(&opt.id, &opt.label, opt.style.as_deref());
+            let pa_opt = pending_action.clone();
+            let has_explicit_opts = pending_action
+                .as_ref()
+                .and_then(|a| a.payload.get("options"))
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|arr| !arr.is_empty());
+            btn_row = btn_row.child(
+                mobile_inline_button(opt.label.clone(), variant, move |_| {
+                    locally_resolved.set(Some(if is_reject {
+                        InlineApprovalOutcome::Denied
+                    } else {
+                        InlineApprovalOutcome::Approved
+                    }));
+                    if has_explicit_opts {
+                        chat_state::resolve_action(
+                            ui,
+                            aid.clone(),
+                            opt_id.clone(),
+                            opt_label.clone(),
+                        );
+                    } else {
+                        resolve_mobile_pending_action(ui, pa_opt.as_ref(), &aid, !is_reject);
+                    }
+                })
+                .disabled(move || host_offline || busy.get()),
+            );
+        }
+        block.child(btn_row).into_element()
     }))
 }
 
@@ -379,13 +559,14 @@ pub(crate) fn render_mobile_subagent_group(
                 .reveal(move || !motion::reduced())
                 .child(
                     press_target()
+                        .app_class(canban_ui_kit::motion::COLOR_TRANSITION)
                         .self_start()
                         .min_h(px(44.))
                         .py_1()
                         .flex_row()
                         .items_center()
                         .gap_1p5()
-                        .active(|s| s.opacity(0.72))
+                        .active(|s| s.bg(CARD_HOVER))
                         .child(mobile_status_indicator(group_state))
                         .child(
                             text(header_label)
@@ -528,36 +709,11 @@ pub(crate) fn render_mobile_single_subagent(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(TEXT)
                 .truncate()
-                .flex_shrink_0(),
+                .flex_1()
+                .min_w(px(0.)),
         );
-    if let Some(m) = model_text {
-        top_line = top_line.child(
-            view()
-                .px_1p5()
-                .py(px(1.))
-                .rounded(px(4.))
-                .bg(INSET)
-                .flex_shrink_0()
-                .child(text(m).text_size(px(10.5)).text_color(MUTED)),
-        );
-    }
     if let Some(elapsed) = elapsed_el {
         top_line = top_line.child(elapsed);
-    }
-    if *nested_run_count > 0 {
-        top_line = top_line.child(
-            view()
-                .px_1p5()
-                .py(px(1.))
-                .rounded(px(4.))
-                .bg(INSET)
-                .flex_shrink_0()
-                .child(
-                    text(format!("+{nested_run_count} nested"))
-                        .text_size(px(10.5))
-                        .text_color(MUTED),
-                ),
-        );
     }
     if visual == AgentRunVisualState::WaitingPermission {
         top_line = top_line.child(
@@ -575,24 +731,62 @@ pub(crate) fn render_mobile_single_subagent(
                 ),
         );
     }
-    top_line = top_line
-        .child(view().flex_1().min_w(px(0.)))
-        .child(disclosure_chevron(expanded));
+    top_line = top_line.child(disclosure_chevron(expanded));
+
+    let has_meta_line = model_text.is_some() || *nested_run_count > 0;
+    let meta_line = has_meta_line.then(|| {
+        let mut row = view()
+            .w_full()
+            .min_w(px(0.))
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5();
+        if let Some(m) = model_text {
+            row = row.child(
+                view()
+                    .px_1p5()
+                    .py(px(1.))
+                    .rounded(px(4.))
+                    .bg(INSET)
+                    .flex_shrink_0()
+                    .child(text(m).text_size(px(10.5)).text_color(MUTED)),
+            );
+        }
+        if *nested_run_count > 0 {
+            row = row.child(
+                view()
+                    .px_1p5()
+                    .py(px(1.))
+                    .rounded(px(4.))
+                    .bg(INSET)
+                    .flex_shrink_0()
+                    .child(
+                        text(format!("+{nested_run_count} nested"))
+                            .text_size(px(10.5))
+                            .text_color(MUTED),
+                    ),
+            );
+        }
+        row
+    });
 
     let mut header_press = press_target()
+        .app_class(canban_ui_kit::motion::COLOR_TRANSITION)
         .flex_1()
         .min_w(px(0.))
         .min_h(px(44.))
         .py_1()
         .justify_center()
         .gap_0p5()
-        .active(|s| s.opacity(0.72))
+        .active(|s| s.bg(CARD_HOVER))
         .on_press(move |_: &()| {
             trigger_haptic(Haptic::Selection);
             let cur = expanded.get_untracked();
             toggle_pinned_expansion_in_set(expanded_tools, &row_key_toggle, cur);
         })
-        .child(top_line);
+        .child(top_line)
+        .children(meta_line);
 
     if let Some(preview) = preview_text {
         header_press = header_press.child(

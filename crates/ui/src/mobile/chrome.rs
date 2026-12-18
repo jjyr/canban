@@ -180,10 +180,10 @@ pub(crate) fn effective_keyboard_height() -> f32 {
     }
 }
 
-/// Total height of the Mobile Web bottom tab bar (`1px` top border + `50px` tab row +
+/// Total height of the Mobile Web bottom tab bar (`1px` top border + `54px` tab row +
 /// full bottom safe-area spacer when the keyboard is closed).
 pub fn web_tab_bar_height(safe_bottom: f32, kb_height: f32) -> f32 {
-    51.0 + if kb_height > 0.0 {
+    55.0 + if kb_height > 0.0 {
         0.0
     } else {
         safe_bottom.max(0.0)
@@ -209,9 +209,9 @@ pub(crate) fn web_tab_layer_bottom_inset() -> f32 {
 /// Reactive bottom safe-area padding for mobile Chat composers and fallback action bars.
 pub(crate) fn composer_bottom_pad() -> f32 {
     if is_mobile_os() {
-        keyboard_height().0.max(safe_area().bottom.0).max(10.0)
+        keyboard_height().0.max(safe_area().bottom.0).max(8.0)
     } else if effective_keyboard_height() > 0.0 {
-        10.0
+        8.0
     } else {
         safe_area().bottom.0.max(10.0)
     }
@@ -230,12 +230,14 @@ pub(crate) fn mobile_pushed_header(
     trailing: Option<AnyElement>,
 ) -> View {
     let left_slot = view()
+        .min_w(px(88.))
         .flex_shrink_0()
         .flex_row()
         .items_center()
         .justify_start()
         .child(
             press_target()
+                .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
                 .min_h(px(44.))
                 .min_w(px(44.))
                 .max_w(px(108.))
@@ -245,7 +247,7 @@ pub(crate) fn mobile_pushed_header(
                 .items_center()
                 .gap_0p5()
                 .overflow_hidden()
-                .active(|s| s.opacity(0.72))
+                .active(|s| s.opacity(0.82).scale(0.96))
                 .accessibility_label(Some(SharedString::from("Back")))
                 .child(
                     icon_tinted(Icon::Back, ACCENT)
@@ -268,6 +270,7 @@ pub(crate) fn mobile_pushed_header(
         );
 
     let right_slot = view()
+        .min_w(px(88.))
         .flex_shrink_0()
         .flex_row()
         .items_center()
@@ -281,7 +284,6 @@ pub(crate) fn mobile_pushed_header(
         .children(trailing);
 
     view()
-        .app_class("canban-glass-bar")
         .relative()
         .w_full()
         .h(px(52.))
@@ -363,11 +365,250 @@ pub(crate) fn mobile_live_dot(color: ThemeColor) -> View {
 }
 
 fn modal_scrim() -> AdaptiveColor {
-    let color = Hsla::from(rgba(0x0000_0099));
     AdaptiveColor {
-        light: color,
-        dark: color,
+        light: Hsla::from(rgba(0x0000_0057)),
+        dark: Hsla::from(rgba(0x0000_008F)),
     }
+}
+
+/// Unified collapsible mobile code block shared by Chat markdown and Card body views.
+/// Renders a compact `36px` header with `44px` `Copy -> ✓ Copied` action, monospace `12.5/18.5`,
+/// and collapses blocks over 20 lines behind a `"Show N more lines"` toggle.
+pub(crate) fn mobile_code_block(ui: Ui, language: &str, code: String) -> View {
+    const COLLAPSE_THRESHOLD: usize = 20;
+    let lang_label = if language.trim().is_empty() {
+        "code".to_owned()
+    } else {
+        language.trim().to_owned()
+    };
+    let all_lines: Vec<&str> = code.lines().collect();
+    let total_lines = all_lines.len();
+    let collapsible = total_lines > COLLAPSE_THRESHOLD;
+    let preview_code = if collapsible {
+        all_lines[..COLLAPSE_THRESHOLD].join("\n")
+    } else {
+        code.clone()
+    };
+    let remaining_lines = total_lines.saturating_sub(COLLAPSE_THRESHOLD);
+    let expanded = signal(false);
+
+    let code_copy = code.clone();
+    let copied = signal(false);
+    let epoch = signal(0_u64);
+    let copy_btn = press_target()
+        .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+        .min_h(px(44.))
+        .min_w(px(44.))
+        .px_2p5()
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap_1()
+        .cursor_pointer()
+        .active(|s| s.opacity(0.82).scale(0.96))
+        .accessibility_label(Some(SharedString::from("Copy code")))
+        .child(dynamic(move || {
+            if copied.get() {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .pointer_events(PointerEvents::None)
+                    .child(icon_tinted(Icon::Check, SUCCESS).w(px(13.)).h(px(13.)))
+                    .child(
+                        text("Copied")
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(SUCCESS),
+                    )
+                    .into_element()
+            } else {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .pointer_events(PointerEvents::None)
+                    .child(icon_tinted(Icon::Copy, MUTED).w(px(13.)).h(px(13.)))
+                    .child(
+                        text("Copy")
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(MUTED),
+                    )
+                    .into_element()
+            }
+        }))
+        .on_press(move |_: &()| {
+            trigger_haptic(Haptic::Selection);
+            drop(set_clipboard_text(&code_copy));
+            ui.notify("Copied");
+            let next = epoch.get_untracked().wrapping_add(1);
+            epoch.set(next);
+            copied.set(true);
+            set_timeout(std::time::Duration::from_millis(1500), move || {
+                if epoch.try_get() == Some(next) {
+                    let _ = copied.try_set(false);
+                }
+            });
+        });
+
+    let full_code = code;
+    let mut block = view()
+        .w_full()
+        .min_w(px(0.))
+        .rounded(px(10.))
+        .bg(INSET)
+        .overflow_hidden()
+        .child(
+            view()
+                .w_full()
+                .h(px(36.))
+                .pl_3()
+                .pr_1()
+                .border_b_1()
+                .border_color(BORDER)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    text(lang_label)
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(MUTED)
+                        .truncate()
+                        .min_w(px(0.))
+                        .flex_1(),
+                )
+                .child(copy_btn),
+        )
+        .child(
+            scroll().horizontal().w_full().min_w(px(0.)).child(
+                view().min_w(Percentage(1.0)).px_3().py_2p5().child(
+                    text(move || {
+                        if !collapsible || expanded.get() {
+                            full_code.clone()
+                        } else {
+                            preview_code.clone()
+                        }
+                    })
+                    .font_family(MONO_FONT)
+                    .text_size(px(12.5))
+                    .line_height(px(18.5))
+                    .text_color(TEXT)
+                    .select_text()
+                    .flex_shrink_0(),
+                ),
+            ),
+        );
+
+    if collapsible {
+        block = block.child(
+            press_target()
+                .app_class(canban_ui_kit::motion::COLOR_TRANSITION)
+                .w_full()
+                .min_h(px(36.))
+                .px_3()
+                .py_1p5()
+                .border_t_1()
+                .border_color(BORDER)
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .active(|s| s.bg(CARD_HOVER))
+                .child(
+                    text(move || {
+                        if expanded.get() {
+                            "Show less".to_owned()
+                        } else {
+                            format!("Show {remaining_lines} more lines")
+                        }
+                    })
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ACCENT),
+                )
+                .on_press(move |_: &()| {
+                    trigger_haptic(Haptic::Selection);
+                    expanded.update(|v| *v = !*v);
+                }),
+        );
+    }
+
+    block
+}
+
+/// Slim 1-line actionable connection strip rendered directly under a pushed thread header
+/// ONLY when the scoped host is in `Conflict` (`Auth failed`) or `Offline` state.
+pub(crate) fn mobile_connection_alert_strip(
+    ui: Ui,
+    state: MobileState,
+    scope_host_id: Option<String>,
+) -> View {
+    let status_memo = computed(move || active_mobile_ambient_status(ui, scope_host_id.as_deref()));
+    view().w_full().flex_shrink_0().child(dynamic(move || {
+        let st = status_memo.get();
+        let (bg, fg, ic, label) = match st.kind {
+            MobileAmbientKind::Conflict => (
+                DANGER_SURFACE,
+                DANGER,
+                Icon::TriangleAlert,
+                format!("{} · Reconnect", st.label),
+            ),
+            MobileAmbientKind::Offline => (
+                INSET,
+                MUTED,
+                Icon::Server,
+                "Host offline · Cached".to_owned(),
+            ),
+            _ => return view().into_element(),
+        };
+        press_target()
+            .app_class(canban_ui_kit::motion::COLOR_TRANSITION)
+            .w_full()
+            .min_h(px(36.))
+            .px_4()
+            .py_1p5()
+            .border_b_1()
+            .border_color(BORDER)
+            .bg(bg)
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .active(|s| s.bg(CARD_HOVER))
+            .accessibility_label(Some(SharedString::from(label.clone())))
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(icon_tinted(ic, fg).w(px(13.)).h(px(13.)).flex_shrink_0())
+                    .child(
+                        text(label)
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(fg)
+                            .truncate()
+                            .min_w(px(0.)),
+                    ),
+            )
+            .child(
+                icon_tinted(Icon::Forward, fg)
+                    .w(px(12.))
+                    .h(px(12.))
+                    .flex_shrink_0(),
+            )
+            .on_press(move |_: &()| {
+                trigger_haptic(Haptic::Selection);
+                state.open_sheet(MobileSheet::NetworkSync);
+            })
+            .into_element()
+    }))
 }
 
 /// Primary list/card title (`17pt` Semibold, crisp tight tracking).
@@ -1485,7 +1726,7 @@ pub(crate) fn mobile_tab_bar(
         ];
         let row = view()
             .w_full()
-            .h(px(50.))
+            .h(px(54.))
             .pt_1()
             .pb(px(2.))
             .flex_row()
@@ -1507,7 +1748,7 @@ pub(crate) fn mobile_tab_bar(
                         .justify_center()
                         .gap_0p5()
                         .cursor_pointer()
-                        .active(|s| s.opacity(0.65).scale(0.95))
+                        .active(|s| s.opacity(0.82).scale(0.96))
                         .accessibility_label(Some(SharedString::from(title)))
                         .child(
                             view()
@@ -1579,21 +1820,27 @@ pub(crate) fn mobile_tab_bar(
             }));
 
         let mut bar = view()
-            .app_class("canban-mobile-tab-bar canban-glass-bar")
+            .app_class(if is_web {
+                "canban-mobile-tab-bar canban-glass-bar"
+            } else {
+                "canban-mobile-tab-bar"
+            })
             .label("Mobile tab bar")
             .w_full()
             .flex_col()
             .flex_shrink_0()
             .border_t_1()
             .border_color(BORDER)
-            .bg(SURFACE)
             .child(row);
+        if !is_web {
+            bar = bar.bg(SURFACE);
+        }
         if is_web {
             bar = bar.child(
                 view()
                     .w_full()
                     .flex_shrink_0()
-                    .h(move || px((web_tab_bar_height_now() - 51.0).max(0.0))),
+                    .h(move || px((web_tab_bar_height_now() - 55.0).max(0.0))),
             );
         }
         bar
@@ -1601,11 +1848,19 @@ pub(crate) fn mobile_tab_bar(
 
     if is_web {
         view()
-            .app_class("canban-tabbar-shell")
+            .app_class(move || {
+                Some(SharedString::from(
+                    if hidden() || effective_keyboard_height() > 0.0 {
+                        "canban-tabbar-shell canban-tabbar-hidden"
+                    } else {
+                        "canban-tabbar-shell"
+                    },
+                ))
+            })
             .w_full()
             .style_when(
                 move || hidden() || effective_keyboard_height() > 0.0,
-                |s| s.hidden().pointer_events(PointerEvents::None),
+                |s| s.pointer_events(PointerEvents::None),
             )
             .child(build_bar())
     } else {
@@ -1809,15 +2064,15 @@ pub(crate) fn mobile_sheet(
         .flex_col()
         .items_center()
         .gap_0p5()
-        .child(
+        .children((!is_mobile_os()).then(|| {
             view()
                 .w(px(36.))
                 .h(px(4.))
                 .rounded_full()
                 .bg(MUTED)
                 .opacity(0.45)
-                .flex_shrink_0(),
-        )
+                .flex_shrink_0()
+        }))
         .child(title_row);
 
     let body_scroll = scroll().flex_1().min_h(px(0.)).child(
@@ -1881,13 +2136,13 @@ pub(crate) fn mobile_sheet(
             .w_full()
             .max_w(px(720.))
             .flex_col()
-            .app_class("canban-mobile-sheet")
+            .app_class("canban-mobile-sheet canban-sheet-up")
             .label("Mobile sheet")
             .h(Percentage(if medium_default { 0.62 } else { 0.88 }))
             .max_h(Percentage(0.92))
             .min_h(px(0.))
             .flex_shrink(1.)
-            .rounded_t(px(18.))
+            .rounded_t(px(22.))
             .border_t_1()
             .border_color(BORDER)
             .bg(SURFACE)
@@ -1939,7 +2194,7 @@ pub(crate) fn mobile_sheet(
             .max_h(Percentage(0.92))
             .min_h(px(0.))
             .flex_shrink(1.)
-            .rounded_t(px(18.))
+            .rounded_t(px(22.))
             .border_t_1()
             .border_color(BORDER)
             .bg(SURFACE)
@@ -1960,7 +2215,7 @@ pub(crate) fn mobile_sheet(
     let sheet_scrim = view()
         .absolute()
         .inset_0()
-        .app_class("canban-mobile-sheet-scrim")
+        .app_class("canban-mobile-sheet-scrim canban-scrim-fade")
         .bg(modal_scrim())
         .on_press(move |_: &PressEvent| on_backdrop());
 

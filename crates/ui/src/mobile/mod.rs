@@ -1481,7 +1481,6 @@ fn gallery_root_header(
         .child(tab_action);
 
     view()
-        .app_class("canban-glass-bar")
         .relative()
         .w_full()
         .h(px(52.))
