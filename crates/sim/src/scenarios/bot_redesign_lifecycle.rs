@@ -32,7 +32,7 @@ use canban_mcp::{
     ERR_UNAUTHORIZED, JSONRPC_VERSION, JsonRpcId, JsonRpcRequest, McpActorKind, McpSourceTrust,
     McpTokenClaims,
 };
-use canban_types::FailpointAction;
+use canban_types::{FailpointAction, unqualified_entity_id};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
@@ -45,6 +45,24 @@ use crate::{
     scenarios::finalize_digest,
     world::{SimWorld, SimWorldConfig, run_with_world},
 };
+
+const REMOTE_HOST: &str = "remote-a";
+
+fn remote_call(world: &mut SimWorld, method: &str, mut params: Value) -> Result<Value> {
+    if let Some(obj) = params.as_object_mut() {
+        obj.entry("host_id".to_owned())
+            .or_insert_with(|| Value::String(REMOTE_HOST.to_owned()));
+    }
+    world.client_call(method, params, None)
+}
+
+fn wait_remote_connected(world: &mut SimWorld) -> Result<()> {
+    world.wait_until(15_000, |w| {
+        Ok(w.client_host_summaries()
+            .iter()
+            .any(|s| s.id == REMOTE_HOST && s.is_connected()))
+    })
+}
 
 const WORKFLOW_FALLBACK_YAML: &str = r#"schema: 14
 id: bot-fallback-flow
@@ -109,36 +127,44 @@ fn wait_for_msg_terminal(
     thread_id: &str,
     msg_id: &str,
 ) -> Result<ChatMessage> {
-    let tid = thread_id.to_owned();
-    let mid = msg_id.to_owned();
-    let mut found: Option<ChatMessage> = None;
+    let raw_tid = unqualified_entity_id(thread_id).to_owned();
+    let raw_mid = unqualified_entity_id(msg_id).to_owned();
     world.wait_until(10_000, |w| {
-        let srv = w.server("local-server").unwrap();
+        // [B-ORACLE] poll remote-a DB for message settlement before fetching over network
+        let srv = w.server(REMOTE_HOST).unwrap();
         let list = srv.call(
             "chat.messages.list",
-            json!({ "thread_id": tid, "limit": 100 }),
+            json!({ "thread_id": raw_tid, "limit": 100 }),
         )?;
         let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
-        if let Some(m) = msgs.into_iter().find(|m| m.id == mid)
-            && m.status != ChatMessageStatus::Streaming
-        {
-            found = Some(m);
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(msgs
+            .iter()
+            .any(|m| m.id == raw_mid && m.status != ChatMessageStatus::Streaming))
     })?;
-    found.context("terminal message missing after wait_until")
+    let net_list = remote_call(
+        world,
+        "chat.messages.list",
+        json!({ "thread_id": thread_id, "limit": 100 }),
+    )?;
+    let net_msgs: Vec<ChatMessage> = serde_json::from_value(net_list["messages"].clone())?;
+    net_msgs
+        .into_iter()
+        .find(|m| {
+            unqualified_entity_id(&m.id) == raw_mid && m.status != ChatMessageStatus::Streaming
+        })
+        .context("terminal message missing over network after wait_until")
 }
 
 fn wait_for_open_permission(world: &mut SimWorld, thread_id: &str) -> Result<String> {
-    let tid = thread_id.to_owned();
+    let raw_tid = unqualified_entity_id(thread_id).to_owned();
     let mut action_id = String::new();
     world.wait_until(10_000, |w| {
-        let snap = w.server("local-server").unwrap().snapshot()?;
+        // [B-ORACLE] poll remote-a DB for open permission action
+        let snap = w.server(REMOTE_HOST).unwrap().snapshot()?;
         if let Some(act) = snap
             .pending_actions
             .iter()
-            .find(|a| a.kind == "permission" && a.thread_id == tid && a.status.is_open())
+            .find(|a| a.kind == "permission" && a.thread_id == raw_tid && a.status.is_open())
         {
             action_id = act.id.clone();
             return Ok(true);
@@ -149,8 +175,8 @@ fn wait_for_open_permission(world: &mut SimWorld, thread_id: &str) -> Result<Str
 }
 
 fn resolve_permission_allow(world: &mut SimWorld, action_id: &str, key: &str) -> Result<()> {
-    world.server_call(
-        "local-server",
+    remote_call(
+        world,
         "action.resolve",
         json!({
             "action_id": action_id,
@@ -162,13 +188,14 @@ fn resolve_permission_allow(world: &mut SimWorld, action_id: &str, key: &str) ->
 }
 
 fn issue_bot_tok(world: &SimWorld, bot_id: &str, sess: &str) -> Result<String> {
-    let s = world.server("local-server").unwrap();
+    // [B-SETUP] issue bot-side MCP token on remote-a
+    let s = world.server(REMOTE_HOST).unwrap();
     let t = s.now_ms() as i64;
     s.mcp_registry().issue_token(
         sess,
         McpTokenClaims {
             actor_kind: McpActorKind::Bot,
-            bot_id: Some(bot_id.to_owned()),
+            bot_id: Some(unqualified_entity_id(bot_id).to_owned()),
             scope_id: None,
             resource_ref: None,
             source_trust: McpSourceTrust::TrustedOwner,
@@ -180,13 +207,15 @@ fn issue_bot_tok(world: &SimWorld, bot_id: &str, sess: &str) -> Result<String> {
 }
 
 fn provider_session_for_thread(world: &SimWorld, thread_id: &str) -> Result<String> {
-    let snap = world.server("local-server").unwrap().snapshot()?;
+    // [B-ORACLE] read active provider_session_id from remote-a snapshot
+    let raw_tid = unqualified_entity_id(thread_id);
+    let snap = world.server(REMOTE_HOST).unwrap().snapshot()?;
     snap.acp_sessions
         .iter()
-        .filter(|s| s.thread_id == thread_id)
+        .filter(|s| s.thread_id == raw_tid)
         .max_by_key(|s| (s.updated_at, s.generation))
         .and_then(|s| s.provider_session_id.clone())
-        .with_context(|| format!("missing provider_session_id for thread {thread_id}"))
+        .with_context(|| format!("missing provider_session_id for thread {raw_tid}"))
 }
 
 /// Part 1: Exercises real SQLite v26 -> v27 migration (`chief -> main`, colliding `slug = 'main'`,
@@ -420,29 +449,27 @@ pub fn run(seed: u64) -> Result<u64> {
     verify_sqlite_v27_migration(seed)?;
 
     let mut cfg = SimWorldConfig::desktop_default(seed, "bot_redesign_lifecycle");
-    cfg.remote_hosts = vec![];
+    cfg.remote_hosts = vec![REMOTE_HOST.into()];
     run_with_world(cfg, |world| {
         let mut oracle = InvariantOracle::default();
+        wait_remote_connected(world)?;
         world.hit("bot_redesign.sqlite_v27_migration_verified");
 
         // Ensure concurrency budget accommodates multi-hop delegation chain checks (depth 4).
-        world.server_call(
-            "local-server",
-            "scheduler.configure",
-            json!({ "max_agents": 8 }),
-        )?;
+        remote_call(world, "scheduler.configure", json!({ "max_agents": 8 }))?;
 
+        // [B-SETUP] attach scripted ACP transport on remote-a
         let acp = world
-            .acp("local-server")
-            .context("local-server SimAcpTransport missing")?;
+            .acp(REMOTE_HOST)
+            .context("remote-a SimAcpTransport missing")?;
 
         // -------------------------------------------------------------------------
         // Part 2: ACP `model`/`mode` live switching, `Some -> None` rotation, & -32601 fallback
         // -------------------------------------------------------------------------
         // Verify unified custom `bot.create` (`builtin: false`) succeeds, `scope: "project"` is
         // rejected, and `main` (`builtin: true`) cannot be deleted or disabled.
-        let custom_created = world.server_call(
-            "local-server",
+        let custom_created = remote_call(
+            world,
             "bot.create",
             json!({
                 "name": "Redesign Custom Bot",
@@ -458,43 +485,32 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("custom bot id")?
             .to_owned();
-        let retired_proj_err = world
-            .server_call(
-                "local-server",
-                "bot.create",
-                json!({
-                    "name": "Retired Project Bot",
-                    "scope": "project",
-                }),
-            )
-            .expect_err("bot.create with scope=project must be rejected");
+        let retired_proj_err = remote_call(
+            world,
+            "bot.create",
+            json!({
+                "name": "Retired Project Bot",
+                "scope": "project",
+            }),
+        )
+        .expect_err("bot.create with scope=project must be rejected");
         ensure!(
             retired_proj_err.to_string().contains("retired"),
             "unexpected project bot.create error: {retired_proj_err:#}"
         );
-        let _ = world
-            .server_call(
-                "local-server",
-                "bot.delete",
-                json!({ "bot_id": MAIN_BOT_ID }),
-            )
+        let _ = remote_call(world, "bot.delete", json!({ "bot_id": MAIN_BOT_ID }))
             .expect_err("bot.delete on built-in main must be rejected");
-        let _ = world
-            .server_call(
-                "local-server",
-                "bot.update",
-                json!({ "bot_id": MAIN_BOT_ID, "enabled": false }),
-            )
-            .expect_err("disabling built-in main must be rejected");
-        world.server_call(
-            "local-server",
-            "bot.delete",
-            json!({ "bot_id": custom_bot_id }),
-        )?;
+        let _ = remote_call(
+            world,
+            "bot.update",
+            json!({ "bot_id": MAIN_BOT_ID, "enabled": false }),
+        )
+        .expect_err("disabling built-in main must be rejected");
+        remote_call(world, "bot.delete", json!({ "bot_id": custom_bot_id }))?;
 
         let model_bot_id = MAIN_BOT_ID.to_owned();
-        world.server_call(
-            "local-server",
+        remote_call(
+            world,
             "bot.update",
             json!({
                 "bot_id": model_bot_id,
@@ -504,8 +520,8 @@ pub fn run(seed: u64) -> Result<u64> {
                 "role_instruction": "Initial model bot instruction",
             }),
         )?;
-        let model_conv = world.server_call(
-            "local-server",
+        let model_conv = remote_call(
+            world,
             "chat.thread.create",
             json!({
                 "title": "Model Switch Conversation",
@@ -519,8 +535,8 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // Turn 1: establishes warm session `sid_1`.
         acp.enqueue_turn(SimAcpScriptedTurn::default());
-        let t1 = world.server_call(
-            "local-server",
+        let t1 = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": model_thread_id,
@@ -537,8 +553,8 @@ pub fn run(seed: u64) -> Result<u64> {
         let sid_1 = provider_session_for_thread(world, &model_thread_id)?;
 
         // Live switch `model` and `mode` on warm session -> must reuse `sid_1` via set_model/set_mode!
-        world.server_call(
-            "local-server",
+        remote_call(
+            world,
             "bot.update",
             json!({
                 "bot_id": model_bot_id,
@@ -547,8 +563,8 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
         )?;
         acp.enqueue_turn(SimAcpScriptedTurn::default());
-        let t2 = world.server_call(
-            "local-server",
+        let t2 = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": model_thread_id,
@@ -582,8 +598,8 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("bot_redesign.acp_live_model_mode_switch");
 
         // Clearing `Some(x) -> None` must rotate to a fresh session (`sid_3 != sid_1`).
-        world.server_call(
-            "local-server",
+        remote_call(
+            world,
             "bot.update",
             json!({
                 "bot_id": model_bot_id,
@@ -591,8 +607,8 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
         )?;
         acp.enqueue_turn(SimAcpScriptedTurn::default());
-        let t3 = world.server_call(
-            "local-server",
+        let t3 = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": model_thread_id,
@@ -614,18 +630,19 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("bot_redesign.acp_clear_model_rotates_session");
 
         // `-32601` fallback for `session/set_model` (`FP_ACP_SET_MODEL_UNSUPPORTED`).
-        world.server_call(
-            "local-server",
+        remote_call(
+            world,
             "bot.update",
             json!({ "bot_id": model_bot_id, "model": "claude-4" }),
         )?;
-        world.failpoints("local-server").arm(
+        // [B-SETUP] arm set_model unsupported failpoint on remote-a
+        world.failpoints(REMOTE_HOST).arm(
             FP_ACP_SET_MODEL_UNSUPPORTED,
             FailpointAction::FailOnce("simulate -32601 on session/set_model".into()),
         );
         acp.enqueue_turn(SimAcpScriptedTurn::default());
-        let t4 = world.server_call(
-            "local-server",
+        let t4 = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": model_thread_id,
@@ -646,18 +663,19 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // `-32601` fallback for `session/set_mode` (`FP_ACP_SET_MODE_UNSUPPORTED`).
-        world.server_call(
-            "local-server",
+        remote_call(
+            world,
             "bot.update",
             json!({ "bot_id": model_bot_id, "mode": "review" }),
         )?;
-        world.failpoints("local-server").arm(
+        // [B-SETUP] arm set_mode unsupported failpoint on remote-a
+        world.failpoints(REMOTE_HOST).arm(
             FP_ACP_SET_MODE_UNSUPPORTED,
             FailpointAction::FailOnce("simulate -32601 on session/set_mode".into()),
         );
         acp.enqueue_turn(SimAcpScriptedTurn::default());
-        let t5 = world.server_call(
-            "local-server",
+        let t5 = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": model_thread_id,
@@ -676,7 +694,7 @@ pub fn run(seed: u64) -> Result<u64> {
             sid_5 != sid_4,
             "set_mode -32601 must cleanly rotate to fresh session/new (still {sid_5})"
         );
-        world.failpoints("local-server").clear();
+        world.failpoints(REMOTE_HOST).clear();
         world.hit("bot_redesign.acp_set_model_mode_unsupported_fallback");
         oracle.check_step_invariants(world)?;
 
@@ -694,16 +712,17 @@ pub fn run(seed: u64) -> Result<u64> {
                 .context("expected CANBAN_MCP_TOKEN in ACP session mcp_servers")?
         };
         // Idle memory update must immediately invalidate warm session and revoke its MCP token.
-        world.server_call(
-            "local-server",
+        remote_call(
+            world,
             "bot.memory.update",
             json!({
                 "bot_id": model_bot_id,
                 "content": format!("Updated idle memory seed={seed}"),
             }),
         )?;
+        // [B-ORACLE] verify revoked MCP token rejected by remote-a MCP registry
         let revoked_resp = world
-            .server("local-server")
+            .server(REMOTE_HOST)
             .unwrap()
             .mcp_call_in_process(
                 &old_mcp_token,
@@ -725,8 +744,8 @@ pub fn run(seed: u64) -> Result<u64> {
             permission_request: Some(SimAcpPermissionSpec::default()),
             ..SimAcpScriptedTurn::default()
         });
-        let t6 = world.server_call(
-            "local-server",
+        let t6 = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": model_thread_id,
@@ -747,16 +766,16 @@ pub fn run(seed: u64) -> Result<u64> {
 
         let deferred_role = format!("Deferred role update seed={seed}");
         let deferred_mem = format!("Deferred memory update seed={seed}");
-        world.server_call(
-            "local-server",
+        remote_call(
+            world,
             "bot.update",
             json!({
                 "bot_id": model_bot_id,
                 "role_instruction": deferred_role,
             }),
         )?;
-        world.server_call(
-            "local-server",
+        remote_call(
+            world,
             "bot.memory.update",
             json!({
                 "bot_id": model_bot_id,
@@ -774,8 +793,8 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // Turn 7 MUST rotate to a fresh session carrying the deferred role & memory.
         acp.enqueue_turn(SimAcpScriptedTurn::default());
-        let t7 = world.server_call(
-            "local-server",
+        let t7 = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": model_thread_id,
@@ -809,13 +828,12 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("bot_redesign.warm_session_invalidation_and_deferred_eviction");
 
         // Main bot disable protection (`enabled = false` rejected).
-        let disable_main_err = world
-            .server_call(
-                "local-server",
-                "bot.update",
-                json!({ "bot_id": MAIN_BOT_ID, "enabled": false }),
-            )
-            .expect_err("Main bot must not be disableable");
+        let disable_main_err = remote_call(
+            world,
+            "bot.update",
+            json!({ "bot_id": MAIN_BOT_ID, "enabled": false }),
+        )
+        .expect_err("Main bot must not be disableable");
         ensure!(
             disable_main_err.to_string().contains("Main"),
             "unexpected error disabling Main: {disable_main_err:#}"
@@ -826,8 +844,8 @@ pub fn run(seed: u64) -> Result<u64> {
         // -------------------------------------------------------------------------
         // Part 4: `PermissionPreset::Strict` vs `Auto` + `UntrustedExternal` hard wall
         // -------------------------------------------------------------------------
-        world.server_call(
-            "local-server",
+        remote_call(
+            world,
             "bot.update",
             json!({
                 "bot_id": model_bot_id,
@@ -835,7 +853,8 @@ pub fn run(seed: u64) -> Result<u64> {
                 "enabled_toolsets": ["core", "schedule", "workflow"],
             }),
         )?;
-        let srv = world.server("local-server").unwrap();
+        // [B-SETUP] bot-side MCP tool calls on remote-a
+        let srv = world.server(REMOTE_HOST).unwrap();
         let now_ms = srv.now_ms() as i64;
         let strict_tok = srv.mcp_registry().issue_token(
             "sess-preset-trusted",
@@ -867,14 +886,16 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // Switch to `PermissionPreset::Auto`: TrustedOwner auto-executes, UntrustedExternal hits hard wall!
-        world.server_call(
-            "local-server",
+        remote_call(
+            world,
             "bot.update",
             json!({
                 "bot_id": model_bot_id,
                 "permission_mode": "auto",
             }),
         )?;
+        // [B-SETUP] bot-side MCP tool calls on remote-a
+        let srv = world.server(REMOTE_HOST).unwrap();
         let auto_trusted_tok = srv.mcp_registry().issue_token(
             "sess-preset-auto-trusted",
             McpTokenClaims {
@@ -968,8 +989,8 @@ pub fn run(seed: u64) -> Result<u64> {
         // -------------------------------------------------------------------------
         // Part 6: Deterministic `BotSchedule` cron firing, restart recovery, & omitted `bot_id` + `scope_id`
         // -------------------------------------------------------------------------
-        let sched_created = world.server_call(
-            "local-server",
+        let sched_created = remote_call(
+            world,
             "bot.schedule.create",
             json!({
                 "scope_id": canban_types::GLOBAL_PROJECT_ID,
@@ -980,7 +1001,10 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
         )?;
         ensure!(
-            sched_created["schedule"]["bot_id"].as_str() == Some(MAIN_BOT_ID)
+            sched_created["schedule"]["bot_id"]
+                .as_str()
+                .map(unqualified_entity_id)
+                == Some(MAIN_BOT_ID)
                 && sched_created["schedule"]["scope_id"].as_str()
                     == Some(canban_types::GLOBAL_PROJECT_ID),
             "bot.schedule.create with omitted bot_id + __global__ must default to MAIN_BOT_ID and preserve scope_id: {sched_created}"
@@ -989,6 +1013,7 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("schedule id")?
             .to_owned();
+        let raw_sched_id = unqualified_entity_id(&sched_id).to_owned();
         let initial_next_run = sched_created["schedule"]["next_run_at"]
             .as_u64()
             .context("initial next_run_at")?;
@@ -1001,26 +1026,29 @@ pub fn run(seed: u64) -> Result<u64> {
             })],
             ..SimAcpScriptedTurn::default()
         });
-        let now_before = world.server("local-server").unwrap().now_ms();
+        // [B-ORACLE] read remote-a virtual clock to compute exact cron delta
+        let now_before = world.server(REMOTE_HOST).unwrap().now_ms();
         let delta_ms = initial_next_run
             .saturating_sub(now_before)
             .saturating_add(1_000);
         world.advance(Duration::from_millis(delta_ms))?;
         world.wait_until(10_000, |w| {
+            // [B-ORACLE] poll remote-a DB for scheduled run trigger
             let list = w
-                .server("local-server")
+                .server(REMOTE_HOST)
                 .unwrap()
                 .call("bot.schedule.list", json!({ "bot_id": MAIN_BOT_ID }))?;
             let scheds: Vec<BotSchedule> = serde_json::from_value(list["schedules"].clone())?;
             Ok(scheds.iter().any(|s| {
-                s.id == sched_id
+                s.id == raw_sched_id
                     && s.last_run_at.is_some()
                     && s.last_status.as_deref() == Some("triggered")
             }))
         })?;
         // Wait for the scheduled ACP turn to complete so no turn is active before crash test.
         world.wait_until(10_000, |w| {
-            let list = w.server("local-server").unwrap().call(
+            // [B-ORACLE] poll remote-a DB for scheduled turn completion
+            let list = w.server(REMOTE_HOST).unwrap().call(
                 "chat.messages.list",
                 json!({ "thread_id": MAIN_THREAD_ID, "limit": 50 }),
             )?;
@@ -1036,35 +1064,32 @@ pub fn run(seed: u64) -> Result<u64> {
             }))
         })?;
 
-        // Restart recovery: crash server, advance 20 minutes offline (multiple missed ticks), bounce.
+        // Restart recovery: crash remote-a, advance 20 minutes offline (multiple missed ticks), bounce & reconnect.
         let last_run_before_crash = {
-            let list = world.server_call(
-                "local-server",
-                "bot.schedule.list",
-                json!({ "bot_id": MAIN_BOT_ID }),
-            )?;
+            let list = remote_call(world, "bot.schedule.list", json!({ "bot_id": MAIN_BOT_ID }))?;
             let scheds: Vec<BotSchedule> = serde_json::from_value(list["schedules"].clone())?;
             scheds
                 .iter()
-                .find(|s| s.id == sched_id)
+                .find(|s| unqualified_entity_id(&s.id) == raw_sched_id)
                 .and_then(|s| s.last_run_at)
                 .context("last_run_at before crash")?
         };
-        world.crash_server("local-server")?;
-        world.servers["local-server"].clock.jump_ms(20 * 60 * 1_000);
+        world.crash_server(REMOTE_HOST)?;
+        world.servers[REMOTE_HOST].clock.jump_ms(20 * 60 * 1_000);
         world.advance(Duration::from_millis(200))?;
-        world.bounce_server("local-server")?;
-        let now_after_bounce = world.server("local-server").unwrap().now_ms();
-        let post_bounce_list = world.server_call(
-            "local-server",
-            "bot.schedule.list",
-            json!({ "bot_id": MAIN_BOT_ID }),
-        )?;
+        world.bounce_server(REMOTE_HOST)?;
+        world.client_clear_retry_backoff(REMOTE_HOST)?;
+        world.client_reconnect(Some(REMOTE_HOST))?;
+        wait_remote_connected(world)?;
+        // [B-ORACLE] read remote-a virtual clock after bounce
+        let now_after_bounce = world.server(REMOTE_HOST).unwrap().now_ms();
+        let post_bounce_list =
+            remote_call(world, "bot.schedule.list", json!({ "bot_id": MAIN_BOT_ID }))?;
         let post_bounce_scheds: Vec<BotSchedule> =
             serde_json::from_value(post_bounce_list["schedules"].clone())?;
         let recovered_sched = post_bounce_scheds
             .iter()
-            .find(|s| s.id == sched_id)
+            .find(|s| unqualified_entity_id(&s.id) == raw_sched_id)
             .context("schedule missing after restart")?;
         ensure!(
             recovered_sched
@@ -1080,7 +1105,8 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // Main bot CAN list its schedules via MCP.
         let tok_main_after = issue_bot_tok(world, MAIN_BOT_ID, "sess-sched-iso-main")?;
-        let srv_post = world.server("local-server").unwrap();
+        // [B-SETUP] bot-side MCP tool call on remote-a
+        let srv_post = world.server(REMOTE_HOST).unwrap();
         let main_sched_list = parse_mcp_json(
             &srv_post
                 .mcp_call_in_process(
@@ -1094,7 +1120,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 .as_array()
                 .is_some_and(|arr| arr
                     .iter()
-                    .any(|s| s["id"].as_str() == Some(sched_id.as_str()))),
+                    .any(|s| s["id"].as_str() == Some(raw_sched_id.as_str()))),
             "Main bot must be able to list schedules via MCP, got: {main_sched_list}"
         );
         world.hit("bot_redesign.bot_schedules_and_mcp_isolation");
@@ -1103,7 +1129,7 @@ pub fn run(seed: u64) -> Result<u64> {
         // -------------------------------------------------------------------------
         // Part 7: `acp.runtimes.list` / `set_default`, project-scoped schedule, & Workflow fallback
         // -------------------------------------------------------------------------
-        let runtimes = world.server_call("local-server", "acp.runtimes.list", json!({}))?;
+        let runtimes = remote_call(world, "acp.runtimes.list", json!({}))?;
         let rt_ids: Vec<&str> = runtimes["runtimes"]
             .as_array()
             .context("runtimes array")?
@@ -1114,34 +1140,32 @@ pub fn run(seed: u64) -> Result<u64> {
             rt_ids.contains(&"agy") && rt_ids.contains(&"codex") && rt_ids.contains(&"pi"),
             "acp.runtimes.list must expose agy, codex, pi: {rt_ids:?}"
         );
-        let set_def = world.server_call(
-            "local-server",
+        let set_def = remote_call(
+            world,
             "acp.runtimes.set_default",
             json!({ "agent": "codex" }),
         )?;
         ensure!(set_def["default_acp_agent"].as_str() == Some("codex"));
-        world.server_call(
-            "local-server",
-            "acp.runtimes.set_default",
-            json!({ "agent": "agy" }),
-        )?;
+        remote_call(world, "acp.runtimes.set_default", json!({ "agent": "agy" }))?;
 
         // Create a project, verify project-scoped `bot.schedule.create` with omitted `bot_id`,
         // and verify Workflow omitted `bot:` and legacy `bot: reviewer` route to Card thread.
         let dir = world.project_dir("bot-fallback-proj")?;
+        // [B-SETUP] register scripted git repo on remote-a
         world
-            .exec_runner("local-server")
+            .exec_runner(REMOTE_HOST)
             .unwrap()
             .register_git_repo(&dir, crate::exec::SimGitRepo::default());
-        let proj = world.client_call(
+        let proj = remote_call(
+            world,
             "project.create",
-            json!({ "host_id": "local", "name": "Fallback Project", "directory": dir }),
-            None,
+            json!({ "name": "Fallback Project", "directory": dir }),
         )?;
         let pid = proj["id"].as_str().context("pid")?.to_owned();
+        let raw_pid = unqualified_entity_id(&pid).to_owned();
 
-        let proj_sched = world.server_call(
-            "local-server",
+        let proj_sched = remote_call(
+            world,
             "bot.schedule.create",
             json!({
                 "scope_id": pid,
@@ -1152,14 +1176,20 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
         )?;
         ensure!(
-            proj_sched["schedule"]["bot_id"].as_str() == Some(MAIN_BOT_ID)
-                && proj_sched["schedule"]["scope_id"].as_str() == Some(pid.as_str()),
+            proj_sched["schedule"]["bot_id"]
+                .as_str()
+                .map(unqualified_entity_id)
+                == Some(MAIN_BOT_ID)
+                && proj_sched["schedule"]["scope_id"]
+                    .as_str()
+                    .map(unqualified_entity_id)
+                    == Some(raw_pid.as_str()),
             "project-scoped bot.schedule.create with omitted bot_id must bind to MAIN_BOT_ID and project scope_id: {proj_sched}"
         );
         world.hit("bot_schedules.omitted_bot_id_and_scope_verified");
 
-        let proj_conv = world.server_call(
-            "local-server",
+        let proj_conv = remote_call(
+            world,
             "chat.thread.create",
             json!({
                 "project_id": pid,
@@ -1172,13 +1202,9 @@ pub fn run(seed: u64) -> Result<u64> {
             .context("proj_thread_id")?
             .to_owned();
 
-        let wf_sources = world.server_call(
-            "local-server",
-            "workflow.sources",
-            json!({ "project_id": pid }),
-        )?;
-        world.server_call(
-            "local-server",
+        let wf_sources = remote_call(world, "workflow.sources", json!({ "project_id": pid }))?;
+        remote_call(
+            world,
             "workflow.apply",
             json!({
                 "project_id": pid,
@@ -1189,8 +1215,8 @@ pub fn run(seed: u64) -> Result<u64> {
                 }],
             }),
         )?;
-        let card = world.server_call(
-            "local-server",
+        let card = remote_call(
+            world,
             "card.create",
             json!({
                 "project_id": pid,
@@ -1200,9 +1226,10 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
         )?;
         let card_id = card["id"].as_str().context("card_id")?.to_owned();
-        let card_thread_id = canban_bots::resource_thread_id("card", &card_id);
-        let run_val = world.server_call(
-            "local-server",
+        let raw_card_id = unqualified_entity_id(&card_id).to_owned();
+        let card_thread_id = canban_bots::resource_thread_id("card", &raw_card_id);
+        let run_val = remote_call(
+            world,
             "workflow.start",
             json!({
                 "card_id": card_id,
@@ -1211,13 +1238,15 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
         )?;
         let run_id = run_val["id"].as_str().context("run_id")?.to_owned();
+        let raw_run_id = unqualified_entity_id(&run_id).to_owned();
         world.wait_until(10_000, |w| {
-            let srv = w.server("local-server").unwrap();
+            // [B-ORACLE] poll remote-a DB for workflow completion & fallback messages
+            let srv = w.server(REMOTE_HOST).unwrap();
             let snap = srv.snapshot()?;
             if !snap
                 .workflow_runs
                 .iter()
-                .any(|r| r.id == run_id && r.state == "completed")
+                .any(|r| r.id == raw_run_id && r.state == "completed")
             {
                 return Ok(false);
             }
@@ -1232,14 +1261,27 @@ pub fn run(seed: u64) -> Result<u64> {
                         .contains("Posted with legacy reviewer alias to default Project Bot."),
             )
         })?;
+        // Verify client sees workflow fallback messages over network RPC.
+        let net_card_msgs = remote_call(
+            world,
+            "chat.messages.list",
+            json!({ "thread_id": card_thread_id, "limit": 50 }),
+        )?;
+        let net_card_msgs_str = serde_json::to_string(&net_card_msgs)?;
+        ensure!(
+            net_card_msgs_str.contains("Posted with omitted bot field to default Project Bot.")
+                && net_card_msgs_str
+                    .contains("Posted with legacy reviewer alias to default Project Bot."),
+            "client must observe workflow fallback messages over network"
+        );
         world.hit("bot_redesign.workflow_fallback_and_acp_runtimes");
 
         // -------------------------------------------------------------------------
         // Part 8: Bot Worktree MCP tools, `canban_report_workspace`, security walls,
         //         and `RichEmbed(kind: "worktree")` attachment to active streaming message
         // -------------------------------------------------------------------------
-        world.server_call(
-            "local-server",
+        remote_call(
+            world,
             "bot.update",
             json!({
                 "bot_id": proj_bot_id,
@@ -1253,8 +1295,8 @@ pub fn run(seed: u64) -> Result<u64> {
             permission_request: Some(SimAcpPermissionSpec::default()),
             ..SimAcpScriptedTurn::default()
         });
-        let wt_send = world.server_call(
-            "local-server",
+        let wt_send = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": proj_thread_id,
@@ -1268,16 +1310,17 @@ pub fn run(seed: u64) -> Result<u64> {
             .to_owned();
         let wt_perm_action_id = wait_for_open_permission(world, &proj_thread_id)?;
 
-        // Issue a TrustedOwner token scoped to `pid` with `git` toolset enabled.
+        // Issue a TrustedOwner token scoped to `raw_pid` with `git` toolset enabled.
         let wt_trusted_tok = {
-            let s = world.server("local-server").unwrap();
+            // [B-SETUP] issue bot-side MCP token on remote-a
+            let s = world.server(REMOTE_HOST).unwrap();
             let t = s.now_ms() as i64;
             s.mcp_registry().issue_token(
                 "sess-wt-trusted",
                 McpTokenClaims {
                     actor_kind: McpActorKind::Bot,
                     bot_id: Some(proj_bot_id.clone()),
-                    scope_id: Some(pid.clone()),
+                    scope_id: Some(raw_pid.clone()),
                     resource_ref: None,
                     source_trust: McpSourceTrust::TrustedOwner,
                     enabled_toolsets: vec!["core".into(), "git".into()],
@@ -1289,7 +1332,8 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // 8a. Reject flag-injection / traversal branch names.
         for bad_branch in ["--orphan", "bad..branch", "-f"] {
-            let srv = world.server("local-server").unwrap();
+            // [B-SETUP] bot-side MCP tool call on remote-a
+            let srv = world.server(REMOTE_HOST).unwrap();
             let err = parse_mcp_json(
                 &srv.mcp_call_in_process(
                     &wt_trusted_tok,
@@ -1310,7 +1354,8 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // 8b. `canban_worktree_create` (omitting `project_id` to verify `claims.scope_id` default).
         let created_wt = {
-            let srv = world.server("local-server").unwrap();
+            // [B-SETUP] bot-side MCP tool call on remote-a
+            let srv = world.server(REMOTE_HOST).unwrap();
             parse_mcp_json(
                 &srv.mcp_call_in_process(
                     &wt_trusted_tok,
@@ -1339,7 +1384,8 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // 8c. `canban_worktree_list` includes the created worktree.
         let listed_wt = {
-            let srv = world.server("local-server").unwrap();
+            // [B-SETUP] bot-side MCP tool call on remote-a
+            let srv = world.server(REMOTE_HOST).unwrap();
             parse_mcp_json(
                 &srv.mcp_call_in_process(
                     &wt_trusted_tok,
@@ -1356,12 +1402,14 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // Modify a file inside the worktree and inspect via `canban_worktree_status`.
+        // [B-SETUP] write file in simulated worktree on remote-a
         world
-            .exec_runner("local-server")
+            .exec_runner(REMOTE_HOST)
             .unwrap()
             .write_worktree_file(&wt_path, "mcp_probe.txt", "hello worktree\n")?;
         let wt_status = {
-            let srv = world.server("local-server").unwrap();
+            // [B-SETUP] bot-side MCP tool call on remote-a
+            let srv = world.server(REMOTE_HOST).unwrap();
             parse_mcp_json(
                 &srv.mcp_call_in_process(
                     &wt_trusted_tok,
@@ -1383,7 +1431,8 @@ pub fn run(seed: u64) -> Result<u64> {
         // 8d. `canban_worktree_status` rejects outside-repo paths and accepts valid worktree paths.
         let outside_dir = tempfile::tempdir()?;
         {
-            let srv = world.server("local-server").unwrap();
+            // [B-SETUP] bot-side MCP tool call on remote-a
+            let srv = world.server(REMOTE_HOST).unwrap();
             let err = parse_mcp_json(
                 &srv.mcp_call_in_process(
                     &wt_trusted_tok,
@@ -1402,7 +1451,8 @@ pub fn run(seed: u64) -> Result<u64> {
             );
         }
         let reported_wt = {
-            let srv = world.server("local-server").unwrap();
+            // [B-SETUP] bot-side MCP tool call on remote-a
+            let srv = world.server(REMOTE_HOST).unwrap();
             parse_mcp_json(
                 &srv.mcp_call_in_process(
                     &wt_trusted_tok,
@@ -1421,25 +1471,28 @@ pub fn run(seed: u64) -> Result<u64> {
         //         unscoped Main bot (`Mentat`, `scope_id: None`) can call `canban_report_workspace`
         //         with only `path` (inferring project automatically).
         let other_dir = world.project_dir("bot-scope-other-proj")?;
+        // [B-SETUP] register second scripted git repo on remote-a
         world
-            .exec_runner("local-server")
+            .exec_runner(REMOTE_HOST)
             .unwrap()
             .register_git_repo(&other_dir, crate::exec::SimGitRepo::default());
-        let other_proj = world.client_call(
+        let other_proj = remote_call(
+            world,
             "project.create",
-            json!({ "host_id": "local", "name": "Other Project", "directory": other_dir }),
-            None,
+            json!({ "name": "Other Project", "directory": other_dir }),
         )?;
         let other_pid = other_proj["id"].as_str().context("other_pid")?.to_owned();
+        let raw_other_pid = unqualified_entity_id(&other_pid).to_owned();
         {
-            let srv = world.server("local-server").unwrap();
+            // [B-SETUP] bot-side MCP tool calls on remote-a
+            let srv = world.server(REMOTE_HOST).unwrap();
             let scope_err = parse_mcp_json(
                 &srv.mcp_call_in_process(
                     &wt_trusted_tok,
                     mcp_tool_call(
                         450,
                         "canban_worktree_list",
-                        json!({ "project_id": other_pid }),
+                        json!({ "project_id": raw_other_pid }),
                     ),
                 )
                 .context("cross-project list resp")?,
@@ -1473,7 +1526,7 @@ pub fn run(seed: u64) -> Result<u64> {
             )?;
             ensure!(
                 inferred_report["branch"].as_str() == Some("feat/mcp-wt-demo")
-                    && inferred_report["project_id"].as_str() == Some(pid.as_str()),
+                    && inferred_report["project_id"].as_str() == Some(raw_pid.as_str()),
                 "unscoped Main bot must infer project_id from path: {inferred_report}"
             );
         }
@@ -1481,14 +1534,15 @@ pub fn run(seed: u64) -> Result<u64> {
         // 8e. `UntrustedExternal` hard wall blocks write tools (`canban_worktree_create`,
         //     `canban_worktree_remove`) while permitting read-only `canban_report_workspace`.
         let wt_untrusted_tok = {
-            let s = world.server("local-server").unwrap();
+            // [B-SETUP] issue untrusted bot-side MCP token on remote-a
+            let s = world.server(REMOTE_HOST).unwrap();
             let t = s.now_ms() as i64;
             s.mcp_registry().issue_token(
                 "sess-wt-untrusted",
                 McpTokenClaims {
                     actor_kind: McpActorKind::Bot,
                     bot_id: Some(proj_bot_id.clone()),
-                    scope_id: Some(pid.clone()),
+                    scope_id: Some(raw_pid.clone()),
                     resource_ref: None,
                     source_trust: McpSourceTrust::UntrustedExternal,
                     enabled_toolsets: vec!["core".into(), "git".into()],
@@ -1498,7 +1552,8 @@ pub fn run(seed: u64) -> Result<u64> {
             )?
         };
         {
-            let srv = world.server("local-server").unwrap();
+            // [B-SETUP] bot-side MCP tool calls on remote-a
+            let srv = world.server(REMOTE_HOST).unwrap();
             let blocked_create = parse_mcp_json(
                 &srv.mcp_call_in_process(
                     &wt_untrusted_tok,
@@ -1544,7 +1599,8 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // 8f. `canban_worktree_remove` rejects main repo directory and removes managed worktree.
         {
-            let srv = world.server("local-server").unwrap();
+            // [B-SETUP] bot-side MCP tool calls on remote-a
+            let srv = world.server(REMOTE_HOST).unwrap();
             let main_err = parse_mcp_json(
                 &srv.mcp_call_in_process(
                     &wt_trusted_tok,
@@ -1611,16 +1667,17 @@ pub fn run(seed: u64) -> Result<u64> {
         // iterative dirty-only dedup, and Global Bot skip)
         // -------------------------------------------------------------------------
         // 9a. Project Bot milestone (commit without any MCP call) auto-attaches RichEmbed.
-        world.server_call(
-            "local-server",
+        remote_call(
+            world,
             "bot.update",
             json!({
                 "bot_id": proj_bot_id,
                 "permission_mode": "strict",
             }),
         )?;
+        // [B-SETUP] enqueue scripted ACP turn on remote-a
         world
-            .acp("local-server")
+            .acp(REMOTE_HOST)
             .unwrap()
             .enqueue_turn(SimAcpScriptedTurn {
                 updates: vec![json!({
@@ -1630,8 +1687,8 @@ pub fn run(seed: u64) -> Result<u64> {
                 permission_request: Some(SimAcpPermissionSpec::default()),
                 ..SimAcpScriptedTurn::default()
             });
-        let obs_send_1 = world.server_call(
-            "local-server",
+        let obs_send_1 = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": proj_thread_id,
@@ -1645,8 +1702,9 @@ pub fn run(seed: u64) -> Result<u64> {
             .context("obs_asst_1")?
             .to_owned();
         let obs_perm_1 = wait_for_open_permission(world, &proj_thread_id)?;
+        // [B-SETUP] simulate git commit in remote-a worktree
         world
-            .exec_runner("local-server")
+            .exec_runner(REMOTE_HOST)
             .unwrap()
             .commit_in_worktree(&dir, "auto observed native commit")?;
         resolve_permission_allow(world, &obs_perm_1, "obs-perm-allow-1")?;
@@ -1672,7 +1730,8 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // 9b. Iterative dirty-only edit on the SAME active worktree/branch skips duplicate card.
-        world.acp("local-server").unwrap().enqueue_turn(SimAcpScriptedTurn {
+        // [B-SETUP] enqueue scripted ACP turn on remote-a
+        world.acp(REMOTE_HOST).unwrap().enqueue_turn(SimAcpScriptedTurn {
             updates: vec![json!({
                 "sessionUpdate": "agent_message_chunk",
                 "content": { "type": "text", "text": "Edited file iteratively without committing." }
@@ -1680,8 +1739,8 @@ pub fn run(seed: u64) -> Result<u64> {
             permission_request: Some(SimAcpPermissionSpec::default()),
             ..SimAcpScriptedTurn::default()
         });
-        let obs_send_2 = world.server_call(
-            "local-server",
+        let obs_send_2 = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": proj_thread_id,
@@ -1695,8 +1754,9 @@ pub fn run(seed: u64) -> Result<u64> {
             .context("obs_asst_2")?
             .to_owned();
         let obs_perm_2 = wait_for_open_permission(world, &proj_thread_id)?;
+        // [B-SETUP] simulate dirty file edit in remote-a worktree
         world
-            .exec_runner("local-server")
+            .exec_runner(REMOTE_HOST)
             .unwrap()
             .write_worktree_file(&dir, "iterative_dirty.txt", "dirty tweak")?;
         resolve_permission_allow(world, &obs_perm_2, "obs-perm-allow-2")?;
@@ -1714,16 +1774,17 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // 9c. Global Bot (Mentat / main) skips automatic pre/post-turn Git observation.
-        world.server_call(
-            "local-server",
+        remote_call(
+            world,
             "bot.update",
             json!({
                 "bot_id": MAIN_BOT_ID,
                 "permission_mode": "strict",
             }),
         )?;
+        // [B-SETUP] enqueue scripted ACP turn on remote-a
         world
-            .acp("local-server")
+            .acp(REMOTE_HOST)
             .unwrap()
             .enqueue_turn(SimAcpScriptedTurn {
                 updates: vec![json!({
@@ -1733,8 +1794,8 @@ pub fn run(seed: u64) -> Result<u64> {
                 permission_request: Some(SimAcpPermissionSpec::default()),
                 ..SimAcpScriptedTurn::default()
             });
-        let global_send = world.server_call(
-            "local-server",
+        let global_send = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": MAIN_THREAD_ID,
@@ -1748,8 +1809,9 @@ pub fn run(seed: u64) -> Result<u64> {
             .context("global_asst")?
             .to_owned();
         let global_perm = wait_for_open_permission(world, MAIN_THREAD_ID)?;
+        // [B-SETUP] simulate unrelated commit on remote-a
         world
-            .exec_runner("local-server")
+            .exec_runner(REMOTE_HOST)
             .unwrap()
             .commit_in_worktree(&dir, "unrelated commit during global bot turn")?;
         resolve_permission_allow(world, &global_perm, "obs-global-perm-allow")?;
@@ -1772,8 +1834,8 @@ pub fn run(seed: u64) -> Result<u64> {
         // cache invalidation on `acp_agent` switch, and Codex `/compact` + `skills/list`
         // -------------------------------------------------------------------------
         let cmd_bot_a_id = MAIN_BOT_ID.to_owned();
-        world.server_call(
-            "local-server",
+        remote_call(
+            world,
             "bot.update",
             json!({
                 "bot_id": cmd_bot_a_id,
@@ -1781,8 +1843,8 @@ pub fn run(seed: u64) -> Result<u64> {
                 "role_instruction": "Test ACP slash commands and skills",
             }),
         )?;
-        let cmd_conv_a = world.server_call(
-            "local-server",
+        let cmd_conv_a = remote_call(
+            world,
             "chat.thread.create",
             json!({
                 "title": "Command Conv A",
@@ -1795,12 +1857,13 @@ pub fn run(seed: u64) -> Result<u64> {
             .to_owned();
 
         // Turn 1 on `MAIN_BOT_ID` (`agy`): `SimAcpTransport` emits `available_commands_update` on `session/new`.
+        // [B-SETUP] enqueue scripted ACP turn on remote-a
         world
-            .acp("local-server")
+            .acp(REMOTE_HOST)
             .unwrap()
             .enqueue_turn(SimAcpScriptedTurn::default());
-        let cmd_send = world.server_call(
-            "local-server",
+        let cmd_send = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": cmd_bot_a_thread,
@@ -1816,13 +1879,13 @@ pub fn run(seed: u64) -> Result<u64> {
         let cmd_msg = wait_for_msg_terminal(world, &cmd_bot_a_thread, &cmd_asst)?;
         ensure!(cmd_msg.status == ChatMessageStatus::Completed);
 
-        let cmds_a = world.server_call(
-            "local-server",
+        let cmds_a = remote_call(
+            world,
             "bot.commands.list",
             json!({ "bot_id": cmd_bot_a_id }),
         )?;
         ensure!(
-            cmds_a["bot_id"].as_str() == Some(cmd_bot_a_id.as_str())
+            cmds_a["bot_id"].as_str().map(unqualified_entity_id) == Some(cmd_bot_a_id.as_str())
                 && cmds_a["acp_agent"].as_str() == Some("agy")
                 && cmds_a["source"].as_str() == Some("session"),
             "expected session-backed commands for main bot (agy), got: {cmds_a}"
@@ -1845,16 +1908,16 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // Switching `MAIN_BOT_ID` to an uncached runtime ("pi") must clear stale per-bot "agy" commands!
-        world.server_call(
-            "local-server",
+        remote_call(
+            world,
             "bot.update",
             json!({
                 "bot_id": cmd_bot_a_id,
                 "acp_agent": "pi",
             }),
         )?;
-        let cmds_after_switch = world.server_call(
-            "local-server",
+        let cmds_after_switch = remote_call(
+            world,
             "bot.commands.list",
             json!({ "bot_id": cmd_bot_a_id }),
         )?;
@@ -1868,8 +1931,9 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // In-turn `available_commands_update` (with leading `/` and duplicates) updates & deduplicates cleanly.
+        // [B-SETUP] enqueue scripted ACP turn on remote-a
         world
-            .acp("local-server")
+            .acp(REMOTE_HOST)
             .unwrap()
             .enqueue_turn(SimAcpScriptedTurn {
                 updates: vec![
@@ -1888,8 +1952,8 @@ pub fn run(seed: u64) -> Result<u64> {
                 ],
                 ..SimAcpScriptedTurn::default()
             });
-        let pi_send = world.server_call(
-            "local-server",
+        let pi_send = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": cmd_bot_a_thread,
@@ -1905,8 +1969,8 @@ pub fn run(seed: u64) -> Result<u64> {
         let pi_msg = wait_for_msg_terminal(world, &cmd_bot_a_thread, &pi_asst)?;
         ensure!(pi_msg.status == ChatMessageStatus::Completed);
 
-        let cmds_pi = world.server_call(
-            "local-server",
+        let cmds_pi = remote_call(
+            world,
             "bot.commands.list",
             json!({ "bot_id": cmd_bot_a_id }),
         )?;
@@ -1922,16 +1986,16 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // Omitting `bot_id` defaults to `main`.
-        let cmds_default = world.server_call("local-server", "bot.commands.list", json!({}))?;
+        let cmds_default = remote_call(world, "bot.commands.list", json!({}))?;
         ensure!(
-            cmds_default["bot_id"].as_str() == Some(MAIN_BOT_ID)
+            cmds_default["bot_id"].as_str().map(unqualified_entity_id) == Some(MAIN_BOT_ID)
                 && cmds_default["commands"].is_array(),
             "omitted bot_id must default to main: {cmds_default}"
         );
         // Codex runtime: verify `skills/list` discovery (filtering `enabled: false`), plus `/compact`
         // working even on Turn 1 when `[System Context]` preamble is prepended!
-        world.server_call(
-            "local-server",
+        remote_call(
+            world,
             "bot.update",
             json!({
                 "bot_id": MAIN_BOT_ID,
@@ -1939,8 +2003,8 @@ pub fn run(seed: u64) -> Result<u64> {
                 "role_instruction": "Codex slash command probe",
             }),
         )?;
-        let codex_conv = world.server_call(
-            "local-server",
+        let codex_conv = remote_call(
+            world,
             "chat.thread.create",
             json!({
                 "title": "Codex Cmd Conv",
@@ -1952,8 +2016,8 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("codex_thread_id")?
             .to_owned();
-        let codex_compact_send = world.server_call(
-            "local-server",
+        let codex_compact_send = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": codex_thread_id,
@@ -1977,11 +2041,7 @@ pub fn run(seed: u64) -> Result<u64> {
             "Codex /compact on turn 1 (with [System Context] preamble) must invoke thread/compact/start cleanly, got: {:?}",
             codex_compact_msg.parts
         );
-        let codex_cmds = world.server_call(
-            "local-server",
-            "bot.commands.list",
-            json!({ "bot_id": MAIN_BOT_ID }),
-        )?;
+        let codex_cmds = remote_call(world, "bot.commands.list", json!({ "bot_id": MAIN_BOT_ID }))?;
         let codex_cmds_list: Vec<canban_bots::BotCommandInfo> =
             serde_json::from_value(codex_cmds["commands"].clone())?;
         ensure!(
@@ -2000,11 +2060,7 @@ pub fn run(seed: u64) -> Result<u64> {
         // Runtime-first `acp.commands.list` works directly by `acp_agent` and by `thread_id`
         // (including Task Conversations `thread:card:<id>` without a bound `bot_id`), and
         // `chat.thread.update` / `chat.messages.list` work cleanly before the first message.
-        let acp_agy_cmds = world.server_call(
-            "local-server",
-            "acp.commands.list",
-            json!({ "acp_agent": "agy" }),
-        )?;
+        let acp_agy_cmds = remote_call(world, "acp.commands.list", json!({ "acp_agent": "agy" }))?;
         let acp_agy_list: Vec<canban_bots::BotCommandInfo> =
             serde_json::from_value(acp_agy_cmds["commands"].clone())?;
         ensure!(
@@ -2014,8 +2070,8 @@ pub fn run(seed: u64) -> Result<u64> {
                 && acp_agy_list.iter().any(|c| c.name == "dst"),
             "acp.commands.list(acp_agent=agy) must return cached runtime commands independent of main bot runtime: {acp_agy_cmds}"
         );
-        let cmd_card_res = world.server_call(
-            "local-server",
+        let cmd_card_res = remote_call(
+            world,
             "card.create",
             json!({
                 "project_id": pid,
@@ -2027,9 +2083,10 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("cmd_card_id")?
             .to_owned();
-        let cmd_card_tid = canban_types::resource_thread_id("card", &cmd_card_id);
-        let empty_card_msgs = world.server_call(
-            "local-server",
+        let raw_cmd_card_id = unqualified_entity_id(&cmd_card_id).to_owned();
+        let cmd_card_tid = canban_types::resource_thread_id("card", &raw_cmd_card_id);
+        let empty_card_msgs = remote_call(
+            world,
             "chat.messages.list",
             json!({ "thread_id": cmd_card_tid }),
         )?;
@@ -2039,8 +2096,8 @@ pub fn run(seed: u64) -> Result<u64> {
                 .is_some_and(|a| a.is_empty()),
             "chat.messages.list on unstarted task thread must return empty messages cleanly: {empty_card_msgs}"
         );
-        let updated_card_thread = world.server_call(
-            "local-server",
+        let updated_card_thread = remote_call(
+            world,
             "chat.thread.update",
             json!({
                 "thread_id": cmd_card_tid,
@@ -2051,8 +2108,8 @@ pub fn run(seed: u64) -> Result<u64> {
             updated_card_thread["thread"]["acp_agent"].as_str() == Some("codex"),
             "chat.thread.update must auto-ensure task thread and persist acp_agent: {updated_card_thread}"
         );
-        let task_thread_cmds = world.server_call(
-            "local-server",
+        let task_thread_cmds = remote_call(
+            world,
             "acp.commands.list",
             json!({ "thread_id": cmd_card_tid }),
         )?;
@@ -2127,8 +2184,8 @@ pub fn run(seed: u64) -> Result<u64> {
             "---\nname: project-b-skill\ndescription: Only exists in Project B\n---\n",
         )?;
 
-        let proj_a_conv = world.server_call(
-            "local-server",
+        let proj_a_conv = remote_call(
+            world,
             "chat.thread.create",
             json!({
                 "title": "Project A Skills Conv",
@@ -2140,8 +2197,8 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("proj_a_tid")?
             .to_owned();
-        let proj_b_conv = world.server_call(
-            "local-server",
+        let proj_b_conv = remote_call(
+            world,
             "chat.thread.create",
             json!({
                 "title": "Project B Skills Conv",
@@ -2156,8 +2213,8 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // 1. Passing BOTH `acp_agent` and `thread_id` (as UI does) must resolve Project A's
         //    cwd and discover only `agy`'s recommended skill dirs, sorted ahead of global commands.
-        let agy_proj_a_res = world.server_call(
-            "local-server",
+        let agy_proj_a_res = remote_call(
+            world,
             "acp.commands.list",
             json!({ "acp_agent": "agy", "thread_id": proj_a_tid }),
         )?;
@@ -2187,8 +2244,8 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // 2. Same project thread queried for `codex` and `pi` uses each backend's recommended dirs.
-        let codex_proj_a_res = world.server_call(
-            "local-server",
+        let codex_proj_a_res = remote_call(
+            world,
             "acp.commands.list",
             json!({ "acp_agent": "codex", "thread_id": proj_a_tid }),
         )?;
@@ -2209,8 +2266,8 @@ pub fn run(seed: u64) -> Result<u64> {
             "codex project-A skills discovery mismatch: {codex_proj_a_cmds:?}"
         );
 
-        let pi_proj_a_res = world.server_call(
-            "local-server",
+        let pi_proj_a_res = remote_call(
+            world,
             "acp.commands.list",
             json!({ "acp_agent": "pi", "thread_id": proj_a_tid }),
         )?;
@@ -2232,8 +2289,9 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // 3. Running a live turn in Project A updates ONLY Project A's workspace cache and
         //    must NEVER poison Project B or the global runtime cache.
+        // [B-SETUP] enqueue scripted ACP turn on remote-a
         world
-            .acp("local-server")
+            .acp(REMOTE_HOST)
             .unwrap()
             .enqueue_turn(SimAcpScriptedTurn {
                 updates: vec![
@@ -2251,8 +2309,8 @@ pub fn run(seed: u64) -> Result<u64> {
                 ],
                 ..SimAcpScriptedTurn::default()
             });
-        let proj_a_send = world.server_call(
-            "local-server",
+        let proj_a_send = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": proj_a_tid,
@@ -2268,8 +2326,8 @@ pub fn run(seed: u64) -> Result<u64> {
         let proj_a_msg = wait_for_msg_terminal(world, &proj_a_tid, &proj_a_asst)?;
         ensure!(proj_a_msg.status == ChatMessageStatus::Completed);
 
-        let agy_proj_a_after = world.server_call(
-            "local-server",
+        let agy_proj_a_after = remote_call(
+            world,
             "acp.commands.list",
             json!({ "acp_agent": "agy", "thread_id": proj_a_tid }),
         )?;
@@ -2288,8 +2346,8 @@ pub fn run(seed: u64) -> Result<u64> {
             "project A workspace session cache must preserve live commands & merge input_hint: {agy_proj_a_after}"
         );
 
-        let agy_proj_b_res = world.server_call(
-            "local-server",
+        let agy_proj_b_res = remote_call(
+            world,
             "acp.commands.list",
             json!({ "acp_agent": "agy", "thread_id": proj_b_tid }),
         )?;
@@ -2304,11 +2362,8 @@ pub fn run(seed: u64) -> Result<u64> {
             "project B must be strictly isolated from project A commands: {agy_proj_b_res}"
         );
 
-        let agy_global_after = world.server_call(
-            "local-server",
-            "acp.commands.list",
-            json!({ "acp_agent": "agy" }),
-        )?;
+        let agy_global_after =
+            remote_call(world, "acp.commands.list", json!({ "acp_agent": "agy" }))?;
         let agy_global_after_list: Vec<canban_bots::BotCommandInfo> =
             serde_json::from_value(agy_global_after["commands"].clone())?;
         ensure!(
@@ -2322,8 +2377,8 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // 4. Unstarted Card thread (no chat_thread row yet) still resolves project A skills.
-        let unstarted_card = world.server_call(
-            "local-server",
+        let unstarted_card = remote_call(
+            world,
             "card.create",
             json!({
                 "project_id": pid,
@@ -2331,12 +2386,11 @@ pub fn run(seed: u64) -> Result<u64> {
                 "body": "Verify card thread discovers project skills before first chat message",
             }),
         )?;
-        let unstarted_card_tid = canban_types::resource_thread_id(
-            "card",
-            unstarted_card["id"].as_str().context("unstarted_card_id")?,
-        );
-        let unstarted_card_cmds = world.server_call(
-            "local-server",
+        let raw_unstarted_card_id =
+            unqualified_entity_id(unstarted_card["id"].as_str().context("unstarted_card_id")?);
+        let unstarted_card_tid = canban_types::resource_thread_id("card", raw_unstarted_card_id);
+        let unstarted_card_cmds = remote_call(
+            world,
             "acp.commands.list",
             json!({ "acp_agent": "agy", "thread_id": unstarted_card_tid }),
         )?;

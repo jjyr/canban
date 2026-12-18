@@ -38,7 +38,7 @@ use canban_bots::{
     AgentRunRecord, ChatContentPart, ChatMessage, ChatMessageStatus, ChildTranscriptItem,
     MAX_INLINE_SUBAGENT_STEPS,
 };
-use canban_types::FailpointAction;
+use canban_types::{FailpointAction, unqualified_entity_id};
 use serde_json::{Value, json};
 
 use crate::{
@@ -48,8 +48,26 @@ use crate::{
     },
     oracle::InvariantOracle,
     scenarios::finalize_digest,
-    world::{SimWorldConfig, run_with_world},
+    world::{SimWorld, SimWorldConfig, run_with_world},
 };
+
+const REMOTE_HOST: &str = "remote-a";
+
+fn remote_call(world: &mut SimWorld, method: &str, mut params: Value) -> Result<Value> {
+    if let Some(obj) = params.as_object_mut() {
+        obj.entry("host_id".to_owned())
+            .or_insert_with(|| Value::String(REMOTE_HOST.to_owned()));
+    }
+    world.client_call(method, params, None)
+}
+
+fn wait_remote_connected(world: &mut SimWorld) -> Result<()> {
+    world.wait_until(15_000, |w| {
+        Ok(w.client_host_summaries()
+            .iter()
+            .any(|s| s.id == REMOTE_HOST && s.is_connected()))
+    })
+}
 
 pub const CODEX_SUBAGENT_REQUIRED_COVERAGE: &[&str] = &[
     "codex.subagent_identity_dedup_verified",
@@ -144,31 +162,30 @@ fn build_child_1_transcript_items(base_ms: u64) -> Vec<Value> {
 
 pub fn run(seed: u64) -> Result<u64> {
     let mut cfg = SimWorldConfig::desktop_default(seed, "codex_subagent");
-    cfg.remote_hosts = vec![];
-    // Route `world.client_call` through the real framed JSON-RPC `AppServer::serve_local_stream`
-    // async dispatcher so live Codex RPCs (`agent.run.transcript`, `agent.run.control`) run
-    // cooperatively on the deterministic Tokio runtime.
-    cfg.framed_local_transport = true;
+    cfg.remote_hosts = vec![REMOTE_HOST.into()];
 
     run_with_world(cfg, |world| {
         let mut oracle = InvariantOracle::default();
+        wait_remote_connected(world)?;
+        // [B-SETUP] attach scripted Codex transport on remote-a
         let acp = world
-            .acp("local-server")
-            .context("local-server SimAcpTransport missing")?;
+            .acp(REMOTE_HOST)
+            .context("remote-a SimAcpTransport missing")?;
 
-        // Create a native Codex conversation thread.
-        let conv = world.client_call(
+        // Create a native Codex conversation thread on remote-a over Noise_XX + zstd + yamux.
+        let conv = remote_call(
+            world,
             "chat.thread.create",
             json!({
                 "title": "Codex Subagent DST",
                 "acp_agent": "codex",
             }),
-            None,
         )?;
         let codex_thread_id = conv["thread"]["id"]
             .as_str()
             .context("chat.thread.create must return thread.id")?
             .to_owned();
+        let raw_codex_thread_id = unqualified_entity_id(&codex_thread_id).to_owned();
 
         let child_1_tid = format!("thr-codex-child-1-{seed}");
         let grandchild_1_tid = format!("thr-codex-grandchild-1-{seed}");
@@ -544,41 +561,43 @@ pub fn run(seed: u64) -> Result<u64> {
             ..SimAcpScriptedTurn::default()
         });
 
-        let send1 = world.client_call(
+        let send1 = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": codex_thread_id,
                 "client_request_key": format!("codex-subagent-turn-1-{seed}"),
                 "text": "Spawn codex reviewer and audit subagent wiring",
             }),
-            None,
         )?;
         let aid1 = send1["assistant_message_id"]
             .as_str()
             .context("chat.send must return assistant_message_id")?
             .to_owned();
+        let raw_aid1 = unqualified_entity_id(&aid1).to_owned();
 
         world.wait_until(10_000, |w| {
-            let srv = w.server("local-server").unwrap();
+            // [B-ORACLE] poll remote-a DB for turn 1 completion
+            let srv = w.server(REMOTE_HOST).unwrap();
             let list = srv.call(
                 "chat.messages.list",
-                json!({ "thread_id": codex_thread_id, "limit": 20 }),
+                json!({ "thread_id": raw_codex_thread_id, "limit": 20 }),
             )?;
             let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
             Ok(msgs
                 .iter()
-                .any(|m| m.id == aid1 && m.status == ChatMessageStatus::Completed))
+                .any(|m| m.id == raw_aid1 && m.status == ChatMessageStatus::Completed))
         })?;
 
         // Check depth-1 runs (`include_nested: false`) -> MUST be exactly 1 (child_1_tid).
-        let top_runs_res = world.client_call(
+        let top_runs_res = remote_call(
+            world,
             "agent.runs.list",
             json!({
                 "thread_id": codex_thread_id,
                 "message_id": aid1,
                 "include_nested": false,
             }),
-            None,
         )?;
         let top_runs: Vec<AgentRunRecord> = serde_json::from_value(top_runs_res["runs"].clone())?;
         ensure!(
@@ -608,14 +627,14 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // Check all runs (`include_nested: true`) -> MUST be exactly 2 (child_1 + depth-2 grandchild_1).
-        let all_runs_res = world.client_call(
+        let all_runs_res = remote_call(
+            world,
             "agent.runs.list",
             json!({
                 "thread_id": codex_thread_id,
                 "message_id": aid1,
                 "include_nested": true,
             }),
-            None,
         )?;
         let all_runs: Vec<AgentRunRecord> = serde_json::from_value(all_runs_res["runs"].clone())?;
         ensure!(
@@ -629,7 +648,11 @@ pub fn run(seed: u64) -> Result<u64> {
             .context("depth-2 grandchild AgentRun missing")?;
         ensure!(
             grandchild_run.depth == 2
-                && grandchild_run.parent_run_id.as_deref() == Some(run1.id.as_str())
+                && grandchild_run
+                    .parent_run_id
+                    .as_deref()
+                    .map(unqualified_entity_id)
+                    == Some(unqualified_entity_id(&run1.id))
                 && grandchild_run.status == AgentRunStatus::Completed
                 && grandchild_run.summary.as_deref() == Some("Grandchild schema cross-check done"),
             "unexpected depth-2 grandchild run: {grandchild_run:?}"
@@ -638,16 +661,16 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("codex.subagent_dead_notifications_ignored");
 
         let msgs1: Vec<ChatMessage> = serde_json::from_value(
-            world.client_call(
+            remote_call(
+                world,
                 "chat.messages.list",
                 json!({ "thread_id": codex_thread_id, "limit": 20 }),
-                None,
             )?["messages"]
                 .clone(),
         )?;
         let assistant1 = msgs1
             .iter()
-            .find(|m| m.id == aid1)
+            .find(|m| unqualified_entity_id(&m.id) == raw_aid1)
             .context("assistant1 message missing")?;
         // Verify child stream isolation & parent turn survival past child `turn/completed`.
         let assistant1_json = serde_json::to_string(&assistant1.parts)?;
@@ -695,14 +718,14 @@ pub fn run(seed: u64) -> Result<u64> {
         }
 
         // Verify local DB transcript holds all 10 deduplicated `subAgentActivity` items.
-        let local_page = world.client_call(
+        let local_page = remote_call(
+            world,
             "agent.run.transcript",
             json!({
                 "thread_id": codex_thread_id,
                 "run_id": run1.id,
                 "limit": 20,
             }),
-            None,
         )?;
         ensure!(
             local_page["source"].as_str() == Some("local_db"),
@@ -722,11 +745,13 @@ pub fn run(seed: u64) -> Result<u64> {
         // Phase 2: On-demand live child transcript pagination (opaque `next_cursor` replay +
         //          `after_sequence` + `before_sequence`) & `acp.subagent.transcript_fetch_fault`.
         // ------------------------------------------------------------------
-        world.failpoints("local-server").arm(
+        // [B-SETUP] arm transcript fetch fault on remote-a
+        world.failpoints(REMOTE_HOST).arm(
             FP_ACP_SUBAGENT_TRANSCRIPT_FETCH_FAULT,
             FailpointAction::FailOnce("transient codex transcript RPC fault".into()),
         );
-        let fault_res = world.client_call(
+        let fault_res = remote_call(
+            world,
             "agent.run.transcript",
             json!({
                 "thread_id": codex_thread_id,
@@ -734,21 +759,20 @@ pub fn run(seed: u64) -> Result<u64> {
                 "prefer_live": true,
                 "limit": 3,
             }),
-            None,
         );
         ensure!(
             fault_res.is_err(),
             "expected agent.run.transcript to surface acp.subagent.transcript_fetch_fault error"
         );
         let runs_after_fault: Vec<AgentRunRecord> = serde_json::from_value(
-            world.client_call(
+            remote_call(
+                world,
                 "agent.runs.list",
                 json!({
                     "thread_id": codex_thread_id,
                     "message_id": aid1,
                     "include_nested": true,
                 }),
-                None,
             )?["runs"]
                 .clone(),
         )?;
@@ -756,12 +780,13 @@ pub fn run(seed: u64) -> Result<u64> {
             runs_after_fault == all_runs,
             "transient transcript fetch fault corrupted agent_runs state"
         );
-        world.failpoints("local-server").clear();
+        world.failpoints(REMOTE_HOST).clear();
         world.hit("codex.subagent_transcript_fault_recovery_verified");
 
         // Page 1 (initial): verifies `thread/read(includeTurns=false)` + `thread/turns/list` + `thread/items/list`.
         let reqs_before_transcript = acp.state().lock().unwrap().received_requests.len();
-        let page1 = world.client_call(
+        let page1 = remote_call(
+            world,
             "agent.run.transcript",
             json!({
                 "thread_id": codex_thread_id,
@@ -769,7 +794,6 @@ pub fn run(seed: u64) -> Result<u64> {
                 "prefer_live": true,
                 "limit": 3,
             }),
-            None,
         )?;
         let p1_cursor = page1["next_cursor"]
             .as_str()
@@ -814,7 +838,8 @@ pub fn run(seed: u64) -> Result<u64> {
         // Page 2 via opaque `next_cursor` replay -> MUST yield monotonic `[4, 5, 6]` (NOT `[1, 2, 3]`)
         // AND must NOT issue a redundant `thread/turns/list` RPC.
         let reqs_before_cursor_p2 = acp.state().lock().unwrap().received_requests.len();
-        let page2_cur = world.client_call(
+        let page2_cur = remote_call(
+            world,
             "agent.run.transcript",
             json!({
                 "thread_id": codex_thread_id,
@@ -823,7 +848,6 @@ pub fn run(seed: u64) -> Result<u64> {
                 "cursor": p1_cursor,
                 "limit": 3,
             }),
-            None,
         )?;
         let p2_cur_items: Vec<ChildTranscriptItem> =
             serde_json::from_value(page2_cur["items"].clone())?;
@@ -848,7 +872,8 @@ pub fn run(seed: u64) -> Result<u64> {
         }
 
         // Page 3 via opaque `next_cursor` replay -> `[7]`, `has_more == false`, `next_cursor == null`.
-        let page3_cur = world.client_call(
+        let page3_cur = remote_call(
+            world,
             "agent.run.transcript",
             json!({
                 "thread_id": codex_thread_id,
@@ -857,7 +882,6 @@ pub fn run(seed: u64) -> Result<u64> {
                 "cursor": p2_cursor,
                 "limit": 3,
             }),
-            None,
         )?;
         let p3_cur_items: Vec<ChildTranscriptItem> =
             serde_json::from_value(page3_cur["items"].clone())?;
@@ -873,7 +897,8 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // Sequence-anchored pagination: `after_sequence=3` -> `[4, 5, 6]` and `before_sequence=5` -> `[3, 4]`.
-        let after_page = world.client_call(
+        let after_page = remote_call(
+            world,
             "agent.run.transcript",
             json!({
                 "thread_id": codex_thread_id,
@@ -882,7 +907,6 @@ pub fn run(seed: u64) -> Result<u64> {
                 "after_sequence": 3,
                 "limit": 3,
             }),
-            None,
         )?;
         let after_seqs: Vec<u64> =
             serde_json::from_value::<Vec<ChildTranscriptItem>>(after_page["items"].clone())?
@@ -894,7 +918,8 @@ pub fn run(seed: u64) -> Result<u64> {
             "after_sequence pagination mismatch: {after_page}"
         );
 
-        let back_page = world.client_call(
+        let back_page = remote_call(
+            world,
             "agent.run.transcript",
             json!({
                 "thread_id": codex_thread_id,
@@ -903,7 +928,6 @@ pub fn run(seed: u64) -> Result<u64> {
                 "before_sequence": 5,
                 "limit": 2,
             }),
-            None,
         )?;
         let back_seqs: Vec<u64> =
             serde_json::from_value::<Vec<ChildTranscriptItem>>(back_page["items"].clone())?
@@ -918,7 +942,8 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // Beyond-end `after_sequence` must return empty items with `has_more == false` and `next_cursor == null`.
-        let past_end = world.client_call(
+        let past_end = remote_call(
+            world,
             "agent.run.transcript",
             json!({
                 "thread_id": codex_thread_id,
@@ -927,7 +952,6 @@ pub fn run(seed: u64) -> Result<u64> {
                 "after_sequence": 5000,
                 "limit": 3,
             }),
-            None,
         )?;
         ensure!(
             past_end["items"].as_array().is_some_and(Vec::is_empty)
@@ -1101,41 +1125,43 @@ pub fn run(seed: u64) -> Result<u64> {
             ..SimAcpScriptedTurn::default()
         });
 
-        let send2 = world.client_call(
+        let send2 = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": codex_thread_id,
                 "client_request_key": format!("codex-subagent-turn-2-{seed}"),
                 "text": "Spawn live controllable codex subagents and multi-receiver fanout",
             }),
-            None,
         )?;
         let aid2 = send2["assistant_message_id"]
             .as_str()
             .context("chat.send turn 2 must return assistant_message_id")?
             .to_owned();
+        let raw_aid2 = unqualified_entity_id(&aid2).to_owned();
 
         world.wait_until(10_000, |w| {
-            let srv = w.server("local-server").unwrap();
+            // [B-ORACLE] poll remote-a DB for turn 2 completion
+            let srv = w.server(REMOTE_HOST).unwrap();
             let list = srv.call(
                 "chat.messages.list",
-                json!({ "thread_id": codex_thread_id, "limit": 20 }),
+                json!({ "thread_id": raw_codex_thread_id, "limit": 20 }),
             )?;
             let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
             Ok(msgs
                 .iter()
-                .any(|m| m.id == aid2 && m.status == ChatMessageStatus::Completed))
+                .any(|m| m.id == raw_aid2 && m.status == ChatMessageStatus::Completed))
         })?;
 
         let runs2: Vec<AgentRunRecord> = serde_json::from_value(
-            world.client_call(
+            remote_call(
+                world,
                 "agent.runs.list",
                 json!({
                     "thread_id": codex_thread_id,
                     "message_id": aid2,
                     "include_nested": true,
                 }),
-                None,
             )?["runs"]
                 .clone(),
         )?;
@@ -1173,7 +1199,8 @@ pub fn run(seed: u64) -> Result<u64> {
         // ------------------------------------------------------------------
 
         // 4a. `resume` on an already-`Running` run MUST be rejected without bumping generation.
-        let resume_while_running = world.client_call(
+        let resume_while_running = remote_call(
+            world,
             "agent.run.control",
             json!({
                 "thread_id": codex_thread_id,
@@ -1181,7 +1208,6 @@ pub fn run(seed: u64) -> Result<u64> {
                 "action": "resume",
                 "client_request_key": format!("ctrl-resume-running-{seed}"),
             }),
-            None,
         );
         ensure!(
             resume_while_running.is_err(),
@@ -1190,7 +1216,8 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // 4b. `interrupt` on idle `child_3` (no `inProgress` turn) returns `noop: true` without
         //     sending a bogus `turn/interrupt` for a completed turn.
-        let int_idle = world.client_call(
+        let int_idle = remote_call(
+            world,
             "agent.run.control",
             json!({
                 "thread_id": codex_thread_id,
@@ -1198,7 +1225,6 @@ pub fn run(seed: u64) -> Result<u64> {
                 "action": "interrupt",
                 "client_request_key": format!("ctrl-int-idle-{seed}"),
             }),
-            None,
         )?;
         ensure!(
             int_idle["ok"].as_bool() == Some(true)
@@ -1213,7 +1239,8 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // 4c. `steer` + idempotent replay on `client_request_key`.
         let steer_key = format!("ctrl-steer-{seed}");
-        let steer1 = world.client_call(
+        let steer1 = remote_call(
+            world,
             "agent.run.control",
             json!({
                 "thread_id": codex_thread_id,
@@ -1222,14 +1249,14 @@ pub fn run(seed: u64) -> Result<u64> {
                 "text": "Focus on edge cases",
                 "client_request_key": steer_key,
             }),
-            None,
         )?;
         ensure!(
             steer1["ok"].as_bool() == Some(true)
                 && steer1["provider_result"]["method"].as_str() == Some("turn/steer"),
             "unexpected steer1 response: {steer1}"
         );
-        let steer1_replay = world.client_call(
+        let steer1_replay = remote_call(
+            world,
             "agent.run.control",
             json!({
                 "thread_id": codex_thread_id,
@@ -1238,7 +1265,6 @@ pub fn run(seed: u64) -> Result<u64> {
                 "text": "Focus on edge cases",
                 "client_request_key": steer_key,
             }),
-            None,
         )?;
         ensure!(
             steer1_replay == steer1,
@@ -1260,7 +1286,8 @@ pub fn run(seed: u64) -> Result<u64> {
             codex_steers.len()
         );
         // Conflicting payload with the same `client_request_key` must be rejected.
-        let steer1_conflict = world.client_call(
+        let steer1_conflict = remote_call(
+            world,
             "agent.run.control",
             json!({
                 "thread_id": codex_thread_id,
@@ -1269,7 +1296,6 @@ pub fn run(seed: u64) -> Result<u64> {
                 "text": "Different payload",
                 "client_request_key": steer_key,
             }),
-            None,
         );
         ensure!(
             steer1_conflict.is_err(),
@@ -1286,7 +1312,8 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // 4d. `interrupt` + idempotent replay.
         let int_key = format!("ctrl-int-{seed}");
-        let int1 = world.client_call(
+        let int1 = remote_call(
+            world,
             "agent.run.control",
             json!({
                 "thread_id": codex_thread_id,
@@ -1294,7 +1321,6 @@ pub fn run(seed: u64) -> Result<u64> {
                 "action": "interrupt",
                 "client_request_key": int_key,
             }),
-            None,
         )?;
         ensure!(
             int1["ok"].as_bool() == Some(true)
@@ -1303,7 +1329,8 @@ pub fn run(seed: u64) -> Result<u64> {
                 && int1["provider_result"]["method"].as_str() == Some("turn/interrupt"),
             "unexpected interrupt response: {int1}"
         );
-        let int1_replay = world.client_call(
+        let int1_replay = remote_call(
+            world,
             "agent.run.control",
             json!({
                 "thread_id": codex_thread_id,
@@ -1311,7 +1338,6 @@ pub fn run(seed: u64) -> Result<u64> {
                 "action": "interrupt",
                 "client_request_key": int_key,
             }),
-            None,
         )?;
         ensure!(int1_replay == int1, "interrupt replay must be idempotent");
         ensure!(
@@ -1323,7 +1349,8 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // 4e. Terminal immutability checks:
-        let steer_on_term = world.client_call(
+        let steer_on_term = remote_call(
+            world,
             "agent.run.control",
             json!({
                 "thread_id": codex_thread_id,
@@ -1332,13 +1359,13 @@ pub fn run(seed: u64) -> Result<u64> {
                 "text": "Should fail while cancelled",
                 "client_request_key": format!("ctrl-steer-term-{seed}"),
             }),
-            None,
         );
         ensure!(
             steer_on_term.is_err(),
             "steer on terminal Cancelled AgentRun must be rejected"
         );
-        let cancel_completed = world.client_call(
+        let cancel_completed = remote_call(
+            world,
             "agent.run.control",
             json!({
                 "thread_id": codex_thread_id,
@@ -1346,7 +1373,6 @@ pub fn run(seed: u64) -> Result<u64> {
                 "action": "cancel",
                 "client_request_key": format!("ctrl-cancel-completed-{seed}"),
             }),
-            None,
         )?;
         ensure!(
             cancel_completed["ok"].as_bool() == Some(true)
@@ -1368,7 +1394,8 @@ pub fn run(seed: u64) -> Result<u64> {
         //     parent is idle (> EVENT_CHANNEL_CAPACITY = 512), and must NOT deadlock `run_reader`
         //     or leak into parent chat!
         let resume_key = format!("ctrl-resume-{seed}");
-        let resume1 = world.client_call(
+        let resume1 = remote_call(
+            world,
             "agent.run.control",
             json!({
                 "thread_id": codex_thread_id,
@@ -1377,7 +1404,6 @@ pub fn run(seed: u64) -> Result<u64> {
                 "text": "Continue with verification",
                 "client_request_key": resume_key,
             }),
-            None,
         )?;
         ensure!(
             resume1["ok"].as_bool() == Some(true)
@@ -1393,7 +1419,8 @@ pub fn run(seed: u64) -> Result<u64> {
         for _ in 0..10 {
             world.step_once()?;
         }
-        let resume1_replay = world.client_call(
+        let resume1_replay = remote_call(
+            world,
             "agent.run.control",
             json!({
                 "thread_id": codex_thread_id,
@@ -1402,7 +1429,6 @@ pub fn run(seed: u64) -> Result<u64> {
                 "text": "Continue with verification",
                 "client_request_key": resume_key,
             }),
-            None,
         )?;
         ensure!(
             resume1_replay == resume1,
@@ -1415,7 +1441,8 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // Prove `run_reader` is NOT deadlocked after 600 idle-parent child notifications:
         // both live `agent.run.transcript` and `agent.run.control(Cancel)` succeed immediately!
-        let c2_live_transcript = world.client_call(
+        let c2_live_transcript = remote_call(
+            world,
             "agent.run.transcript",
             json!({
                 "thread_id": codex_thread_id,
@@ -1423,7 +1450,6 @@ pub fn run(seed: u64) -> Result<u64> {
                 "prefer_live": true,
                 "limit": 20,
             }),
-            None,
         )?;
         ensure!(
             c2_live_transcript["source"].as_str() == Some("provider_live")
@@ -1436,7 +1462,8 @@ pub fn run(seed: u64) -> Result<u64> {
         // 4g. `cancel` on active generation 2 sends `turn/interrupt` + `thread/unsubscribe`
         //     and transitions generation 2 to `Cancelled` (idempotently).
         let cancel_key = format!("ctrl-cancel-gen2-{seed}");
-        let cancel2 = world.client_call(
+        let cancel2 = remote_call(
+            world,
             "agent.run.control",
             json!({
                 "thread_id": codex_thread_id,
@@ -1444,7 +1471,6 @@ pub fn run(seed: u64) -> Result<u64> {
                 "action": "cancel",
                 "client_request_key": cancel_key,
             }),
-            None,
         )?;
         ensure!(
             cancel2["ok"].as_bool() == Some(true)
@@ -1454,7 +1480,8 @@ pub fn run(seed: u64) -> Result<u64> {
                 && cancel2["provider_result"]["method"].as_str() == Some("thread/unsubscribe"),
             "unexpected cancel response: {cancel2}"
         );
-        let cancel2_replay = world.client_call(
+        let cancel2_replay = remote_call(
+            world,
             "agent.run.control",
             json!({
                 "thread_id": codex_thread_id,
@@ -1462,7 +1489,6 @@ pub fn run(seed: u64) -> Result<u64> {
                 "action": "cancel",
                 "client_request_key": cancel_key,
             }),
-            None,
         )?;
         ensure!(
             cancel2_replay == cancel2,
@@ -1477,10 +1503,10 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // Verify ZERO child streaming notifications leaked into any parent message.
-        let final_msgs = world.client_call(
+        let final_msgs = remote_call(
+            world,
             "chat.messages.list",
             json!({ "thread_id": codex_thread_id, "limit": 20 }),
-            None,
         )?;
         let final_msgs_str = serde_json::to_string(&final_msgs)?;
         ensure!(

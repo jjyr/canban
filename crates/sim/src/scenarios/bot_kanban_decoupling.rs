@@ -16,15 +16,33 @@ use anyhow::{Context, Result, ensure};
 use canban_bots::{
     ChatMessage, ChatMessageStatus, MAIN_BOT_ID, MAIN_THREAD_ID, PendingAction, PendingActionStatus,
 };
-use canban_types::GLOBAL_PROJECT_ID;
-use serde_json::json;
+use canban_types::{GLOBAL_PROJECT_ID, unqualified_entity_id};
+use serde_json::{Value, json};
 
 use crate::{
     acp_fake::SimAcpScriptedTurn,
     oracle::InvariantOracle,
     scenarios::finalize_digest,
-    world::{SimWorldConfig, run_with_world},
+    world::{SimWorld, SimWorldConfig, run_with_world},
 };
+
+const REMOTE_HOST: &str = "remote-a";
+
+fn remote_call(world: &mut SimWorld, method: &str, mut params: Value) -> Result<Value> {
+    if let Some(obj) = params.as_object_mut() {
+        obj.entry("host_id".to_owned())
+            .or_insert_with(|| Value::String(REMOTE_HOST.to_owned()));
+    }
+    world.client_call(method, params, None)
+}
+
+fn wait_remote_connected(world: &mut SimWorld) -> Result<()> {
+    world.wait_until(15_000, |w| {
+        Ok(w.client_host_summaries()
+            .iter()
+            .any(|s| s.id == REMOTE_HOST && s.is_connected()))
+    })
+}
 
 const CARDLESS_BOT_WORKFLOW_YAML: &str = r#"schema: 14
 id: cardless-bot-ops
@@ -104,21 +122,29 @@ steps:
 "#;
 
 pub fn run(seed: u64) -> Result<u64> {
-    let cfg = SimWorldConfig::desktop_default(seed, "bot_kanban_decoupling");
+    let mut cfg = SimWorldConfig::desktop_default(seed, "bot_kanban_decoupling");
+    cfg.remote_hosts = vec![REMOTE_HOST.into()];
     run_with_world(cfg, |world| {
         let mut oracle = InvariantOracle::default();
+        wait_remote_connected(world)?;
 
-        // Assert ZERO Projects and ZERO Cards at start.
-        let initial_snap = world.server("local-server").unwrap().snapshot()?;
+        // Assert ZERO Projects and ZERO Cards at start (both server DB and client snapshot).
+        // [B-ORACLE] authoritative server state check
+        let initial_snap = world.server(REMOTE_HOST).unwrap().snapshot()?;
         ensure!(
             initial_snap.projects.is_empty() && initial_snap.cards.is_empty(),
             "bot_kanban_decoupling must start with zero projects and zero cards"
         );
+        let initial_client_snap = world.client_merged_snapshot()?;
+        ensure!(
+            initial_client_snap.projects.is_empty() && initial_client_snap.cards.is_empty(),
+            "client merged snapshot must start with zero projects and zero cards"
+        );
 
         // 1. Verify unified custom `bot.create` (`builtin: false`) succeeds, project-scoped `bot.create`
         //    is still rejected, and `main` (`builtin: true`) cannot be deleted or disabled.
-        let custom_created = world.server_call(
-            "local-server",
+        let custom_created = remote_call(
+            world,
             "bot.create",
             json!({
                 "name": "Decoupled Specialist",
@@ -134,43 +160,32 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("custom bot id")?
             .to_owned();
-        let retired_proj = world
-            .server_call(
-                "local-server",
-                "bot.create",
-                json!({
-                    "name": "Retired Project Bot",
-                    "scope": "project",
-                    "scope_id": "proj-retired",
-                }),
-            )
-            .expect_err("bot.create with scope=project must be rejected");
+        let retired_proj = remote_call(
+            world,
+            "bot.create",
+            json!({
+                "name": "Retired Project Bot",
+                "scope": "project",
+                "scope_id": "proj-retired",
+            }),
+        )
+        .expect_err("bot.create with scope=project must be rejected");
         ensure!(
             retired_proj.to_string().contains("retired"),
             "bot.create(scope=project) must return retired error, got: {retired_proj:#}"
         );
-        let _ = world
-            .server_call(
-                "local-server",
-                "bot.delete",
-                json!({ "bot_id": MAIN_BOT_ID }),
-            )
+        let _ = remote_call(world, "bot.delete", json!({ "bot_id": MAIN_BOT_ID }))
             .expect_err("bot.delete on built-in main must be rejected");
-        let _ = world
-            .server_call(
-                "local-server",
-                "bot.update",
-                json!({ "bot_id": MAIN_BOT_ID, "enabled": false }),
-            )
-            .expect_err("disabling built-in main must be rejected");
-        world.server_call(
-            "local-server",
-            "bot.delete",
-            json!({ "bot_id": custom_bot_id }),
-        )?;
+        let _ = remote_call(
+            world,
+            "bot.update",
+            json!({ "bot_id": MAIN_BOT_ID, "enabled": false }),
+        )
+        .expect_err("disabling built-in main must be rejected");
+        remote_call(world, "bot.delete", json!({ "bot_id": custom_bot_id }))?;
 
-        let conv = world.server_call(
-            "local-server",
+        let conv = remote_call(
+            world,
             "chat.thread.create",
             json!({
                 "scope_id": GLOBAL_PROJECT_ID,
@@ -181,14 +196,16 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("conversation thread id")?
             .to_owned();
+        let raw_conv_thread = unqualified_entity_id(&conv_thread).to_owned();
         ensure!(
-            conv["thread"]["bot_id"].as_str() == Some(MAIN_BOT_ID)
+            conv["thread"]["bot_id"].as_str().map(unqualified_entity_id) == Some(MAIN_BOT_ID)
                 && conv["thread"]["scope_id"].as_str() == Some(GLOBAL_PROJECT_ID),
             "General conversation must bind to MAIN_BOT_ID and __global__, got: {conv}"
         );
 
         // 2. Direct ACP chat turn on the cardless General Conversation.
-        let acp = world.acp("local-server").unwrap();
+        // [B-SETUP] attach scripted ACP turn on simulated remote server
+        let acp = world.acp(REMOTE_HOST).unwrap();
         acp.enqueue_turn(SimAcpScriptedTurn {
             updates: vec![json!({
                 "sessionUpdate": "agent_message_chunk",
@@ -196,42 +213,57 @@ pub fn run(seed: u64) -> Result<u64> {
             })],
             ..SimAcpScriptedTurn::default()
         });
-        let chat_send = world.client_call(
+        let chat_send = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": conv_thread,
                 "client_request_key": format!("cardless-chat-{seed}"),
                 "text": "Check system status without any board",
             }),
-            None,
         )?;
         let aid = chat_send["assistant_message_id"]
             .as_str()
             .context("assistant_message_id missing")?
             .to_owned();
+        let raw_aid = unqualified_entity_id(&aid).to_owned();
         world.wait_until(10_000, |w| {
-            let srv = w.server("local-server").unwrap();
+            // [B-ORACLE] wait for server DB turn completion before fetching via client RPC
+            let srv = w.server(REMOTE_HOST).unwrap();
             let list = srv.call(
                 "chat.messages.list",
-                json!({ "thread_id": conv_thread, "limit": 50 }),
+                json!({ "thread_id": raw_conv_thread, "limit": 50 }),
             )?;
             let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
             Ok(msgs
                 .iter()
-                .any(|m| m.id == aid && m.status == ChatMessageStatus::Completed))
+                .any(|m| m.id == raw_aid && m.status == ChatMessageStatus::Completed))
         })?;
+        // Verify client observes completed reply over Noise_XX + zstd + yamux network transit.
+        let net_list = remote_call(
+            world,
+            "chat.messages.list",
+            json!({ "thread_id": conv_thread, "limit": 50 }),
+        )?;
+        let net_msgs: Vec<ChatMessage> = serde_json::from_value(net_list["messages"].clone())?;
+        ensure!(
+            net_msgs.iter().any(|m| {
+                unqualified_entity_id(&m.id) == raw_aid && m.status == ChatMessageStatus::Completed
+            }),
+            "client must observe completed cardless assistant message over network"
+        );
         world.hit("bot_decoupling.cardless_chat_and_memory");
 
         // 3. Apply the cardless global workflow (`__global`) with `bot.post` + `bot.ask`
         //    (omitting `bot:` so all posts/asks route to `MAIN_THREAD_ID` without custom bots).
-        let sources = world.server_call(
-            "local-server",
+        let sources = remote_call(
+            world,
             "workflow.sources",
             json!({ "project_id": "__global" }),
         )?;
         let rev = sources["revision"].clone();
-        world.server_call(
-            "local-server",
+        remote_call(
+            world,
             "workflow.apply",
             json!({
                 "project_id": "__global",
@@ -245,8 +277,8 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // Trigger all 3 cardless global workflow rules via `schedule.trigger`.
         for rule_id in ["ask_default_rule", "ask_ontimeout_rule", "ask_expire_rule"] {
-            world.server_call(
-                "local-server",
+            remote_call(
+                world,
                 "schedule.trigger",
                 json!({
                     "project_id": "__global",
@@ -258,7 +290,17 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // Wait until all 3 cardless workflows enter `waiting_bot_ask` and create open `bot_ask` actions.
         world.wait_until(10_000, |w| {
-            let snap = w.server("local-server").unwrap().snapshot()?;
+            // [B-ORACLE] server DB convergence for 3 open bot_ask actions
+            let snap = w.server(REMOTE_HOST).unwrap().snapshot()?;
+            let open_asks = snap
+                .pending_actions
+                .iter()
+                .filter(|a| a.kind == "bot_ask" && a.status.is_open())
+                .count();
+            Ok(open_asks == 3)
+        })?;
+        world.wait_until(10_000, |w| {
+            let snap = w.client_merged_snapshot()?;
             let open_asks = snap
                 .pending_actions
                 .iter()
@@ -268,8 +310,8 @@ pub fn run(seed: u64) -> Result<u64> {
         })?;
 
         // Verify `MAIN_THREAD_ID` received `bot.post` ("Starting cardless triage") before pausing at `bot.ask`.
-        let default_msgs = world.server_call(
-            "local-server",
+        let default_msgs = remote_call(
+            world,
             "chat.messages.list",
             json!({ "thread_id": MAIN_THREAD_ID, "limit": 50 }),
         )?;
@@ -280,14 +322,18 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("bot_decoupling.cardless_bot_post_and_ask_entered");
         oracle.check_step_invariants(world)?;
 
-        // 4. Advance virtual clock past the 5s `timeout_seconds` across an abrupt server crash & bounce!
-        world.crash_server("local-server")?;
+        // 4. Advance virtual clock past the 5s `timeout_seconds` across an abrupt remote server crash & bounce!
+        world.crash_server(REMOTE_HOST)?;
         world.advance(Duration::from_secs(7))?;
-        world.bounce_server("local-server")?;
+        world.bounce_server(REMOTE_HOST)?;
+        world.client_clear_retry_backoff(REMOTE_HOST)?;
+        world.client_reconnect(Some(REMOTE_HOST))?;
+        wait_remote_connected(world)?;
 
         // On restart, the timer pump MUST immediately process all 3 overdue `waiting_bot_ask` runs.
         world.wait_until(10_000, |w| {
-            let snap = w.server("local-server").unwrap().snapshot()?;
+            // [B-ORACLE] server DB convergence after remote restart
+            let snap = w.server(REMOTE_HOST).unwrap().snapshot()?;
             let open_asks = snap
                 .pending_actions
                 .iter()
@@ -301,9 +347,9 @@ pub fn run(seed: u64) -> Result<u64> {
             Ok(open_asks == 0 && active_runs == 0)
         })?;
 
-        // Verify all 3 timeout outcomes routed to `MAIN_THREAD_ID`!
-        let after_main = world.server_call(
-            "local-server",
+        // Verify all 3 timeout outcomes routed to `MAIN_THREAD_ID` over real network RPC!
+        let after_main = remote_call(
+            world,
             "chat.messages.list",
             json!({ "thread_id": MAIN_THREAD_ID, "limit": 100 }),
         )?;
@@ -321,8 +367,7 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("bot_decoupling.bot_ask_on_timeout_branch");
 
         let all_actions: Vec<PendingAction> = serde_json::from_value(
-            world.server_call("local-server", "action.list", json!({ "limit": 100 }))?["actions"]
-                .clone(),
+            remote_call(world, "action.list", json!({ "limit": 100 }))?["actions"].clone(),
         )?;
         ensure!(
             all_actions
@@ -331,7 +376,8 @@ pub fn run(seed: u64) -> Result<u64> {
                     && a.status == PendingActionStatus::Expired),
             "expected bare bot.ask action to transition to Expired"
         );
-        let final_snap = world.server("local-server").unwrap().snapshot()?;
+        // [B-ORACLE] authoritative server snapshot check + client merged snapshot check
+        let final_snap = world.server(REMOTE_HOST).unwrap().snapshot()?;
         ensure!(
             final_snap
                 .scheduled_runs
@@ -348,6 +394,11 @@ pub fn run(seed: u64) -> Result<u64> {
             "bot_kanban_decoupling must finish with zero projects and zero cards (projects={}, cards={})",
             final_snap.projects.len(),
             final_snap.cards.len()
+        );
+        let final_client_snap = world.client_merged_snapshot()?;
+        ensure!(
+            final_client_snap.projects.is_empty() && final_client_snap.cards.is_empty(),
+            "client merged snapshot must finish with zero projects and zero cards"
         );
         world.hit("bot_decoupling.zero_projects_and_cards");
 

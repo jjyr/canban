@@ -15,25 +15,158 @@
 //! 8. `project.export` -> `project.import` bundle round-trip preserving project-scoped `bots`,
 //!    `bot_memories`, `chat_threads`, and `chat_messages`.
 use anyhow::{Context, Result, ensure};
-use canban_app_server::PushEvent;
 use canban_bots::{
     ChatContentPart, ChatMessage, ChatMessageStatus, EmbedField, MAIN_BOT_ID, MAIN_THREAD_ID,
     PendingAction, ResourceRef, RichEmbed, resource_thread_id,
 };
+use canban_client::ClientEvent;
 use canban_mcp::{
     JSONRPC_VERSION, JsonRpcId, JsonRpcRequest, McpActorKind, McpSourceTrust, McpTokenClaims,
 };
-use canban_types::GLOBAL_PROJECT_ID;
+use canban_types::{GLOBAL_PROJECT_ID, unqualified_entity_id};
 use serde_json::{Value, json};
-use tokio::sync::broadcast::error::TryRecvError;
+use std::collections::BTreeSet;
 
 use crate::{
     acp_fake::{SimAcpPermissionSpec, SimAcpScriptedTurn},
     exec::{SimGitRepo, SimShellOutcome},
     oracle::InvariantOracle,
     scenarios::finalize_digest,
-    world::{SimWorldConfig, run_with_world},
+    world::{SimWorld, SimWorldConfig, run_with_world},
 };
+
+const PRIMARY_HOST: &str = "remote-a";
+const IMPORT_HOST: &str = "remote-b";
+
+fn remote_call_on_host(
+    world: &mut SimWorld,
+    host_id: &str,
+    method: &str,
+    mut params: Value,
+) -> Result<Value> {
+    if let Some(obj) = params.as_object_mut() {
+        obj.entry("host_id".to_owned())
+            .or_insert_with(|| Value::String(host_id.to_owned()));
+    }
+    world.client_call(method, params, None)
+}
+
+fn remote_call(world: &mut SimWorld, method: &str, params: Value) -> Result<Value> {
+    remote_call_on_host(world, PRIMARY_HOST, method, params)
+}
+
+fn wait_hosts_connected(world: &mut SimWorld) -> Result<()> {
+    world.wait_until(15_000, |w| {
+        let primary = w.client_host_summaries();
+        let secondary = w.client_host_summaries_on("ui-client-2");
+        let p_ok = primary
+            .iter()
+            .any(|s| s.id == PRIMARY_HOST && s.is_connected())
+            && primary
+                .iter()
+                .any(|s| s.id == IMPORT_HOST && s.is_connected());
+        let s_ok = secondary
+            .iter()
+            .any(|s| s.id == PRIMARY_HOST && s.is_connected());
+        Ok(p_ok && s_ok)
+    })
+}
+
+/// Verifies that streamed messages fetched over `MultiHostClient` (turmoil TCP + Noise_XX +
+/// zstd + yamux) match the authoritative Server DB completely: same count, strictly increasing
+/// unique sequence numbers, identical status, and identical ordered parts/chunks.
+fn assert_thread_network_matches_server_db(
+    world: &mut SimWorld,
+    host_id: &str,
+    thread_id: &str,
+) -> Result<Vec<ChatMessage>> {
+    let raw_tid = unqualified_entity_id(thread_id).to_owned();
+    let net_val = remote_call_on_host(
+        world,
+        host_id,
+        "chat.messages.list",
+        json!({ "thread_id": thread_id, "limit": 100 }),
+    )?;
+    let net_msgs: Vec<ChatMessage> = serde_json::from_value(net_val["messages"].clone())?;
+
+    // [B-ORACLE] fetch authoritative server DB messages for completeness comparison
+    let db_val = world.server(host_id).unwrap().call(
+        "chat.messages.list",
+        json!({ "thread_id": raw_tid, "limit": 100 }),
+    )?;
+    let db_msgs: Vec<ChatMessage> = serde_json::from_value(db_val["messages"].clone())?;
+
+    ensure!(
+        net_msgs.len() == db_msgs.len(),
+        "network message count ({}) != server DB count ({}) for thread {raw_tid}",
+        net_msgs.len(),
+        db_msgs.len()
+    );
+
+    let mut seen_seqs = BTreeSet::new();
+    let mut prev_seq: Option<u64> = None;
+    for (net, db) in net_msgs.iter().zip(db_msgs.iter()) {
+        ensure!(
+            seen_seqs.insert(net.sequence),
+            "duplicate message sequence {} over network for thread {raw_tid}",
+            net.sequence
+        );
+        if let Some(prev) = prev_seq {
+            ensure!(
+                net.sequence > prev,
+                "non-monotonic message sequence ({} after {}) over network for thread {raw_tid}",
+                net.sequence,
+                prev
+            );
+        }
+        prev_seq = Some(net.sequence);
+        ensure!(
+            unqualified_entity_id(&net.id) == db.id
+                && net.sequence == db.sequence
+                && net.status == db.status
+                && net.parts.len() == db.parts.len(),
+            "message mismatch over network vs DB for thread {raw_tid}: net={net:?} db={db:?}"
+        );
+        for (np, dp) in net.parts.iter().zip(db.parts.iter()) {
+            match (np, dp) {
+                (ChatContentPart::Text { text: nt }, ChatContentPart::Text { text: dt }) => {
+                    ensure!(
+                        nt == dt,
+                        "streamed text mismatch over network vs DB in msg {}: net={nt:?} db={dt:?}",
+                        db.id
+                    );
+                }
+                (ChatContentPart::RichEmbed(ne), ChatContentPart::RichEmbed(de)) => {
+                    ensure!(
+                        ne.kind == de.kind
+                            && ne.title == de.title
+                            && ne.subtitle == de.subtitle
+                            && ne.status == de.status
+                            && ne.fields == de.fields
+                            && ne
+                                .resource_ref
+                                .as_ref()
+                                .map(|r| (r.kind.as_str(), unqualified_entity_id(&r.id)))
+                                == de
+                                    .resource_ref
+                                    .as_ref()
+                                    .map(|r| (r.kind.as_str(), r.id.as_str())),
+                        "RichEmbed mismatch over network vs DB in msg {}: net={ne:?} db={de:?}",
+                        db.id
+                    );
+                }
+                _ => {
+                    ensure!(
+                        serde_json::to_value(np)? == serde_json::to_value(dp)?,
+                        "message part mismatch over network vs DB in msg {}: net={np:?} db={dp:?}",
+                        db.id
+                    );
+                }
+            }
+        }
+    }
+    Ok(net_msgs)
+}
 
 const DELIVERY_GATE_WORKFLOW_YAML: &str = r#"schema: 14
 id: chat-delivery-flow
@@ -97,32 +230,34 @@ pub fn run(seed: u64) -> Result<u64> {
     cfg.extra_clients = vec!["ui-client-2".into()];
     run_with_world(cfg, |world| {
         let mut oracle = InvariantOracle::default();
+        wait_hosts_connected(world)?;
 
-        // 1. Create a Project backed by a deterministic scripted git repo.
+        // 1. Create a Project backed by a deterministic scripted git repo on remote-a.
         let dir = world.project_dir("delivery-proj")?;
-        world.servers["local-server"]
+        // [B-SETUP] register scripted git repo and shell outcome on remote-a
+        world.servers[PRIMARY_HOST]
             .exec
             .register_git_repo(&dir, SimGitRepo::default());
-        world.servers["local-server"]
+        world.servers[PRIMARY_HOST]
             .exec
             .set_shell_default("echo ok", SimShellOutcome::ok("ok\n"));
-        let proj = world.client_call(
+        let proj = remote_call(
+            world,
             "project.create",
             json!({
-                "host_id": "local",
                 "name": "Delivery Project",
                 "directory": dir,
             }),
-            None,
         )?;
         let pid = proj["id"]
             .as_str()
             .context("project id missing")?
             .to_owned();
+        let raw_pid = unqualified_entity_id(&pid).to_owned();
 
         // Confirm project.create does not auto-provision a Project Bot, and bot.create is retired.
-        let initial_bots_val = world.server_call(
-            "local-server",
+        let initial_bots_val = remote_call(
+            world,
             "bot.list",
             json!({ "scope": "project", "scope_id": pid }),
         )?;
@@ -132,24 +267,23 @@ pub fn run(seed: u64) -> Result<u64> {
                 .is_some_and(|arr| arr.is_empty()),
             "project.create must not auto-provision a project bot, got: {initial_bots_val}"
         );
-        let rejected_proj_bot = world
-            .server_call(
-                "local-server",
-                "bot.create",
-                json!({
-                    "name": "Retired Project Bot",
-                    "scope": "project",
-                    "scope_id": pid,
-                }),
-            )
-            .expect_err("bot.create must reject retired project bots");
+        let rejected_proj_bot = remote_call(
+            world,
+            "bot.create",
+            json!({
+                "name": "Retired Project Bot",
+                "scope": "project",
+                "scope_id": pid,
+            }),
+        )
+        .expect_err("bot.create must reject retired project bots");
         ensure!(
             rejected_proj_bot.to_string().contains("retired"),
             "unexpected error rejecting project bot.create: {rejected_proj_bot:#}"
         );
         // Unified custom Bot creation succeeds (`builtin: false`), while `main` cannot be deleted/disabled.
-        let created_custom = world.server_call(
-            "local-server",
+        let created_custom = remote_call(
+            world,
             "bot.create",
             json!({
                 "name": "Delivery Helper Bot",
@@ -165,29 +299,18 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("custom bot id")?
             .to_owned();
-        let _ = world
-            .server_call(
-                "local-server",
-                "bot.delete",
-                json!({ "bot_id": MAIN_BOT_ID }),
-            )
+        let _ = remote_call(world, "bot.delete", json!({ "bot_id": MAIN_BOT_ID }))
             .expect_err("bot.delete on built-in main must be rejected");
-        let _ = world
-            .server_call(
-                "local-server",
-                "bot.update",
-                json!({ "bot_id": MAIN_BOT_ID, "enabled": false }),
-            )
-            .expect_err("disabling built-in main must be rejected");
-        world.server_call(
-            "local-server",
-            "bot.delete",
-            json!({ "bot_id": custom_bot_id }),
-        )?;
+        let _ = remote_call(
+            world,
+            "bot.update",
+            json!({ "bot_id": MAIN_BOT_ID, "enabled": false }),
+        )
+        .expect_err("disabling built-in main must be rejected");
+        remote_call(world, "bot.delete", json!({ "bot_id": custom_bot_id }))?;
         // Verify zero legacy engineering role bots (`developer`, `reviewer`, `planner`, `merger`)
         // are auto-seeded on fresh startup.
-        let specialist_bots =
-            world.server_call("local-server", "bot.list", json!({ "scope": "specialist" }))?;
+        let specialist_bots = remote_call(world, "bot.list", json!({ "scope": "specialist" }))?;
         let specialist_ids: Vec<&str> = specialist_bots["bots"]
             .as_array()
             .context("specialist bots array missing")?
@@ -205,8 +328,8 @@ pub fn run(seed: u64) -> Result<u64> {
         //     - Update `title`, `acp_agent`, `acp_model`, and `archived` via `chat.thread.update`.
         //     - Assert `MAIN_THREAD_ID` archive and delete are rejected.
         //     - Delete the temporary General conversation cleanly.
-        let general_conv = world.server_call(
-            "local-server",
+        let general_conv = remote_call(
+            world,
             "chat.thread.create",
             json!({ "scope_id": GLOBAL_PROJECT_ID }),
         )?;
@@ -214,14 +337,15 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("general conversation thread id missing")?
             .to_owned();
+        let raw_general_thread_id = unqualified_entity_id(&general_thread_id).to_owned();
         ensure!(
             general_conv["thread"]["scope_id"].as_str() == Some(GLOBAL_PROJECT_ID)
                 && general_conv["thread"]["title"].as_str() == Some("New conversation"),
             "expected General conversation with default title, got: {general_conv}"
         );
         let long_first_msg = "Investigate deterministic simulation auto-titling truncation boundary beyond sixty characters";
-        world.server_call(
-            "local-server",
+        remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": general_thread_id,
@@ -230,13 +354,14 @@ pub fn run(seed: u64) -> Result<u64> {
                 "trigger_turn": false,
             }),
         )?;
+        // [B-ORACLE] authoritative server snapshot check
         let auto_titled_thread = world
-            .server("local-server")
+            .server(PRIMARY_HOST)
             .unwrap()
             .snapshot()?
             .chat_threads
             .into_iter()
-            .find(|t| t.id == general_thread_id)
+            .find(|t| t.id == raw_general_thread_id)
             .context("general conversation missing from snapshot after first message")?;
         ensure!(
             auto_titled_thread.title != "New conversation"
@@ -247,8 +372,8 @@ pub fn run(seed: u64) -> Result<u64> {
             auto_titled_thread.title
         );
 
-        let updated_general = world.server_call(
-            "local-server",
+        let updated_general = remote_call(
+            world,
             "chat.thread.update",
             json!({
                 "thread_id": general_thread_id,
@@ -266,34 +391,32 @@ pub fn run(seed: u64) -> Result<u64> {
             "chat.thread.update did not apply all fields: {updated_general}"
         );
         // Archiving `MAIN_THREAD_ID` must be rejected.
-        let main_archive_err = world
-            .server_call(
-                "local-server",
-                "chat.thread.update",
-                json!({ "thread_id": MAIN_THREAD_ID, "archived": true }),
-            )
-            .expect_err("archiving MAIN_THREAD_ID must be rejected");
+        let main_archive_err = remote_call(
+            world,
+            "chat.thread.update",
+            json!({ "thread_id": MAIN_THREAD_ID, "archived": true }),
+        )
+        .expect_err("archiving MAIN_THREAD_ID must be rejected");
         ensure!(
             main_archive_err.to_string().contains("archive")
                 || main_archive_err.to_string().contains("main"),
             "unexpected error archiving MAIN_THREAD_ID: {main_archive_err:#}"
         );
         // Deleting `MAIN_THREAD_ID` must be rejected.
-        let main_delete_err = world
-            .server_call(
-                "local-server",
-                "chat.thread.delete",
-                json!({ "thread_id": MAIN_THREAD_ID }),
-            )
-            .expect_err("deleting MAIN_THREAD_ID must be rejected");
+        let main_delete_err = remote_call(
+            world,
+            "chat.thread.delete",
+            json!({ "thread_id": MAIN_THREAD_ID }),
+        )
+        .expect_err("deleting MAIN_THREAD_ID must be rejected");
         ensure!(
             main_delete_err.to_string().contains("delete")
                 || main_delete_err.to_string().contains("main"),
             "unexpected error deleting MAIN_THREAD_ID: {main_delete_err:#}"
         );
         // Deleting the temporary General conversation must succeed cleanly.
-        let del_general = world.server_call(
-            "local-server",
+        let del_general = remote_call(
+            world,
             "chat.thread.delete",
             json!({ "thread_id": general_thread_id }),
         )?;
@@ -301,20 +424,21 @@ pub fn run(seed: u64) -> Result<u64> {
             del_general["deleted"].as_bool() == Some(true),
             "expected general conversation delete to succeed, got: {del_general}"
         );
+        // [B-ORACLE] verify deleted thread removed from server DB
         ensure!(
             !world
-                .server("local-server")
+                .server(PRIMARY_HOST)
                 .unwrap()
                 .snapshot()?
                 .chat_threads
                 .iter()
-                .any(|t| t.id == general_thread_id),
+                .any(|t| t.id == raw_general_thread_id),
             "deleted general conversation still present in snapshot"
         );
 
         // Create a Project Conversation under `pid` for direct Card dispatch & delivery checks.
-        let proj_conv = world.server_call(
-            "local-server",
+        let proj_conv = remote_call(
+            world,
             "chat.thread.create",
             json!({
                 "project_id": pid,
@@ -327,19 +451,20 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("project conversation thread id missing")?
             .to_owned();
-        let proj_conv_id = proj_thread_id
+        let raw_proj_thread_id = unqualified_entity_id(&proj_thread_id).to_owned();
+        let raw_proj_conv_id = raw_proj_thread_id
             .strip_prefix("thread:")
-            .unwrap_or(&proj_thread_id)
+            .unwrap_or(&raw_proj_thread_id)
             .to_owned();
         let mem_note = format!("Delivery Bot Memory seed={seed}");
-        world.server_call(
-            "local-server",
+        remote_call(
+            world,
             "bot.memory.update",
             json!({ "bot_id": proj_bot_id, "content": mem_note }),
         )?;
         // Allow `MAIN_BOT_ID` (`Bot`) to dispatch cards and post embeds directly, using `agy`.
-        world.server_call(
-            "local-server",
+        remote_call(
+            world,
             "bot.update",
             json!({
                 "bot_id": proj_bot_id,
@@ -356,14 +481,10 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // Apply the review-gate + delivery workflow and the `uses: agent` (`with: { bot: developer }`)
         // workflow to the project.
-        let wf_sources = world.server_call(
-            "local-server",
-            "workflow.sources",
-            json!({ "project_id": pid }),
-        )?;
+        let wf_sources = remote_call(world, "workflow.sources", json!({ "project_id": pid }))?;
         let wf_rev = wf_sources["revision"].clone();
-        world.server_call(
-            "local-server",
+        remote_call(
+            world,
             "workflow.apply",
             json!({
                 "project_id": pid,
@@ -383,11 +504,13 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // 2. Direct `canban_dispatch_card` + Live `RichEmbed(kind: "card")` Push:
         //    Start an active streaming ACP turn on `proj_thread_id` (paused on a permission prompt),
-        //    subscribe to `PushEvent::ChatDelta`, and invoke `canban_dispatch_card` with:
+        //    observe real `ClientEvent::ChatDelta` frames delivered via `MultiHostClient` over
+        //    `turmoil` Noise_XX + yamux, and invoke `canban_dispatch_card` with:
         //    (a) explicit `project_id`,
         //    (b) inherited conversation `scope_id`, and
         //    (c) `GLOBAL_PROJECT_ID` (`"__global__"`) from `MAIN_BOT_ID`.
-        let acp = world.acp("local-server").unwrap();
+        // [B-SETUP] enqueue scripted ACP turn on remote-a
+        let acp = world.acp(PRIMARY_HOST).unwrap();
         acp.enqueue_turn(SimAcpScriptedTurn {
             updates: vec![json!({
                 "sessionUpdate": "agent_message_chunk",
@@ -396,8 +519,8 @@ pub fn run(seed: u64) -> Result<u64> {
             permission_request: Some(SimAcpPermissionSpec::default()),
             ..SimAcpScriptedTurn::default()
         });
-        let active_send = world.server_call(
-            "local-server",
+        let active_send = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": proj_thread_id,
@@ -409,11 +532,13 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("active assistant_message_id missing")?
             .to_owned();
+        let raw_active_aid = unqualified_entity_id(&active_aid).to_owned();
         let mut active_perm_id = String::new();
         world.wait_until(10_000, |w| {
-            let snap = w.server("local-server").unwrap().snapshot()?;
+            // [B-ORACLE] poll remote-a DB for open permission action
+            let snap = w.server(PRIMARY_HOST).unwrap().snapshot()?;
             if let Some(act) = snap.pending_actions.iter().find(|a| {
-                a.kind == "permission" && a.status.is_open() && a.thread_id == proj_thread_id
+                a.kind == "permission" && a.status.is_open() && a.thread_id == raw_proj_thread_id
             }) {
                 active_perm_id = act.id.clone();
                 return Ok(true);
@@ -421,19 +546,23 @@ pub fn run(seed: u64) -> Result<u64> {
             Ok(false)
         })?;
 
-        let srv = world.server("local-server").unwrap();
-        let mut push_rx = srv.subscribe_push();
+        // Drain prior client events before invoking bot-side MCP tool calls so we count only
+        // live `ClientEvent::ChatDelta` push frames delivered over turmoil Noise_XX + yamux.
+        let _ = world.drain_client_events();
+
+        // [B-SETUP] bot-side in-process MCP tool calls on remote-a
+        let srv = world.server(PRIMARY_HOST).unwrap();
         let now_ms = srv.now_ms() as i64;
         let conv_token = srv.mcp_registry().issue_token(
             "sess-proj-conv",
             McpTokenClaims {
                 actor_kind: McpActorKind::Bot,
                 bot_id: Some(proj_bot_id.clone()),
-                scope_id: Some(pid.clone()),
+                scope_id: Some(raw_pid.clone()),
                 resource_ref: Some(canban_mcp::McpResourceRef {
                     kind: "conversation".to_owned(),
-                    id: proj_conv_id.clone(),
-                    scope_id: Some(pid.clone()),
+                    id: raw_proj_conv_id.clone(),
+                    scope_id: Some(raw_pid.clone()),
                 }),
                 source_trust: McpSourceTrust::TrustedOwner,
                 enabled_toolsets: vec!["core".into(), "kanban".into(), "workflow".into()],
@@ -449,7 +578,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 scope_id: None,
                 resource_ref: Some(canban_mcp::McpResourceRef {
                     kind: "conversation".to_owned(),
-                    id: proj_conv_id.clone(),
+                    id: raw_proj_conv_id.clone(),
                     scope_id: None,
                 }),
                 source_trust: McpSourceTrust::TrustedOwner,
@@ -470,7 +599,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     params: json!({
                         "name": "canban_dispatch_card",
                         "arguments": {
-                            "project_id": pid,
+                            "project_id": raw_pid,
                             "title": "Implement Chat-First Delivery",
                             "body": "Dispatched directly with explicit project_id.",
                         }
@@ -493,12 +622,13 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("explicit dispatched card id missing")?
             .to_owned();
+        // [B-ORACLE] verify card created in server DB
         ensure!(
             srv.snapshot()?
                 .cards
                 .iter()
-                .any(|c| c.id == card_id && c.project_id == pid),
-            "explicit dispatched card '{card_id}' not found in project '{pid}' (receipt={disp_explicit_json})"
+                .any(|c| c.id == card_id && c.project_id == raw_pid),
+            "explicit dispatched card '{card_id}' not found in project '{raw_pid}' (receipt={disp_explicit_json})"
         );
 
         // (b) Inherited conversation `scope_id` (project_id omitted in tool arguments)
@@ -530,12 +660,13 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("inherited dispatched card id missing")?
             .to_owned();
+        // [B-ORACLE] verify inherited card created in server DB
         ensure!(
             srv.snapshot()?
                 .cards
                 .iter()
-                .any(|c| c.id == inherited_card_id && c.project_id == pid),
-            "inherited scope dispatch_card '{inherited_card_id}' must inherit pid={pid} (receipt={disp_inherited_json})"
+                .any(|c| c.id == inherited_card_id && c.project_id == raw_pid),
+            "inherited scope dispatch_card '{inherited_card_id}' must inherit pid={raw_pid} (receipt={disp_inherited_json})"
         );
 
         // (c) `GLOBAL_PROJECT_ID` (`"__global__"`) explicit override inside the active turn
@@ -571,6 +702,7 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("global dispatched card id missing")?
             .to_owned();
+        // [B-ORACLE] verify global card created in server DB
         ensure!(
             srv.snapshot()?
                 .cards
@@ -619,6 +751,7 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("default-global dispatched card id missing")?
             .to_owned();
+        // [B-ORACLE] verify default-global card created in server DB
         ensure!(
             srv.snapshot()?
                 .cards
@@ -627,26 +760,34 @@ pub fn run(seed: u64) -> Result<u64> {
             "omitted project_id from MAIN_BOT_ID must default to __global__ (receipt={disp_default_global_json})"
         );
 
-        // Drain PushEvents and verify `PushEvent::ChatDelta` was emitted for `proj_thread_id`.
+        // Observe real `ClientEvent::ChatDelta` push frames delivered through `MultiHostClient`
+        // over `turmoil` Noise_XX + zstd + yamux (zero in-process push broadcast tapping).
         let mut saw_card_embed_deltas = 0usize;
-        loop {
-            match push_rx.try_recv() {
-                Ok(PushEvent::ChatDelta { thread_id, .. }) if thread_id == proj_thread_id => {
+        let mut delta_seqs = BTreeSet::new();
+        world.wait_until(10_000, |w| {
+            for ev in w.drain_client_events() {
+                if let ClientEvent::ChatDelta {
+                    host_id,
+                    seq,
+                    thread_id,
+                    ..
+                } = ev
+                    && host_id == PRIMARY_HOST
+                    && unqualified_entity_id(&thread_id) == raw_proj_thread_id
+                {
+                    ensure!(
+                        delta_seqs.insert(seq),
+                        "duplicate ChatDelta push seq {seq} delivered over MultiHostClient"
+                    );
                     saw_card_embed_deltas += 1;
                 }
-                Ok(_) => {}
-                Err(TryRecvError::Empty) | Err(TryRecvError::Closed) => break,
-                Err(TryRecvError::Lagged(_)) => continue,
             }
-        }
-        ensure!(
-            saw_card_embed_deltas >= 3,
-            "expected >= 3 PushEvent::ChatDelta emissions for 3 dispatched card embeds, got {saw_card_embed_deltas}"
-        );
+            Ok(saw_card_embed_deltas >= 3)
+        })?;
 
-        // Complete the active conversation turn cleanly.
-        world.server_call(
-            "local-server",
+        // Complete the active conversation turn cleanly over network RPC.
+        remote_call(
+            world,
             "action.resolve",
             json!({
                 "action_id": active_perm_id,
@@ -655,29 +796,24 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
         )?;
         world.wait_until(10_000, |w| {
-            let list = w.server("local-server").unwrap().call(
+            // [B-ORACLE] poll server DB for assistant message completion
+            let list = w.server(PRIMARY_HOST).unwrap().call(
                 "chat.messages.list",
-                json!({ "thread_id": proj_thread_id, "limit": 50 }),
+                json!({ "thread_id": raw_proj_thread_id, "limit": 50 }),
             )?;
             let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
             Ok(msgs
                 .iter()
-                .any(|m| m.id == active_aid && m.status == ChatMessageStatus::Completed))
+                .any(|m| m.id == raw_active_aid && m.status == ChatMessageStatus::Completed))
         })?;
 
-        // Verify all 3 `RichEmbed(kind: "card")` parts were attached to `active_aid` with valid
-        // `card_id`s and `"General"` for the `__global__` card.
-        let msgs_after_dispatch: Vec<ChatMessage> = serde_json::from_value(
-            world.server_call(
-                "local-server",
-                "chat.messages.list",
-                json!({ "thread_id": proj_thread_id, "limit": 50 }),
-            )?["messages"]
-                .clone(),
-        )?;
+        // Verify streamed assistant message + all 3 `RichEmbed(kind: "card")` parts fetched over
+        // network match Server DB completely (no missing parts/chunks, no duplicate sequences).
+        let msgs_after_dispatch =
+            assert_thread_network_matches_server_db(world, PRIMARY_HOST, &proj_thread_id)?;
         let active_msg = msgs_after_dispatch
             .iter()
-            .find(|m| m.id == active_aid)
+            .find(|m| unqualified_entity_id(&m.id) == raw_active_aid)
             .context("active assistant message missing after dispatch")?;
         let card_embeds: Vec<&RichEmbed> = active_msg
             .parts
@@ -690,10 +826,14 @@ pub fn run(seed: u64) -> Result<u64> {
         for expected_cid in [&card_id, &inherited_card_id, &global_card_id] {
             ensure!(
                 card_embeds.iter().any(|e| {
-                    e.payload.get("card_id").and_then(Value::as_str) == Some(expected_cid.as_str())
-                        && e.resource_ref
-                            .as_ref()
-                            .is_some_and(|r| r.kind == "card" && r.id == *expected_cid)
+                    e.payload
+                        .get("card_id")
+                        .and_then(Value::as_str)
+                        .map(unqualified_entity_id)
+                        == Some(expected_cid.as_str())
+                        && e.resource_ref.as_ref().is_some_and(|r| {
+                            r.kind == "card" && unqualified_entity_id(&r.id) == expected_cid
+                        })
                 }),
                 "missing live RichEmbed(kind='card') for dispatched card {expected_cid} in {card_embeds:?}"
             );
@@ -701,7 +841,11 @@ pub fn run(seed: u64) -> Result<u64> {
         let global_embed = card_embeds
             .iter()
             .find(|e| {
-                e.payload.get("card_id").and_then(Value::as_str) == Some(global_card_id.as_str())
+                e.payload
+                    .get("card_id")
+                    .and_then(Value::as_str)
+                    .map(unqualified_entity_id)
+                    == Some(global_card_id.as_str())
             })
             .context("global card RichEmbed missing")?;
         ensure!(
@@ -719,13 +863,12 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("chat_delivery.direct_dispatch_card_and_live_embed");
 
         // Deleting a card thread (`thread:card:<card_id>`) must be rejected.
-        let card_thread_del_err = world
-            .server_call(
-                "local-server",
-                "chat.thread.delete",
-                json!({ "thread_id": resource_thread_id("card", &card_id) }),
-            )
-            .expect_err("deleting thread:card:* must be rejected");
+        let card_thread_del_err = remote_call(
+            world,
+            "chat.thread.delete",
+            json!({ "thread_id": resource_thread_id("card", &card_id) }),
+        )
+        .expect_err("deleting thread:card:* must be rejected");
         ensure!(
             card_thread_del_err.to_string().contains("conversation")
                 || card_thread_del_err.to_string().contains("delete"),
@@ -741,14 +884,21 @@ pub fn run(seed: u64) -> Result<u64> {
             title: "Implement Chat-First Delivery".into(),
             subtitle: Some("Dispatched to Kanban".into()),
             status: Some("in_progress".into()),
-            resource_ref: Some(ResourceRef::new("card", card_id.clone(), Some(pid.clone()))),
+            resource_ref: Some(ResourceRef::new(
+                "card",
+                card_id.clone(),
+                Some(raw_pid.clone()),
+            )),
             fields: vec![EmbedField {
                 label: "Stage".into(),
                 value: "Develop".into(),
             }],
             payload: json!({ "card_id": card_id }),
         };
-        let embed_resp = srv
+        // [B-SETUP] bot-side in-process MCP tool call on remote-a
+        let embed_resp = world
+            .server(PRIMARY_HOST)
+            .unwrap()
             .mcp_call_in_process(
                 &bot_token,
                 JsonRpcRequest {
@@ -758,7 +908,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     params: json!({
                         "name": "canban_post_message",
                         "arguments": {
-                            "thread_id": proj_thread_id,
+                            "thread_id": raw_proj_thread_id,
                             "text": "Card is live.",
                             "embed": embed,
                         }
@@ -771,8 +921,8 @@ pub fn run(seed: u64) -> Result<u64> {
             "embed post failed: {embed_resp:?}"
         );
         let proj_msgs: Vec<ChatMessage> = serde_json::from_value(
-            world.server_call(
-                "local-server",
+            remote_call(
+                world,
                 "chat.messages.list",
                 json!({ "thread_id": proj_thread_id, "limit": 50 }),
             )?["messages"]
@@ -789,7 +939,8 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // 5. Card sub-conversation (`res:card:<card_id>`) + inline ACP permission prompt.
         let card_thread = resource_thread_id("card", &card_id);
-        let acp = world.acp("local-server").unwrap();
+        // [B-SETUP] enqueue scripted multi-chunk ACP turn on remote-a
+        let acp = world.acp(PRIMARY_HOST).unwrap();
         acp.enqueue_turn(SimAcpScriptedTurn {
             updates: vec![
                 json!({
@@ -807,6 +958,7 @@ pub fn run(seed: u64) -> Result<u64> {
         let card_send = world.client_call(
             "chat.send",
             json!({
+                "host_id": PRIMARY_HOST,
                 "thread_id": card_thread,
                 "client_request_key": format!("card-subconv-{seed}"),
                 "text": "Implement the feature in this card sub-conversation",
@@ -817,11 +969,13 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("expected assistant_message_id in card sub-conversation")?
             .to_owned();
+        let raw_card_aid = unqualified_entity_id(&card_aid).to_owned();
 
         // Wait until the inline `permission` PendingAction appears.
         let mut perm_action_id = String::new();
         world.wait_until(10_000, |w| {
-            let snap = w.server("local-server").unwrap().snapshot()?;
+            // [B-ORACLE] poll remote-a DB for card sub-conversation permission action
+            let snap = w.server(PRIMARY_HOST).unwrap().snapshot()?;
             if let Some(act) = snap.pending_actions.iter().find(|a| {
                 a.kind == "permission" && a.status.is_open() && a.thread_id == card_thread
             }) {
@@ -834,13 +988,15 @@ pub fn run(seed: u64) -> Result<u64> {
         oracle.check_step_invariants(world)?;
 
         // 6. Concurrent `action.resolve` CAS verification:
-        //    Spawn two racing resolutions with distinct keys from two clients.
+        //    Spawn two racing resolutions with distinct keys from two distinct MultiHostClients
+        //    over real turmoil TCP + Noise_XX + yamux to remote-a.
         let key_win = format!("perm-cas-a-{seed}");
         let key_lose = format!("perm-cas-b-{seed}");
         let h_a = world.client_spawn_on(
             "ui-client",
             "action.resolve",
             json!({
+                "host_id": PRIMARY_HOST,
                 "action_id": perm_action_id,
                 "resolution_request_key": key_win,
                 "option_id": "allow_once",
@@ -848,9 +1004,10 @@ pub fn run(seed: u64) -> Result<u64> {
             None,
         )?;
         let h_b = world.client_spawn_on(
-            "ui-client",
+            "ui-client-2",
             "action.resolve",
             json!({
+                "host_id": PRIMARY_HOST,
                 "action_id": perm_action_id,
                 "resolution_request_key": key_lose,
                 "option_id": "allow_once",
@@ -891,8 +1048,8 @@ pub fn run(seed: u64) -> Result<u64> {
         };
 
         // Replay with the winning key -> IdempotentDuplicate (`idempotent: true`).
-        let replay_res = world.server_call(
-            "local-server",
+        let replay_res = remote_call(
+            world,
             "action.resolve",
             json!({
                 "action_id": perm_action_id,
@@ -909,7 +1066,8 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // Wait for the card sub-conversation ACP turn to finish cleanly after permission approval.
         world.wait_until(10_000, |w| {
-            let srv = w.server("local-server").unwrap();
+            // [B-ORACLE] poll server DB for card sub-conversation turn completion
+            let srv = w.server(PRIMARY_HOST).unwrap();
             let list = srv.call(
                 "chat.messages.list",
                 json!({ "thread_id": card_thread, "limit": 50 }),
@@ -917,12 +1075,13 @@ pub fn run(seed: u64) -> Result<u64> {
             let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
             Ok(msgs
                 .iter()
-                .any(|m| m.id == card_aid && m.status == ChatMessageStatus::Completed))
+                .any(|m| m.id == raw_card_aid && m.status == ChatMessageStatus::Completed))
         })?;
 
         // Verify (a): Project Bot's ACP agent (`agy`) and `BotMemory` were picked up
         // on the Card sub-conversation even though `bot_id` was omitted in `chat.send`.
         {
+            // [B-ORACLE] inspect ACP fake launch config on remote-a
             let acp_state = acp.state().lock().unwrap();
             let matched_launch = acp_state.launched_configs.iter().any(|cfg| {
                 cfg.backend == canban_acp::AcpBackendKind::Agy
@@ -937,28 +1096,38 @@ pub fn run(seed: u64) -> Result<u64> {
                 acp_state.launched_configs
             );
         }
-        let card_msgs_after: Vec<ChatMessage> = serde_json::from_value(
-            world.server_call(
-                "local-server",
-                "chat.messages.list",
-                json!({ "thread_id": card_thread, "limit": 50 }),
-            )?["messages"]
-                .clone(),
-        )?;
+        // Verify streamed card assistant message over network matches Server DB completely
+        // (both streamed chunks intact, no missing parts, no duplicate sequences).
+        let card_msgs_after =
+            assert_thread_network_matches_server_db(world, PRIMARY_HOST, &card_thread)?;
         let assistant_card_msg = card_msgs_after
             .iter()
-            .find(|m| m.id == card_aid)
+            .find(|m| unqualified_entity_id(&m.id) == raw_card_aid)
             .context("assistant card message missing")?;
         ensure!(
             assistant_card_msg.sender_id == "developer"
                 && assistant_card_msg.profile_id.as_deref() == Some("developer"),
             "expected assistant card message to attribute specialist profile developer, got: {assistant_card_msg:?}"
         );
+        let card_text: String = assistant_card_msg
+            .parts
+            .iter()
+            .filter_map(|p| match p {
+                ChatContentPart::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        ensure!(
+            card_text.contains("Requesting permission to run migration...")
+                && card_text.contains("Permission granted; implementation ready."),
+            "streamed card assistant message missing expected chunks over network: {card_text:?}"
+        );
         world.hit("chat_delivery.unified_role_bot_card_turn");
 
         // Verify (b): One-click `chat.promote_to_card` from a Project Bot chat message creates
         // a real Card in the thread's scoped project and appends a live `kind: "card"` RichEmbed.
-        let promote_src = world.client_call(
+        let promote_src = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": proj_thread_id,
@@ -966,26 +1135,29 @@ pub fn run(seed: u64) -> Result<u64> {
                 "text": "# Ship unified Engine + Bot UX\nPromote this chat message directly into a Kanban card.",
                 "trigger_turn": false,
             }),
-            None,
         )?;
         let promote_src_msg_id = promote_src["message"]["id"]
             .as_str()
             .context("promote source message id missing")?
             .to_owned();
-        let promoted = world.client_call(
+        let promoted = remote_call(
+            world,
             "chat.promote_to_card",
             json!({
                 "thread_id": proj_thread_id,
                 "message_id": promote_src_msg_id,
             }),
-            None,
         )?;
         let promoted_card_id = promoted["card"]["id"]
             .as_str()
             .context("promoted card id missing")?
             .to_owned();
+        let raw_promoted_card_id = unqualified_entity_id(&promoted_card_id).to_owned();
         ensure!(
-            promoted["card"]["project_id"].as_str() == Some(pid.as_str()),
+            promoted["card"]["project_id"]
+                .as_str()
+                .map(unqualified_entity_id)
+                == Some(raw_pid.as_str()),
             "promoted card must default to thread's scoped project, got: {promoted}"
         );
         ensure!(
@@ -998,23 +1170,20 @@ pub fn run(seed: u64) -> Result<u64> {
             ),
             "promoted card body mismatch: {promoted}"
         );
-        let proj_msgs_after_promote: Vec<ChatMessage> = serde_json::from_value(
-            world.server_call(
-                "local-server",
-                "chat.messages.list",
-                json!({ "thread_id": proj_thread_id, "limit": 50 }),
-            )?["messages"]
-                .clone(),
-        )?;
-        let expected_card_ref =
-            ResourceRef::new("card", promoted_card_id.clone(), Some(pid.clone()));
+        let proj_msgs_after_promote =
+            assert_thread_network_matches_server_db(world, PRIMARY_HOST, &proj_thread_id)?;
         let has_promoted_embed = proj_msgs_after_promote.iter().any(|m| {
             m.parts.iter().any(|part| {
                 matches!(
                     part,
                     ChatContentPart::RichEmbed(embed)
                         if embed.kind == "card"
-                            && embed.resource_ref.as_ref() == Some(&expected_card_ref)
+                            && embed.resource_ref.as_ref().is_some_and(|r| {
+                                r.kind == "card"
+                                    && unqualified_entity_id(&r.id) == raw_promoted_card_id
+                                    && r.scope_id.as_deref().map(unqualified_entity_id)
+                                        == Some(raw_pid.as_str())
+                            })
                 )
             })
         });
@@ -1026,8 +1195,8 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // Verify (c): Workflow YAML v14 `uses: agent` with `with: { bot: developer }` compiles
         // and runs cleanly to completion on the promoted Card.
-        let bot_run_val = world.server_call(
-            "local-server",
+        let bot_run_val = remote_call(
+            world,
             "workflow.start",
             json!({
                 "card_id": promoted_card_id,
@@ -1039,15 +1208,18 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("bot-agent-flow run_id missing")?
             .to_owned();
+        let raw_bot_run_id = unqualified_entity_id(&bot_run_id).to_owned();
         world.wait_until(15_000, |w| {
-            let snap = w.server("local-server").unwrap().snapshot()?;
+            // [B-ORACLE] poll remote-a DB for workflow completion
+            let snap = w.server(PRIMARY_HOST).unwrap().snapshot()?;
             Ok(snap
                 .workflow_runs
                 .iter()
-                .any(|r| r.id == bot_run_id && r.state == "completed"))
+                .any(|r| r.id == raw_bot_run_id && r.state == "completed"))
         })?;
         {
-            let snap = world.server("local-server").unwrap().snapshot()?;
+            // [B-ORACLE] verify zero PTY-Agent terminals on server DB + client snapshot
+            let snap = world.server(PRIMARY_HOST).unwrap().snapshot()?;
             ensure!(
                 snap.terminals.iter().all(|t| t.agent.is_none()),
                 "bot-agent-flow must execute via Bot ACP with zero PTY-Agent terminals"
@@ -1056,8 +1228,8 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("chat_delivery.workflow_agent_bot_alias");
 
         // 7. Review gate -> merge via workflow.start -> workflow.decide(approve) -> deliver!
-        let run_val = world.server_call(
-            "local-server",
+        let run_val = remote_call(
+            world,
             "workflow.start",
             json!({
                 "card_id": card_id,
@@ -1066,18 +1238,15 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
         )?;
         let run_id = run_val["id"].as_str().context("run_id missing")?.to_owned();
+        let raw_run_id = unqualified_entity_id(&run_id).to_owned();
         let visit = run_val["visit"].as_u64().unwrap_or(1);
-        let card_rev = world
-            .server("local-server")
-            .unwrap()
-            .snapshot()?
-            .cards
-            .iter()
-            .find(|c| c.id == card_id)
-            .map(|c| c.revision)
-            .context("card missing")?;
-        let decided = world.server_call(
-            "local-server",
+        let card_fetched = remote_call(world, "card.get", json!({ "card_id": card_id }))?;
+        let card_rev = card_fetched["revision"]
+            .as_i64()
+            .or_else(|| card_fetched["card"]["revision"].as_i64())
+            .context("card revision missing")?;
+        let decided = remote_call(
+            world,
             "workflow.decide",
             json!({
                 "run_id": run_id,
@@ -1091,18 +1260,21 @@ pub fn run(seed: u64) -> Result<u64> {
             "unexpected workflow.decide result: {decided}"
         );
         world.wait_until(15_000, |w| {
-            let snap = w.server("local-server").unwrap().snapshot()?;
+            // [B-ORACLE] poll remote-a DB for delivery merge completion
+            let snap = w.server(PRIMARY_HOST).unwrap().snapshot()?;
             Ok(snap
                 .workflow_runs
                 .iter()
-                .any(|r| r.id == run_id && r.state == "completed"))
+                .any(|r| r.id == raw_run_id && r.state == "completed"))
         })?;
         world.hit("chat_delivery.review_gate_merged");
 
-        // 8. `project_bundle` round-trip preserving project-scoped bots, memories, threads, messages.
+        // 8. `project_bundle` round-trip preserving project-scoped bots, memories, threads, messages
+        //    exported from `remote-a` and imported into `remote-b` over MultiHostClient.
         let export_path = world.temp_file_path("delivery-bundle.json")?;
-        let export_res = world.server_call(
-            "local-server",
+        let export_res = remote_call_on_host(
+            world,
+            PRIMARY_HOST,
             "project.export",
             json!({
                 "project_id": pid,
@@ -1121,11 +1293,13 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         let import_dir = world.project_dir("delivery-proj-imported")?;
-        world.servers["remote-a"]
+        // [B-SETUP] register scripted git repo on remote-b import target
+        world.servers[IMPORT_HOST]
             .exec
             .register_git_repo(&import_dir, SimGitRepo::default());
-        let imported = world.server_call(
-            "remote-a",
+        let imported = remote_call_on_host(
+            world,
+            IMPORT_HOST,
             "project.import",
             json!({
                 "file": export_path.to_string_lossy(),
@@ -1139,8 +1313,9 @@ pub fn run(seed: u64) -> Result<u64> {
             .or_else(|| imported["id"].as_str())
             .context("imported project id missing")?
             .to_owned();
-        let imported_bots = world.server_call(
-            "remote-a",
+        let imported_bots = remote_call_on_host(
+            world,
+            IMPORT_HOST,
             "bot.list",
             json!({ "scope": "project", "scope_id": imported_pid }),
         )?;
@@ -1150,10 +1325,11 @@ pub fn run(seed: u64) -> Result<u64> {
                 .is_some_and(|arr| arr.is_empty()),
             "project.import must not create retired project bots: {imported_bots}"
         );
-        let imported_msgs = world.server_call(
-            "remote-a",
+        let imported_msgs = remote_call_on_host(
+            world,
+            IMPORT_HOST,
             "chat.messages.list",
-            json!({ "thread_id": proj_thread_id, "limit": 50 }),
+            json!({ "thread_id": raw_proj_thread_id, "limit": 50 }),
         )?;
         ensure!(
             serde_json::to_string(&imported_msgs)?.contains("Card is live."),
@@ -1161,9 +1337,10 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         world.hit("chat_delivery.project_bundle_roundtrip");
 
-        // Ensure no lingering open permission actions remain.
+        // Ensure no lingering open permission actions remain (server DB + client snapshot).
+        // [B-ORACLE] authoritative server check
         let open_perms: Vec<PendingAction> = world
-            .server("local-server")
+            .server(PRIMARY_HOST)
             .unwrap()
             .snapshot()?
             .pending_actions

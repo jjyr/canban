@@ -31,7 +31,7 @@ use canban_runtimes::{
     parse_agy_plan_json, parse_agy_swarm_meta, parse_agy_transcript_jsonl,
     validate_safe_session_id,
 };
-use canban_types::FailpointAction;
+use canban_types::{FailpointAction, unqualified_entity_id};
 use serde_json::{Value, json};
 
 use crate::{
@@ -39,8 +39,26 @@ use crate::{
     oracle::InvariantOracle,
     scenarios::finalize_digest,
     swarm_fake::{FP_ACP_SWARM_CRASH_MID_SWARM, FP_ACP_SWARM_SIDECAR_TORN_READ},
-    world::{SimWorldConfig, run_with_world},
+    world::{SimWorld, SimWorldConfig, run_with_world},
 };
+
+const REMOTE_HOST: &str = "remote-a";
+
+fn remote_call(world: &mut SimWorld, method: &str, mut params: Value) -> Result<Value> {
+    if let Some(obj) = params.as_object_mut() {
+        obj.entry("host_id".to_owned())
+            .or_insert_with(|| Value::String(REMOTE_HOST.to_owned()));
+    }
+    world.client_call(method, params, None)
+}
+
+fn wait_remote_connected(world: &mut SimWorld) -> Result<()> {
+    world.wait_until(15_000, |w| {
+        Ok(w.client_host_summaries()
+            .iter()
+            .any(|s| s.id == REMOTE_HOST && s.is_connected()))
+    })
+}
 
 fn build_members_json(title: &str, all_terminal: bool) -> String {
     let mut members = serde_json::Map::new();
@@ -386,22 +404,25 @@ pub fn run(seed: u64) -> Result<u64> {
     verify_pure_agy_parsers_and_guards()?;
 
     let mut cfg = SimWorldConfig::desktop_default(seed, "agy_swarm");
-    cfg.remote_hosts = vec![];
+    cfg.remote_hosts = vec![REMOTE_HOST.into()];
 
     run_with_world(cfg, |world| {
         let mut oracle = InvariantOracle::default();
+        wait_remote_connected(world)?;
+
+        // [B-SETUP] attach scripted ACP transport and SimSwarmSource on remote-a
         let acp = world
-            .acp("local-server")
-            .context("local-server SimAcpTransport missing")?;
+            .acp(REMOTE_HOST)
+            .context("remote-a SimAcpTransport missing")?;
         let swarm_source = world
-            .swarm_source("local-server")
-            .context("local-server SimSwarmSource missing")?;
+            .swarm_source(REMOTE_HOST)
+            .context("remote-a SimSwarmSource missing")?;
 
         world.hit("agy_swarm.pure_parsers_and_traversal_guards_verified");
 
         // Create an explicit `agy` conversation thread so backend_kind == AcpBackendKind::Agy.
-        let conv = world.server_call(
-            "local-server",
+        let conv = remote_call(
+            world,
             "chat.thread.create",
             json!({
                 "title": "Agy Swarm Coordinator",
@@ -412,6 +433,7 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("chat.thread.create must return thread.id")?
             .to_owned();
+        let raw_thread_id = unqualified_entity_id(&thread_id).to_owned();
 
         // ------------------------------------------------------------------
         // Phase 1: Wire folding (`swarm`, `post_message`, `read_board`, `swarm_wait`)
@@ -528,8 +550,8 @@ pub fn run(seed: u64) -> Result<u64> {
             ..SimAcpScriptedTurn::default()
         });
 
-        let send1 = world.server_call(
-            "local-server",
+        let send1 = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": thread_id,
@@ -541,24 +563,27 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("expected assistant_message_id for turn 1")?
             .to_owned();
+        let raw_aid1 = unqualified_entity_id(&aid1).to_owned();
 
         world.wait_until(10_000, |w| {
-            let srv = w.server("local-server").unwrap();
+            // [B-ORACLE] poll server DB for turn 1 completion
+            let srv = w.server(REMOTE_HOST).unwrap();
             let list = srv.call(
                 "chat.messages.list",
-                json!({ "thread_id": thread_id, "limit": 50 }),
+                json!({ "thread_id": raw_thread_id, "limit": 50 }),
             )?;
             let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
             Ok(msgs
                 .iter()
-                .any(|m| m.id == aid1 && m.status == ChatMessageStatus::Completed))
+                .any(|m| m.id == raw_aid1 && m.status == ChatMessageStatus::Completed))
         })?;
 
         let provider_sid_1 = {
-            let snap = world.server("local-server").unwrap().snapshot()?;
+            // [B-SETUP] discover provider session id to populate simulated sidecar files
+            let snap = world.server(REMOTE_HOST).unwrap().snapshot()?;
             snap.acp_sessions
                 .iter()
-                .find(|s| s.thread_id == thread_id)
+                .find(|s| s.thread_id == raw_thread_id)
                 .and_then(|s| s.provider_session_id.clone())
                 .context("expected provider_session_id for agy thread")?
         };
@@ -566,8 +591,8 @@ pub fn run(seed: u64) -> Result<u64> {
         // Verify coordinator chat folded ALL swarm tools into 1 SwarmAnchor and 0 raw ToolCalls,
         // and kept `invoke_subagent` at SubagentVisibilityTier::Coarse.
         let msgs1: Vec<ChatMessage> = serde_json::from_value(
-            world.server_call(
-                "local-server",
+            remote_call(
+                world,
                 "chat.messages.list",
                 json!({ "thread_id": thread_id, "limit": 50 }),
             )?["messages"]
@@ -575,7 +600,7 @@ pub fn run(seed: u64) -> Result<u64> {
         )?;
         let assistant1 = msgs1
             .iter()
-            .find(|m| m.id == aid1)
+            .find(|m| unqualified_entity_id(&m.id) == raw_aid1)
             .context("assistant1 message missing")?;
         let raw_tool_names: Vec<&str> = assistant1
             .parts
@@ -642,8 +667,8 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // `swarm.get` triggers `poll_swarm_observations` automatically and returns the live roster.
-        let swarm_get_1 = world.server_call(
-            "local-server",
+        let swarm_get_1 = remote_call(
+            world,
             "swarm.get",
             json!({
                 "thread_id": thread_id,
@@ -678,8 +703,8 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // Verify bounded `SwarmAnchor` inline projection (`roster <= 32`, `latest_board_preview <= 120`).
         let msgs_after_poll: Vec<ChatMessage> = serde_json::from_value(
-            world.server_call(
-                "local-server",
+            remote_call(
+                world,
                 "chat.messages.list",
                 json!({ "thread_id": thread_id, "limit": 50 }),
             )?["messages"]
@@ -687,7 +712,7 @@ pub fn run(seed: u64) -> Result<u64> {
         )?;
         let anchor_msg = msgs_after_poll
             .iter()
-            .find(|m| m.id == aid1)
+            .find(|m| unqualified_entity_id(&m.id) == raw_aid1)
             .context("assistant1 missing after sidecar poll")?;
         let anchor_checked = anchor_msg.parts.iter().find_map(|p| match p {
             ChatContentPart::SwarmAnchor {
@@ -726,8 +751,8 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("agy_swarm.roster_and_bounded_anchor_verified");
 
         // Incremental `swarm.board.list` pagination.
-        let board_p1 = world.server_call(
-            "local-server",
+        let board_p1 = remote_call(
+            world,
             "swarm.board.list",
             json!({
                 "thread_id": thread_id,
@@ -743,8 +768,8 @@ pub fn run(seed: u64) -> Result<u64> {
             p1_seqs == vec![2, 3] && board_p1["has_more"].as_bool() == Some(true),
             "expected board page 1 seqs [2, 3] with has_more=true, got: {board_p1}"
         );
-        let board_p2 = world.server_call(
-            "local-server",
+        let board_p2 = remote_call(
+            world,
             "swarm.board.list",
             json!({
                 "thread_id": thread_id,
@@ -762,8 +787,8 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // On-demand worker transcript pagination (`agent.run.transcript`) + redaction.
-        let tx_p1 = world.server_call(
-            "local-server",
+        let tx_p1 = remote_call(
+            world,
             "agent.run.transcript",
             json!({
                 "thread_id": thread_id,
@@ -785,8 +810,8 @@ pub fn run(seed: u64) -> Result<u64> {
                 && step3_text.contains("[REDACTED]"),
             "worker transcript RPC must redact secrets, got: {step3_text}"
         );
-        let tx_p2 = world.server_call(
-            "local-server",
+        let tx_p2 = remote_call(
+            world,
             "agent.run.transcript",
             json!({
                 "thread_id": thread_id,
@@ -816,12 +841,13 @@ pub fn run(seed: u64) -> Result<u64> {
             &json!({"seq":7,"agent":"worker-alpha","text":"Ready for final merge check","time":"2026-12-17 19:37:15","kind":"post"}).to_string(),
         );
 
-        world.failpoints("local-server").arm(
+        // [B-SETUP] arm torn-read failpoint on remote-a
+        world.failpoints(REMOTE_HOST).arm(
             FP_ACP_SWARM_SIDECAR_TORN_READ,
             FailpointAction::FailOnce("tear trailing board.jsonl line 7 mid-JSON".into()),
         );
-        let torn_page = world.server_call(
-            "local-server",
+        let torn_page = remote_call(
+            world,
             "swarm.board.list",
             json!({
                 "thread_id": thread_id,
@@ -839,8 +865,8 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // Next poll after writer finishes flushing line 7 must recover seq 7 cleanly.
-        let recovered_page = world.server_call(
-            "local-server",
+        let recovered_page = remote_call(
+            world,
             "swarm.board.list",
             json!({
                 "thread_id": thread_id,
@@ -857,8 +883,8 @@ pub fn run(seed: u64) -> Result<u64> {
             "next poll after torn read must recover seq 7, got: {recovered_page}"
         );
 
-        let full_board_7 = world.server_call(
-            "local-server",
+        let full_board_7 = remote_call(
+            world,
             "swarm.board.list",
             json!({
                 "thread_id": thread_id,
@@ -879,8 +905,8 @@ pub fn run(seed: u64) -> Result<u64> {
             &provider_sid_1,
             "{\"title\":\"Release Pipeline Swarm\",\"members\":{\"worker-alpha\":".to_owned(),
         );
-        let torn_members_swarm = world.server_call(
-            "local-server",
+        let torn_members_swarm = remote_call(
+            world,
             "swarm.get",
             json!({
                 "thread_id": thread_id,
@@ -906,25 +932,29 @@ pub fn run(seed: u64) -> Result<u64> {
         oracle.check_step_invariants(world)?;
 
         // ------------------------------------------------------------------
-        // Phase 3: `acp.swarm.crash_mid_swarm` — daemon bounce mid-swarm reconciles
+        // Phase 3: `acp.swarm.crash_mid_swarm` — remote daemon bounce mid-swarm reconciles
         //          active runs/swarm cleanly + post-restart idempotent board catch-up by seq.
         // ------------------------------------------------------------------
-        world.failpoints("local-server").arm(
+        // [B-SETUP] arm mid-swarm crash failpoint on remote-a
+        world.failpoints(REMOTE_HOST).arm(
             FP_ACP_SWARM_CRASH_MID_SWARM,
             FailpointAction::FailOnce("simulate abrupt crash mid-swarm observation".into()),
         );
         let crash_poll_res = world
-            .server("local-server")
+            .server(REMOTE_HOST)
             .unwrap()
-            .poll_swarm_observations(&thread_id);
+            .poll_swarm_observations(&raw_thread_id);
         ensure!(
             crash_poll_res.is_err(),
             "FP_ACP_SWARM_CRASH_MID_SWARM must fire during mid-swarm poll"
         );
 
-        world.crash_server("local-server")?;
+        world.crash_server(REMOTE_HOST)?;
         world.advance(Duration::from_millis(150))?;
-        world.bounce_server("local-server")?;
+        world.bounce_server(REMOTE_HOST)?;
+        world.client_clear_retry_backoff(REMOTE_HOST)?;
+        world.client_reconnect(Some(REMOTE_HOST))?;
+        wait_remote_connected(world)?;
 
         // Append seq 8 & 9 flushed across restart while members.json still has stale RUNNING entries.
         swarm_source.append_agy_raw_board_line(
@@ -937,8 +967,8 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // Post-restart board catch-up must ingest 8 & 9 idempotently AND NOT resurrect dead workers.
-        let post_crash_board = world.server_call(
-            "local-server",
+        let post_crash_board = remote_call(
+            world,
             "swarm.board.list",
             json!({
                 "thread_id": thread_id,
@@ -955,8 +985,8 @@ pub fn run(seed: u64) -> Result<u64> {
             "post-restart catch-up must deliver seqs [8, 9], got: {post_crash_board}"
         );
         // Re-reading the whole board must be 100% idempotent (0 duplicates).
-        let post_crash_all = world.server_call(
-            "local-server",
+        let post_crash_all = remote_call(
+            world,
             "swarm.board.list",
             json!({
                 "thread_id": thread_id,
@@ -972,8 +1002,8 @@ pub fn run(seed: u64) -> Result<u64> {
             "post-restart board must have exact seqs 1..=9 with zero duplicates, got: {pc_all_seqs:?}"
         );
 
-        let post_crash_swarm = world.server_call(
-            "local-server",
+        let post_crash_swarm = remote_call(
+            world,
             "swarm.get",
             json!({
                 "thread_id": thread_id,
@@ -1085,8 +1115,8 @@ pub fn run(seed: u64) -> Result<u64> {
             ..SimAcpScriptedTurn::default()
         });
 
-        let send2 = world.server_call(
-            "local-server",
+        let send2 = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": thread_id,
@@ -1098,21 +1128,23 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("expected assistant_message_id for turn 2")?
             .to_owned();
+        let raw_aid2 = unqualified_entity_id(&aid2).to_owned();
 
         world.wait_until(10_000, |w| {
-            let srv = w.server("local-server").unwrap();
+            // [B-ORACLE] poll server DB for turn 2 completion
+            let srv = w.server(REMOTE_HOST).unwrap();
             let list = srv.call(
                 "chat.messages.list",
-                json!({ "thread_id": thread_id, "limit": 50 }),
+                json!({ "thread_id": raw_thread_id, "limit": 50 }),
             )?;
             let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
             Ok(msgs
                 .iter()
-                .any(|m| m.id == aid2 && m.status == ChatMessageStatus::Completed))
+                .any(|m| m.id == raw_aid2 && m.status == ChatMessageStatus::Completed))
         })?;
 
-        let runs_v2_val = world.server_call(
-            "local-server",
+        let runs_v2_val = remote_call(
+            world,
             "agent.runs.list",
             json!({
                 "thread_id": thread_id,
@@ -1133,8 +1165,8 @@ pub fn run(seed: u64) -> Result<u64> {
             "unexpected ACP v2 child run state: {child_v2:?}"
         );
 
-        let child_v2_tx = world.server_call(
-            "local-server",
+        let child_v2_tx = remote_call(
+            world,
             "agent.run.transcript",
             json!({
                 "thread_id": thread_id,
@@ -1158,8 +1190,8 @@ pub fn run(seed: u64) -> Result<u64> {
             "expected nested step + 2 distinct bounded session_message_chunks + session_message, got: {child_v2_items:?}"
         );
 
-        let board_v2 = world.server_call(
-            "local-server",
+        let board_v2 = remote_call(
+            world,
             "swarm.board.list",
             json!({
                 "thread_id": thread_id,
@@ -1177,8 +1209,8 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // Verify Turn 2 did NOT resurrect any Stopped worker inside the terminal Cancelled swarm,
         // and did NOT spawn a duplicate SwarmAnchor on aid2 (single SwarmAnchor pinned to aid1).
-        let post_t2_swarm = world.server_call(
-            "local-server",
+        let post_t2_swarm = remote_call(
+            world,
             "swarm.get",
             json!({
                 "thread_id": thread_id,
@@ -1192,8 +1224,8 @@ pub fn run(seed: u64) -> Result<u64> {
             "Turn 2 with stale RUNNING members.json must NOT resurrect Stopped workers inside a Cancelled swarm"
         );
         let msgs_after_t2: Vec<ChatMessage> = serde_json::from_value(
-            world.server_call(
-                "local-server",
+            remote_call(
+                world,
                 "chat.messages.list",
                 json!({ "thread_id": thread_id, "limit": 50 }),
             )?["messages"]
@@ -1211,6 +1243,7 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("agy_swarm.acp_v2_forward_compat_verified");
 
         oracle.check_step_invariants(world)?;
+        world.heal_and_quiesce(15_000)?;
         oracle.check_quiescent_invariants(world)?;
         Ok(finalize_digest(world))
     })

@@ -10,6 +10,7 @@
 //! 4. `New Context` (`chat.new_context`) forcing a fresh `session/new` with `BotMemory` injection
 //!    verified in `AcpLaunchConfig.system_prompt_append`.
 use std::{
+    collections::BTreeSet,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -22,9 +23,9 @@ use canban_bots::{
 };
 use canban_client::push::{PushFrame, open_async_subscribe};
 use canban_transport::TcpAuthMode;
-use canban_types::{AppEvent, FailpointAction};
+use canban_types::{AppEvent, FailpointAction, unqualified_entity_id};
 use canban_ui::{BackendRefreshAction, backend::BackendEvent, plan_backend_events};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{
     acp_fake::{
@@ -33,20 +34,105 @@ use crate::{
     },
     oracle::InvariantOracle,
     scenarios::finalize_digest,
-    world::{SimWorldConfig, run_with_world},
+    world::{SimWorld, SimWorldConfig, run_with_world},
 };
+
+const REMOTE_HOST: &str = "remote-a";
+
+fn remote_call(world: &mut SimWorld, method: &str, mut params: Value) -> Result<Value> {
+    if let Some(obj) = params.as_object_mut() {
+        obj.entry("host_id".to_owned())
+            .or_insert_with(|| Value::String(REMOTE_HOST.to_owned()));
+    }
+    world.client_call(method, params, None)
+}
+
+fn wait_remote_connected(world: &mut SimWorld) -> Result<()> {
+    world.wait_until(15_000, |w| {
+        Ok(w.client_host_summaries()
+            .iter()
+            .any(|s| s.id == REMOTE_HOST && s.is_connected()))
+    })
+}
+
+/// Verifies that streamed messages fetched over `MultiHostClient` (turmoil TCP + Noise_XX +
+/// zstd + yamux) match the authoritative Server DB completely: same count, strictly increasing
+/// unique sequence numbers, identical status, and identical ordered parts/chunks.
+fn assert_thread_network_matches_server_db(
+    world: &mut SimWorld,
+    thread_id: &str,
+) -> Result<Vec<ChatMessage>> {
+    let raw_tid = unqualified_entity_id(thread_id).to_owned();
+    let net_val = remote_call(
+        world,
+        "chat.messages.list",
+        json!({ "thread_id": thread_id, "limit": 100 }),
+    )?;
+    let net_msgs: Vec<ChatMessage> = serde_json::from_value(net_val["messages"].clone())?;
+
+    // [B-ORACLE] fetch authoritative server DB messages for completeness comparison
+    let db_val = world.server(REMOTE_HOST).unwrap().call(
+        "chat.messages.list",
+        json!({ "thread_id": raw_tid, "limit": 100 }),
+    )?;
+    let db_msgs: Vec<ChatMessage> = serde_json::from_value(db_val["messages"].clone())?;
+
+    ensure!(
+        net_msgs.len() == db_msgs.len(),
+        "network message count ({}) != server DB count ({}) for thread {raw_tid}",
+        net_msgs.len(),
+        db_msgs.len()
+    );
+
+    let mut seen_seqs = BTreeSet::new();
+    let mut prev_seq: Option<u64> = None;
+    for (net, db) in net_msgs.iter().zip(db_msgs.iter()) {
+        ensure!(
+            seen_seqs.insert(net.sequence),
+            "duplicate message sequence {} over network for thread {raw_tid}",
+            net.sequence
+        );
+        if let Some(prev) = prev_seq {
+            ensure!(
+                net.sequence > prev,
+                "non-monotonic message sequence ({} after {}) over network for thread {raw_tid}",
+                net.sequence,
+                prev
+            );
+        }
+        prev_seq = Some(net.sequence);
+        ensure!(
+            unqualified_entity_id(&net.id) == db.id
+                && net.sequence == db.sequence
+                && net.status == db.status
+                && net.parts.len() == db.parts.len(),
+            "message mismatch over network vs DB for thread {raw_tid}: net={net:?} db={db:?}"
+        );
+        for (np, dp) in net.parts.iter().zip(db.parts.iter()) {
+            ensure!(
+                serde_json::to_value(np)? == serde_json::to_value(dp)?,
+                "streamed part mismatch over network vs DB in msg {}: net={np:?} db={dp:?}",
+                db.id
+            );
+        }
+    }
+    Ok(net_msgs)
+}
 
 pub fn run(seed: u64) -> Result<u64> {
     let mut cfg = SimWorldConfig::desktop_default(seed, "acp_lifecycle_recovery");
-    cfg.remote_hosts = vec![];
+    cfg.remote_hosts = vec![REMOTE_HOST.into()];
     run_with_world(cfg, |world| {
         let mut oracle = InvariantOracle::default();
+        wait_remote_connected(world)?;
+        // [B-SETUP] attach scripted ACP transport on remote-a
         let acp = world
-            .acp("local-server")
-            .context("local-server SimAcpTransport missing")?;
+            .acp(REMOTE_HOST)
+            .context("remote-a SimAcpTransport missing")?;
 
         // 1. Partial-chunk wire framing (`acp.partial_chunks`) + tool call & text streaming.
-        world.failpoints("local-server").arm(
+        // [B-SETUP] arm partial-chunks failpoint on remote-a
+        world.failpoints(REMOTE_HOST).arm(
             FP_ACP_PARTIAL_CHUNKS,
             FailpointAction::FailAlways("split wire frames into 11-byte chunks".into()),
         );
@@ -74,29 +160,30 @@ pub fn run(seed: u64) -> Result<u64> {
             ..SimAcpScriptedTurn::default()
         });
 
-        let send1 = world.client_call(
+        let send1 = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": CHIEF_THREAD_ID,
                 "client_request_key": format!("acp-turn-1-{seed}"),
                 "text": "Run workspace checks",
             }),
-            None,
         )?;
         let aid1 = send1["assistant_message_id"]
             .as_str()
             .context("chat.send must return assistant_message_id")?
             .to_owned();
+        let raw_aid1 = unqualified_entity_id(&aid1).to_owned();
 
         // Idempotent retry with the same client_request_key must not create a duplicate turn.
-        let send1_dup = world.client_call(
+        let send1_dup = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": CHIEF_THREAD_ID,
                 "client_request_key": format!("acp-turn-1-{seed}"),
                 "text": "Run workspace checks",
             }),
-            None,
         )?;
         ensure!(
             send1_dup["idempotent"].as_bool() == Some(true)
@@ -105,13 +192,14 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         let wait_res = world.wait_until(10_000, |w| {
-            let srv = w.server("local-server").unwrap();
+            // [B-ORACLE] poll remote-a DB for turn 1 completion
+            let srv = w.server(REMOTE_HOST).unwrap();
             let list = srv.call(
                 "chat.messages.list",
                 json!({ "thread_id": CHIEF_THREAD_ID, "limit": 50 }),
             )?;
             let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
-            if let Some(m) = msgs.iter().find(|m| m.id == aid1) {
+            if let Some(m) = msgs.iter().find(|m| m.id == raw_aid1) {
                 if m.status == ChatMessageStatus::Completed {
                     return Ok(true);
                 }
@@ -127,30 +215,25 @@ pub fn run(seed: u64) -> Result<u64> {
             Ok(false)
         });
         if let Err(err) = wait_res {
-            let srv = world.server("local-server").unwrap();
+            // [B-ORACLE] diagnostics on timeout
+            let srv = world.server(REMOTE_HOST).unwrap();
             let list = srv.call(
                 "chat.messages.list",
                 json!({ "thread_id": CHIEF_THREAD_ID, "limit": 50 }),
             )?;
             let acp_state = acp.state().lock().unwrap();
             anyhow::bail!(
-                "{err:#} | aid1={aid1} | send1={send1} | local_msgs={list} | acp_reqs={:?} | acp_conns={}",
+                "{err:#} | aid1={aid1} | send1={send1} | remote_msgs={list} | acp_reqs={:?} | acp_conns={}",
                 acp_state.received_requests,
                 acp_state.connections
             );
         }
 
-        let msgs1: Vec<ChatMessage> = serde_json::from_value(
-            world.server_call(
-                "local-server",
-                "chat.messages.list",
-                json!({ "thread_id": CHIEF_THREAD_ID, "limit": 50 }),
-            )?["messages"]
-                .clone(),
-        )?;
+        // Verify streamed assistant message fetched over network matches Server DB completely.
+        let msgs1 = assert_thread_network_matches_server_db(world, CHIEF_THREAD_ID)?;
         let assistant1 = msgs1
             .iter()
-            .find(|m| m.id == aid1)
+            .find(|m| unqualified_entity_id(&m.id) == raw_aid1)
             .context("assistant1 message missing")?;
         ensure!(
             assistant1
@@ -168,12 +251,13 @@ pub fn run(seed: u64) -> Result<u64> {
             "expected streamed text in assistant1 message: {:?}",
             assistant1.parts
         );
-        world.failpoints("local-server").clear();
+        world.failpoints(REMOTE_HOST).clear();
         world.hit("acp.partial_chunks_and_tool_call");
 
         // Record the provider_session_id established by turn 1 for session/load verification later.
         let provider_sid_1 = {
-            let snap = world.server("local-server").unwrap().snapshot()?;
+            // [B-ORACLE] read provider_session_id from remote-a snapshot
+            let snap = world.server(REMOTE_HOST).unwrap().snapshot()?;
             snap.acp_sessions
                 .iter()
                 .find(|s| s.thread_id == CHIEF_THREAD_ID)
@@ -183,7 +267,8 @@ pub fn run(seed: u64) -> Result<u64> {
         oracle.check_step_invariants(world)?;
 
         // 2. Racing `session/cancel` (`acp.cancel_race`).
-        world.failpoints("local-server").arm(
+        // [B-SETUP] arm cancel-race failpoint on remote-a
+        world.failpoints(REMOTE_HOST).arm(
             FP_ACP_CANCEL_RACE,
             FailpointAction::FailOnce("yield to let session/cancel race".into()),
         );
@@ -195,8 +280,8 @@ pub fn run(seed: u64) -> Result<u64> {
             ..SimAcpScriptedTurn::default()
         });
 
-        let send2 = world.server_call(
-            "local-server",
+        let send2 = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": CHIEF_THREAD_ID,
@@ -208,19 +293,21 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("expected assistant_message_id for cancel turn")?
             .to_owned();
-        // Step briefly so the ACP prompt is in-flight, then cancel.
+        let raw_aid2 = unqualified_entity_id(&aid2).to_owned();
+        // Step briefly so the ACP prompt is in-flight, then cancel over network RPC.
         world.step_once()?;
-        let cancel_res = world.server_call(
-            "local-server",
+        let cancel_res = remote_call(
+            world,
             "chat.cancel",
             json!({ "thread_id": CHIEF_THREAD_ID }),
         )?;
         ensure!(
-            cancel_res["thread_id"].as_str() == Some(CHIEF_THREAD_ID),
+            cancel_res["thread_id"].as_str().map(unqualified_entity_id) == Some(CHIEF_THREAD_ID),
             "unexpected chat.cancel response: {cancel_res}"
         );
         world.wait_until(10_000, |w| {
-            let srv = w.server("local-server").unwrap();
+            // [B-ORACLE] poll remote-a DB for cancelled turn settlement
+            let srv = w.server(REMOTE_HOST).unwrap();
             let list = srv.call(
                 "chat.messages.list",
                 json!({ "thread_id": CHIEF_THREAD_ID, "limit": 50 }),
@@ -228,15 +315,16 @@ pub fn run(seed: u64) -> Result<u64> {
             let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
             Ok(msgs
                 .iter()
-                .any(|m| m.id == aid2 && m.status != ChatMessageStatus::Streaming))
+                .any(|m| m.id == raw_aid2 && m.status != ChatMessageStatus::Streaming))
         })?;
-        world.failpoints("local-server").clear();
+        world.failpoints(REMOTE_HOST).clear();
         world.hit("acp.cancel_race_handled");
         oracle.check_step_invariants(world)?;
 
-        // 3. Mid-stream EOF crash (`acp.mid_stream_eof`) + abrupt server crash/bounce +
+        // 3. Mid-stream EOF crash (`acp.mid_stream_eof`) + abrupt remote server crash/bounce +
         //    `reconcile_startup_state` + `session/load` recovery.
-        world.failpoints("local-server").arm(
+        // [B-SETUP] arm mid-stream EOF failpoint on remote-a
+        world.failpoints(REMOTE_HOST).arm(
             FP_ACP_MID_STREAM_EOF,
             FailpointAction::FailOnce("drop duplex mid-stream".into()),
         );
@@ -247,8 +335,8 @@ pub fn run(seed: u64) -> Result<u64> {
             })],
             ..SimAcpScriptedTurn::default()
         });
-        let send3 = world.server_call(
-            "local-server",
+        let send3 = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": CHIEF_THREAD_ID,
@@ -260,8 +348,10 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("expected assistant_message_id for EOF turn")?
             .to_owned();
+        let raw_aid3 = unqualified_entity_id(&aid3).to_owned();
         world.wait_until(10_000, |w| {
-            let srv = w.server("local-server").unwrap();
+            // [B-ORACLE] poll remote-a DB for EOF turn settlement
+            let srv = w.server(REMOTE_HOST).unwrap();
             let list = srv.call(
                 "chat.messages.list",
                 json!({ "thread_id": CHIEF_THREAD_ID, "limit": 50 }),
@@ -269,21 +359,27 @@ pub fn run(seed: u64) -> Result<u64> {
             let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
             Ok(msgs
                 .iter()
-                .any(|m| m.id == aid3 && m.status != ChatMessageStatus::Streaming))
+                .any(|m| m.id == raw_aid3 && m.status != ChatMessageStatus::Streaming))
         })?;
-        world.failpoints("local-server").clear();
+        world.failpoints(REMOTE_HOST).clear();
         world.hit("acp.mid_stream_eof_handled");
 
-        // Abruptly crash and bounce local-server; startup runs `reconcile_startup_state`.
-        world.crash_server("local-server")?;
+        // Abruptly crash and bounce remote-a; startup runs `reconcile_startup_state`, and
+        // MultiHostClient reconnects over turmoil TCP + Noise_XX + zstd + yamux!
+        world.crash_server(REMOTE_HOST)?;
         world.advance(Duration::from_millis(150))?;
-        world.bounce_server("local-server")?;
+        world.bounce_server(REMOTE_HOST)?;
+        world.client_clear_retry_backoff(REMOTE_HOST)?;
+        world.client_reconnect(Some(REMOTE_HOST))?;
+        wait_remote_connected(world)?;
+
+        // [B-ORACLE] verify startup reconciliation on remote-a
         let reconcile_report = world
-            .server("local-server")
+            .server(REMOTE_HOST)
             .unwrap()
             .reconcile_startup_state()?;
         let _ = reconcile_report;
-        let post_crash_snap = world.server("local-server").unwrap().snapshot()?;
+        let post_crash_snap = world.server(REMOTE_HOST).unwrap().snapshot()?;
         ensure!(
             post_crash_snap
                 .acp_sessions
@@ -301,8 +397,8 @@ pub fn run(seed: u64) -> Result<u64> {
             })],
             ..SimAcpScriptedTurn::default()
         });
-        let send4 = world.server_call(
-            "local-server",
+        let send4 = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": CHIEF_THREAD_ID,
@@ -314,8 +410,10 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("expected assistant_message_id for session/load turn")?
             .to_owned();
+        let raw_aid4 = unqualified_entity_id(&aid4).to_owned();
         world.wait_until(10_000, |w| {
-            let srv = w.server("local-server").unwrap();
+            // [B-ORACLE] poll remote-a DB for session/load turn completion
+            let srv = w.server(REMOTE_HOST).unwrap();
             let list = srv.call(
                 "chat.messages.list",
                 json!({ "thread_id": CHIEF_THREAD_ID, "limit": 50 }),
@@ -323,7 +421,7 @@ pub fn run(seed: u64) -> Result<u64> {
             let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
             Ok(msgs
                 .iter()
-                .any(|m| m.id == aid4 && m.status == ChatMessageStatus::Completed))
+                .any(|m| m.id == raw_aid4 && m.status == ChatMessageStatus::Completed))
         })?;
 
         let rec_after_load = acp
@@ -334,17 +432,10 @@ pub fn run(seed: u64) -> Result<u64> {
             "expected session/load to be called on provider_sid_1 (load_count={})",
             rec_after_load.load_count
         );
-        let msgs4: Vec<ChatMessage> = serde_json::from_value(
-            world.server_call(
-                "local-server",
-                "chat.messages.list",
-                json!({ "thread_id": CHIEF_THREAD_ID, "limit": 50 }),
-            )?["messages"]
-                .clone(),
-        )?;
+        let msgs4 = assert_thread_network_matches_server_db(world, CHIEF_THREAD_ID)?;
         let assistant4 = msgs4
             .iter()
-            .find(|m| m.id == aid4)
+            .find(|m| unqualified_entity_id(&m.id) == raw_aid4)
             .context("assistant4 message missing after session/load")?;
         let text4: String = assistant4
             .parts
@@ -363,16 +454,16 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // 4. `New Context` (`chat.new_context`) + `BotMemory` injection into fresh `session/new`.
         let memory_marker = format!("CHIEF-MEMORY-SEED-{seed}: Always verify invariants.");
-        world.server_call(
-            "local-server",
+        remote_call(
+            world,
             "bot.memory.update",
             json!({
                 "bot_id": CHIEF_BOT_ID,
                 "content": memory_marker,
             }),
         )?;
-        let reset_res = world.server_call(
-            "local-server",
+        let reset_res = remote_call(
+            world,
             "chat.new_context",
             json!({ "thread_id": CHIEF_THREAD_ID }),
         )?;
@@ -390,8 +481,8 @@ pub fn run(seed: u64) -> Result<u64> {
             })],
             ..SimAcpScriptedTurn::default()
         });
-        let send5 = world.server_call(
-            "local-server",
+        let send5 = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": CHIEF_THREAD_ID,
@@ -403,8 +494,10 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("expected assistant_message_id for new_context turn")?
             .to_owned();
+        let raw_aid5 = unqualified_entity_id(&aid5).to_owned();
         world.wait_until(10_000, |w| {
-            let srv = w.server("local-server").unwrap();
+            // [B-ORACLE] poll remote-a DB for new_context turn completion
+            let srv = w.server(REMOTE_HOST).unwrap();
             let list = srv.call(
                 "chat.messages.list",
                 json!({ "thread_id": CHIEF_THREAD_ID, "limit": 50 }),
@@ -412,7 +505,7 @@ pub fn run(seed: u64) -> Result<u64> {
             let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
             Ok(msgs
                 .iter()
-                .any(|m| m.id == aid5 && m.status == ChatMessageStatus::Completed))
+                .any(|m| m.id == raw_aid5 && m.status == ChatMessageStatus::Completed))
         })?;
 
         let launched_after = acp.state().lock().unwrap().launched_configs.clone();
@@ -431,7 +524,8 @@ pub fn run(seed: u64) -> Result<u64> {
             "expected BotMemory marker in system_prompt_append after chat.new_context, got: {:?}",
             latest_cfg.system_prompt_append
         );
-        let final_snap = world.server("local-server").unwrap().snapshot()?;
+        // [B-ORACLE] check remote-a ACP session transitioned to new provider_session_id
+        let final_snap = world.server(REMOTE_HOST).unwrap().snapshot()?;
         ensure!(
             final_snap
                 .acp_sessions
@@ -473,8 +567,8 @@ pub fn run(seed: u64) -> Result<u64> {
             ..SimAcpScriptedTurn::default()
         });
 
-        let send_pre_steer = world.server_call(
-            "local-server",
+        let send_pre_steer = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": CHIEF_THREAD_ID,
@@ -486,17 +580,19 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("expected assistant_message_id for pre-steer turn")?
             .to_owned();
+        let raw_aid_pre = unqualified_entity_id(&aid_pre).to_owned();
 
         // Wait until the first partial chunk is persisted while still Streaming.
         world.wait_until(10_000, |w| {
-            let srv = w.server("local-server").unwrap();
+            // [B-ORACLE] poll remote-a DB for streaming partial chunk
+            let srv = w.server(REMOTE_HOST).unwrap();
             let list = srv.call(
                 "chat.messages.list",
                 json!({ "thread_id": CHIEF_THREAD_ID, "limit": 50 }),
             )?;
             let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
             Ok(msgs.iter().any(|m| {
-                m.id == aid_pre
+                m.id == raw_aid_pre
                     && m.status == ChatMessageStatus::Streaming
                     && m.parts.iter().any(|p| match p {
                         ChatContentPart::Text { text } => {
@@ -520,7 +616,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 "height": 1,
             }],
         });
-        let steer_res = world.server_call("local-server", "chat.steer", steer_params.clone())?;
+        let steer_res = remote_call(world, "chat.steer", steer_params.clone())?;
         ensure!(
             steer_res["created"].as_bool() == Some(true)
                 && steer_res["steered"].as_bool() == Some(true)
@@ -531,10 +627,11 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("expected assistant_message_id from chat.steer")?
             .to_owned();
+        let raw_aid_steered = unqualified_entity_id(&aid_steered).to_owned();
 
         // Duplicate `chat.steer` with identical `client_request_key` must be idempotent
         // and MUST NOT cancel the newly launched steering turn!
-        let steer_dup = world.server_call("local-server", "chat.steer", steer_params)?;
+        let steer_dup = remote_call(world, "chat.steer", steer_params)?;
         ensure!(
             steer_dup["idempotent"].as_bool() == Some(true)
                 && steer_dup["created"].as_bool() == Some(false)
@@ -543,7 +640,8 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         world.wait_until(10_000, |w| {
-            let srv = w.server("local-server").unwrap();
+            // [B-ORACLE] poll remote-a DB for steered turn completion
+            let srv = w.server(REMOTE_HOST).unwrap();
             let list = srv.call(
                 "chat.messages.list",
                 json!({ "thread_id": CHIEF_THREAD_ID, "limit": 50 }),
@@ -551,20 +649,13 @@ pub fn run(seed: u64) -> Result<u64> {
             let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
             Ok(msgs
                 .iter()
-                .any(|m| m.id == aid_steered && m.status == ChatMessageStatus::Completed))
+                .any(|m| m.id == raw_aid_steered && m.status == ChatMessageStatus::Completed))
         })?;
 
-        let msgs_after_steer: Vec<ChatMessage> = serde_json::from_value(
-            world.server_call(
-                "local-server",
-                "chat.messages.list",
-                json!({ "thread_id": CHIEF_THREAD_ID, "limit": 50 }),
-            )?["messages"]
-                .clone(),
-        )?;
+        let msgs_after_steer = assert_thread_network_matches_server_db(world, CHIEF_THREAD_ID)?;
         let pre_msg = msgs_after_steer
             .iter()
-            .find(|m| m.id == aid_pre)
+            .find(|m| unqualified_entity_id(&m.id) == raw_aid_pre)
             .context("pre-steer assistant message missing")?;
         ensure!(
             pre_msg.status == ChatMessageStatus::Interrupted,
@@ -582,9 +673,10 @@ pub fn run(seed: u64) -> Result<u64> {
         let steered_user_msg_id = steer_res["message"]["id"]
             .as_str()
             .context("missing steering user message id")?;
+        let raw_steered_user_msg_id = unqualified_entity_id(steered_user_msg_id);
         let steered_user_msg = msgs_after_steer
             .iter()
-            .find(|m| m.id == steered_user_msg_id)
+            .find(|m| unqualified_entity_id(&m.id) == raw_steered_user_msg_id)
             .context("steering user message missing")?;
         ensure!(
             steered_user_msg.parts.iter().any(|p| matches!(
@@ -597,7 +689,7 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         let steered_assistant = msgs_after_steer
             .iter()
-            .find(|m| m.id == aid_steered)
+            .find(|m| unqualified_entity_id(&m.id) == raw_aid_steered)
             .context("steered assistant message missing")?;
         ensure!(
             steered_assistant.parts.iter().any(|p| match p {
@@ -626,8 +718,8 @@ pub fn run(seed: u64) -> Result<u64> {
             })],
             ..SimAcpScriptedTurn::default()
         });
-        let img_only_res = world.server_call(
-            "local-server",
+        let img_only_res = remote_call(
+            world,
             "chat.steer",
             json!({
                 "thread_id": CHIEF_THREAD_ID,
@@ -649,8 +741,10 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("expected assistant_message_id for image-only steer")?
             .to_owned();
+        let raw_aid_img_only = unqualified_entity_id(&aid_img_only).to_owned();
         world.wait_until(10_000, |w| {
-            let srv = w.server("local-server").unwrap();
+            // [B-ORACLE] poll remote-a DB for image-only turn completion
+            let srv = w.server(REMOTE_HOST).unwrap();
             let list = srv.call(
                 "chat.messages.list",
                 json!({ "thread_id": CHIEF_THREAD_ID, "limit": 50 }),
@@ -658,20 +752,21 @@ pub fn run(seed: u64) -> Result<u64> {
             let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
             Ok(msgs
                 .iter()
-                .any(|m| m.id == aid_img_only && m.status == ChatMessageStatus::Completed))
+                .any(|m| m.id == raw_aid_img_only && m.status == ChatMessageStatus::Completed))
         })?;
 
         // Renaming Chief via `bot.update` updates both `bots.name` and `chat_threads.title`.
         let renamed = format!("Jarvis-{seed}");
-        world.server_call(
-            "local-server",
+        remote_call(
+            world,
             "bot.update",
             json!({
                 "bot_id": CHIEF_BOT_ID,
                 "name": renamed,
             }),
         )?;
-        let snap_after_rename = world.server("local-server").unwrap().snapshot()?;
+        // [B-ORACLE] verify remote-a snapshot updated Chief bot name and thread title
+        let snap_after_rename = world.server(REMOTE_HOST).unwrap().snapshot()?;
         ensure!(
             snap_after_rename
                 .bots
@@ -692,8 +787,8 @@ pub fn run(seed: u64) -> Result<u64> {
         // 6a. Unified custom `bot.create` (`builtin: false`) succeeds, `scope: "project"` is
         //     rejected, `main` (`builtin: true`) cannot be deleted/disabled, and unknown explicit
         //     `profile_id` MUST error cleanly instead of silently falling back.
-        let created_custom = world.server_call(
-            "local-server",
+        let created_custom = remote_call(
+            world,
             "bot.create",
             json!({
                 "name": "RecoveryCustomBot",
@@ -709,41 +804,34 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("custom bot id")?
             .to_owned();
-        let retired_project = world
-            .server_call(
-                "local-server",
-                "bot.create",
-                json!({
-                    "name": "RetiredProjectBot",
-                    "scope": "project",
-                }),
-            )
-            .expect_err("bot.create with scope=project must return retired error");
+        let retired_project = remote_call(
+            world,
+            "bot.create",
+            json!({
+                "name": "RetiredProjectBot",
+                "scope": "project",
+            }),
+        )
+        .expect_err("bot.create with scope=project must return retired error");
         ensure!(
             retired_project.to_string().contains("retired"),
             "bot.create(scope=project) must report retired error, got: {retired_project:#}"
         );
-        let _ = world
-            .server_call(
-                "local-server",
-                "bot.delete",
-                json!({ "bot_id": canban_bots::MAIN_BOT_ID }),
-            )
-            .expect_err("bot.delete on built-in main must be rejected");
-        let _ = world
-            .server_call(
-                "local-server",
-                "bot.update",
-                json!({ "bot_id": canban_bots::MAIN_BOT_ID, "enabled": false }),
-            )
-            .expect_err("disabling built-in main must be rejected");
-        world.server_call(
-            "local-server",
+        let _ = remote_call(
+            world,
             "bot.delete",
-            json!({ "bot_id": custom_bot_id }),
-        )?;
-        let bad_conv = world.server_call(
-            "local-server",
+            json!({ "bot_id": canban_bots::MAIN_BOT_ID }),
+        )
+        .expect_err("bot.delete on built-in main must be rejected");
+        let _ = remote_call(
+            world,
+            "bot.update",
+            json!({ "bot_id": canban_bots::MAIN_BOT_ID, "enabled": false }),
+        )
+        .expect_err("disabling built-in main must be rejected");
+        remote_call(world, "bot.delete", json!({ "bot_id": custom_bot_id }))?;
+        let bad_conv = remote_call(
+            world,
             "chat.thread.create",
             json!({ "title": "MissingProfileConv" }),
         )?;
@@ -751,8 +839,8 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("chat.thread.create must return thread.id")?
             .to_owned();
-        let bad_send = world.server_call(
-            "local-server",
+        let bad_send = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": bad_thread_id,
@@ -770,8 +858,8 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // Explicit `acp_agent = "agy"` on a Conversation must launch `AcpBackendKind::Agy`
         // (never silently `codex`).
-        let agy_conv = world.server_call(
-            "local-server",
+        let agy_conv = remote_call(
+            world,
             "chat.thread.create",
             json!({
                 "title": "AgyConv",
@@ -782,6 +870,7 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("agy chat.thread.create must return thread.id")?
             .to_owned();
+        let raw_agy_thread_id = unqualified_entity_id(&agy_thread_id).to_owned();
         let launches_before_agy = acp.state().lock().unwrap().launched_configs.len();
         acp.enqueue_turn(SimAcpScriptedTurn {
             updates: vec![json!({
@@ -790,8 +879,8 @@ pub fn run(seed: u64) -> Result<u64> {
             })],
             ..SimAcpScriptedTurn::default()
         });
-        let agy_send = world.server_call(
-            "local-server",
+        let agy_send = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": agy_thread_id,
@@ -803,16 +892,18 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("expected assistant_message_id for agy turn")?
             .to_owned();
+        let raw_agy_aid = unqualified_entity_id(&agy_aid).to_owned();
         world.wait_until(10_000, |w| {
-            let srv = w.server("local-server").unwrap();
+            // [B-ORACLE] poll remote-a DB for explicit agy turn completion
+            let srv = w.server(REMOTE_HOST).unwrap();
             let list = srv.call(
                 "chat.messages.list",
-                json!({ "thread_id": agy_thread_id, "limit": 20 }),
+                json!({ "thread_id": raw_agy_thread_id, "limit": 20 }),
             )?;
             let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
             Ok(msgs
                 .iter()
-                .any(|m| m.id == agy_aid && m.status == ChatMessageStatus::Completed))
+                .any(|m| m.id == raw_agy_aid && m.status == ChatMessageStatus::Completed))
         })?;
         {
             let st = acp.state().lock().unwrap();
@@ -828,8 +919,8 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("acp.agy_profile_resolution_no_fallback");
 
         // 6b. Native `codex app-server` wire framing, streaming deltas, image input, and env stripping.
-        let codex_conv = world.server_call(
-            "local-server",
+        let codex_conv = remote_call(
+            world,
             "chat.thread.create",
             json!({
                 "title": "CodexConv",
@@ -840,6 +931,7 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("codex chat.thread.create must return thread.id")?
             .to_owned();
+        let raw_codex_thread_id = unqualified_entity_id(&codex_thread_id).to_owned();
         let launches_before_codex = acp.state().lock().unwrap().launched_configs.len();
         let reqs_before_codex = acp.state().lock().unwrap().received_requests.len();
         let imgs_before_codex = acp.state().lock().unwrap().received_image_blocks.len();
@@ -869,8 +961,8 @@ pub fn run(seed: u64) -> Result<u64> {
             partial_chunk_bytes: Some(7),
             ..SimAcpScriptedTurn::default()
         });
-        let codex_send = world.server_call(
-            "local-server",
+        let codex_send = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": codex_thread_id,
@@ -887,16 +979,18 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("expected assistant_message_id for codex turn")?
             .to_owned();
+        let raw_codex_aid = unqualified_entity_id(&codex_aid).to_owned();
         world.wait_until(10_000, |w| {
-            let srv = w.server("local-server").unwrap();
+            // [B-ORACLE] poll remote-a DB for codex turn completion
+            let srv = w.server(REMOTE_HOST).unwrap();
             let list = srv.call(
                 "chat.messages.list",
-                json!({ "thread_id": codex_thread_id, "limit": 20 }),
+                json!({ "thread_id": raw_codex_thread_id, "limit": 20 }),
             )?;
             let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
             Ok(msgs
                 .iter()
-                .any(|m| m.id == codex_aid && m.status == ChatMessageStatus::Completed))
+                .any(|m| m.id == raw_codex_aid && m.status == ChatMessageStatus::Completed))
         })?;
         {
             let st = acp.state().lock().unwrap();
@@ -940,24 +1034,17 @@ pub fn run(seed: u64) -> Result<u64> {
                 .prompt_telemetry
                 .iter()
                 .rev()
-                .find(|t| t.thread_id.as_deref() == Some(codex_thread_id.as_str()))
+                .find(|t| t.thread_id.as_deref() == Some(raw_codex_thread_id.as_str()))
                 .context("codex turn/start must populate _meta.canban.thread_id in SimAcpPromptTelemetry")?;
             ensure!(
                 codex_tel.trigger_message_id.is_some() && codex_tel.client_request_key.is_some(),
                 "codex turn/start must populate _meta.canban.trigger_message_id and client_request_key: {codex_tel:?}"
             );
         }
-        let codex_msgs: Vec<ChatMessage> = serde_json::from_value(
-            world.server_call(
-                "local-server",
-                "chat.messages.list",
-                json!({ "thread_id": codex_thread_id, "limit": 20 }),
-            )?["messages"]
-                .clone(),
-        )?;
+        let codex_msgs = assert_thread_network_matches_server_db(world, &codex_thread_id)?;
         let codex_assistant = codex_msgs
             .iter()
-            .find(|m| m.id == codex_aid)
+            .find(|m| unqualified_entity_id(&m.id) == raw_codex_aid)
             .context("codex assistant message missing")?;
         ensure!(
             codex_assistant
@@ -1021,8 +1108,8 @@ pub fn run(seed: u64) -> Result<u64> {
             ],
             ..SimAcpScriptedTurn::default()
         });
-        let agy_sub_send = world.server_call(
-            "local-server",
+        let agy_sub_send = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": agy_thread_id,
@@ -1034,28 +1121,23 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("expected assistant_message_id for standard ACP subagent turn")?
             .to_owned();
+        let raw_agy_sub_aid = unqualified_entity_id(&agy_sub_aid).to_owned();
         world.wait_until(10_000, |w| {
-            let srv = w.server("local-server").unwrap();
+            // [B-ORACLE] poll remote-a DB for standard ACP subagent turn completion
+            let srv = w.server(REMOTE_HOST).unwrap();
             let list = srv.call(
                 "chat.messages.list",
-                json!({ "thread_id": agy_thread_id, "limit": 20 }),
+                json!({ "thread_id": raw_agy_thread_id, "limit": 20 }),
             )?;
             let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
             Ok(msgs
                 .iter()
-                .any(|m| m.id == agy_sub_aid && m.status == ChatMessageStatus::Completed))
+                .any(|m| m.id == raw_agy_sub_aid && m.status == ChatMessageStatus::Completed))
         })?;
-        let agy_sub_msgs: Vec<ChatMessage> = serde_json::from_value(
-            world.server_call(
-                "local-server",
-                "chat.messages.list",
-                json!({ "thread_id": agy_thread_id, "limit": 20 }),
-            )?["messages"]
-                .clone(),
-        )?;
+        let agy_sub_msgs = assert_thread_network_matches_server_db(world, &agy_thread_id)?;
         let agy_sub_assistant = agy_sub_msgs
             .iter()
-            .find(|m| m.id == agy_sub_aid)
+            .find(|m| unqualified_entity_id(&m.id) == raw_agy_sub_aid)
             .context("standard ACP subagent assistant message missing")?;
         ensure!(
             agy_sub_assistant.parts.iter().any(|p| matches!(
@@ -1104,18 +1186,15 @@ pub fn run(seed: u64) -> Result<u64> {
         // updates ahead of the `session/load` response (matching real `agy acp --stdio`).
         // The new assistant message must contain ONLY the new turn's output.
         let agy_provider_sid = {
-            let snap = world.server("local-server").unwrap().snapshot()?;
+            // [B-ORACLE] inspect remote-a snapshot for agy provider_session_id
+            let snap = world.server(REMOTE_HOST).unwrap().snapshot()?;
             snap.acp_sessions
                 .iter()
-                .find(|s| s.thread_id == agy_thread_id)
+                .find(|s| s.thread_id == raw_agy_thread_id)
                 .and_then(|s| s.provider_session_id.clone())
                 .context("expected provider_session_id for agy_thread_id before session/load")?
         };
-        let _ = world.server_call(
-            "local-server",
-            "chat.cancel",
-            json!({ "thread_id": agy_thread_id }),
-        )?;
+        let _ = remote_call(world, "chat.cancel", json!({ "thread_id": agy_thread_id }))?;
         acp.enqueue_turn(SimAcpScriptedTurn {
             updates: vec![json!({
                 "sessionUpdate": "agent_message_chunk",
@@ -1123,8 +1202,8 @@ pub fn run(seed: u64) -> Result<u64> {
             })],
             ..SimAcpScriptedTurn::default()
         });
-        let agy_reload_send = world.server_call(
-            "local-server",
+        let agy_reload_send = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": agy_thread_id,
@@ -1136,16 +1215,18 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("expected assistant_message_id for agy session/load turn")?
             .to_owned();
+        let raw_agy_reload_aid = unqualified_entity_id(&agy_reload_aid).to_owned();
         world.wait_until(10_000, |w| {
-            let srv = w.server("local-server").unwrap();
+            // [B-ORACLE] poll remote-a DB for agy reload turn completion
+            let srv = w.server(REMOTE_HOST).unwrap();
             let list = srv.call(
                 "chat.messages.list",
-                json!({ "thread_id": agy_thread_id, "limit": 20 }),
+                json!({ "thread_id": raw_agy_thread_id, "limit": 20 }),
             )?;
             let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
             Ok(msgs
                 .iter()
-                .any(|m| m.id == agy_reload_aid && m.status == ChatMessageStatus::Completed))
+                .any(|m| m.id == raw_agy_reload_aid && m.status == ChatMessageStatus::Completed))
         })?;
         let agy_rec = acp
             .session_record(&agy_provider_sid)
@@ -1160,17 +1241,10 @@ pub fn run(seed: u64) -> Result<u64> {
             "expected SimAcp to have recorded prior turn updates for agy session/load replay (len={})",
             agy_rec.replay_history.len()
         );
-        let agy_reload_msgs: Vec<ChatMessage> = serde_json::from_value(
-            world.server_call(
-                "local-server",
-                "chat.messages.list",
-                json!({ "thread_id": agy_thread_id, "limit": 20 }),
-            )?["messages"]
-                .clone(),
-        )?;
+        let agy_reload_msgs = assert_thread_network_matches_server_db(world, &agy_thread_id)?;
         let agy_reload_assistant = agy_reload_msgs
             .iter()
-            .find(|m| m.id == agy_reload_aid)
+            .find(|m| unqualified_entity_id(&m.id) == raw_agy_reload_aid)
             .context("agy reload assistant message missing")?;
         let agy_reload_text: String = agy_reload_assistant
             .parts
@@ -1225,8 +1299,8 @@ pub fn run(seed: u64) -> Result<u64> {
             ],
             ..SimAcpScriptedTurn::default()
         });
-        let codex_sub_send = world.server_call(
-            "local-server",
+        let codex_sub_send = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": codex_thread_id,
@@ -1238,28 +1312,23 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("expected assistant_message_id for codex subagent turn")?
             .to_owned();
+        let raw_codex_sub_aid = unqualified_entity_id(&codex_sub_aid).to_owned();
         world.wait_until(10_000, |w| {
-            let srv = w.server("local-server").unwrap();
+            // [B-ORACLE] poll remote-a DB for codex subagent turn completion
+            let srv = w.server(REMOTE_HOST).unwrap();
             let list = srv.call(
                 "chat.messages.list",
-                json!({ "thread_id": codex_thread_id, "limit": 20 }),
+                json!({ "thread_id": raw_codex_thread_id, "limit": 20 }),
             )?;
             let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
             Ok(msgs
                 .iter()
-                .any(|m| m.id == codex_sub_aid && m.status == ChatMessageStatus::Completed))
+                .any(|m| m.id == raw_codex_sub_aid && m.status == ChatMessageStatus::Completed))
         })?;
-        let codex_sub_msgs: Vec<ChatMessage> = serde_json::from_value(
-            world.server_call(
-                "local-server",
-                "chat.messages.list",
-                json!({ "thread_id": codex_thread_id, "limit": 20 }),
-            )?["messages"]
-                .clone(),
-        )?;
+        let codex_sub_msgs = assert_thread_network_matches_server_db(world, &codex_thread_id)?;
         let codex_sub_assistant = codex_sub_msgs
             .iter()
-            .find(|m| m.id == codex_sub_aid)
+            .find(|m| unqualified_entity_id(&m.id) == raw_codex_sub_aid)
             .context("codex subagent assistant message missing")?;
         ensure!(
             codex_sub_assistant.parts.iter().any(|p| matches!(
@@ -1291,18 +1360,18 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         world.hit("acp.subagent_lifecycle_verified");
 
-        // 7. End-to-End Desktop Live Chat Push (`open_async_subscribe`) & Multi-Turn Warm Session
-        //    ACP Payload Deduplication Verification.
-        let local_pubkey = world
+        // 7. End-to-End Live Chat Push (`open_async_subscribe`) & Multi-Turn Warm Session
+        //    ACP Payload Deduplication Verification over turmoil TCP + Noise_XX + yamux to remote-a.
+        let remote_pubkey = world
             .servers
-            .get("local-server")
+            .get(REMOTE_HOST)
             .and_then(|s| s.server_pubkey())
-            .context("local-server server_pubkey missing")?;
+            .context("remote-a server_pubkey missing")?;
         let client_kp = world.client_keypair("ui-client")?;
         let live_transport = world.connect_raw_transport(
-            &format!("local-server:{}", crate::world::SIM_PORT),
+            &format!("{REMOTE_HOST}:{}", crate::world::SIM_PORT),
             client_kp,
-            Some(local_pubkey),
+            Some(remote_pubkey),
             TcpAuthMode::Key,
             "Sim Desktop Live Chat",
         )?;
@@ -1326,8 +1395,8 @@ pub fn run(seed: u64) -> Result<u64> {
             Ok(handle.abort_handle())
         })?;
 
-        let live_conv = world.server_call(
-            "local-server",
+        let live_conv = remote_call(
+            world,
             "chat.thread.create",
             json!({
                 "title": format!("Desktop Live Chat Conv {seed}"),
@@ -1337,6 +1406,7 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("chat.thread.create must return thread.id")?
             .to_owned();
+        let raw_live_thread_id = unqualified_entity_id(&live_thread_id).to_owned();
 
         // Turn 1 (fresh, multi-chunk streaming ACP turn).
         acp.enqueue_turn(SimAcpScriptedTurn {
@@ -1356,8 +1426,8 @@ pub fn run(seed: u64) -> Result<u64> {
             ],
             ..SimAcpScriptedTurn::default()
         });
-        let live_send1 = world.server_call(
-            "local-server",
+        let live_send1 = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": live_thread_id,
@@ -1370,23 +1440,26 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("expected assistant_message_id for live turn 1")?
             .to_owned();
+        let raw_live_aid1 = unqualified_entity_id(&live_aid1).to_owned();
         world.wait_until(10_000, |w| {
-            let srv = w.server("local-server").unwrap();
+            // [B-ORACLE] poll remote-a DB for live turn 1 completion
+            let srv = w.server(REMOTE_HOST).unwrap();
             let list = srv.call(
                 "chat.messages.list",
-                json!({ "thread_id": live_thread_id, "limit": 50 }),
+                json!({ "thread_id": raw_live_thread_id, "limit": 50 }),
             )?;
             let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
             Ok(msgs
                 .iter()
-                .any(|m| m.id == live_aid1 && m.status == ChatMessageStatus::Completed))
+                .any(|m| m.id == raw_live_aid1 && m.status == ChatMessageStatus::Completed))
         })?;
 
         let live_provider_sid = {
-            let snap = world.server("local-server").unwrap().snapshot()?;
+            // [B-ORACLE] read provider_session_id from remote-a snapshot
+            let snap = world.server(REMOTE_HOST).unwrap().snapshot()?;
             snap.acp_sessions
                 .iter()
-                .find(|s| s.thread_id == live_thread_id)
+                .find(|s| s.thread_id == raw_live_thread_id)
                 .and_then(|s| s.provider_session_id.clone())
                 .context("expected provider_session_id for live_thread_id after turn 1")?
         };
@@ -1405,8 +1478,8 @@ pub fn run(seed: u64) -> Result<u64> {
             ],
             ..SimAcpScriptedTurn::default()
         });
-        let live_send2 = world.server_call(
-            "local-server",
+        let live_send2 = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": live_thread_id,
@@ -1419,16 +1492,18 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("expected assistant_message_id for live turn 2")?
             .to_owned();
+        let raw_live_aid2 = unqualified_entity_id(&live_aid2).to_owned();
         world.wait_until(10_000, |w| {
-            let srv = w.server("local-server").unwrap();
+            // [B-ORACLE] poll remote-a DB for live turn 2 completion
+            let srv = w.server(REMOTE_HOST).unwrap();
             let list = srv.call(
                 "chat.messages.list",
-                json!({ "thread_id": live_thread_id, "limit": 50 }),
+                json!({ "thread_id": raw_live_thread_id, "limit": 50 }),
             )?;
             let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
             Ok(msgs
                 .iter()
-                .any(|m| m.id == live_aid2 && m.status == ChatMessageStatus::Completed))
+                .any(|m| m.id == raw_live_aid2 && m.status == ChatMessageStatus::Completed))
         })?;
 
         // Turn 3 (warm, same ACP session).
@@ -1439,8 +1514,8 @@ pub fn run(seed: u64) -> Result<u64> {
             })],
             ..SimAcpScriptedTurn::default()
         });
-        let live_send3 = world.server_call(
-            "local-server",
+        let live_send3 = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": live_thread_id,
@@ -1453,17 +1528,68 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("expected assistant_message_id for live turn 3")?
             .to_owned();
+        let raw_live_aid3 = unqualified_entity_id(&live_aid3).to_owned();
         world.wait_until(10_000, |w| {
-            let srv = w.server("local-server").unwrap();
+            // [B-ORACLE] poll remote-a DB for live turn 3 completion
+            let srv = w.server(REMOTE_HOST).unwrap();
             let list = srv.call(
                 "chat.messages.list",
-                json!({ "thread_id": live_thread_id, "limit": 50 }),
+                json!({ "thread_id": raw_live_thread_id, "limit": 50 }),
             )?;
             let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
             Ok(msgs
                 .iter()
-                .any(|m| m.id == live_aid3 && m.status == ChatMessageStatus::Completed))
+                .any(|m| m.id == raw_live_aid3 && m.status == ChatMessageStatus::Completed))
         })?;
+
+        // Verify all 3 streamed turns fetched over network match Server DB completely
+        // (no missing chunks/parts, no duplicate sequences).
+        let live_net_msgs = assert_thread_network_matches_server_db(world, &live_thread_id)?;
+        let net_t1_text: String = live_net_msgs
+            .iter()
+            .find(|m| unqualified_entity_id(&m.id) == raw_live_aid1)
+            .context("live_aid1 missing over network")?
+            .parts
+            .iter()
+            .filter_map(|p| match p {
+                ChatContentPart::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        ensure!(
+            net_t1_text == "Live chunk 1. Live chunk 2. Live chunk 3.",
+            "streamed live turn 1 text incomplete over network: {net_t1_text:?}"
+        );
+        let net_t2_text: String = live_net_msgs
+            .iter()
+            .find(|m| unqualified_entity_id(&m.id) == raw_live_aid2)
+            .context("live_aid2 missing over network")?
+            .parts
+            .iter()
+            .filter_map(|p| match p {
+                ChatContentPart::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        ensure!(
+            net_t2_text == "Warm turn 2 part A. Warm turn 2 part B.",
+            "streamed live turn 2 text incomplete over network: {net_t2_text:?}"
+        );
+        let net_t3_text: String = live_net_msgs
+            .iter()
+            .find(|m| unqualified_entity_id(&m.id) == raw_live_aid3)
+            .context("live_aid3 missing over network")?
+            .parts
+            .iter()
+            .filter_map(|p| match p {
+                ChatContentPart::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        ensure!(
+            net_t3_text == "Warm turn 3 completed cleanly.",
+            "streamed live turn 3 text incomplete over network: {net_t3_text:?}"
+        );
 
         // Verify all 3 turns ran on the SAME warm session and pass ACP payload dedup invariants.
         let live_session_turns: Vec<_> = acp
@@ -1487,7 +1613,7 @@ pub fn run(seed: u64) -> Result<u64> {
         // Wait until the real AsyncSubscribeStream receives both `PushFrame::ChatDelta` and
         // `PushFrame::StateChanged { topic: "chat", .. }`.
         let frames_wait = Arc::clone(&captured_frames);
-        let live_tid_wait = live_thread_id.clone();
+        let live_tid_wait = raw_live_thread_id.clone();
         world.wait_until(5_000, |_| {
             let frames = frames_wait.lock().unwrap();
             let has_delta = frames.iter().any(|f| {
@@ -1522,7 +1648,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 message,
                 ..
             } = frame
-                && thread_id == &live_thread_id
+                && thread_id == &raw_live_thread_id
             {
                 let parsed_patch = patch
                     .clone()
@@ -1539,7 +1665,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     applied_delta_count += 1;
                 }
                 pure_delta_events.push(BackendEvent::ChatDelta {
-                    host_id: "local".to_owned(),
+                    host_id: REMOTE_HOST.to_owned(),
                     thread_id: thread_id.clone(),
                     patch: patch.clone(),
                     message: message.clone(),
@@ -1552,7 +1678,7 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         let live_msg1_text: String = local_msgs
             .iter()
-            .find(|m| m.id == live_aid1)
+            .find(|m| m.id == raw_live_aid1)
             .context("live assistant message 1 missing from ChatDeltaPatch-updated local_msgs")?
             .parts
             .iter()
@@ -1579,7 +1705,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     card_id,
                     ..
                 } => Some(BackendEvent::Host {
-                    host_id: "local".to_owned(),
+                    host_id: REMOTE_HOST.to_owned(),
                     event: AppEvent::Changed {
                         topic: "chat",
                         card_id: card_id.clone(),
@@ -1620,8 +1746,8 @@ pub fn run(seed: u64) -> Result<u64> {
         // =====================================================================
         {
             // (1a) Mid-handshake `chat.cancel` race during delayed `initialize`/`session/new`:
-            let hs_cancel_tid = world.server_call(
-                "local-server",
+            let hs_cancel_tid = remote_call(
+                world,
                 "chat.thread.create",
                 json!({
                     "scope_id": canban_types::GLOBAL_PROJECT_ID,
@@ -1631,14 +1757,15 @@ pub fn run(seed: u64) -> Result<u64> {
                 .as_str()
                 .context("mid-handshake cancel thread missing id")?
                 .to_owned();
+            let raw_hs_cancel_tid = unqualified_entity_id(&hs_cancel_tid).to_owned();
             acp.set_handshake_delay_ms(400);
             let prompts_before_hs_cancel = acp
                 .prompt_telemetry()
                 .into_iter()
-                .filter(|t| t.thread_id.as_deref() == Some(hs_cancel_tid.as_str()))
+                .filter(|t| t.thread_id.as_deref() == Some(raw_hs_cancel_tid.as_str()))
                 .count();
-            let hs_send = world.server_call(
-                "local-server",
+            let hs_send = remote_call(
+                world,
                 "chat.send",
                 json!({
                     "thread_id": hs_cancel_tid,
@@ -1651,30 +1778,28 @@ pub fn run(seed: u64) -> Result<u64> {
                 .as_str()
                 .context("hs_send missing assistant_message_id")?
                 .to_owned();
+            let raw_hs_aid = unqualified_entity_id(&hs_aid).to_owned();
             // Advance 100ms (strictly inside the 400ms handshake delay!), then cancel!
             world.advance(Duration::from_millis(100))?;
-            let _ = world.server_call(
-                "local-server",
-                "chat.cancel",
-                json!({ "thread_id": hs_cancel_tid }),
-            )?;
+            let _ = remote_call(world, "chat.cancel", json!({ "thread_id": hs_cancel_tid }))?;
             world.wait_until(5_000, |w| {
-                let srv = w.server("local-server").unwrap();
+                // [B-ORACLE] poll remote-a DB for mid-handshake cancel settlement
+                let srv = w.server(REMOTE_HOST).unwrap();
                 let list = srv.call(
                     "chat.messages.list",
-                    json!({ "thread_id": hs_cancel_tid, "limit": 20 }),
+                    json!({ "thread_id": raw_hs_cancel_tid, "limit": 20 }),
                 )?;
                 let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
                 Ok(msgs
                     .iter()
-                    .any(|m| m.id == hs_aid && m.status != ChatMessageStatus::Streaming))
+                    .any(|m| m.id == raw_hs_aid && m.status != ChatMessageStatus::Streaming))
             })?;
             // Advance past handshake delay to ensure no zombie `session/prompt` arrives late!
             world.advance(Duration::from_millis(900))?;
             let prompts_after_hs_cancel = acp
                 .prompt_telemetry()
                 .into_iter()
-                .filter(|t| t.thread_id.as_deref() == Some(hs_cancel_tid.as_str()))
+                .filter(|t| t.thread_id.as_deref() == Some(raw_hs_cancel_tid.as_str()))
                 .count();
             ensure!(
                 prompts_after_hs_cancel == prompts_before_hs_cancel,
@@ -1682,8 +1807,8 @@ pub fn run(seed: u64) -> Result<u64> {
             );
 
             // (1b) Mid-handshake `chat.steer` race during delayed `initialize`/`session/new`:
-            let hs_steer_tid = world.server_call(
-                "local-server",
+            let hs_steer_tid = remote_call(
+                world,
                 "chat.thread.create",
                 json!({
                     "scope_id": canban_types::GLOBAL_PROJECT_ID,
@@ -1693,6 +1818,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 .as_str()
                 .context("mid-handshake steer thread missing id")?
                 .to_owned();
+            let raw_hs_steer_tid = unqualified_entity_id(&hs_steer_tid).to_owned();
             acp.enqueue_turn(SimAcpScriptedTurn {
                 updates: vec![json!({
                     "sessionUpdate": "agent_message_chunk",
@@ -1700,8 +1826,8 @@ pub fn run(seed: u64) -> Result<u64> {
                 })],
                 ..SimAcpScriptedTurn::default()
             });
-            let _ = world.server_call(
-                "local-server",
+            let _ = remote_call(
+                world,
                 "chat.send",
                 json!({
                     "thread_id": hs_steer_tid,
@@ -1711,8 +1837,8 @@ pub fn run(seed: u64) -> Result<u64> {
                 }),
             )?;
             world.advance(Duration::from_millis(100))?;
-            let hs_steer_resp = world.server_call(
-                "local-server",
+            let hs_steer_resp = remote_call(
+                world,
                 "chat.steer",
                 json!({
                     "thread_id": hs_steer_tid,
@@ -1724,21 +1850,23 @@ pub fn run(seed: u64) -> Result<u64> {
                 .as_str()
                 .context("hs_steer missing assistant_message_id")?
                 .to_owned();
+            let raw_hs_steer_aid = unqualified_entity_id(&hs_steer_aid).to_owned();
             acp.set_handshake_delay_ms(0);
             world.wait_until(8_000, |w| {
-                let srv = w.server("local-server").unwrap();
+                // [B-ORACLE] poll remote-a DB for mid-handshake steer completion
+                let srv = w.server(REMOTE_HOST).unwrap();
                 let list = srv.call(
                     "chat.messages.list",
-                    json!({ "thread_id": hs_steer_tid, "limit": 20 }),
+                    json!({ "thread_id": raw_hs_steer_tid, "limit": 20 }),
                 )?;
                 let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
                 Ok(msgs
                     .iter()
-                    .any(|m| m.id == hs_steer_aid && m.status == ChatMessageStatus::Completed))
+                    .any(|m| m.id == raw_hs_steer_aid && m.status == ChatMessageStatus::Completed))
             })?;
             let max_conc = acp
                 .max_concurrent_prompts_by_thread()
-                .get(&hs_steer_tid)
+                .get(&raw_hs_steer_tid)
                 .copied()
                 .unwrap_or(0);
             ensure!(
@@ -1748,9 +1876,9 @@ pub fn run(seed: u64) -> Result<u64> {
             world.hit("acp.mid_handshake_cancel_steer_zero_zombie");
 
             // (2) Offline `chat.steer` -> offline `chat.cancel` via `WebSyncEngine` suppresses
-            //     `trigger_turn` on reconnect replay!
-            let suppress_tid = world.server_call(
-                "local-server",
+            //     `trigger_turn` on reconnect replay over turmoil TCP!
+            let suppress_tid = remote_call(
+                world,
                 "chat.thread.create",
                 json!({
                     "scope_id": canban_types::GLOBAL_PROJECT_ID,
@@ -1760,14 +1888,16 @@ pub fn run(seed: u64) -> Result<u64> {
                 .as_str()
                 .context("suppress thread missing id")?
                 .to_owned();
+            let raw_suppress_tid = unqualified_entity_id(&suppress_tid).to_owned();
             let mut web_eng = canban_ui::web_sync::WebSyncEngine::new();
-            web_eng.update_server_snapshot(world.server("local-server").unwrap().snapshot()?);
+            // [B-SETUP] seed WebSyncEngine snapshot from remote-a
+            web_eng.update_server_snapshot(world.server(REMOTE_HOST).unwrap().snapshot()?);
             let t_off = world.now_ms();
             let _ = web_eng
                 .try_enqueue_offline(
                     "chat.steer",
                     &json!({
-                        "thread_id": suppress_tid,
+                        "thread_id": raw_suppress_tid,
                         "client_request_key": format!("off-steer-cancel-{seed}"),
                         "text": "Steered while offline then cancelled before reconnect",
                     }),
@@ -1777,33 +1907,33 @@ pub fn run(seed: u64) -> Result<u64> {
             let _ = web_eng
                 .try_enqueue_offline(
                     "chat.cancel",
-                    &json!({ "thread_id": suppress_tid }),
+                    &json!({ "thread_id": raw_suppress_tid }),
                     t_off + 10,
                 )
                 .context("chat.cancel must queue offline")??;
             let prompts_before_suppress = acp
                 .prompt_telemetry()
                 .into_iter()
-                .filter(|t| t.thread_id.as_deref() == Some(suppress_tid.as_str()))
+                .filter(|t| t.thread_id.as_deref() == Some(raw_suppress_tid.as_str()))
                 .count();
             while let Some(replay) = web_eng.next_ready_replay(world.now_ms()) {
-                let resp = world.server_call("local-server", replay.method, replay.params)?;
+                let resp = remote_call(world, replay.method, replay.params)?;
                 let _ = web_eng.record_replay_ok(&replay.mutation_id, &resp, world.now_ms());
             }
             world.advance(Duration::from_millis(300))?;
             let prompts_after_suppress = acp
                 .prompt_telemetry()
                 .into_iter()
-                .filter(|t| t.thread_id.as_deref() == Some(suppress_tid.as_str()))
+                .filter(|t| t.thread_id.as_deref() == Some(raw_suppress_tid.as_str()))
                 .count();
             ensure!(
                 prompts_after_suppress == prompts_before_suppress,
                 "offline chat.steer followed by offline chat.cancel MUST suppress trigger_turn on replay (before={prompts_before_suppress}, after={prompts_after_suppress})"
             );
 
-            // (3) Offline multi-send (`k1`, `k2`) replay on same thread never strands Turn #2!
-            let multi_tid = world.server_call(
-                "local-server",
+            // (3) Offline multi-send (`k1`, `k2`) replay on same thread over network never strands Turn #2!
+            let multi_tid = remote_call(
+                world,
                 "chat.thread.create",
                 json!({
                     "scope_id": canban_types::GLOBAL_PROJECT_ID,
@@ -1813,6 +1943,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 .as_str()
                 .context("multi_tid missing id")?
                 .to_owned();
+            let raw_multi_tid = unqualified_entity_id(&multi_tid).to_owned();
             acp.enqueue_turn(SimAcpScriptedTurn {
                 updates: vec![json!({
                     "sessionUpdate": "agent_message_chunk",
@@ -1829,14 +1960,15 @@ pub fn run(seed: u64) -> Result<u64> {
                 ..SimAcpScriptedTurn::default()
             });
             let mut multi_eng = canban_ui::web_sync::WebSyncEngine::new();
-            multi_eng.update_server_snapshot(world.server("local-server").unwrap().snapshot()?);
+            // [B-SETUP] seed WebSyncEngine snapshot from remote-a
+            multi_eng.update_server_snapshot(world.server(REMOTE_HOST).unwrap().snapshot()?);
             let k1 = format!("off-multi-k1-{seed}");
             let k2 = format!("off-multi-k2-{seed}");
             let _ = multi_eng
                 .try_enqueue_offline(
                     "chat.send",
                     &json!({
-                        "thread_id": multi_tid,
+                        "thread_id": raw_multi_tid,
                         "client_request_key": k1,
                         "text": "Offline turn 1",
                         "trigger_turn": true,
@@ -1848,7 +1980,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 .try_enqueue_offline(
                     "chat.send",
                     &json!({
-                        "thread_id": multi_tid,
+                        "thread_id": raw_multi_tid,
                         "client_request_key": k2,
                         "text": "Offline turn 2",
                         "trigger_turn": true,
@@ -1856,43 +1988,47 @@ pub fn run(seed: u64) -> Result<u64> {
                     world.now_ms() + 5,
                 )
                 .context("k2 must queue offline")??;
-            // Replay FIFO through `WebSyncEngine` (handling transient retry if Turn #1 is active):
+            // Replay FIFO through `WebSyncEngine` over real MultiHostClient -> remote-a
+            // (handling transient retry if Turn #1 is active):
             let mut replayed_k2_ok = false;
-            world.wait_until(10_000, |w| {
-                if !multi_eng.has_queued_ops() {
-                    return Ok(true);
-                }
-                if let Some(replay) = multi_eng.next_ready_replay(w.now_ms()) {
-                    match w
-                        .server("local-server")
-                        .unwrap()
-                        .call(replay.method, replay.params)
-                    {
+            let replay_deadline = world.elapsed_ms().saturating_add(10_000);
+            while multi_eng.has_queued_ops() {
+                ensure!(
+                    world.elapsed_ms() < replay_deadline,
+                    "offline multi-send replay timed out after 10s virtual time"
+                );
+                if let Some(replay) = multi_eng.next_ready_replay(world.now_ms()) {
+                    match remote_call(world, replay.method, replay.params) {
                         Ok(resp) => {
                             if replay.mutation_id == k2 {
                                 replayed_k2_ok = true;
                             }
-                            let _ =
-                                multi_eng.record_replay_ok(&replay.mutation_id, &resp, w.now_ms());
+                            let _ = multi_eng.record_replay_ok(
+                                &replay.mutation_id,
+                                &resp,
+                                world.now_ms(),
+                            );
                         }
                         Err(err) => {
                             let _ = multi_eng.record_replay_err(
                                 &replay.mutation_id,
                                 &err.to_string(),
                                 false,
-                                w.now_ms(),
+                                world.now_ms(),
                             );
                         }
                     }
+                } else {
+                    world.step_once()?;
                 }
-                Ok(!multi_eng.has_queued_ops())
-            })?;
+            }
             ensure!(replayed_k2_ok, "k2 failed to replay cleanly");
             world.wait_until(10_000, |w| {
-                let srv = w.server("local-server").unwrap();
+                // [B-ORACLE] poll remote-a DB for both multi-send turns completing
+                let srv = w.server(REMOTE_HOST).unwrap();
                 let list = srv.call(
                     "chat.messages.list",
-                    json!({ "thread_id": multi_tid, "limit": 20 }),
+                    json!({ "thread_id": raw_multi_tid, "limit": 20 }),
                 )?;
                 let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
                 let completed_bot_replies = msgs
@@ -1907,11 +2043,12 @@ pub fn run(seed: u64) -> Result<u64> {
                     .any(|m| m.status == ChatMessageStatus::Streaming);
                 Ok(completed_bot_replies >= 2 && !any_streaming)
             })?;
+            let _ = assert_thread_network_matches_server_db(world, &multi_tid)?;
             world.hit("acp.offline_multi_send_and_steer_cancel_verified");
 
             // (4) Archiving a thread mid-stream cancels active ACP turn & rejects new sends (409 / archived)!
-            let arch_tid = world.server_call(
-                "local-server",
+            let arch_tid = remote_call(
+                world,
                 "chat.thread.create",
                 json!({
                     "scope_id": canban_types::GLOBAL_PROJECT_ID,
@@ -1921,6 +2058,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 .as_str()
                 .context("arch_tid missing id")?
                 .to_owned();
+            let raw_arch_tid = unqualified_entity_id(&arch_tid).to_owned();
             acp.enqueue_turn(SimAcpScriptedTurn {
                 updates: vec![
                     json!({
@@ -1935,8 +2073,8 @@ pub fn run(seed: u64) -> Result<u64> {
                 permission_request: Some(SimAcpPermissionSpec::default()),
                 ..SimAcpScriptedTurn::default()
             });
-            let arch_send = world.server_call(
-                "local-server",
+            let arch_send = remote_call(
+                world,
                 "chat.send",
                 json!({
                     "thread_id": arch_tid,
@@ -1949,47 +2087,49 @@ pub fn run(seed: u64) -> Result<u64> {
                 .as_str()
                 .context("arch_send missing assistant_message_id")?
                 .to_owned();
+            let raw_arch_aid = unqualified_entity_id(&arch_aid).to_owned();
             world.wait_until(5_000, |w| {
-                let snap = w.server("local-server").unwrap().snapshot()?;
+                // [B-ORACLE] poll remote-a DB for active ACP session
+                let snap = w.server(REMOTE_HOST).unwrap().snapshot()?;
                 Ok(snap
                     .acp_sessions
                     .iter()
-                    .any(|s| s.thread_id == arch_tid && s.state.is_active()))
+                    .any(|s| s.thread_id == raw_arch_tid && s.state.is_active()))
             })?;
-            let _ = world.server_call(
-                "local-server",
+            let _ = remote_call(
+                world,
                 "chat.thread.update",
                 json!({ "thread_id": arch_tid, "archived": true }),
             )?;
             world.wait_until(5_000, |w| {
-                let srv = w.server("local-server").unwrap();
+                // [B-ORACLE] poll remote-a DB for archive cancellation settlement
+                let srv = w.server(REMOTE_HOST).unwrap();
                 let snap = srv.snapshot()?;
                 let inactive = !snap
                     .acp_sessions
                     .iter()
-                    .any(|s| s.thread_id == arch_tid && s.state.is_active());
+                    .any(|s| s.thread_id == raw_arch_tid && s.state.is_active());
                 let list = srv.call(
                     "chat.messages.list",
-                    json!({ "thread_id": arch_tid, "limit": 20 }),
+                    json!({ "thread_id": raw_arch_tid, "limit": 20 }),
                 )?;
                 let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
                 let settled = msgs
                     .iter()
-                    .any(|m| m.id == arch_aid && m.status != ChatMessageStatus::Streaming);
+                    .any(|m| m.id == raw_arch_aid && m.status != ChatMessageStatus::Streaming);
                 Ok(inactive && settled)
             })?;
-            let rejected_err = world
-                .server_call(
-                    "local-server",
-                    "chat.send",
-                    json!({
-                        "thread_id": arch_tid,
-                        "client_request_key": format!("arch-rejected-{seed}"),
-                        "text": "Must be rejected on archived thread",
-                    }),
-                )
-                .expect_err("chat.send on archived thread MUST be rejected")
-                .to_string();
+            let rejected_err = remote_call(
+                world,
+                "chat.send",
+                json!({
+                    "thread_id": arch_tid,
+                    "client_request_key": format!("arch-rejected-{seed}"),
+                    "text": "Must be rejected on archived thread",
+                }),
+            )
+            .expect_err("chat.send on archived thread MUST be rejected")
+            .to_string();
             ensure!(
                 rejected_err.to_ascii_lowercase().contains("archived")
                     || rejected_err.contains("409"),
@@ -1998,8 +2138,8 @@ pub fn run(seed: u64) -> Result<u64> {
             world.hit("acp.archive_mid_stream_cancels_and_rejects");
 
             // (5) `chat.new_context` on virtual `thread:card:<id>` persists generation cleanly!
-            let vcard = world.server_call(
-                "local-server",
+            let vcard = remote_call(
+                world,
                 "card.create",
                 json!({
                     "project_id": canban_types::GLOBAL_PROJECT_ID,
@@ -2008,28 +2148,23 @@ pub fn run(seed: u64) -> Result<u64> {
                 }),
             )?;
             let vcard_id = vcard["id"].as_str().context("vcard missing id")?.to_owned();
-            let vcard_tid = format!("thread:card:{vcard_id}");
-            let nc_res = world.server_call(
-                "local-server",
-                "chat.new_context",
-                json!({ "thread_id": vcard_tid }),
-            )?;
+            let raw_vcard_id = unqualified_entity_id(&vcard_id).to_owned();
+            let vcard_tid = format!("thread:card:{raw_vcard_id}");
+            let nc_res = remote_call(world, "chat.new_context", json!({ "thread_id": vcard_tid }))?;
             let gen_after = nc_res["generation"].as_u64().unwrap_or(0);
             ensure!(
                 gen_after >= 2,
                 "chat.new_context on virtual thread:card:<id> must increment generation >= 2: {nc_res}"
             );
-            let nc_res_2 = world.server_call(
-                "local-server",
-                "chat.new_context",
-                json!({ "thread_id": vcard_tid }),
-            )?;
+            let nc_res_2 =
+                remote_call(world, "chat.new_context", json!({ "thread_id": vcard_tid }))?;
             let gen_after_2 = nc_res_2["generation"].as_u64().unwrap_or(0);
             ensure!(
                 gen_after_2 == gen_after + 1,
                 "second chat.new_context on virtual thread:card:<id> must persist & increment generation (first={gen_after}, second={gen_after_2}): {nc_res_2}"
             );
-            let snap_after_nc = world.server("local-server").unwrap().snapshot()?;
+            // [B-ORACLE] verify virtual card thread persisted in remote-a snapshot
+            let snap_after_nc = world.server(REMOTE_HOST).unwrap().snapshot()?;
             ensure!(
                 snap_after_nc.chat_threads.iter().any(|t| t.id == vcard_tid),
                 "virtual card thread '{vcard_tid}' must be materialized and persisted after chat.new_context"

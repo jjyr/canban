@@ -22,8 +22,8 @@ use canban_bots::{
     PendingActionStatus, SourceTrust, SubagentVisibilityTier, SwarmBoardMessageRecord,
     SwarmGroupRecord, SwarmStatus,
 };
-use canban_types::{FailpointAction, GLOBAL_PROJECT_ID};
-use serde_json::json;
+use canban_types::{FailpointAction, GLOBAL_PROJECT_ID, unqualified_entity_id};
+use serde_json::{Value, json};
 
 use crate::{
     acp_fake::{
@@ -38,29 +38,46 @@ use crate::{
     world::{SimWorld, SimWorldConfig, run_with_world},
 };
 
+const REMOTE_HOST: &str = "remote-a";
+
+fn remote_call(world: &mut SimWorld, method: &str, mut params: Value) -> Result<Value> {
+    if let Some(obj) = params.as_object_mut() {
+        obj.entry("host_id".to_owned())
+            .or_insert_with(|| Value::String(REMOTE_HOST.to_owned()));
+    }
+    world.client_call(method, params, None)
+}
+
+fn wait_remote_connected(world: &mut SimWorld) -> Result<()> {
+    world.wait_until(15_000, |w| {
+        Ok(w.client_host_summaries()
+            .iter()
+            .any(|s| s.id == REMOTE_HOST && s.is_connected()))
+    })
+}
+
 fn wait_for_completed_message(
     world: &mut SimWorld,
     thread_id: &str,
     msg_id: &str,
 ) -> Result<ChatMessage> {
-    let tid = thread_id.to_owned();
-    let mid = msg_id.to_owned();
-    let mut result_msg: Option<ChatMessage> = None;
+    let raw_tid = unqualified_entity_id(thread_id).to_owned();
+    let raw_mid = unqualified_entity_id(msg_id).to_owned();
     world.wait_until(12_000, |w| {
-        let srv = w.server("local-server").unwrap();
+        // [B-ORACLE] poll remote server DB for message completion before fetching via client RPC
+        let srv = w.server(REMOTE_HOST).unwrap();
         let list = srv.call(
             "chat.messages.list",
-            json!({ "thread_id": tid, "limit": 50 }),
+            json!({ "thread_id": raw_tid, "limit": 50 }),
         )?;
         let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
-        if let Some(m) = msgs.into_iter().find(|m| m.id == mid) {
+        if let Some(m) = msgs.into_iter().find(|m| m.id == raw_mid) {
             if m.status == ChatMessageStatus::Completed {
-                result_msg = Some(m);
                 return Ok(true);
             }
             if m.status != ChatMessageStatus::Streaming {
                 anyhow::bail!(
-                    "message '{mid}' in thread '{tid}' ended in unexpected status {:?}: {:?}",
+                    "message '{raw_mid}' in thread '{raw_tid}' ended in unexpected status {:?}: {:?}",
                     m.status,
                     m.parts
                 );
@@ -68,7 +85,18 @@ fn wait_for_completed_message(
         }
         Ok(false)
     })?;
-    result_msg.with_context(|| format!("completed message '{msg_id}' missing"))
+    let net_list = remote_call(
+        world,
+        "chat.messages.list",
+        json!({ "thread_id": thread_id, "limit": 50 }),
+    )?;
+    let net_msgs: Vec<ChatMessage> = serde_json::from_value(net_list["messages"].clone())?;
+    net_msgs
+        .into_iter()
+        .find(|m| {
+            unqualified_entity_id(&m.id) == raw_mid && m.status == ChatMessageStatus::Completed
+        })
+        .with_context(|| format!("completed message '{msg_id}' missing over network"))
 }
 
 fn create_conv_thread(
@@ -83,7 +111,7 @@ fn create_conv_thread(
     if let Some(agent) = acp_agent {
         params["acp_agent"] = json!(agent);
     }
-    let res = world.server_call("local-server", "chat.thread.create", params)?;
+    let res = remote_call(world, "chat.thread.create", params)?;
     let tid = res["thread"]["id"]
         .as_str()
         .context("chat.thread.create missing thread.id")?
@@ -93,21 +121,25 @@ fn create_conv_thread(
 
 pub fn run(seed: u64) -> Result<u64> {
     let mut cfg = SimWorldConfig::desktop_default(seed, "acp_subagent_protocols");
-    cfg.remote_hosts = vec![];
+    cfg.remote_hosts = vec![REMOTE_HOST.into()];
     run_with_world(cfg, |world| {
         let mut oracle = InvariantOracle::default();
+        wait_remote_connected(world)?;
+        // [B-SETUP] attach scripted ACP transport on remote-a
         let acp = world
-            .acp("local-server")
-            .context("local-server SimAcpTransport missing")?;
+            .acp(REMOTE_HOST)
+            .context("remote-a SimAcpTransport missing")?;
 
         // =====================================================================
         // 1. Claude Code: nested depth-1 + depth-2 subagent + mid-child permission
         //    (`acp.subagent.permission_mid_child`) + `agent_id` resume aliasing
         // =====================================================================
         let claude_thread = create_conv_thread(world, "Claude ACP Subagents", Some("agy"))?;
+        let raw_claude_thread = unqualified_entity_id(&claude_thread).to_owned();
         let agent_alias = format!("claude-agent-alias-{seed}");
 
-        world.failpoints("local-server").arm(
+        // [B-SETUP] arm mid-child permission failpoint on remote-a
+        world.failpoints(REMOTE_HOST).arm(
             FP_ACP_SUBAGENT_PERMISSION_MID_CHILD,
             FailpointAction::FailOnce("inject mid-child Claude permission prompt".into()),
         );
@@ -117,8 +149,8 @@ pub fn run(seed: u64) -> Result<u64> {
             false,
         ));
 
-        let send_claude = world.server_call(
-            "local-server",
+        let send_claude = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": claude_thread,
@@ -130,21 +162,23 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("missing assistant_message_id for Claude nested turn")?
             .to_owned();
+        let raw_claude_msg_id = unqualified_entity_id(&claude_msg_id).to_owned();
 
         // Wait until the mid-child permission prompt pauses the subagent in `WaitingPermission`.
         let mut open_action_id = String::new();
         world.wait_until(10_000, |w| {
-            let srv = w.server("local-server").unwrap();
+            // [B-ORACLE] poll remote-a DB for active_orchestration badge + open permission
+            let srv = w.server(REMOTE_HOST).unwrap();
             let snap = srv.snapshot()?;
             let badge_ok = snap.chat_threads.iter().any(|t| {
-                t.id == claude_thread
+                t.id == raw_claude_thread
                     && t.active_orchestration
                         .as_ref()
                         .is_some_and(|b| b.waiting_permission_count == 1)
             });
             if badge_ok
                 && let Some(act) = snap.pending_actions.iter().find(|a| {
-                    a.thread_id == claude_thread && a.kind == "permission" && a.status.is_open()
+                    a.thread_id == raw_claude_thread && a.kind == "permission" && a.status.is_open()
                 })
             {
                 open_action_id = act.id.clone();
@@ -154,8 +188,8 @@ pub fn run(seed: u64) -> Result<u64> {
         })?;
 
         // Verify the correlated `AgentRun` is in `WaitingPermission` with `pending_action_id` linked.
-        let paused_runs_val = world.server_call(
-            "local-server",
+        let paused_runs_val = remote_call(
+            world,
             "agent.runs.list",
             json!({ "thread_id": claude_thread, "include_nested": true }),
         )?;
@@ -166,15 +200,19 @@ pub fn run(seed: u64) -> Result<u64> {
             .find(|r| r.status == AgentRunStatus::WaitingPermission)
             .context("expected an AgentRun in WaitingPermission while mid-child prompt is open")?;
         ensure!(
-            waiting_run.pending_action_id.as_deref() == Some(open_action_id.as_str()),
+            waiting_run
+                .pending_action_id
+                .as_deref()
+                .map(unqualified_entity_id)
+                == Some(open_action_id.as_str()),
             "expected pending_action_id={open_action_id}, got {:?}",
             waiting_run.pending_action_id
         );
         oracle.check_step_invariants(world)?;
 
         // Approve the mid-child permission via `action.resolve` and verify clean clearing.
-        world.server_call(
-            "local-server",
+        remote_call(
+            world,
             "action.resolve",
             json!({
                 "action_id": open_action_id,
@@ -185,14 +223,15 @@ pub fn run(seed: u64) -> Result<u64> {
         )?;
 
         let claude_msg = wait_for_completed_message(world, &claude_thread, &claude_msg_id)?;
-        world.failpoints("local-server").clear();
+        world.failpoints(REMOTE_HOST).clear();
 
         // Check `active_orchestration.waiting_permission_count == 0` after resolution & completion.
-        let post_snap = world.server("local-server").unwrap().snapshot()?;
+        // [B-ORACLE] verify server snapshot cleared waiting_permission_count
+        let post_snap = world.server(REMOTE_HOST).unwrap().snapshot()?;
         let claude_summary = post_snap
             .chat_threads
             .iter()
-            .find(|t| t.id == claude_thread)
+            .find(|t| t.id == raw_claude_thread)
             .context("claude_thread missing from snapshot")?;
         let waiting_after = claude_summary
             .active_orchestration
@@ -254,16 +293,16 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // `agent.runs.list(include_nested: false)` returns depth-1 only; `true` returns full tree.
         let top_only: Vec<AgentRunRecord> = serde_json::from_value(
-            world.server_call(
-                "local-server",
+            remote_call(
+                world,
                 "agent.runs.list",
                 json!({ "thread_id": claude_thread, "include_nested": false }),
             )?["runs"]
                 .clone(),
         )?;
         let all_runs: Vec<AgentRunRecord> = serde_json::from_value(
-            world.server_call(
-                "local-server",
+            remote_call(
+                world,
                 "agent.runs.list",
                 json!({ "thread_id": claude_thread, "include_nested": true }),
             )?["runs"]
@@ -286,7 +325,11 @@ pub fn run(seed: u64) -> Result<u64> {
             .find(|r| r.depth == 2)
             .context("depth-2 run missing")?;
         ensure!(
-            depth2_run.parent_run_id.as_deref() == Some(depth1_run.id.as_str()),
+            depth2_run
+                .parent_run_id
+                .as_deref()
+                .map(unqualified_entity_id)
+                == Some(unqualified_entity_id(&depth1_run.id)),
             "depth-2 parent_run_id {:?} != depth-1 id {}",
             depth2_run.parent_run_id,
             depth1_run.id
@@ -298,6 +341,7 @@ pub fn run(seed: u64) -> Result<u64> {
             depth2_run.step_count
         );
         let canonical_run_id = depth1_run.id.clone();
+        let raw_canonical_run_id = unqualified_entity_id(&canonical_run_id).to_owned();
 
         world.hit("acp_proto.claude_nested_depth2_verified");
         world.hit("acp_proto.claude_mid_child_permission_verified");
@@ -314,8 +358,8 @@ pub fn run(seed: u64) -> Result<u64> {
         resume_turn.updates.swap(0, 1);
         resume_turn.permission_request = Some(claude_mid_child_permission_spec(&resume_call_id));
         acp.enqueue_turn(resume_turn);
-        let send_resume = world.server_call(
-            "local-server",
+        let send_resume = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": claude_thread,
@@ -327,17 +371,19 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("missing assistant_message_id for Claude resume turn")?
             .to_owned();
+        let raw_resume_msg_id = unqualified_entity_id(&resume_msg_id).to_owned();
 
         // Wait for Turn-2 mid-child permission on the resumed canonical run.
         let mut resume_action_id = String::new();
         world.wait_until(10_000, |w| {
-            let srv = w.server("local-server").unwrap();
+            // [B-ORACLE] poll remote-a DB for Turn-2 permission action
+            let srv = w.server(REMOTE_HOST).unwrap();
             let snap = srv.snapshot()?;
             if let Some(act) = snap.pending_actions.iter().find(|a| {
-                a.thread_id == claude_thread
+                a.thread_id == raw_claude_thread
                     && a.kind == "permission"
                     && a.status.is_open()
-                    && a.message_id.as_deref() == Some(resume_msg_id.as_str())
+                    && a.message_id.as_deref() == Some(raw_resume_msg_id.as_str())
             }) {
                 resume_action_id = act.id.clone();
                 return Ok(true);
@@ -347,8 +393,8 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // Resolve Turn-2 permission and verify Turn-2 message clears `pending_action_id`
         // while Turn-1's historical card remains untouched (`status == "completed"`).
-        world.server_call(
-            "local-server",
+        remote_call(
+            world,
             "action.resolve",
             json!({
                 "action_id": resume_action_id,
@@ -373,8 +419,8 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         let msgs_after_resume: Vec<ChatMessage> = serde_json::from_value(
-            world.server_call(
-                "local-server",
+            remote_call(
+                world,
                 "chat.messages.list",
                 json!({ "thread_id": claude_thread, "limit": 20 }),
             )?["messages"]
@@ -382,7 +428,7 @@ pub fn run(seed: u64) -> Result<u64> {
         )?;
         let turn1_historical = msgs_after_resume
             .iter()
-            .find(|m| m.id == claude_msg_id)
+            .find(|m| unqualified_entity_id(&m.id) == raw_claude_msg_id)
             .context("Turn-1 message missing after Turn-2 resume")?;
         ensure!(
             turn1_historical.parts.iter().any(|p| matches!(
@@ -398,8 +444,8 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         let post_resume_runs: Vec<AgentRunRecord> = serde_json::from_value(
-            world.server_call(
-                "local-server",
+            remote_call(
+                world,
                 "agent.runs.list",
                 json!({ "thread_id": claude_thread, "include_nested": true }),
             )?["runs"]
@@ -412,19 +458,19 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         let resumed_canon = post_resume_runs
             .iter()
-            .find(|r| r.id == canonical_run_id)
+            .find(|r| unqualified_entity_id(&r.id) == raw_canonical_run_id)
             .context("canonical run missing after resume")?;
         ensure!(
             resumed_canon.generation == 2
-                && resumed_canon.message_id == resume_msg_id
+                && unqualified_entity_id(&resumed_canon.message_id) == raw_resume_msg_id
                 && resumed_canon.status == AgentRunStatus::Completed
                 && resumed_canon.pending_action_id.is_none()
                 && resumed_canon.step_count == 2,
             "expected canonical run updated to gen=2 on Turn 2 with step_count=2, got {resumed_canon:?}"
         );
 
-        let transcript_val = world.server_call(
-            "local-server",
+        let transcript_val = remote_call(
+            world,
             "agent.run.transcript",
             json!({ "thread_id": claude_thread, "run_id": canonical_run_id, "limit": 20 }),
         )?;
@@ -465,8 +511,8 @@ pub fn run(seed: u64) -> Result<u64> {
             ],
             ..SimAcpScriptedTurn::default()
         });
-        let send_resume3 = world.server_call(
-            "local-server",
+        let send_resume3 = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": claude_thread,
@@ -478,10 +524,11 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("missing assistant_message_id for Turn-3 resume")?
             .to_owned();
+        let raw_resume3_msg_id = unqualified_entity_id(&resume3_msg_id).to_owned();
         let _resume3_msg = wait_for_completed_message(world, &claude_thread, &resume3_msg_id)?;
         let post_resume3_runs: Vec<AgentRunRecord> = serde_json::from_value(
-            world.server_call(
-                "local-server",
+            remote_call(
+                world,
                 "agent.runs.list",
                 json!({ "thread_id": claude_thread, "include_nested": true }),
             )?["runs"]
@@ -489,12 +536,12 @@ pub fn run(seed: u64) -> Result<u64> {
         )?;
         let resumed3 = post_resume3_runs
             .iter()
-            .find(|r| r.id == canonical_run_id)
+            .find(|r| unqualified_entity_id(&r.id) == raw_canonical_run_id)
             .context("canonical run missing after Turn-3 one-shot resume")?;
         ensure!(
             post_resume3_runs.len() == 2
                 && resumed3.generation == 3
-                && resumed3.message_id == resume3_msg_id
+                && unqualified_entity_id(&resumed3.message_id) == raw_resume3_msg_id
                 && resumed3.summary.as_deref() == Some("Terminal-first resume succeeded"),
             "terminal-first resume failed: {resumed3:?}"
         );
@@ -508,8 +555,8 @@ pub fn run(seed: u64) -> Result<u64> {
         // =====================================================================
         let teams_thread = create_conv_thread(world, "Claude Agent Teams", Some("agy"))?;
         acp.enqueue_turn(claude_teams_turn(&format!("team-{seed}")));
-        let send_teams = world.server_call(
-            "local-server",
+        let send_teams = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": teams_thread,
@@ -565,8 +612,8 @@ pub fn run(seed: u64) -> Result<u64> {
             swarm_id.4
         );
 
-        let swarm_get = world.server_call(
-            "local-server",
+        let swarm_get = remote_call(
+            world,
             "swarm.get",
             json!({ "thread_id": teams_thread, "swarm_id": swarm_id.0 }),
         )?;
@@ -575,8 +622,8 @@ pub fn run(seed: u64) -> Result<u64> {
             swarm_rec.status == SwarmStatus::Completed && swarm_rec.plan_steps.len() == 1,
             "unexpected swarm.get record: {swarm_rec:?}"
         );
-        let board_res = world.server_call(
-            "local-server",
+        let board_res = remote_call(
+            world,
             "swarm.board.list",
             json!({ "thread_id": teams_thread, "swarm_id": swarm_id.0, "limit": 20 }),
         )?;
@@ -593,11 +640,12 @@ pub fn run(seed: u64) -> Result<u64> {
         // 4. Orphan-Child-First + Duplicate/Out-of-Order Resilience Failpoints
         // =====================================================================
         let fault_thread = create_conv_thread(world, "Orphan & Duplicate Resilience", Some("agy"))?;
-        world.failpoints("local-server").arm(
+        // [B-SETUP] arm orphan-child and duplicate/out-of-order failpoints on remote-a
+        world.failpoints(REMOTE_HOST).arm(
             FP_ACP_SUBAGENT_ORPHAN_CHILD_FIRST,
             FailpointAction::FailOnce("deliver child step before parent spawn".into()),
         );
-        world.failpoints("local-server").arm(
+        world.failpoints(REMOTE_HOST).arm(
             FP_ACP_SUBAGENT_DUPLICATE_AND_OUT_OF_ORDER,
             FailpointAction::FailOnce(
                 "duplicate completions and replay stale running frames".into(),
@@ -608,8 +656,8 @@ pub fn run(seed: u64) -> Result<u64> {
             &format!("claude-fault-agent-{seed}"),
             false,
         ));
-        let send_fault = world.server_call(
-            "local-server",
+        let send_fault = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": fault_thread,
@@ -622,11 +670,11 @@ pub fn run(seed: u64) -> Result<u64> {
             .context("missing assistant_message_id for fault turn")?
             .to_owned();
         let _fault_msg = wait_for_completed_message(world, &fault_thread, &fault_msg_id)?;
-        world.failpoints("local-server").clear();
+        world.failpoints(REMOTE_HOST).clear();
 
         let fault_runs: Vec<AgentRunRecord> = serde_json::from_value(
-            world.server_call(
-                "local-server",
+            remote_call(
+                world,
                 "agent.runs.list",
                 json!({ "thread_id": fault_thread, "include_nested": true }),
             )?["runs"]
@@ -649,8 +697,8 @@ pub fn run(seed: u64) -> Result<u64> {
                 && fault_d1.step_count == 1,
             "orphan-child-first/duplicate convergence failed on depth-1 run: {fault_d1:?}"
         );
-        let fault_items_val = world.server_call(
-            "local-server",
+        let fault_items_val = remote_call(
+            world,
             "agent.run.transcript",
             json!({ "thread_id": fault_thread, "run_id": fault_d1.id, "limit": 20 }),
         )?;
@@ -670,8 +718,8 @@ pub fn run(seed: u64) -> Result<u64> {
         let opencode_thread = create_conv_thread(world, "OpenCode ACP Task", Some("agy"))?;
         let oc_child_sid = format!("ses_opencode_{seed}");
         acp.enqueue_turn(opencode_task_turn(&format!("oc-{seed}"), &oc_child_sid));
-        let send_oc = world.server_call(
-            "local-server",
+        let send_oc = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": opencode_thread,
@@ -686,8 +734,8 @@ pub fn run(seed: u64) -> Result<u64> {
         let _oc_msg = wait_for_completed_message(world, &opencode_thread, &oc_msg_id)?;
 
         let oc_runs: Vec<AgentRunRecord> = serde_json::from_value(
-            world.server_call(
-                "local-server",
+            remote_call(
+                world,
                 "agent.runs.list",
                 json!({ "thread_id": opencode_thread, "include_nested": true }),
             )?["runs"]
@@ -709,8 +757,8 @@ pub fn run(seed: u64) -> Result<u64> {
         // =====================================================================
         let gemini_thread = create_conv_thread(world, "Gemini CLI Subagent", Some("agy"))?;
         acp.enqueue_turn(gemini_coarse_subagent_turn(&format!("gem-{seed}")));
-        let send_gem = world.server_call(
-            "local-server",
+        let send_gem = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": gemini_thread,
@@ -725,8 +773,8 @@ pub fn run(seed: u64) -> Result<u64> {
         let gem_msg = wait_for_completed_message(world, &gemini_thread, &gem_msg_id)?;
 
         let gem_runs: Vec<AgentRunRecord> = serde_json::from_value(
-            world.server_call(
-                "local-server",
+            remote_call(
+                world,
                 "agent.runs.list",
                 json!({ "thread_id": gemini_thread, "include_nested": true }),
             )?["runs"]
@@ -765,9 +813,10 @@ pub fn run(seed: u64) -> Result<u64> {
         //    0 swarm_groups, 0 Subagent parts, kept as standard ToolCall parts!
         // =====================================================================
         let pi_thread = create_conv_thread(world, "Pi Strict Negative Gate", Some("pi"))?;
+        let raw_pi_thread = unqualified_entity_id(&pi_thread).to_owned();
         acp.enqueue_turn(pi_normal_task_tool_turn(&format!("pi-{seed}")));
-        let send_pi = world.server_call(
-            "local-server",
+        let send_pi = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": pi_thread,
@@ -782,8 +831,8 @@ pub fn run(seed: u64) -> Result<u64> {
         let pi_msg = wait_for_completed_message(world, &pi_thread, &pi_msg_id)?;
 
         let pi_runs: Vec<AgentRunRecord> = serde_json::from_value(
-            world.server_call(
-                "local-server",
+            remote_call(
+                world,
                 "agent.runs.list",
                 json!({ "thread_id": pi_thread, "include_nested": true }),
             )?["runs"]
@@ -819,11 +868,12 @@ pub fn run(seed: u64) -> Result<u64> {
             "expected all pi tools (incl. task/agent/invoke_subagent/TeamCreate/SendMessage/Codebase Investigator) to remain ChatContentPart::ToolCall, got {:?}",
             pi_msg.parts
         );
-        let final_snap = world.server("local-server").unwrap().snapshot()?;
+        // [B-ORACLE] verify pi_thread snapshot summary + SQLite swarm_groups == 0
+        let final_snap = world.server(REMOTE_HOST).unwrap().snapshot()?;
         let pi_summary = final_snap
             .chat_threads
             .iter()
-            .find(|t| t.id == pi_thread)
+            .find(|t| t.id == raw_pi_thread)
             .context("pi_thread missing from snapshot")?;
         ensure!(
             pi_summary.active_orchestration.is_none(),
@@ -834,8 +884,8 @@ pub fn run(seed: u64) -> Result<u64> {
         {
             let db_path = world
                 .servers
-                .get("local-server")
-                .context("local-server handle missing")?
+                .get(REMOTE_HOST)
+                .context("remote-a handle missing")?
                 .home
                 .join("canban.sqlite");
             let conn = rusqlite::Connection::open_with_flags(
@@ -844,7 +894,7 @@ pub fn run(seed: u64) -> Result<u64> {
             )?;
             let swarm_cnt: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM swarm_groups WHERE thread_id = ?1",
-                [&pi_thread],
+                [&raw_pi_thread],
                 |r| r.get(0),
             )?;
             ensure!(
@@ -897,8 +947,8 @@ pub fn run(seed: u64) -> Result<u64> {
             ],
             ..SimAcpScriptedTurn::default()
         });
-        let send_fp = world.server_call(
-            "local-server",
+        let send_fp = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": fp_thread,
@@ -912,8 +962,8 @@ pub fn run(seed: u64) -> Result<u64> {
             .to_owned();
         let fp_msg = wait_for_completed_message(world, &fp_thread, &fp_msg_id)?;
         let fp_runs: Vec<AgentRunRecord> = serde_json::from_value(
-            world.server_call(
-                "local-server",
+            remote_call(
+                world,
                 "agent.runs.list",
                 json!({ "thread_id": fp_thread, "include_nested": true }),
             )?["runs"]
@@ -949,6 +999,7 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // Depth-2 child permission surfacing on depth-1 inline card + oversized inline bounds (M3).
         let d2_thread = create_conv_thread(world, "Depth-2 Perm & Bounds", Some("agy"))?;
+        let raw_d2_thread = unqualified_entity_id(&d2_thread).to_owned();
         let d2_p1 = format!("toolu_d2_p1_{seed}");
         let d2_p2 = format!("toolu_d2_p2_{seed}");
         let d2_step = format!("toolu_d2_step_{seed}");
@@ -1009,8 +1060,8 @@ pub fn run(seed: u64) -> Result<u64> {
             permission_request: Some(claude_mid_child_permission_spec(&d2_p2)),
             ..SimAcpScriptedTurn::default()
         });
-        let send_d2 = world.server_call(
-            "local-server",
+        let send_d2 = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": d2_thread,
@@ -1022,15 +1073,17 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("missing assistant_message_id for depth-2 perm turn")?
             .to_owned();
+        let raw_d2_msg_id = unqualified_entity_id(&d2_msg_id).to_owned();
         let mut d2_act_id = String::new();
         world.wait_until(10_000, |w| {
-            let srv = w.server("local-server").unwrap();
+            // [B-ORACLE] poll remote-a DB for surfaced depth-2 permission on depth-1 card
+            let srv = w.server(REMOTE_HOST).unwrap();
             let list = srv.call(
                 "chat.messages.list",
-                json!({ "thread_id": d2_thread, "limit": 20 }),
+                json!({ "thread_id": raw_d2_thread, "limit": 20 }),
             )?;
             let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
-            if let Some(m) = msgs.iter().find(|m| m.id == d2_msg_id)
+            if let Some(m) = msgs.iter().find(|m| m.id == raw_d2_msg_id)
                 && let Some(act_id) = m.parts.iter().find_map(|p| match p {
                     ChatContentPart::Subagent {
                         depth: 1,
@@ -1046,8 +1099,8 @@ pub fn run(seed: u64) -> Result<u64> {
             }
             Ok(false)
         })?;
-        world.server_call(
-            "local-server",
+        remote_call(
+            world,
             "action.resolve",
             json!({
                 "action_id": d2_act_id,
@@ -1098,8 +1151,8 @@ pub fn run(seed: u64) -> Result<u64> {
         // =====================================================================
         // 9. Async `BotDelegation` Surviving Caller Turn `Idle` (B1)
         // =====================================================================
-        let helper_bot_res = world.server_call(
-            "local-server",
+        let helper_bot_res = remote_call(
+            world,
             "bot.create",
             json!({
                 "name": format!("Delegate Helper {seed}"),
@@ -1111,6 +1164,7 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("bot.create missing bot.id")?
             .to_owned();
+        let raw_helper_bot_id = unqualified_entity_id(&helper_bot_id).to_owned();
         let helper_bot_slug = helper_bot_res["bot"]["slug"]
             .as_str()
             .unwrap_or("delegate-helper")
@@ -1136,8 +1190,8 @@ pub fn run(seed: u64) -> Result<u64> {
             permission_request: Some(SimAcpPermissionSpec::default()),
             ..SimAcpScriptedTurn::default()
         });
-        let send_caller = world.server_call(
-            "local-server",
+        let send_caller = remote_call(
+            world,
             "chat.send",
             json!({
                 "thread_id": caller_thread,
@@ -1149,9 +1203,11 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_str()
             .context("missing caller assistant_message_id")?
             .to_owned();
+        let raw_caller_msg_id = unqualified_entity_id(&caller_msg_id).to_owned();
         let mut caller_perm_id = String::new();
         world.wait_until(10_000, |w| {
-            let srv = w.server("local-server").unwrap();
+            // [B-ORACLE] poll remote-a DB for caller permission action
+            let srv = w.server(REMOTE_HOST).unwrap();
             let snap = srv.snapshot()?;
             if let Some(act) = snap.pending_actions.iter().find(|a| {
                 a.thread_id == caller_thread && a.kind == "permission" && a.status.is_open()
@@ -1165,15 +1221,16 @@ pub fn run(seed: u64) -> Result<u64> {
         // `MAIN_BOT_ID`'s caller turn is actively Streaming.
         let route_action_id = format!("act-bot-route-{seed}");
         {
-            let now_ms = world.server("local-server").unwrap().now_ms();
-            let mut store = canban_storage::Store::open(&world.servers["local-server"].home)?;
+            // [B-SETUP] seed pending bot_route action in remote-a SQLite
+            let now_ms = world.server(REMOTE_HOST).unwrap().now_ms();
+            let mut store = canban_storage::Store::open(&world.servers[REMOTE_HOST].home)?;
             let route_action = PendingAction {
                 id: route_action_id.clone(),
                 host_id: "local".into(),
                 kind: "bot_route".into(),
                 status: PendingActionStatus::Open,
                 thread_id: caller_thread.clone(),
-                message_id: Some(caller_msg_id.clone()),
+                message_id: Some(raw_caller_msg_id.clone()),
                 bot_id: Some(MAIN_BOT_ID.to_owned()),
                 scope_id: None,
                 resource_ref: None,
@@ -1181,7 +1238,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 source_trust: SourceTrust::TrustedOwner,
                 title: format!("Approve routing to @{helper_bot_slug}"),
                 payload: json!({
-                    "target_bot_id": helper_bot_id,
+                    "target_bot_id": raw_helper_bot_id,
                     "target_slug": helper_bot_slug,
                     "message": "Run async background audit",
                     "propagated_trust": SourceTrust::TrustedOwner,
@@ -1196,8 +1253,8 @@ pub fn run(seed: u64) -> Result<u64> {
             };
             store.write_topic("chat", |db| db.save_pending_action(&route_action))?;
         }
-        world.server_call(
-            "local-server",
+        remote_call(
+            world,
             "action.resolve",
             json!({
                 "action_id": route_action_id,
@@ -1208,7 +1265,8 @@ pub fn run(seed: u64) -> Result<u64> {
         // Wait for helper bot turn to pause on its own permission before letting caller complete.
         let mut helper_perm_id = String::new();
         world.wait_until(10_000, |w| {
-            let srv = w.server("local-server").unwrap();
+            // [B-ORACLE] poll remote-a DB for helper permission action
+            let srv = w.server(REMOTE_HOST).unwrap();
             let snap = srv.snapshot()?;
             if let Some(act) = snap.pending_actions.iter().find(|a| {
                 a.thread_id != caller_thread && a.kind == "permission" && a.status.is_open()
@@ -1219,8 +1277,8 @@ pub fn run(seed: u64) -> Result<u64> {
             Ok(false)
         })?;
         // Finish caller turn -> caller ACP session becomes `Idle`!
-        world.server_call(
-            "local-server",
+        remote_call(
+            world,
             "action.resolve",
             json!({
                 "action_id": caller_perm_id,
@@ -1235,8 +1293,8 @@ pub fn run(seed: u64) -> Result<u64> {
         // CRITICAL (B1): Caller session is now `Idle`, yet BOTH the async `BotDelegation` run AND
         // its inline `Subagent` card MUST still be `Delegated` (NOT prematurely closed to `Completed`)!
         let caller_runs_while_idle: Vec<AgentRunRecord> = serde_json::from_value(
-            world.server_call(
-                "local-server",
+            remote_call(
+                world,
                 "agent.runs.list",
                 json!({ "thread_id": caller_thread, "include_nested": true }),
             )?["runs"]
@@ -1263,8 +1321,8 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // Now let the helper bot finish cleanly and verify `apply_delegation_writeback` completes
         // both the `AgentRunRecord` and the caller's inline `Subagent` card.
-        world.server_call(
-            "local-server",
+        remote_call(
+            world,
             "action.resolve",
             json!({
                 "action_id": helper_perm_id,
@@ -1274,7 +1332,8 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
         )?;
         world.wait_until(10_000, |w| {
-            let srv = w.server("local-server").unwrap();
+            // [B-ORACLE] poll remote-a DB for delegation completion
+            let srv = w.server(REMOTE_HOST).unwrap();
             let val = srv.call(
                 "agent.runs.list",
                 json!({ "thread_id": caller_thread, "include_nested": true }),
@@ -1300,6 +1359,7 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         world.hit("acp_proto.bot_delegation_survives_caller_idle_verified");
 
+        world.heal_and_quiesce(15_000)?;
         oracle.check_quiescent_invariants(world)?;
         Ok(finalize_digest(world))
     })
