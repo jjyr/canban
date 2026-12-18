@@ -723,23 +723,21 @@ impl AppMcpExecutor<'_> {
                 (db.list::<Project>()?, db.list::<ManagedWorktree>()?)
             };
             let ops = self.server.ops();
-            if let Some(wt) = managed
-                .iter()
-                .find(|w| paths_match(&ops, &w.path, raw_path))
+            if let Some(wt) = ops.find_matching_path(raw_path, &managed, |w| &w.path)
                 && let Some(proj) = projects.iter().find(|p| p.id == wt.project_id)
             {
                 self.enforce_bot_project_scope(&proj.id, claims)?;
                 return Ok(proj.clone());
             }
             for proj in &projects {
-                if paths_match(&ops, &proj.directory, raw_path) {
+                if ops.paths_match(&proj.directory, raw_path) {
                     self.enforce_bot_project_scope(&proj.id, claims)?;
                     return Ok(proj.clone());
                 }
                 let git_wts = ops.list_git_worktrees(Path::new(&proj.directory));
-                if git_wts
-                    .iter()
-                    .any(|gw| paths_match(&ops, &gw.path, raw_path))
+                if ops
+                    .find_matching_path(raw_path, &git_wts, |gw| &gw.path)
+                    .is_some()
                 {
                     self.enforce_bot_project_scope(&proj.id, claims)?;
                     return Ok(proj.clone());
@@ -777,10 +775,9 @@ impl AppMcpExecutor<'_> {
         let git_wt_json: Vec<Value> = git_worktrees
             .into_iter()
             .map(|gw| {
-                let is_main = paths_match(&ops, &gw.path, &project.directory);
-                let managed_id = managed
-                    .iter()
-                    .find(|m| paths_match(&ops, &m.path, &gw.path))
+                let is_main = ops.paths_match(&gw.path, &project.directory);
+                let managed_id = ops
+                    .find_matching_path(&gw.path, &managed, |m| &m.path)
                     .map(|m| m.id.clone());
                 json!({
                     "path": gw.path,
@@ -810,15 +807,15 @@ impl AppMcpExecutor<'_> {
             .get("branch")
             .and_then(Value::as_str)
             .context("branch is required")?;
-        let branch = validate_git_branch_name(branch)?;
         let ops = self.server.ops();
+        let branch = ops.parse_branch_name(branch)?;
         let base_branch = match arguments
             .get("base_branch")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(b) => Some(validate_git_branch_name(b)?.to_owned()),
+            Some(b) => Some(ops.parse_branch_name(b)?.to_owned()),
             None => project
                 .target_branch
                 .clone()
@@ -853,7 +850,7 @@ impl AppMcpExecutor<'_> {
         let resolved_branch = live_branch.unwrap_or_else(|| wt.branch.clone());
         let base_ref = (!wt.base_branch.is_empty()).then_some(wt.base_branch.as_str());
         let (files_changed, insertions, deletions) =
-            collect_worktree_diff_stats(self.server, wt_path, base_ref);
+            ops.collect_worktree_diff_stats(wt_path, base_ref);
         let open_pr = find_open_pr_for_branch(self.server, &project, &resolved_branch);
 
         let embed = build_worktree_rich_embed(
@@ -909,7 +906,7 @@ impl AppMcpExecutor<'_> {
             .as_deref()
             .or(project.target_branch.as_deref());
         let (files_changed, insertions, deletions) =
-            collect_worktree_diff_stats(self.server, wt_path, base_ref);
+            ops.collect_worktree_diff_stats(wt_path, base_ref);
         let open_pr = find_open_pr_for_branch(self.server, &project, &resolved_branch);
 
         let embed = build_worktree_rich_embed(
@@ -962,7 +959,7 @@ impl AppMcpExecutor<'_> {
             .worktree_id
             .context("Only registered managed worktrees may be removed")?;
         ensure!(
-            !paths_match(&ops, &target.path, &project.directory),
+            !ops.paths_match(&target.path, &project.directory),
             "Refusing to remove the main repository directory"
         );
         let worktrees_root = self.server.home.join("worktrees");
@@ -1014,14 +1011,14 @@ impl AppMcpExecutor<'_> {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(validate_git_branch_name)
+            .map(|b| ops.parse_branch_name(b))
             .transpose()?
             .map(str::to_owned);
         let branch = explicit_branch
             .or(live_branch)
             .or(target.branch)
             .context("Could not determine current branch for Pull Request")?;
-        let branch = validate_git_branch_name(&branch)?.to_owned();
+        let branch = ops.parse_branch_name(&branch)?.to_owned();
 
         let base_branch = if let Some(raw_base) = arguments
             .get("base_branch")
@@ -1029,7 +1026,7 @@ impl AppMcpExecutor<'_> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            validate_git_branch_name(raw_base)?.to_owned()
+            ops.parse_branch_name(raw_base)?.to_owned()
         } else if let Some(wt_base) = target.base_branch.as_deref().filter(|s| !s.is_empty()) {
             ops.strip_remote_branch_prefix(Path::new(&project.directory), wt_base)
         } else if let Some(proj_target) = project.target_branch.as_deref().filter(|s| !s.is_empty())
@@ -2769,10 +2766,7 @@ impl AppServer {
                     .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
                     .unwrap_or_default();
 
-                let prev = snap
-                    .entries
-                    .iter()
-                    .find(|e| paths_match(&ops, &e.path, &gw.path));
+                let prev = ops.find_matching_path(&gw.path, &snap.entries, |e| &e.path);
                 let (is_milestone, dirty_changed) = match prev {
                     None => (true, false),
                     Some(p) => (
@@ -2784,9 +2778,7 @@ impl AppServer {
                     continue;
                 }
 
-                let managed_rec = managed
-                    .iter()
-                    .find(|m| paths_match(&ops, &m.path, &gw.path));
+                let managed_rec = ops.find_matching_path(&gw.path, &managed, |m| &m.path);
                 let resolved_branch = gw
                     .branch
                     .clone()
@@ -2794,9 +2786,7 @@ impl AppServer {
                     .unwrap_or_else(|| "HEAD".to_owned());
 
                 let same_as_latest = latest_embed_key.as_ref().is_some_and(|(pid, wpath, br)| {
-                    pid == &project.id
-                        && br == &resolved_branch
-                        && paths_match(&ops, wpath, &gw.path)
+                    pid == &project.id && br == &resolved_branch && ops.paths_match(wpath, &gw.path)
                 });
                 if !is_milestone && same_as_latest {
                     refreshed_workspace = true;
@@ -2809,7 +2799,7 @@ impl AppServer {
                     .or(project.target_branch.as_deref());
                 let dirty = !dirty_fp.is_empty();
                 let (mut files_changed, mut insertions, mut deletions) =
-                    collect_worktree_diff_stats(self, wt_path, base_ref);
+                    ops.collect_worktree_diff_stats(wt_path, base_ref);
                 if files_changed == 0
                     && let Some(p) = prev
                     && !p.head.is_empty()
@@ -2821,8 +2811,9 @@ impl AppServer {
                         run_git_with_runner(self, wt_path, &["diff", "--shortstat", &range])
                         && out.success()
                     {
-                        let (f, ins, del) =
-                            parse_git_shortstat(&String::from_utf8_lossy(&out.stdout));
+                        let (f, ins, del) = canban_workspaces::parse_git_shortstat(
+                            &String::from_utf8_lossy(&out.stdout),
+                        );
                         files_changed = f;
                         insertions = ins;
                         deletions = del;
@@ -2878,47 +2869,15 @@ struct ResolvedWorktreeTarget {
     base_branch: Option<String>,
 }
 
-fn validate_git_branch_name(raw: &str) -> Result<&str> {
-    let name = raw.trim();
-    ensure!(!name.is_empty(), "Branch name cannot be empty");
-    ensure!(
-        !name.starts_with('-'),
-        "Invalid branch name '{name}': cannot start with '-'"
-    );
-    ensure!(
-        name != "@",
-        "Invalid branch name '{name}': '@' is not a valid branch name"
-    );
-    ensure!(
-        !name.starts_with('/')
-            && !name.ends_with('/')
-            && !name.starts_with('.')
-            && !name.ends_with('.')
-            && !name.ends_with(".lock")
-            && !name.contains("..")
-            && !name.contains("//")
-            && !name.contains("@{")
-            && !name.chars().any(|c| {
-                c.is_whitespace()
-                    || c.is_control()
-                    || matches!(c, '\\' | '~' | '^' | ':' | '?' | '*' | '[')
-            }),
-        "Invalid Git branch name '{name}'"
-    );
-    Ok(name)
-}
-
-fn paths_match(ops: &canban_workspaces::Ops, a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
+impl ResolvedWorktreeTarget {
+    fn from_managed(wt: &ManagedWorktree) -> Self {
+        Self {
+            worktree_id: Some(wt.id.clone()),
+            path: wt.path.clone(),
+            branch: Some(wt.branch.clone()),
+            base_branch: (!wt.base_branch.is_empty()).then(|| wt.base_branch.clone()),
+        }
     }
-    let Ok(ca) = ops.host.canonical(Path::new(a)) else {
-        return false;
-    };
-    let Ok(cb) = ops.host.canonical(Path::new(b)) else {
-        return false;
-    };
-    ca == cb
 }
 
 fn run_git_with_runner(
@@ -2940,21 +2899,16 @@ fn resolve_worktree_target(
     arguments: &Value,
     require_managed: bool,
 ) -> Result<ResolvedWorktreeTarget> {
-    let req_wt_id = arguments
-        .get("worktree_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let req_path = arguments
-        .get("path")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let req_branch = arguments
-        .get("branch")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let arg_str = |key: &str| {
+        arguments
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let req_wt_id = arg_str("worktree_id");
+    let req_path = arg_str("path");
+    let req_branch = arg_str("branch");
 
     if let Some(wt_id) = req_wt_id {
         let wt = managed.iter().find(|w| w.id == wt_id).with_context(|| {
@@ -2963,12 +2917,7 @@ fn resolve_worktree_target(
                 project.name
             )
         })?;
-        return Ok(ResolvedWorktreeTarget {
-            worktree_id: Some(wt.id.clone()),
-            path: wt.path.clone(),
-            branch: Some(wt.branch.clone()),
-            base_branch: (!wt.base_branch.is_empty()).then(|| wt.base_branch.clone()),
-        });
+        return Ok(ResolvedWorktreeTarget::from_managed(wt));
     }
 
     if let Some(raw_path) = req_path {
@@ -2980,35 +2929,24 @@ fn resolve_worktree_target(
         );
         if require_managed {
             ensure!(
-                !paths_match(ops, raw_path, &project.directory),
+                !ops.paths_match(raw_path, &project.directory),
                 "Refusing to remove the main repository directory"
             );
-            let wt = managed
-                .iter()
-                .find(|w| paths_match(ops, &w.path, raw_path))
+            let wt = ops
+                .find_matching_path(raw_path, managed, |w| &w.path)
                 .with_context(|| {
                     format!(
                         "Path '{raw_path}' is not a managed worktree of Project '{}'",
                         project.name
                     )
                 })?;
-            return Ok(ResolvedWorktreeTarget {
-                worktree_id: Some(wt.id.clone()),
-                path: wt.path.clone(),
-                branch: Some(wt.branch.clone()),
-                base_branch: (!wt.base_branch.is_empty()).then(|| wt.base_branch.clone()),
-            });
+            return Ok(ResolvedWorktreeTarget::from_managed(wt));
         }
-        if let Some(wt) = managed.iter().find(|w| paths_match(ops, &w.path, raw_path)) {
-            return Ok(ResolvedWorktreeTarget {
-                worktree_id: Some(wt.id.clone()),
-                path: wt.path.clone(),
-                branch: Some(wt.branch.clone()),
-                base_branch: (!wt.base_branch.is_empty()).then(|| wt.base_branch.clone()),
-            });
+        if let Some(wt) = ops.find_matching_path(raw_path, managed, |w| &w.path) {
+            return Ok(ResolvedWorktreeTarget::from_managed(wt));
         }
         let git_wts = ops.list_git_worktrees(Path::new(&project.directory));
-        if let Some(gw) = git_wts.iter().find(|w| paths_match(ops, &w.path, raw_path)) {
+        if let Some(gw) = ops.find_matching_path(raw_path, &git_wts, |w| &w.path) {
             return Ok(ResolvedWorktreeTarget {
                 worktree_id: None,
                 path: gw.path.clone(),
@@ -3016,9 +2954,9 @@ fn resolve_worktree_target(
                 base_branch: project.target_branch.clone(),
             });
         }
-        if paths_match(ops, raw_path, &project.directory) {
+        if ops.paths_match(raw_path, &project.directory) {
             let validated_branch = req_branch
-                .map(validate_git_branch_name)
+                .map(|b| ops.parse_branch_name(b))
                 .transpose()?
                 .map(str::to_owned);
             return Ok(ResolvedWorktreeTarget {
@@ -3035,14 +2973,9 @@ fn resolve_worktree_target(
     }
 
     if let Some(raw_branch) = req_branch {
-        let branch = validate_git_branch_name(raw_branch)?;
+        let branch = ops.parse_branch_name(raw_branch)?;
         if let Some(wt) = managed.iter().find(|w| w.branch == branch) {
-            return Ok(ResolvedWorktreeTarget {
-                worktree_id: Some(wt.id.clone()),
-                path: wt.path.clone(),
-                branch: Some(wt.branch.clone()),
-                base_branch: (!wt.base_branch.is_empty()).then(|| wt.base_branch.clone()),
-            });
+            return Ok(ResolvedWorktreeTarget::from_managed(wt));
         }
         if require_managed {
             bail!(
@@ -3088,67 +3021,6 @@ fn resolve_worktree_target(
         branch: None,
         base_branch: project.target_branch.clone(),
     })
-}
-
-fn parse_git_shortstat(raw: &str) -> (u32, u32, u32) {
-    let mut files = 0u32;
-    let mut insertions = 0u32;
-    let mut deletions = 0u32;
-    for part in raw.trim().split(',') {
-        let tokens: Vec<&str> = part.split_whitespace().collect();
-        if tokens.len() >= 2
-            && let Ok(n) = tokens[0].parse::<u32>()
-        {
-            if tokens[1].starts_with("file") {
-                files = n;
-            } else if tokens[1].starts_with("insertion") {
-                insertions = n;
-            } else if tokens[1].starts_with("deletion") {
-                deletions = n;
-            }
-        }
-    }
-    (files, insertions, deletions)
-}
-
-fn collect_worktree_diff_stats(
-    server: &AppServer,
-    wt_path: &Path,
-    base_branch: Option<&str>,
-) -> (u32, u32, u32) {
-    let diff_target = base_branch
-        .and_then(|b| validate_git_branch_name(b).ok())
-        .and_then(|b| {
-            let out = run_git_with_runner(server, wt_path, &["merge-base", b, "HEAD"]).ok()?;
-            out.success()
-                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-        })
-        .filter(|s| !s.is_empty());
-
-    let diff_out = match diff_target.as_deref() {
-        Some(base_sha) => run_git_with_runner(server, wt_path, &["diff", "--shortstat", base_sha]),
-        None => run_git_with_runner(server, wt_path, &["diff", "--shortstat", "HEAD"]),
-    };
-    let (mut files, insertions, deletions) = diff_out
-        .ok()
-        .filter(|o| o.success())
-        .map(|o| parse_git_shortstat(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or((0, 0, 0));
-
-    if let Ok(status_out) = run_git_with_runner(
-        server,
-        wt_path,
-        &["status", "--porcelain", "--untracked-files=all"],
-    ) && status_out.success()
-    {
-        let untracked = String::from_utf8_lossy(&status_out.stdout)
-            .lines()
-            .filter(|line| line.starts_with("?? "))
-            .count() as u32;
-        files = files.saturating_add(untracked);
-    }
-
-    (files, insertions, deletions)
 }
 
 fn find_open_pr_for_branch(server: &AppServer, project: &Project, branch: &str) -> Option<Value> {

@@ -4,6 +4,15 @@ use super::*;
 
 type IdempotentKey = (String, String);
 
+struct GitMutationSpec<'a> {
+    method: &'static str,
+    user_action_error: &'static str,
+    lock: Option<(&'static str, Option<&'a str>)>,
+    request_deliveries: bool,
+    notify_on_error: bool,
+    verify_terminal_root: bool,
+}
+
 pub(super) struct CheckoutResolution {
     pub project: Option<Project>,
     pub cwd: String,
@@ -165,52 +174,22 @@ impl AppServer {
                     .any(|comp| matches!(comp, std::path::Component::ParentDir)),
                 "Checkout path cannot contain '..'"
             );
-            if let Some((path, cid)) = allowed_paths.iter().find(|(ap, _)| ap == req) {
-                (path.clone(), cid.clone())
-            } else {
-                // Canonical path fallback (e.g. `/var/...` vs `/private/var/...` on macOS).
-                let req_canon = ops
-                    .host
-                    .canonical(Path::new(req))
-                    .ok()
-                    .map(|pb| pb.to_string_lossy().into_owned());
-                let found = req_canon.as_ref().and_then(|rc| {
-                    allowed_paths.iter().find_map(|(ap, cid)| {
-                        let ap_canon = ops
-                            .host
-                            .canonical(Path::new(ap))
-                            .ok()
-                            .map(|pb| pb.to_string_lossy().into_owned())?;
-                        (ap_canon == *rc).then(|| (ap.clone(), cid.clone()))
-                    })
-                });
-                let found = found.or_else(|| {
+            let found = ops
+                .find_matching_path(req, &allowed_paths, |(ap, _)| ap)
+                .map(|(ap, cid)| (ap.clone(), cid.clone()))
+                .or_else(|| {
                     // Lazy fallback for external Git worktrees created outside Canban.
                     let git_wts = ops.list_git_worktrees(Path::new(&project.directory));
-                    git_wts
-                        .iter()
-                        .find(|wt| wt.path == req)
+                    ops.find_matching_path(req, &git_wts, |wt| &wt.path)
                         .map(|wt| (wt.path.clone(), None))
-                        .or_else(|| {
-                            let rc = req_canon.as_deref()?;
-                            git_wts.iter().find_map(|wt| {
-                                let wt_canon = ops
-                                    .host
-                                    .canonical(Path::new(&wt.path))
-                                    .ok()
-                                    .map(|pb| pb.to_string_lossy().into_owned())?;
-                                (wt_canon == rc).then(|| (wt.path.clone(), None))
-                            })
-                        })
                 });
-                let Some((path, cid)) = found else {
-                    bail!(
-                        "Directory '{req}' is outside registered checkouts for Project {}",
-                        project.name
-                    );
-                };
-                (path, cid)
-            }
+            let Some((path, cid)) = found else {
+                bail!(
+                    "Directory '{req}' is outside registered checkouts for Project {}",
+                    project.name
+                );
+            };
+            (path, cid)
         } else {
             (
                 project.directory.clone(),
@@ -424,215 +403,20 @@ impl AppServer {
             })
     }
 
-    fn git_stage_rpc(&self, p: Value) -> Result<Value> {
-        ensure!(
-            p["execution"].is_null(),
-            "Staging files in Git requires a direct user action"
-        );
-        let (idem, cached) = self.check_idempotent_operation("git.stage", &p)?;
+    fn run_git_mutation_rpc(
+        &self,
+        spec: GitMutationSpec<'_>,
+        p: &Value,
+        op: impl FnOnce(&CheckoutResolution, &canban_workspaces::Ops) -> Result<Value>,
+    ) -> Result<Value> {
+        ensure!(p["execution"].is_null(), "{}", spec.user_action_error);
+        let (idem, cached) = self.check_idempotent_operation(spec.method, p)?;
         if let Some(res) = cached {
             return Ok(res);
         }
-        let ctx = self.resolve_git_checkout(&p)?;
-        let paths = strings(&p, "paths");
-        let all = p["all"].as_bool().unwrap_or(false);
-        let res = {
-            let _permit = self.check();
-            self.ops().git_stage(Path::new(&ctx.cwd), &paths, all)?
-        };
-        self.save_idempotent_operation(idem, &res)?;
-        self.git_changed();
-        self.emit("review", ctx.card_id);
-        Ok(res)
-    }
-
-    fn git_unstage_rpc(&self, p: Value) -> Result<Value> {
-        ensure!(
-            p["execution"].is_null(),
-            "Unstaging files in Git requires a direct user action"
-        );
-        let (idem, cached) = self.check_idempotent_operation("git.unstage", &p)?;
-        if let Some(res) = cached {
-            return Ok(res);
-        }
-        let ctx = self.resolve_git_checkout(&p)?;
-        let paths = strings(&p, "paths");
-        let all = p["all"].as_bool().unwrap_or(false);
-        let res = {
-            let _permit = self.check();
-            self.ops().git_unstage(Path::new(&ctx.cwd), &paths, all)?
-        };
-        self.save_idempotent_operation(idem, &res)?;
-        self.git_changed();
-        self.emit("review", ctx.card_id);
-        Ok(res)
-    }
-
-    fn git_discard_rpc(&self, p: Value) -> Result<Value> {
-        ensure!(
-            p["execution"].is_null(),
-            "Discarding working tree changes requires a direct user action"
-        );
-        let (idem, cached) = self.check_idempotent_operation("git.discard", &p)?;
-        if let Some(res) = cached {
-            return Ok(res);
-        }
-        let ctx = self.resolve_git_checkout(&p)?;
-        let paths = strings(&p, "paths");
-        let res = {
-            let _permit = self.check();
-            self.ops().git_discard(Path::new(&ctx.cwd), &paths)?
-        };
-        self.save_idempotent_operation(idem, &res)?;
-        self.git_changed();
-        self.request_deliveries();
-        self.emit("review", ctx.card_id);
-        Ok(res)
-    }
-
-    fn git_commit_rpc(&self, p: Value) -> Result<Value> {
-        ensure!(
-            p["execution"].is_null(),
-            "Committing from Git requires a direct user action"
-        );
-        let (idem, cached) = self.check_idempotent_operation("git.commit", &p)?;
-        if let Some(res) = cached {
-            return Ok(res);
-        }
-        let ctx = self.resolve_git_checkout(&p)?;
-        let _gate = self.lock_git_checkout(&ctx, "Git commit", None)?;
-        let message = strp(&p, "message")?;
-        let amend = p["amend"].as_bool().unwrap_or(false);
-        let stage_all = p["stage_all"].as_bool().unwrap_or(false);
-        let and_push = p["push"].as_bool().unwrap_or(false);
-
-        let mut res = {
-            let _permit = self.check();
-            let ops = self.ops();
-            let mut commit_res = ops.git_commit(Path::new(&ctx.cwd), message, amend, stage_all)?;
-            if and_push {
-                match ops.git_push(
-                    ctx.project.as_ref(),
-                    Path::new(&ctx.cwd),
-                    p["remote"].as_str(),
-                    p["set_upstream"].as_bool().unwrap_or(false),
-                ) {
-                    Ok(push_res) => {
-                        commit_res["pushed"] = json!(true);
-                        commit_res["push"] = push_res;
-                    }
-                    Err(e) => {
-                        commit_res["pushed"] = json!(false);
-                        commit_res["push_error"] = json!(format!("{e:#}"));
-                    }
-                }
-            }
-            commit_res
-        };
-        if res.get("pushed").is_none() {
-            res["pushed"] = json!(false);
-        }
-
-        self.save_idempotent_operation(idem, &res)?;
-        self.git_changed();
-        drop(_gate);
-        self.request_deliveries();
-        self.emit("review", ctx.card_id);
-        Ok(res)
-    }
-
-    fn git_fetch_rpc(&self, p: Value) -> Result<Value> {
-        ensure!(
-            p["execution"].is_null(),
-            "Git fetch requires a direct user action"
-        );
-        let (idem, cached) = self.check_idempotent_operation("git.fetch", &p)?;
-        if let Some(res) = cached {
-            return Ok(res);
-        }
-        let ctx = self.resolve_git_checkout(&p)?;
-        let prune = p["prune"].as_bool().unwrap_or(true);
-        let res = {
-            let _permit = self.check();
-            self.ops().git_fetch(
-                ctx.project.as_ref(),
-                Path::new(&ctx.cwd),
-                p["remote"].as_str(),
-                prune,
-            )?
-        };
-        self.save_idempotent_operation(idem, &res)?;
-        self.git_changed();
-        self.request_deliveries();
-        self.emit("review", ctx.card_id);
-        Ok(res)
-    }
-
-    fn git_pull_rpc(&self, p: Value) -> Result<Value> {
-        ensure!(
-            p["execution"].is_null(),
-            "Git pull requires a direct user action"
-        );
-        let (idem, cached) = self.check_idempotent_operation("git.pull", &p)?;
-        if let Some(res) = cached {
-            return Ok(res);
-        }
-        let ctx = self.resolve_git_checkout(&p)?;
-        let _gate = self.lock_git_checkout(&ctx, "Git pull", p["branch"].as_str())?;
-        let res = {
-            let _permit = self.check();
-            self.ops().git_pull(
-                ctx.project.as_ref(),
-                Path::new(&ctx.cwd),
-                p["remote"].as_str(),
-                p["branch"].as_str(),
-            )?
-        };
-        self.save_idempotent_operation(idem, &res)?;
-        self.git_changed();
-        drop(_gate);
-        self.request_deliveries();
-        self.emit("review", ctx.card_id);
-        Ok(res)
-    }
-
-    fn git_push_rpc(&self, p: Value) -> Result<Value> {
-        ensure!(
-            p["execution"].is_null(),
-            "Git push requires a direct user action"
-        );
-        let (idem, cached) = self.check_idempotent_operation("git.push", &p)?;
-        if let Some(res) = cached {
-            return Ok(res);
-        }
-        let ctx = self.resolve_git_checkout(&p)?;
-        let set_upstream = p["set_upstream"].as_bool().unwrap_or(false);
-        let res = {
-            let _permit = self.check();
-            self.ops().git_push(
-                ctx.project.as_ref(),
-                Path::new(&ctx.cwd),
-                p["remote"].as_str(),
-                set_upstream,
-            )?
-        };
-        self.save_idempotent_operation(idem, &res)?;
-        self.git_changed();
-        self.emit("review", ctx.card_id);
-        Ok(res)
-    }
-
-    fn git_sync_rpc(&self, p: Value) -> Result<Value> {
-        ensure!(
-            p["execution"].is_null(),
-            "Git sync requires a direct user action"
-        );
-        let (idem, cached) = self.check_idempotent_operation("git.sync", &p)?;
-        if let Some(res) = cached {
-            return Ok(res);
-        }
-        let ctx = self.resolve_git_checkout(&p)?;
-        if ctx.project.is_none()
+        let ctx = self.resolve_git_checkout(p)?;
+        if spec.verify_terminal_root
+            && ctx.project.is_none()
             && let Some(terminal_id) = p["terminal_id"].as_str()
         {
             let context = self.terminal_context(json!({"terminal_id": terminal_id}))?;
@@ -641,35 +425,225 @@ impl AppServer {
                 "The terminal's Git checkout changed. Retry from the current terminal."
             );
         }
-        let _gate = self.lock_git_checkout(&ctx, "Git sync", None)?;
+        let _gate = match spec.lock {
+            Some((action, branch)) => self.lock_git_checkout(&ctx, action, branch)?,
+            None => None,
+        };
         let res = {
             let _permit = self.check();
             let ops = self.ops();
-            let dir = Path::new(&ctx.cwd);
-            if let Some(expected) = p["expected_branch"].as_str() {
-                ensure!(
-                    ops.current_branch(&ctx.cwd).as_deref() == Some(expected),
-                    "The Git branch changed before sync. Retry from the current terminal."
-                );
-            }
-            ops.git_sync(ctx.project.as_ref(), dir, p["remote"].as_str())
+            op(&ctx, &ops)
         };
         let res = match res {
             Ok(res) => res,
             Err(err) => {
-                // Even if pull/push failed (e.g. diverged branches), fetch may have updated
-                // remote tracking refs so Terminals ahead/behind counts should refresh immediately.
-                self.git_changed();
-                drop(_gate);
-                self.emit("review", ctx.card_id);
+                if spec.notify_on_error {
+                    // Even if pull/push failed (e.g. diverged branches), fetch may have updated
+                    // remote tracking refs so Terminals ahead/behind counts should refresh immediately.
+                    self.git_changed();
+                    drop(_gate);
+                    self.emit("review", ctx.card_id);
+                }
                 return Err(err);
             }
         };
         self.save_idempotent_operation(idem, &res)?;
         self.git_changed();
         drop(_gate);
-        self.request_deliveries();
+        if spec.request_deliveries {
+            self.request_deliveries();
+        }
         self.emit("review", ctx.card_id);
         Ok(res)
+    }
+
+    fn git_stage_rpc(&self, p: Value) -> Result<Value> {
+        self.run_git_mutation_rpc(
+            GitMutationSpec {
+                method: "git.stage",
+                user_action_error: "Staging files in Git requires a direct user action",
+                lock: None,
+                request_deliveries: false,
+                notify_on_error: false,
+                verify_terminal_root: false,
+            },
+            &p,
+            |ctx, ops| {
+                let paths = strings(&p, "paths");
+                let all = p["all"].as_bool().unwrap_or(false);
+                ops.git_stage(Path::new(&ctx.cwd), &paths, all)
+            },
+        )
+    }
+
+    fn git_unstage_rpc(&self, p: Value) -> Result<Value> {
+        self.run_git_mutation_rpc(
+            GitMutationSpec {
+                method: "git.unstage",
+                user_action_error: "Unstaging files in Git requires a direct user action",
+                lock: None,
+                request_deliveries: false,
+                notify_on_error: false,
+                verify_terminal_root: false,
+            },
+            &p,
+            |ctx, ops| {
+                let paths = strings(&p, "paths");
+                let all = p["all"].as_bool().unwrap_or(false);
+                ops.git_unstage(Path::new(&ctx.cwd), &paths, all)
+            },
+        )
+    }
+
+    fn git_discard_rpc(&self, p: Value) -> Result<Value> {
+        self.run_git_mutation_rpc(
+            GitMutationSpec {
+                method: "git.discard",
+                user_action_error: "Discarding working tree changes requires a direct user action",
+                lock: None,
+                request_deliveries: true,
+                notify_on_error: false,
+                verify_terminal_root: false,
+            },
+            &p,
+            |ctx, ops| {
+                let paths = strings(&p, "paths");
+                ops.git_discard(Path::new(&ctx.cwd), &paths)
+            },
+        )
+    }
+
+    fn git_commit_rpc(&self, p: Value) -> Result<Value> {
+        self.run_git_mutation_rpc(
+            GitMutationSpec {
+                method: "git.commit",
+                user_action_error: "Committing from Git requires a direct user action",
+                lock: Some(("Git commit", None)),
+                request_deliveries: true,
+                notify_on_error: false,
+                verify_terminal_root: false,
+            },
+            &p,
+            |ctx, ops| {
+                let message = strp(&p, "message")?;
+                let amend = p["amend"].as_bool().unwrap_or(false);
+                let stage_all = p["stage_all"].as_bool().unwrap_or(false);
+                let and_push = p["push"].as_bool().unwrap_or(false);
+                let mut res = ops.git_commit(Path::new(&ctx.cwd), message, amend, stage_all)?;
+                if and_push {
+                    match ops.git_push(
+                        ctx.project.as_ref(),
+                        Path::new(&ctx.cwd),
+                        p["remote"].as_str(),
+                        p["set_upstream"].as_bool().unwrap_or(false),
+                    ) {
+                        Ok(push_res) => {
+                            res["pushed"] = json!(true);
+                            res["push"] = push_res;
+                        }
+                        Err(e) => {
+                            res["pushed"] = json!(false);
+                            res["push_error"] = json!(format!("{e:#}"));
+                        }
+                    }
+                }
+                if res.get("pushed").is_none() {
+                    res["pushed"] = json!(false);
+                }
+                Ok(res)
+            },
+        )
+    }
+
+    fn git_fetch_rpc(&self, p: Value) -> Result<Value> {
+        self.run_git_mutation_rpc(
+            GitMutationSpec {
+                method: "git.fetch",
+                user_action_error: "Git fetch requires a direct user action",
+                lock: None,
+                request_deliveries: true,
+                notify_on_error: false,
+                verify_terminal_root: false,
+            },
+            &p,
+            |ctx, ops| {
+                let prune = p["prune"].as_bool().unwrap_or(true);
+                ops.git_fetch(
+                    ctx.project.as_ref(),
+                    Path::new(&ctx.cwd),
+                    p["remote"].as_str(),
+                    prune,
+                )
+            },
+        )
+    }
+
+    fn git_pull_rpc(&self, p: Value) -> Result<Value> {
+        self.run_git_mutation_rpc(
+            GitMutationSpec {
+                method: "git.pull",
+                user_action_error: "Git pull requires a direct user action",
+                lock: Some(("Git pull", p["branch"].as_str())),
+                request_deliveries: true,
+                notify_on_error: false,
+                verify_terminal_root: false,
+            },
+            &p,
+            |ctx, ops| {
+                ops.git_pull(
+                    ctx.project.as_ref(),
+                    Path::new(&ctx.cwd),
+                    p["remote"].as_str(),
+                    p["branch"].as_str(),
+                )
+            },
+        )
+    }
+
+    fn git_push_rpc(&self, p: Value) -> Result<Value> {
+        self.run_git_mutation_rpc(
+            GitMutationSpec {
+                method: "git.push",
+                user_action_error: "Git push requires a direct user action",
+                lock: None,
+                request_deliveries: false,
+                notify_on_error: false,
+                verify_terminal_root: false,
+            },
+            &p,
+            |ctx, ops| {
+                let set_upstream = p["set_upstream"].as_bool().unwrap_or(false);
+                ops.git_push(
+                    ctx.project.as_ref(),
+                    Path::new(&ctx.cwd),
+                    p["remote"].as_str(),
+                    set_upstream,
+                )
+            },
+        )
+    }
+
+    fn git_sync_rpc(&self, p: Value) -> Result<Value> {
+        self.run_git_mutation_rpc(
+            GitMutationSpec {
+                method: "git.sync",
+                user_action_error: "Git sync requires a direct user action",
+                lock: Some(("Git sync", None)),
+                request_deliveries: true,
+                notify_on_error: true,
+                verify_terminal_root: true,
+            },
+            &p,
+            |ctx, ops| {
+                let dir = Path::new(&ctx.cwd);
+                if let Some(expected) = p["expected_branch"].as_str() {
+                    ensure!(
+                        ops.current_branch(&ctx.cwd).as_deref() == Some(expected),
+                        "The Git branch changed before sync. Retry from the current terminal."
+                    );
+                }
+                ops.git_sync(ctx.project.as_ref(), dir, p["remote"].as_str())
+            },
+        )
     }
 }

@@ -26,6 +26,28 @@ enum LocalSync {
 
 const COMMON_DEFAULT_BRANCHES: [&str; 4] = ["main", "master", "trunk", "develop"];
 
+/// Parses `git diff --shortstat` output into `(files_changed, insertions, deletions)`.
+pub fn parse_git_shortstat(raw: &str) -> (u32, u32, u32) {
+    let mut files = 0u32;
+    let mut insertions = 0u32;
+    let mut deletions = 0u32;
+    for part in raw.trim().split(',') {
+        let tokens: Vec<&str> = part.split_whitespace().collect();
+        if tokens.len() >= 2
+            && let Ok(n) = tokens[0].parse::<u32>()
+        {
+            if tokens[1].starts_with("file") {
+                files = n;
+            } else if tokens[1].starts_with("insertion") {
+                insertions = n;
+            } else if tokens[1].starts_with("deletion") {
+                deletions = n;
+            }
+        }
+    }
+    (files, insertions, deletions)
+}
+
 /// Sanitizes Git/hook failure output (stripping ANSI escape sequences, falling back to stdout when
 /// stderr is empty, and preserving the opening context + trailing failure lines of huge logs).
 pub(crate) fn format_git_failure_detail(stderr: &[u8], stdout: &[u8]) -> String {
@@ -753,6 +775,82 @@ impl Ops {
             String::from_utf8_lossy(&out.stderr).trim()
         );
         Ok(())
+    }
+    /// Trim and validate a Git branch name using [`Self::validate_branch_name`].
+    pub fn parse_branch_name<'a>(&self, raw: &'a str) -> Result<&'a str> {
+        let trimmed = raw.trim();
+        self.validate_branch_name(trimmed)?;
+        Ok(trimmed)
+    }
+    /// Returns `true` when `a` and `b` refer to the same filesystem path either verbatim or
+    /// after host canonicalization (handling symlinks such as `/var` vs `/private/var`).
+    pub fn paths_match(&self, a: &str, b: &str) -> bool {
+        if a == b {
+            return true;
+        }
+        let Ok(ca) = self.host.canonical(Path::new(a)) else {
+            return false;
+        };
+        let Ok(cb) = self.host.canonical(Path::new(b)) else {
+            return false;
+        };
+        ca == cb
+    }
+    /// Finds the first element in `items` whose path matches `target` either verbatim or after
+    /// host canonicalization, canonicalizing `target` at most once.
+    pub fn find_matching_path<'a, T>(
+        &self,
+        target: &str,
+        items: &'a [T],
+        path_of: impl Fn(&T) -> &str,
+    ) -> Option<&'a T> {
+        if let Some(exact) = items.iter().find(|item| path_of(item) == target) {
+            return Some(exact);
+        }
+        let target_canon = self.host.canonical(Path::new(target)).ok()?;
+        items.iter().find(|item| {
+            self.host.canonical(Path::new(path_of(item))).ok().as_ref() == Some(&target_canon)
+        })
+    }
+    /// Collects `(files_changed, insertions, deletions)` for a worktree relative to the merge-base
+    /// with `base_branch` (falling back to `HEAD`), plus untracked files from `git status`.
+    pub fn collect_worktree_diff_stats(
+        &self,
+        wt_path: &Path,
+        base_branch: Option<&str>,
+    ) -> (u32, u32, u32) {
+        let diff_target = base_branch
+            .and_then(|b| self.parse_branch_name(b).ok())
+            .and_then(|b| {
+                let out = self.git_ro(wt_path, &["merge-base", b, "HEAD"]).ok()?;
+                out.status
+                    .success()
+                    .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            })
+            .filter(|s| !s.is_empty());
+
+        let diff_out = match diff_target.as_deref() {
+            Some(base_sha) => self.git_ro(wt_path, &["diff", "--shortstat", base_sha]),
+            None => self.git_ro(wt_path, &["diff", "--shortstat", "HEAD"]),
+        };
+        let (mut files, insertions, deletions) = diff_out
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| parse_git_shortstat(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or((0, 0, 0));
+
+        if let Ok(status_out) =
+            self.git_ro(wt_path, &["status", "--porcelain", "--untracked-files=all"])
+            && status_out.status.success()
+        {
+            let untracked = String::from_utf8_lossy(&status_out.stdout)
+                .lines()
+                .filter(|line| line.starts_with("?? "))
+                .count() as u32;
+            files = files.saturating_add(untracked);
+        }
+
+        (files, insertions, deletions)
     }
     pub(crate) fn list_remotes(&self, dir: &Path) -> Vec<String> {
         let Ok(out) = self.git_ro(dir, &["remote"]) else {
