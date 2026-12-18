@@ -22,7 +22,7 @@ use crate::{
     net::StreamFaultConfig,
     oracle::InvariantOracle,
     scenarios::finalize_digest,
-    web_sim::{SimHttpFault, SimWebHost, SimWebStorage},
+    web_sim::{SimHttpFault, SimWebEngineHandle, SimWebHost, SimWebStorage},
     world::{
         FsDurability, PRIMARY_CLIENT, SIM_PORT, SimWorld, SimWorldConfig, StorageFaultKind,
         run_with_world,
@@ -41,9 +41,8 @@ use canban_types::{
 use canban_ui::web_engine::{
     WEB_CHAT_CACHE_STORAGE_KEY, WEB_CHAT_OUTBOX_STORAGE_KEY, WEB_DEVICE_PREFS_STORAGE_KEY,
     WEB_SESSION_PREFS_STORAGE_KEY, WS_CLOSE_SESSION_REVOKED, WS_PING_PROBE_TIMEOUT_MS,
-    WebClientEngine, WebHost as _, restore_project_from_prefs,
+    WebHost as _, restore_project_from_prefs,
 };
-use canban_web::GatewayBackend;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2734,22 +2733,25 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                             ),
                         )?;
                         let mut stats_after = world.github.stats();
-                        // If a transient Turmoil TCP drop prevented the RPC from reaching the
-                        // server while a GitHub fault was armed, execute directly on `gh_host` so
-                        // the armed GitHub fault genuinely fires in `SimGitHub`.
+                        // If a transient drop or async `github.sync.request` prevented the armed
+                        // GitHub fault from firing yet, retry `github.sync` over `MultiHostClient`
+                        // (Noise_XX+zstd+yamux / framed local — zero `server_call` bypass).
                         if let Some((_, expects_err)) = armed_fault {
                             let hit_already = if expects_err {
                                 stats_after.responses_error > stats_before.responses_error
                             } else {
                                 stats_after.total_requests > stats_before.total_requests
                             };
-                            if !hit_already {
+                            if !hit_already && world.client_named(PRIMARY_CLIENT).is_some() {
                                 let _ = check_expected_chaos_err(
-                                    "github.sync(server_fallback)",
-                                    world.server_call(
-                                        server_key(&gh_host),
+                                    "github.sync(client_retry)",
+                                    world.client_call(
                                         "github.sync",
-                                        json!({ "project_id": strip_host_id(&gh_pid) }),
+                                        json!({
+                                            "host_id": gh_host,
+                                            "project_id": gh_pid,
+                                        }),
+                                        Some(&gh_pid),
                                     ),
                                 )?;
                                 stats_after = world.github.stats();
@@ -2835,18 +2837,23 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                     offline_herdr_hosts.insert(host.clone());
                                     crate::trace::record_fault_armed("herdr.offline");
                                     herdr.set_offline(true);
-                                    // Trigger a real Herdr-dependent RPC so offline error fires.
-                                    let r = check_expected_chaos_err(
-                                        "terminal.create(herdr_offline)",
-                                        world.server_call(
-                                            &srv_name,
-                                            "terminal.create",
-                                            json!({
-                                                "project_id": strip_host_id(&host_pid),
-                                                "name": format!("Offline Probe {tag}"),
-                                            }),
-                                        ),
-                                    )?;
+                                    // Trigger a real Herdr-dependent RPC over `MultiHostClient` so offline error fires.
+                                    let r = if world.client_named(PRIMARY_CLIENT).is_some() {
+                                        check_expected_chaos_err(
+                                            "terminal.create(herdr_offline)",
+                                            world.client_call(
+                                                "terminal.create",
+                                                json!({
+                                                    "host_id": host,
+                                                    "project_id": host_pid,
+                                                    "name": format!("Offline Probe {tag}"),
+                                                }),
+                                                Some(&host_pid),
+                                            ),
+                                        )?
+                                    } else {
+                                        None
+                                    };
                                     world.advance(Duration::from_millis(120))?;
                                     if r.is_none() || herdr.subscriber_count() == 0 {
                                         crate::trace::record_fault_fired("herdr.offline");
@@ -2885,7 +2892,12 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                 }
                             }
                             9 => {
-                                if !offline_herdr_hosts.contains(&host) {
+                                let host_reachable = world.client_named(PRIMARY_CLIENT).is_some()
+                                    && (host == "local"
+                                        || (!partitioned_remotes.contains(&host)
+                                            && !(auth_revoked && host == auth_host)
+                                            && host_is_connected(world, PRIMARY_CLIENT, &host)));
+                                if !offline_herdr_hosts.contains(&host) && host_reachable {
                                     let fault = match tag % 3 {
                                         0 => RunFault::FailBeforeCreate(
                                             "simulated herdr run failure".into(),
@@ -2898,17 +2910,18 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                     let terms_before = herdr.terminal_addresses().len();
                                     crate::trace::record_fault_armed("herdr.run_fault");
                                     herdr.inject_next_run_fault(fault.clone());
-                                    // Immediately launch a shell terminal on this host so
+                                    // Immediately launch a shell terminal over `MultiHostClient` so
                                     // `terminal.run` executes and consumes the armed RunFault!
                                     let res = check_expected_chaos_err(
                                         "terminal.create(run_fault)",
-                                        world.server_call(
-                                            &srv_name,
+                                        world.client_call(
                                             "terminal.create",
                                             json!({
-                                                "project_id": strip_host_id(&host_pid),
+                                                "host_id": host,
+                                                "project_id": host_pid,
                                                 "name": format!("RunFault Probe {tag}"),
                                             }),
+                                            Some(&host_pid),
                                         ),
                                     )?;
                                     world.advance(Duration::from_millis(200))?;
@@ -2987,7 +3000,13 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                 // Only arm `hang_kill` when we have an owned shell terminal on
                                 // this host whose live Herdr address we immediately invoke
                                 // `terminal.end` on so `terminal.kill` genuinely fires!
+                                let host_reachable = world.client_named(PRIMARY_CLIENT).is_some()
+                                    && (host == "local"
+                                        || (!partitioned_remotes.contains(&host)
+                                            && !(auth_revoked && host == auth_host)
+                                            && host_is_connected(world, PRIMARY_CLIENT, &host)));
                                 if !offline_herdr_hosts.contains(&host)
+                                    && host_reachable
                                     && let Some(pos) =
                                         shell_terms.iter().position(|(h, _, _)| h == &host)
                                 {
@@ -3009,15 +3028,17 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                         herdr.set_hang_kill(&addr, true);
                                         let _ = check_expected_chaos_err(
                                             "terminal.end(hang_kill)",
-                                            world.server_call(
-                                                &srv_name,
+                                            world.client_call(
                                                 "terminal.end",
-                                                json!({ "terminal_id": raw_tid }),
+                                                json!({
+                                                    "host_id": host,
+                                                    "terminal_id": q_tid,
+                                                }),
+                                                Some(&pid),
                                             ),
                                         )?;
                                         world.advance(Duration::from_millis(120))?;
                                         herdr.set_hang_kill(&addr, false);
-                                        let _ = pid;
                                         if herdr.killed_terminals().len() > kills_before {
                                             crate::trace::record_fault_fired("herdr.hang_kill");
                                             world.hit("chaos.herdr_hang_kill");
@@ -3845,6 +3866,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                             &sr.project_id,
                                             &sr.rule_id,
                                         );
+                                        // [B-WORKER] Local agent worker reports scheduled execution completion to its host AppServer.
                                         let _ = check_expected_chaos_err(
                                             "execution.report(schedule)",
                                             world.server_call(
@@ -3945,6 +3967,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                                     "message": format!("chaos evict card {cnum}"),
                                                     "request_key": rkey,
                                                 });
+                                                // [B-WORKER] Local @merger worker reports merge batch eviction to its host AppServer.
                                                 let res = check_expected_chaos_err(
                                                     "batch.report",
                                                     world.server_call(
@@ -3996,6 +4019,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                                             "chaos-fp4-{seed}-{tag}"
                                                         )),
                                                     );
+                                                    // [B-WORKER] Local @merger worker reports merge batch completion to its host AppServer.
                                                     let first = check_expected_chaos_err(
                                                         "batch.report(fp4)",
                                                         world.server_call(
@@ -4020,6 +4044,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                                         first.is_some(),
                                                     );
                                                     if first.is_none() {
+                                                        // [B-WORKER] Local @merger worker idempotent retry of batch.report.
                                                         let retry = check_expected_chaos_err(
                                                             "batch.report(fp4_retry)",
                                                             world.server_call(
@@ -4039,6 +4064,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                                         world.hit("chaos.failpoint_git_after_push");
                                                     }
                                                 } else {
+                                                    // [B-WORKER] Local @merger worker reports merge batch completion to its host AppServer.
                                                     let res = check_expected_chaos_err(
                                                         "batch.report",
                                                         world.server_call(
@@ -4215,6 +4241,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                     if profile.enable_auth_faults && world.server(&auth_host).is_some() {
                         if !auth_revoked {
                             if let Some(dev_id) = auth_paired_device_id.take() {
+                                // [B-ADMIN] Server-side host revocation of paired desktop device.
                                 let res = world.server_call(
                                     &auth_host,
                                     "device.revoke",
@@ -4400,10 +4427,23 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                     card_pick,
                     tag,
                 } => {
-                    if profile.enable_storage_faults {
-                        let (host, pid) = host_projects[*host_idx % host_projects.len()].clone();
-                        let srv_name = server_key(&host).to_owned();
-                        if world.server(&srv_name).is_some()
+                    if profile.enable_storage_faults && world.client_named(PRIMARY_CLIENT).is_some()
+                    {
+                        // Select a live host currently reachable over `MultiHostClient` so the
+                        // user write RPC routes through real Noise_XX+zstd+yamux / framed local
+                        // transport with zero `server_call` bypasses.
+                        let picked = (0..host_projects.len()).find_map(|offset| {
+                            let (h, p) = &host_projects[(*host_idx + offset) % host_projects.len()];
+                            let sn = server_key(h);
+                            let reachable = world.server(sn).is_some()
+                                && (h == "local"
+                                    || (!partitioned_remotes.contains(h)
+                                        && !(auth_revoked && h == &auth_host)
+                                        && host_is_connected(world, PRIMARY_CLIENT, h)));
+                            reachable.then(|| (h.clone(), p.clone()))
+                        });
+                        if let Some((host, pid)) = picked
+                            && let srv_name = server_key(&host).to_owned()
                             && let Some(faults) = world.storage_faults(&srv_name).map(Arc::clone)
                         {
                             let fault_kind = if *is_io_error {
@@ -4416,15 +4456,10 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                             } else {
                                 "storage.busy"
                             };
-                            let raw_pid = strip_host_id(&pid);
                             let req_key = format!("chaos-sf-{seed}-{tag}");
-                            let via_client = host == "local"
-                                || (!partitioned_remotes.contains(&host)
-                                    && !(auth_revoked && host == auth_host)
-                                    && host_is_connected(world, PRIMARY_CLIENT, &host));
 
                             // Pick a concrete write RPC (card.create, comment.add, or draft.save)
-                            // that executes immediately while the storage fault is armed!
+                            // that executes immediately via `MultiHostClient` while the storage fault is armed!
                             let host_card = cards
                                 .iter()
                                 .filter(|c| {
@@ -4449,89 +4484,57 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                             crate::trace::record_fault_armed(fault_name);
 
                             let sf_card_title = format!("SF Card #{tag}");
-                            let (method, client_params, server_params, comment_meta) =
-                                match mutate_kind % 3 {
-                                    1 if host_card.is_some() => {
-                                        let q_cid = host_card.unwrap();
-                                        let raw_cid = strip_host_id(&q_cid);
-                                        let body = format!("sf-comment-{seed}-{tag}");
-                                        (
+                            let (method, client_params, comment_meta) = match mutate_kind % 3 {
+                                1 if host_card.is_some() => {
+                                    let q_cid = host_card.unwrap();
+                                    let raw_cid = strip_host_id(&q_cid);
+                                    let body = format!("sf-comment-{seed}-{tag}");
+                                    (
+                                        "comment.add",
+                                        canban_ui::with_ui_projection(
                                             "comment.add",
-                                            canban_ui::with_ui_projection(
-                                                "comment.add",
-                                                json!({
-                                                    "card_id": q_cid,
-                                                    "body": body,
-                                                    "request_key": req_key,
-                                                }),
-                                            ),
                                             json!({
-                                                "card_id": raw_cid,
+                                                "card_id": q_cid,
                                                 "body": body,
                                                 "request_key": req_key,
                                             }),
-                                            Some((raw_cid, body)),
-                                        )
-                                    }
-                                    2 => {
-                                        let draft_id = format!("new-card:chaos-sf-{seed}-{tag}");
-                                        let data = json!({ "body": format!("sf-draft-{tag}") });
-                                        (
-                                            "draft.save",
-                                            json!({
-                                                "host_id": host,
-                                                "id": draft_id,
-                                                "revision": 0,
-                                                "data": data,
-                                            }),
-                                            json!({
-                                                "id": draft_id,
-                                                "revision": 0,
-                                                "data": data,
-                                            }),
-                                            None,
-                                        )
-                                    }
-                                    _ => (
-                                        "card.create",
-                                        canban_ui::with_ui_projection(
-                                            "card.create",
-                                            json!({
-                                                "project_id": pid,
-                                                "title": sf_card_title,
-                                                "body": format!("sf-rollback-{seed}-{tag}"),
-                                                "request_key": req_key,
-                                            }),
                                         ),
+                                        Some((raw_cid, body)),
+                                    )
+                                }
+                                2 => {
+                                    let draft_id = format!("new-card:chaos-sf-{seed}-{tag}");
+                                    let data = json!({ "body": format!("sf-draft-{tag}") });
+                                    (
+                                        "draft.save",
                                         json!({
-                                            "project_id": raw_pid,
+                                            "host_id": host,
+                                            "id": draft_id,
+                                            "revision": 0,
+                                            "data": data,
+                                        }),
+                                        None,
+                                    )
+                                }
+                                _ => (
+                                    "card.create",
+                                    canban_ui::with_ui_projection(
+                                        "card.create",
+                                        json!({
+                                            "project_id": pid,
                                             "title": sf_card_title,
                                             "body": format!("sf-rollback-{seed}-{tag}"),
                                             "request_key": req_key,
                                         }),
-                                        None,
                                     ),
-                                };
-
-                            let first_res = if via_client {
-                                check_expected_chaos_err(
-                                    "storage_fault.write",
-                                    world.client_call(method, client_params.clone(), Some(&pid)),
-                                )?
-                            } else {
-                                check_expected_chaos_err(
-                                    "storage_fault.server_write",
-                                    world.server_call(&srv_name, method, server_params.clone()),
-                                )?
+                                    None,
+                                ),
                             };
-                            // If a network hiccup prevented reaching SQLite, fallback directly
-                            // to `server_call` while armed so the storage fault fires honestly!
-                            if faults.triggered_count() == before_triggers {
-                                let _ = check_expected_chaos_err(
-                                    "storage_fault.server_fallback",
-                                    world.server_call(&srv_name, method, server_params.clone()),
-                                )?;
-                            }
+
+                            let first_res = check_expected_chaos_err(
+                                "storage_fault.write",
+                                world.client_call(method, client_params.clone(), Some(&pid)),
+                            )?;
                             faults.clear();
 
                             let fired = faults.triggered_count() > before_triggers;
@@ -4563,23 +4566,16 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                     );
                                 }
                                 if first_res.is_none() {
-                                    let retry_res = if via_client {
-                                        check_expected_chaos_err(
-                                            "storage_fault.retry",
-                                            world.client_call(method, client_params, Some(&pid)),
-                                        )?
-                                    } else {
-                                        check_expected_chaos_err(
-                                            "storage_fault.server_retry",
-                                            world.server_call(&srv_name, method, server_params),
-                                        )?
-                                    };
+                                    let retry_res = check_expected_chaos_err(
+                                        "storage_fault.retry",
+                                        world.client_call(method, client_params, Some(&pid)),
+                                    )?;
                                     if let Some(val) = retry_res {
                                         let acked = !is_offline_queued(&val);
                                         if method == "card.create"
                                             && let Some(cid) = val["id"].as_str()
                                         {
-                                            if via_client && acked {
+                                            if acked {
                                                 oracle.observe_write_receipt(
                                                     PRIMARY_CLIENT,
                                                     &host,
@@ -4632,7 +4628,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                         } else if method == "comment.add"
                                             && let Some((raw_cid, body)) = comment_meta
                                         {
-                                            if via_client && acked {
+                                            if acked {
                                                 oracle.record_ui_write_receipt(
                                                     PRIMARY_CLIENT,
                                                     "comment.add",
@@ -5651,15 +5647,29 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                         match kind % 5 {
                             0 => {
                                 // FP #1: `FP_HERDR_AFTER_TERMINAL_RUN_BEFORE_DB`
-                                let (host, pid) = &host_projects[*host_idx % host_projects.len()];
-                                let srv_name = server_key(host);
-                                if world.server(srv_name).is_some()
-                                    && !offline_herdr_hosts.contains(host)
-                                {
+                                let picked = world.client_named(PRIMARY_CLIENT).and_then(|_| {
+                                    (0..host_projects.len()).find_map(|offset| {
+                                        let (h, p) = &host_projects
+                                            [(*host_idx + offset) % host_projects.len()];
+                                        let sn = server_key(h);
+                                        let reachable = world.server(sn).is_some()
+                                            && !offline_herdr_hosts.contains(h)
+                                            && (h == "local"
+                                                || (!partitioned_remotes.contains(h)
+                                                    && !(auth_revoked && h == &auth_host)
+                                                    && host_is_connected(
+                                                        world,
+                                                        PRIMARY_CLIENT,
+                                                        h,
+                                                    )));
+                                        reachable.then(|| (h.clone(), p.clone()))
+                                    })
+                                });
+                                if let Some((host, pid)) = picked {
+                                    let srv_name = server_key(&host);
                                     let fp = world.failpoints(srv_name);
                                     let before_fired =
                                         fp.stats_for(FP_HERDR_AFTER_TERMINAL_RUN_BEFORE_DB).fired;
-                                    let raw_pid = strip_host_id(pid);
                                     fp.arm(
                                         FP_HERDR_AFTER_TERMINAL_RUN_BEFORE_DB,
                                         FailpointAction::FailOnce(format!(
@@ -5668,14 +5678,15 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                     );
                                     let res = check_expected_chaos_err(
                                         "fp1.terminal.create",
-                                        world.server_call(
-                                            srv_name,
+                                        world.client_call(
                                             "terminal.create",
                                             json!({
-                                                "project_id": raw_pid,
+                                                "host_id": host,
+                                                "project_id": pid,
                                                 "name": format!("Chaos FP1 Shell {tag}"),
                                                 "request_key": format!("chaos-fp1-term-{seed}-{tag}"),
                                             }),
+                                            Some(&pid),
                                         ),
                                     )?;
                                     fp.disarm(FP_HERDR_AFTER_TERMINAL_RUN_BEFORE_DB);
@@ -5683,17 +5694,19 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                         fp.stats_for(FP_HERDR_AFTER_TERMINAL_RUN_BEFORE_DB).fired
                                             > before_fired;
                                     if let Some(val) = res
+                                        && !is_offline_queued(&val)
                                         && let Some(tid) = val["id"].as_str()
                                     {
                                         let _ = check_expected_chaos_err(
                                             "fp1.terminal.close",
-                                            world.server_call(
-                                                srv_name,
+                                            world.client_call(
                                                 "terminal.close",
                                                 json!({
+                                                    "host_id": host,
                                                     "terminal_id": tid,
                                                     "request_key": format!("chaos-fp1-close-{seed}-{tag}"),
                                                 }),
+                                                Some(&pid),
                                             ),
                                         )?;
                                     }
@@ -5704,7 +5717,13 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                             }
                             1 => {
                                 // FP #2: `FP_HERDR_AFTER_SEND_BEFORE_DB`
-                                if world.server(&wf_host).is_some()
+                                let wf_reachable = world.client_named(PRIMARY_CLIENT).is_some()
+                                    && (wf_host == "local"
+                                        || (!partitioned_remotes.contains(&wf_host)
+                                            && !(auth_revoked && wf_host == auth_host)
+                                            && host_is_connected(world, PRIMARY_CLIENT, &wf_host)));
+                                if wf_reachable
+                                    && world.server(&wf_host).is_some()
                                     && !offline_herdr_hosts.contains(&wf_host)
                                     && let Some(herdr) = world.herdr(&wf_host)
                                 {
@@ -5758,6 +5777,11 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                             fp.stats_for(FP_HERDR_AFTER_SEND_BEFORE_DB).fired;
                                         let fp2_key = format!("chaos-fp2-mention-{seed}-{tag}");
                                         let body = format!("@{prof_id} chaos fp2 mention #{tag}");
+                                        let q_cid = if wf_host == "local" {
+                                            raw_cid.clone()
+                                        } else {
+                                            canban_types::qualify_host_id(&wf_host, &raw_cid)
+                                        };
                                         fp.arm(
                                             FP_HERDR_AFTER_SEND_BEFORE_DB,
                                             FailpointAction::FailOnce(format!(
@@ -5766,15 +5790,16 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                         );
                                         let res = check_expected_chaos_err(
                                             "fp2.comment.add",
-                                            world.server_call(
-                                                &wf_host,
+                                            world.client_call(
                                                 "comment.add",
                                                 json!({
-                                                    "card_id": raw_cid,
+                                                    "host_id": wf_host,
+                                                    "card_id": q_cid,
                                                     "body": body,
                                                     "mentions": [prof_id],
                                                     "request_key": fp2_key,
                                                 }),
+                                                Some(&wf_pid),
                                             ),
                                         )?;
                                         let _ = world.wait_until(3_000, |w| {
@@ -5784,7 +5809,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                                 > before_fired)
                                         });
                                         fp.disarm(FP_HERDR_AFTER_SEND_BEFORE_DB);
-                                        if res.is_some() {
+                                        if res.as_ref().is_some_and(|v| !is_offline_queued(v)) {
                                             oracle.record_request_key_attempt_with_marker(
                                                 &wf_host,
                                                 &fp2_key,
@@ -5805,7 +5830,13 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                             }
                             2 => {
                                 // FP #3: `FP_GITHUB_AFTER_PR_WRITE_BEFORE_DB`
+                                let wf_reachable = world.client_named(PRIMARY_CLIENT).is_some()
+                                    && (wf_host == "local"
+                                        || (!partitioned_remotes.contains(&wf_host)
+                                            && !(auth_revoked && wf_host == auth_host)
+                                            && host_is_connected(world, PRIMARY_CLIENT, &wf_host)));
                                 if profile.enable_review_pr
+                                    && wf_reachable
                                     && gh_host == wf_host
                                     && world.server(&wf_host).is_some()
                                 {
@@ -5859,6 +5890,11 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                     if let Some((raw_cid, _rev, wt_path, branch)) = candidate
                                         && let Some(exec) = world.exec_runner(&wf_host)
                                     {
+                                        let q_cid = if wf_host == "local" {
+                                            raw_cid.clone()
+                                        } else {
+                                            canban_types::qualify_host_id(&wf_host, &raw_cid)
+                                        };
                                         world.github.clear_injected_faults();
                                         if let Ok(head) = exec.commit_in_worktree(
                                             &wt_path,
@@ -5867,10 +5903,13 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                             world.github.set_branch_head(gh_repo, &branch, &head);
                                             if let Some(prev) = check_expected_chaos_err(
                                                 "fp3.review.preview",
-                                                world.server_call(
-                                                    &wf_host,
+                                                world.client_call(
                                                     "review.preview",
-                                                    json!({ "card_id": raw_cid }),
+                                                    json!({
+                                                        "host_id": wf_host,
+                                                        "card_id": q_cid,
+                                                    }),
+                                                    Some(&wf_pid),
                                                 ),
                                             )? && prev["merge_allowed"] == true
                                                 && let Some(token) = prev["token"].as_str()
@@ -5896,15 +5935,16 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                                 );
                                                 let pub_res = check_expected_chaos_err(
                                                     "fp3.github.pr.publish",
-                                                    world.server_call(
-                                                        &wf_host,
+                                                    world.client_call(
                                                         "github.pr.publish",
                                                         json!({
-                                                            "card_id": raw_cid,
+                                                            "host_id": wf_host,
+                                                            "card_id": q_cid,
                                                             "revision": fresh_rev,
                                                             "token": token,
                                                             "request_key": format!("chaos-fp3-pr-{seed}-{tag}"),
                                                         }),
+                                                        Some(&wf_pid),
                                                     ),
                                                 )?;
                                                 fp.disarm(FP_GITHUB_AFTER_PR_WRITE_BEFORE_DB);
@@ -5916,10 +5956,13 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                                     published_pr_branches.insert(branch);
                                                     let _ = check_expected_chaos_err(
                                                         "fp3.github.pr.refresh",
-                                                        world.server_call(
-                                                            &wf_host,
+                                                        world.client_call(
                                                             "github.pr.refresh",
-                                                            json!({ "card_id": raw_cid }),
+                                                            json!({
+                                                                "host_id": wf_host,
+                                                                "card_id": q_cid,
+                                                            }),
+                                                            Some(&wf_pid),
                                                         ),
                                                     )?;
                                                 }
@@ -5978,6 +6021,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                                 "chaos-fp4-{seed}-{tag}"
                                             )),
                                         );
+                                        // [B-WORKER] Local @merger worker reports merge batch completion to its host AppServer.
                                         let first = check_expected_chaos_err(
                                             "fp4.batch.report",
                                             world.server_call(
@@ -5998,6 +6042,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                             first.is_some(),
                                         );
                                         if first.is_none() {
+                                            // [B-WORKER] Local @merger worker idempotent retry of batch.report.
                                             let retry = check_expected_chaos_err(
                                                 "fp4.batch.report.retry",
                                                 world.server_call(&wf_host, "batch.report", params),
@@ -6464,43 +6509,68 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
             world.bounce_client_named(&name)?;
         }
 
-        // 2. Disable cron schedules and flush pending GitHub cache updates so the convergence
-        //    check sees stable authoritative state after the last generated operation.
-        for (sid, _) in &schedule_entries {
-            let _ = world.server_call(
-                &wf_host,
-                "schedule.toggle",
-                json!({ "schedule_id": sid, "enabled": false }),
-            )?;
-        }
-        if (profile.enable_github_faults || profile.enable_review_pr)
-            && world.server(server_key(&gh_host)).is_some()
-        {
-            let _ = world.server_call(
-                server_key(&gh_host),
-                "github.sync",
-                json!({ "project_id": strip_host_id(&gh_pid) }),
-            );
-        }
-
-        // 3. Re-pair `auth_host` if still revoked so strict `Connected` + convergence checks run.
+        // 2. Re-pair `auth_host` if still revoked so strict `Connected` + convergence checks run,
+        //    and let `PRIMARY_CLIENT` naturally reconnect to healed remotes before sending final
+        //    user-facing cleanup RPCs over real `MultiHostClient` (zero `server_call` bypasses).
         if auth_revoked {
             oracle.check_auth_failed_zero_dials(world)?;
             let _new_dev_id = pair_host_on_primary_client(world, &auth_host)?;
             oracle.check_auth_failed_zero_dials(world)?;
             world.hit("chaos.auth_revoke_recover");
         }
+        if !remotes.is_empty() {
+            let _ = world.wait_until(2 * RPC_READ_TIMEOUT_MS, |w| {
+                Ok(remotes
+                    .iter()
+                    .all(|r| host_is_connected(w, PRIMARY_CLIENT, r)))
+            });
+        }
 
-        // 4. Restore secondary archived project if still archived so full roundtrip & convergence check.
+        // 3. Disable cron schedules and flush pending GitHub cache updates via `MultiHostClient`
+        //    so the convergence check sees stable authoritative state after the last generated op.
+        for (sid, _) in &schedule_entries {
+            let _ = world.client_call(
+                "schedule.toggle",
+                json!({
+                    "host_id": wf_host,
+                    "schedule_id": sid,
+                    "enabled": false,
+                }),
+                Some(&wf_pid),
+            )?;
+        }
+        if (profile.enable_github_faults || profile.enable_review_pr)
+            && world.server(server_key(&gh_host)).is_some()
+        {
+            let _ = world.client_call(
+                "github.sync",
+                json!({
+                    "host_id": gh_host,
+                    "project_id": gh_pid,
+                }),
+                Some(&gh_pid),
+            );
+        }
+
+        // 4. Restore secondary archived project via `MultiHostClient` if still archived so full
+        //    roundtrip & convergence check runs cleanly over the real transport.
         if archive_proj_archived
-            && let Some((ref arch_host, _, ref arch_raw_pid, ref arch_raw_cid, ref arch_raw_nid)) =
-                archive_proj
+            && let Some((
+                ref arch_host,
+                ref arch_q_pid,
+                ref arch_raw_pid,
+                ref arch_raw_cid,
+                ref arch_raw_nid,
+            )) = archive_proj
         {
             let srv_name = server_key(arch_host);
-            let _ = world.server_call(
-                srv_name,
+            let _ = world.client_call(
                 "project.restore",
-                json!({ "project_id": arch_raw_pid }),
+                json!({
+                    "host_id": arch_host,
+                    "project_id": arch_q_pid,
+                }),
+                Some(arch_q_pid),
             )?;
             oracle.mark_project_restored(srv_name, arch_raw_pid);
             let snap = world.server(srv_name).unwrap().snapshot()?;
@@ -6684,11 +6754,9 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
 struct ChaosWebClient {
     server_key: &'static str,
     seed: u64,
-    server: Arc<canban_app_server::AppServer>,
-    rt: tokio::runtime::Runtime,
     storage: SimWebStorage,
     host: SimWebHost,
-    engine: WebClientEngine<SimWebHost>,
+    actor: SimWebEngineHandle,
     expected_theme: String,
     expected_last_project: Option<String>,
     committed_client_keys: BTreeSet<String>,
@@ -6698,106 +6766,129 @@ struct ChaosWebClient {
 
 impl ChaosWebClient {
     fn new(world: &mut SimWorld, server_key: &'static str, seed: u64) -> Result<Self> {
-        let server = world
-            .server(server_key)
-            .with_context(|| format!("missing web chaos server {server_key}"))?;
-        let router = canban_web::router(GatewayBackend::InProcess(server.clone()), None);
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .context("build tokio runtime for chaos WebClientEngine")?;
+        ensure!(
+            world.server(server_key).is_some(),
+            "missing web chaos server {server_key}"
+        );
         let storage = SimWebStorage::new();
-        let host = SimWebHost::new(router, storage.clone(), world.now_ms());
-        let engine = WebClientEngine::new(host.clone());
-        engine.set_chat_send_trigger_turn(Some(false));
+        let host = SimWebHost::for_turmoil(world, server_key, storage.clone(), world.now_ms());
+        let actor = SimWebEngineHandle::spawn(world, host.clone())?;
+        actor.run(world, 15_000, |engine| async move {
+            engine.set_chat_send_trigger_turn(Some(false));
+            Ok(())
+        })?;
 
         let mut client = Self {
             server_key,
             seed,
-            server,
-            rt,
             storage,
             host,
-            engine,
+            actor,
             expected_theme: WEB_CHAOS_THEMES[0].to_owned(),
             expected_last_project: None,
             committed_client_keys: BTreeSet::new(),
             quota_tested: false,
             session_isolation_tested: false,
         };
-        client.pair_fresh_session(world, "Sim Chaos Mobile Web")?;
+        let paired = client.pair_fresh_session(world, "Sim Chaos Mobile Web")?;
+        ensure!(
+            paired.is_some(),
+            "initial chaos web pairing failed for {server_key}"
+        );
         Ok(client)
     }
 
+    fn desktop_can_reach(&self, world: &SimWorld) -> bool {
+        if world.client_named(PRIMARY_CLIENT).is_none() {
+            return false;
+        }
+        let client_hid = world.client_host_id_for_server(self.server_key);
+        client_hid == "local" || host_is_connected(world, PRIMARY_CLIENT, client_hid)
+    }
+
     fn sync_clock_and_server(&mut self, world: &SimWorld) -> Result<bool> {
-        let Some(cur_srv) = world.server(self.server_key) else {
+        if world.server(self.server_key).is_none() {
             return Ok(false);
-        };
+        }
         let next_now = self.host.now_ms().max(world.now_ms());
         self.host.set_now_ms(next_now);
-        if !Arc::ptr_eq(&cur_srv, &self.server) {
-            let cookie = self.host.cookie_token();
-            let router = canban_web::router(GatewayBackend::InProcess(cur_srv.clone()), None);
-            let next_host = SimWebHost::new(router, self.storage.clone(), next_now);
-            next_host.set_cookie_token(cookie);
-            next_host.set_online(true);
-            let next_engine = WebClientEngine::new(next_host.clone());
-            next_engine.set_chat_send_trigger_turn(Some(false));
-            self.server = cur_srv;
-            self.host = next_host;
-            self.engine = next_engine;
-            let engine = self.engine.clone();
-            let local = tokio::task::LocalSet::new();
-            let _ = local.block_on(&self.rt, async move { engine.auth_session().await });
-        }
         Ok(true)
     }
 
-    fn pair_fresh_session(&mut self, world: &mut SimWorld, label: &str) -> Result<String> {
-        let pair_code = world.server_call(
-            self.server_key,
+    fn pair_fresh_session(&mut self, world: &mut SimWorld, label: &str) -> Result<Option<String>> {
+        if !self.desktop_can_reach(world) {
+            return Ok(None);
+        }
+        let client_host_id = world.client_host_id_for_server(self.server_key).to_owned();
+        let Some(created) = check_expected_chaos_err(
             "web.pair.create",
-            json!({ "ttl_secs": 3600 }),
-        )?["code"]
+            world.client_call(
+                "web.pair.create",
+                json!({
+                    "host_id": client_host_id,
+                    "ttl_secs": 3600,
+                }),
+                None,
+            ),
+        )?
+        else {
+            return Ok(None);
+        };
+        let pair_code = created["code"]
             .as_str()
             .context("web.pair.create missing code")?
             .to_owned();
         self.host.set_online(true);
-        let engine = self.engine.clone();
         let label = label.to_owned();
-        let local = tokio::task::LocalSet::new();
-        let status = local
-            .block_on(&self.rt, async move {
-                engine.auth_pair(&pair_code, &label).await
-            })
-            .map_err(|e| anyhow::anyhow!("chaos web auth_pair failed: {e}"))?;
+        let status = self.actor.run(world, 20_000, move |engine| async move {
+            engine
+                .auth_pair(&pair_code, &label)
+                .await
+                .map_err(|e| anyhow::anyhow!("chaos web auth_pair failed: {e}"))
+        })?;
         ensure!(
             status.authenticated && status.session_id.is_some(),
             "chaos web auth_pair returned unauthenticated status: {status:?}"
         );
-        Ok(status.session_id.unwrap())
+        Ok(status.session_id)
     }
 
-    fn ensure_authenticated(&mut self, world: &mut SimWorld) -> Result<()> {
-        if !self.engine.is_authenticated() {
-            self.pair_fresh_session(world, "Sim Chaos Re-pair")?;
+    fn ensure_authenticated(&mut self, world: &mut SimWorld) -> Result<bool> {
+        let authed = self.actor.run(world, 15_000, |engine| async move {
+            Ok(engine.is_authenticated())
+        })?;
+        if !authed {
+            if self
+                .pair_fresh_session(world, "Sim Chaos Re-pair")?
+                .is_none()
+            {
+                return Ok(false);
+            }
             self.expected_last_project = None;
         }
+        Ok(true)
+    }
+
+    fn reload_client(&mut self, world: &mut SimWorld) -> Result<()> {
+        let next_host = self.host.spawn_tab();
+        let next_actor = SimWebEngineHandle::spawn(world, next_host.clone())?;
+        next_actor.run(world, 15_000, |engine| async move {
+            engine.set_chat_send_trigger_turn(Some(false));
+            Ok(())
+        })?;
+        self.host = next_host;
+        self.actor = next_actor;
         Ok(())
     }
 
-    fn reload_client(&mut self) {
-        let reloaded = self.host.reload_web_client();
-        reloaded.set_chat_send_trigger_turn(Some(false));
-        self.host = reloaded.host().clone();
-        self.engine = reloaded;
-    }
-
-    fn advance_host_to_wakeup(&self) {
-        if let Some(wakeup) = self.engine.next_outbox_wakeup_ms() {
+    fn advance_host_to_wakeup(&self, world: &mut SimWorld) -> Result<()> {
+        if let Some(wakeup) = self.actor.run(world, 15_000, |engine| async move {
+            Ok(engine.next_outbox_wakeup_ms())
+        })? {
             let target = wakeup.max(self.host.now_ms()).saturating_add(1);
             self.host.set_now_ms(target);
         }
+        Ok(())
     }
 
     fn execute_op(&mut self, world: &mut SimWorld, op: &WebChaosOp) -> Result<()> {
@@ -6806,11 +6897,17 @@ impl ChaosWebClient {
         }
         self.storage.set_byte_quota(None);
         self.host.set_online(true);
-        self.ensure_authenticated(world)?;
+        if !self.ensure_authenticated(world)? {
+            return Ok(());
+        }
 
         match op {
             WebChaosOp::SwitchProject { project_pick } => {
-                let snap = self.server.snapshot()?;
+                // [B-ORACLE] Read server project list to pick a valid target project ID.
+                let Some(srv) = world.server(self.server_key) else {
+                    return Ok(());
+                };
+                let snap = srv.snapshot()?;
                 let mut candidates: Vec<String> =
                     snap.projects.iter().map(|p| p.id.clone()).collect();
                 candidates.push(GLOBAL_PROJECT_ID.to_owned());
@@ -6819,16 +6916,13 @@ impl ChaosWebClient {
                 let target_pid = candidates[*project_pick % candidates.len()].clone();
 
                 let rpc_before = self.host.rpc_call_count("utilities.configure");
-                let engine = self.engine.clone();
                 let pid_req = target_pid.clone();
-                let local = tokio::task::LocalSet::new();
-                let configured = local
-                    .block_on(&self.rt, async move {
-                        engine
-                            .call_routed("utilities.configure", json!({ "last_project": pid_req }))
-                            .await
-                    })
-                    .map_err(|e| anyhow::anyhow!("chaos web switch project failed: {e}"))?;
+                let configured = self.actor.run(world, 15_000, move |engine| async move {
+                    engine
+                        .call_routed("utilities.configure", json!({ "last_project": pid_req }))
+                        .await
+                        .map_err(|e| anyhow::anyhow!("chaos web switch project failed: {e}"))
+                })?;
                 ensure!(
                     configured["preferences"]["last_project"].as_str() == Some(target_pid.as_str()),
                     "chaos web utilities.configure did not persist last_project={target_pid}: {configured}"
@@ -6845,17 +6939,24 @@ impl ChaosWebClient {
                 );
                 self.expected_last_project = Some(target_pid.clone());
 
-                // Reload client and verify `last_project` + `theme` restore cleanly from SimWebStorage.
-                self.reload_client();
-                let reloaded = self.engine.clone();
+                // Reload client on `"web-client"` LocalSet and verify `last_project` + `theme`
+                // restore cleanly over real cross-host `turmoil` TCP + SimWebStorage.
+                self.reload_client(world)?;
                 let projects_for_restore = snap.projects.clone();
-                let (auth_status, state_val) = local
-                    .block_on(&self.rt, async move {
-                        let s = reloaded.auth_session().await?;
-                        let v = reloaded.call_routed("utilities.state", json!({})).await?;
-                        Ok::<_, canban_ui::web_engine::WebRpcError>((s, v))
-                    })
-                    .map_err(|e| anyhow::anyhow!("chaos web reload after switch project: {e}"))?;
+                let (auth_status, state_val) =
+                    self.actor.run(world, 20_000, |reloaded| async move {
+                        let s = reloaded
+                            .auth_session()
+                            .await
+                            .map_err(|e| anyhow::anyhow!("chaos web reload auth_session: {e}"))?;
+                        let v = reloaded
+                            .call_routed("utilities.state", json!({}))
+                            .await
+                            .map_err(|e| {
+                                anyhow::anyhow!("chaos web reload utilities.state: {e}")
+                            })?;
+                        Ok((s, v))
+                    })?;
                 ensure!(
                     auth_status.authenticated,
                     "reloaded chaos web client lost session after project switch"
@@ -6882,18 +6983,19 @@ impl ChaosWebClient {
                     idx = (idx + 1) % WEB_CHAOS_THEMES.len();
                 }
                 let theme = WEB_CHAOS_THEMES[idx];
+                let Some(cookie) = self.host.cookie_token() else {
+                    return Ok(());
+                };
+                // Fetch server-side desktop.json preferences over real cross-host `turmoil` TCP HTTP.
                 let host_state_before =
-                    world.server_call(self.server_key, "utilities.state", json!({}))?;
+                    world.web_rpc(self.server_key, &cookie, "utilities.state", json!({}))?;
                 let rpc_before = self.host.rpc_call_count("utilities.configure");
-                let engine = self.engine.clone();
-                let local = tokio::task::LocalSet::new();
-                let configured = local
-                    .block_on(&self.rt, async move {
-                        engine
-                            .call_routed("utilities.configure", json!({ "theme": theme }))
-                            .await
-                    })
-                    .map_err(|e| anyhow::anyhow!("chaos web theme configure failed: {e}"))?;
+                let configured = self.actor.run(world, 15_000, move |engine| async move {
+                    engine
+                        .call_routed("utilities.configure", json!({ "theme": theme }))
+                        .await
+                        .map_err(|e| anyhow::anyhow!("chaos web theme configure failed: {e}"))
+                })?;
                 ensure!(
                     configured["preferences"]["theme"].as_str() == Some(theme),
                     "chaos web theme configure mismatch: {configured}"
@@ -6903,7 +7005,7 @@ impl ChaosWebClient {
                     "chaos web theme configure hit /api/rpc"
                 );
                 let host_state_after =
-                    world.server_call(self.server_key, "utilities.state", json!({}))?;
+                    world.web_rpc(self.server_key, &cookie, "utilities.state", json!({}))?;
                 ensure!(
                     host_state_before["preferences"] == host_state_after["preferences"],
                     "chaos web utilities.configure mutated host desktop.json! before={host_state_before} after={host_state_after}"
@@ -6919,12 +7021,10 @@ impl ChaosWebClient {
             }
             WebChaosOp::SendChat { fault_kind, tag } => {
                 let content = format!("Chaos web chat seed={} tag={tag}", self.seed);
-                let engine = self.engine.clone();
                 let host = self.host.clone();
                 let storage = self.storage.clone();
-                let local = tokio::task::LocalSet::new();
                 let key = match fault_kind % 4 {
-                    0 => local.block_on(&self.rt, async move {
+                    0 => self.actor.run(world, 20_000, move |engine| async move {
                         let k = engine
                             .enqueue_chat_send(MAIN_THREAD_ID.to_owned(), content, false)
                             .await;
@@ -6934,9 +7034,9 @@ impl ChaosWebClient {
                             "clean online WebSendChat failed to flush (acked={acked}, rem={})",
                             engine.outbox_len()
                         );
-                        Ok::<_, anyhow::Error>(k)
+                        Ok(k)
                     })?,
-                    1 => local.block_on(&self.rt, async move {
+                    1 => self.actor.run(world, 20_000, move |engine| async move {
                         host.set_online(false);
                         let k = engine
                             .enqueue_chat_send(MAIN_THREAD_ID.to_owned(), content, false)
@@ -6953,10 +7053,10 @@ impl ChaosWebClient {
                             "offline->online WebSendChat failed to drain (acked={acked}, rem={})",
                             engine.outbox_len()
                         );
-                        Ok::<_, anyhow::Error>(k)
+                        Ok(k)
                     })?,
                     2 => {
-                        let k = local.block_on(&self.rt, async {
+                        let k = self.actor.run(world, 20_000, move |engine| async move {
                             host.queue_fault(
                                 "chat.send",
                                 SimHttpFault::SyntheticStatus(503, "simulated 503".into()),
@@ -6969,23 +7069,22 @@ impl ChaosWebClient {
                                 acked1 == 0 && engine.outbox_len() >= 1,
                                 "503 WebSendChat must stay queued in outbox"
                             );
-                            Ok::<_, anyhow::Error>(k)
+                            Ok(k)
                         })?;
-                        self.advance_host_to_wakeup();
-                        let engine_retry = self.engine.clone();
-                        local.block_on(&self.rt, async move {
+                        self.advance_host_to_wakeup(world)?;
+                        self.actor.run(world, 20_000, |engine_retry| async move {
                             let (acked2, _, _) = engine_retry.flush_outbox_once().await;
                             ensure!(
                                 acked2 >= 1 && engine_retry.outbox_len() == 0,
                                 "503 retry WebSendChat failed to drain (acked={acked2}, rem={})",
                                 engine_retry.outbox_len()
                             );
-                            Ok::<_, anyhow::Error>(())
+                            Ok(())
                         })?;
                         k
                     }
                     _ => {
-                        let k = local.block_on(&self.rt, async {
+                        let k = self.actor.run(world, 20_000, move |engine| async move {
                             host.queue_fault("chat.send", SimHttpFault::DropAckAfterServerCommit);
                             let k = engine
                                 .enqueue_chat_send(MAIN_THREAD_ID.to_owned(), content, false)
@@ -6995,18 +7094,17 @@ impl ChaosWebClient {
                                 acked1 == 0 && engine.outbox_len() >= 1,
                                 "DropAckAfterServerCommit must leave outbox item queued for idempotent retry"
                             );
-                            Ok::<_, anyhow::Error>(k)
+                            Ok(k)
                         })?;
-                        self.advance_host_to_wakeup();
-                        let engine_retry = self.engine.clone();
-                        local.block_on(&self.rt, async move {
+                        self.advance_host_to_wakeup(world)?;
+                        self.actor.run(world, 20_000, |engine_retry| async move {
                             let (acked2, _, _) = engine_retry.flush_outbox_once().await;
                             ensure!(
                                 acked2 >= 1 && engine_retry.outbox_len() == 0,
                                 "DropAckAfterServerCommit idempotent retry failed to converge (acked={acked2}, rem={})",
                                 engine_retry.outbox_len()
                             );
-                            Ok::<_, anyhow::Error>(())
+                            Ok(())
                         })?;
                         k
                     }
@@ -7015,10 +7113,9 @@ impl ChaosWebClient {
                 world.hit("chaos.web.send_chat_outbox");
             }
             WebChaosOp::WsFlapAndStaleClose { zombie_ping } => {
-                let engine = self.engine.clone();
                 let host = self.host.clone();
-                let local = tokio::task::LocalSet::new();
-                local.block_on(&self.rt, async move {
+                let do_zombie_ping = *zombie_ping;
+                self.actor.run(world, 15_000, move |engine| async move {
                     let _ = engine.disconnect_ws();
                     let _ = engine.connect_ws();
                     let gen1 = engine.active_socket_gen();
@@ -7049,7 +7146,7 @@ impl ChaosWebClient {
                         "stale WS close(gen={gen1}) corrupted active WS gen={gen2}"
                     );
 
-                    if *zombie_ping {
+                    if do_zombie_ping {
                         // Foreground resume sends ping probe; silence past `WS_PING_PROBE_TIMEOUT_MS`
                         // must tear down zombie socket and schedule reconnect.
                         let _ = engine.on_foreground();
@@ -7070,7 +7167,7 @@ impl ChaosWebClient {
                             "WS failed to recover after zombie ping timeout"
                         );
                     }
-                    Ok::<_, anyhow::Error>(())
+                    Ok(())
                 })?;
                 world.hit("chaos.web.ws_flap_and_stale_close");
             }
@@ -7095,20 +7192,18 @@ impl ChaosWebClient {
                         .get_raw(WEB_SESSION_PREFS_STORAGE_KEY)
                         .is_none()
                 {
-                    let engine = self.engine.clone();
-                    let local = tokio::task::LocalSet::new();
                     let proj_req = target_proj.clone();
                     let theme_req = cur_theme.clone();
-                    let _ = local
-                        .block_on(&self.rt, async move {
-                            engine
-                                .call_routed(
-                                    "utilities.configure",
-                                    json!({ "theme": theme_req, "last_project": proj_req }),
-                                )
-                                .await
-                        })
-                        .map_err(|e| anyhow::anyhow!("seed prefs for quota op: {e}"))?;
+                    self.actor.run(world, 15_000, move |engine| async move {
+                        let _ = engine
+                            .call_routed(
+                                "utilities.configure",
+                                json!({ "theme": theme_req, "last_project": proj_req }),
+                            )
+                            .await
+                            .map_err(|e| anyhow::anyhow!("seed prefs for quota op: {e}"))?;
+                        Ok(())
+                    })?;
                     self.expected_theme = cur_theme;
                     self.expected_last_project = Some(target_proj);
                 }
@@ -7132,13 +7227,12 @@ impl ChaosWebClient {
                     created_at: now_ms,
                     updated_at: now_ms,
                 };
-                let engine = self.engine.clone();
-                let local = tokio::task::LocalSet::new();
-                local.block_on(&self.rt, async move {
+                self.actor.run(world, 15_000, move |engine| async move {
                     engine
                         .store_chat_full_page(MAIN_THREAD_ID, vec![bloated_msg])
                         .await;
-                });
+                    Ok(())
+                })?;
                 let cache_bytes = self
                     .storage
                     .get_raw(WEB_CHAT_CACHE_STORAGE_KEY)
@@ -7153,16 +7247,16 @@ impl ChaosWebClient {
                 self.storage.set_byte_quota(Some(cache_bytes));
                 self.host.set_online(false);
                 let seed = self.seed;
-                let engine_q = self.engine.clone();
-                let q_key = local.block_on(&self.rt, async move {
-                    engine_q
+                let tag_val = *tag;
+                let q_key = self.actor.run(world, 15_000, move |engine_q| async move {
+                    Ok(engine_q
                         .enqueue_chat_send(
                             MAIN_THREAD_ID.to_owned(),
-                            format!("Chaos quota survivor seed={seed} tag={tag}"),
+                            format!("Chaos quota survivor seed={seed} tag={tag_val}"),
                             false,
                         )
-                        .await
-                });
+                        .await)
+                })?;
                 ensure!(
                     self.storage.quota_exceeded_count() > quota_before,
                     "QuotaExceededError did not fire during chaos WebStorageQuotaAndReload"
@@ -7181,16 +7275,16 @@ impl ChaosWebClient {
                     "outbox and prefs MUST survive QuotaExceeded eviction"
                 );
 
-                // Release quota, bring network back online, reload browser client, flush outbox, and verify SQLite convergence!
+                // Release quota, bring network back online, reload browser client, flush outbox
+                // over real cross-host `turmoil` TCP, and verify SQLite convergence!
                 self.storage.set_byte_quota(None);
                 self.host.set_online(true);
-                self.reload_client();
-                let _ = self.engine.on_network_change(true);
-                let after = self.engine.clone();
+                self.reload_client(world)?;
                 let exp_theme = self.expected_theme.clone();
                 let exp_proj = self.expected_last_project.clone();
                 let q_key_check = q_key.clone();
-                local.block_on(&self.rt, async move {
+                self.actor.run(world, 30_000, move |after| async move {
+                    let _ = after.on_network_change(true);
                     let s = after
                         .auth_session()
                         .await
@@ -7237,7 +7331,7 @@ impl ChaosWebClient {
                             .any(|m| m.client_request_key.as_deref() == Some(q_key_check.as_str())),
                         "quota-surviving message missing after reload sync"
                     );
-                    Ok::<_, anyhow::Error>(())
+                    Ok(())
                 })?;
                 self.committed_client_keys.insert(q_key);
                 self.quota_tested = true;
@@ -7245,9 +7339,7 @@ impl ChaosWebClient {
             }
             WebChaosOp::SessionRevokeAndRepair { use_ws_4401, tag } => {
                 // Populate device `theme` + session `last_project` + offline outbox + chat_cache before revoking.
-                let engine = self.engine.clone();
                 let host = self.host.clone();
-                let local = tokio::task::LocalSet::new();
                 let seed = self.seed;
                 let tag_val = *tag;
                 let cur_theme = if self.storage.get_raw(WEB_DEVICE_PREFS_STORAGE_KEY).is_none()
@@ -7258,8 +7350,8 @@ impl ChaosWebClient {
                     self.expected_theme.clone()
                 };
                 let theme_req = cur_theme.clone();
-                let cur_sid = engine.session_id();
-                local.block_on(&self.rt, async move {
+                let cur_sid = self.actor.run(world, 20_000, move |engine| async move {
+                    let cur_sid = engine.session_id();
                     let _ = engine
                         .call_routed(
                             "utilities.configure",
@@ -7278,41 +7370,63 @@ impl ChaosWebClient {
                             false,
                         )
                         .await;
-                    Ok::<_, anyhow::Error>(())
+                    Ok(cur_sid)
                 })?;
                 self.expected_theme = cur_theme;
 
-                if *use_ws_4401 || cur_sid.is_none() {
-                    let engine_ws = self.engine.clone();
-                    local.block_on(&self.rt, async move {
+                let mut revoked_via_http = false;
+                if !*use_ws_4401
+                    && let Some(sid) = cur_sid
+                    && self.desktop_can_reach(world)
+                {
+                    let client_host_id =
+                        world.client_host_id_for_server(self.server_key).to_owned();
+                    let rev = check_expected_chaos_err(
+                        "web.session.revoke",
+                        world.client_call(
+                            "web.session.revoke",
+                            json!({ "host_id": client_host_id, "id": sid }),
+                            None,
+                        ),
+                    )?;
+                    if rev.is_some() {
+                        self.host.set_online(true);
+                        self.actor.run(world, 20_000, |engine_http| async move {
+                            let res = engine_http.call_routed("app.state", json!({})).await;
+                            ensure!(
+                                res.is_err(),
+                                "revoked web session must fail HTTP RPC with 401"
+                            );
+                            Ok(())
+                        })?;
+                        revoked_via_http = true;
+                    }
+                }
+                if !revoked_via_http {
+                    self.actor.run(world, 15_000, |engine_ws| async move {
                         let _ = engine_ws.connect_ws();
                         let g = engine_ws.active_socket_gen();
                         let _ = engine_ws.on_ws_open(g);
                         let _ = engine_ws
                             .on_ws_closed(g, Some(WS_CLOSE_SESSION_REVOKED))
                             .await;
-                    });
-                } else if let Some(sid) = cur_sid {
-                    let _ = world.server_call(
-                        self.server_key,
-                        "web.session.revoke",
-                        json!({ "id": sid }),
-                    )?;
-                    self.host.set_online(true);
-                    let engine_http = self.engine.clone();
-                    local.block_on(&self.rt, async move {
-                        let res = engine_http.call_routed("app.state", json!({})).await;
-                        ensure!(
-                            res.is_err(),
-                            "revoked web session must fail HTTP RPC with 401"
-                        );
-                        Ok::<_, anyhow::Error>(())
+                        Ok(())
                     })?;
                 }
 
+                let (authed_after, outbox_after, state_after) =
+                    self.actor.run(world, 15_000, |engine_check| async move {
+                        let authed = engine_check.is_authenticated();
+                        let olen = engine_check.outbox_len();
+                        let state = engine_check
+                            .call_routed("utilities.state", json!({}))
+                            .await
+                            .map_err(|e| anyhow::anyhow!("utilities.state after revoke: {e}"))?;
+                        Ok((authed, olen, state))
+                    })?;
                 ensure!(
-                    !self.engine.is_authenticated()
-                        && self.engine.outbox_len() == 0
+                    !authed_after
+                        && outbox_after == 0
                         && self.storage.get_raw(WEB_CHAT_OUTBOX_STORAGE_KEY).is_none()
                         && self.storage.get_raw(WEB_CHAT_CACHE_STORAGE_KEY).is_none()
                         && self
@@ -7322,12 +7436,6 @@ impl ChaosWebClient {
                         && self.storage.get_raw(WEB_DEVICE_PREFS_STORAGE_KEY).is_some(),
                     "session revoke (401/4401) must clear chat_cache/outbox/last_project while keeping device theme!"
                 );
-                let engine_check = self.engine.clone();
-                let state_after = local
-                    .block_on(&self.rt, async move {
-                        engine_check.call_routed("utilities.state", json!({})).await
-                    })
-                    .map_err(|e| anyhow::anyhow!("utilities.state after revoke: {e}"))?;
                 ensure!(
                     state_after["preferences"]["theme"].as_str()
                         == Some(self.expected_theme.as_str())
@@ -7337,8 +7445,8 @@ impl ChaosWebClient {
                 );
                 self.expected_last_project = None;
 
-                // Re-pair cleanly so subsequent chaos steps & quiescence run authenticated.
-                self.pair_fresh_session(world, "Sim Chaos Post-Revoke")?;
+                // Re-pair cleanly via Desktop `MultiHostClient` + `turmoil` TCP HTTP if reachable.
+                let _ = self.pair_fresh_session(world, "Sim Chaos Post-Revoke")?;
                 self.session_isolation_tested = true;
                 world.hit("chaos.web.session_revoke_and_repair");
             }
@@ -7354,14 +7462,16 @@ impl ChaosWebClient {
         );
         self.storage.set_byte_quota(None);
         self.host.set_online(true);
-        self.ensure_authenticated(world)?;
+        ensure!(
+            self.ensure_authenticated(world)?,
+            "web chaos client failed to authenticate at quiescence on `{}`",
+            self.server_key
+        );
 
-        // Drain any remaining outbox items cleanly.
-        self.advance_host_to_wakeup();
-        let engine = self.engine.clone();
-        let local = tokio::task::LocalSet::new();
+        // Drain any remaining outbox items cleanly over real cross-host `turmoil` TCP.
+        self.advance_host_to_wakeup(world)?;
         let (web_snap, cached_msgs, db_msgs, prefs_state) =
-            local.block_on(&self.rt, async move {
+            self.actor.run(world, 30_000, |engine| async move {
                 let _ = engine.flush_outbox_once().await;
                 ensure!(
                     engine.outbox_len() == 0,
@@ -7397,11 +7507,20 @@ impl ChaosWebClient {
                     .call_routed("utilities.state", json!({}))
                     .await
                     .map_err(|e| anyhow::anyhow!("quiescence utilities.state: {e}"))?;
-                Ok::<_, anyhow::Error>((web_snap, cached_msgs, db_msgs, prefs_state))
+                Ok((web_snap, cached_msgs, db_msgs, prefs_state))
             })?;
 
         // 1. Strict snapshot convergence between `WebClientEngine` and `AppServer` SQLite.
-        let srv_snap = self.server.snapshot()?;
+        // [B-ORACLE] Read authoritative server snapshot directly for convergence verification.
+        let srv_snap = world
+            .server(self.server_key)
+            .with_context(|| {
+                format!(
+                    "missing web chaos server `{}` at quiescence",
+                    self.server_key
+                )
+            })?
+            .snapshot()?;
         let srv_projects: BTreeSet<&str> =
             srv_snap.projects.iter().map(|p| p.id.as_str()).collect();
         let web_projects: BTreeSet<&str> =
@@ -7484,15 +7603,39 @@ fn archived_edit_race(world: &SimWorld, item: &canban_types::SyncItemView) -> bo
         return false;
     }
     let message = item.message.to_ascii_lowercase();
-    if !message.contains("archived or removed") && !message.contains("restore the card before") {
-        return false;
-    }
-    let raw_card = strip_host_id(&item.card_id);
-    world
+    let Some(snapshot) = world
         .server(server_key(&item.host_id))
         .and_then(|server| server.snapshot().ok())
-        .and_then(|snapshot| snapshot.cards.into_iter().find(|card| card.id == raw_card))
-        .is_some_and(|card| !card.active())
+    else {
+        return false;
+    };
+    if message.contains("archived or removed") || message.contains("restore the card before") {
+        let raw_card = strip_host_id(&item.card_id);
+        return snapshot
+            .cards
+            .into_iter()
+            .find(|card| card.id == raw_card)
+            .is_some_and(|card| !card.active());
+    }
+    if message.contains("agent concurrency budget reached") {
+        // Offline-queued `chat.send`/`chat.steer` (`trigger_turn: true`) replayed while a live
+        // workflow/agent run occupied the host's configured `scheduler.max_agents` budget (the
+        // competing agent terminal may already have finished or idle-reclaimed by quiescence).
+        let has_agent_activity = snapshot.terminals.iter().any(|t| t.agent.is_some())
+            || !snapshot.acp_sessions.is_empty();
+        return has_agent_activity;
+    }
+    if message.contains("chat thread")
+        && (message.contains("is archived") || message.contains("not found"))
+    {
+        let raw_tid = strip_host_id(&item.card_id);
+        return snapshot
+            .chat_threads
+            .into_iter()
+            .find(|t| t.id == raw_tid)
+            .is_none_or(|t| t.archived);
+    }
+    false
 }
 
 fn is_offline_queued(val: &Value) -> bool {
@@ -7655,6 +7798,7 @@ fn report_running_execution(
                 }
                 finished_addr = agent.terminal.clone();
             }
+            // [B-WORKER] Local agent worker reports terminal execution state to its host AppServer.
             let _ = check_expected_chaos_err(
                 "execution.report",
                 world.server_call(
@@ -7828,6 +7972,7 @@ fn lookup_card_rev_on(world: &SimWorld, client_id: &str, qualified_cid: &str) ->
 fn pair_host_on_primary_client(world: &mut SimWorld, remote_host: &str) -> Result<String> {
     let client_fp = world.client_keypair(PRIMARY_CLIENT)?.fingerprint();
 
+    // [B-ADMIN] Server-side host pairing invite creation.
     let invite = world.server_call(
         remote_host,
         "device.invite.create",
@@ -7864,6 +8009,7 @@ fn pair_host_on_primary_client(world: &mut SimWorld, remote_host: &str) -> Resul
             .await
     })?;
 
+    // [B-ADMIN] Server-side host device list verification for paired fingerprint.
     let after = world.server_call(remote_host, "device.list", json!({}))?;
     let dev_id = after["devices"]
         .as_array()
