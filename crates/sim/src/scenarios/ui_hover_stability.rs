@@ -3744,7 +3744,7 @@ fn verify_remote_sidebar_task_passive_read_and_in_flight_guard(
     }));
     let mut mounted = Mounted::default();
     mounted
-        .pump(&mut core, &clock)
+        .pump_changes(&mut core, &clock)
         .context("initial mount of RemoteSidebarTaskPassiveReadProbe")?;
 
     let sidebar_width = canban_ui::rail::WORKSPACE_SIDEBAR_WIDTH;
@@ -3813,7 +3813,7 @@ fn verify_remote_sidebar_task_passive_read_and_in_flight_guard(
         "remote task row press_target did not handle Press while NotificationsRead is in flight"
     );
     mounted
-        .pump(&mut core, &clock)
+        .pump_changes(&mut core, &clock)
         .context("pump after clicking remote task row during NotificationsRead")?;
 
     let opened_state = format!(
@@ -3864,7 +3864,7 @@ fn verify_remote_sidebar_task_passive_read_and_in_flight_guard(
         "remote task row did not handle MouseEnter while NotificationsRead is in flight"
     );
     mounted
-        .pump(&mut core, &clock)
+        .pump_changes(&mut core, &clock)
         .context("pump after remote task row hover")?;
 
     let text_after = mounted
@@ -3914,7 +3914,7 @@ fn verify_remote_sidebar_task_passive_read_and_in_flight_guard(
         "remote 'Archive task' button did not handle Press while NotificationsRead is in flight"
     );
     mounted
-        .pump(&mut core, &clock)
+        .pump_changes(&mut core, &clock)
         .context("pump after clicking remote 'Archive task' during NotificationsRead")?;
 
     let req = rpc
@@ -3947,7 +3947,7 @@ fn verify_remote_sidebar_task_passive_read_and_in_flight_guard(
     archived_card.revision = 3;
     let _ = req.response.send(Ok(serde_json::to_value(&archived_card)?));
     mounted
-        .pump(&mut core, &clock)
+        .pump_changes(&mut core, &clock)
         .context("pump after remote card.archive RPC Ok completion")?;
     ensure!(
         !mounted.has_text("#88") && !mounted.has_text(&remote_task_title),
@@ -3967,7 +3967,7 @@ fn verify_remote_sidebar_task_passive_read_and_in_flight_guard(
         "REMOTE_DROP_READ_GUARD_TRIGGER did not handle Press"
     );
     mounted
-        .pump(&mut core, &clock)
+        .pump_changes(&mut core, &clock)
         .context("pump after dropping NotificationsRead InFlightGuard")?;
     ensure!(
         mounted.nodes.values().any(|n| n
@@ -3988,7 +3988,7 @@ fn verify_remote_sidebar_task_passive_read_and_in_flight_guard(
         "REMOTE_RAII_MUTATING_GUARD_CHECK_TRIGGER did not handle Press"
     );
     mounted
-        .pump(&mut core, &clock)
+        .pump_changes(&mut core, &clock)
         .context("pump after verifying mutating InFlightGuard RAII drop")?;
     ensure!(
         mounted.nodes.values().any(|n| n
