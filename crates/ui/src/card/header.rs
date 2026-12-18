@@ -213,7 +213,10 @@ fn menu(ui: Ui, draft: Signal<Draft>, reading: Reading) {
             );
         }
         items.push(MenuItem::separator());
-        if let Some(p) = ui.current_project() {
+        if let Some(p) = ui
+            .index
+            .with_untracked(|idx| idx.projects.get(&card.project_id).cloned())
+        {
             for stage in p.workflow.stages {
                 let id = card.id.clone();
                 items.push(
@@ -419,6 +422,44 @@ struct HeaderAdvanceModel {
     primary: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CompactAttentionStrip {
+    card_id: String,
+    revision: u64,
+    message: String,
+    is_danger: bool,
+    action_kind: CompactAttentionAction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompactAttentionAction {
+    ApproveGate,
+    RetryDeliver,
+    Inspect,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CompactWorkspaceStrip {
+    card_id: String,
+    project_id: String,
+    project_dir: String,
+    branch: Option<String>,
+    worktree_path: Option<String>,
+    primary_cta: Option<CompactPrimaryCta>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CompactPrimaryCta {
+    QuickMerge {
+        target: String,
+    },
+    Advance {
+        target_stage_id: String,
+        label: String,
+    },
+    Resolve,
+}
+
 pub fn render_compact(
     ui: Ui,
     draft: Signal<Draft>,
@@ -459,26 +500,147 @@ pub fn render_compact(
         ui.snapshot
             .with(|s| crate::files::sidebar::task_status_icon(s, &c, ui_merging))
     });
+    let attention_strip_model = computed(move || -> Option<CompactAttentionStrip> {
+        let c = ui.current_card()?;
+        if !c.active() || c.resolved() {
+            return None;
+        }
+        if let Some(ref gate) = c.human_gate {
+            let msg = if gate.reason.trim().is_empty() {
+                "Waiting for approval".to_owned()
+            } else {
+                gate.reason.trim().to_owned()
+            };
+            return Some(CompactAttentionStrip {
+                card_id: c.id,
+                revision: c.revision,
+                message: msg,
+                is_danger: false,
+                action_kind: CompactAttentionAction::ApproveGate,
+            });
+        }
+        if let Some(att) = c
+            .attention
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+        {
+            let lower = att.to_ascii_lowercase();
+            let is_danger = lower.contains("conflict")
+                || lower.contains("fail")
+                || lower.contains("error")
+                || lower.contains("merge");
+            let has_deliver = ui
+                .index
+                .with(|idx| idx.project_has_deliver.contains(&c.project_id));
+            let action_kind = if is_danger && has_deliver && c.worktree.is_some() {
+                CompactAttentionAction::RetryDeliver
+            } else {
+                CompactAttentionAction::Inspect
+            };
+            return Some(CompactAttentionStrip {
+                card_id: c.id,
+                revision: c.revision,
+                message: att.to_owned(),
+                is_danger,
+                action_kind,
+            });
+        }
+        let digest_att = ui
+            .card_status
+            .with(|cs| cs.get(&c.id).and_then(|st| st.attention_tooltip.clone()));
+        digest_att.map(|msg| CompactAttentionStrip {
+            card_id: c.id,
+            revision: c.revision,
+            message: msg,
+            is_danger: false,
+            action_kind: CompactAttentionAction::Inspect,
+        })
+    });
+    let workspace_strip_model = computed(move || -> Option<CompactWorkspaceStrip> {
+        let c = ui.current_card()?;
+        let project = ui
+            .index
+            .with(|idx| idx.projects.get(&c.project_id).cloned());
+        let project_dir = project
+            .as_ref()
+            .map(|p| p.directory.clone())
+            .unwrap_or_default();
+        let branch = c
+            .branch
+            .clone()
+            .filter(|b| !b.trim().is_empty())
+            .or_else(|| {
+                c.workspace
+                    .as_ref()
+                    .and_then(|w| w.branch.clone())
+                    .filter(|b| !b.trim().is_empty())
+            });
+        let worktree_path = c
+            .worktree
+            .clone()
+            .filter(|p| !p.trim().is_empty())
+            .or_else(|| {
+                c.workspace
+                    .as_ref()
+                    .map(|w| w.path.clone())
+                    .filter(|p| !p.trim().is_empty())
+            });
+
+        let snapshot_merging = ui
+            .card_status
+            .with(|cs| cs.get(&c.id).is_some_and(|st| st.is_merging));
+        let ui_merging = ui.merging_cards.with(|ids| ids.contains(&c.id));
+        let is_merging = snapshot_merging || ui_merging;
+
+        let primary_cta = if quick_merge::eligible(&c, project.as_ref()) {
+            let target = project
+                .as_ref()
+                .and_then(|p| p.target_branch.clone())
+                .unwrap_or_else(|| "main".into());
+            Some(CompactPrimaryCta::QuickMerge { target })
+        } else if let Some(next) = next_stage_for_card(&c, project.as_ref(), is_merging) {
+            Some(CompactPrimaryCta::Advance {
+                target_stage_id: next.id,
+                label: format!("→ {}", next.name),
+            })
+        } else if c.active() && !c.resolved() && !crate::review::card_has_pr(&c) {
+            Some(CompactPrimaryCta::Resolve)
+        } else {
+            None
+        };
+
+        Some(CompactWorkspaceStrip {
+            card_id: c.id,
+            project_id: c.project_id,
+            project_dir,
+            branch,
+            worktree_path,
+            primary_cta,
+        })
+    });
 
     view()
         .w_full()
         .min_w(px(0.))
         .overflow_hidden()
-        .px_3()
-        .py_2()
-        .gap_1p5()
+        .flex_shrink_0()
+        .flex_col()
         .border_b_1()
         .border_color(BORDER)
-        .flex_shrink_0()
+        // Row 1: ← Tasks | #N | status | [Stage ▾] | [@assignee ▾] | right: [Expand ⤢] [•••]
         .child(
             view()
                 .w_full()
                 .min_w(px(0.))
                 .overflow_hidden()
+                .px_2p5()
+                .pt_2()
+                .pb_1()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap_1p5()
+                .gap_1()
                 .child(
                     view()
                         .flex_1()
@@ -486,7 +648,8 @@ pub fn render_compact(
                         .overflow_hidden()
                         .flex_row()
                         .items_center()
-                        .gap_1p5()
+                        .flex_wrap()
+                        .gap_1()
                         .children(on_back.map(|back| {
                             view().flex_shrink_0().child(compact_action(
                                 "← Tasks",
@@ -501,7 +664,8 @@ pub fn render_compact(
                                     .map(|(n, _)| format!("#{n}"))
                                     .unwrap_or_default()
                             })
-                            .text_size(px(12.))
+                            .font_family(MONO_FONT)
+                            .text_size(px(11.5))
                             .tabular_nums()
                             .flex_shrink_0(),
                         )
@@ -523,8 +687,8 @@ pub fn render_compact(
                                 canban_ui_kit::press_target()
                                     .element_ref(&stage_anchor)
                                     .h(px(22.))
-                                    .px_2()
-                                    .rounded(px(5.))
+                                    .px_1p5()
+                                    .rounded(px(4.))
                                     .flex_shrink_0()
                                     .flex_row()
                                     .items_center()
@@ -576,7 +740,8 @@ pub fn render_compact(
                                         });
                                     }),
                             )
-                        })),
+                        }))
+                        .child(crate::components::assignee_picker::card_header_assignee_picker(ui)),
                 )
                 .child(
                     view()
@@ -594,10 +759,14 @@ pub fn render_compact(
                         })),
                 ),
         )
+        // Row 2: Task title (selectable, up to 2 lines cleanly wrapped/clamped)
         .child(
             view()
                 .w_full()
                 .min_w(px(0.))
+                .px_3()
+                .pb_2()
+                .max_h(px(46.))
                 .overflow_hidden()
                 .tooltip(hint_tooltip(move || {
                     card_meta.get().map(|(_, title)| title).unwrap_or_default()
@@ -605,13 +774,243 @@ pub fn render_compact(
                 .child(
                     label(move || card_meta.get().map(|(_, title)| title).unwrap_or_default())
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(15.))
-                        .truncate()
+                        .text_size(px(14.5))
                         .w_full()
                         .min_w(px(0.))
                         .select_text(),
                 ),
         )
+        // Row 3 (conditional): Inline Attention / Human Gate Strip
+        .child(dynamic(move || {
+            let strip = attention_strip_model.get()?;
+            let bar_color = if strip.is_danger { DANGER } else { ATTENTION };
+            let cid = strip.card_id.clone();
+            let rev = strip.revision;
+            let action_btn = match strip.action_kind {
+                CompactAttentionAction::ApproveGate => {
+                    compact_action("Approve", Variant::Primary, move |_| {
+                        dispatch(
+                            ui,
+                            "card.continue",
+                            json!({"card_id": cid, "revision": rev}),
+                        );
+                    })
+                    .disabled(move || ui.is_method_pending("card.continue"))
+                }
+                CompactAttentionAction::RetryDeliver => {
+                    compact_action("Retry", Variant::Secondary, move |_| {
+                        dispatch(
+                            ui,
+                            "workflow.deliver",
+                            json!({"card_id": cid, "revision": rev}),
+                        );
+                    })
+                    .disabled(move || ui.is_method_pending("workflow.deliver"))
+                }
+                CompactAttentionAction::Inspect => {
+                    compact_action("Inspect", Variant::Quiet, move |_| {
+                        crate::overview::show_card_attention(ui, &cid);
+                    })
+                }
+            };
+            Some(
+                view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .flex_row()
+                    .border_t_1()
+                    .border_color(BORDER)
+                    .bg(INSET)
+                    .child(view().w(px(2.)).flex_shrink_0().bg(bar_color))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .px_2p5()
+                            .py_1p5()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        icon_tinted(
+                                            if strip.is_danger {
+                                                Icon::TriangleAlert
+                                            } else {
+                                                Icon::ShieldAlert
+                                            },
+                                            bar_color,
+                                        )
+                                        .w(px(13.))
+                                        .h(px(13.))
+                                        .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        text(strip.message)
+                                            .text_size(px(11.5))
+                                            .text_color(TEXT)
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .truncate(),
+                                    ),
+                            )
+                            .child(view().flex_shrink_0().child(action_btn)),
+                    ),
+            )
+        }))
+        // Row 4: Single-line Workspace Action Strip (1px hairline)
+        .child(dynamic(move || {
+            let ws = workspace_strip_model.get()?;
+            let wt_path = ws
+                .worktree_path
+                .clone()
+                .unwrap_or_else(|| ws.project_dir.clone());
+            let branch_label = ws.branch.clone().unwrap_or_default();
+            let wt_target = crate::files::WorkbenchWorktreeTarget {
+                project_id: ws.project_id.clone(),
+                worktree_path: wt_path,
+                branch: branch_label.clone(),
+            };
+            let wt_diff = wt_target.clone();
+            let wt_files = wt_target.clone();
+            let wt_shell = wt_target;
+
+            let left_info = if let Some(ref br) = ws.branch {
+                let tip = ws
+                    .worktree_path
+                    .as_deref()
+                    .map(|p| format!("{br} · {p}"))
+                    .unwrap_or_else(|| br.clone());
+                view()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .tooltip(hint_tooltip(tip))
+                    .child(
+                        icon_tinted(Icon::Branch, MUTED)
+                            .w(px(11.5))
+                            .h(px(11.5))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        muted(br.clone())
+                            .font_family(MONO_FONT)
+                            .text_size(px(11.))
+                            .truncate()
+                            .min_w(px(0.)),
+                    )
+            } else {
+                view()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .flex_row()
+                    .items_center()
+                    .child(muted("Project root").text_size(px(11.)).truncate())
+            };
+
+            let mut actions = view().flex_row().items_center().gap_1().flex_shrink_0();
+            actions = actions
+                .child(compact_action("Diff", Variant::Quiet, move |_| {
+                    crate::files::sidebar::open_worktree_tab(
+                        ui,
+                        wt_diff.clone(),
+                        crate::files::sidebar::WorkbenchTab::Diff,
+                    );
+                }))
+                .child(compact_action("Files", Variant::Quiet, move |_| {
+                    crate::files::sidebar::open_worktree_tab(
+                        ui,
+                        wt_files.clone(),
+                        crate::files::sidebar::WorkbenchTab::Files,
+                    );
+                }))
+                .child(compact_action(">_", Variant::Quiet, move |_| {
+                    crate::files::sidebar::open_worktree_tab(
+                        ui,
+                        wt_shell.clone(),
+                        crate::files::sidebar::WorkbenchTab::Shell,
+                    );
+                }));
+
+            if let Some(cta) = ws.primary_cta {
+                match cta {
+                    CompactPrimaryCta::QuickMerge { target } => {
+                        let tip = format!("Merge into {target}");
+                        actions = actions.child(
+                            view().tooltip(hint_tooltip(tip)).child(
+                                compact_action(
+                                    move || {
+                                        if quick_merge::busy(ui) {
+                                            "Merging…"
+                                        } else {
+                                            "Quick Merge"
+                                        }
+                                    },
+                                    Variant::Primary,
+                                    move |_| {
+                                        if let Some(card) = untracked(|| ui.current_card()) {
+                                            quick_merge::start(ui, card);
+                                        }
+                                    },
+                                )
+                                .disabled(move || quick_merge::busy(ui)),
+                            ),
+                        );
+                    }
+                    CompactPrimaryCta::Advance {
+                        target_stage_id,
+                        label: lbl,
+                    } => {
+                        let cid = ws.card_id.clone();
+                        actions = actions.child(
+                            compact_action(lbl, Variant::Primary, move |_| {
+                                crate::presenter::move_card(ui, &cid, &target_stage_id);
+                            })
+                            .disabled(move || ui.is_method_pending("card.move")),
+                        );
+                    }
+                    CompactPrimaryCta::Resolve => {
+                        actions = actions.child(
+                            compact_action("Resolve", Variant::Secondary, move |_| {
+                                if let Some(card) = untracked(|| ui.current_card()) {
+                                    resolve::start(ui, card);
+                                }
+                            })
+                            .disabled(move || resolve::busy(ui)),
+                        );
+                    }
+                }
+            }
+
+            Some(
+                view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .px_2p5()
+                    .py_1p5()
+                    .border_t_1()
+                    .border_color(BORDER)
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_1p5()
+                    .child(left_info)
+                    .child(actions),
+            )
+        }))
+        .child(quick_merge::confirm_dialog(ui))
+        .child(resolve::confirm_dialog(ui))
 }
 
 pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElement {

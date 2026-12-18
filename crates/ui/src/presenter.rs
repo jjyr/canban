@@ -840,9 +840,6 @@ impl Ui {
             if dest != "review" {
                 self.review_state.repository_picker.set(false);
             }
-            if dest != "chats" {
-                self.chats.orchestration.close();
-            }
             if dest == "new-project" {
                 let current = self.page.get_untracked();
                 if current != "new-project" && !current.is_empty() {

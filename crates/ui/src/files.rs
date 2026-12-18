@@ -3,6 +3,9 @@ mod dialogs;
 mod find;
 mod menu;
 pub mod sidebar;
+mod workbench_shell;
+mod workbench_swarm;
+mod workbench_tasks;
 use crate::presenter::Ui;
 use canban_types::{WorkspaceFile, WorkspaceFileMatch, WorkspaceFileSave, WorkspaceFileSaveAs};
 use canban_ui_kit::{tokens::*, *};
@@ -118,6 +121,16 @@ pub struct WorkbenchWorktreeTarget {
     pub branch: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkbenchWorkerWorktree {
+    pub worker_name: String,
+    pub mode: String,
+    pub project_id: String,
+    pub host_id: String,
+    pub worktree_path: String,
+    pub branch: String,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct State {
     pub sidebar_open: Signal<bool>,
@@ -125,8 +138,13 @@ pub(crate) struct State {
     pub workbench_tab: Signal<sidebar::WorkbenchTab>,
     pub workbench_project: Signal<Option<String>>,
     pub workbench_worktree: Signal<Option<WorkbenchWorktreeTarget>>,
+    pub workbench_worker_worktree: Signal<Option<WorkbenchWorkerWorktree>>,
     pub workbench_diff_file: Signal<Option<String>>,
     pub workbench_git_revision: Signal<u64>,
+    pub drilled_card: Signal<Option<String>>,
+    pub workbench_wide: Signal<bool>,
+    pub swarm_pinned: Signal<bool>,
+    pub workbench_card_preview: Signal<Option<String>>,
     pub shell_terminal_id: Signal<String>,
     docs: Signal<BTreeMap<Key, Document>>,
     tabs: Signal<Vec<Key>>,
@@ -152,8 +170,13 @@ impl State {
             workbench_tab: signal(sidebar::WorkbenchTab::Files),
             workbench_project: signal(None),
             workbench_worktree: signal(None),
+            workbench_worker_worktree: signal(None),
             workbench_diff_file: signal(None),
             workbench_git_revision: signal(0),
+            drilled_card: signal(None),
+            workbench_wide: signal(false),
+            swarm_pinned: signal(false),
+            workbench_card_preview: signal(None),
             shell_terminal_id: signal(String::new()),
             docs: signal(BTreeMap::new()),
             tabs: signal(Vec::new()),
@@ -1182,6 +1205,34 @@ fn doc_visible_in_scope(
 ) -> bool {
     doc_matches_project(key, doc, &scope.host, &scope.directory)
         || pinned.is_some_and(|keys| keys.contains(key))
+}
+
+pub(super) fn has_dirty_docs_in_scope(ui: Ui, scope: Option<&ProjectFileScope>) -> bool {
+    let all_keys = ui.files.tabs.get();
+    if let Some(scope) = scope {
+        ui.files.pinned_in_project.with(|pinned| {
+            let extra = pinned.get(&scope.project_id);
+            ui.files.docs.with(|docs| {
+                all_keys.iter().any(|key| {
+                    docs.get(key).is_some_and(|doc| {
+                        doc_visible_in_scope(key, doc, scope, extra) && is_modified(key, doc)
+                    })
+                })
+            })
+        })
+    } else {
+        ui.files.docs.with(|docs| {
+            all_keys
+                .iter()
+                .any(|key| docs.get(key).is_some_and(|doc| is_modified(key, doc)))
+        })
+    }
+}
+
+pub(super) fn has_any_focused_editor_untracked(ui: Ui) -> bool {
+    ui.files
+        .docs
+        .with_untracked(|docs| docs.values().any(|doc| doc.focused.get_untracked()))
 }
 
 pub(crate) fn chrome_scoped(ui: Ui, project_filter: Option<ProjectFileScope>) -> impl IntoElement {

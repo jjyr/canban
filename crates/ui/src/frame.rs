@@ -440,7 +440,11 @@ fn pane_screen(ui: Ui, root_window_size: Signal<(f32, f32)>) -> View {
                 && ui.files.sidebar_open.get_untracked()
                 && ui.files.workbench_tab.get_untracked()
                     == crate::files::sidebar::WorkbenchTab::Shell;
+            let preview_id = card.clone();
             batch(move || {
+                crate::files::sidebar::bind_card_worktree_untracked(ui, &preview_id);
+                ui.files.drilled_card.set(Some(preview_id.clone()));
+                ui.files.workbench_card_preview.set(Some(preview_id));
                 ui.page.set("board".into());
                 if !keep_shell {
                     crate::files::sidebar::open_tab(ui, crate::files::sidebar::WorkbenchTab::Board);
@@ -476,7 +480,10 @@ fn pane_screen(ui: Ui, root_window_size: Signal<(f32, f32)>) -> View {
                     }))
                     .child(crate::navigation::controls(ui))
                     .child(crate::panes::compact_switch(ui))
-                    .on_press_down(move || ui.focus_pane())
+                    .on_press_down(move || {
+                        ui.files.sidebar_focused.set(false);
+                        ui.focus_pane();
+                    })
                     .child(
                         view()
                             .flex_1()

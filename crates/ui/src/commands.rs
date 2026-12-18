@@ -22,6 +22,17 @@ macro_rules! platform_str {
         {
             $mac
         }
+        #[cfg(target_os = "macos")]
+        {
+            on_key_with(
+                "mod+shift+j",
+                KeyOptions {
+                    when: When::Always,
+                    ..Default::default()
+                },
+                move |_| execute(ui.focused_pane(), "toggle-workbench-shell"),
+            );
+        }
         #[cfg(not(target_os = "macos"))]
         {
             $other
@@ -49,6 +60,15 @@ pub mod shortcuts {
 
     pub const CARD_TERMINAL_KEY: &str = platform_str!("mod+j", "ctrl+shift+j");
     pub const CARD_TERMINAL_DISPLAY: &str = platform_str!("⌘J", "Ctrl+Shift+J");
+
+    pub const TOGGLE_SHELL_KEY: &str = "ctrl+`";
+    pub const TOGGLE_SHELL_DISPLAY: &str = "Ctrl+`";
+
+    pub const TOGGLE_SWARM_KEY: &str = platform_str!("mod+shift+s", "ctrl+shift+s");
+    pub const TOGGLE_SWARM_DISPLAY: &str = platform_str!("⇧⌘S", "Ctrl+Shift+S");
+
+    pub const OPEN_FILE_KEY: &str = platform_str!("mod+p", "ctrl+alt+p");
+    pub const OPEN_FILE_DISPLAY: &str = platform_str!("⌘P", "Ctrl+Alt+P");
 
     pub const NEW_TERMINAL_KEY: &str = platform_str!("mod+t", "ctrl+shift+t");
     pub const NEW_TERMINAL_DISPLAY: &str = platform_str!("⌘T", "Ctrl+Shift+T");
@@ -142,8 +162,8 @@ pub const CATALOG: &[Command] = &[
     Command {
         id: "open-file",
         title: "Open File…",
-        key: "",
-        display: "",
+        key: shortcuts::OPEN_FILE_KEY,
+        display: shortcuts::OPEN_FILE_DISPLAY,
         context: "Global",
         keywords: "file editor path code remote",
     },
@@ -154,6 +174,54 @@ pub const CATALOG: &[Command] = &[
         display: shortcuts::CARD_TERMINAL_DISPLAY,
         context: "Global",
         keywords: "workbench files board diff shell sidebar",
+    },
+    Command {
+        id: "toggle-workbench-swarm",
+        title: "Toggle Swarm Board",
+        key: shortcuts::TOGGLE_SWARM_KEY,
+        display: shortcuts::TOGGLE_SWARM_DISPLAY,
+        context: "Global",
+        keywords: "swarm orchestration agents roster board workbench",
+    },
+    Command {
+        id: "workbench-tab-tasks",
+        title: "Workbench: Tasks",
+        key: "",
+        display: "Workbench",
+        context: "Workbench",
+        keywords: "workbench tasks board cards sidebar",
+    },
+    Command {
+        id: "workbench-tab-swarm",
+        title: "Workbench: Swarm",
+        key: "",
+        display: "Workbench",
+        context: "Workbench",
+        keywords: "workbench swarm orchestration agents board sidebar",
+    },
+    Command {
+        id: "workbench-tab-diff",
+        title: "Workbench: Diff",
+        key: "",
+        display: "Workbench",
+        context: "Workbench",
+        keywords: "workbench diff git changes review sidebar",
+    },
+    Command {
+        id: "workbench-tab-files",
+        title: "Workbench: Files",
+        key: "",
+        display: "Workbench",
+        context: "Workbench",
+        keywords: "workbench files editor code sidebar",
+    },
+    Command {
+        id: "workbench-tab-shell",
+        title: "Workbench: Shell",
+        key: "",
+        display: "Workbench",
+        context: "Workbench",
+        keywords: "workbench shell terminal pty sidebar",
     },
     Command {
         id: "editor-new-file",
@@ -246,8 +314,8 @@ pub const CATALOG: &[Command] = &[
     Command {
         id: "toggle-workbench-shell",
         title: "Toggle Auxiliary Shell",
-        key: "",
-        display: ">_",
+        key: shortcuts::TOGGLE_SHELL_KEY,
+        display: shortcuts::TOGGLE_SHELL_DISPLAY,
         context: "Global",
         keywords: "shell terminal workbench pty aux",
     },
@@ -1162,6 +1230,24 @@ pub fn execute(ui: Ui, id: &str) {
         "toggle-workbench-shell" | "toggle-card-terminal" => {
             crate::files::sidebar::toggle_shell(ui);
         }
+        "toggle-workbench-swarm" => {
+            crate::files::sidebar::toggle_swarm(ui);
+        }
+        "workbench-tab-tasks" => {
+            crate::files::sidebar::open_tab(ui, crate::files::sidebar::WorkbenchTab::Board);
+        }
+        "workbench-tab-swarm" => {
+            crate::files::sidebar::open_tab(ui, crate::files::sidebar::WorkbenchTab::Swarm);
+        }
+        "workbench-tab-diff" => {
+            crate::files::sidebar::open_tab(ui, crate::files::sidebar::WorkbenchTab::Diff);
+        }
+        "workbench-tab-files" => {
+            crate::files::sidebar::open_tab(ui, crate::files::sidebar::WorkbenchTab::Files);
+        }
+        "workbench-tab-shell" => {
+            crate::files::sidebar::open_tab(ui, crate::files::sidebar::WorkbenchTab::Shell);
+        }
         "open-terminal-diff" => crate::terminals::worktrees::open_current_diff(ui),
         "sync-terminal-git" => crate::terminals::worktrees::sync_current_git(ui),
         "copy-card-branch" => crate::card::changes::copy_branch(ui),
@@ -1556,6 +1642,15 @@ pub fn bindings(ui: Ui) {
             },
             move |_| {
                 let ui = ui.focused_pane();
+                if command.id == "toggle-workbench-swarm"
+                    && ui.files.sidebar_open.get_untracked()
+                    && ui.files.sidebar_focused.get_untracked()
+                    && ui.files.workbench_tab.get_untracked()
+                        == crate::files::sidebar::WorkbenchTab::Files
+                {
+                    // Let Files editor's `mod+shift+s` (Save As) handle the shortcut when editing.
+                    return;
+                }
                 if command.id == "new-terminal"
                     && (ui.quick_open.get_untracked()
                         || !ui.utility_popup.get_untracked().is_empty()
@@ -1583,6 +1678,17 @@ pub fn bindings(ui: Ui) {
         },
         move |_| execute(ui.focused_pane(), "quick-open"),
     );
+    #[cfg(target_os = "macos")]
+    {
+        on_key_with(
+            "mod+shift+j",
+            KeyOptions {
+                when: When::Always,
+                ..Default::default()
+            },
+            move |_| execute(ui.focused_pane(), "toggle-workbench-shell"),
+        );
+    }
     #[cfg(not(target_os = "macos"))]
     {
         for (extra_key, id) in [
@@ -1663,6 +1769,17 @@ mod tests {
                 .iter()
                 .any(|(k, _)| *k == shortcuts::NEW_TERMINAL_KEY)
         );
+        #[cfg(target_os = "macos")]
+        {
+            on_key_with(
+                "mod+shift+j",
+                KeyOptions {
+                    when: When::Always,
+                    ..Default::default()
+                },
+                move |_| execute(ui.focused_pane(), "toggle-workbench-shell"),
+            );
+        }
         #[cfg(not(target_os = "macos"))]
         {
             for cmd in CATALOG {

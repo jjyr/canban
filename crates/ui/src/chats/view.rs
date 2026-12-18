@@ -1313,6 +1313,30 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
             })
         })
     });
+    let thread_swarm_chip = computed(move || {
+        let tid = ui.chats.selected_thread.get();
+        ui.snapshot.with(|s| {
+            let t = s.chat_threads.iter().find(|t| t.id == tid)?;
+            let o = t.active_orchestration.as_ref()?;
+            if o.is_empty() || (o.active_swarm_id.is_none() && o.active_subagents == 0) {
+                return None;
+            }
+            let title = if t.title.trim().is_empty() {
+                "Swarm".to_owned()
+            } else {
+                t.title.clone()
+            };
+            Some((
+                t.id.clone(),
+                title,
+                o.active_swarm_id.clone(),
+                o.swarm_working,
+                o.swarm_total,
+                o.active_subagents,
+                o.waiting_permission_count,
+            ))
+        })
+    });
     view()
         .flex_1()
         .min_w(px(0.))
@@ -1451,6 +1475,71 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                 }))
                 .into_element()
         })))
+        .child(view().flex_shrink_0().child(dynamic(move || {
+            let Some((tid, title, swarm_id, working, total, subagents, wait_perm)) =
+                thread_swarm_chip.get()
+            else {
+                return view().into_element();
+            };
+            let dot_color = if wait_perm > 0 {
+                ATTENTION
+            } else if working > 0 || subagents > 0 {
+                ACCENT
+            } else {
+                MUTED
+            };
+            let chip_text = if total > 0 {
+                format!("Swarm {working}/{total}")
+            } else if swarm_id.is_some() {
+                "Swarm".to_owned()
+            } else {
+                format!("◉ {subagents}")
+            };
+            let text_color = if wait_perm > 0 { ATTENTION } else { TEXT };
+            view()
+                .flex_row()
+                .items_center()
+                .flex_shrink_0()
+                .window_drag(false)
+                .child(
+                    press_target()
+                        .h(px(24.))
+                        .px_2()
+                        .rounded(px(5.))
+                        .bg(INSET)
+                        .hover(|s| s.bg(CARD_HOVER))
+                        .focus(|s| s.border_1().border_color(ACCENT))
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .flex_shrink_0()
+                        .tooltip(hint_tooltip("Open Swarm Board"))
+                        .on_press(move || {
+                            if let Some(ref sid) = swarm_id {
+                                super::orchestration::open_swarm_inspector(
+                                    ui,
+                                    tid.clone(),
+                                    sid.clone(),
+                                    title.clone(),
+                                    super::orchestration::InspectorTab::Board,
+                                    None,
+                                );
+                            } else {
+                                crate::files::sidebar::open_tab(ui, WorkbenchTab::Swarm);
+                            }
+                        })
+                        .child(status_dot(dot_color))
+                        .child(
+                            text(chip_text)
+                                .font_family(MONO_FONT)
+                                .tabular_nums()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(text_color),
+                        ),
+                )
+                .into_element()
+        })))
         .child(view().flex_1().min_w(px(0.)).h_full().window_drag(true))
         .child(
             view()
@@ -1475,7 +1564,7 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                             .gap_1()
                             .flex_shrink_0()
                             .child(compact_action("Task ↗", Variant::Quiet, move |_| {
-                                ui.focused_pane().open_card(cid.clone());
+                                crate::files::sidebar::open_task(ui, cid.clone());
                             }))
                             .into_element();
                     }
@@ -1509,47 +1598,12 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
 }
 
 pub fn screen(ui: Ui) -> impl IntoElement {
-    const MIN_INSPECTOR: f32 = 340.;
-    const MAX_INSPECTOR: f32 = 720.;
-    const DEFAULT_INSPECTOR: f32 = 400.;
-    let open = computed(move || ui.chats.orchestration.is_open());
-    let presence = canban_ui_kit::motion::Presence::new(open);
-    let preferred = ui.chats.orchestration.pane_width;
-    let dragging = signal(false);
-    let drag_start_x = stored(0.0_f32);
-    let drag_start_w = stored(DEFAULT_INSPECTOR);
-    let handle_hovered = signal(false);
-
-    let inspector_width = move || {
-        let raw = preferred.get();
-        let target = if raw >= MIN_INSPECTOR {
-            raw
-        } else {
-            DEFAULT_INSPECTOR
-        };
-        target.clamp(MIN_INSPECTOR, MAX_INSPECTOR)
-    };
-
-    let narrow_inspector_full = computed(move || open.get() && ui.narrow.get());
-
     view()
         .relative()
         .flex_1()
         .min_h(px(0.))
         .min_w(px(0.))
         .flex_col()
-        .on_mouse_move(move |ev: &MouseEvent| {
-            if dragging.get_untracked() {
-                let delta = drag_start_x.with(|x| *x) - ev.page_position.x.0;
-                let next = (drag_start_w.with(|w| *w) + delta).clamp(MIN_INSPECTOR, MAX_INSPECTOR);
-                preferred.set(next);
-            }
-        })
-        .on_mouse_up(move |_: &MouseEvent| {
-            if dragging.get_untracked() {
-                dragging.set(false);
-            }
-        })
         .child(
             view()
                 .flex_1()
@@ -1558,32 +1612,10 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                 .flex_row()
                 .child(
                     view()
-                        .flex_grow(move || {
-                            if narrow_inspector_full.get() {
-                                0_f32
-                            } else {
-                                1_f32
-                            }
-                        })
-                        .flex_shrink(1_f32)
-                        .w(move || {
-                            if narrow_inspector_full.get() {
-                                Length::from(px(0.))
-                            } else {
-                                Length::Auto
-                            }
-                        })
+                        .flex_1()
                         .min_h(px(0.))
                         .min_w(px(0.))
                         .overflow_hidden()
-                        .accessibility_elements_hidden(move || narrow_inspector_full.get())
-                        .pointer_events(move || {
-                            if narrow_inspector_full.get() {
-                                PointerEvents::None
-                            } else {
-                                PointerEvents::Auto
-                            }
-                        })
                         .flex_col()
                         .bg(BACKGROUND)
                         .child(needs_you_strip(ui))
@@ -1593,81 +1625,6 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                 .child(when(
                     move || ui.chats.drawer_open.get(),
                     move || super::bot_drawer::bot_drawer(ui),
-                ))
-                .child(when(
-                    move || presence.mounted.get(),
-                    move || {
-                        let full = ui.narrow.get();
-                        let resize_handle = view()
-                            .w(px(5.))
-                            .h_full()
-                            .flex_shrink_0()
-                            .items_center()
-                            .justify_center()
-                            .cursor(Cursor::ColResize)
-                            .label("Resize Orchestration Inspector")
-                            .on_mouse_enter(move |_: &MouseEvent| handle_hovered.set(true))
-                            .on_mouse_leave(move |_: &MouseEvent| handle_hovered.set(false))
-                            .on_press_down(move |ev: &PressEvent| {
-                                drag_start_x.replace(ev.page_position.x.0);
-                                drag_start_w.replace(inspector_width());
-                                dragging.set(true);
-                            })
-                            .on_press_up(move |_: &PressEvent| {
-                                if dragging.get_untracked() {
-                                    dragging.set(false);
-                                }
-                            })
-                            .child(
-                                view()
-                                    .h_full()
-                                    .w(move || {
-                                        px(if handle_hovered.get() || dragging.get() {
-                                            3.
-                                        } else {
-                                            1.
-                                        })
-                                    })
-                                    .bg(move || {
-                                        if handle_hovered.get() || dragging.get() {
-                                            ACCENT
-                                        } else {
-                                            BORDER
-                                        }
-                                    }),
-                            );
-
-                        let mut pane = view()
-                            .element_ref(&presence.region)
-                            .h_full()
-                            .flex_row()
-                            .flex_shrink_0()
-                            .overflow_hidden()
-                            .accessibility_elements_hidden(move || !open.get())
-                            .pointer_events(move || {
-                                if open.get() {
-                                    PointerEvents::Auto
-                                } else {
-                                    PointerEvents::None
-                                }
-                            })
-                            .bind_opacity(&presence.opacity)
-                            .bg(SURFACE);
-                        if full {
-                            pane = pane.flex_1().min_w(px(0.));
-                        } else {
-                            pane = pane
-                                .w(move || px(if open.get() { inspector_width() } else { 0. }))
-                                .child(resize_handle);
-                        }
-                        pane.child(
-                            view()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .min_h(px(0.))
-                                .child(super::orchestration::render_inspector_pane(ui)),
-                        )
-                    },
                 )),
         )
         .child(when(
@@ -3743,7 +3700,7 @@ fn render_outcome_report(
                         crate::files::sidebar::open_tab(ui, WorkbenchTab::Diff);
                     }))
                     .child(compact_action("Task ↗", Variant::Quiet, move |_| {
-                        ui.focused_pane().open_card(cid_open.clone());
+                        crate::files::sidebar::open_task(ui, cid_open.clone());
                     })),
             );
         }

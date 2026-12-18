@@ -3738,7 +3738,7 @@ fn desktop_workbench_tasks_ux_regressions(
         "opening Right Workbench on {viewport_w}x{viewport_h} window collapsed left sidebar: narrow={narrow} sidebar_collapsed={collapsed}"
     );
 
-    // Verify Tasks copy (no Cards / Open Task Bot copy in Right Workbench).
+    // Verify Tasks copy & Command Center micro-toolbar (no Cards / Open Task Bot copy).
     let panel_min_x = 800.0_f32;
     ensure!(
         s.mounted
@@ -3746,12 +3746,12 @@ fn desktop_workbench_tasks_ux_regressions(
             .is_some(),
         "expected 'Tasks' tab label inside Right Workbench"
     );
-    ensure!(
-        s.mounted
-            .text_node_in_x_range("Chief · Tasks", panel_min_x)
-            .is_some(),
-        "expected 'Chief · Tasks' header inside Right Workbench"
-    );
+    for pill in ["All", "Active", "Needs"] {
+        ensure!(
+            s.mounted.text_node_in_x_range(pill, panel_min_x).is_some(),
+            "expected '{pill}' filter pill in Right Workbench Tasks toolbar"
+        );
+    }
     ensure!(
         s.mounted
             .text_node_in_x_range("Open Task Bot", panel_min_x)
@@ -3759,14 +3759,14 @@ fn desktop_workbench_tasks_ux_regressions(
         "unexpected legacy 'Open Task Bot' label inside Right Workbench"
     );
 
-    // Verify long 140-char task title, long branch, and buttons stay strictly within panel_right
-    // (status is now rendered as a compact icon + tooltip per #200).
+    // Verify long 140-char task title, long branch, and inline actions stay strictly within panel_right
+    // (redundant 'Task ↗' row button removed; inline Diff & >_ bind task worktree in-place).
     let panel_right = viewport_w;
     for (desc, needle) in [
         ("long task title", "Implement deterministic right workbench"),
         ("long branch", "feature/extremely-long-workbench-branch"),
         ("Diff action", "Diff"),
-        ("Task action", "Task ↗"),
+        ("Shell action", ">_"),
     ] {
         let node = s
             .mounted

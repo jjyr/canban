@@ -4741,25 +4741,6 @@ fn verify_workbench_diff_status_and_icons(now_ms: u64, trace: &mut EventTrace) -
         .context("missing icon-only 'Open full board' button in Tasks tab")?;
     let full_board_rect = check_bounded(&mounted, full_board_id, "Open full board icon button")?;
 
-    let sync_btn_id = mounted
-        .nodes
-        .iter()
-        .find_map(|(&id, node)| {
-            node.label
-                .as_deref()
-                .is_some_and(|l| l.contains("main") && l.contains("Sync"))
-                .then_some(id)
-        })
-        .context("missing icon-only Branch Sync button in Tasks tab")?;
-    let sync_btn_rect = check_bounded(&mounted, sync_btn_id, "Branch Sync icon button")?;
-
-    let ahead_behind_id = mounted
-        .nodes
-        .iter()
-        .find_map(|(&id, node)| (node.text == "↑2 ↓1").then_some(id))
-        .context("missing compact '↑2 ↓1' tabular badge beside Branch Sync icon")?;
-    let _ = check_bounded(&mounted, ahead_behind_id, "Branch Sync ↑2 ↓1 badge")?;
-
     // Task live status icons (Running & Review) present with tooltips/a11y labels and NO text badges.
     ensure!(
         !mounted.has_text("Running") && !mounted.has_text("develop"),
@@ -4781,36 +4762,7 @@ fn verify_workbench_diff_status_and_icons(now_ms: u64, trace: &mut EventTrace) -
         .context("missing compact 'Review · Review required' status icon in Tasks list")?;
     let _ = check_bounded(&mounted, review_icon_id, "Review task status icon")?;
 
-    // 2. Click a Task row -> embedded Task detail header also shows status icon + truncated title bounded in 380px.
-    let review_title_id = mounted
-        .nodes
-        .iter()
-        .find_map(|(&id, node)| (node.text == "Review worker changes").then_some(id))
-        .context("missing 'Review worker changes' row in Tasks list")?;
-    let review_row_press = find_pressable_ancestor(&mounted, review_title_id)
-        .context("missing pressable ancestor for 'Review worker changes' row")?;
-    ensure!(
-        core.component_event(review_row_press, EventKind::Press, &EventPayload::None),
-        "Task row did not handle Press"
-    );
-    mounted
-        .pump_with_layout(&mut core, &clock)
-        .context("pump after opening embedded Task detail")?;
-
-    let detail_status_id = mounted
-        .nodes
-        .iter()
-        .find_map(|(&id, node)| {
-            (node.label.as_deref() == Some("Review · Review required")).then_some(id)
-        })
-        .context("missing compact status icon in embedded Task detail header")?;
-    let _ = check_bounded(
-        &mounted,
-        detail_status_id,
-        "Embedded Task detail status icon",
-    )?;
-
-    // 3. Switch to Diff tab at 380px -> narrow toolbar controls unclipped & long diff line rendered.
+    // 2. Switch to Diff tab at 380px -> verify Branch Sync (`main`, `↑2 ↓1`), narrow toolbar controls, & long diff line.
     let diff_tab_text_id = mounted
         .nodes
         .iter()
@@ -4825,6 +4777,25 @@ fn verify_workbench_diff_status_and_icons(now_ms: u64, trace: &mut EventTrace) -
     mounted
         .pump_with_layout(&mut core, &clock)
         .context("pump after switching Workbench to Diff tab")?;
+
+    let sync_btn_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            node.label
+                .as_deref()
+                .is_some_and(|l| l.contains("main") && l.contains("Sync"))
+                .then_some(id)
+        })
+        .context("missing icon-only Branch Sync button in Diff tab ribbon")?;
+    let sync_btn_rect = check_bounded(&mounted, sync_btn_id, "Branch Sync icon button")?;
+
+    let ahead_behind_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.text == "↑2 ↓1").then_some(id))
+        .context("missing compact '↑2 ↓1' tabular badge beside Branch Sync icon")?;
+    let _ = check_bounded(&mounted, ahead_behind_id, "Branch Sync ↑2 ↓1 badge")?;
 
     for (label_name, desc) in [
         ("Toggle changed files", "Diff compact toolbar Files toggle"),
@@ -4868,6 +4839,50 @@ fn verify_workbench_diff_status_and_icons(now_ms: u64, trace: &mut EventTrace) -
         "long diff line width {} should exceed 380px inside horizontal scroll container instead of clipping/squashing",
         long_line_rect.2
     );
+
+    // 3. Switch back to Tasks tab (keep-alive) and click a Task row -> embedded Task detail header shows status icon bounded in 380px.
+    let tasks_tab_text_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.text == "Tasks").then_some(id))
+        .context("missing 'Tasks' segment tab in Workbench header")?;
+    let tasks_tab_press = find_pressable_ancestor(&mounted, tasks_tab_text_id)
+        .context("missing pressable ancestor for 'Tasks' tab")?;
+    ensure!(
+        core.component_event(tasks_tab_press, EventKind::Press, &EventPayload::None),
+        "'Tasks' tab did not handle Press"
+    );
+    mounted
+        .pump_with_layout(&mut core, &clock)
+        .context("pump after switching Workbench back to Tasks tab")?;
+
+    let review_title_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.text == "Review worker changes").then_some(id))
+        .context("missing 'Review worker changes' row in Tasks list")?;
+    let review_row_press = find_pressable_ancestor(&mounted, review_title_id)
+        .context("missing pressable ancestor for 'Review worker changes' row")?;
+    ensure!(
+        core.component_event(review_row_press, EventKind::Press, &EventPayload::None),
+        "Task row did not handle Press"
+    );
+    mounted
+        .pump_with_layout(&mut core, &clock)
+        .context("pump after opening embedded Task detail")?;
+
+    let detail_status_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            (node.label.as_deref() == Some("Review · Review required")).then_some(id)
+        })
+        .context("missing compact status icon in embedded Task detail header")?;
+    let _ = check_bounded(
+        &mounted,
+        detail_status_id,
+        "Embedded Task detail status icon",
+    )?;
 
     trace.record_actor(
         104,

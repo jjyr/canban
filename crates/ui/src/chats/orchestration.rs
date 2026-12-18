@@ -910,6 +910,13 @@ pub(crate) fn lookup_inline_pending_action(
 
 pub fn close_inspector(ui: Ui) {
     ui.chats.orchestration.close();
+    #[cfg(not(target_arch = "wasm32"))]
+    if !ui.files.swarm_pinned.get_untracked()
+        && ui.files.sidebar_open.get_untracked()
+        && ui.files.workbench_tab.get_untracked() == crate::files::sidebar::WorkbenchTab::Swarm
+    {
+        crate::files::sidebar::close(ui);
+    }
 }
 
 pub fn open_swarm_inspector(
@@ -929,13 +936,12 @@ pub fn open_swarm_inspector(
     let initial_worker_for_batch = initial_worker_run_id.clone();
     orch.bump_all_gens();
     batch(move || {
-        // Mutual exclusion with Bot Settings drawer and Right Workbench.
+        // Mutual exclusion with Bot Settings drawer; host inside Right Workbench Swarm tab.
         ui.chats.drawer_open.set(false);
         #[cfg(not(target_arch = "wasm32"))]
         {
             ui.focused_pane().chats.drawer_open.set(false);
-            ui.files.sidebar_open.set(false);
-            ui.files.sidebar_focused.set(false);
+            crate::files::sidebar::open_tab(ui, crate::files::sidebar::WorkbenchTab::Swarm);
         }
 
         orch.target.set(Some(InspectorTarget::Swarm {
@@ -1032,13 +1038,12 @@ pub fn open_subagent_inspector(
     };
     orch.bump_all_gens();
     batch(move || {
-        // Mutual exclusion with Bot Settings drawer and Right Workbench.
+        // Mutual exclusion with Bot Settings drawer; host inside Right Workbench Swarm tab.
         ui.chats.drawer_open.set(false);
         #[cfg(not(target_arch = "wasm32"))]
         {
             ui.focused_pane().chats.drawer_open.set(false);
-            ui.files.sidebar_open.set(false);
-            ui.files.sidebar_focused.set(false);
+            crate::files::sidebar::open_tab(ui, crate::files::sidebar::WorkbenchTab::Swarm);
         }
 
         orch.target.set(Some(InspectorTarget::Subagent {
