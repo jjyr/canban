@@ -7517,12 +7517,24 @@ fn run_phase_10_stuck_writing_regressions(
         "Test 10c RC3 VIOLATION: Desktop still showing Writing… after lag-synthesized resync"
     );
 
-    // RC4: verify `"chat"` topic is preserved (`bump_chat_epoch == true`).
+    // RC4: verify `AppClient`'s real `static_event_topic` mapping preserves `"chat"` (with equal
+    // `previous`/`params` so fallback `change_topic` would return `"state"` if broken), then feed
+    // its output into `plan_backend_events` (`bump_chat_epoch == true`).
+    let same_marker = json!({ "revision": 42 });
+    let mapped_chat_topic = canban_app_server::AppClient::map_push_event_topic(
+        Some("chat"),
+        &same_marker,
+        &same_marker,
+    );
+    ensure!(
+        mapped_chat_topic == "chat",
+        "Test 10c RC4 VIOLATION: AppClient::map_push_event_topic(Some(\"chat\")) returned {mapped_chat_topic:?}, expected \"chat\""
+    );
     let chat_plan = canban_ui::plan_backend_events(
         vec![BackendEvent::Host {
             host_id: "devpc".into(),
             event: AppEvent::Changed {
-                topic: "chat",
+                topic: mapped_chat_topic,
                 card_id: None,
             },
         }],
@@ -7530,7 +7542,7 @@ fn run_phase_10_stuck_writing_regressions(
     );
     ensure!(
         chat_plan.bump_chat_epoch,
-        "Test 10c RC4 VIOLATION: plan_backend_events dropped topic=\"chat\" (bump_chat_epoch=false)"
+        "Test 10c RC4 VIOLATION: plan_backend_events dropped topic={mapped_chat_topic:?} (bump_chat_epoch=false)"
     );
 
     // -------------------------------------------------------------------------
@@ -7728,6 +7740,21 @@ fn run_phase_10_stuck_writing_regressions(
         })
     })?;
     s.sync_world_snapshot(world)?;
+    let snap_has_active_10e1 = {
+        let tid = q_t10e.clone();
+        s.read(move |ui| {
+            ui.snapshot.with_untracked(|snap| {
+                snap.chat_threads
+                    .iter()
+                    .find(|t| t.id == tid)
+                    .is_some_and(|t| t.active_acp_state.is_some())
+            })
+        })?
+    };
+    ensure!(
+        snap_has_active_10e1,
+        "Test 10e-1: expected stale snapshot active_acp_state.is_some() before delivering Turn 1 completion delta"
+    );
 
     // Let Turn 1 complete on `devpc`, then deliver ONLY `ChatDelta` (`include_host_events = false`)
     // so `s.ui.snapshot` retains stale `active_acp_state == Some(Running)` with `last_sequence == N + 1`!
@@ -7867,6 +7894,17 @@ fn run_phase_10_stuck_writing_regressions(
     s.pump_until(world, 10_000, false, |sess, _| {
         Ok(sess.mounted.text(&p10e_sched_t1b_done))
     })?;
+    let settled_t1b_seq = {
+        let tid = q_sched_tid.clone();
+        s.read(move |ui| {
+            ui.chats
+                .settled_turns
+                .with_untracked(|m| m.get(&tid).map(|mk| mk.sequence))
+        })?
+    };
+    let settled_t1b_seq = settled_t1b_seq.context(
+        "Test 10e-2: expected settled_turns[q_sched_tid] to be populated after Turn 1b completion",
+    )?;
     world.wait_until(10_000, |w| {
         let snap = w.server("devpc").unwrap().snapshot()?;
         Ok(!snap
@@ -7898,20 +7936,50 @@ fn run_phase_10_stuck_writing_regressions(
         json!({ "host_id": "devpc", "id": sched_id_raw }),
         None,
     )?;
-    let p10e_sched_t2_part1 = format!("P10e-SchedT2-Part1-{seed}-");
-    let p10e_sched_t2_done = format!("P10e-SchedT2-Done-{seed}");
-    s.pump_until(world, 10_000, true, |sess, _| {
-        Ok(sess.mounted.text(&p10e_sched_t2_part1))
+    // Wait until `devpc` has started Turn 2 (`active_acp_state.is_some()` and `last_sequence > settled_t1b_seq`),
+    // then drop Turn 2's assistant `Streaming` ChatDelta so `msg_streaming == false` on Desktop!
+    // This guarantees `thread_is_streaming_reactive` exercises `settled_turns` /
+    // `snapshot_active_suppressed_by_settled` without short-circuiting on `msg_streaming == true`.
+    world.wait_until(8_000, |w| {
+        let snap = w.server("devpc").unwrap().snapshot()?;
+        Ok(snap.chat_threads.iter().any(|t| {
+            t.id == sched_tid_raw
+                && t.active_acp_state.is_some()
+                && t.last_sequence > settled_t1b_seq
+        }))
     })?;
+    world.wait_until(8_000, |w| {
+        let snap = w.client_merged_snapshot()?;
+        Ok(snap.chat_threads.iter().any(|t| {
+            t.id == q_sched_tid && t.active_acp_state.is_some() && t.last_sequence > settled_t1b_seq
+        }))
+    })?;
+    s.drop_backend_events();
     s.sync_world_snapshot(world)?;
-    let reactive_during_sched_t2 = {
+    let (msg_streaming_before_delta_t2, reactive_during_sched_t2) = {
         let tid = q_sched_tid.clone();
-        s.read(move |ui| chats_state::thread_is_streaming_reactive(ui, &tid))?
+        s.read(move |ui| {
+            let msg_streaming = ui.chats.threads.with_untracked(|m| {
+                m.get(&tid).is_some_and(|st| {
+                    st.messages
+                        .iter()
+                        .any(|msg| msg.status == ChatMessageStatus::Streaming)
+                })
+            });
+            (
+                msg_streaming,
+                chats_state::thread_is_streaming_reactive(ui, &tid),
+            )
+        })?
     };
     ensure!(
-        reactive_during_sched_t2,
-        "Test 10e-2 RC6d VIOLATION: post-settlement schedule: trigger was falsely suppressed during Turn 2"
+        !msg_streaming_before_delta_t2 && reactive_during_sched_t2,
+        "Test 10e-2 RC6d VIOLATION: post-settlement schedule: trigger check failed (msg_streaming={msg_streaming_before_delta_t2} expected false, reactive={reactive_during_sched_t2} expected true)"
     );
+    let p10e_sched_t2_done = format!("P10e-SchedT2-Done-{seed}");
+    s.act(|ui| {
+        ui.chats.epoch.update(|e| *e = e.wrapping_add(1));
+    })?;
     s.pump_until(world, 12_000, true, |sess, _| {
         Ok(sess.mounted.text(&p10e_sched_t2_done))
     })?;
@@ -8178,13 +8246,23 @@ fn run_phase_10_stuck_writing_regressions(
         web_devpc.step_world(world, true)?;
     }
 
-    // [B-ORACLE] Assert ZERO `status == Streaming` messages and ZERO active `acp_sessions` rows!
+    // [B-ORACLE] Assert multiple `acp_sessions` rows exist (>= 2), ZERO `status == Streaming`
+    // messages, and ZERO active `acp_sessions` rows!
     let srv_snap_10f = world.server("devpc").unwrap().snapshot()?;
+    let total_sessions_10f = srv_snap_10f
+        .acp_sessions
+        .iter()
+        .filter(|sess| sess.thread_id == raw_t10f)
+        .count();
     let active_sessions_10f = srv_snap_10f
         .acp_sessions
         .iter()
         .filter(|sess| sess.thread_id == raw_t10f && sess.state.is_active())
         .count();
+    ensure!(
+        total_sessions_10f >= 2,
+        "Test 10f: expected >= 2 acp_sessions rows for {raw_t10f} to exercise multi-row cancel cleanup, got {total_sessions_10f}"
+    );
     let srv_msgs_10f: Vec<ChatMessage> = serde_json::from_value(
         world.server_call(
             "devpc",

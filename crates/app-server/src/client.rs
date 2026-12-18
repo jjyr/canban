@@ -749,6 +749,18 @@ fn subscribe_session(
     }
 }
 
+impl AppClient {
+    /// Maps a raw push event `topic` string to its canonical static topic using the same
+    /// fallback rules as live push subscriptions.
+    pub fn map_push_event_topic(
+        raw: Option<&str>,
+        previous: &Value,
+        params: &Value,
+    ) -> &'static str {
+        static_event_topic(raw, previous, params)
+    }
+}
+
 fn static_event_topic(raw: Option<&str>, previous: &Value, params: &Value) -> &'static str {
     match raw {
         Some("resync") => "resync",
