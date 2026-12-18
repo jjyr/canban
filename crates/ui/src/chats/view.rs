@@ -2311,15 +2311,22 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                                 let mut last_user_text: Option<String> = None;
                                 let mut prev_rendered: Option<&ChatMessage> = None;
                                 for (msg_idx, msg) in f.messages.iter().enumerate() {
-                                    if msg.sender_kind == ChatSenderKind::User {
+                                    if matches!(
+                                        msg.sender_kind,
+                                        ChatSenderKind::User | ChatSenderKind::External
+                                    ) {
                                         let text = state::extract_message_copy_text(msg);
                                         if !text.trim().is_empty() {
                                             last_user_text = Some(text);
                                         }
                                     }
-                                    let has_subsequent_user_turn = f.messages[msg_idx + 1..]
-                                        .iter()
-                                        .any(|m| m.sender_kind == ChatSenderKind::User);
+                                    let has_subsequent_user_turn =
+                                        f.messages[msg_idx + 1..].iter().any(|m| {
+                                            matches!(
+                                                m.sender_kind,
+                                                ChatSenderKind::User | ChatSenderKind::External
+                                            )
+                                        });
                                     let has_visible_content = message_has_visible_content(msg);
 
                                     // 4-Tier Steer / Stop / Interrupted Rule:
@@ -2940,7 +2947,15 @@ fn render_message(
                 }
             });
         if !inline_meta {
-            hover_meta = hover_meta.absolute().bottom(px(-20.)).right_0();
+            hover_meta = hover_meta
+                .absolute()
+                .top(px(2.))
+                .right_0()
+                .bg(BACKGROUND)
+                .rounded(px(6.))
+                .px_1p5()
+                .py_0p5()
+                .z_index(10);
         }
         if is_offline_queued {
             hover_meta = hover_meta.child(
@@ -3049,7 +3064,15 @@ fn render_message(
                 }
             });
         if !always_show_retry {
-            hover_meta = hover_meta.absolute().bottom(px(-20.)).left_0();
+            hover_meta = hover_meta
+                .absolute()
+                .top(px(2.))
+                .right_0()
+                .bg(BACKGROUND)
+                .rounded(px(6.))
+                .px_1p5()
+                .py_0p5()
+                .z_index(10);
         }
         hover_meta = hover_meta.child(right_actions);
         if !timestamp.is_empty() {
@@ -4466,6 +4489,7 @@ fn render_diff_summary(
                         .child(
                             muted(dir.to_owned())
                                 .text_size(px(11.5))
+                                .flex_shrink(1.0)
                                 .min_w(px(0.))
                                 .truncate(),
                         )
@@ -6000,7 +6024,7 @@ fn composer(ui: Ui) -> impl IntoElement {
     view()
         .w_full()
         .flex_shrink_0()
-        .px_5()
+        .px_6()
         .pt_1()
         .pb_3()
         .bg(BACKGROUND)
