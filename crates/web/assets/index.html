@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0c0f14">
+<meta name="theme-color" content="#0d1016">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -28,6 +28,10 @@
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     text-rendering: optimizeLegibility;
+    -webkit-tap-highlight-color: transparent;
+  }
+  ::selection {
+    background: color-mix(in srgb, var(--canban-accent, #5b9cf6) 28%, transparent);
   }
   html, body {
     margin: 0;
@@ -37,7 +41,7 @@
     min-height: 100lvh;
     min-height: 100dvh;
     min-height: -webkit-fill-available;
-    background: #0c0f14;
+    background: #0d1016;
     overflow: hidden;
     overscroll-behavior: none;
     -webkit-text-size-adjust: 100%;
@@ -62,17 +66,24 @@
     overscroll-behavior-y: contain !important;
   }
   #app .canban-composer-ta textarea {
-    padding-top: 10px;
+    padding-top: 11px;
+    padding-bottom: 11px;
     box-sizing: border-box;
     overscroll-behavior: contain;
   }
   .canban-glass-bar {
+    background: color-mix(in srgb, var(--canban-surface, #131720) 82%, transparent);
     backdrop-filter: saturate(180%) blur(20px);
     -webkit-backdrop-filter: saturate(180%) blur(20px);
   }
   .canban-tabbar-shell {
     transition: transform 220ms cubic-bezier(0.32, 0.72, 0, 1), opacity 180ms ease;
     will-change: transform, opacity;
+  }
+  .canban-tabbar-hidden {
+    transform: translateY(100%);
+    opacity: 0;
+    pointer-events: none;
   }
   @keyframes canban-shimmer {
     0% { transform: translateX(-100%); }
@@ -89,6 +100,50 @@
     transform: translateX(-100%);
     animation: canban-shimmer 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
     pointer-events: none;
+  }
+  :root[data-theme-mode="light"] .canban-shimmer::after {
+    background: linear-gradient(90deg, transparent 0%, rgba(15, 23, 42, 0.06) 50%, transparent 100%);
+  }
+  @keyframes canban-text-shimmer {
+    0% { background-position: 100% 0; }
+    100% { background-position: -100% 0; }
+  }
+  .canban-text-shimmer {
+    background: linear-gradient(
+      90deg,
+      currentColor 0%,
+      currentColor 38%,
+      color-mix(in srgb, var(--canban-text, #e7ecf4) 95%, white) 50%,
+      currentColor 62%,
+      currentColor 100%
+    );
+    background-size: 220% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+    animation: canban-text-shimmer 1.8s linear infinite;
+  }
+  .canban-fab-elevated {
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.36), 0 1px 3px rgba(0, 0, 0, 0.24);
+  }
+  :root[data-theme-mode="light"] .canban-fab-elevated {
+    box-shadow: 0 4px 16px rgba(15, 23, 42, 0.14), 0 1px 3px rgba(15, 23, 42, 0.08);
+  }
+  @keyframes canban-sheet-up {
+    from { transform: translateY(100%); }
+    to { transform: translateY(0); }
+  }
+  .canban-sheet-up {
+    animation: canban-sheet-up 240ms cubic-bezier(0.32, 0.72, 0, 1) both;
+    will-change: transform;
+  }
+  @keyframes canban-scrim-fade {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+  .canban-scrim-fade {
+    animation: canban-scrim-fade 180ms ease-out both;
+    will-change: opacity;
   }
   @keyframes canban-dot-pulse {
     0%, 80%, 100% { opacity: 0.3; transform: scale(0.85); }
@@ -142,9 +197,18 @@
   .nsh-reduce .canban-breathe,
   .nsh-reduce .canban-progress-sweep::after,
   .nsh-reduce .canban-msg-in,
+  .nsh-reduce .canban-sheet-up,
+  .nsh-reduce .canban-scrim-fade,
   .nsh-reduce .canban-tabbar-shell {
     animation: none !important;
     transition: none !important;
+  }
+  .nsh-reduce .canban-text-shimmer {
+    animation: none !important;
+    background: none !important;
+    -webkit-background-clip: border-box !important;
+    background-clip: border-box !important;
+    -webkit-text-fill-color: currentColor !important;
   }
   @media (prefers-reduced-motion: reduce) {
     .canban-shimmer::after,
@@ -154,9 +218,26 @@
     .canban-breathe,
     .canban-progress-sweep::after,
     .canban-msg-in,
+    .canban-sheet-up,
+    .canban-scrim-fade,
     .canban-tabbar-shell {
       animation: none !important;
       transition: none !important;
+    }
+    .canban-text-shimmer {
+      animation: none !important;
+      background: none !important;
+      -webkit-background-clip: border-box !important;
+      background-clip: border-box !important;
+      -webkit-text-fill-color: currentColor !important;
+    }
+  }
+  @media (max-width: 768px) {
+    #app .nsh-md-table {
+      display: block;
+      max-width: 100%;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
     }
   }
   #app .canban-chat-msg,
@@ -228,15 +309,47 @@
     user-select: text;
     -webkit-user-select: text;
   }
+  :root[data-theme-mode="light"] #status { color: #475569; }
+  :root[data-theme-mode="light"] #status-stage { color: #0f172a; }
+  :root[data-theme-mode="light"] #status-detail { color: #475569; }
+  :root[data-theme-mode="light"] #status-bar-wrap { background: rgba(15, 23, 42, 0.1); }
+  :root[data-theme-mode="light"] #status-actions button {
+    border-color: rgba(15, 23, 42, 0.16);
+    background: rgba(15, 23, 42, 0.05);
+    color: #0f172a;
+  }
+  :root[data-theme-mode="light"] #status-log {
+    color: #334155;
+    background: rgba(15, 23, 42, 0.04);
+  }
 </style>
 <script>
   (function () {
+    function isDarkHex(hex) {
+      let h = hex.slice(1);
+      if (h.length === 3 || h.length === 4) {
+        h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+      }
+      if (h.length < 6) return true;
+      const r = parseInt(h.slice(0, 2), 16) / 255;
+      const g = parseInt(h.slice(2, 4), 16) / 255;
+      const b = parseInt(h.slice(4, 6), 16) / 255;
+      const lin = (c) => (c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
+      return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b) <= 0.5;
+    }
     try {
       const savedBg = window.localStorage.getItem("canban_web_theme_bg_v1");
       if (savedBg && /^#[0-9a-fA-F]{3,8}$/.test(savedBg)) {
+        const dark = isDarkHex(savedBg);
+        const mode = dark ? "dark" : "light";
         document.documentElement.style.background = savedBg;
+        document.documentElement.dataset.themeMode = mode;
+        document.documentElement.style.colorScheme = mode;
         const meta = document.querySelector('meta[name="theme-color"]');
         if (meta) meta.setAttribute("content", savedBg);
+      } else {
+        document.documentElement.dataset.themeMode = "dark";
+        document.documentElement.style.colorScheme = "dark";
       }
     } catch {}
   })();
@@ -739,9 +852,27 @@
     }, true);
   }
 
+  function isDarkHex(hex) {
+    if (typeof hex !== "string" || !/^#[0-9a-fA-F]{3,8}$/.test(hex)) return true;
+    let h = hex.slice(1);
+    if (h.length === 3 || h.length === 4) {
+      h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+    }
+    if (h.length < 6) return true;
+    const r = parseInt(h.slice(0, 2), 16) / 255;
+    const g = parseInt(h.slice(2, 4), 16) / 255;
+    const b = parseInt(h.slice(4, 6), 16) / 255;
+    const lin = (c) => (c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
+    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b) <= 0.5;
+  }
+
   function applyThemeBg(bg, dark) {
     if (typeof bg !== "string" || !/^#[0-9a-fA-F]{3,8}$/.test(bg)) return;
+    const isDark = typeof dark === "boolean" ? dark : isDarkHex(bg);
+    const mode = isDark ? "dark" : "light";
     document.documentElement.style.background = bg;
+    document.documentElement.dataset.themeMode = mode;
+    document.documentElement.style.colorScheme = mode;
     if (document.body) {
       document.body.style.background = bg;
     }
@@ -750,9 +881,7 @@
     try {
       window.localStorage.setItem(THEME_BG_CACHE_KEY, bg);
     } catch {}
-    if (typeof dark === "boolean") {
-      options.dark = dark;
-    }
+    options.dark = isDark;
   }
 
   function detachActiveSocket() {
@@ -1400,8 +1529,18 @@
       return { ok: true };
     }
     if (name === "canban:theme:sync") {
-      if (args && typeof args.bg === "string") {
-        applyThemeBg(args.bg, typeof args.dark === "boolean" ? args.dark : true);
+      if (args && typeof args === "object") {
+        const setVar = (cssVar, val) => {
+          if (typeof val === "string" && /^#[0-9a-fA-F]{3,8}$/.test(val)) {
+            document.documentElement.style.setProperty(cssVar, val);
+          }
+        };
+        setVar("--canban-accent", args.accent);
+        setVar("--canban-surface", args.surface);
+        setVar("--canban-text", args.text);
+        if (typeof args.bg === "string") {
+          applyThemeBg(args.bg, typeof args.dark === "boolean" ? args.dark : isDarkHex(args.bg));
+        }
       }
       return { ok: true };
     }
@@ -1564,13 +1703,13 @@
   try {
     const savedBg = window.localStorage.getItem(THEME_BG_CACHE_KEY);
     if (savedBg && /^#[0-9a-fA-F]{3,8}$/.test(savedBg)) {
-      applyThemeBg(savedBg, true);
+      applyThemeBg(savedBg, isDarkHex(savedBg));
     }
   } catch {}
   const theme = params.get("theme");
   if (theme === "dark" || theme === "light") {
     options.dark = theme === "dark";
-    applyThemeBg(options.dark ? "#0c0f14" : "#ffffff", options.dark);
+    applyThemeBg(options.dark ? "#0d1016" : "#f7f8fa", options.dark);
   }
   const idiom = params.get("idiom");
   if (idiom === "desktop" || idiom === "phone" || idiom === "pad") {

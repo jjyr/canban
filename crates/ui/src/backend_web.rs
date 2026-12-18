@@ -2071,8 +2071,26 @@ async fn ensure_preferences_loaded() {
         Some(st.prefs.theme_sync_payload())
     });
     if let Some(payload) = theme_sync {
-        host_post("canban:theme:sync", payload);
+        host_post("canban:theme:sync", enrich_theme_sync_payload(payload));
     }
+}
+
+fn enrich_theme_sync_payload(mut payload: Value) -> Value {
+    let theme_id = payload
+        .get("theme")
+        .and_then(Value::as_str)
+        .unwrap_or(canban_themes::DEFAULT);
+    let theme = canban_themes::resolve(theme_id);
+    let chrome = theme.chrome();
+    let dark = !theme.is_light();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("bg".to_owned(), json!(format!("#{:06x}", chrome[0])));
+        obj.insert("surface".to_owned(), json!(format!("#{:06x}", chrome[1])));
+        obj.insert("text".to_owned(), json!(format!("#{:06x}", chrome[3])));
+        obj.insert("accent".to_owned(), json!(format!("#{:06x}", chrome[6])));
+        obj.insert("dark".to_owned(), json!(dark));
+    }
+    payload
 }
 
 /// Pre-loads device-local web preferences (e.g. `theme`) before auth completes so the
@@ -2288,7 +2306,7 @@ pub async fn call_routed(
             );
         }
         if let Some(payload) = theme_sync {
-            host_post("canban:theme:sync", payload);
+            host_post("canban:theme:sync", enrich_theme_sync_payload(payload));
         }
         broadcast_event(BackendEvent::UtilitiesChanged {
             host_id: "local".to_owned(),

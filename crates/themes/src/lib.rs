@@ -15,8 +15,8 @@ pub static THEMES: &[Theme] = &[
     Theme {
         id: "canban",
         name: "Canban",
-        background: 0x171c26,
-        foreground: 0xe5eaf2,
+        background: 0x131720,
+        foreground: 0xe7ecf4,
         cursor: 0x80aaff,
         ansi: [
             0x1b2533, 0xbe4040, 0x378a5b, 0xb58b23, 0x80aaff, 0x975bb4, 0x2d8c97, 0xdbe1e9,
@@ -202,7 +202,7 @@ pub static THEMES: &[Theme] = &[
     Theme {
         id: "paper",
         name: "Paper",
-        background: 0xfafbfd,
+        background: 0xf7f8fa,
         foreground: 0x0f172a,
         cursor: 0x2563eb,
         ansi: [
@@ -236,12 +236,49 @@ impl Theme {
     /// Elevated surface step above `SURFACE` (cards, popovers, sheets).
     pub fn elevated(&self) -> u32 {
         if self.id == DEFAULT {
-            return 0x1f2634;
+            return 0x1c2230;
         }
         if self.id == "paper" {
             return 0xffffff;
         }
         mix(self.background, self.foreground, 0.06)
+    }
+
+    /// Quiet hover surface for card-like interactive rows and controls.
+    pub fn card_hover(&self) -> u32 {
+        if self.id == DEFAULT {
+            return 0x191f2b;
+        }
+        if self.id == "paper" {
+            return 0xeef2f6;
+        }
+        if self.is_light() {
+            self.chrome()[2]
+        } else {
+            mix(self.background, self.foreground, 0.05)
+        }
+    }
+
+    /// Subtle hairline border for quiet structural divisions and code block frames.
+    pub fn border_subtle(&self) -> u32 {
+        if self.id == DEFAULT {
+            return 0x1d2432;
+        }
+        if self.id == "paper" {
+            return 0xedf1f7;
+        }
+        mix(self.background, self.foreground, 0.08)
+    }
+
+    /// Recessed surface tuned specifically for fenced code blocks.
+    pub fn code_bg(&self) -> u32 {
+        if self.id == DEFAULT {
+            return 0x10141c;
+        }
+        if self.id == "paper" {
+            return 0xf6f8fb;
+        }
+        mix(self.background, self.foreground, 0.03)
     }
 
     /// Solid destructive button fill with WCAG AA (>= 4.5:1) contrast against `ON_ACCENT`.
@@ -271,14 +308,14 @@ impl Theme {
     pub fn chrome(&self) -> [u32; 16] {
         if self.id == DEFAULT {
             return [
-                0x0c0f14, 0x171c26, 0x141922, 0xe5eaf2, 0x9aa8bb, 0x262e3d, 0x80aaff, 0x2f63b8,
-                0xffffff, 0xffa39c, 0x7dd6b5, 0x26364e, 0xf0c679, 0x3a3020, 0x20392f, 0x402a2a,
+                0x0d1016, 0x131720, 0x0f131b, 0xe7ecf4, 0x97a6ba, 0x283142, 0x80aaff, 0x2f63b8,
+                0xffffff, 0xffa39c, 0x7dd6b5, 0x1d2b40, 0xf0c679, 0x252119, 0x142620, 0x291a1d,
             ];
         }
         if self.id == "paper" {
             return [
-                0xfafbfd, 0xffffff, 0xf1f4f8, 0x0f172a, 0x64748b, 0xe2e8f0, 0x2563eb, 0x1d4ed8,
-                0xffffff, 0xb91c1c, 0x15803d, 0xeff6ff, 0xa16207, 0xfefce8, 0xf0fdf4, 0xfef2f2,
+                0xf7f8fa, 0xffffff, 0xedf0f5, 0x0f172a, 0x475569, 0xdbe3ee, 0x2563eb, 0x1d4ed8,
+                0xffffff, 0xb91c1c, 0x15803d, 0xe0ecff, 0xa16207, 0xfefce8, 0xf0fdf4, 0xfef2f2,
             ];
         }
         let bg = self.background;
@@ -299,7 +336,7 @@ impl Theme {
             mix(bg, 0, 0.12),
             fg,
             readable(mix(bg, fg, 0.7), bg),
-            mix(bg, fg, 0.2),
+            mix(bg, fg, 0.13),
             accent,
             fill,
             readable(0xffffff, fill),

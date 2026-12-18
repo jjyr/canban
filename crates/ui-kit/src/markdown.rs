@@ -23,7 +23,8 @@ pub fn reader(body: impl Fn() -> String + 'static) -> TextViewElement {
     nsh_base::text_view()
         .markdown(move || Some(body().into()))
         .selectable(true)
-        .text_size(px(13.))
+        .text_size(px(PROSE_SIZE))
+        .line_height(px(PROSE_LINE_HEIGHT))
         .text_color(TEXT)
         .min_w(px(0.))
 }
@@ -33,7 +34,8 @@ pub fn reader_doc(doc: nsh_base::text_view::Document) -> TextViewElement {
     nsh_base::text_view()
         .document(move || Some(doc.clone()))
         .selectable(true)
-        .text_size(px(13.))
+        .text_size(px(PROSE_SIZE))
+        .line_height(px(PROSE_LINE_HEIGHT))
         .text_color(TEXT)
         .min_w(px(0.))
 }
@@ -140,16 +142,587 @@ fn split_markdown_segments(source: &str) -> Vec<MarkdownSegment> {
 
 const CODE_COLLAPSE_LINE_LIMIT: usize = 25;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyntaxLang {
+    Rust,
+    JsTs,
+    Python,
+    Shell,
+    Json,
+    Yaml,
+    Diff,
+    Sql,
+    Toml,
+    Plain,
+}
+
+impl SyntaxLang {
+    fn from_fence(lang: &str) -> Self {
+        match lang.trim().to_ascii_lowercase().as_str() {
+            "rust" | "rs" => Self::Rust,
+            "ts" | "tsx" | "js" | "jsx" | "typescript" | "javascript" => Self::JsTs,
+            "py" | "python" => Self::Python,
+            "sh" | "bash" | "zsh" | "shell" => Self::Shell,
+            "json" | "jsonc" => Self::Json,
+            "yaml" | "yml" => Self::Yaml,
+            "diff" | "patch" => Self::Diff,
+            "sql" => Self::Sql,
+            "toml" => Self::Toml,
+            _ => Self::Plain,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyntaxKind {
+    Plain,
+    Keyword,
+    String,
+    TypeOrMacro,
+    Number,
+    Comment,
+    DiffAdd,
+    DiffDel,
+}
+
+fn ansi_adaptive(slot: usize) -> nsh_core::element::AdaptiveColor {
+    let color = nsh_core::element::rgb(current_theme().ansi[slot]).to_hsla();
+    nsh_core::element::AdaptiveColor {
+        light: color,
+        dark: color,
+    }
+}
+
+fn syntax_color(kind: SyntaxKind) -> nsh_core::element::AdaptiveColor {
+    match kind {
+        SyntaxKind::Plain => TEXT.resolve(),
+        SyntaxKind::Keyword => ansi_adaptive(4),
+        SyntaxKind::String => ansi_adaptive(2),
+        SyntaxKind::TypeOrMacro => ansi_adaptive(5),
+        SyntaxKind::Number => ansi_adaptive(3),
+        SyntaxKind::Comment => MUTED.resolve(),
+        SyntaxKind::DiffAdd => SUCCESS.resolve(),
+        SyntaxKind::DiffDel => DANGER.resolve(),
+    }
+}
+
+fn is_keyword(lang: SyntaxLang, word: &str) -> bool {
+    match lang {
+        SyntaxLang::Rust => matches!(
+            word,
+            "as" | "async"
+                | "await"
+                | "break"
+                | "const"
+                | "continue"
+                | "crate"
+                | "dyn"
+                | "else"
+                | "enum"
+                | "extern"
+                | "false"
+                | "fn"
+                | "for"
+                | "if"
+                | "impl"
+                | "in"
+                | "let"
+                | "loop"
+                | "match"
+                | "mod"
+                | "move"
+                | "mut"
+                | "pub"
+                | "ref"
+                | "return"
+                | "self"
+                | "static"
+                | "struct"
+                | "super"
+                | "trait"
+                | "true"
+                | "type"
+                | "unsafe"
+                | "use"
+                | "where"
+                | "while"
+        ),
+        SyntaxLang::JsTs => matches!(
+            word,
+            "as" | "async"
+                | "await"
+                | "break"
+                | "case"
+                | "catch"
+                | "class"
+                | "const"
+                | "continue"
+                | "default"
+                | "delete"
+                | "do"
+                | "else"
+                | "enum"
+                | "export"
+                | "extends"
+                | "false"
+                | "finally"
+                | "for"
+                | "from"
+                | "function"
+                | "if"
+                | "implements"
+                | "import"
+                | "in"
+                | "instanceof"
+                | "interface"
+                | "let"
+                | "new"
+                | "null"
+                | "of"
+                | "private"
+                | "protected"
+                | "public"
+                | "readonly"
+                | "return"
+                | "static"
+                | "super"
+                | "switch"
+                | "this"
+                | "throw"
+                | "true"
+                | "try"
+                | "type"
+                | "typeof"
+                | "undefined"
+                | "var"
+                | "void"
+                | "while"
+                | "yield"
+        ),
+        SyntaxLang::Python => matches!(
+            word,
+            "False"
+                | "None"
+                | "True"
+                | "and"
+                | "as"
+                | "assert"
+                | "async"
+                | "await"
+                | "break"
+                | "class"
+                | "continue"
+                | "def"
+                | "del"
+                | "elif"
+                | "else"
+                | "except"
+                | "finally"
+                | "for"
+                | "from"
+                | "global"
+                | "if"
+                | "import"
+                | "in"
+                | "is"
+                | "lambda"
+                | "match"
+                | "nonlocal"
+                | "not"
+                | "or"
+                | "pass"
+                | "raise"
+                | "return"
+                | "try"
+                | "while"
+                | "with"
+                | "yield"
+        ),
+        SyntaxLang::Shell => matches!(
+            word,
+            "case"
+                | "do"
+                | "done"
+                | "elif"
+                | "else"
+                | "esac"
+                | "export"
+                | "fi"
+                | "for"
+                | "function"
+                | "if"
+                | "in"
+                | "local"
+                | "readonly"
+                | "return"
+                | "set"
+                | "shift"
+                | "then"
+                | "unset"
+                | "until"
+                | "while"
+        ),
+        SyntaxLang::Json | SyntaxLang::Yaml | SyntaxLang::Toml => {
+            matches!(word, "true" | "false" | "null" | "yes" | "no")
+        }
+        SyntaxLang::Sql => matches!(
+            word.to_ascii_uppercase().as_str(),
+            "SELECT"
+                | "FROM"
+                | "WHERE"
+                | "INSERT"
+                | "INTO"
+                | "VALUES"
+                | "UPDATE"
+                | "SET"
+                | "DELETE"
+                | "CREATE"
+                | "ALTER"
+                | "DROP"
+                | "TABLE"
+                | "INDEX"
+                | "VIEW"
+                | "JOIN"
+                | "LEFT"
+                | "RIGHT"
+                | "INNER"
+                | "OUTER"
+                | "ON"
+                | "AS"
+                | "AND"
+                | "OR"
+                | "NOT"
+                | "IN"
+                | "IS"
+                | "NULL"
+                | "ORDER"
+                | "BY"
+                | "GROUP"
+                | "HAVING"
+                | "LIMIT"
+                | "OFFSET"
+                | "DISTINCT"
+                | "UNION"
+                | "CASE"
+                | "WHEN"
+                | "THEN"
+                | "ELSE"
+                | "END"
+                | "PRIMARY"
+                | "KEY"
+                | "FOREIGN"
+                | "REFERENCES"
+                | "DEFAULT"
+                | "UNIQUE"
+                | "BEGIN"
+                | "COMMIT"
+                | "ROLLBACK"
+                | "WITH"
+                | "RETURNING"
+        ),
+        SyntaxLang::Diff | SyntaxLang::Plain => false,
+    }
+}
+
+fn push_span(
+    out: &mut Vec<(SyntaxKind, usize, usize)>,
+    kind: SyntaxKind,
+    start: usize,
+    end: usize,
+) {
+    if start >= end {
+        return;
+    }
+    if let Some((last_kind, _, last_end)) = out.last_mut()
+        && *last_kind == kind
+        && *last_end == start
+    {
+        *last_end = end;
+        return;
+    }
+    out.push((kind, start, end));
+}
+
+fn scan_quoted(s: &str, quote: u8) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if b == quote {
+            return i + 1;
+        }
+        if b == b'\n' && quote != b'`' {
+            return i;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn scan_number(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    if bytes.starts_with(b"0x")
+        || bytes.starts_with(b"0X")
+        || bytes.starts_with(b"0b")
+        || bytes.starts_with(b"0B")
+        || bytes.starts_with(b"0o")
+        || bytes.starts_with(b"0O")
+    {
+        i = 2;
+    }
+    while i < bytes.len()
+        && (bytes[i].is_ascii_hexdigit()
+            || bytes[i] == b'_'
+            || (bytes[i] == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit()))
+    {
+        i += 1;
+    }
+    i
+}
+
+fn tokenize_code(lang: SyntaxLang, source: &str) -> Vec<(SyntaxKind, usize, usize)> {
+    let mut out = Vec::new();
+    if lang == SyntaxLang::Plain {
+        push_span(&mut out, SyntaxKind::Plain, 0, source.len());
+        return out;
+    }
+    if lang == SyntaxLang::Diff {
+        let mut offset = 0;
+        for line in source.split_inclusive('\n') {
+            let kind = if line.starts_with("+++") || line.starts_with("---") {
+                SyntaxKind::Comment
+            } else if line.starts_with("@@") {
+                SyntaxKind::TypeOrMacro
+            } else if line.starts_with('+') {
+                SyntaxKind::DiffAdd
+            } else if line.starts_with('-') {
+                SyntaxKind::DiffDel
+            } else {
+                SyntaxKind::Plain
+            };
+            let end = offset + line.len();
+            push_span(&mut out, kind, offset, end);
+            offset = end;
+        }
+        return out;
+    }
+
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut line_start = true;
+
+    while i < len {
+        let rest = &source[i..];
+        let b = bytes[i];
+
+        if b == b'\n' {
+            push_span(&mut out, SyntaxKind::Plain, i, i + 1);
+            i += 1;
+            line_start = true;
+            continue;
+        }
+
+        // Line comments
+        let is_slash_comment =
+            matches!(lang, SyntaxLang::Rust | SyntaxLang::JsTs | SyntaxLang::Json)
+                && rest.starts_with("//");
+        let is_hash_comment = matches!(
+            lang,
+            SyntaxLang::Python | SyntaxLang::Shell | SyntaxLang::Yaml | SyntaxLang::Toml
+        ) && b == b'#';
+        let is_sql_comment = lang == SyntaxLang::Sql && rest.starts_with("--");
+        if is_slash_comment || is_hash_comment || is_sql_comment {
+            let end = rest.find('\n').map_or(len, |off| i + off);
+            push_span(&mut out, SyntaxKind::Comment, i, end);
+            i = end;
+            line_start = false;
+            continue;
+        }
+
+        // Block comments `/* ... */`
+        if matches!(
+            lang,
+            SyntaxLang::Rust | SyntaxLang::JsTs | SyntaxLang::Sql | SyntaxLang::Json
+        ) && rest.starts_with("/*")
+        {
+            let end = rest[2..].find("*/").map_or(len, |off| i + 2 + off + 2);
+            push_span(&mut out, SyntaxKind::Comment, i, end);
+            i = end;
+            line_start = false;
+            continue;
+        }
+
+        // Rust attributes `#[...]` / `#![...]`
+        if lang == SyntaxLang::Rust && (rest.starts_with("#[") || rest.starts_with("#![")) {
+            let end = rest.find(']').map_or(len, |off| i + off + 1);
+            push_span(&mut out, SyntaxKind::TypeOrMacro, i, end);
+            i = end;
+            line_start = false;
+            continue;
+        }
+
+        // TOML section headers `[table]`
+        if lang == SyntaxLang::Toml && line_start && b == b'[' {
+            let end = rest.find(['\n', ']']).map_or(len, |off| {
+                if bytes[i + off] == b']' {
+                    i + off + 1
+                } else {
+                    i + off
+                }
+            });
+            push_span(&mut out, SyntaxKind::TypeOrMacro, i, end);
+            i = end;
+            line_start = false;
+            continue;
+        }
+
+        // Strings
+        if b == b'"'
+            || (b == b'`' && matches!(lang, SyntaxLang::JsTs | SyntaxLang::Shell))
+            || (b == b'\''
+                && matches!(
+                    lang,
+                    SyntaxLang::JsTs
+                        | SyntaxLang::Python
+                        | SyntaxLang::Shell
+                        | SyntaxLang::Yaml
+                        | SyntaxLang::Sql
+                        | SyntaxLang::Toml
+                ))
+        {
+            let advance = scan_quoted(rest, b);
+            // In JSON, object keys (`"key":`) use Keyword slot for quick visual scanning.
+            let kind = if lang == SyntaxLang::Json && b == b'"' {
+                let after = source[i + advance..].trim_start_matches([' ', '\t']);
+                if after.starts_with(':') {
+                    SyntaxKind::Keyword
+                } else {
+                    SyntaxKind::String
+                }
+            } else {
+                SyntaxKind::String
+            };
+            push_span(&mut out, kind, i, i + advance);
+            i += advance;
+            line_start = false;
+            continue;
+        }
+
+        // Shell variables `$VAR` / `${VAR}`
+        if lang == SyntaxLang::Shell && b == b'$' {
+            let mut end = i + 1;
+            if end < len && bytes[end] == b'{' {
+                end = rest.find('}').map_or(len, |off| i + off + 1);
+            } else {
+                while end < len && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                    end += 1;
+                }
+            }
+            push_span(&mut out, SyntaxKind::TypeOrMacro, i, end);
+            i = end;
+            line_start = false;
+            continue;
+        }
+
+        // Numbers
+        if b.is_ascii_digit() {
+            let advance = scan_number(rest);
+            push_span(&mut out, SyntaxKind::Number, i, i + advance);
+            i += advance;
+            line_start = false;
+            continue;
+        }
+
+        // Identifiers, keywords, types, macros, YAML/TOML keys
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let mut end = i + 1;
+            while end < len
+                && (bytes[end].is_ascii_alphanumeric()
+                    || bytes[end] == b'_'
+                    || (matches!(lang, SyntaxLang::Yaml | SyntaxLang::Toml) && bytes[end] == b'-'))
+            {
+                end += 1;
+            }
+            let word = &source[i..end];
+            let kind = if lang == SyntaxLang::Rust && end < len && bytes[end] == b'!' {
+                end += 1;
+                SyntaxKind::TypeOrMacro
+            } else if matches!(lang, SyntaxLang::Yaml | SyntaxLang::Toml) && line_start {
+                let after = source[end..].trim_start_matches([' ', '\t']);
+                if (lang == SyntaxLang::Yaml && after.starts_with(':'))
+                    || (lang == SyntaxLang::Toml && after.starts_with('='))
+                    || is_keyword(lang, word)
+                {
+                    SyntaxKind::Keyword
+                } else {
+                    SyntaxKind::Plain
+                }
+            } else if is_keyword(lang, word) {
+                SyntaxKind::Keyword
+            } else if matches!(
+                lang,
+                SyntaxLang::Rust | SyntaxLang::JsTs | SyntaxLang::Python
+            ) && word.as_bytes()[0].is_ascii_uppercase()
+                && word.bytes().any(|c| c.is_ascii_lowercase())
+            {
+                SyntaxKind::TypeOrMacro
+            } else {
+                SyntaxKind::Plain
+            };
+            push_span(&mut out, kind, i, end);
+            i = end;
+            line_start = false;
+            continue;
+        }
+
+        // Single UTF-8 character fallback
+        let ch_len = rest.chars().next().map_or(1, char::len_utf8);
+        if b != b' ' && b != b'\t' && b != b'\r' {
+            line_start = false;
+        }
+        push_span(&mut out, SyntaxKind::Plain, i, i + ch_len);
+        i += ch_len;
+    }
+
+    out
+}
+
+fn render_highlighted_code(lang: SyntaxLang, source: &str) -> Text {
+    let mut root = text("")
+        .font_family(MONO_FONT)
+        .text_size(px(12.5))
+        .line_height(px(19.5))
+        .text_color(TEXT)
+        .select_text();
+    for (kind, start, end) in tokenize_code(lang, source) {
+        let span = &source[start..end];
+        if kind == SyntaxKind::Plain {
+            root = root.child(text(span.to_owned()));
+        } else {
+            root = root.child(text(span.to_owned()).text_color(move || syntax_color(kind)));
+        }
+    }
+    root
+}
+
 fn render_code_block(language: String, code: String, on_copy: impl Fn() + 'static) -> View {
-    let lang_label = if language.is_empty() {
-        "text".to_owned()
-    } else {
-        language
-    };
+    let syntax_lang = SyntaxLang::from_fence(&language);
     let lines: Vec<&str> = code.lines().collect();
     let total_lines = lines.len();
     let collapsible = total_lines > CODE_COLLAPSE_LINE_LIMIT;
     let remaining_lines = total_lines.saturating_sub(CODE_COLLAPSE_LINE_LIMIT);
+    let header_label = match (language.is_empty(), collapsible) {
+        (true, false) => String::new(),
+        (true, true) => format!("{total_lines} lines"),
+        (false, false) => language,
+        (false, true) => format!("{language} · {total_lines} lines"),
+    };
     let collapsed_preview = if collapsible {
         lines[..CODE_COLLAPSE_LINE_LIMIT].join("\n")
     } else {
@@ -169,7 +742,7 @@ fn render_code_block(language: String, code: String, on_copy: impl Fn() + 'stati
         .items_center()
         .gap_1()
         .bg(CLEAR)
-        .hover(|s| s.bg(INSET))
+        .hover(|s| s.bg(CARD_HOVER))
         .accessibility_label("Copy code")
         .on_press(move |_: &()| {
             drop(set_clipboard_text(&code_copy));
@@ -191,7 +764,12 @@ fn render_code_block(language: String, code: String, on_copy: impl Fn() + 'stati
                     .gap_1()
                     .pointer_events(PointerEvents::None)
                     .child(
-                        text("✓ Copied")
+                        super::icon_tinted(super::Icon::Check, SUCCESS)
+                            .w(px(12.))
+                            .h(px(12.)),
+                    )
+                    .child(
+                        text("Copied")
                             .text_size(px(11.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(SUCCESS),
@@ -219,25 +797,16 @@ fn render_code_block(language: String, code: String, on_copy: impl Fn() + 'stati
     let code_body = if collapsible {
         let full_code = code;
         let preview_code = collapsed_preview;
-        text(move || {
+        dynamic(move || {
             if expanded.get() {
-                SharedString::from(full_code.clone())
+                render_highlighted_code(syntax_lang, &full_code)
             } else {
-                SharedString::from(preview_code.clone())
+                render_highlighted_code(syntax_lang, &preview_code)
             }
         })
-        .font_family(MONO_FONT)
-        .text_size(px(12.5))
-        .line_height(px(18.5))
-        .text_color(TEXT)
-        .select_text()
+        .into_element()
     } else {
-        text(code)
-            .font_family(MONO_FONT)
-            .text_size(px(12.5))
-            .line_height(px(18.5))
-            .text_color(TEXT)
-            .select_text()
+        render_highlighted_code(syntax_lang, &code).into_element()
     };
 
     let expand_label = if remaining_lines == 1 {
@@ -249,27 +818,28 @@ fn render_code_block(language: String, code: String, on_copy: impl Fn() + 'stati
     view()
         .w_full()
         .min_w(px(0.))
-        .rounded(px(RADIUS))
+        .rounded(px(8.))
         .border_1()
-        .border_color(BORDER)
-        .bg(INSET)
+        .border_color(BORDER_SUBTLE)
+        .bg(CODE_BG)
         .overflow_hidden()
         .child(
             view()
                 .w_full()
-                .h(px(28.))
+                .h(px(30.))
                 .px_3()
-                .bg(SURFACE)
+                .bg(CODE_BG)
                 .border_b_1()
-                .border_color(BORDER)
+                .border_color(BORDER_SUBTLE)
                 .flex_row()
                 .items_center()
                 .justify_between()
                 .gap_2()
                 .child(
-                    text(lang_label)
+                    text(header_label)
                         .font_family(MONO_FONT)
                         .text_size(px(11.))
+                        .tabular_nums()
                         .text_color(MUTED),
                 )
                 .child(copy_btn),
@@ -279,7 +849,7 @@ fn render_code_block(language: String, code: String, on_copy: impl Fn() + 'stati
                 .horizontal()
                 .w_full()
                 .min_w(px(0.))
-                .child(view().px_3().py_2p5().child(code_body)),
+                .child(view().px_3p5().py_3().child(code_body)),
         )
         .children(collapsible.then(move || {
             let expand_text = expand_label.clone();
@@ -288,13 +858,14 @@ fn render_code_block(language: String, code: String, on_copy: impl Fn() + 'stati
                 .w_full()
                 .h(px(28.))
                 .px_3()
-                .bg(SURFACE)
+                .bg(CODE_BG)
                 .border_t_1()
-                .border_color(BORDER)
+                .border_color(BORDER_SUBTLE)
                 .flex_row()
                 .items_center()
                 .justify_center()
-                .hover(|s| s.bg(INSET))
+                .gap_1()
+                .hover(|s| s.bg(CARD_HOVER))
                 .accessibility_label(move || {
                     Some(if expanded.get() {
                         "Collapse code block".into()
@@ -305,19 +876,32 @@ fn render_code_block(language: String, code: String, on_copy: impl Fn() + 'stati
                 .on_press(move |_: &()| {
                     expanded.update(|e| *e = !*e);
                 })
-                .child(
-                    text(move || {
-                        if expanded.get() {
-                            SharedString::from("Collapse")
+                .child(dynamic(move || {
+                    let is_expanded = expanded.get();
+                    let chevron = super::icon_tinted(super::Icon::ChevronDown, MUTED)
+                        .w(px(12.))
+                        .h(px(12.));
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .pointer_events(PointerEvents::None)
+                        .child(if is_expanded {
+                            chevron.rotate(Radians(std::f32::consts::PI))
                         } else {
-                            SharedString::from(expand_text.clone())
-                        }
-                    })
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(MUTED)
-                    .pointer_events(PointerEvents::None),
-                )
+                            chevron
+                        })
+                        .child(
+                            text(if is_expanded {
+                                SharedString::from("Collapse")
+                            } else {
+                                SharedString::from(expand_text.clone())
+                            })
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(MUTED),
+                        )
+                }))
         }))
 }
 
@@ -335,7 +919,7 @@ pub fn rich_reader_with_links(
     on_link: impl Fn(&str) + Clone + 'static,
 ) -> View {
     let segments = split_markdown_segments(body);
-    let mut container = view().w_full().min_w(px(0.)).gap_2();
+    let mut container = view().w_full().min_w(px(0.)).gap_3();
     if segments.is_empty() && !body.is_empty() {
         let content = body.to_owned();
         return container.child(

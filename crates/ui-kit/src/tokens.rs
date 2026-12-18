@@ -22,7 +22,8 @@ pub fn set_theme(name: &str) {
     });
 }
 fn sync_nsh_tokens() {
-    set_color_scheme(if current_theme().is_light() {
+    let is_light = current_theme().is_light();
+    set_color_scheme(if is_light {
         Appearance::Light
     } else {
         Appearance::Dark
@@ -38,7 +39,14 @@ fn sync_nsh_tokens() {
     t.set_color("primary-foreground", ON_ACCENT.resolve());
     t.set_color("secondary", INSET.resolve());
     t.set_color("secondary-foreground", TEXT.resolve());
-    t.set_color("muted", INSET.resolve());
+    t.set_color(
+        "muted",
+        if is_light {
+            INSET.resolve()
+        } else {
+            ELEVATED.resolve()
+        },
+    );
     t.set_color("muted-foreground", MUTED.resolve());
     t.set_color("accent", SELECTED.resolve());
     t.set_color("accent-foreground", TEXT.resolve());
@@ -86,11 +94,7 @@ impl ThemeColor {
         }
         let theme = current_theme();
         let color = if self.0 == 17 {
-            if theme.is_light() {
-                rgb(theme.chrome()[2]).to_hsla()
-            } else {
-                rgb(theme.chrome()[1]).to_hsla().lighten(0.05)
-            }
+            rgb(theme.card_hover()).to_hsla()
         } else if self.0 == 18 {
             rgb(theme.highlight().0).to_hsla()
         } else if self.0 == 19 {
@@ -101,6 +105,10 @@ impl ThemeColor {
             rgb(theme.danger_fill()).to_hsla()
         } else if self.0 == 22 {
             rgb(theme.attention_fill()).to_hsla()
+        } else if self.0 == 23 {
+            rgb(theme.border_subtle()).to_hsla()
+        } else if self.0 == 24 {
+            rgb(theme.code_bg()).to_hsla()
         } else {
             rgb(theme.chrome()[self.0]).to_hsla()
         };
@@ -144,10 +152,15 @@ pub const HIGHLIGHT: ThemeColor = ThemeColor(19);
 pub const ELEVATED: ThemeColor = ThemeColor(20);
 pub const DANGER_FILL: ThemeColor = ThemeColor(21);
 pub const ATTENTION_FILL: ThemeColor = ThemeColor(22);
+pub const BORDER_SUBTLE: ThemeColor = ThemeColor(23);
+pub const CODE_BG: ThemeColor = ThemeColor(24);
 pub const RADIUS: f32 = 8.0;
 pub const CONTROL_HEIGHT: f32 = 34.0;
+pub const PROSE_SIZE: f32 = 14.0;
+pub const PROSE_LINE_HEIGHT: f32 = 22.0;
 pub const BODY_SIZE: f32 = 13.0;
 pub const CAPTION_SIZE: f32 = 12.0;
+pub const MICRO_SIZE: f32 = 10.5;
 /// Explicit Latin + CJK fixed-advance cascade for NSH rope editors.
 /// Avoids macOS `.AppleSystemUIFontMonospaced` synthetic CJK-Latin inter-script
 /// spacing so per-grapheme caret X measurement matches CoreText line rendering,

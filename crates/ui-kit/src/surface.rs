@@ -13,6 +13,7 @@ pub fn heading(value: impl IntoReactive<SharedString>) -> Text {
     text(value)
         .text_size(px(20.0))
         .font_weight(FontWeight::SEMIBOLD)
+        .letter_spacing(px(-0.3))
         .text_color(TEXT)
 }
 pub fn badge(value: impl IntoReactive<SharedString>) -> impl IntoElement {
