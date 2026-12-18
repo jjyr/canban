@@ -3607,17 +3607,15 @@ impl MultiHostClient {
                     .unwrap()
                     .insert(tracked_id, host_id.to_owned());
             }
-            // Fence any slower in-flight `app.state` started before this 1-RTT mutation so it
-            // cannot regress `slot.cached.snapshot`, and avoid calling `wake_host` when an active
-            // `app.subscribe` push stream is already driving debounced server refreshes.
+            // Avoid calling `wake_host` when an active `app.subscribe` push stream is already
+            // driving debounced server refreshes. This branch does not mutate
+            // `slot.cached.snapshot` locally, so `local_cache_gen` must stay untouched and
+            // `apply_state_to_slot`'s cursor monotonicity check guards any concurrent `app.state`.
             let has_active_push = {
-                let mut guard = self.hosts.write().unwrap();
-                if let Some(slot) = guard.get_mut(host_id) {
-                    slot.local_cache_gen = slot.local_cache_gen.wrapping_add(1);
-                    slot.push_stream_active
-                } else {
-                    false
-                }
+                let guard = self.hosts.read().unwrap();
+                guard
+                    .get(host_id)
+                    .is_some_and(|slot| slot.push_stream_active)
             };
             if !has_active_push {
                 self.wake_host(host_id);
@@ -5277,6 +5275,29 @@ impl MultiHostClient {
         card_id: Option<String>,
         fallback_marker: Option<&Value>,
     ) -> Result<bool> {
+        let (emitted, stale_inflight) = self
+            .refresh_host_now_detailed_async(
+                host_id,
+                client,
+                preferred_topic,
+                card_id,
+                fallback_marker,
+            )
+            .await?;
+        if stale_inflight {
+            self.wake_host(host_id);
+        }
+        Ok(emitted)
+    }
+
+    async fn refresh_host_now_detailed_async(
+        &self,
+        host_id: &str,
+        client: &Arc<ClientTransport>,
+        preferred_topic: Option<&'static str>,
+        card_id: Option<String>,
+        fallback_marker: Option<&Value>,
+    ) -> Result<(bool, bool)> {
         let (after, saved_at, cached_state_hash, before_gen, before_local_gen) = {
             let guard = self.hosts.read().unwrap();
             let slot = guard
@@ -5313,19 +5334,19 @@ impl MultiHostClient {
         let (emitted_topic, updated_entities, stale_inflight) = {
             let mut guard = self.hosts.write().unwrap();
             let Some(slot) = guard.get_mut(host_id) else {
-                return Ok(false);
+                return Ok((false, false));
             };
             slot.consecutive_rpc_timeouts.store(0, Ordering::SeqCst);
             if slot.updating || !slot.saved.enabled {
-                return Ok(false);
+                return Ok((false, false));
             }
             let incoming_unchanged = state_val["unchanged"] == true;
             let incoming_changed = !incoming_unchanged
                 && (state_val["changed"] == true || state_val.get("snapshot").is_some());
             // Reject an in-flight `app.state` if a local non-cursor write (`config.agents.save`,
-            // `env.save`, fast-path mutation, or outbox write-receipt hydration) updated the cache
-            // while this RPC was in flight, or if a legacy server without a tuple cursor raced
-            // another cache write. When concurrent tuple-cursor refreshes race, defer to
+            // `agent.setup`, `scheduler.configure`, `env.save`, or outbox write-receipt hydration)
+            // updated the cache while this RPC was in flight, or if a legacy server without a tuple
+            // cursor raced another cache write. When concurrent tuple-cursor refreshes race, defer to
             // `apply_state_to_slot`'s cursor monotonicity check so strictly newer snapshots still
             // apply cleanly while stale snapshots are rejected without redundant round-trips.
             let blocked_by_local_mutation = incoming_changed
@@ -5360,10 +5381,7 @@ impl MultiHostClient {
         } else {
             false
         };
-        if stale_inflight {
-            self.wake_host(host_id);
-        }
-        Ok(emitted)
+        Ok((emitted, stale_inflight))
     }
 
     async fn refresh_host_runtime_async(
@@ -5861,23 +5879,42 @@ impl MultiHostClient {
         };
         match existing {
             Some((c, client_gen)) => {
-                if let Err(err) = self
-                    .refresh_host_now_async(host_id, &c, None, None, None)
-                    .await
-                {
-                    if is_connection_error(&err) {
-                        self.mark_slot_disconnected(
-                            host_id,
-                            Some(client_gen),
-                            err.to_string(),
-                            false,
-                            true,
-                        );
-                        self.connect_slot_async(host_id).await?.0
-                    } else {
-                        return Err(err);
+                const MAX_STALE_REFRESH_RETRIES: usize = 2;
+                let mut stale_inflight = false;
+                let mut reconnect_err = None;
+                for attempt in 0..=MAX_STALE_REFRESH_RETRIES {
+                    match self
+                        .refresh_host_now_detailed_async(host_id, &c, None, None, None)
+                        .await
+                    {
+                        Ok((_, stale)) => {
+                            stale_inflight = stale;
+                            if !stale || attempt == MAX_STALE_REFRESH_RETRIES {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            if is_connection_error(&err) {
+                                reconnect_err = Some(err);
+                                break;
+                            }
+                            return Err(err);
+                        }
                     }
+                }
+                if let Some(err) = reconnect_err {
+                    self.mark_slot_disconnected(
+                        host_id,
+                        Some(client_gen),
+                        err.to_string(),
+                        false,
+                        true,
+                    );
+                    self.connect_slot_async(host_id).await?.0
                 } else {
+                    if stale_inflight {
+                        self.wake_host(host_id);
+                    }
                     c
                 }
             }
