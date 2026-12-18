@@ -13,7 +13,7 @@ use axum::{
     body::Bytes,
     extract::{
         ConnectInfo, Path, State,
-        ws::{Message, WebSocket, WebSocketUpgrade},
+        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
@@ -988,7 +988,7 @@ async fn events_ws_handler(
 }
 
 fn revoked_close_frame() -> Message {
-    Message::Close(Some(axum::extract::ws::CloseFrame {
+    Message::Close(Some(CloseFrame {
         code: WS_CLOSE_SESSION_REVOKED,
         reason: "Session revoked".into(),
     }))
@@ -1001,33 +1001,95 @@ async fn handle_events_socket(
     session_token: String,
     keepalive_interval: Duration,
 ) {
+    const MAX_MISSED_PONGS: u8 = 2;
+
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut events_rx = backend.subscribe_stream();
     let mut ping_interval = tokio::time::interval(keepalive_interval);
     ping_interval.tick().await;
 
+    // Dedicated ordered presence worker so inbound presence frames never block `events_rx -> ws_tx`.
+    let (presence_tx, mut presence_rx) = tokio::sync::watch::channel::<Option<bool>>(None);
+    let presence_task = {
+        let presence_backend = backend.clone();
+        let presence_sid = session_id.clone();
+        tokio::spawn(async move {
+            while presence_rx.changed().await.is_ok() {
+                let foreground = *presence_rx.borrow_and_update();
+                if let Some(fg) = foreground {
+                    let _ = presence_backend
+                        .call(
+                            "web.presence.set".to_owned(),
+                            json!({
+                                "session_id": presence_sid,
+                                "foreground": fg,
+                            }),
+                        )
+                        .await;
+                }
+            }
+            let _ = presence_backend
+                .call(
+                    "web.presence.set".to_owned(),
+                    json!({
+                        "session_id": presence_sid,
+                        "foreground": false,
+                    }),
+                )
+                .await;
+        })
+    };
+
+    // Async session verification channel so `web.session.verify` never HoL-blocks `chat.delta`.
+    // `Some(true)` = authenticated, `Some(false)` = definitely revoked, `None` = transient error.
+    let (verify_done_tx, mut verify_done_rx) = tokio::sync::mpsc::channel::<Option<bool>>(1);
+    let mut verify_in_flight = false;
+    let mut last_pong = tokio::time::Instant::now();
+    let mut missed_pongs: u8 = 0;
+
     loop {
         tokio::select! {
             _ = ping_interval.tick() => {
-                // Re-verify session on every keepalive tick so revoked sessions cannot linger,
-                // while surviving transient backend errors without falsely revoking the socket.
-                match backend
-                    .call(
-                        "web.session.verify".to_owned(),
-                        json!({ "token": session_token, "touch": false }),
-                    )
-                    .await
+                // Close dead half-open sockets that miss consecutive keepalive Pongs.
+                if missed_pongs >= MAX_MISSED_PONGS
+                    || tokio::time::Instant::now().saturating_duration_since(last_pong)
+                        >= keepalive_interval.saturating_mul(u32::from(MAX_MISSED_PONGS) + 1)
                 {
-                    Ok(v) if v["authenticated"].as_bool() == Some(true) => {}
-                    Ok(_) => {
-                        let _ = ws_tx.send(revoked_close_frame()).await;
-                        break;
-                    }
-                    Err(_) => {
-                        // Transient backend error: keep socket alive and still probe transport.
-                    }
+                    let _ = ws_tx.send(Message::Close(None)).await;
+                    break;
+                }
+                // Re-verify session concurrently so revoked sessions cannot linger without
+                // head-of-line blocking outbound `chat.delta` frames, while surviving transient
+                // backend errors without falsely revoking the socket.
+                if !verify_in_flight {
+                    verify_in_flight = true;
+                    let verify_backend = backend.clone();
+                    let verify_token = session_token.clone();
+                    let done_tx = verify_done_tx.clone();
+                    tokio::spawn(async move {
+                        let outcome = match verify_backend
+                            .call(
+                                "web.session.verify".to_owned(),
+                                json!({ "token": verify_token, "touch": false }),
+                            )
+                            .await
+                        {
+                            Ok(v) if v["authenticated"].as_bool() == Some(true) => Some(true),
+                            Ok(_) => Some(false),
+                            Err(_) => None,
+                        };
+                        let _ = done_tx.send(outcome).await;
+                    });
                 }
                 if ws_tx.send(Message::Ping(Bytes::new())).await.is_err() {
+                    break;
+                }
+                missed_pongs = missed_pongs.saturating_add(1);
+            }
+            maybe_outcome = verify_done_rx.recv() => {
+                verify_in_flight = false;
+                if matches!(maybe_outcome, Some(Some(false))) {
+                    let _ = ws_tx.send(revoked_close_frame()).await;
                     break;
                 }
             }
@@ -1054,6 +1116,8 @@ async fn handle_events_socket(
             maybe_msg = ws_rx.next() => {
                 match maybe_msg {
                     Some(Ok(Message::Text(text))) => {
+                        last_pong = tokio::time::Instant::now();
+                        missed_pongs = 0;
                         if let Ok(v) = serde_json::from_str::<Value>(text.as_str()) {
                             match v["type"].as_str() {
                                 Some("ping") => {
@@ -1067,15 +1131,7 @@ async fn handle_events_socket(
                                 }
                                 Some("presence") => {
                                     if let Some(foreground) = v["foreground"].as_bool() {
-                                        let _ = backend
-                                            .call(
-                                                "web.presence.set".to_owned(),
-                                                json!({
-                                                    "session_id": session_id,
-                                                    "foreground": foreground,
-                                                }),
-                                            )
-                                            .await;
+                                        let _ = presence_tx.send(Some(foreground));
                                     }
                                 }
                                 _ => {}
@@ -1083,27 +1139,28 @@ async fn handle_events_socket(
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
+                        last_pong = tokio::time::Instant::now();
+                        missed_pongs = 0;
                         if ws_tx.send(Message::Pong(payload)).await.is_err() {
                             break;
                         }
                     }
-                    Some(Ok(Message::Pong(_))) => {}
-                    Some(Ok(Message::Binary(_))) => {}
+                    Some(Ok(Message::Pong(_))) => {
+                        last_pong = tokio::time::Instant::now();
+                        missed_pongs = 0;
+                    }
+                    Some(Ok(Message::Binary(_))) => {
+                        last_pong = tokio::time::Instant::now();
+                        missed_pongs = 0;
+                    }
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                 }
             }
         }
     }
 
-    let _ = backend
-        .call(
-            "web.presence.set".to_owned(),
-            json!({
-                "session_id": session_id,
-                "foreground": false,
-            }),
-        )
-        .await;
+    drop(presence_tx);
+    let _ = presence_task.await;
 }
 
 const GZIP_RPC_THRESHOLD_BYTES: usize = 1024;

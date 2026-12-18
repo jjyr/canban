@@ -196,7 +196,7 @@ pub struct AppServer {
     store: Mutex<Store>,
     config: RwLock<Config>,
     cli: PathBuf,
-    listeners: Mutex<Vec<mpsc::Sender<AppEvent>>>,
+    listeners: Arc<Mutex<Vec<mpsc::Sender<AppEvent>>>>,
     stop: AtomicBool,
     stop_tx: tokio::sync::watch::Sender<bool>,
     stop_cond: (Mutex<bool>, std::sync::Condvar),
@@ -1003,11 +1003,13 @@ impl AppServer {
             canban_transport::TailscaleSessionRegistry::new_with_clock(clock.clone()),
         );
 
+        let listeners = Arc::new(Mutex::new(Vec::<mpsc::Sender<AppEvent>>::new()));
         {
             let hook_changes = db_changes.clone();
             let hook_github_rev = github_revision.clone();
             let hook_push_seq = push_seq.clone();
             let hook_push_tx = push_tx.clone();
+            let hook_listeners = listeners.clone();
             store.set_on_commit(move |after, topic| {
                 hook_changes.store(after, Ordering::SeqCst);
                 let seq = hook_push_seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1017,6 +1019,14 @@ impl AppServer {
                     card_id: None,
                     github_revision: hook_github_rev.load(Ordering::SeqCst),
                 });
+                let event = AppEvent::Changed {
+                    topic,
+                    card_id: None,
+                };
+                hook_listeners
+                    .lock()
+                    .unwrap()
+                    .retain(|tx| tx.send(event.clone()).is_ok());
             });
         }
 
@@ -1131,7 +1141,7 @@ impl AppServer {
             store: Mutex::new(store),
             config: RwLock::new(config),
             cli,
-            listeners: Mutex::new(Vec::new()),
+            listeners,
             stop: AtomicBool::new(false),
             stop_tx,
             stop_cond: (Mutex::new(false), std::sync::Condvar::new()),
@@ -1650,14 +1660,14 @@ impl AppServer {
         if let Ok(message) = serde_json::to_value(msg) {
             let patch = json!({
                 "op": "full_message",
-                "message": message.clone(),
+                "message": message,
             });
             let seq = self.push_seq.fetch_add(1, Ordering::SeqCst) + 1;
             let _ = self.push_tx.send(state::PushEvent::ChatDelta {
                 seq,
                 thread_id: thread_id.to_owned(),
                 patch: Some(patch),
-                message: Some(message),
+                message: None,
             });
         }
     }

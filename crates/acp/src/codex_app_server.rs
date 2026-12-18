@@ -456,6 +456,9 @@ where
         if let Some(effort) = effective_effort {
             turn_req.insert("effort".to_owned(), Value::String(effort));
         }
+        if let Some(meta) = params.meta {
+            turn_req.insert("_meta".to_owned(), meta);
+        }
         let start_res = self.request("turn/start", Value::Object(turn_req)).await;
 
         let start_val = match start_res {
@@ -861,6 +864,16 @@ where
         child_thread_id: &str,
         action: AgentRunControlAction,
     ) -> Result<Value> {
+        self.control_child_with_meta(child_thread_id, action, None)
+            .await
+    }
+
+    pub async fn control_child_with_meta(
+        &self,
+        child_thread_id: &str,
+        action: AgentRunControlAction,
+        meta: Option<Value>,
+    ) -> Result<Value> {
         let thread_id = child_thread_id.trim();
         if thread_id.is_empty() {
             bail!("codex child threadId is required");
@@ -876,16 +889,20 @@ where
                 let expected_turn_id = in_progress_turn_id.with_context(|| {
                     format!("codex child thread '{thread_id}' has no active turn to steer")
                 })?;
-                let resp = self
-                    .request(
-                        "turn/steer",
-                        json!({
-                            "threadId": thread_id,
-                            "expectedTurnId": expected_turn_id,
-                            "input": [{ "type": "text", "text": prompt }],
-                        }),
-                    )
-                    .await?;
+                let mut steer_req = Map::new();
+                steer_req.insert("threadId".to_owned(), Value::String(thread_id.to_owned()));
+                steer_req.insert(
+                    "expectedTurnId".to_owned(),
+                    Value::String(expected_turn_id.clone()),
+                );
+                steer_req.insert(
+                    "input".to_owned(),
+                    json!([{ "type": "text", "text": prompt }]),
+                );
+                if let Some(meta_val) = meta {
+                    steer_req.insert("_meta".to_owned(), meta_val);
+                }
+                let resp = self.request("turn/steer", Value::Object(steer_req)).await?;
                 let turn_id = resp
                     .get("turnId")
                     .and_then(Value::as_str)
@@ -957,15 +974,16 @@ where
                 let started_turn_id = if let Some(prompt) =
                     text.as_deref().map(str::trim).filter(|s| !s.is_empty())
                 {
-                    let start_resp = self
-                        .request(
-                            "turn/start",
-                            json!({
-                                "threadId": thread_id,
-                                "input": [{ "type": "text", "text": prompt }],
-                            }),
-                        )
-                        .await?;
+                    let mut start_req = Map::new();
+                    start_req.insert("threadId".to_owned(), Value::String(thread_id.to_owned()));
+                    start_req.insert(
+                        "input".to_owned(),
+                        json!([{ "type": "text", "text": prompt }]),
+                    );
+                    if let Some(meta_val) = meta {
+                        start_req.insert("_meta".to_owned(), meta_val);
+                    }
+                    let start_resp = self.request("turn/start", Value::Object(start_req)).await?;
                     extract_turn_id(&start_resp)
                 } else {
                     None
@@ -1069,6 +1087,18 @@ where
     ) -> BoxFuture<'_, Result<Value>> {
         let child_id = child_session_id.to_owned();
         Box::pin(async move { CodexAppServerSession::control_child(self, &child_id, action).await })
+    }
+
+    fn control_child_with_meta(
+        &self,
+        child_session_id: &str,
+        action: AgentRunControlAction,
+        meta: Option<Value>,
+    ) -> BoxFuture<'_, Result<Value>> {
+        let child_id = child_session_id.to_owned();
+        Box::pin(async move {
+            CodexAppServerSession::control_child_with_meta(self, &child_id, action, meta).await
+        })
     }
 }
 

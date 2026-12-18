@@ -559,7 +559,7 @@ impl AppServer {
         let token_hash = sha256_hex(token.as_bytes());
         let now_ms = self.now_ms();
         let session = if touch {
-            self.store.lock().unwrap().write(|db| {
+            self.store.lock().unwrap().write_silent(|db| {
                 match canban_storage::web_sessions::find_active_by_hash(db.conn, &token_hash)? {
                     Some(mut info) => {
                         canban_storage::web_sessions::touch(db.conn, &info.id, now_ms)?;

@@ -595,6 +595,7 @@ impl AppServer {
                         card_id: dispatch.card_id,
                         merge_batch_id: None,
                         trigger_message_id: Some(dispatch.saved_msg.id.clone()),
+                        client_request_key: dispatch.saved_msg.client_request_key.clone(),
                     })?
                 && let Some(obj) = res.as_object_mut()
             {

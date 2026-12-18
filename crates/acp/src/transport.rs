@@ -92,6 +92,17 @@ pub trait StructuredSession: Send + Sync {
             Err(UnsupportedCapabilityError::new("interactive child run control").into())
         })
     }
+
+    /// Variant of [`Self::control_child`] that forwards optional JSON-RPC `_meta` correlation
+    /// metadata (e.g. `_meta.canban.client_request_key`). Defaults to [`Self::control_child`].
+    fn control_child_with_meta(
+        &self,
+        child_session_id: &str,
+        action: AgentRunControlAction,
+        _meta: Option<Value>,
+    ) -> BoxFuture<'_, Result<Value>> {
+        self.control_child(child_session_id, action)
+    }
 }
 
 /// Factory transport that connects to or spawns a [`StructuredSession`].

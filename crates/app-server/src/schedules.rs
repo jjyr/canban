@@ -1019,6 +1019,7 @@ impl AppServer {
                     card_id: None,
                     merge_batch_id: None,
                     trigger_message_id: Some(saved_msg.id.clone()),
+                    client_request_key: saved_msg.client_request_key.clone(),
                 })
             {
                 let fail_now = self.now_ms();
@@ -1132,6 +1133,7 @@ impl AppServer {
                 card_id: None,
                 merge_batch_id: None,
                 trigger_message_id: Some(saved_msg.id.clone()),
+                client_request_key: saved_msg.client_request_key.clone(),
             }) {
                 Ok(aid) => {
                     assistant_message_id = aid;

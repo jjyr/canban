@@ -74,49 +74,67 @@ impl AppServer {
     pub(super) fn state_response(&self, p: &Value) -> Result<Value> {
         self.app_state_calls.fetch_add(1, Ordering::SeqCst);
         let revision = self.state_cursor();
-        let changed = p["after"] != revision;
         let mobile_view = p["view"].as_str() == Some("mobile");
         let if_none_match = p["if_none_match"]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let want_hash = mobile_view || if_none_match.is_some();
+        let after_matches = !p["after"].is_null() && p["after"] == revision;
+        let changed = !after_matches;
+        let github_revision = self.github_revision.load(Ordering::SeqCst);
 
         let mut response = json!({
             "revision": revision,
             "changed": changed,
             "server_id": self.identity,
-            "github_revision": self.github_revision.load(Ordering::SeqCst),
+            "github_revision": github_revision,
         });
-        if changed {
-            // The cursor precedes the read. A concurrent write can cause one extra
-            // refresh, but an old snapshot can never acknowledge a newer commit.
-            let mut snapshot = self.snapshot()?;
-            let config = self.config();
-            if mobile_view {
-                snapshot.strip_for_mobile();
+        if !changed {
+            if if_none_match.is_some() {
+                response["unchanged"] = json!(true);
+                response["state_cursor"] = json!(self.state_revision.load(Ordering::SeqCst));
             }
-            if want_hash {
-                snapshot.state_hash = None;
-                let snap_bytes = serde_json::to_vec(&snapshot)?;
-                let cfg_bytes = serde_json::to_vec(&config)?;
-                let hash = sha256_hex_parts(&[&snap_bytes, b"\0", &cfg_bytes]);
-                if if_none_match == Some(hash.as_str()) {
-                    return Ok(json!({
-                        "unchanged": true,
-                        "state_hash": hash,
-                    }));
-                }
-                snapshot.state_hash = Some(hash.clone());
-                response["state_hash"] = json!(hash);
-            }
-            let mut span = canban_profiler::Span::new("state.encode");
-            span.counts(snapshot.cards.len(), 0);
-            response["snapshot"] = serde_json::to_value(snapshot)?;
-            response["config"] = serde_json::to_value(config)?;
             response["home"] = json!(self.home);
-            response["hostname"] = json!(network::hostname_with(self.exec_runner.as_ref()));
+            return Ok(response);
         }
+        // The cursor precedes the read. A concurrent write can cause one extra
+        // refresh, but an old snapshot can never acknowledge a newer commit.
+        let mut snapshot = self.snapshot()?;
+        let config = self.config();
+        if mobile_view {
+            snapshot.strip_for_mobile();
+        }
+        snapshot.state_hash = None;
+        let snap_bytes = serde_json::to_vec(&snapshot)?;
+        let cfg_bytes = serde_json::to_vec(&config)?;
+        let hash = sha256_hex_parts(&[&snap_bytes, b"\0", &cfg_bytes]);
+        if if_none_match == Some(hash.as_str()) {
+            if mobile_view {
+                return Ok(json!({
+                    "unchanged": true,
+                    "state_hash": hash,
+                    "state_cursor": self.state_revision.load(Ordering::SeqCst),
+                }));
+            }
+            return Ok(json!({
+                "unchanged": true,
+                "changed": false,
+                "revision": revision,
+                "server_id": self.identity,
+                "github_revision": github_revision,
+                "home": self.home,
+                "state_hash": hash,
+                "state_cursor": self.state_revision.load(Ordering::SeqCst),
+            }));
+        }
+        snapshot.state_hash = Some(hash.clone());
+        response["state_hash"] = json!(hash);
+        let mut span = canban_profiler::Span::new("state.encode");
+        span.counts(snapshot.cards.len(), 0);
+        response["snapshot"] = serde_json::to_value(snapshot)?;
+        response["config"] = serde_json::to_value(config)?;
+        response["home"] = json!(self.home);
+        response["hostname"] = json!(network::hostname_with(self.exec_runner.as_ref()));
         Ok(response)
     }
 

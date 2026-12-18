@@ -15,7 +15,11 @@ const MAX_CHAT_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum base64-encoded length corresponding to `MAX_CHAT_IMAGE_BYTES`.
 const MAX_CHAT_IMAGE_BASE64_LEN: usize = (MAX_CHAT_IMAGE_BYTES / 3 + 2) * 4;
 
-fn build_default_card_thread(thread_id: &str, card: &Card, now_ms: u64) -> canban_bots::ChatThread {
+pub(crate) fn build_default_card_thread(
+    thread_id: &str,
+    card: &Card,
+    now_ms: u64,
+) -> canban_bots::ChatThread {
     canban_bots::ChatThread {
         id: thread_id.to_owned(),
         owner: ThreadOwner::Resource(canban_bots::ResourceRef::new(
@@ -292,16 +296,14 @@ impl AppServer {
             db.save_chat_thread(&thread)?;
             Ok((thread, true))
         })?;
-        if created {
-            if archived_requested == Some(true)
-                && (matches!(
-                    &thread.owner,
-                    canban_bots::ThreadOwner::Resource(r) if r.kind == "merge_batch"
-                ) || thread.id.starts_with("thread:merge_batch:"))
-            {
-                let _ = self.cancel_batch_from_thread_close(&thread.id);
-            }
-            self.emit("chat", None);
+        if created
+            && archived_requested == Some(true)
+            && (matches!(
+                &thread.owner,
+                canban_bots::ThreadOwner::Resource(r) if r.kind == "merge_batch"
+            ) || thread.id.starts_with("thread:merge_batch:"))
+        {
+            let _ = self.cancel_batch_from_thread_close(&thread.id);
         }
         Ok(json!({
             "thread": thread,
@@ -312,6 +314,8 @@ impl AppServer {
 
     pub(super) fn chat_thread_update_rpc(&self, p: Value) -> Result<Value> {
         let thread_id = crate::bots::canonical_thread_id(strp(&p, "thread_id")?).to_owned();
+        let thread_lock = self.acp_runtime.thread_lock(&thread_id);
+        let _thread_guard = thread_lock.lock().unwrap();
         let cfg = self.config();
         let now_ms = self.now_ms();
         let archived_requested = p.get("archived").and_then(Value::as_bool);
@@ -374,6 +378,10 @@ impl AppServer {
             }
             Ok(thread)
         })?;
+        if archived_requested == Some(true) {
+            let _ = self.cancel_acp_turn_inner(&thread.id);
+        }
+        drop(_thread_guard);
         if archived_requested == Some(true)
             && (matches!(
                 &thread.owner,
@@ -382,7 +390,6 @@ impl AppServer {
         {
             let _ = self.cancel_batch_from_thread_close(&thread.id);
         }
-        self.emit("chat", None);
         Ok(json!({ "thread": thread }))
     }
 
@@ -396,44 +403,49 @@ impl AppServer {
             !thread_id.starts_with("thread:card:"),
             "Only conversation threads can be deleted"
         );
-        let existing = {
-            let store = self.store.lock().unwrap();
-            store.db().get_chat_thread(&thread_id)?
-        };
-        if let Some(thread) = existing {
-            let is_merge_batch = matches!(
-                &thread.owner,
-                canban_bots::ThreadOwner::Resource(r) if r.kind == "merge_batch"
-            ) || thread.id.starts_with("thread:merge_batch:");
-            ensure!(
-                thread.owner.is_conversation() || is_merge_batch,
-                "Only conversation threads can be deleted"
-            );
-            if is_merge_batch {
-                let _ = self.cancel_batch_from_thread_close(&thread_id);
-            }
-        } else {
-            return Ok(json!({
-                "deleted": false,
-                "thread_id": thread_id,
-            }));
-        }
-        let _ = self.cancel_acp_turn(&thread_id);
-        let deleted = self.store.lock().unwrap().write_topic("chat", |db| {
-            let Some(thread) = db.get_chat_thread(&thread_id)? else {
-                return Ok(false);
+        let (is_merge_batch, deleted) = {
+            let thread_lock = self.acp_runtime.thread_lock(&thread_id);
+            let _thread_guard = thread_lock.lock().unwrap();
+            let existing = {
+                let store = self.store.lock().unwrap();
+                store.db().get_chat_thread(&thread_id)?
             };
-            let is_merge_batch = matches!(
-                &thread.owner,
-                canban_bots::ThreadOwner::Resource(r) if r.kind == "merge_batch"
-            ) || thread.id.starts_with("thread:merge_batch:");
-            ensure!(
-                thread.owner.is_conversation() || is_merge_batch,
-                "Only conversation threads can be deleted"
-            );
-            db.delete_chat_thread(&thread_id)
-        })?;
-        self.emit("chat", None);
+            let is_merge_batch = if let Some(thread) = existing {
+                let is_mb = matches!(
+                    &thread.owner,
+                    canban_bots::ThreadOwner::Resource(r) if r.kind == "merge_batch"
+                ) || thread.id.starts_with("thread:merge_batch:");
+                ensure!(
+                    thread.owner.is_conversation() || is_mb,
+                    "Only conversation threads can be deleted"
+                );
+                is_mb
+            } else {
+                return Ok(json!({
+                    "deleted": false,
+                    "thread_id": thread_id,
+                }));
+            };
+            let _ = self.cancel_acp_turn_inner(&thread_id);
+            let deleted = self.store.lock().unwrap().write_topic("chat", |db| {
+                let Some(thread) = db.get_chat_thread(&thread_id)? else {
+                    return Ok(false);
+                };
+                let is_mb = matches!(
+                    &thread.owner,
+                    canban_bots::ThreadOwner::Resource(r) if r.kind == "merge_batch"
+                ) || thread.id.starts_with("thread:merge_batch:");
+                ensure!(
+                    thread.owner.is_conversation() || is_mb,
+                    "Only conversation threads can be deleted"
+                );
+                db.delete_chat_thread(&thread_id)
+            })?;
+            (is_merge_batch, deleted)
+        };
+        if is_merge_batch {
+            let _ = self.cancel_batch_from_thread_close(&thread_id);
+        }
         Ok(json!({
             "deleted": deleted,
             "thread_id": thread_id,
@@ -562,18 +574,20 @@ impl AppServer {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
-        let mut cancelled_previous = false;
-        if steer {
-            // Check idempotency BEFORE cancelling any active turn so a replayed steer request
-            // never interrupts the turn it already started (or a later turn).
-            if let Some(ref key) = client_request_key {
-                let existing = self
-                    .store
-                    .lock()
-                    .unwrap()
-                    .db()
-                    .get_chat_message_by_request_key(&thread_id, key)?;
-                if let Some(existing_msg) = existing {
+        let thread_lock = self.acp_runtime.thread_lock(&thread_id);
+        let _thread_guard = thread_lock.lock().unwrap();
+
+        // Check idempotency BEFORE cancelling (steer) or busy admission (send) so a replayed
+        // `client_request_key` after a dropped ACK never interrupts an active turn or fails busy.
+        if let Some(ref key) = client_request_key {
+            let existing = self
+                .store
+                .lock()
+                .unwrap()
+                .db()
+                .get_chat_message_by_request_key(&thread_id, key)?;
+            if let Some(existing_msg) = existing {
+                if steer {
                     return Ok(json!({
                         "message": existing_msg,
                         "created": false,
@@ -582,150 +596,256 @@ impl AppServer {
                         "cancelled_previous": false,
                         "assistant_message_id": Value::Null,
                     }));
+                } else {
+                    return Ok(json!({
+                        "message": existing_msg,
+                        "created": false,
+                        "idempotent": true,
+                        "assistant_message_id": Value::Null,
+                    }));
                 }
             }
-            cancelled_previous = self.cancel_acp_turn(&thread_id)?;
         }
+
+        let mut cancelled_previous = false;
+        if steer {
+            if let Some(th) = self
+                .store
+                .lock()
+                .unwrap()
+                .db()
+                .get_chat_thread(&thread_id)?
+            {
+                ensure!(
+                    !th.archived,
+                    "409 Conflict: Chat thread '{}' is archived",
+                    th.id
+                );
+            }
+            cancelled_previous = self.cancel_acp_turn_inner(&thread_id)?;
+        }
+
+        struct TurnSlotGuard<'a> {
+            server: &'a AppServer,
+            thread_id: String,
+            armed: bool,
+        }
+        impl Drop for TurnSlotGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.server
+                        .acp_runtime
+                        .release_active_turn(&self.thread_id, "");
+                }
+            }
+        }
+
+        let spawn_ctx = if trigger_turn {
+            self.self_weak
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .and_then(|srv| {
+                    let handle = self.runtime_handle.lock().unwrap().clone()?;
+                    Some((srv, handle))
+                })
+        } else {
+            None
+        };
+
+        let mut slot_guard: Option<TurnSlotGuard<'_>> = None;
+        let cancel_token = if spawn_ctx.is_some() {
+            self.ensure_card_worktree_for_thread(&thread_id, cwd_override.as_deref());
+            let token = self.acp_runtime.try_acquire_active_turn(
+                &thread_id,
+                bot_override
+                    .as_deref()
+                    .map(|b| crate::bots::canonical_bot_id(b).to_owned()),
+                Vec::new(),
+                None,
+                None,
+                None,
+            )?;
+            slot_guard = Some(TurnSlotGuard {
+                server: self,
+                thread_id: thread_id.clone(),
+                armed: true,
+            });
+            Some(token)
+        } else {
+            None
+        };
 
         let now_ms = self.now_ms();
         let config = self.config();
-        let (
-            saved_msg,
-            created,
-            thread_bot_id,
-            thread_scope_id,
-            thread_owner,
-            mention_bot_override,
-            mention_profile_override,
-        ) = self.store.lock().unwrap().write_topic("chat", |db| {
-            let mut thread = match db.get_chat_thread(&thread_id)? {
-                Some(th) => th,
-                None => {
-                    if let Some(card_id) = thread_id.strip_prefix("thread:card:")
-                        && let Ok(card) = db.get::<Card>(card_id)
-                    {
-                        let created = build_default_card_thread(&thread_id, &card, now_ms);
-                        db.save_chat_thread(&created)?;
-                        created
-                    } else {
-                        anyhow::bail!("Chat thread not found: {thread_id}");
+        let will_spawn = spawn_ctx.is_some();
+        let (saved_msg, created, prepared_turn) =
+            self.store.lock().unwrap().write_topic("chat", |db| {
+                let mut thread = match db.get_chat_thread(&thread_id)? {
+                    Some(th) => th,
+                    None => {
+                        if let Some(card_id) = thread_id.strip_prefix("thread:card:")
+                            && let Ok(card) = db.get::<Card>(card_id)
+                        {
+                            let created = build_default_card_thread(&thread_id, &card, now_ms);
+                            db.save_chat_thread(&created)?;
+                            created
+                        } else {
+                            anyhow::bail!("Chat thread not found: {thread_id}");
+                        }
                     }
-                }
-            };
-            let mut mention_bot_override = bot_override.clone();
-            let mut mention_profile_override = profile_override.clone();
-            if trigger_turn
-                && mention_bot_override.is_none()
-                && mention_profile_override.is_none()
-                && thread_id.starts_with("thread:card:")
-            {
-                let card_project = thread
-                    .scope_id
-                    .as_deref()
-                    .and_then(|pid| db.get::<Project>(pid).ok());
-                if let Some(first_mention) = crate::sessions::addressed_targets(db, &config, &text)
-                    .into_iter()
-                    .next()
-                    && let Ok(resolved) = crate::sessions::resolve_agent_target(
-                        db,
-                        &config,
-                        card_project.as_ref(),
-                        &self.home,
-                        &first_mention,
-                    )
+                };
+                ensure!(
+                    !thread.archived,
+                    "409 Conflict: Chat thread '{}' is archived",
+                    thread.id
+                );
+                let mut mention_bot_override = bot_override.clone();
+                let mut mention_profile_override = profile_override.clone();
+                if trigger_turn
+                    && mention_bot_override.is_none()
+                    && mention_profile_override.is_none()
+                    && thread_id.starts_with("thread:card:")
                 {
-                    match resolved {
-                        crate::sessions::ResolvedAgentTarget::Bot { bot, .. } => {
-                            mention_bot_override = Some(bot.id);
-                        }
-                        crate::sessions::ResolvedAgentTarget::Runtime(runtime) => {
-                            mention_profile_override = Some(runtime.id);
+                    let card_project = thread
+                        .scope_id
+                        .as_deref()
+                        .and_then(|pid| db.get::<Project>(pid).ok());
+                    if let Some(first_mention) =
+                        crate::sessions::addressed_targets(db, &config, &text)
+                            .into_iter()
+                            .next()
+                        && let Ok(resolved) = crate::sessions::resolve_agent_target(
+                            db,
+                            &config,
+                            card_project.as_ref(),
+                            &self.home,
+                            &first_mention,
+                        )
+                    {
+                        match resolved {
+                            crate::sessions::ResolvedAgentTarget::Bot { bot, .. } => {
+                                mention_bot_override = Some(bot.id);
+                            }
+                            crate::sessions::ResolvedAgentTarget::Runtime(runtime) => {
+                                mention_profile_override = Some(runtime.id);
+                            }
                         }
                     }
                 }
-            }
-            if trigger_turn {
-                let target_bid = mention_bot_override
-                    .as_deref()
-                    .or_else(|| {
-                        if mention_profile_override.is_some() {
+                if trigger_turn {
+                    let target_bid = mention_bot_override
+                        .as_deref()
+                        .or_else(|| {
+                            if mention_profile_override.is_some() {
+                                None
+                            } else {
+                                thread.bot_id.as_deref()
+                            }
+                        })
+                        .or(mention_profile_override.as_deref());
+                    let mut matched_bot = false;
+                    if let Some(bid) = target_bid {
+                        let cbid = crate::bots::canonical_bot_id(bid);
+                        if let Some(bot) = db.get_bot(cbid)?.or(db.get_bot_by_slug(cbid)?) {
+                            matched_bot = true;
+                            anyhow::ensure!(bot.enabled, "Bot '{}' is disabled", bot.name);
+                        }
+                    }
+                    if !matched_bot
+                        && let Some(pid) = mention_profile_override
+                            .as_deref()
+                            .map(|s| s.trim().trim_start_matches('@'))
+                            .filter(|s| !s.is_empty())
+                        && let Some(disabled_rt) =
+                            config.runtimes.iter().find(|r| r.id == pid && !r.enabled)
+                    {
+                        anyhow::bail!("Runtime @{} is disabled", disabled_rt.id);
+                    }
+                }
+                let msg = ChatMessage {
+                    id: format!("msg-{}", self.next_id()),
+                    thread_id: thread.id.clone(),
+                    sequence: 0,
+                    client_request_key: client_request_key.clone(),
+                    sender_kind,
+                    sender_id: sender_id.clone(),
+                    profile_id: mention_profile_override.clone(),
+                    external_sender: None,
+                    parts,
+                    status: ChatMessageStatus::Completed,
+                    created_at: now_ms,
+                    updated_at: now_ms,
+                };
+                let (inserted, created) = db.append_chat_message(&msg)?;
+                if created && sender_kind == ChatSenderKind::User {
+                    let _ = db.mark_chat_read(&thread.id, inserted.sequence, now_ms);
+                    if thread.owner.is_conversation()
+                        && (thread.title.trim().is_empty()
+                            || thread.title.trim() == "New conversation")
+                    {
+                        let title_source = if !text.trim().is_empty() {
+                            text.as_str()
+                        } else {
+                            ""
+                        };
+                        let derived = derive_conversation_title(title_source).or_else(|| {
+                            inserted
+                                .preview_text(120)
+                                .as_deref()
+                                .and_then(derive_conversation_title)
+                        });
+                        if let Some(new_title) = derived {
+                            thread.title = new_title;
+                            db.save_chat_thread(&thread)?;
+                        }
+                    }
+                }
+                let prepared_turn = if created && trigger_turn && will_spawn {
+                    let prompt_text = if !text.trim().is_empty() {
+                        text.clone()
+                    } else {
+                        inserted.preview_text(4000).unwrap_or_default()
+                    };
+                    let bot_id_for_turn =
+                        if mention_bot_override.is_none() && mention_profile_override.is_some() {
                             None
                         } else {
-                            thread.bot_id.as_deref()
-                        }
-                    })
-                    .or(mention_profile_override.as_deref());
-                let mut matched_bot = false;
-                if let Some(bid) = target_bid {
-                    let cbid = crate::bots::canonical_bot_id(bid);
-                    if let Some(bot) = db.get_bot(cbid)?.or(db.get_bot_by_slug(cbid)?) {
-                        matched_bot = true;
-                        anyhow::ensure!(bot.enabled, "Bot '{}' is disabled", bot.name);
-                    }
-                }
-                if !matched_bot
-                    && let Some(pid) = mention_profile_override
-                        .as_deref()
-                        .map(|s| s.trim().trim_start_matches('@'))
-                        .filter(|s| !s.is_empty())
-                    && let Some(disabled_rt) =
-                        config.runtimes.iter().find(|r| r.id == pid && !r.enabled)
-                {
-                    anyhow::bail!("Runtime @{} is disabled", disabled_rt.id);
-                }
-            }
-            let msg = ChatMessage {
-                id: format!("msg-{}", self.next_id()),
-                thread_id: thread.id.clone(),
-                sequence: 0,
-                client_request_key: client_request_key.clone(),
-                sender_kind,
-                sender_id: sender_id.clone(),
-                profile_id: mention_profile_override.clone(),
-                external_sender: None,
-                parts,
-                status: ChatMessageStatus::Completed,
-                created_at: now_ms,
-                updated_at: now_ms,
-            };
-            let (inserted, created) = db.append_chat_message(&msg)?;
-            if created && sender_kind == ChatSenderKind::User {
-                let _ = db.mark_chat_read(&thread.id, inserted.sequence, now_ms);
-                if thread.owner.is_conversation()
-                    && (thread.title.trim().is_empty() || thread.title.trim() == "New conversation")
-                {
-                    let title_source = if !text.trim().is_empty() {
-                        text.as_str()
-                    } else {
-                        ""
+                            mention_bot_override
+                                .or(thread.bot_id.clone())
+                                .or(match &thread.owner {
+                                    ThreadOwner::Bot { bot_id } => Some(bot_id.clone()),
+                                    ThreadOwner::Resource(_) => None,
+                                })
+                        };
+                    let turn_req = AcpTurnRequest {
+                        thread_id: thread_id.clone(),
+                        prompt_text,
+                        prompt_blocks: prompt_blocks.clone(),
+                        bot_id: bot_id_for_turn,
+                        profile_id: mention_profile_override,
+                        cwd: cwd_override.clone(),
+                        source_trust,
+                        force_new_context: false,
+                        extra_system_prompt: None,
+                        workflow_run_id: None,
+                        workflow_step_key: None,
+                        workflow_visit: None,
+                        card_id: None,
+                        merge_batch_id: None,
+                        trigger_message_id: Some(inserted.id.clone()),
+                        client_request_key: inserted.client_request_key.clone(),
                     };
-                    let derived = derive_conversation_title(title_source).or_else(|| {
-                        inserted
-                            .preview_text(120)
-                            .as_deref()
-                            .and_then(derive_conversation_title)
-                    });
-                    if let Some(new_title) = derived {
-                        thread.title = new_title;
-                        db.save_chat_thread(&thread)?;
-                    }
-                }
-            }
-            Ok((
-                inserted,
-                created,
-                thread.bot_id,
-                thread.scope_id,
-                thread.owner,
-                mention_bot_override,
-                mention_profile_override,
-            ))
-        })?;
+                    let prepared = self.prepare_acp_turn_in_tx(db, &config, now_ms, &turn_req)?;
+                    Some((turn_req, prepared))
+                } else {
+                    None
+                };
+                Ok((inserted, created, prepared_turn))
+            })?;
 
         let mut assistant_message_id: Option<String> = None;
         if created {
             self.emit_chat_delta(&thread_id, &saved_msg);
-            self.emit("chat", None);
 
             // If the Owner replies directly from Canban UI into an external channel thread
             // without triggering a Bot turn, forward the reply directly to the channel.
@@ -736,44 +856,17 @@ impl AppServer {
                 self.deliver_channel_outbound_reply(&thread_id, &saved_msg);
             }
 
-            // Trigger an ACP turn when the server has an active Tokio runtime and caller requested it.
-            if trigger_turn
-                && let Some(server_arc) = self.self_weak.get().and_then(std::sync::Weak::upgrade)
+            // Launch the already-prepared ACP turn atomically on the server's Tokio runtime.
+            if let (Some((server_arc, handle)), Some((turn_req, prepared)), Some(cancel)) =
+                (spawn_ctx, prepared_turn, cancel_token)
             {
-                let prompt_text = if !text.trim().is_empty() {
-                    text
-                } else {
-                    saved_msg.preview_text(4000).unwrap_or_default()
-                };
-                let bot_id_for_turn =
-                    if mention_bot_override.is_none() && mention_profile_override.is_some() {
-                        None
-                    } else {
-                        mention_bot_override
-                            .or(thread_bot_id)
-                            .or(match thread_owner {
-                                ThreadOwner::Bot { bot_id } => Some(bot_id),
-                                ThreadOwner::Resource(_) => None,
-                            })
-                    };
-                let _ = thread_scope_id;
-                assistant_message_id = server_arc.spawn_acp_turn(AcpTurnRequest {
-                    thread_id: thread_id.clone(),
-                    prompt_text,
-                    prompt_blocks,
-                    bot_id: bot_id_for_turn,
-                    profile_id: mention_profile_override,
-                    cwd: cwd_override,
-                    source_trust,
-                    force_new_context: false,
-                    extra_system_prompt: None,
-                    workflow_run_id: None,
-                    workflow_step_key: None,
-                    workflow_visit: None,
-                    card_id: None,
-                    merge_batch_id: None,
-                    trigger_message_id: Some(saved_msg.id.clone()),
-                })?;
+                if let Some(ref mut guard) = slot_guard {
+                    guard.armed = false;
+                }
+                assistant_message_id = Some(
+                    server_arc
+                        .spawn_prepared_acp_turn(handle, turn_req, prepared, cancel, None, None),
+                );
             }
         }
 
@@ -844,7 +937,6 @@ impl AppServer {
             };
             db.mark_chat_read(&thread.id, seq, now_ms)
         })?;
-        self.emit("chat", None);
         Ok(json!({ "read_cursor": cursor }))
     }
 
@@ -989,7 +1081,6 @@ impl AppServer {
         })?;
 
         self.emit_chat_delta(&thread.id, &embed_msg);
-        self.emit("chat", None);
 
         Ok(json!({
             "card": card_val,
@@ -1180,7 +1271,6 @@ impl AppServer {
                                 if let Some(msg) = reverted_msg {
                                     self.emit_chat_delta(&reopened.thread_id, &msg);
                                 }
-                                self.emit("chat", None);
                             }
                             return Err(err);
                         }
@@ -1191,7 +1281,6 @@ impl AppServer {
                 if let Some((run_tid, swarm_id, run_id)) = cleared_run_delta {
                     self.emit_orchestration_delta(&run_tid, swarm_id, Some(run_id), None);
                 }
-                self.emit("chat", None);
                 Ok(json!({
                     "resolved": true,
                     "idempotent": false,

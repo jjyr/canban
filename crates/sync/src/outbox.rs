@@ -1,13 +1,13 @@
 //! Persistent FIFO mutation outbox per remote host with create+update coalescing.
 use anyhow::{Result, ensure};
-use canban_types::{FP_OUTBOX_MID_WRITE_TRUNCATE, Failpoints};
+#[cfg(not(target_arch = "wasm32"))]
+use canban_types::FP_OUTBOX_MID_WRITE_TRUNCATE;
+use canban_types::Failpoints;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{
-    collections::BTreeSet,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::{Path, PathBuf};
+use std::{collections::BTreeSet, sync::Arc};
 
 pub const MAX_OUTBOX_OPS: usize = 500;
 
@@ -19,10 +19,15 @@ pub enum MutationKind {
     MoveCard,
     AddComment,
     ResolveCard,
+    ArchiveCard,
+    RestoreCard,
+    ReopenCard,
+    NotificationsRead,
     SyncGlobalEnv,
     ChatSend,
     ChatSteer,
     ChatCancel,
+    ChatNewContext,
     ChatMarkRead,
     ChatThreadCreate,
     ChatThreadUpdate,
@@ -38,10 +43,15 @@ impl MutationKind {
             Self::MoveCard => "card.move",
             Self::AddComment => "comment.add",
             Self::ResolveCard => "card.resolve",
+            Self::ArchiveCard => "card.archive",
+            Self::RestoreCard => "card.restore",
+            Self::ReopenCard => "card.reopen",
+            Self::NotificationsRead => "notifications.read",
             Self::SyncGlobalEnv => "env.global.sync",
             Self::ChatSend => "chat.send",
             Self::ChatSteer => "chat.steer",
             Self::ChatCancel => "chat.cancel",
+            Self::ChatNewContext => "chat.new_context",
             Self::ChatMarkRead => "chat.mark_read",
             Self::ChatThreadCreate => "chat.thread.create",
             Self::ChatThreadUpdate => "chat.thread.update",
@@ -57,10 +67,15 @@ impl MutationKind {
             Self::MoveCard => "Move Card",
             Self::AddComment => "Add Comment",
             Self::ResolveCard => "Resolve Card",
+            Self::ArchiveCard => "Archive Card",
+            Self::RestoreCard => "Restore Card",
+            Self::ReopenCard => "Reopen Card",
+            Self::NotificationsRead => "Mark Notifications Read",
             Self::SyncGlobalEnv => "Sync Global Environment",
             Self::ChatSend => "Send Chat Message",
             Self::ChatSteer => "Steer Chat Turn",
             Self::ChatCancel => "Stop Chat Turn",
+            Self::ChatNewContext => "Reset Conversation Context",
             Self::ChatMarkRead => "Mark Conversation Read",
             Self::ChatThreadCreate => "Create Conversation",
             Self::ChatThreadUpdate => "Update Conversation",
@@ -126,6 +141,7 @@ impl Mutation {
             MutationKind::ChatSend
             | MutationKind::ChatSteer
             | MutationKind::ChatCancel
+            | MutationKind::ChatNewContext
             | MutationKind::ChatMarkRead
             | MutationKind::ChatThreadCreate
             | MutationKind::ChatThreadUpdate
@@ -162,23 +178,71 @@ struct OutboxFile {
     ops: Vec<Mutation>,
 }
 
+fn normalize_recovered_ops(ops: &mut [Mutation]) {
+    // Recover from a crash mid-attempt: keep `sent_params` intact so retries remain idempotent.
+    for op in ops {
+        if matches!(op.state, MutationState::InFlight) {
+            op.state = MutationState::Queued;
+            if op.attempts > 0 && !op.sent_params.is_null() {
+                op.retry_same_params = true;
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Outbox {
-    path: PathBuf,
+    #[cfg(not(target_arch = "wasm32"))]
+    path: Option<PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
     durability: canban_context::FsDurability,
     failpoints: Option<Arc<Failpoints>>,
     pub ops: Vec<Mutation>,
 }
 
 impl Outbox {
+    /// Creates an empty in-memory outbox whose [`Self::save`] is a clean `Ok(())` no-op.
+    pub fn new_in_memory() -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            path: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            durability: canban_context::FsDurability::NoSync,
+            failpoints: None,
+            ops: Vec::new(),
+        }
+    }
+
+    /// Parses a persisted `OutboxFile` JSON payload into an in-memory outbox, normalizing any
+    /// persisted `InFlight` operations back to `Queued` with `retry_same_params` preserved.
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
+        let mut file: OutboxFile = serde_json::from_slice(bytes)?;
+        normalize_recovered_ops(&mut file.ops);
+        let mut outbox = Self::new_in_memory();
+        outbox.ops = file.ops;
+        Ok(outbox)
+    }
+
+    /// Serializes the outbox in the portable `OutboxFile` JSON format for external persistence
+    /// (such as browser `localStorage`).
+    pub fn to_json_bytes(&self) -> Result<Vec<u8>> {
+        let file = OutboxFile {
+            ops: self.ops.clone(),
+        };
+        Ok(serde_json::to_vec(&file)?)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn load(path: PathBuf) -> Self {
         Self::load_with_durability(path, canban_context::FsDurability::Full)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn load_with_durability(path: PathBuf, durability: canban_context::FsDurability) -> Self {
         Self::load_with_durability_and_failpoints(path, durability, None)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn load_with_durability_and_failpoints(
         path: PathBuf,
         durability: canban_context::FsDurability,
@@ -197,17 +261,9 @@ impl Outbox {
             },
             Err(_) => Vec::new(),
         };
-        // Recover from a crash mid-attempt: keep `sent_params` intact so retries remain idempotent.
-        for op in &mut ops {
-            if matches!(op.state, MutationState::InFlight) {
-                op.state = MutationState::Queued;
-                if op.attempts > 0 && !op.sent_params.is_null() {
-                    op.retry_same_params = true;
-                }
-            }
-        }
+        normalize_recovered_ops(&mut ops);
         Self {
-            path,
+            path: Some(path),
             durability,
             failpoints,
             ops,
@@ -226,49 +282,75 @@ impl Outbox {
     }
 
     /// Returns the quarantine path used when a corrupt or torn outbox file is detected on load.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn quarantine_path(path: &Path) -> PathBuf {
         let mut raw = path.as_os_str().to_os_string();
         raw.push(".corrupt");
         PathBuf::from(raw)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn path(&self) -> &Path {
-        &self.path
+        self.path.as_deref().unwrap_or_else(|| Path::new(""))
     }
 
     pub fn save(&self) -> Result<()> {
-        if self.ops.is_empty() {
-            if self.path.exists() {
-                std::fs::remove_file(&self.path)?;
-                if self.durability == canban_context::FsDurability::Full
-                    && let Some(parent) = self.path.parent()
-                    && let Ok(dir) = std::fs::File::open(parent)
-                {
-                    let _ = dir.sync_all();
-                }
-            }
-            return Ok(());
-        }
-        let file = OutboxFile {
-            ops: self.ops.clone(),
-        };
-        let bytes = serde_json::to_vec_pretty(&file)?;
-        if let Err(msg) =
-            Failpoints::check_opt(self.failpoints.as_ref(), FP_OUTBOX_MID_WRITE_TRUNCATE)
+        #[cfg(target_arch = "wasm32")]
         {
-            if let Some(parent) = self.path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            // Write a strict non-empty truncated prefix directly to the outbox path
-            // to simulate a torn partial write on crash, then return an io::Error.
-            let prefix_len = (bytes.len() / 2).max(1).min(bytes.len().saturating_sub(1));
-            std::fs::write(&self.path, &bytes[..prefix_len])?;
-            return Err(std::io::Error::other(format!(
-                "failpoint[{FP_OUTBOX_MID_WRITE_TRUNCATE}]: {msg}"
-            ))
-            .into());
+            let _ = &self.failpoints;
+            Ok(())
         }
-        canban_context::atomic_with_durability(&self.path, &bytes, self.durability)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(path) = self.path.as_deref() else {
+                return Ok(());
+            };
+            if self.ops.is_empty() {
+                if path.exists() {
+                    std::fs::remove_file(path)?;
+                    if self.durability == canban_context::FsDurability::Full
+                        && let Some(parent) = path.parent()
+                        && let Ok(dir) = std::fs::File::open(parent)
+                    {
+                        let _ = dir.sync_all();
+                    }
+                }
+                return Ok(());
+            }
+            let file = OutboxFile {
+                ops: self.ops.clone(),
+            };
+            let bytes = serde_json::to_vec_pretty(&file)?;
+            if let Err(msg) =
+                Failpoints::check_opt(self.failpoints.as_ref(), FP_OUTBOX_MID_WRITE_TRUNCATE)
+            {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                // Write a strict non-empty truncated prefix directly to the outbox path
+                // to simulate a torn partial write on crash, then return an io::Error.
+                let prefix_len = (bytes.len() / 2).max(1).min(bytes.len().saturating_sub(1));
+                std::fs::write(path, &bytes[..prefix_len])?;
+                return Err(std::io::Error::other(format!(
+                    "failpoint[{FP_OUTBOX_MID_WRITE_TRUNCATE}]: {msg}"
+                ))
+                .into());
+            }
+            canban_context::atomic_with_durability(path, &bytes, self.durability)
+        }
+    }
+
+    /// Clears all queued operations and persists the empty state.
+    pub fn clear(&mut self) -> Result<()> {
+        if self.ops.is_empty() {
+            return self.save();
+        }
+        let prev_ops = std::mem::take(&mut self.ops);
+        if let Err(err) = self.save() {
+            self.ops = prev_ops;
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -387,14 +469,44 @@ impl Outbox {
                 return Ok((updated, true));
             }
         }
+        if mutation.kind == MutationKind::NotificationsRead {
+            let block_key = mutation.block_key();
+            if let Some(last_pos) = self.ops.iter().rposition(|m| m.block_key() == block_key)
+                && self.ops[last_pos].kind == MutationKind::NotificationsRead
+                && matches!(self.ops[last_pos].state, MutationState::Queued)
+                && !self.ops[last_pos].retry_same_params
+            {
+                let old_seq = self.ops[last_pos]
+                    .params
+                    .get("sequence")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let new_seq = mutation
+                    .params
+                    .get("sequence")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if let Some(obj) = self.ops[last_pos].params.as_object_mut() {
+                    obj.insert("sequence".into(), Value::from(old_seq.max(new_seq)));
+                }
+                self.ops[last_pos].created_at =
+                    self.ops[last_pos].created_at.max(mutation.created_at);
+                let updated = self.ops[last_pos].clone();
+                save_or_rollback(self)?;
+                return Ok((updated, true));
+            }
+        }
         if mutation.kind == MutationKind::ChatCancel {
             let block_key = mutation.block_key();
-            // If queued `chat.send` ops for the same thread are waiting ahead of this cancel,
-            // suppress spawning a fresh turn on replay so reconnect does not start and immediately
-            // kill a brand-new ACP turn.
+            // If queued `chat.send` / `chat.steer` ops for the same thread are waiting ahead of
+            // this cancel, suppress spawning a fresh turn on replay so reconnect does not start
+            // and immediately kill a brand-new ACP turn.
             for pending in self.ops.iter_mut() {
                 if pending.block_key() == block_key
-                    && pending.kind == MutationKind::ChatSend
+                    && matches!(
+                        pending.kind,
+                        MutationKind::ChatSend | MutationKind::ChatSteer
+                    )
                     && matches!(pending.state, MutationState::Queued)
                     && !pending.retry_same_params
                     && pending

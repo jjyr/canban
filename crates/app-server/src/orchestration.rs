@@ -1194,7 +1194,6 @@ impl AppServer {
                 apply_res.touched_run_id,
                 apply_res.board_head_seq,
             );
-            self.emit("chat", None);
         }
         Ok(count)
     }
@@ -1511,15 +1510,24 @@ impl AppServer {
                 thread_id,
                 run_id,
                 action,
+                client_request_key,
                 op_key,
                 fingerprint,
                 session,
                 child_session_id,
                 _guard,
             } => {
+                let mut canban_meta = serde_json::Map::new();
+                canban_meta.insert("thread_id".to_owned(), json!(thread_id));
+                if let Some(ref req_key) = client_request_key {
+                    canban_meta.insert("client_request_key".to_owned(), json!(req_key));
+                }
+                let control_meta = Some(json!({ "canban": Value::Object(canban_meta) }));
                 let action_clone = action.clone();
                 let provider_result = self.block_on_acp(async move {
-                    session.control_child(&child_session_id, action_clone).await
+                    session
+                        .control_child_with_meta(&child_session_id, action_clone, control_meta)
+                        .await
                 })?;
                 self.finish_agent_run_control(
                     &thread_id,
@@ -1550,14 +1558,21 @@ impl AppServer {
                 thread_id,
                 run_id,
                 action,
+                client_request_key,
                 op_key,
                 fingerprint,
                 session,
                 child_session_id,
                 _guard,
             } => {
+                let mut canban_meta = serde_json::Map::new();
+                canban_meta.insert("thread_id".to_owned(), json!(thread_id));
+                if let Some(ref req_key) = client_request_key {
+                    canban_meta.insert("client_request_key".to_owned(), json!(req_key));
+                }
+                let control_meta = Some(json!({ "canban": Value::Object(canban_meta) }));
                 let provider_result = session
-                    .control_child(&child_session_id, action.clone())
+                    .control_child_with_meta(&child_session_id, action.clone(), control_meta)
                     .await?;
                 self.finish_agent_run_control(
                     &thread_id,
@@ -1759,6 +1774,7 @@ impl AppServer {
             thread_id,
             run_id,
             action,
+            client_request_key,
             op_key,
             fingerprint,
             session,
@@ -1920,7 +1936,6 @@ impl AppServer {
         }
         if let Some((swarm_id, rid)) = delta_info {
             self.emit_orchestration_delta(thread_id, swarm_id, Some(rid), None);
-            self.emit("chat", None);
         }
 
         Ok(response)
@@ -1996,6 +2011,7 @@ enum ControlPrep {
         thread_id: String,
         run_id: String,
         action: AgentRunControlAction,
+        client_request_key: Option<String>,
         op_key: Option<String>,
         fingerprint: String,
         session: Arc<dyn canban_acp::StructuredSession>,

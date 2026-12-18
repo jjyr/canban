@@ -1,8 +1,8 @@
 //! Optimistic snapshot projection, synthetic offline receipts, and offline resolve previews.
-use crate::outbox::{Mutation, MutationKind, MutationState};
+use crate::outbox::{Mutation, MutationKind, MutationState, Outbox};
 use anyhow::{Context, Result};
 use canban_types::{
-    Card, CardContent, CardResolution, ChatContentPart, ChatMessage, ChatMessageStatus,
+    Card, CardContent, CardRead, CardResolution, ChatContentPart, ChatMessage, ChatMessageStatus,
     ChatReadCursor, ChatSenderKind, ChatThread, ChatThreadSummary, Event, GLOBAL_PROJECT_ID,
     MAIN_BOT_ID, OrchestratorConfig, Snapshot, SyncMark, ThreadOwner, agent_activity_warning,
 };
@@ -362,6 +362,43 @@ fn apply_one(snapshot: &mut Snapshot, host_id: &str, op: &Mutation) {
                 card.human_gate = None;
             }
         }
+        MutationKind::ArchiveCard => {
+            if let Some(card) = snapshot.cards.iter_mut().find(|c| c.id == op.card_id) {
+                card.archived_at = Some(op.created_at);
+                card.attention = None;
+                card.human_gate = None;
+            }
+        }
+        MutationKind::RestoreCard => {
+            if let Some(card) = snapshot.cards.iter_mut().find(|c| c.id == op.card_id) {
+                card.archived_at = None;
+                card.removed_at = None;
+                card.archive = None;
+            }
+        }
+        MutationKind::ReopenCard => {
+            if let Some(card) = snapshot.cards.iter_mut().find(|c| c.id == op.card_id) {
+                card.resolution = None;
+            }
+        }
+        MutationKind::NotificationsRead => {
+            if let Some(seq) = op.params.get("sequence").and_then(Value::as_u64) {
+                if let Some(existing) = snapshot
+                    .card_reads
+                    .iter_mut()
+                    .find(|r| r.card_id == op.card_id)
+                {
+                    existing.sequence = existing.sequence.max(seq);
+                } else if let Some(card) = snapshot.cards.iter().find(|c| c.id == op.card_id) {
+                    snapshot.card_reads.push(CardRead {
+                        id: card.id.clone(),
+                        project_id: card.project_id.clone(),
+                        card_id: card.id.clone(),
+                        sequence: seq,
+                    });
+                }
+            }
+        }
         MutationKind::ChatSend | MutationKind::ChatSteer => {
             let thread_id = extract_thread_id(op);
             if let Some(thread) = snapshot.chat_threads.iter_mut().find(|t| t.id == thread_id) {
@@ -371,7 +408,7 @@ fn apply_one(snapshot: &mut Snapshot, host_id: &str, op: &Mutation) {
                 }
             }
         }
-        MutationKind::ChatCancel => {
+        MutationKind::ChatCancel | MutationKind::ChatNewContext => {
             let thread_id = extract_thread_id(op);
             if let Some(thread) = snapshot.chat_threads.iter_mut().find(|t| t.id == thread_id)
                 && thread.active_acp_state.is_some_and(|s| s.is_active())
@@ -493,9 +530,11 @@ pub fn compute_pending_sync(ops: &[Mutation]) -> BTreeMap<String, SyncMark> {
         if matches!(
             op.kind,
             MutationKind::SyncGlobalEnv
+                | MutationKind::NotificationsRead
                 | MutationKind::ChatSend
                 | MutationKind::ChatSteer
                 | MutationKind::ChatCancel
+                | MutationKind::ChatNewContext
                 | MutationKind::ChatMarkRead
                 | MutationKind::ChatThreadCreate
                 | MutationKind::ChatThreadUpdate
@@ -582,6 +621,49 @@ pub fn synthetic_receipt(
         return Ok(json!({
             "thread_id": thread_id,
             "cancelled": true,
+            "request_key": op.id,
+            "mutation_id": op.id,
+            "host_id": host_id,
+            "status": "queued",
+            "created_at": op.created_at,
+            "accepted": true,
+            "offline_queued": true,
+        }));
+    }
+    if op.kind == MutationKind::ChatNewContext {
+        let thread_id = extract_thread_id(op);
+        return Ok(json!({
+            "thread_id": thread_id,
+            "generation": 0,
+            "request_key": op.id,
+            "mutation_id": op.id,
+            "host_id": host_id,
+            "status": "queued",
+            "created_at": op.created_at,
+            "accepted": true,
+            "offline_queued": true,
+        }));
+    }
+    if op.kind == MutationKind::NotificationsRead {
+        let project_id = card_opt
+            .map(|c| c.project_id.clone())
+            .or_else(|| {
+                snap.card_reads
+                    .iter()
+                    .find(|r| r.card_id == op.card_id)
+                    .map(|r| r.project_id.clone())
+            })
+            .unwrap_or_default();
+        let seq = op
+            .params
+            .get("sequence")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        return Ok(json!({
+            "id": op.card_id,
+            "project_id": project_id,
+            "card_id": op.card_id,
+            "sequence": seq,
             "request_key": op.id,
             "mutation_id": op.id,
             "host_id": host_id,
@@ -766,6 +848,42 @@ pub fn pending_chat_messages(ops: &[Mutation], thread_id: &str) -> Vec<ChatMessa
         .collect()
 }
 
+/// Append synthetic pending `ChatMessage` entries from `outbox` into a `chat.messages.list`
+/// JSON response (mutating `response["messages"]` in place), skipping entries that have
+/// already been confirmed on the server or are already present.
+pub fn augment_chat_messages_with_pending(outbox: &Outbox, thread_id: &str, response: &mut Value) {
+    if thread_id.is_empty() {
+        return;
+    }
+    let pending = pending_chat_messages(&outbox.ops, thread_id);
+    if pending.is_empty() {
+        return;
+    }
+    if let Some(arr) = response.get_mut("messages").and_then(Value::as_array_mut) {
+        for msg in pending {
+            let already_confirmed = msg.client_request_key.as_deref().is_some_and(|key| {
+                arr.iter().any(|existing| {
+                    let is_opt = existing
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| id.starts_with("optimistic:"));
+                    !is_opt
+                        && existing.get("client_request_key").and_then(Value::as_str) == Some(key)
+                })
+            });
+            let already_present = arr.iter().any(|existing| {
+                existing.get("id").and_then(Value::as_str) == Some(msg.id.as_str())
+            });
+            if !already_confirmed
+                && !already_present
+                && let Ok(v) = serde_json::to_value(msg)
+            {
+                arr.push(v);
+            }
+        }
+    }
+}
+
 /// Construct synthetic pending `Event` structs for offline `timeline.list` responses.
 pub fn pending_comment_events(ops: &[Mutation], card_id: &str, snapshot: &Snapshot) -> Vec<Event> {
     let project_id = snapshot
@@ -800,6 +918,46 @@ pub fn pending_comment_events(ops: &[Mutation], card_id: &str, snapshot: &Snapsh
             }
         })
         .collect()
+}
+
+/// Append synthetic pending `comment.created` events from `outbox` into a `timeline.list`
+/// JSON response (mutating `response["events"]` in place).
+pub fn augment_timeline_with_pending(
+    outbox: &Outbox,
+    snapshot: &Snapshot,
+    card_id: &str,
+    response: &mut Value,
+) {
+    if card_id.is_empty() {
+        return;
+    }
+    let pending = pending_comment_events(&outbox.ops, card_id, snapshot);
+    if pending.is_empty() {
+        return;
+    }
+    if let Some(arr) = response.get_mut("events").and_then(Value::as_array_mut) {
+        for ev in pending {
+            let already_present = arr
+                .iter()
+                .any(|existing| existing.get("id").and_then(Value::as_str) == Some(ev.id.as_str()));
+            if already_present {
+                continue;
+            }
+            let msg = ev.message.clone();
+            if let Ok(mut v) = serde_json::to_value(ev) {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.entry("body".to_owned()).or_insert_with(|| json!(msg));
+                    let data = obj
+                        .entry("data")
+                        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                    if let Some(data_obj) = data.as_object_mut() {
+                        data_obj.insert("pending".into(), json!(true));
+                    }
+                }
+                arr.push(v);
+            }
+        }
+    }
 }
 
 /// Build an offline `card.resolve.preview` response from the cached + projected snapshot.

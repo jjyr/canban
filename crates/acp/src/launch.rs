@@ -481,14 +481,25 @@ impl StructuredSession for SpawnedAcpSession {
         child_session_id: &str,
         action: AgentRunControlAction,
     ) -> BoxFuture<'_, Result<Value>> {
+        self.control_child_with_meta(child_session_id, action, None)
+    }
+
+    fn control_child_with_meta(
+        &self,
+        child_session_id: &str,
+        action: AgentRunControlAction,
+        meta: Option<serde_json::Value>,
+    ) -> BoxFuture<'_, Result<Value>> {
         let child_session_id = child_session_id.to_owned();
         Box::pin(async move {
             match &self.client {
                 SpawnedClient::Acp(c) => {
-                    StructuredSession::control_child(c, &child_session_id, action).await
+                    StructuredSession::control_child_with_meta(c, &child_session_id, action, meta)
+                        .await
                 }
                 SpawnedClient::CodexAppServer(c) => {
-                    StructuredSession::control_child(c, &child_session_id, action).await
+                    StructuredSession::control_child_with_meta(c, &child_session_id, action, meta)
+                        .await
                 }
             }
         })

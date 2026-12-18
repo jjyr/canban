@@ -223,13 +223,42 @@ impl SingleHostSession {
         min_api_version: Option<u32>,
         clock: &dyn Clock,
     ) -> Result<Self> {
+        Self::connect_checked_async_with_clock_and_etag(
+            connector,
+            host_id,
+            transport,
+            device_name,
+            pairing_code,
+            after,
+            None,
+            min_api_version,
+            clock,
+        )
+        .await
+    }
+
+    /// Clock-injected handshake variant that also forwards `if_none_match` (`state_hash`) on
+    /// `app.state` so unchanged snapshots return a compact `unchanged: true` envelope.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_checked_async_with_clock_and_etag(
+        connector: &dyn HostConnector,
+        host_id: &str,
+        transport: &HostTransport,
+        device_name: &str,
+        pairing_code: Option<&str>,
+        after: Value,
+        if_none_match: Option<&str>,
+        min_api_version: Option<u32>,
+        clock: &dyn Clock,
+    ) -> Result<Self> {
         let started_ms = clock.now_ms();
         let connected = connector
             .connect(host_id, transport, device_name, pairing_code)
             .await?;
-        Self::handshake_checked_async_with_clock(
+        Self::handshake_checked_async_with_clock_and_etag(
             connected,
             after,
+            if_none_match,
             started_ms,
             min_api_version,
             clock,
@@ -255,7 +284,7 @@ impl SingleHostSession {
         min_api_version: Option<u32>,
     ) -> Result<Self> {
         let (transport, lease, ping, state) =
-            Self::handshake_exchange_async(connected, after, min_api_version).await?;
+            Self::handshake_exchange_async(connected, after, None, min_api_version).await?;
         let rtt_ms = started.elapsed().as_millis() as u64;
         let remote_pk = transport.remote_pubkey().map(str::to_owned);
         let handshake = extract_handshake_info(ping, state, remote_pk, rtt_ms);
@@ -274,8 +303,29 @@ impl SingleHostSession {
         min_api_version: Option<u32>,
         clock: &dyn Clock,
     ) -> Result<Self> {
+        Self::handshake_checked_async_with_clock_and_etag(
+            connected,
+            after,
+            None,
+            started_ms,
+            min_api_version,
+            clock,
+        )
+        .await
+    }
+
+    /// Clock-injected variant of [`Self::handshake_checked_async`] with optional `if_none_match`.
+    pub async fn handshake_checked_async_with_clock_and_etag(
+        connected: ConnectedTransport,
+        after: Value,
+        if_none_match: Option<&str>,
+        started_ms: u64,
+        min_api_version: Option<u32>,
+        clock: &dyn Clock,
+    ) -> Result<Self> {
         let (transport, lease, ping, state) =
-            Self::handshake_exchange_async(connected, after, min_api_version).await?;
+            Self::handshake_exchange_async(connected, after, if_none_match, min_api_version)
+                .await?;
         let rtt_ms = clock.now_ms().saturating_sub(started_ms);
         let remote_pk = transport.remote_pubkey().map(str::to_owned);
         let handshake = extract_handshake_info(ping, state, remote_pk, rtt_ms);
@@ -289,6 +339,7 @@ impl SingleHostSession {
     async fn handshake_exchange_async(
         connected: ConnectedTransport,
         after: Value,
+        if_none_match: Option<&str>,
         min_api_version: Option<u32>,
     ) -> Result<(Arc<ClientTransport>, ConnectionLease, Value, Value)> {
         let transport = connected.transport;
@@ -322,10 +373,11 @@ impl SingleHostSession {
                 .into());
             }
         }
-        let state = match transport
-            .call_async("app.state", &json!({ "after": after }))
-            .await
-        {
+        let mut state_params = json!({ "after": after });
+        if let Some(tag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
+            state_params["if_none_match"] = json!(tag);
+        }
+        let state = match transport.call_async("app.state", &state_params).await {
             Ok(s) => s,
             Err(e) => {
                 transport.close();

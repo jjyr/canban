@@ -4,7 +4,7 @@ use crate::{
     outbox::{Mutation, MutationKind, MutationState, Outbox},
 };
 use anyhow::Result;
-use canban_types::{Card, ChatThread, ChatThreadSummary, Snapshot};
+use canban_types::{Card, CardRead, ChatThread, ChatThreadSummary, Snapshot};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -65,6 +65,9 @@ fn with_full_card_view(kind: MutationKind, mut p: Value) -> Value {
             | MutationKind::UpdateCard
             | MutationKind::MoveCard
             | MutationKind::ResolveCard
+            | MutationKind::ArchiveCard
+            | MutationKind::RestoreCard
+            | MutationKind::ReopenCard
     ) && let Some(obj) = p.as_object_mut()
     {
         // Presentation fields (`view`/`fields`) are stripped before server `request_key`
@@ -106,6 +109,7 @@ fn prepare_params(op: &Mutation, snapshot: &Snapshot) -> PrepareResult {
             PrepareResult::Send(p)
         }
         MutationKind::ChatCancel
+        | MutationKind::ChatNewContext
         | MutationKind::ChatThreadCreate
         | MutationKind::ChatThreadUpdate
         | MutationKind::ChatThreadDelete => {
@@ -266,6 +270,56 @@ fn prepare_params(op: &Mutation, snapshot: &Snapshot) -> PrepareResult {
             }
             PrepareResult::Send(p)
         }
+        MutationKind::ArchiveCard => {
+            let Some(server) = snapshot.cards.iter().find(|c| c.id == op.card_id) else {
+                return PrepareResult::Failed("Card no longer exists on host".into());
+            };
+            if !server.active() {
+                return PrepareResult::AlreadySatisfied;
+            }
+            let mut p = strip_host_and_force(op.params.clone());
+            p["revision"] = json!(server.revision);
+            PrepareResult::Send(p)
+        }
+        MutationKind::RestoreCard => {
+            let Some(server) = snapshot.cards.iter().find(|c| c.id == op.card_id) else {
+                return PrepareResult::Failed("Card no longer exists on host".into());
+            };
+            if server.active() {
+                return PrepareResult::AlreadySatisfied;
+            }
+            let mut p = strip_host_and_force(op.params.clone());
+            p["revision"] = json!(server.revision);
+            PrepareResult::Send(p)
+        }
+        MutationKind::ReopenCard => {
+            let Some(server) = snapshot.cards.iter().find(|c| c.id == op.card_id) else {
+                return PrepareResult::Failed("Card no longer exists on host".into());
+            };
+            if !server.active() {
+                return PrepareResult::Failed("Card is archived or removed".into());
+            }
+            if !server.resolved() {
+                return PrepareResult::AlreadySatisfied;
+            }
+            let mut p = strip_host_and_force(op.params.clone());
+            if let Some(obj) = p.as_object_mut() {
+                // `card.reopen` checks revision only when supplied; omitting avoids stale-rev rejection.
+                obj.remove("revision");
+            }
+            PrepareResult::Send(p)
+        }
+        MutationKind::NotificationsRead => {
+            if let Some(req_seq) = op.params.get("sequence").and_then(Value::as_u64)
+                && snapshot
+                    .card_reads
+                    .iter()
+                    .any(|r| r.card_id == op.card_id && r.sequence >= req_seq)
+            {
+                return PrepareResult::AlreadySatisfied;
+            }
+            PrepareResult::Send(strip_host_and_force(op.params.clone()))
+        }
     }
 }
 
@@ -322,11 +376,16 @@ fn card_already_matches_after_key_conflict(op: &Mutation, snapshot: &Snapshot) -
             .and_then(Value::as_str)
             .is_some_and(|s| card.stage == s),
         MutationKind::ResolveCard => card.resolved(),
-        MutationKind::AddComment
+        MutationKind::ArchiveCard => !card.active(),
+        MutationKind::RestoreCard => card.active(),
+        MutationKind::ReopenCard => !card.resolved(),
+        MutationKind::NotificationsRead
+        | MutationKind::AddComment
         | MutationKind::SyncGlobalEnv
         | MutationKind::ChatSend
         | MutationKind::ChatSteer
         | MutationKind::ChatCancel
+        | MutationKind::ChatNewContext
         | MutationKind::ChatMarkRead
         | MutationKind::ChatThreadCreate
         | MutationKind::ChatThreadUpdate
@@ -414,7 +473,7 @@ fn apply_chat_reply_to_snapshot(snapshot: &mut Snapshot, op: &Mutation, reply: &
                 }
             }
         }
-        MutationKind::ChatCancel => {
+        MutationKind::ChatCancel | MutationKind::ChatNewContext => {
             if !tid.is_empty()
                 && let Some(existing) = snapshot.chat_threads.iter_mut().find(|t| t.id == tid)
                 && existing.active_acp_state.is_some_and(|s| s.is_active())
@@ -651,11 +710,24 @@ pub fn finish_step(
                     pa.status = canban_types::PendingActionStatus::Resolved;
                     pa.resolution_request_key = Some(req_key);
                 }
+            } else if outbox.ops[pos].kind == MutationKind::NotificationsRead {
+                if let Ok(read) = serde_json::from_value::<CardRead>(reply.clone()) {
+                    if let Some(existing) = snapshot
+                        .card_reads
+                        .iter_mut()
+                        .find(|r| r.card_id == read.card_id)
+                    {
+                        existing.sequence = existing.sequence.max(read.sequence);
+                    } else {
+                        snapshot.card_reads.push(read);
+                    }
+                }
             } else if matches!(
                 outbox.ops[pos].kind,
                 MutationKind::ChatSend
                     | MutationKind::ChatSteer
                     | MutationKind::ChatCancel
+                    | MutationKind::ChatNewContext
                     | MutationKind::ChatMarkRead
                     | MutationKind::ChatThreadCreate
                     | MutationKind::ChatThreadUpdate
@@ -749,8 +821,18 @@ pub fn finish_step(
             }
             if matches!(
                 outbox.ops[pos].kind,
-                MutationKind::ChatMarkRead | MutationKind::ChatCancel
+                MutationKind::ChatMarkRead
+                    | MutationKind::ChatCancel
+                    | MutationKind::ChatNewContext
             ) && msg.contains("Chat thread not found")
+            {
+                outbox.ops.remove(pos);
+                let _ = outbox.save();
+                report.applied += 1;
+                return FinishOutcome::Continue;
+            }
+            if outbox.ops[pos].kind == MutationKind::NotificationsRead
+                && msg.to_ascii_lowercase().contains("not found")
             {
                 outbox.ops.remove(pos);
                 let _ = outbox.save();

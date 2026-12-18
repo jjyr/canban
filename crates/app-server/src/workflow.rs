@@ -841,7 +841,19 @@ impl AppServer {
                                 .filter(|s| !s.is_empty())
                                 .map(str::to_owned)
                         };
-                        let req_key = format!("wf:{}:agent:{}:{}", run.id, step_key, run.visit);
+                        let retry_attempt = run
+                            .inputs
+                            .get("bot_retry_attempt")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let req_key = if retry_attempt > 0 {
+                            format!(
+                                "wf:{}:agent:{}:{}:retry:{retry_attempt}",
+                                run.id, step_key, run.visit
+                            )
+                        } else {
+                            format!("wf:{}:agent:{}:{}", run.id, step_key, run.visit)
+                        };
                         let msg = ChatMessage {
                             id: format!("msg-{}", self.id_gen.next_id()),
                             thread_id: card_thread_id.clone(),
@@ -911,6 +923,19 @@ impl AppServer {
                         let resource_ref =
                             Some(ResourceRef::new("workflow_run", run.id.clone(), scope_id));
                         let title = format!("Workflow step: {step_key}");
+                        let retry_attempt = run
+                            .inputs
+                            .get("bot_retry_attempt")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let bot_req_key = if retry_attempt > 0 {
+                            format!(
+                                "wf:{}:agent:{}:{}:retry:{retry_attempt}",
+                                run.id, step_key, run.visit
+                            )
+                        } else {
+                            format!("wf:{}:agent:{}:{}", run.id, step_key, run.visit)
+                        };
                         let saved = post_bot_message_db(
                             db,
                             self.id_gen.as_ref(),
@@ -921,7 +946,7 @@ impl AppServer {
                             &prompt_text,
                             None,
                             resource_ref,
-                            Some(format!("wf:{}:agent:{}:{}", run.id, step_key, run.visit)),
+                            Some(bot_req_key),
                             now_ms,
                         )?;
                         if let Some(rt_id) = role_free_runtime_id {
@@ -1043,6 +1068,7 @@ impl AppServer {
                     card_id: item.card_id.clone(),
                     merge_batch_id: None,
                     trigger_message_id: Some(item.saved_msg.id.clone()),
+                    client_request_key: item.saved_msg.client_request_key.clone(),
                 })
             };
             if let Err(err) = spawn_res {
@@ -1613,6 +1639,12 @@ impl AppServer {
                 {
                     if let Some(obj) = run.inputs.as_object_mut() {
                         obj.remove("bot_dispatch");
+                        let next_retry = obj
+                            .get("bot_retry_attempt")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0)
+                            .saturating_add(1);
+                        obj.insert("bot_retry_attempt".into(), json!(next_retry));
                     }
                     run.state = "waiting_agent".into();
                     run.error = None;

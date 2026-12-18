@@ -531,6 +531,19 @@ impl Store {
         topic: &'static str,
         f: impl FnOnce(Db<'_>) -> Result<T>,
     ) -> Result<T> {
+        self.write_inner(Some(topic), f)
+    }
+    /// Commits a SQLite write transaction without invoking `on_commit` broadcast hooks.
+    /// Used for high-frequency incremental chat streaming chunks delivered exclusively via
+    /// `PushEvent::ChatDelta` so token updates never trigger `StateChanged` / `app.state` storms.
+    pub fn write_silent<T>(&mut self, f: impl FnOnce(Db<'_>) -> Result<T>) -> Result<T> {
+        self.write_inner(None, f)
+    }
+    fn write_inner<T>(
+        &mut self,
+        topic: Option<&'static str>,
+        f: impl FnOnce(Db<'_>) -> Result<T>,
+    ) -> Result<T> {
         let injected_fault = self
             .fault_injector
             .as_deref()
@@ -591,6 +604,7 @@ impl Store {
         };
         let after = self.conn.total_changes();
         if after != before
+            && let Some(topic) = topic
             && let Some(hook) = &self.on_commit
         {
             hook(after, topic);

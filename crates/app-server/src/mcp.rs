@@ -1177,7 +1177,6 @@ impl AppMcpExecutor<'_> {
                     .lock()
                     .unwrap()
                     .write_topic("chat", |db| db.upsert_bot_memory(bot_id, content, now_ms))?;
-                self.server.emit("chat", None);
                 Ok(McpToolCallResult::json(serde_json::to_value(updated)?))
             }
             "canban_post_message" => {
@@ -1225,7 +1224,6 @@ impl AppMcpExecutor<'_> {
                     .unwrap()
                     .write_topic("chat", |db| db.append_chat_message(&msg))?;
                 self.server.emit_chat_delta(&thread_id, &saved);
-                self.server.emit("chat", None);
                 Ok(McpToolCallResult::json(serde_json::to_value(saved)?))
             }
             "canban_ask_user" => {
@@ -1332,7 +1330,6 @@ impl AppMcpExecutor<'_> {
                             Ok((inserted, act))
                         })?;
                 self.server.emit_chat_delta(&thread_id, &saved_msg);
-                self.server.emit("chat", None);
                 self.server.dispatch_web_push(WebPushMessage {
                     title: "Needs your input".to_owned(),
                     body: saved_action.title.clone(),
@@ -1419,7 +1416,6 @@ impl AppMcpExecutor<'_> {
                         .lock()
                         .unwrap()
                         .write_topic("chat", |db| db.save_pending_action(&pending))?;
-                    self.server.emit("chat", None);
                     self.server.dispatch_web_push(WebPushMessage {
                         title: "Approval required".to_owned(),
                         body: pending.title.clone(),
@@ -1724,7 +1720,6 @@ impl AppMcpExecutor<'_> {
                             Ok((inserted, act))
                         })?;
                 self.server.emit_chat_delta(&thread_id, &saved_msg);
-                self.server.emit("chat", None);
                 self.server.dispatch_web_push(WebPushMessage {
                     title: "Proposal awaiting review".to_owned(),
                     body: saved_action.title.clone(),
@@ -2091,7 +2086,6 @@ impl McpToolExecutor for AppMcpExecutor<'_> {
                 Ok(())
             })?;
         let push_title = format!("Approve tool '{}'", tool.name);
-        self.server.emit("chat", None);
         self.server.dispatch_web_push(WebPushMessage {
             title: "Approval required".to_owned(),
             body: push_title,
@@ -2426,7 +2420,6 @@ impl AppServer {
             self.emit_chat_delta(&caller_thread_id, &caller_msg);
         }
         self.emit_chat_delta(&thread_id, &saved_msg);
-        self.emit("chat", None);
 
         // Automatically wake the target Bot's ACP turn while preserving `propagated_trust` taint.
         let mut assistant_message_id: Option<String> = None;
@@ -2448,6 +2441,7 @@ impl AppServer {
                 card_id: None,
                 merge_batch_id: None,
                 trigger_message_id: Some(saved_msg.id.clone()),
+                client_request_key: saved_msg.client_request_key.clone(),
             };
             match server_arc.spawn_acp_turn_with_delegation(
                 turn_req,
@@ -2593,7 +2587,6 @@ impl AppServer {
             .ok()??;
 
         self.emit_chat_delta(thread_id, &updated_msg);
-        self.emit("chat", None);
         Some((thread_id.to_owned(), msg_id.to_owned()))
     }
 
@@ -2728,9 +2721,14 @@ impl AppServer {
         &self,
         thread_id: &str,
         msg_id: &str,
+        acp_session_id: &str,
+        cancel: &crate::acp_runtime::TurnCancelToken,
         before: &[ProjectGitTurnSnapshot],
     ) {
-        if before.is_empty() {
+        if before.is_empty()
+            || cancel.is_cancelled()
+            || !self.can_attach_post_turn_git_changes(thread_id, msg_id, acp_session_id)
+        {
             return;
         }
         let ops = self.ops();
@@ -2839,9 +2837,17 @@ impl AppServer {
                     deletions,
                     open_pr.as_ref(),
                 );
+                if cancel.is_cancelled()
+                    || !self.can_attach_post_turn_git_changes(thread_id, msg_id, acp_session_id)
+                {
+                    return;
+                }
                 self.attach_rich_embed_to_message(thread_id, msg_id, embed);
             }
-            if refreshed_workspace {
+            if refreshed_workspace
+                && !cancel.is_cancelled()
+                && !self.sim_abrupt_crash.load(Ordering::SeqCst)
+            {
                 self.emit("workspaces", Some(project.id.clone()));
             }
         }

@@ -1,17 +1,22 @@
 //! Bounded per-host LRU read cache stored on disk under `<host-cache>/reads/`.
-use anyhow::Result;
-use canban_types::{ChatDeltaPatch, ChatMessage, ChatMessageStatus, ChatThread};
+use anyhow::{Result, ensure};
+use canban_types::{ChatContentPart, ChatDeltaPatch, ChatMessage, ChatMessageStatus, ChatThread};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
-};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::{Path, PathBuf};
 
 pub const DEFAULT_READ_CACHE_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_CACHED_CHAT_MESSAGES_PER_THREAD: usize = 200;
+const READ_CACHE_SNAPSHOT_VERSION: u32 = 1;
 const MAX_IN_MEMORY_ENTRIES: usize = 64;
 const STREAMING_DELTA_FLUSH_INTERVAL_MS: u64 = 500;
+
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReadCacheEntry {
@@ -37,11 +42,25 @@ struct ReadCacheIndex {
     entries: BTreeMap<String, ReadCacheEntry>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ReadCacheSnapshot {
+    version: u32,
+    #[serde(default)]
+    next_seq: u64,
+    #[serde(default)]
+    entries_meta: BTreeMap<String, ReadCacheEntry>,
+    #[serde(default)]
+    payloads: BTreeMap<String, Value>,
+}
+
 #[derive(Debug)]
 pub struct ReadCache {
+    #[cfg(not(target_arch = "wasm32"))]
     dir: PathBuf,
     budget_bytes: u64,
+    #[cfg(not(target_arch = "wasm32"))]
     durability: canban_context::FsDurability,
+    in_memory: bool,
     index: ReadCacheIndex,
     mem: BTreeMap<String, Value>,
     last_disk_flush_ms: BTreeMap<String, u64>,
@@ -50,7 +69,9 @@ pub struct ReadCache {
 
 impl Drop for ReadCache {
     fn drop(&mut self) {
-        let _ = self.flush_dirty();
+        if !self.in_memory {
+            let _ = self.flush_dirty();
+        }
     }
 }
 
@@ -87,7 +108,7 @@ pub fn canonical_key(method: &str, params: &Value) -> String {
         let raw_tid = canban_types::unqualified_entity_id(tid);
         let payload = json!([method, { "thread_id": raw_tid }]);
         let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-        return canban_context::digest(&bytes);
+        return digest(&bytes);
     }
     let mut clean = params.clone();
     if let Some(obj) = clean.as_object_mut() {
@@ -96,7 +117,7 @@ pub fn canonical_key(method: &str, params: &Value) -> String {
     }
     let payload = json!([method, canonicalize_value(&clean)]);
     let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-    canban_context::digest(&bytes)
+    digest(&bytes)
 }
 
 fn chat_messages_key(thread_id: &str) -> String {
@@ -123,23 +144,203 @@ fn cap_chat_messages(messages: &mut Vec<ChatMessage>) {
     }
 }
 
+fn is_optimistic_message(msg: &ChatMessage) -> bool {
+    msg.id.starts_with("optimistic:") || !crate::is_valid_chat_sequence(msg.sequence)
+}
+
+fn is_terminal_chat_status(status: ChatMessageStatus) -> bool {
+    !matches!(status, ChatMessageStatus::Streaming)
+}
+
+fn json_rough_len(val: &Value) -> usize {
+    match val {
+        Value::Null => 0,
+        Value::Bool(_) => 4,
+        Value::Number(_) => 8,
+        Value::String(s) => s.len(),
+        Value::Array(arr) => arr.iter().map(json_rough_len).sum::<usize>() + arr.len(),
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| k.len() + json_rough_len(v) + 1)
+            .sum(),
+    }
+}
+
+fn status_progress_rank(status: &str) -> usize {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "" => 0,
+        "queued" | "pending" | "open" | "waiting" | "starting" => 16,
+        "running" | "in_progress" | "active" | "streaming" | "working" => 32,
+        "done" | "completed" | "complete" | "ok" | "success" | "succeeded" | "resolved"
+        | "approved" | "denied" | "failed" | "error" | "cancelled" | "canceled" | "interrupted"
+        | "closed" | "skipped" | "timeout" => 64,
+        _ => 24,
+    }
+}
+
+fn part_progress_bytes(part: &ChatContentPart) -> usize {
+    match part {
+        ChatContentPart::Text { text } | ChatContentPart::Thinking { text } => text.len(),
+        ChatContentPart::Image {
+            name, data_base64, ..
+        } => name.len() + data_base64.len(),
+        ChatContentPart::Plan { steps } => steps
+            .iter()
+            .map(|s| s.label.len() + status_progress_rank(&s.status) + 1)
+            .sum(),
+        ChatContentPart::ToolCall {
+            name,
+            arguments,
+            status,
+            output,
+            error,
+            ..
+        } => {
+            name.len()
+                + status_progress_rank(status)
+                + json_rough_len(arguments)
+                + output.as_ref().map_or(0, |o| 16 + json_rough_len(o))
+                + error.as_ref().map_or(0, String::len)
+        }
+        ChatContentPart::Subagent {
+            task,
+            latest_activity,
+            steps,
+            summary,
+            error,
+            step_count,
+            ..
+        } => {
+            task.len()
+                + latest_activity.as_ref().map_or(0, String::len)
+                + steps.len().saturating_mul(16)
+                + summary.as_ref().map_or(0, String::len)
+                + error.as_ref().map_or(0, String::len)
+                + (*step_count as usize)
+        }
+        ChatContentPart::SwarmAnchor {
+            title,
+            status,
+            roster,
+            board_message_count,
+            latest_board_preview,
+            ..
+        } => {
+            title.len()
+                + status_progress_rank(status)
+                + roster.len().saturating_mul(16)
+                + (*board_message_count as usize).saturating_mul(8)
+                + latest_board_preview.as_ref().map_or(0, |b| b.text.len())
+        }
+        ChatContentPart::DiffSummary { summary, files, .. } => {
+            summary.len() + files.len().saturating_mul(16)
+        }
+        ChatContentPart::RichEmbed(e) => {
+            e.title.len()
+                + e.subtitle.as_ref().map_or(0, String::len)
+                + e.fields.len().saturating_mul(16)
+        }
+        ChatContentPart::ActionCard(a) => {
+            a.title.len() + a.body.len() + status_progress_rank(&a.status)
+        }
+    }
+}
+
+fn message_content_bytes(msg: &ChatMessage) -> usize {
+    msg.parts.iter().map(part_progress_bytes).sum()
+}
+
+/// Monotonically merges an incoming `ChatMessage` into an existing cached/UI `ChatMessage`:
+/// - Real persisted server messages always supersede synthetic `optimistic:*` / `u64::MAX` placeholders.
+/// - Terminal statuses (`Completed` / `Failed` / `Interrupted`) are never downgraded back to `Streaming`.
+/// - Same-status `Streaming` messages never rewind to fewer parts, shorter streamed text/content,
+///   or an older `updated_at` timestamp when an out-of-order `chat.messages.list` arrives after newer
+///   `ChatDelta` chunks.
+pub fn merge_chat_message_monotonic(existing: &ChatMessage, incoming: &ChatMessage) -> ChatMessage {
+    let existing_opt = is_optimistic_message(existing);
+    let incoming_opt = is_optimistic_message(incoming);
+    if existing_opt && !incoming_opt {
+        return incoming.clone();
+    }
+    if !existing_opt && incoming_opt {
+        return existing.clone();
+    }
+
+    let existing_terminal = is_terminal_chat_status(existing.status);
+    let incoming_terminal = is_terminal_chat_status(incoming.status);
+
+    if existing_terminal && !incoming_terminal {
+        return existing.clone();
+    }
+    if !existing_terminal && incoming_terminal {
+        return incoming.clone();
+    }
+
+    if existing_terminal && incoming_terminal {
+        if incoming.updated_at < existing.updated_at {
+            return existing.clone();
+        }
+        if incoming.updated_at == existing.updated_at {
+            let ex_bytes = message_content_bytes(existing);
+            let in_bytes = message_content_bytes(incoming);
+            if incoming.parts.len() < existing.parts.len()
+                || (incoming.parts.len() == existing.parts.len() && in_bytes < ex_bytes)
+            {
+                return existing.clone();
+            }
+        }
+        return incoming.clone();
+    }
+
+    // Both are `Streaming`: guard against stale `chat.messages.list` rewinding `ChatDelta` progress.
+    // Note `ChatDeltaPatch::AppendText`/`AppendThinking` advance `parts` in place without bumping
+    // `updated_at`, so content/parts progress takes precedence over `updated_at`.
+    let ex_bytes = message_content_bytes(existing);
+    let in_bytes = message_content_bytes(incoming);
+    let any_stream_part_shorter = existing.parts.iter().zip(incoming.parts.iter()).any(
+        |(ex_p, in_p)| match (ex_p, in_p) {
+            (ChatContentPart::Text { text: a }, ChatContentPart::Text { text: b })
+            | (ChatContentPart::Thinking { text: a }, ChatContentPart::Thinking { text: b }) => {
+                b.len() < a.len()
+            }
+            _ => false,
+        },
+    );
+
+    let keep_existing = incoming.parts.len() < existing.parts.len()
+        || in_bytes < ex_bytes
+        || any_stream_part_shorter
+        || (incoming.parts.len() == existing.parts.len()
+            && in_bytes == ex_bytes
+            && incoming.updated_at < existing.updated_at);
+
+    if keep_existing {
+        let mut merged = existing.clone();
+        merged.updated_at = existing.updated_at.max(incoming.updated_at);
+        merged
+    } else {
+        let mut merged = incoming.clone();
+        merged.updated_at = existing.updated_at.max(incoming.updated_at);
+        merged
+    }
+}
+
 fn merge_chat_message(messages: &mut Vec<ChatMessage>, incoming: ChatMessage) {
-    if !incoming.id.starts_with("optimistic:")
-        && let Some(key) = incoming.client_request_key.as_deref()
-    {
+    let incoming_is_optimistic = is_optimistic_message(&incoming);
+    if !incoming_is_optimistic && let Some(key) = incoming.client_request_key.as_deref() {
         messages.retain(|m| {
-            !(m.id.starts_with("optimistic:") && m.client_request_key.as_deref() == Some(key))
+            !(is_optimistic_message(m) && m.client_request_key.as_deref() == Some(key))
         });
-    } else if incoming.id.starts_with("optimistic:")
+    } else if incoming_is_optimistic
         && let Some(key) = incoming.client_request_key.as_deref()
-        && messages.iter().any(|m| {
-            !m.id.starts_with("optimistic:") && m.client_request_key.as_deref() == Some(key)
-        })
+        && messages
+            .iter()
+            .any(|m| !is_optimistic_message(m) && m.client_request_key.as_deref() == Some(key))
     {
         return;
     }
     if let Some(existing) = messages.iter_mut().find(|m| m.id == incoming.id) {
-        *existing = incoming;
+        *existing = merge_chat_message_monotonic(existing, &incoming);
     } else {
         messages.push(incoming);
     }
@@ -182,10 +383,110 @@ struct PersistMeta<'a> {
 }
 
 impl ReadCache {
+    /// Creates a portable bounded in-memory [`ReadCache`] without filesystem backing.
+    pub fn new_in_memory(budget_bytes: u64) -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            dir: PathBuf::new(),
+            budget_bytes,
+            #[cfg(not(target_arch = "wasm32"))]
+            durability: canban_context::FsDurability::NoSync,
+            in_memory: true,
+            index: ReadCacheIndex::default(),
+            mem: BTreeMap::new(),
+            last_disk_flush_ms: BTreeMap::new(),
+            dirty_keys: BTreeSet::new(),
+        }
+    }
+
+    /// Serializes the cache entries and payloads into a portable bounded JSON snapshot
+    /// (`{ version, next_seq, entries_meta, payloads }`) bounded by `budget_bytes`.
+    pub fn to_json_snapshot(&self) -> Result<Vec<u8>> {
+        let mut entries_meta = BTreeMap::new();
+        let mut payloads = BTreeMap::new();
+        let mut total_bytes: u64 = 0;
+
+        for (key, meta) in &self.index.entries {
+            let val_opt = self
+                .mem
+                .get(key)
+                .cloned()
+                .or_else(|| self.read_disk_entry(key));
+            let Some(val) = val_opt else {
+                continue;
+            };
+            let size = serde_json::to_vec(&val)?.len() as u64;
+            if size > self.budget_bytes {
+                continue;
+            }
+            let mut normalized = meta.clone();
+            normalized.key = key.clone();
+            normalized.bytes = size;
+            total_bytes = total_bytes.saturating_add(size);
+            entries_meta.insert(key.clone(), normalized);
+            payloads.insert(key.clone(), val);
+        }
+
+        while total_bytes > self.budget_bytes {
+            let Some(oldest_key) = entries_meta
+                .iter()
+                .min_by_key(|(_, e)| (e.last_accessed_ms, e.seq))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = entries_meta.remove(&oldest_key) {
+                total_bytes = total_bytes.saturating_sub(removed.bytes);
+            }
+            payloads.remove(&oldest_key);
+        }
+
+        let snap = ReadCacheSnapshot {
+            version: READ_CACHE_SNAPSHOT_VERSION,
+            next_seq: self.index.next_seq,
+            entries_meta,
+            payloads,
+        };
+        Ok(serde_json::to_vec(&snap)?)
+    }
+
+    /// Restores an in-memory [`ReadCache`] from a JSON snapshot produced by
+    /// [`Self::to_json_snapshot`], enforcing `budget_bytes` LRU eviction and rejecting corrupt
+    /// or unsupported-version blobs.
+    pub fn from_json_snapshot(bytes: &[u8], budget_bytes: u64) -> Result<Self> {
+        let mut snap: ReadCacheSnapshot = serde_json::from_slice(bytes)?;
+        ensure!(
+            snap.version == READ_CACHE_SNAPSHOT_VERSION,
+            "Unsupported read cache snapshot version: {}",
+            snap.version
+        );
+        let mut cache = Self::new_in_memory(budget_bytes);
+        let mut max_seq = snap.next_seq;
+        for (key, mut meta) in snap.entries_meta {
+            let Some(val) = snap.payloads.remove(&key) else {
+                continue;
+            };
+            let size = serde_json::to_vec(&val)?.len() as u64;
+            if size > budget_bytes {
+                continue;
+            }
+            meta.key = key.clone();
+            meta.bytes = size;
+            max_seq = max_seq.max(meta.seq);
+            cache.index.entries.insert(key.clone(), meta);
+            cache.mem.insert(key, val);
+        }
+        cache.index.next_seq = max_seq;
+        cache.evict_over_budget();
+        Ok(cache)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn open(dir: PathBuf, budget_bytes: u64) -> Self {
         Self::open_with_durability(dir, budget_bytes, canban_context::FsDurability::Full)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn open_with_durability(
         dir: PathBuf,
         budget_bytes: u64,
@@ -200,6 +501,7 @@ impl ReadCache {
             dir,
             budget_bytes,
             durability,
+            in_memory: false,
             index,
             mem: BTreeMap::new(),
             last_disk_flush_ms: BTreeMap::new(),
@@ -207,28 +509,67 @@ impl ReadCache {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn index_path(&self) -> PathBuf {
         self.dir.join("index.json")
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn entry_path(&self, key: &str) -> PathBuf {
         self.dir.join(format!("{key}.json"))
     }
 
+    fn read_disk_entry(&self, key: &str) -> Option<Value> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.in_memory {
+            let data = std::fs::read(self.entry_path(key)).ok()?;
+            return serde_json::from_slice::<Value>(&data).ok();
+        }
+        let _ = key;
+        None
+    }
+
+    fn write_disk_entry(&self, key: &str, bytes_vec: &[u8]) -> Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.in_memory {
+            return canban_context::atomic_with_durability(
+                &self.entry_path(key),
+                bytes_vec,
+                self.durability,
+            );
+        }
+        let _ = (key, bytes_vec);
+        Ok(())
+    }
+
     fn save_index(&self) -> Result<()> {
-        canban_context::atomic_with_durability(
-            &self.index_path(),
-            &serde_json::to_vec(&self.index)?,
-            self.durability,
-        )
+        if self.in_memory {
+            return Ok(());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            canban_context::atomic_with_durability(
+                &self.index_path(),
+                &serde_json::to_vec(&self.index)?,
+                self.durability,
+            )
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Ok(())
+        }
     }
 
     pub fn total_bytes(&self) -> u64 {
-        self.index.entries.values().map(|e| e.bytes).sum()
+        self.index
+            .entries
+            .values()
+            .fold(0u64, |acc, e| acc.saturating_add(e.bytes))
     }
 
     pub fn len(&self) -> usize {
@@ -241,6 +582,9 @@ impl ReadCache {
 
     fn insert_mem(&mut self, key: String, val: Value) {
         self.mem.insert(key.clone(), val);
+        if self.in_memory {
+            return;
+        }
         while self.mem.len() > MAX_IN_MEMORY_ENTRIES {
             let evict_key = self
                 .mem
@@ -265,14 +609,21 @@ impl ReadCache {
         if let Some(val) = self.mem.get(key) {
             return Some(val.clone());
         }
-        if !self.index.entries.contains_key(key) {
+        if self.in_memory || !self.index.entries.contains_key(key) {
             return None;
         }
-        let path = self.entry_path(key);
-        let data = std::fs::read(&path).ok()?;
-        let val: Value = serde_json::from_slice(&data).ok()?;
-        self.insert_mem(key.to_owned(), val.clone());
-        Some(val)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path = self.entry_path(key);
+            let data = std::fs::read(&path).ok()?;
+            let val: Value = serde_json::from_slice(&data).ok()?;
+            self.insert_mem(key.to_owned(), val.clone());
+            Some(val)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
     }
 
     fn persist_entry(
@@ -288,11 +639,14 @@ impl ReadCache {
         if size > self.budget_bytes {
             return Ok(());
         }
-        canban_context::atomic_with_durability(
-            &self.entry_path(&key),
-            &bytes_vec,
-            self.durability,
-        )?;
+        if !self.in_memory {
+            #[cfg(not(target_arch = "wasm32"))]
+            canban_context::atomic_with_durability(
+                &self.entry_path(&key),
+                &bytes_vec,
+                self.durability,
+            )?;
+        }
         self.index.next_seq = self.index.next_seq.saturating_add(1);
         let seq = self.index.next_seq;
         let normalized_thread_id = meta
@@ -336,15 +690,14 @@ impl ReadCache {
             };
             let size = bytes_vec.len() as u64;
             if size > self.budget_bytes {
+                if self.in_memory {
+                    self.index.entries.remove(&key);
+                    self.mem.remove(&key);
+                    self.last_disk_flush_ms.remove(&key);
+                }
                 continue;
             }
-            if canban_context::atomic_with_durability(
-                &self.entry_path(&key),
-                &bytes_vec,
-                self.durability,
-            )
-            .is_ok()
-            {
+            if self.write_disk_entry(&key, &bytes_vec).is_ok() {
                 if let Some(entry) = self.index.entries.get_mut(&key) {
                     entry.bytes = size;
                     self.last_disk_flush_ms
@@ -465,7 +818,35 @@ impl ReadCache {
             existing
         } else {
             let mut page = response.clone();
-            let mut messages = incoming;
+            let mut messages = if let Some(existing_page) = self.load_entry_value(&key) {
+                let existing_msgs: Vec<ChatMessage> = existing_page
+                    .get("messages")
+                    .and_then(|v| serde_json::from_value::<Vec<ChatMessage>>(v.clone()).ok())
+                    .unwrap_or_default();
+                let max_incoming_seq = incoming
+                    .iter()
+                    .filter(|m| !is_optimistic_message(m))
+                    .map(|m| m.sequence)
+                    .max()
+                    .unwrap_or(0);
+                // Seed from existing messages that overlap `incoming` (for monotonic merge) plus
+                // any strictly newer real messages that arrived via `ChatDelta` / `chat.send`
+                // while this slow full-page `chat.messages.list` was in flight.
+                let incoming_ids: BTreeSet<&str> = incoming.iter().map(|m| m.id.as_str()).collect();
+                let mut merged: Vec<ChatMessage> = existing_msgs
+                    .into_iter()
+                    .filter(|m| {
+                        incoming_ids.contains(m.id.as_str())
+                            || (!is_optimistic_message(m) && m.sequence > max_incoming_seq)
+                    })
+                    .collect();
+                for msg in incoming {
+                    merge_chat_message(&mut merged, msg);
+                }
+                merged
+            } else {
+                incoming
+            };
             cap_chat_messages(&mut messages);
             page["messages"] = serde_json::to_value(&messages)?;
             sync_thread_metadata_from_messages(&mut page, &messages);
@@ -575,11 +956,17 @@ impl ReadCache {
                     applied = true;
                 }
                 other => {
-                    let is_upsert = matches!(other, ChatDeltaPatch::UpsertPart { .. });
-                    if other.apply_to(&mut messages) {
-                        applied = true;
-                        if is_upsert {
-                            flush_now = true;
+                    let target_is_terminal = messages
+                        .iter()
+                        .find(|m| m.id == other.message_id())
+                        .is_some_and(|m| is_terminal_chat_status(m.status));
+                    if !target_is_terminal {
+                        let is_upsert = matches!(other, ChatDeltaPatch::UpsertPart { .. });
+                        if other.apply_to(&mut messages) {
+                            applied = true;
+                            if is_upsert {
+                                flush_now = true;
+                            }
                         }
                     }
                 }
@@ -630,6 +1017,86 @@ impl ReadCache {
         Ok(true)
     }
 
+    /// Applies an incoming `PushFrame::ChatDelta` patch/message to an already in-memory cached
+    /// `chat.messages.list` entry with **zero disk I/O**, marking the entry dirty for deferred
+    /// flush. Returns `(applied, wants_disk_flush)`.
+    pub fn apply_chat_delta_in_memory_if_cached(
+        &mut self,
+        thread_id: &str,
+        patch: Option<&Value>,
+        message: Option<&Value>,
+        now_ms: u64,
+    ) -> Result<(bool, bool)> {
+        let key = chat_messages_key(thread_id);
+        let Some(mut page) = self.mem.get(&key).cloned() else {
+            return Ok((false, false));
+        };
+        let mut messages: Vec<ChatMessage> = page
+            .get("messages")
+            .and_then(|v| serde_json::from_value::<Vec<ChatMessage>>(v.clone()).ok())
+            .unwrap_or_default();
+
+        let mut applied = false;
+        let mut flush_now = false;
+
+        if let Some(patch_val) = patch
+            && let Ok(delta_patch) = serde_json::from_value::<ChatDeltaPatch>(patch_val.clone())
+        {
+            match delta_patch {
+                ChatDeltaPatch::FullMessage { message: full_msg } => {
+                    flush_now = true;
+                    merge_chat_message(&mut messages, full_msg);
+                    applied = true;
+                }
+                other => {
+                    let target_is_terminal = messages
+                        .iter()
+                        .find(|m| m.id == other.message_id())
+                        .is_some_and(|m| is_terminal_chat_status(m.status));
+                    if !target_is_terminal {
+                        let is_upsert = matches!(other, ChatDeltaPatch::UpsertPart { .. });
+                        if other.apply_to(&mut messages) {
+                            applied = true;
+                            if is_upsert {
+                                flush_now = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !applied
+            && let Some(msg_val) = message
+            && let Ok(full_msg) = serde_json::from_value::<ChatMessage>(msg_val.clone())
+        {
+            flush_now = full_msg.status != ChatMessageStatus::Streaming;
+            merge_chat_message(&mut messages, full_msg);
+            applied = true;
+        }
+
+        if !applied {
+            return Ok((false, false));
+        }
+
+        cap_chat_messages(&mut messages);
+        page["messages"] = serde_json::to_value(&messages)?;
+        sync_thread_metadata_from_messages(&mut page, &messages);
+
+        let last_flush = self.last_disk_flush_ms.get(&key).copied().unwrap_or(0);
+        let interval_elapsed =
+            now_ms.saturating_sub(last_flush) >= STREAMING_DELTA_FLUSH_INTERVAL_MS;
+        self.index.next_seq = self.index.next_seq.saturating_add(1);
+        let seq = self.index.next_seq;
+        if let Some(entry) = self.index.entries.get_mut(&key) {
+            entry.last_accessed_ms = now_ms;
+            entry.seq = seq;
+        }
+        self.dirty_keys.insert(key.clone());
+        self.insert_mem(key, page);
+        Ok((true, !self.in_memory && (flush_now || interval_elapsed)))
+    }
+
     /// Removes all cached `chat.messages.list` entries (canonical and `before_sequence` pages)
     /// belonging to `thread_id`.
     pub fn remove_chat_thread(&mut self, thread_id: &str) -> Result<()> {
@@ -673,7 +1140,12 @@ impl ReadCache {
             self.dirty_keys.remove(&key);
             self.last_disk_flush_ms.remove(&key);
             if self.index.entries.remove(&key).is_some() {
-                let _ = std::fs::remove_file(self.entry_path(&key));
+                if !self.in_memory {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let _ = std::fs::remove_file(self.entry_path(&key));
+                    }
+                }
                 removed_any = true;
             }
         }
@@ -689,8 +1161,25 @@ impl ReadCache {
             &serde_json::json!({"card_id": card_id, "tail": true, "limit": 200, "view": "full"}),
         );
         self.index.entries.get(&key).is_some_and(|e| {
-            e.card_revision == Some(card_revision) && self.entry_path(&key).exists()
+            if e.card_revision != Some(card_revision) {
+                return false;
+            }
+            if self.in_memory {
+                return self.mem.contains_key(&key);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.entry_path(&key).exists()
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                false
+            }
         })
+    }
+
+    pub fn clear(&mut self) {
+        self.remove_all();
     }
 
     pub fn remove_all(&mut self) {
@@ -698,8 +1187,11 @@ impl ReadCache {
         self.mem.clear();
         self.dirty_keys.clear();
         self.last_disk_flush_ms.clear();
-        if self.dir.exists() {
-            let _ = std::fs::remove_dir_all(&self.dir);
+        if !self.in_memory {
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.dir.exists() {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
         }
     }
 
@@ -708,9 +1200,9 @@ impl ReadCache {
             let Some(oldest_key) = self
                 .index
                 .entries
-                .values()
-                .min_by_key(|e| (e.last_accessed_ms, e.seq))
-                .map(|e| e.key.clone())
+                .iter()
+                .min_by_key(|(_, e)| (e.last_accessed_ms, e.seq))
+                .map(|(k, _)| k.clone())
             else {
                 break;
             };
@@ -718,7 +1210,12 @@ impl ReadCache {
             self.mem.remove(&oldest_key);
             self.dirty_keys.remove(&oldest_key);
             self.last_disk_flush_ms.remove(&oldest_key);
-            let _ = std::fs::remove_file(self.entry_path(&oldest_key));
+            if !self.in_memory {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let _ = std::fs::remove_file(self.entry_path(&oldest_key));
+                }
+            }
         }
     }
 }

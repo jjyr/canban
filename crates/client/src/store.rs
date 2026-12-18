@@ -121,6 +121,8 @@ pub struct CachedHostData {
     pub saved_at: u64,
     pub snapshot: Snapshot,
     pub config: Config,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_hash: Option<String>,
 }
 
 /// Persistence adapter for saved host definitions (`hosts.json` — contains public host keys and

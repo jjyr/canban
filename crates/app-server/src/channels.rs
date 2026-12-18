@@ -1641,7 +1641,6 @@ impl AppServer {
                 outbound_target,
             } => {
                 self.emit_chat_delta(&thread_id, &saved_msg);
-                self.emit("chat", None);
 
                 // Dual-write failpoint: offset & message committed, before triggering ACP turn.
                 self.check_failpoint(canban_types::FP_CHANNEL_OFFSET_AFTER_MSG_BEFORE_DISPATCH)?;
@@ -1664,6 +1663,7 @@ impl AppServer {
                             card_id: None,
                             merge_batch_id: None,
                             trigger_message_id: Some(saved_msg.id.clone()),
+                            client_request_key: saved_msg.client_request_key.clone(),
                         },
                         Some(outbound_target),
                     )?;

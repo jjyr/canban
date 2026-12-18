@@ -1232,6 +1232,7 @@ impl AppServer {
             card_id: None,
             merge_batch_id: Some(batch.id.clone()),
             trigger_message_id: Some(saved_msg.id.clone()),
+            client_request_key: saved_msg.client_request_key.clone(),
         });
         match spawn_res {
             Ok(_) => {

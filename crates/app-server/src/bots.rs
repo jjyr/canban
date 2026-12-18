@@ -767,7 +767,6 @@ impl AppServer {
             })?;
             0
         };
-        self.emit("chat", None);
         Ok(json!({
             "imported": true,
             "bot_id": MAIN_BOT_ID,
@@ -793,7 +792,6 @@ impl AppServer {
             }
             Ok(())
         })?;
-        self.emit("chat", None);
         Ok(json!({
             "primary_host_id": Value::Null,
             "is_primary": true,
