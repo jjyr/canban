@@ -1304,6 +1304,19 @@ impl WireDedupAudit {
             .retain(|(c, h, _, _), _| !(c == client_id && h == host_id));
     }
 
+    /// Notes a transient transport reconnect for `(client_id, host_id)` where the client's
+    /// local snapshot cache, ETag, and `ReadCache` remain intact.
+    ///
+    /// Unlike [`Self::note_client_reset`], this preserves `last_app_state_hash`,
+    /// `list_last_synced_seq`, `cursor_walk_seen_ids`, and `client_reset_epochs` so redundant
+    /// full `app.state` transfers or duplicate list rows across reconnects are still caught,
+    /// while permitting a fresh TCP/WS stream's `frame_seq` to start cleanly.
+    pub fn note_transport_reconnect(&self, client_id: &str, host_id: &str) {
+        let mut st = self.inner.lock().unwrap();
+        st.last_frame_seq
+            .retain(|(_, conn_id), _| !(conn_id.contains(client_id) && conn_id.contains(host_id)));
+    }
+
     /// Records an `app.state` wire transfer and validates `if_none_match` / idle-window dedup.
     pub fn record_app_state_transfer(&self, rec: AppStateWireRecord) {
         let mut st = self.inner.lock().unwrap();
@@ -1597,23 +1610,25 @@ impl WireDedupAudit {
         }
     }
 
-    /// Asserts that zero wire-level duplicate transmission violations occurred across all domains.
+    /// Asserts that zero wire-level duplicate transmission violations occurred across all domains,
+    /// including redundant consecutive full `app.state` transfers.
     pub fn assert_all_clean(&self) -> Result<(), String> {
-        let st = self.inner.lock().unwrap();
-        if st.violations.is_empty() {
-            Ok(())
-        } else {
-            Err(format!(
-                "WireDedupAudit detected {} violation(s) [chat_deltas={}, full_msgs={}, state_changed={}, list_rpcs={}, app_state={}]:\n  - {}",
-                st.violations.len(),
-                st.chat_delta_frames,
-                st.full_message_frames,
-                st.state_changed_frames,
-                st.list_rpc_responses,
-                st.app_state_transfers,
-                st.violations.join("\n  - "),
-            ))
+        {
+            let st = self.inner.lock().unwrap();
+            if !st.violations.is_empty() {
+                return Err(format!(
+                    "WireDedupAudit detected {} violation(s) [chat_deltas={}, full_msgs={}, state_changed={}, list_rpcs={}, app_state={}]:\n  - {}",
+                    st.violations.len(),
+                    st.chat_delta_frames,
+                    st.full_message_frames,
+                    st.state_changed_frames,
+                    st.list_rpc_responses,
+                    st.app_state_transfers,
+                    st.violations.join("\n  - "),
+                ));
+            }
         }
+        self.assert_no_redundant_full_state_transfers()
     }
 
     /// Returns per-domain summary counters.

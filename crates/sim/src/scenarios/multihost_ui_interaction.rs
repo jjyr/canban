@@ -80,7 +80,8 @@ use crate::{
     webui_sim::{WebUiSimSession, web_msg_text},
     wire_telemetry::WireChannel,
     world::{
-        ClientCallHandle, PRIMARY_CLIENT, SimWorld, SimWorldConfig, WEB_CLIENT_HOST, run_with_world,
+        ClientCallHandle, PRIMARY_CLIENT, SimClientLocalDispatcher, SimWorld, SimWorldConfig,
+        WEB_CLIENT_HOST, run_with_world,
     },
 };
 
@@ -91,14 +92,19 @@ const ACT_CONTROL: &str = "__multihost_ui_control";
 /// while recording `reconnect_host` invocations for strict UI assertion.
 struct SimUiBackend {
     inner: ClientBackend,
+    local_dispatcher: Option<SimClientLocalDispatcher>,
     reconnect_calls: Arc<Mutex<Vec<Option<String>>>>,
     blocking_done: Arc<(Mutex<u64>, Condvar)>,
 }
 
 impl SimUiBackend {
-    fn new(client: Arc<canban_client::MultiHostClient>) -> Self {
+    fn new(
+        client: Arc<canban_client::MultiHostClient>,
+        local_dispatcher: Option<SimClientLocalDispatcher>,
+    ) -> Self {
         Self {
             inner: ClientBackend::new(client),
+            local_dispatcher,
             reconnect_calls: Arc::new(Mutex::new(Vec::new())),
             blocking_done: Arc::new((Mutex::new(0), Condvar::new())),
         }
@@ -136,14 +142,28 @@ impl UiBackend for SimUiBackend {
         params: Value,
         active_project_id: Option<&str>,
     ) -> Result<Value> {
+        if let Some(dispatcher) = self.local_dispatcher.as_ref().filter(|d| d.is_framed())
+            && self
+                .inner
+                .resolve_target_host(method, &params, active_project_id)
+                == "local"
+        {
+            return dispatcher.call_local_blocking(method, params);
+        }
         self.inner.call_routed(method, params, active_project_id)
     }
 
     fn call_local(&self, method: &str, params: Value) -> Result<Value> {
+        if let Some(dispatcher) = self.local_dispatcher.as_ref().filter(|d| d.is_framed()) {
+            return dispatcher.call_local_blocking(method, params);
+        }
         self.inner.call_local(method, params)
     }
 
     fn call_all_hosts(&self, method: &str, params: Value) -> Vec<(String, Result<Value>)> {
+        if let Some(dispatcher) = self.local_dispatcher.as_ref().filter(|d| d.is_framed()) {
+            return dispatcher.call_all_hosts_blocking(method, params);
+        }
         self.inner.call_all_hosts(method, params)
     }
 
@@ -666,7 +686,10 @@ impl DesktopSimSession {
         let mut core = Core::new(ApproxTextEngine, size(px(1440.), px(1800.)));
         core.set_components(nsh_base::registry());
         core.set_tree_order_tracking(true);
-        let backend = Arc::new(SimUiBackend::new(world.client()));
+        let backend = Arc::new(SimUiBackend::new(
+            world.client(),
+            world.client_local_dispatcher(PRIMARY_CLIENT),
+        ));
         let driver = DesktopDriver {
             backend: Some(backend),
             next: Arc::new(Mutex::new(None)),
@@ -1180,7 +1203,10 @@ impl MobileSimSession {
         let mut core = Core::new(ApproxTextEngine, size(px(393.), px(852.)));
         core.set_components(nsh_base::registry());
         core.set_tree_order_tracking(true);
-        let backend = Arc::new(SimUiBackend::new(world.client()));
+        let backend = Arc::new(SimUiBackend::new(
+            world.client(),
+            world.client_local_dispatcher(PRIMARY_CLIENT),
+        ));
         let driver = MobileDriver {
             backend: Some(backend),
             next: Arc::new(Mutex::new(None)),
@@ -3728,28 +3754,28 @@ pub fn run(seed: u64) -> Result<u64> {
         //   REAL `mobile::screen` + `WebSyncEngine` + REAL `canban-web` gateway
         //   HTTP `/api/rpc` + WS `/api/events`) under WAN Latency & Offline Reload
         // =====================================================================
-        // [B-SETUP] Seed initial WebUI thread and card fixtures on `local-server` before WebUI mounts.
         let web_one_way_ms = 750 + (seed % 3) * 350;
-        let web_tid = world.server_call(
-            "local-server",
+        let web_tid = world.client_call(
             "chat.thread.create",
             json!({
+                "host_id": "local",
                 "scope_id": canban_types::GLOBAL_PROJECT_ID,
                 "title": "Mounted WebUI WAN Thread",
             }),
+            None,
         )?["thread"]["id"]
             .as_str()
             .context("web_tid missing id")?
             .to_owned();
-        // [B-SETUP] Seed initial card fixture on `local-server` before WebUI mounts.
-        let web_card = world.server_call(
-            "local-server",
+        let web_card = world.client_call(
             "card.create",
             json!({
+                "host_id": "local",
                 "project_id": canban_types::GLOBAL_PROJECT_ID,
                 "title": format!("WebUI Offline Card {seed}"),
                 "body": "WebUI card body",
             }),
+            None,
         )?;
         let web_card_id = web_card["id"]
             .as_str()
@@ -3767,7 +3793,7 @@ pub fn run(seed: u64) -> Result<u64> {
         })?;
 
         // Set WAN latency (`web_one_way_ms` in 750..=2250ms) and enqueue a 3-chunk turn!
-        web.set_wan_latency(web_one_way_ms, web_one_way_ms);
+        web.set_wan_latency(world, web_one_way_ms, web_one_way_ms);
         if let Some(acp) = world.acp("local-server") {
             acp.enqueue_turn(SimAcpScriptedTurn {
                 updates: vec![
@@ -3914,7 +3940,7 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // Phase 6a-2: Verify `if_none_match` (`unchanged: true`, `<= 160B`) on WebUI reconnect
         // through real `POST /api/rpc app.state` (kills Sabotage P7B in `multihost_ui_interaction`!).
-        web.set_wan_latency(20, 20);
+        web.set_wan_latency(world, 20, 20);
         web.pump_until(world, 5_000, true, |sess, _| {
             Ok(!sess.has_in_flight_or_pending())
         })?;
@@ -3930,9 +3956,9 @@ pub fn run(seed: u64) -> Result<u64> {
         // 1.5s WAN RTT -> Card B mutation starts while Card A mutation is STILL in flight with
         // ZERO `"already in progress"` rejection!
         {
-            // [B-SETUP] Seed two distinct cards for concurrent WebUI move test.
-            let web_conc_a = world.server_call(
+            let web_conc_a = world.web_rpc(
                 "local-server",
+                web.session_token(),
                 "card.create",
                 json!({
                     "project_id": canban_types::GLOBAL_PROJECT_ID,
@@ -3942,9 +3968,9 @@ pub fn run(seed: u64) -> Result<u64> {
                 .as_str()
                 .context("web_conc_a id missing")?
                 .to_owned();
-            // [B-SETUP] Seed second card for concurrent WebUI move test.
-            let web_conc_b = world.server_call(
+            let web_conc_b = world.web_rpc(
                 "local-server",
+                web.session_token(),
                 "card.create",
                 json!({
                     "project_id": canban_types::GLOBAL_PROJECT_ID,
@@ -3955,7 +3981,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 .context("web_conc_b id missing")?
                 .to_owned();
             web.refresh_server_snapshot_world(world)?;
-            web.set_wan_latency(1_500, 1_500);
+            web.set_wan_latency(world, 1_500, 1_500);
             {
                 let cid_a = web_conc_a.clone();
                 web.act(move |ui, _| canban_ui::presenter::move_card(ui, &cid_a, "review"))?;
@@ -3998,9 +4024,10 @@ pub fn run(seed: u64) -> Result<u64> {
         // Phase 6b: WebUI Offline Queuing (`chat.cancel`, `chat.send`, `chat.steer`,
         // `chat.thread.create`, `card.move`, and REAL mounted-button `action.resolve`) +
         // JSON `localStorage` Reload + FIFO Reconnect Flush with 0 Duplicates & 0 Spurious Turns!
-        // [B-SETUP] Seed permission-gated thread on `local-server` for WebUI offline `action.resolve` test.
-        let web_perm_tid = world.server_call(
+        web.set_wan_latency(world, 20, 20);
+        let web_perm_tid = world.web_rpc(
             "local-server",
+            web.session_token(),
             "chat.thread.create",
             json!({
                 "scope_id": canban_types::GLOBAL_PROJECT_ID,
@@ -4020,9 +4047,9 @@ pub fn run(seed: u64) -> Result<u64> {
                 ..SimAcpScriptedTurn::default()
             });
         }
-        // [B-SETUP] Trigger permission-gated turn so WebUI observes the pending action.
-        let _ = world.server_call(
+        let _ = world.web_rpc(
             "local-server",
+            web.session_token(),
             "chat.send",
             json!({
                 "thread_id": web_perm_tid,
@@ -4047,7 +4074,6 @@ pub fn run(seed: u64) -> Result<u64> {
             })?;
             found.context("web_action_id missing")?
         };
-        web.set_wan_latency(20, 20);
         web.refresh_server_snapshot_world(world)?;
         // Navigate mounted WebUI to `web_perm_tid` so the REAL `"Allow once"` button is mounted,
         // then go offline and click the REAL mounted `"Allow once"` button (verifying #84-2!).
@@ -5937,7 +5963,7 @@ pub fn run(seed: u64) -> Result<u64> {
             world.advance(Duration::from_millis(500))?;
             restore_normal_wan(world);
             world.heal_and_quiesce(20_000)?;
-            web_devpc.set_wan_latency(20, 20);
+            web_devpc.set_wan_latency(world, 20, 20);
             let _ = web_devpc.refresh_server_snapshot_if_changed_world(world)?;
 
             // [B-ORACLE] Compare authoritative Server DB snapshot & timeline events against Desktop, Mobile, WebUI!
@@ -6123,7 +6149,6 @@ pub fn run(seed: u64) -> Result<u64> {
 
             // Re-apply extreme WAN latency + jitter (no loss on initial send, then hard mid-stream partition!).
             apply_extreme_wan(world, false);
-            web_devpc.set_wan_latency(250, 350);
             s.act(|ui| {
                 ui.chats.draft.set("Run extreme WAN multi-part turn".into());
                 chats_state::send_message(ui);
@@ -6140,8 +6165,8 @@ pub fn run(seed: u64) -> Result<u64> {
             world.advance(Duration::from_millis(1_400))?;
 
             // Heal network partitions, reconnect WebUI WS, and let all clients catch up cleanly.
+            web_devpc.set_wan_latency(world, 20, 20);
             restore_normal_wan(world);
-            web_devpc.set_wan_latency(20, 20);
             web_devpc.set_offline(world, false)?;
             world.heal_and_quiesce(25_000)?;
             s.sync_world_snapshot(world)?;
@@ -6416,17 +6441,42 @@ pub fn run(seed: u64) -> Result<u64> {
                     ..SimAcpScriptedTurn::default()
                 });
             }
-            let _ = world.client_call(
-                "chat.send",
-                json!({
-                    "host_id": "devpc",
-                    "thread_id": extreme_tid,
-                    "client_request_key": format!("extreme-bot-perm-{seed}"),
-                    "text": "Trigger extreme WAN pending action",
-                    "trigger_turn": true,
-                }),
-                Some(&devpc_proj),
-            )?;
+            let mut send_last_err = None;
+            for attempt in 0..4 {
+                match world.client_call(
+                    "chat.send",
+                    json!({
+                        "host_id": "devpc",
+                        "thread_id": extreme_tid,
+                        "client_request_key": format!("extreme-bot-perm-{seed}"),
+                        "text": "Trigger extreme WAN pending action",
+                        "trigger_turn": true,
+                    }),
+                    Some(&devpc_proj),
+                ) {
+                    Ok(v) if v["queued"].as_bool() != Some(true) => {
+                        send_last_err = None;
+                        break;
+                    }
+                    Ok(_) => {
+                        send_last_err = None;
+                        world.set_link_fail_rate(PRIMARY_CLIENT, "devpc", 0.0);
+                        wait_devpc_connected(world)?;
+                        world.wait_until(15_000, |w| Ok(w.client().sync_items().is_empty()))?;
+                        break;
+                    }
+                    Err(err) => {
+                        send_last_err = Some(err);
+                        if attempt >= 1 {
+                            world.set_link_fail_rate(PRIMARY_CLIENT, "devpc", 0.0);
+                        }
+                        wait_devpc_connected(world)?;
+                    }
+                }
+            }
+            if let Some(err) = send_last_err {
+                return Err(err);
+            }
             let extreme_action_id = {
                 let mut found = None;
                 // [B-ORACLE] Wait until `PendingAction` opens on authoritative `devpc` snapshot.
@@ -6600,9 +6650,11 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
 
     // 1. Mounted WebUI (`mobile::screen` + `WebSyncEngine` + real `canban-web` `/api/rpc` + WS `/api/events`):
     if world.server(&web_host).is_some() {
-        // [B-SETUP] Seed initial chaos WebUI thread before mounting WebUI.
-        let web_tid = match world.server_call(
+        let mut web = WebUiSimSession::new(world, &web_host, seed, 20, 20)
+            .with_context(|| format!("CHAOS UI SWARM: WebUiSimSession::new({web_host}) failed"))?;
+        let web_tid = match world.web_rpc(
             &web_host,
+            web.session_token(),
             "chat.thread.create",
             json!({
                 "scope_id": canban_types::GLOBAL_PROJECT_ID,
@@ -6613,10 +6665,7 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
             Err(_) => None,
         };
         if let Some(web_tid) = web_tid {
-            let mut web =
-                WebUiSimSession::new(world, &web_host, seed, 20, 20).with_context(|| {
-                    format!("CHAOS UI SWARM: WebUiSimSession::new({web_host}) failed")
-                })?;
+            web.refresh_server_snapshot_world(world)?;
             {
                 let tid = web_tid.clone();
                 web.act(move |_, st| st.push_chat(tid))?;
@@ -6624,7 +6673,7 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
             web.pump_until(world, 3_000, true, |sess, _| {
                 Ok(!sess.has_in_flight_or_pending())
             })?;
-            web.set_wan_latency(wan_up_ms, wan_down_ms);
+            web.set_wan_latency(world, wan_up_ms, wan_down_ms);
 
             // Clear any leftover scripted turns or transient failpoints from earlier chaos ops
             // so this mounted UI slice deterministically consumes its own scripted turn.
@@ -6655,10 +6704,11 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
                 Ok(sess.mounted.text(&format!("ChaosWebReply-{seed}")))
             })?;
 
-            // [B-SETUP] Create a card + open permission action on `web_host` so chaos WebUI exercises
-            // REAL mounted `card.move`, `card.update`, and `action.resolve` offline + reload + flush!
-            let chaos_card = world.server_call(
+            // Restore normal WAN latency before setting up the offline burst fixtures via real WebUI HTTP RPCs.
+            web.set_wan_latency(world, 20, 20);
+            let chaos_card = world.web_rpc(
                 &web_host,
+                web.session_token(),
                 "card.create",
                 json!({
                     "project_id": canban_types::GLOBAL_PROJECT_ID,
@@ -6669,9 +6719,9 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
                 .as_str()
                 .context("chaos_card id missing")?
                 .to_owned();
-            // [B-SETUP] Seed chaos WebUI permission thread.
-            let chaos_perm_tid = world.server_call(
+            let chaos_perm_tid = world.web_rpc(
                 &web_host,
+                web.session_token(),
                 "chat.thread.create",
                 json!({
                     "scope_id": canban_types::GLOBAL_PROJECT_ID,
@@ -6691,9 +6741,9 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
                     ..SimAcpScriptedTurn::default()
                 });
             }
-            // [B-SETUP] Trigger permission-gated turn before chaos WebUI mounts it.
-            let _ = world.server_call(
+            let _ = world.web_rpc(
                 &web_host,
+                web.session_token(),
                 "chat.send",
                 json!({
                     "thread_id": chaos_perm_tid,
@@ -6721,7 +6771,6 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
 
             // Randomized offline burst: mounted `card.move`, `card.update`, `action.resolve` +
             // offline `chat.thread.create`/`send`/`steer`/`cancel` -> browser JSON reload -> reconnect FIFO drain!
-            web.set_wan_latency(20, 20);
             web.refresh_server_snapshot_world(world)?;
             {
                 let tid = chaos_perm_tid.clone();

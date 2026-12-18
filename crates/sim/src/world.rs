@@ -1234,75 +1234,98 @@ impl SimLocalHostDriver {
         Ok(())
     }
 
-    /// Synchronous framed JSON-RPC fallback through `AppServer::serve_local_stream` when
-    /// `LocalHostDriver::call` is invoked synchronously inside `MultiHostClient` while
-    /// `framed_local_transport == true`.
-    fn call_framed_sync(&self, method: &str, mut params: Value) -> Result<Value> {
-        let srv = self
-            .server_slot
-            .lock()
-            .unwrap()
-            .clone()
-            .context("Simulated local AppServer is crashed")?;
-        if let Some(obj) = params.as_object_mut() {
-            obj.remove("host_id");
+    /// Executes a framed local RPC asynchronously over real `turmoil::net::TcpStream`
+    /// (`SIM_LOCAL_FRAMED_PORT`), keeping the client's framed cache and entity routing consistent.
+    async fn execute_framed_local_rpc(
+        &self,
+        c: &Arc<MultiHostClient>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        let is_notifications_fanout = method == "notifications.read_all"
+            && params["host_id"].is_null()
+            && params["project_id"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty());
+        if is_notifications_fanout {
+            let local_res = self.call_framed_async(method, params.clone()).await?;
+            let _ = self.refresh_framed_cache_async().await;
+            let remote_hosts: Vec<String> = c
+                .host_summaries()
+                .into_iter()
+                .filter(|s| s.id != "local" && s.is_connected())
+                .map(|s| s.id)
+                .collect();
+            for hid in remote_hosts {
+                let mut remote_params = params.clone();
+                if let Some(obj) = remote_params.as_object_mut() {
+                    obj.insert("host_id".to_owned(), json!(hid));
+                } else {
+                    remote_params = json!({ "host_id": hid });
+                }
+                let _ = c.call_routed_async(method, remote_params, None).await;
+            }
+            return Ok(local_res);
         }
-        let method_owned = method.to_owned();
-        crate::trace::record_coverage_hit("transport.local_framed_rpc");
-        let reply = std::thread::scope(|s| -> Result<Value> {
-            let handle = s.spawn(move || -> Result<Value> {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .context("build scoped framed local runtime")?;
-                rt.block_on(async move {
-                    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
-                    let srv_task = tokio::spawn(Arc::clone(&srv).serve_local_stream(server_io));
-                    let (read_half, mut writer) = tokio::io::split(client_io);
-                    let mut reader = tokio::io::BufReader::new(read_half);
-                    let req = json!({
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "method": method_owned,
-                        "params": params,
-                    });
-                    write_json_line_async(&mut writer, &req).await?;
-                    let line = read_bounded_line(&mut reader, MAX_FRAME_BYTES)
-                        .await?
-                        .ok_or_else(|| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::UnexpectedEof,
-                                "Framed local stream closed unexpectedly",
-                            )
-                        })?;
-                    drop(writer);
-                    drop(reader);
-                    let _ = srv_task.await;
-                    decode_framed_jsonrpc_reply(&line)
-                })
-            });
-            handle
-                .join()
-                .map_err(|_| anyhow!("framed local sync thread panicked"))?
-        })?;
-        if let Some(framed) = self.framed.as_ref() {
-            let mut cache = framed.cache.lock().unwrap();
-            match method {
-                "config.agents.save" | "agent.setup" => {
-                    if let Ok(cfg) = serde_json::from_value::<Config>(reply.clone()) {
-                        cache.config = cfg;
-                    }
-                }
-                "scheduler.configure" => {
-                    if let Ok(settings) = serde_json::from_value::<SchedulerSettings>(reply.clone())
-                    {
-                        cache.config.scheduler = settings;
-                    }
-                }
-                _ => {}
+
+        let is_global_env = method == "env.save" && params["scope"].as_str() == Some("global");
+        let val = self.call_framed_async(method, params).await?;
+        if !is_framed_local_read_only_rpc(method) {
+            let _ = self.refresh_framed_cache_async().await;
+            if matches!(
+                method,
+                "project.create"
+                    | "card.create"
+                    | "chat.thread.create"
+                    | "bot.create"
+                    | "terminal.create"
+            ) {
+                let _ = c.merged_snapshot();
             }
         }
-        Ok(reply)
+        if is_global_env {
+            c.wake_all();
+        }
+        Ok(val)
+    }
+
+    /// Executes a fan-out `call_all_hosts` asynchronously with `"local"` routed over real
+    /// `turmoil::net::TcpStream` (`SIM_LOCAL_FRAMED_PORT`) and all connected remotes routed over
+    /// their real `ClientTransport` sessions.
+    async fn execute_framed_call_all_hosts(
+        &self,
+        c: &Arc<MultiHostClient>,
+        method: &str,
+        params: Value,
+    ) -> Vec<(String, Result<Value>)> {
+        let local_res = match self.call_framed_async(method, params.clone()).await {
+            Ok(val) => {
+                if !is_framed_local_read_only_rpc(method) {
+                    let _ = self.refresh_framed_cache_async().await;
+                }
+                Ok(val)
+            }
+            Err(err) => Err(err),
+        };
+        let mut out = vec![("local".to_owned(), local_res)];
+        let mut remote_hosts: Vec<String> = c
+            .host_summaries()
+            .into_iter()
+            .filter(|s| s.id != "local" && s.is_connected())
+            .map(|s| s.id)
+            .collect();
+        remote_hosts.sort();
+        for hid in remote_hosts {
+            let mut remote_params = params.clone();
+            if let Some(obj) = remote_params.as_object_mut() {
+                obj.insert("host_id".to_owned(), json!(hid));
+            } else {
+                remote_params = json!({ "host_id": hid });
+            }
+            let res = c.call_routed_async(method, remote_params, None).await;
+            out.push((hid, res));
+        }
+        out
     }
 }
 
@@ -1578,7 +1601,9 @@ impl LocalHostDriver for SimLocalHostDriver {
 
     fn call(&self, method: &str, params: Value) -> Result<Value> {
         if self.framed.is_some() {
-            return self.call_framed_sync(method, params);
+            bail!(
+                "SimLocalHostDriver::call({method}) is forbidden when framed_local_transport is enabled: route local RPCs asynchronously over turmoil::net::TcpStream (SIM_LOCAL_FRAMED_PORT)"
+            );
         }
         let srv = self
             .server_slot
@@ -1639,6 +1664,105 @@ type ClientTaskFn =
 
 struct ClientCommand {
     run: ClientTaskFn,
+}
+
+/// Cloneable dispatcher that lets background UI worker threads (e.g. `SimUiBackend`) route
+/// `"local"` framed RPCs onto the simulated client's Turmoil task over real
+/// `turmoil::net::TcpStream` (`SIM_LOCAL_FRAMED_PORT`) without any OS-thread `tokio::io::duplex`
+/// fallback.
+#[derive(Clone)]
+pub struct SimClientLocalDispatcher {
+    cmd_tx: Arc<Mutex<Option<mpsc::UnboundedSender<ClientCommand>>>>,
+    local_driver: Arc<Mutex<Option<Arc<SimLocalHostDriver>>>>,
+}
+
+impl SimClientLocalDispatcher {
+    pub fn is_framed(&self) -> bool {
+        self.local_driver
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|d| d.is_framed())
+    }
+
+    pub fn call_local_blocking(&self, method: &str, params: Value) -> Result<Value> {
+        let tx = self
+            .cmd_tx
+            .lock()
+            .unwrap()
+            .clone()
+            .context("Simulated client command channel is closed")?;
+        let driver = self
+            .local_driver
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|d| d.is_framed())
+            .context("Framed local driver unavailable")?;
+        let m = method.to_owned();
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        tx.send(ClientCommand {
+            run: Box::new(move |c| {
+                Box::pin(async move {
+                    let res = driver.execute_framed_local_rpc(&c, &m, params).await;
+                    let _ = reply_tx.send(res);
+                })
+            }),
+        })
+        .map_err(|_| anyhow!("Simulated client command channel closed"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| anyhow!("Framed local RPC '{method}' reply channel dropped"))?
+    }
+
+    pub fn call_all_hosts_blocking(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Vec<(String, Result<Value>)> {
+        let Some(tx) = self.cmd_tx.lock().unwrap().clone() else {
+            return vec![(
+                "local".to_owned(),
+                Err(anyhow!("Simulated client command channel is closed")),
+            )];
+        };
+        let Some(driver) = self
+            .local_driver
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|d| d.is_framed())
+        else {
+            return vec![(
+                "local".to_owned(),
+                Err(anyhow!("Framed local driver unavailable")),
+            )];
+        };
+        let m = method.to_owned();
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        if tx
+            .send(ClientCommand {
+                run: Box::new(move |c| {
+                    Box::pin(async move {
+                        let res = driver.execute_framed_call_all_hosts(&c, &m, params).await;
+                        let _ = reply_tx.send(res);
+                    })
+                }),
+            })
+            .is_err()
+        {
+            return vec![(
+                "local".to_owned(),
+                Err(anyhow!("Simulated client command channel closed")),
+            )];
+        }
+        reply_rx.recv().unwrap_or_else(|_| {
+            vec![(
+                "local".to_owned(),
+                Err(anyhow!("Framed call_all_hosts '{method}' reply dropped")),
+            )]
+        })
+    }
 }
 
 /// Handle to an in-flight non-blocking RPC spawned via [`SimWorld::client_spawn`].
@@ -2911,6 +3035,26 @@ impl SimWorld {
         }
     }
 
+    fn note_wire_transport_reconnect_for_client(&self, client_name: &str) {
+        for host_name in self.servers.keys() {
+            let client_host_id = self.client_host_id_for_server(host_name);
+            self.wire_dedup
+                .note_transport_reconnect(client_name, host_name);
+            if client_host_id != host_name {
+                self.wire_dedup
+                    .note_transport_reconnect(client_name, client_host_id);
+            }
+        }
+    }
+
+    pub fn client_local_dispatcher(&self, client_id: &str) -> Option<SimClientLocalDispatcher> {
+        let handle = self.clients.get(client_id)?;
+        Some(SimClientLocalDispatcher {
+            cmd_tx: Arc::clone(&handle.cmd_tx),
+            local_driver: Arc::clone(&handle.local_driver),
+        })
+    }
+
     pub fn web_http_pool(&self) -> Arc<SimHttpKeepAlivePool> {
         Arc::clone(&self.web_http_pool)
     }
@@ -3623,36 +3767,8 @@ impl SimWorld {
                             c.resolve_target_host(&m_run, &params, active.as_deref());
                         let res = if let Some(driver) = local_driver_opt
                             && resolved_host == "local"
-                            && !(m_run == "notifications.read_all"
-                                && params["host_id"].is_null()
-                                && params["project_id"]
-                                    .as_str()
-                                    .is_none_or(|s| s.trim().is_empty()))
                         {
-                            let is_global_env =
-                                m_run == "env.save" && params["scope"].as_str() == Some("global");
-                            match driver.call_framed_async(&m_run, params).await {
-                                Ok(val) => {
-                                    if !is_framed_local_read_only_rpc(&m_run) {
-                                        let _ = driver.refresh_framed_cache_async().await;
-                                        if matches!(
-                                            m_run.as_str(),
-                                            "project.create"
-                                                | "card.create"
-                                                | "chat.thread.create"
-                                                | "bot.create"
-                                                | "terminal.create"
-                                        ) {
-                                            let _ = c.merged_snapshot();
-                                        }
-                                    }
-                                    if is_global_env {
-                                        c.wake_all();
-                                    }
-                                    Ok(val)
-                                }
-                                Err(err) => Err(err),
-                            }
+                            driver.execute_framed_local_rpc(&c, &m_run, params).await
                         } else {
                             c.call_routed_async(&m_run, params, active.as_deref()).await
                         };
@@ -3744,31 +3860,8 @@ impl SimWorld {
             let resolved_host = c.resolve_target_host(&m, &params, active.as_deref());
             let val = if let Some(driver) = local_driver_opt
                 && resolved_host == "local"
-                && !(m == "notifications.read_all"
-                    && params["host_id"].is_null()
-                    && params["project_id"]
-                        .as_str()
-                        .is_none_or(|s| s.trim().is_empty()))
             {
-                let is_global_env = m == "env.save" && params["scope"].as_str() == Some("global");
-                let val = driver.call_framed_async(&m, params).await?;
-                if !is_framed_local_read_only_rpc(&m) {
-                    let _ = driver.refresh_framed_cache_async().await;
-                    if matches!(
-                        m.as_str(),
-                        "project.create"
-                            | "card.create"
-                            | "chat.thread.create"
-                            | "bot.create"
-                            | "terminal.create"
-                    ) {
-                        let _ = c.merged_snapshot();
-                    }
-                }
-                if is_global_env {
-                    c.wake_all();
-                }
-                val
+                driver.execute_framed_local_rpc(&c, &m, params).await?
             } else {
                 c.call_routed_async(&m, params, active.as_deref()).await?
             };
@@ -3801,6 +3894,11 @@ impl SimWorld {
         let m = method.to_owned();
         let audit_params = is_wire_dedup_audited_rpc(method).then(|| params.clone());
         let wire_dedup = Arc::clone(&self.wire_dedup);
+        let local_driver_opt = self
+            .clients
+            .get(PRIMARY_CLIENT)
+            .and_then(|c| c.local_driver.lock().unwrap().clone())
+            .filter(|d| d.is_framed());
         self.trace.record_actor(
             self.step_count,
             self.elapsed_ms(),
@@ -3809,7 +3907,11 @@ impl SimWorld {
             m.clone(),
         );
         self.client_exec(120_000, move |c| async move {
-            let results = c.call_all_hosts_async(&m, params).await;
+            let results = if let Some(driver) = local_driver_opt {
+                driver.execute_framed_call_all_hosts(&c, &m, params).await
+            } else {
+                c.call_all_hosts_async(&m, params).await
+            };
             let mut map = serde_json::Map::new();
             for (hid, res) in results {
                 match res {
@@ -3975,12 +4077,14 @@ impl SimWorld {
     pub fn client_reconnect(&mut self, host_id: Option<&str>) -> Result<()> {
         if let Some(hid) = host_id {
             let resolved = self.resolve_server_name(hid);
-            self.wire_dedup.note_client_reset(PRIMARY_CLIENT, hid);
+            self.wire_dedup
+                .note_transport_reconnect(PRIMARY_CLIENT, hid);
             if resolved != hid {
-                self.wire_dedup.note_client_reset(PRIMARY_CLIENT, resolved);
+                self.wire_dedup
+                    .note_transport_reconnect(PRIMARY_CLIENT, resolved);
             }
         } else {
-            self.note_wire_reset_for_client(PRIMARY_CLIENT);
+            self.note_wire_transport_reconnect_for_client(PRIMARY_CLIENT);
         }
         let hid = host_id.map(str::to_owned);
         self.trace.record_actor(
@@ -4019,6 +4123,14 @@ impl SimWorld {
     }
 
     // ---- Network & process fault injection (directly backed by Turmoil) ----
+
+    pub fn is_partitioned(&self, a: &str, b: &str) -> bool {
+        self.partitioned_pairs
+            .contains(&(a.to_owned(), b.to_owned()))
+            || self
+                .partitioned_pairs
+                .contains(&(b.to_owned(), a.to_owned()))
+    }
 
     pub fn partition(&mut self, a: &str, b: &str) {
         self.sim.partition(a, b);
@@ -4631,7 +4743,7 @@ impl SimWorld {
             if !reconnect_targets.is_empty() {
                 had_reconnect = true;
                 for name in &reconnect_targets {
-                    self.wire_dedup.note_client_reset(cname, name);
+                    self.wire_dedup.note_transport_reconnect(cname, name);
                 }
             }
             let remotes_c = remotes.clone();

@@ -1168,6 +1168,7 @@ pub struct WebUiSimSession {
     session_id: String,
     session_token: String,
     ws_client: Option<SimWebWsClient>,
+    offline_partition_applied: bool,
     wan_uplink_ms: u64,
     wan_downlink_ms: u64,
     in_flight: Vec<InFlightWebRpc>,
@@ -1314,7 +1315,7 @@ impl WebUiSimSession {
         mounted.pump(&mut core, &clock)?;
         drop(_rt);
 
-        Ok(Self {
+        let mut session = Self {
             core,
             mounted,
             clock,
@@ -1328,8 +1329,9 @@ impl WebUiSimSession {
             session_id,
             session_token,
             ws_client: Some(ws_client),
-            wan_uplink_ms,
-            wan_downlink_ms,
+            offline_partition_applied: false,
+            wan_uplink_ms: 0,
+            wan_downlink_ms: 0,
             in_flight: Vec::new(),
             pending_ws: VecDeque::new(),
             stale_chat_list_override: None,
@@ -1341,7 +1343,9 @@ impl WebUiSimSession {
             http_app_state_unchanged,
             refresh_requested,
             text_input_seq: 0,
-        })
+        };
+        session.set_wan_latency(world, wan_uplink_ms, wan_downlink_ms);
+        Ok(session)
     }
 
     pub fn wire_log(&self) -> &WebWireLog {
@@ -1419,9 +1423,19 @@ impl WebUiSimSession {
         &self.session_token
     }
 
-    pub fn set_wan_latency(&mut self, uplink_ms: u64, downlink_ms: u64) {
-        self.wan_uplink_ms = uplink_ms;
-        self.wan_downlink_ms = downlink_ms;
+    /// Applies real Turmoil WAN link latency between `WEB_CLIENT_HOST` and `self.host_name`.
+    /// Symmetric latency (`min(uplink_ms, downlink_ms)`) is enforced directly on the Turmoil
+    /// TCP/WS link so HTTP `/api/rpc`, WS `/api/events`, and `refresh_server_snapshot_world`
+    /// all traverse real WAN latency; any asymmetric excess is queued on the slower direction.
+    pub fn set_wan_latency(&mut self, world: &mut SimWorld, uplink_ms: u64, downlink_ms: u64) {
+        let base_ms = uplink_ms.min(downlink_ms);
+        world.set_link_latency(
+            WEB_CLIENT_HOST,
+            &self.host_name,
+            Duration::from_millis(base_ms),
+        );
+        self.wan_uplink_ms = uplink_ms.saturating_sub(base_ms);
+        self.wan_downlink_ms = downlink_ms.saturating_sub(base_ms);
     }
 
     pub fn set_offline(&mut self, world: &mut SimWorld, offline: bool) -> Result<()> {
@@ -1437,12 +1451,24 @@ impl WebUiSimSession {
             }
         }
         if offline {
+            if !world.is_partitioned(WEB_CLIENT_HOST, &self.host_name) {
+                self.offline_partition_applied = true;
+            }
+            world.partition(WEB_CLIENT_HOST, &self.host_name);
+            world.web_http_pool().clear_host(&self.host_name);
             if let Some(mut ws) = self.ws_client.take() {
                 ws.close();
             }
             // Drop any in-flight WAN WS frames while disconnected.
             self.pending_ws.clear();
         } else {
+            if self.offline_partition_applied {
+                world.repair(WEB_CLIENT_HOST, &self.host_name);
+                self.offline_partition_applied = false;
+            }
+            world.web_http_pool().clear_host(&self.host_name);
+            self.wire_dedup
+                .note_transport_reconnect(WEB_CLIENT_HOST, &self.host_name);
             // Open a brand-new real WS `/api/events` connection from `"web-client"` over turmoil TCP!
             self.ws_client = Some(SimWebWsClient::connect_with_log(
                 world,
@@ -1530,36 +1556,44 @@ impl WebUiSimSession {
         })
     }
 
-    /// Executes `POST /api/rpc app.state` over real cross-host `turmoil::net::TcpStream`
-    /// from `"web-client"` to `(self.host_name, SIM_WEB_PORT)`.
+    /// Executes `POST /api/rpc app.state` (using `if_none_match` whenever a cached `state_hash`
+    /// is present) over real cross-host `turmoil::net::TcpStream` from `"web-client"` to
+    /// `(self.host_name, SIM_WEB_PORT)`.
     pub fn refresh_server_snapshot_world(&mut self, world: &mut SimWorld) -> Result<()> {
-        let (state, raw_len) = world.web_rpc_raw(
-            &self.host_name,
-            &self.session_token,
-            "app.state",
-            json!({ "view": "mobile" }),
-        )?;
-        let now_ms = world.now_ms();
-        self.wire_log.record_http_call(WebHttpWireCall {
-            host: self.host_name.clone(),
-            at_ms: now_ms,
-            http_method: "POST".to_owned(),
-            path: "/api/rpc".to_owned(),
-            rpc_method: Some("app.state".to_owned()),
-            status: 200,
-            req_bytes: 0,
-            resp_bytes: raw_len,
-            response_json: Some(state.clone()),
-        });
-        self.apply_refreshed_snapshot(state, now_ms)
+        let _ = self.refresh_server_snapshot_if_changed_world(world)?;
+        Ok(())
+    }
+
+    fn has_in_flight_snapshot_refresh(&self) -> bool {
+        self.in_flight.iter().any(|item| match item {
+            InFlightWebRpc::WaitingUplink {
+                is_snapshot_refresh,
+                ..
+            }
+            | InFlightWebRpc::InFlightTurmoil {
+                is_snapshot_refresh,
+                ..
+            }
+            | InFlightWebRpc::WaitingDownlink {
+                is_snapshot_refresh,
+                ..
+            } => *is_snapshot_refresh,
+        })
     }
 
     /// Executes `POST /api/rpc app.state` with `if_none_match` over real cross-host
     /// `turmoil::net::TcpStream` from `"web-client"` to `(self.host_name, SIM_WEB_PORT)`.
+    /// Coalesces with any already in-flight `app.state` refresh first so two concurrent
+    /// requests never send the same stale `if_none_match` ETag.
     pub fn refresh_server_snapshot_if_changed_world(
         &mut self,
         world: &mut SimWorld,
     ) -> Result<(bool, usize)> {
+        if self.has_in_flight_snapshot_refresh() {
+            self.pump_until(world, 15_000, true, |sess, _| {
+                Ok(!sess.has_in_flight_snapshot_refresh())
+            })?;
+        }
         let etag = self
             .driver
             .backend
@@ -1571,6 +1605,7 @@ impl WebUiSimSession {
         }
         let (val, raw_len) =
             world.web_rpc_raw(&self.host_name, &self.session_token, "app.state", params)?;
+        self.refresh_requested.store(false, Ordering::SeqCst);
         let now_ms = world.now_ms();
         self.wire_log.record_http_call(WebHttpWireCall {
             host: self.host_name.clone(),
@@ -1584,21 +1619,6 @@ impl WebUiSimSession {
             response_json: Some(val.clone()),
         });
         self.apply_if_changed_snapshot(val, now_ms)
-    }
-
-    fn apply_refreshed_snapshot(&mut self, state: Value, now_ms: u64) -> Result<()> {
-        self.http_app_state_calls.fetch_add(1, Ordering::SeqCst);
-        let snap: Snapshot = serde_json::from_value(state["snapshot"].clone())?;
-        if let Some(backend) = self.driver.backend.as_ref() {
-            backend.set_state_hash(
-                state["state_hash"]
-                    .as_str()
-                    .or(snap.state_hash.as_deref())
-                    .map(str::to_owned),
-            );
-        }
-        self.engine.lock().unwrap().update_server_snapshot(snap);
-        self.push_projected_snapshot_to_ui(now_ms)
     }
 
     fn apply_if_changed_snapshot(&mut self, val: Value, now_ms: u64) -> Result<(bool, usize)> {
@@ -1987,9 +2007,57 @@ impl WebUiSimSession {
         // Dispatch ready HTTP `/api/rpc` calls over real cross-host `turmoil::net::TcpStream`
         // from `"web-client"` to `(self.host_name, SIM_WEB_PORT)` BEFORE stepping world, so
         // warm keep-alive requests arrive on the server in the very next virtual tick!
+        let is_offline = *self.offline.lock().unwrap();
         let mut next_flight = Vec::with_capacity(self.in_flight.len());
         let mut completed_outbox_or_ui = Vec::new();
         for item in self.in_flight.drain(..) {
+            if is_offline {
+                match item {
+                    InFlightWebRpc::WaitingUplink {
+                        method,
+                        params,
+                        response,
+                        outbox_op_id,
+                        is_snapshot_refresh,
+                        ..
+                    } => {
+                        completed_outbox_or_ui.push((
+                            method,
+                            params,
+                            Err(anyhow!("WebUI offline: network partitioned")),
+                            Some(response),
+                            outbox_op_id,
+                            is_snapshot_refresh,
+                        ));
+                    }
+                    InFlightWebRpc::InFlightTurmoil {
+                        method,
+                        params,
+                        response,
+                        outbox_op_id,
+                        is_snapshot_refresh,
+                        ..
+                    }
+                    | InFlightWebRpc::WaitingDownlink {
+                        method,
+                        params,
+                        response,
+                        outbox_op_id,
+                        is_snapshot_refresh,
+                        ..
+                    } => {
+                        completed_outbox_or_ui.push((
+                            method,
+                            params,
+                            Err(anyhow!("WebUI offline: network partitioned")),
+                            response,
+                            outbox_op_id,
+                            is_snapshot_refresh,
+                        ));
+                    }
+                }
+                continue;
+            }
             match item {
                 InFlightWebRpc::WaitingUplink {
                     method,

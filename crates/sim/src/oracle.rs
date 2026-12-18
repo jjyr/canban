@@ -2099,7 +2099,13 @@ impl InvariantOracle {
                 }
             }
 
+            let mut seen_terms = BTreeSet::new();
             for t in &merged.terminals {
+                ensure!(
+                    seen_terms.insert(t.id.as_str()),
+                    "[{client_name}] duplicate Terminal ID {} in merged snapshot",
+                    t.id
+                );
                 if let Some(owner) = merged.entity_hosts.get(&t.id) {
                     ensure!(
                         known_hosts.contains(owner.as_str()),
@@ -2108,7 +2114,13 @@ impl InvariantOracle {
                     );
                 }
             }
+            let mut seen_runs = BTreeSet::new();
             for r in &merged.workflow_runs {
+                ensure!(
+                    seen_runs.insert(r.id.as_str()),
+                    "[{client_name}] duplicate WorkflowRun ID {} in merged snapshot",
+                    r.id
+                );
                 if let Some(owner) = merged.entity_hosts.get(&r.id) {
                     ensure!(
                         known_hosts.contains(owner.as_str()),
@@ -5070,7 +5082,12 @@ pub fn assert_host_converged(
     let mut merged_runs: BTreeMap<String, &WorkflowRun> = BTreeMap::new();
     for r in &merged.workflow_runs {
         if owner_of(&r.id) == host_id {
-            merged_runs.insert(strip_host_prefix(&r.id), r);
+            let raw_id = strip_host_prefix(&r.id);
+            ensure!(
+                merged_runs.insert(raw_id, r).is_none(),
+                "[{host_id}] duplicate WorkflowRun ID {} in client merged_snapshot",
+                r.id
+            );
         }
     }
     ensure!(
@@ -5095,7 +5112,12 @@ pub fn assert_host_converged(
     let mut merged_terms: BTreeMap<String, &canban_types::TerminalEntry> = BTreeMap::new();
     for t in &merged.terminals {
         if owner_of(&t.id) == host_id {
-            merged_terms.insert(strip_host_prefix(&t.id), t);
+            let raw_id = strip_host_prefix(&t.id);
+            ensure!(
+                merged_terms.insert(raw_id, t).is_none(),
+                "[{host_id}] duplicate Terminal ID {} in client merged_snapshot",
+                t.id
+            );
         }
     }
     ensure!(
