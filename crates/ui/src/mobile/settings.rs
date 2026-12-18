@@ -1336,6 +1336,49 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                 .into_element();
 
             let mut account_rows = vec![sign_out_row];
+            if crate::backend_web::pwa_installable() {
+                let install_row = press_target()
+                    .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                    .w_full()
+                    .min_h(px(50.))
+                    .px_4()
+                    .py_2p5()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .cursor_pointer()
+                    .active(|s| s.opacity(0.72).scale(0.99))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(
+                                icon_tinted(Icon::Update, ACCENT)
+                                    .w(px(ROW_ICON_SIZE))
+                                    .h(px(ROW_ICON_SIZE))
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                text("Install App")
+                                    .text_size(px(MOBILE_BODY))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ACCENT)
+                                    .truncate()
+                                    .min_w(px(0.)),
+                            ),
+                    )
+                    .child(status("Install", Tone::Info).flex_shrink_0())
+                    .on_press(move |_: &()| {
+                        trigger_haptic(Haptic::Selection);
+                        crate::backend_web::prompt_pwa_install();
+                    })
+                    .into_element();
+                account_rows.insert(0, install_row);
+            }
             if crate::backend_web::sw_update_ready() {
                 let update_row = press_target()
                     .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)

@@ -82,6 +82,13 @@ pub fn now_ms() -> u64 {
     nsh_core::time::unix_ms().max(0.0) as u64
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PickedWebImage {
+    pub name: String,
+    pub media_type: String,
+    pub data_base64: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebPushStatus {
     #[serde(default)]
@@ -349,6 +356,8 @@ struct WebState {
     pending_navigate_url: Option<String>,
     sw_update_ready: Option<Signal<bool>>,
     sw_update_ready_value: bool,
+    pwa_installable: Option<Signal<bool>>,
+    pwa_installable_value: bool,
 }
 
 impl Default for WebState {
@@ -431,6 +440,8 @@ impl Default for WebState {
             pending_navigate_url: None,
             sw_update_ready: None,
             sw_update_ready_value: false,
+            pwa_installable: None,
+            pwa_installable_value: false,
         }
     }
 }
@@ -1798,6 +1809,25 @@ pub fn set_app_badge(count: usize) {
 /// Triggers the waiting Service Worker to skip waiting and reload the page.
 pub fn apply_sw_update() {
     host_post("canban:sw:apply_update", json!({}));
+}
+
+/// Synchronizes the browser URL `#hash` and `document.title` without disrupting history state.
+pub fn sync_url_and_title(hash: &str, title: &str) {
+    host_post("canban:url:sync", json!({ "hash": hash, "title": title }));
+}
+
+/// Opens the browser image file picker and returns normalized base64-encoded image attachments.
+pub async fn pick_web_images() -> Vec<PickedWebImage> {
+    let Ok(val) = host_call("canban:file:pick_image", json!({})).await else {
+        return Vec::new();
+    };
+    if val.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Vec::new();
+    }
+    val.get("images")
+        .cloned()
+        .and_then(|v| serde_json::from_value::<Vec<PickedWebImage>>(v).ok())
+        .unwrap_or_default()
 }
 
 async fn fetch_json(
@@ -4290,32 +4320,45 @@ fn set_push_test_status_val(msg: impl Into<String>) {
 
 pub fn install_push_bridge() {
     install_root_owner();
-    let (need_status, need_busy, need_error, need_test, need_sw, sw_initial, already) =
-        STATE.with(|s| {
-            let mut st = s.borrow_mut();
-            let need_status = st.push_status.is_none();
-            let need_busy = st.push_busy.is_none();
-            let need_error = st.push_error.is_none();
-            let need_test = st.push_test_status.is_none();
-            let need_sw = st.sw_update_ready.is_none();
-            let sw_initial = st.sw_update_ready_value;
-            let already = if st.push_installed {
-                true
-            } else {
-                st.push_installed = true;
-                false
-            };
-            (
-                need_status,
-                need_busy,
-                need_error,
-                need_test,
-                need_sw,
-                sw_initial,
-                already,
-            )
-        });
-    if need_status || need_busy || need_error || need_test || need_sw {
+    let (
+        need_status,
+        need_busy,
+        need_error,
+        need_test,
+        need_sw,
+        sw_initial,
+        need_pwa,
+        pwa_initial,
+        already,
+    ) = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let need_status = st.push_status.is_none();
+        let need_busy = st.push_busy.is_none();
+        let need_error = st.push_error.is_none();
+        let need_test = st.push_test_status.is_none();
+        let need_sw = st.sw_update_ready.is_none();
+        let sw_initial = st.sw_update_ready_value;
+        let need_pwa = st.pwa_installable.is_none();
+        let pwa_initial = st.pwa_installable_value;
+        let already = if st.push_installed {
+            true
+        } else {
+            st.push_installed = true;
+            false
+        };
+        (
+            need_status,
+            need_busy,
+            need_error,
+            need_test,
+            need_sw,
+            sw_initial,
+            need_pwa,
+            pwa_initial,
+            already,
+        )
+    });
+    if need_status || need_busy || need_error || need_test || need_sw || need_pwa {
         let created = run_in_root_owner(|| {
             (
                 need_status.then(|| signal(WebPushStatus::default())),
@@ -4323,6 +4366,7 @@ pub fn install_push_bridge() {
                 need_error.then(|| signal(String::new())),
                 need_test.then(|| signal(String::new())),
                 need_sw.then(|| signal(sw_initial)),
+                need_pwa.then(|| signal(pwa_initial)),
             )
         });
         STATE.with(|s| {
@@ -4341,6 +4385,9 @@ pub fn install_push_bridge() {
             }
             if st.sw_update_ready.is_none() {
                 st.sw_update_ready = created.4;
+            }
+            if st.pwa_installable.is_none() {
+                st.pwa_installable = created.5;
             }
         });
     }
@@ -4497,6 +4544,20 @@ pub fn install_push_bridge() {
             }
         });
     });
+
+    on_host_event("canban:pwa:installable", |payload| {
+        let available = payload
+            .get("available")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            st.pwa_installable_value = available;
+            if let Some(sig) = st.pwa_installable {
+                let _ = sig.try_set(available);
+            }
+        });
+    });
 }
 
 /// Reactive signal indicating a newer Service Worker bundle is waiting to activate.
@@ -4506,6 +4567,30 @@ pub fn sw_update_ready() -> bool {
         .with(|s| s.borrow().sw_update_ready)
         .map(|sig| sig.get())
         .unwrap_or(false)
+}
+
+/// Reactive signal indicating the browser has a deferred A2HS install prompt ready.
+pub fn pwa_installable() -> bool {
+    install_push_bridge();
+    STATE
+        .with(|s| s.borrow().pwa_installable)
+        .map(|sig| sig.get())
+        .unwrap_or(false)
+}
+
+/// Triggers the deferred browser A2HS install prompt and clears `pwa_installable()`.
+pub fn prompt_pwa_install() {
+    install_push_bridge();
+    spawn_root(async move {
+        let _ = host_call("canban:pwa:prompt_install", json!({})).await;
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            st.pwa_installable_value = false;
+            if let Some(sig) = st.pwa_installable {
+                let _ = sig.try_set(false);
+            }
+        });
+    });
 }
 
 pub fn set_on_navigate(cb: impl Fn(String) + 'static) {

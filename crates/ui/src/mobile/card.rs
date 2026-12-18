@@ -18,7 +18,7 @@ use super::{
 use crate::presenter::*;
 #[cfg(not(target_arch = "wasm32"))]
 use canban_terminal::TerminalView;
-use canban_types::Card;
+use canban_types::{Card, MergeStrategy, WorkflowDefinition, WorkflowStep};
 use canban_ui_kit::{tokens::*, *};
 use nsh_base::nav_page;
 use nsh_core::{
@@ -32,6 +32,344 @@ use serde_json::json;
 enum WorkflowRetryKind {
     Deliver,
     Agent(String),
+}
+
+thread_local! {
+    static PENDING_REWORK_QUOTE: std::cell::RefCell<Option<(String, String)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn set_pending_rework_quote(card_id: String, quote: String) {
+    PENDING_REWORK_QUOTE.with(|cell| *cell.borrow_mut() = Some((card_id, quote)));
+}
+
+fn take_pending_rework_quote(card_id: &str) -> Option<String> {
+    PENDING_REWORK_QUOTE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.as_ref().is_some_and(|(id, _)| id == card_id) {
+            slot.take().map(|(_, q)| q)
+        } else {
+            None
+        }
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MobileStepStatus {
+    Done,
+    Active,
+    Waiting,
+    Failed,
+    Pending,
+}
+
+#[derive(Clone, PartialEq)]
+struct MobileWorkflowStepItem {
+    label: String,
+    status: MobileStepStatus,
+}
+
+#[derive(Clone, PartialEq)]
+struct MobileMergeQueueStatus {
+    pos: usize,
+    total: usize,
+    pause_reason: Option<String>,
+}
+
+#[derive(Clone, PartialEq)]
+struct MobileWorkflowStrip {
+    workflow_name: String,
+    run_state: String,
+    steps: Vec<MobileWorkflowStepItem>,
+    queue: Option<MobileMergeQueueStatus>,
+    manual_trigger: Option<(String, String)>,
+    can_deliver_trigger: bool,
+}
+
+#[derive(Clone, PartialEq)]
+struct MobilePrInfo {
+    number: u64,
+    status_label: String,
+    status_tone: Tone,
+    ci_label: Option<(String, Tone)>,
+}
+
+fn ordered_workflow_steps(definition: &WorkflowDefinition) -> Vec<String> {
+    let mut order = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    fn walk(
+        id: &str,
+        definition: &WorkflowDefinition,
+        seen: &mut std::collections::BTreeSet<String>,
+        order: &mut Vec<String>,
+    ) {
+        if !seen.insert(id.to_owned()) {
+            return;
+        }
+        let Some(step) = definition.steps.get(id) else {
+            return;
+        };
+        if !matches!(step, WorkflowStep::Complete) {
+            order.push(id.to_owned());
+        }
+        if let Some(next) = step.next() {
+            walk(next, definition, seen, order);
+        }
+        if let WorkflowStep::Condition {
+            then, otherwise, ..
+        } = step
+        {
+            walk(then, definition, seen, order);
+            walk(otherwise, definition, seen, order);
+        }
+    }
+    for id in definition.entries.values() {
+        walk(id, definition, &mut seen, &mut order);
+    }
+    for id in definition.steps.keys() {
+        walk(id, definition, &mut seen, &mut order);
+    }
+    order
+}
+
+fn workflow_step_short_label(id: &str, step: &WorkflowStep) -> String {
+    match step {
+        WorkflowStep::Agent { .. } => id.strip_prefix("agent:").unwrap_or(id).to_owned(),
+        WorkflowStep::Script { .. } => id.strip_prefix("script:").unwrap_or(id).to_owned(),
+        WorkflowStep::Move { column, .. } => format!("→ {column}"),
+        WorkflowStep::Approval { .. } => "Approval".to_owned(),
+        WorkflowStep::Deliver { strategy, .. } => match strategy {
+            MergeStrategy::Rebase => "Rebase".to_owned(),
+            MergeStrategy::Squash => "Squash".to_owned(),
+            MergeStrategy::Merge => "Merge".to_owned(),
+        },
+        WorkflowStep::Condition { .. } => "Check".to_owned(),
+        WorkflowStep::Notify { .. } => "Notify".to_owned(),
+        WorkflowStep::Admit { .. } => "Admit".to_owned(),
+        WorkflowStep::BotPost { bot, .. } => format!("@{bot}"),
+        WorkflowStep::BotAsk { bot, .. } => format!("@{bot}"),
+        WorkflowStep::Complete => "Done".to_owned(),
+    }
+}
+
+enum CardBodySegment {
+    Prose(String),
+    CodeBlock { language: String, code: String },
+}
+
+fn parse_fence_open(line: &str) -> Option<(char, usize, String)> {
+    let stripped = line.trim_end_matches(['\r', '\n']);
+    let leading_spaces = stripped.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let rest = &stripped[leading_spaces..];
+    let fence_char = rest.chars().next()?;
+    if fence_char != '`' && fence_char != '~' {
+        return None;
+    }
+    let fence_len = rest.chars().take_while(|&c| c == fence_char).count();
+    if fence_len < 3 {
+        return None;
+    }
+    let info = rest[fence_len..].trim();
+    if fence_char == '`' && info.contains('`') {
+        return None;
+    }
+    let language = info
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    Some((fence_char, fence_len, language))
+}
+
+fn is_fence_close(line: &str, fence_char: char, fence_len: usize) -> bool {
+    let stripped = line.trim_end_matches(['\r', '\n']);
+    let leading_spaces = stripped.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return false;
+    }
+    let rest = &stripped[leading_spaces..];
+    let count = rest.chars().take_while(|&c| c == fence_char).count();
+    count >= fence_len && rest[count..].trim().is_empty()
+}
+
+fn split_card_body_segments(source: &str) -> Vec<CardBodySegment> {
+    let mut segments = Vec::new();
+    let mut prose = String::new();
+    let mut active_fence: Option<(char, usize, String, String)> = None;
+
+    for line in source.split_inclusive('\n') {
+        if let Some((fc, flen, lang, mut code)) = active_fence.take() {
+            if is_fence_close(line, fc, flen) {
+                if code.ends_with('\n') {
+                    code.pop();
+                    if code.ends_with('\r') {
+                        code.pop();
+                    }
+                }
+                segments.push(CardBodySegment::CodeBlock {
+                    language: lang,
+                    code,
+                });
+            } else {
+                code.push_str(line);
+                active_fence = Some((fc, flen, lang, code));
+            }
+        } else if let Some((fc, flen, lang)) = parse_fence_open(line) {
+            if !prose.trim().is_empty() {
+                segments.push(CardBodySegment::Prose(
+                    prose.trim_end_matches(['\r', '\n']).to_owned(),
+                ));
+            }
+            prose.clear();
+            active_fence = Some((fc, flen, lang, String::new()));
+        } else {
+            prose.push_str(line);
+        }
+    }
+
+    if let Some((_, _, lang, mut code)) = active_fence {
+        if code.ends_with('\n') {
+            code.pop();
+            if code.ends_with('\r') {
+                code.pop();
+            }
+        }
+        segments.push(CardBodySegment::CodeBlock {
+            language: lang,
+            code,
+        });
+    } else if !prose.trim().is_empty() {
+        segments.push(CardBodySegment::Prose(
+            prose.trim_end_matches(['\r', '\n']).to_owned(),
+        ));
+    }
+
+    segments
+}
+
+fn render_mobile_card_body(ui: Ui, source: &str) -> View {
+    let segments = split_card_body_segments(source);
+    let mut col = view().w_full().min_w(px(0.)).gap_2p5();
+    for seg in segments {
+        match seg {
+            CardBodySegment::Prose(prose) => {
+                col = col.child(
+                    canban_ui_kit::markdown::reader(move || prose.clone())
+                        .text_size(px(MOBILE_BODY))
+                        .line_height(px(24.))
+                        .on_link_press(move |e: &nsh_base::TextViewLinkPressEvent| {
+                            crate::links::open(ui, &e.url);
+                        }),
+                );
+            }
+            CardBodySegment::CodeBlock { language, code } => {
+                let lang_label = if language.is_empty() {
+                    "code".to_owned()
+                } else {
+                    language
+                };
+                let code_copy = code.clone();
+                let copied = signal(false);
+                let epoch = signal(0_u64);
+                let copy_btn = press_target()
+                    .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                    .min_h(px(44.))
+                    .min_w(px(44.))
+                    .px_2p5()
+                    .flex_shrink_0()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .cursor_pointer()
+                    .active(|s| s.opacity(0.65).scale(0.96))
+                    .accessibility_label(Some(SharedString::from("Copy code")))
+                    .child(dynamic(move || {
+                        if copied.get() {
+                            text("Copied")
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(SUCCESS)
+                                .pointer_events(PointerEvents::None)
+                                .into_element()
+                        } else {
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .pointer_events(PointerEvents::None)
+                                .child(icon_tinted(Icon::Copy, ACCENT).w(px(13.)).h(px(13.)))
+                                .child(
+                                    text("Copy")
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ACCENT),
+                                )
+                                .into_element()
+                        }
+                    }))
+                    .on_press(move |_: &()| {
+                        trigger_haptic(Haptic::Selection);
+                        copy_text(ui, code_copy.clone());
+                        let next = epoch.get_untracked().wrapping_add(1);
+                        epoch.set(next);
+                        copied.set(true);
+                        set_timeout(std::time::Duration::from_millis(1500), move || {
+                            if epoch.try_get() == Some(next) {
+                                let _ = copied.try_set(false);
+                            }
+                        });
+                    });
+
+                col = col.child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.))
+                        .rounded(px(8.))
+                        .bg(INSET)
+                        .overflow_hidden()
+                        .child(
+                            view()
+                                .w_full()
+                                .min_h(px(44.))
+                                .pl_3()
+                                .pr_1()
+                                .border_b_1()
+                                .border_color(BORDER)
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    text(lang_label)
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(11.5))
+                                        .text_color(MUTED)
+                                        .truncate()
+                                        .min_w(px(0.)),
+                                )
+                                .child(copy_btn),
+                        )
+                        .child(
+                            scroll().horizontal().w_full().min_w(px(0.)).child(
+                                view().px_3().py_2p5().child(
+                                    text(code)
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(12.5))
+                                        .line_height(px(19.))
+                                        .text_color(TEXT)
+                                        .select_text(),
+                                ),
+                            ),
+                        ),
+                );
+            }
+        }
+    }
+    col
 }
 
 fn is_global_project(project_id: &str) -> bool {
@@ -61,6 +399,9 @@ struct CardHeaderModel {
     assignee: Option<String>,
     assignee_icon: Option<Icon>,
     active: bool,
+    hold_auto_merge: bool,
+    workflow_strip: Option<MobileWorkflowStrip>,
+    pr_info: Option<MobilePrInfo>,
     profiles: Vec<(String, Icon)>,
 }
 
@@ -195,6 +536,141 @@ fn build_card_model(ui: Ui, card_id: &str) -> Option<CardHeaderModel> {
                 .map(|p| crate::runtimes::provider(p).0)
                 .unwrap_or_else(|| crate::runtimes::agent_icon(aid))
         });
+
+        let queue =
+            s.merge_queue_status(&card.id)
+                .map(|(pos, total, head)| MobileMergeQueueStatus {
+                    pos,
+                    total,
+                    pause_reason: head.queue_pause_reason().map(str::to_owned),
+                });
+        let manual_trigger = {
+            let enabled_sources: std::collections::BTreeMap<&str, &canban_types::WorkflowSource> =
+                s.workflow_sources
+                    .iter()
+                    .filter(|src| src.project_id == card.project_id)
+                    .map(|src| (src.workflow_id.as_str(), src))
+                    .collect();
+            let mut latest = std::collections::BTreeMap::new();
+            for w in s
+                .workflow_revisions
+                .iter()
+                .filter(|w| w.project_id == card.project_id)
+            {
+                latest.insert(w.workflow_id.clone(), w);
+            }
+            latest.into_values().find_map(|w| {
+                w.definition.entries.keys().find_map(|entry| {
+                    let ok = enabled_sources
+                        .get(w.workflow_id.as_str())
+                        .is_none_or(|src| {
+                            src.enabled
+                                && src
+                                    .rules
+                                    .get(entry)
+                                    .is_some_and(|r| r.enabled && r.event == "manual")
+                        });
+                    ok.then(|| (w.workflow_id.clone(), entry.clone()))
+                })
+            })
+        };
+        let active_run = s
+            .workflow_runs
+            .iter()
+            .find(|r| r.active() && r.card_id.as_deref() == Some(card.id.as_str()));
+        let can_deliver_trigger =
+            card.active() && !card.resolved() && card.worktree.is_some() && card.delivery.is_none();
+        let workflow_strip = if let Some(run) = active_run {
+            let steps = ordered_workflow_steps(&run.definition)
+                .into_iter()
+                .filter_map(|step_id| {
+                    let step = run.definition.steps.get(&step_id)?;
+                    let status = if run.step.as_deref() == Some(step_id.as_str()) {
+                        if run.error.is_some() || run.state == "failed" {
+                            MobileStepStatus::Failed
+                        } else if matches!(
+                            run.state.as_str(),
+                            "waiting_approval" | "waiting_delivery" | "stale" | "blocked"
+                        ) {
+                            MobileStepStatus::Waiting
+                        } else {
+                            MobileStepStatus::Active
+                        }
+                    } else if run.outputs.contains_key(&step_id)
+                        || run
+                            .history
+                            .iter()
+                            .any(|h| h["step"].as_str() == Some(step_id.as_str()))
+                    {
+                        MobileStepStatus::Done
+                    } else {
+                        MobileStepStatus::Pending
+                    };
+                    Some(MobileWorkflowStepItem {
+                        label: workflow_step_short_label(&step_id, step),
+                        status,
+                    })
+                })
+                .collect();
+            Some(MobileWorkflowStrip {
+                workflow_name: run.definition.name.clone(),
+                run_state: run.state.clone(),
+                steps,
+                queue,
+                manual_trigger,
+                can_deliver_trigger,
+            })
+        } else {
+            queue.map(|q| MobileWorkflowStrip {
+                workflow_name: "Merge Queue".to_owned(),
+                run_state: if card.hold_auto_merge {
+                    "held".to_owned()
+                } else {
+                    "queued".to_owned()
+                },
+                steps: Vec::new(),
+                queue: Some(q),
+                manual_trigger,
+                can_deliver_trigger,
+            })
+        };
+
+        let pr_info = if let Some(pr) = &card.pull_request {
+            let (status_label, status_tone) = if pr.merged {
+                ("Merged".to_owned(), Tone::Highlight)
+            } else if pr.state.eq_ignore_ascii_case("closed") {
+                ("Closed".to_owned(), Tone::Danger)
+            } else {
+                ("Open".to_owned(), Tone::Success)
+            };
+            let ci_label = pr
+                .checks_summary
+                .as_ref()
+                .and_then(|c| match c.state.as_str() {
+                    "success" => Some(("CI passing".to_owned(), Tone::Success)),
+                    "failure" => Some(("CI failed".to_owned(), Tone::Danger)),
+                    "running" => Some(("CI running".to_owned(), Tone::Info)),
+                    _ => None,
+                });
+            Some(MobilePrInfo {
+                number: pr.number,
+                status_label,
+                status_tone,
+                ci_label,
+            })
+        } else if card.is_github_pr()
+            && let Some(source) = card.github_issue()
+        {
+            Some(MobilePrInfo {
+                number: source.number,
+                status_label: "Open".to_owned(),
+                status_tone: Tone::Success,
+                ci_label: None,
+            })
+        } else {
+            None
+        };
+
         Some(CardHeaderModel {
             id: card.id.clone(),
             number: card.number,
@@ -220,6 +696,9 @@ fn build_card_model(ui: Ui, card_id: &str) -> Option<CardHeaderModel> {
             assignee: card.assignee.clone(),
             assignee_icon,
             active: card.active(),
+            hold_auto_merge: card.hold_auto_merge,
+            workflow_strip,
+            pr_info,
             profiles,
         })
     })
@@ -498,17 +977,260 @@ fn conversation_view(
                         .p_3p5()
                         .rounded(px(10.))
                         .bg(SURFACE)
-                        .child(
-                            canban_ui_kit::markdown::reader(move || body_md.clone())
-                                .text_size(px(MOBILE_BODY))
-                                .line_height(px(24.))
-                                .on_link_press(move |e: &nsh_base::TextViewLinkPressEvent| {
-                                    crate::links::open(ui, &e.url);
-                                }),
-                        )
+                        .child(render_mobile_card_body(ui, &body_md))
                 },
             ));
         }
+
+        if let Some(wf) = m.workflow_strip.clone() {
+            let cid_trigger = m.id.clone();
+            let cid_hold = m.id.clone();
+            let rev_wf = m.revision;
+            let held = m.hold_auto_merge;
+            let manual_trigger = wf.manual_trigger.clone();
+            let can_trigger = manual_trigger.is_some() || wf.can_deliver_trigger;
+
+            let state_tone = match wf.run_state.as_str() {
+                "failed" | "blocked" => Tone::Danger,
+                "waiting_approval" | "waiting_delivery" | "stale" | "held" => Tone::Attention,
+                "running" | "waiting_agent" | "queued" => Tone::Info,
+                _ => Tone::Neutral,
+            };
+
+            let mut wf_header =
+                view()
+                    .w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .min_w(px(0.))
+                            .child(
+                                icon_tinted(Icon::GitMerge, ACCENT)
+                                    .w(px(14.))
+                                    .h(px(14.))
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                text(wf.workflow_name)
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(TEXT)
+                                    .truncate()
+                                    .min_w(px(0.)),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_shrink_0()
+                            .child(status(wf.run_state.replace('_', " "), state_tone))
+                            .children(wf.queue.as_ref().map(|q| {
+                                status(format!("Queue #{}/{}", q.pos, q.total), Tone::Info)
+                            })),
+                    );
+            if let Some(pause) = wf.queue.as_ref().and_then(|q| q.pause_reason.clone()) {
+                wf_header = wf_header.child(mobile_footnote(pause).w_full());
+            }
+
+            let mut wf_strip = view()
+                .w_full()
+                .pt_2()
+                .gap_2()
+                .child(hairline_divider())
+                .child(wf_header);
+
+            if !wf.steps.is_empty() {
+                wf_strip = wf_strip.child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .children(wf.steps.into_iter().map(|step| {
+                            let (ic, fg, bg) = match step.status {
+                                MobileStepStatus::Done => (Icon::Check, SUCCESS, SUCCESS_SURFACE),
+                                MobileStepStatus::Active => (Icon::Zap, ACCENT, SELECTED),
+                                MobileStepStatus::Waiting => {
+                                    (Icon::CirclePause, ATTENTION, ATTENTION_SURFACE)
+                                }
+                                MobileStepStatus::Failed => {
+                                    (Icon::TriangleAlert, DANGER, DANGER_SURFACE)
+                                }
+                                MobileStepStatus::Pending => (Icon::Clock, MUTED, SURFACE),
+                            };
+                            view()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(6.))
+                                .bg(bg)
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(icon_tinted(ic, fg).w(px(12.)).h(px(12.)).flex_shrink_0())
+                                .child(
+                                    text(step.label)
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(fg),
+                                )
+                        })),
+                );
+            }
+
+            let mut wf_actions = view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2();
+            if can_trigger {
+                wf_actions = wf_actions.child(
+                    mobile_inline_button("Trigger", Variant::Secondary, move |_| {
+                        if !crate::backend::is_connected() {
+                            ui.notify("Triggered workflow");
+                            return;
+                        }
+                        if let Some((wid, entry)) = &manual_trigger {
+                            dispatch(
+                                ui,
+                                "workflow.start",
+                                json!({
+                                    "workflow_id": wid,
+                                    "card_id": cid_trigger,
+                                    "entry": entry,
+                                }),
+                            );
+                        } else {
+                            dispatch(
+                                ui,
+                                "workflow.deliver",
+                                json!({
+                                    "card_id": cid_trigger,
+                                    "revision": rev_wf,
+                                }),
+                            );
+                        }
+                    })
+                    .flex_1(),
+                );
+            }
+            wf_actions = wf_actions.child(
+                mobile_inline_button(
+                    if held {
+                        "Resume Auto-Merge"
+                    } else {
+                        "Hold Auto-Merge"
+                    },
+                    if held {
+                        Variant::Primary
+                    } else {
+                        Variant::Secondary
+                    },
+                    move |_| {
+                        crate::presenter::hold_auto_merge(ui, &cid_hold, rev_wf, !held);
+                    },
+                )
+                .disabled(move || ui.is_method_pending("card.hold_auto_merge"))
+                .flex_1(),
+            );
+            wf_strip = wf_strip.child(wf_actions);
+            ctx = ctx.child(wf_strip);
+        }
+
+        if let Some(pr) = m.pr_info.clone() {
+            let cid_review = m.id.clone();
+            let cid_link = m.id.clone();
+            ctx = ctx.child(
+                view()
+                    .w_full()
+                    .pt_2()
+                    .gap_2()
+                    .child(hairline_divider())
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        icon_tinted(Icon::GitHub, TEXT)
+                                            .w(px(14.))
+                                            .h(px(14.))
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        text(format!("PR #{}", pr.number))
+                                            .text_size(px(14.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(TEXT)
+                                            .tabular_nums(),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(status(pr.status_label, pr.status_tone))
+                                    .children(pr.ci_label.map(|(lbl, tone)| status(lbl, tone))),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                mobile_inline_button(
+                                    move || {
+                                        if ui.is_method_pending("review.run_agent") {
+                                            "Reviewing…"
+                                        } else {
+                                            "AI Review"
+                                        }
+                                    },
+                                    Variant::Secondary,
+                                    move |_| {
+                                        crate::review::start_agent_review(
+                                            ui,
+                                            &cid_review,
+                                            None,
+                                            None,
+                                        );
+                                    },
+                                )
+                                .disabled(move || ui.is_method_pending("review.run_agent"))
+                                .flex_1(),
+                            )
+                            .child(
+                                mobile_inline_button("Copy Link", Variant::Secondary, move |_| {
+                                    copy_text(ui, format!("/?card={cid_link}"));
+                                })
+                                .flex_1(),
+                            ),
+                    ),
+            );
+        }
+
         ctx = ctx.child(hairline_divider());
         col = col.child(ctx);
         col.into_element()
@@ -1168,7 +1890,7 @@ pub(crate) fn edit_card_sheet_body(
 }
 
 pub(crate) fn rework_sheet_body(ui: Ui, state: MobileState, card_id: String) -> impl IntoElement {
-    let feedback = signal(String::new());
+    let feedback = signal(take_pending_rework_quote(&card_id).unwrap_or_default());
     let cid_lookup = card_id.clone();
 
     let target = computed(move || {

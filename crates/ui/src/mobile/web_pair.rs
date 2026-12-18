@@ -32,6 +32,7 @@ pub fn CanbanWeb() -> impl IntoElement {
     let busy = signal(false);
     let error = signal(String::new());
     let pending_deep_link: Signal<Option<DeepLinkTarget>> = signal(None);
+    let initial_url_checked = signal(false);
 
     let (retry_tx, mut retry_rx) = unbounded_channel::<()>();
 
@@ -326,7 +327,7 @@ pub fn CanbanWeb() -> impl IntoElement {
     });
 
     // Apply any queued deep-link once authenticated, waiting for `ui.snapshot_ready` for
-    // both card links and action-only links so project/stage resolution never races cold boot.
+    // card, project, and action-only links so project/stage resolution never races cold boot.
     effect(move || {
         if phase.get() != AuthPhase::Authenticated {
             return;
@@ -334,14 +335,35 @@ pub fn CanbanWeb() -> impl IntoElement {
         let Some(target) = pending_deep_link.get() else {
             return;
         };
-        let needs_snapshot =
-            target.card_id.is_some() || (target.thread_id.is_none() && target.action_id.is_some());
+        let needs_snapshot = target.card_id.is_some()
+            || target.project_id.is_some()
+            || (target.thread_id.is_none() && target.action_id.is_some());
         if needs_snapshot && !ui.snapshot_ready.get() {
             return;
         }
         pending_deep_link.set(None);
         state.navigate_deep_link(ui, target);
         backend_web::clear_deep_link_query_params();
+    });
+
+    // Bidirectional `#hash` URL and `document.title` sync while authenticated.
+    let last_synced_url: Stored<(String, String)> = stored((String::new(), String::new()));
+    effect(move || {
+        if phase.get() != AuthPhase::Authenticated {
+            if last_synced_url.with(|pair| !pair.1.is_empty() && pair.1 != "Canban") {
+                last_synced_url.replace((String::new(), "Canban".to_owned()));
+                backend_web::sync_url_and_title("", "Canban");
+            }
+            return;
+        }
+        if !initial_url_checked.get() || pending_deep_link.get().is_some() {
+            return;
+        }
+        let next = state.current_web_hash_and_title(ui);
+        if last_synced_url.with(|prev| prev != &next) {
+            backend_web::sync_url_and_title(&next.0, &next.1);
+            last_synced_url.replace(next);
+        }
     });
 
     if let Some(mut events_rx) = ui.subscribe_backend() {
@@ -431,6 +453,7 @@ pub fn CanbanWeb() -> impl IntoElement {
         {
             let _ = pending_deep_link.try_set(Some(target));
         }
+        let _ = initial_url_checked.try_set(true);
         let pair_code = backend_web::current_pair_query_param().await;
 
         struct CancelTimerOnDrop(Option<Spawned<()>>);
@@ -664,40 +687,78 @@ pub fn CanbanWeb() -> impl IntoElement {
                         .child(
                             view()
                                 .w_full()
-                                .max_w(px(360.))
-                                .gap_4()
+                                .max_w(px(340.))
+                                .items_center()
+                                .gap_6()
                                 .child(
-                                    text("Canban")
-                                        .text_size(px(24.))
-                                        .font_weight(FontWeight::BOLD)
-                                        .letter_spacing(px(-0.4))
-                                        .text_color(TEXT),
+                                    view()
+                                        .items_center()
+                                        .gap_3()
+                                        .child(
+                                            view()
+                                                .w(px(52.))
+                                                .h(px(52.))
+                                                .rounded(px(14.))
+                                                .bg(INSET)
+                                                .border_1()
+                                                .border_color(BORDER)
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    icon_tinted(Icon::Board, ACCENT)
+                                                        .w(px(26.))
+                                                        .h(px(26.)),
+                                                ),
+                                        )
+                                        .child(
+                                            text("Canban")
+                                                .text_size(px(26.))
+                                                .font_weight(FontWeight::BOLD)
+                                                .letter_spacing(px(-0.5))
+                                                .text_color(TEXT),
+                                        ),
                                 )
+                                .child(view().w_full().h(px(1.)).bg(BORDER))
                                 .child(
-                                    mobile_field(code_input, "Pairing code")
-                                        .on_submit(move |_: &str| submit_enter()),
-                                )
-                                .child(when(
-                                    move || !error.with(String::is_empty),
-                                    move || {
-                                        text(move || error.get())
-                                            .text_size(px(13.))
-                                            .text_color(DANGER)
-                                    },
-                                ))
-                                .child(
-                                    mobile_button(
-                                        move || -> SharedString {
-                                            if busy.get() {
-                                                "Connecting…".into()
-                                            } else {
-                                                "Connect".into()
-                                            }
-                                        },
-                                        Variant::Primary,
-                                        move |_: &()| submit_btn(),
-                                    )
-                                    .disabled(move || busy.get()),
+                                    view()
+                                        .w_full()
+                                        .gap_3()
+                                        .child(
+                                            mobile_field(code_input, "00000000")
+                                                .h(px(52.))
+                                                .font_family(MONO_FONT)
+                                                .text_size(px(20.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .letter_spacing(px(4.))
+                                                .text_center()
+                                                .on_submit(move |_: &str| submit_enter()),
+                                        )
+                                        .child(when(
+                                            move || !error.with(String::is_empty),
+                                            move || {
+                                                text(move || error.get())
+                                                    .text_size(px(13.))
+                                                    .text_color(DANGER)
+                                                    .text_center()
+                                            },
+                                        ))
+                                        .child(
+                                            mobile_button(
+                                                move || -> SharedString {
+                                                    if busy.get() {
+                                                        "Connecting…".into()
+                                                    } else {
+                                                        "Connect".into()
+                                                    }
+                                                },
+                                                Variant::Primary,
+                                                move |_: &()| submit_btn(),
+                                            )
+                                            .accessibility_label(Some(SharedString::from(
+                                                "Connect",
+                                            )))
+                                            .disabled(move || busy.get()),
+                                        ),
                                 ),
                         )
                         .into_element()

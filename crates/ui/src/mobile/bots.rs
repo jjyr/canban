@@ -42,6 +42,7 @@ pub struct NestedExternalThreadRow {
     pub unread: u64,
     pub needs_you: usize,
     pub last_message_at: u64,
+    pub draft_preview: Option<String>,
     pub active_state: Option<AcpSessionState>,
     pub active_orchestration: Option<canban_types::ThreadOrchestrationBadge>,
 }
@@ -64,6 +65,7 @@ pub struct BotListRow {
     pub needs_you: usize,
     pub unread: u64,
     pub preview: Option<String>,
+    pub draft_preview: Option<String>,
     pub last_message_at: u64,
     pub active_state: Option<AcpSessionState>,
     pub active_orchestration: Option<canban_types::ThreadOrchestrationBadge>,
@@ -257,6 +259,7 @@ fn nested_threads_for_bot(
                 unread: t.unread_count,
                 needs_you,
                 last_message_at: t.last_message_at,
+                draft_preview: None,
                 active_state,
                 active_orchestration: t.active_orchestration.clone(),
             }
@@ -354,6 +357,7 @@ fn project_bot_row(
         needs_you,
         unread: primary_thread.map(|t| t.unread_count).unwrap_or(0),
         preview,
+        draft_preview: None,
         last_message_at: primary_thread.map(|t| t.last_message_at).unwrap_or(0),
         active_state,
         active_orchestration: primary_thread.and_then(|t| t.active_orchestration.clone()),
@@ -467,6 +471,7 @@ pub(crate) fn build_bots_list_with_host_runtimes(
                 needs_you,
                 unread: primary_thread.map(|t| t.unread_count).unwrap_or(0),
                 preview,
+                draft_preview: None,
                 last_message_at: primary_thread.map(|t| t.last_message_at).unwrap_or(0),
                 active_state,
                 active_orchestration: primary_thread.and_then(|t| t.active_orchestration.clone()),
@@ -518,6 +523,22 @@ fn channel_badge_pill(badge: &BotChannelBadge) -> View {
         )
 }
 
+fn draft_badge_pill() -> View {
+    let (bg, fg) = tone_colors(Tone::Attention);
+    view()
+        .px_1p5()
+        .py_0p5()
+        .rounded(px(4.))
+        .bg(bg)
+        .flex_shrink_0()
+        .child(
+            text("Draft")
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(fg),
+        )
+}
+
 fn render_bot_row(
     row: BotListRow,
     is_multi_host: bool,
@@ -526,6 +547,11 @@ fn render_bot_row(
 ) -> AnyElement {
     let tid = row.thread_id.clone();
     let is_active = row.active_state.is_some_and(|st| st.is_active());
+    let draft_text = row
+        .draft_preview
+        .as_deref()
+        .map(|raw| format_plain_preview(raw, 60))
+        .filter(|s| !s.is_empty());
     let preview_text = row
         .preview
         .as_deref()
@@ -572,7 +598,26 @@ fn render_bot_row(
         )
     });
 
-    let secondary_row: Option<AnyElement> = if let Some(preview) = preview_text {
+    let secondary_row: Option<AnyElement> = if let Some(draft) = draft_text {
+        Some(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .min_w(px(0.))
+                .child(draft_badge_pill())
+                .child(
+                    text(draft)
+                        .text_size(px(11.5))
+                        .text_color(TEXT)
+                        .opacity(0.84)
+                        .truncate()
+                        .flex_1()
+                        .min_w(px(0.)),
+                )
+                .into_element(),
+        )
+    } else if let Some(preview) = preview_text {
         Some(
             view()
                 .flex_row()
@@ -806,6 +851,12 @@ fn render_nested_external_row(
                 .items_center()
                 .gap_1p5()
                 .flex_shrink_0()
+                .children(
+                    row.draft_preview
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                        .then(draft_badge_pill),
+                )
                 .children((row.needs_you > 0).then(|| {
                     view()
                         .px_1p5()

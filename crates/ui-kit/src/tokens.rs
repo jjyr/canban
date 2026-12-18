@@ -4,9 +4,8 @@ use nsh_core::{
 };
 use std::{cell::RefCell, rc::Rc};
 thread_local! { static THEME: RefCell<Option<Signal<String>>> = const { RefCell::new(None) }; }
-/// Canban always uses dark native controls, independent of system appearance.
+/// Installs the default Canban theme and synchronizes native color scheme appearance.
 pub fn install_theme() {
-    set_color_scheme(Appearance::Dark);
     THEME.with(|p| *p.borrow_mut() = Some(signal(canban_themes::DEFAULT.into())));
     untracked(sync_nsh_tokens);
     super::scrollbar::install();
@@ -23,6 +22,11 @@ pub fn set_theme(name: &str) {
     });
 }
 fn sync_nsh_tokens() {
+    set_color_scheme(if current_theme().is_light() {
+        Appearance::Light
+    } else {
+        Appearance::Dark
+    });
     let mut t = nsh_base::Theme::default();
     t.set_color("background", BACKGROUND.resolve());
     t.set_color("foreground", TEXT.resolve());
@@ -80,20 +84,25 @@ impl ThemeColor {
         if self.0 == 16 {
             return AdaptiveColor::TRANSPARENT;
         }
+        let theme = current_theme();
         let color = if self.0 == 17 {
-            rgb(current_theme().chrome()[1]).to_hsla().lighten(0.05)
+            if theme.is_light() {
+                rgb(theme.chrome()[2]).to_hsla()
+            } else {
+                rgb(theme.chrome()[1]).to_hsla().lighten(0.05)
+            }
         } else if self.0 == 18 {
-            rgb(current_theme().highlight().0).to_hsla()
+            rgb(theme.highlight().0).to_hsla()
         } else if self.0 == 19 {
-            rgb(current_theme().highlight().1).to_hsla()
+            rgb(theme.highlight().1).to_hsla()
         } else if self.0 == 20 {
-            rgb(current_theme().elevated()).to_hsla()
+            rgb(theme.elevated()).to_hsla()
         } else if self.0 == 21 {
-            rgb(current_theme().danger_fill()).to_hsla()
+            rgb(theme.danger_fill()).to_hsla()
         } else if self.0 == 22 {
-            rgb(current_theme().attention_fill()).to_hsla()
+            rgb(theme.attention_fill()).to_hsla()
         } else {
-            rgb(current_theme().chrome()[self.0]).to_hsla()
+            rgb(theme.chrome()[self.0]).to_hsla()
         };
         AdaptiveColor {
             light: color,

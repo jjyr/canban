@@ -209,6 +209,7 @@ pub struct MobileState {
     pub discover_error: Signal<String>,
     pub joining_host_addrs: Signal<BTreeSet<String>>,
     pub force_onboarding: Signal<bool>,
+    pub pending_focus_action: Signal<Option<String>>,
 }
 
 impl Default for MobileState {
@@ -238,6 +239,7 @@ impl MobileState {
             discover_error: signal(String::new()),
             joining_host_addrs: signal(BTreeSet::new()),
             force_onboarding: signal(false),
+            pending_focus_action: signal(None),
         }
     }
 
@@ -410,6 +412,25 @@ impl MobileState {
         });
     }
 
+    pub(crate) fn open_tab_root(self, target_tab: MobileTab) {
+        let prev_tab = self.tab.get_untracked();
+        let prev_routes = self.stack.get_untracked();
+        batch(move || {
+            self.terminal_fullscreen.set(false);
+            self.sheet.set(None);
+            if prev_tab != target_tab {
+                self.tab_stacks.update(|all| {
+                    all[prev_tab.index() as usize] = prev_routes;
+                });
+            }
+            self.tab_stacks.update(|all| {
+                all[target_tab.index() as usize].clear();
+            });
+            self.tab.set(target_tab);
+            self.stack.set(Vec::new());
+        });
+    }
+
     pub(crate) fn open_tab_route(self, target_tab: MobileTab, route: MobileRoute) {
         let prev_tab = self.tab.get_untracked();
         let prev_routes = self.stack.get_untracked();
@@ -432,6 +453,9 @@ impl MobileState {
 
     pub fn navigate_deep_link(self, ui: Ui, target: DeepLinkTarget) {
         if let Some(thread_id) = target.thread_id {
+            if let Some(aid) = target.action_id {
+                self.pending_focus_action.set(Some(aid));
+            }
             self.open_tab_route(MobileTab::Chats, MobileRoute::Chat { thread_id });
             return;
         }
@@ -453,7 +477,7 @@ impl MobileState {
                 MobileTab::Board,
                 MobileRoute::Card {
                     card_id,
-                    initial_segment: CardSegment::Conversation,
+                    initial_segment: target.card_segment.unwrap_or(CardSegment::Conversation),
                 },
             );
             return;
@@ -469,24 +493,286 @@ impl MobileState {
                 })
                 .filter(|tid| !tid.trim().is_empty())
                 .unwrap_or_else(|| canban_types::MAIN_THREAD_ID.to_owned());
+            self.pending_focus_action.set(Some(action_id));
             self.open_tab_route(MobileTab::Chats, MobileRoute::Chat { thread_id });
+            return;
+        }
+        if target.schedules {
+            self.open_tab_route(MobileTab::Settings, MobileRoute::Schedules);
+            return;
+        }
+        if target.channels {
+            self.open_tab_route(MobileTab::Settings, MobileRoute::Channels);
+            return;
+        }
+        if let Some(host_id) = target.host_id {
+            self.open_tab_route(MobileTab::Settings, MobileRoute::HostDetail { host_id });
+            return;
+        }
+        if let Some(tab) = target.tab {
+            if tab == MobileTab::Board
+                && let Some(pid) = target.project_id
+                && ui.project.get_untracked() != pid
+            {
+                batch(move || {
+                    ui.project.set(pid);
+                    self.board_stage.set(String::new());
+                });
+            }
+            self.open_tab_root(tab);
+        }
+    }
+
+    /// Computes the canonical WebUI `#hash` route and `document.title` for the current navigation state.
+    pub fn current_web_hash_and_title(self, ui: Ui) -> (String, String) {
+        let top = self.stack.with(|routes| routes.last().cloned());
+        match top {
+            Some(MobileRoute::Chat { thread_id }) => {
+                let hash = format!("#chat/{}", encode_hash_segment(&thread_id));
+                let title = ui.snapshot.with(|s| {
+                    s.chat_threads
+                        .iter()
+                        .find(|t| t.id == thread_id)
+                        .map(|t| t.title.trim())
+                        .filter(|t| !t.is_empty())
+                        .map(|t| format!("{t} · Canban"))
+                        .unwrap_or_else(|| "Chat · Canban".to_owned())
+                });
+                (hash, title)
+            }
+            Some(MobileRoute::Card {
+                card_id,
+                initial_segment,
+            }) => {
+                let encoded = encode_hash_segment(&card_id);
+                let hash = match initial_segment {
+                    CardSegment::Diff => format!("#card/{encoded}/diff"),
+                    CardSegment::Shell => format!("#card/{encoded}/shell"),
+                    CardSegment::Conversation => format!("#card/{encoded}"),
+                };
+                let title = ui.snapshot.with(|s| {
+                    s.cards
+                        .iter()
+                        .find(|c| c.id == card_id)
+                        .map(|c| {
+                            let label = c.title.trim();
+                            if c.number > 0 && !label.is_empty() {
+                                format!("#{} {} · Canban", c.number, label)
+                            } else if !label.is_empty() {
+                                format!("{label} · Canban")
+                            } else if c.number > 0 {
+                                format!("#{} · Canban", c.number)
+                            } else {
+                                "Card · Canban".to_owned()
+                            }
+                        })
+                        .unwrap_or_else(|| "Card · Canban".to_owned())
+                });
+                (hash, title)
+            }
+            Some(MobileRoute::Schedules) => (
+                "#settings/schedules".to_owned(),
+                "Schedules · Canban".to_owned(),
+            ),
+            Some(MobileRoute::Channels) => (
+                "#settings/channels".to_owned(),
+                "Channels · Canban".to_owned(),
+            ),
+            Some(MobileRoute::HostDetail { host_id }) => {
+                let hash = format!("#settings/host/{}", encode_hash_segment(&host_id));
+                let name = ui
+                    .snapshot
+                    .with(|s| {
+                        s.host_summaries
+                            .get(&host_id)
+                            .map(|h| h.name.trim().to_owned())
+                            .filter(|n| !n.is_empty())
+                    })
+                    .or_else(|| {
+                        ui.hosts.with(|hosts| {
+                            hosts
+                                .iter()
+                                .find(|h| h.id == host_id)
+                                .map(|h| h.name.trim().to_owned())
+                                .filter(|n| !n.is_empty())
+                        })
+                    });
+                let title = name
+                    .map(|n| format!("{n} · Canban"))
+                    .unwrap_or_else(|| "Host · Canban".to_owned());
+                (hash, title)
+            }
+            Some(MobileRoute::Terminal { .. }) => {
+                ("#board".to_owned(), "Shell · Canban".to_owned())
+            }
+            Some(MobileRoute::Swarm {
+                thread_id, title, ..
+            }) => {
+                let hash = format!("#chat/{}", encode_hash_segment(&thread_id));
+                let label = title.trim();
+                let doc_title = if !label.is_empty() {
+                    format!("{label} · Canban")
+                } else {
+                    "Swarm · Canban".to_owned()
+                };
+                (hash, doc_title)
+            }
+            None => match self.tab.get() {
+                MobileTab::Chats => ("#chats".to_owned(), "Chats · Canban".to_owned()),
+                MobileTab::Board => {
+                    let pid = ui.project.get();
+                    if pid.trim().is_empty() {
+                        ("#board".to_owned(), "Board · Canban".to_owned())
+                    } else {
+                        let hash = format!("#board/{}", encode_hash_segment(&pid));
+                        let title = ui.snapshot.with(|s| {
+                            s.projects
+                                .iter()
+                                .find(|p| p.id == pid)
+                                .map(|p| p.name.trim())
+                                .filter(|n| !n.is_empty())
+                                .map(|n| format!("{n} · Canban"))
+                                .unwrap_or_else(|| "Board · Canban".to_owned())
+                        });
+                        (hash, title)
+                    }
+                }
+                MobileTab::Settings => ("#settings".to_owned(), "Settings · Canban".to_owned()),
+            },
         }
     }
 }
 
-/// Parsed deep-link navigation target (`/?thread=...&card=...&action=...`).
+fn encode_hash_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn decode_hash_segment(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Parsed deep-link navigation target (`/?thread=...&card=...&action=...` or `#hash` routes).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeepLinkTarget {
+    pub tab: Option<MobileTab>,
+    pub project_id: Option<String>,
     pub thread_id: Option<String>,
     pub card_id: Option<String>,
+    pub card_segment: Option<CardSegment>,
     pub action_id: Option<String>,
+    pub host_id: Option<String>,
+    pub schedules: bool,
+    pub channels: bool,
 }
 
 impl DeepLinkTarget {
+    fn parse_hash(fragment: &str) -> Option<Self> {
+        let trimmed = fragment.trim().trim_start_matches('#').trim_matches('/');
+        if trimmed.is_empty() {
+            return None;
+        }
+        let segments: Vec<String> = trimmed
+            .split('/')
+            .map(decode_hash_segment)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let first = segments.first()?.as_str();
+        let mut target = Self::default();
+        match first {
+            "chats" if segments.len() == 1 => {
+                target.tab = Some(MobileTab::Chats);
+                Some(target)
+            }
+            "board" => {
+                target.tab = Some(MobileTab::Board);
+                if let Some(pid) = segments.get(1) {
+                    target.project_id = Some(pid.clone());
+                }
+                Some(target)
+            }
+            "chat" => {
+                let tid = segments.get(1)?;
+                target.thread_id = Some(tid.clone());
+                Some(target)
+            }
+            "card" => {
+                let cid = segments.get(1)?;
+                target.card_id = Some(cid.clone());
+                target.card_segment = match segments.get(2).map(String::as_str) {
+                    Some("diff") => Some(CardSegment::Diff),
+                    Some("shell") => Some(CardSegment::Shell),
+                    _ => Some(CardSegment::Conversation),
+                };
+                Some(target)
+            }
+            "settings" => match segments.get(1).map(String::as_str) {
+                None => {
+                    target.tab = Some(MobileTab::Settings);
+                    Some(target)
+                }
+                Some("schedules") => {
+                    target.tab = Some(MobileTab::Settings);
+                    target.schedules = true;
+                    Some(target)
+                }
+                Some("channels") => {
+                    target.tab = Some(MobileTab::Settings);
+                    target.channels = true;
+                    Some(target)
+                }
+                Some("host") => {
+                    let hid = segments.get(2)?;
+                    target.tab = Some(MobileTab::Settings);
+                    target.host_id = Some(hid.clone());
+                    Some(target)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     pub fn parse_url(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return None;
+        }
+        if trimmed.starts_with('#') {
+            return Self::parse_hash(trimmed);
         }
         let parsed = if trimmed.starts_with('/') {
             if trimmed.starts_with("//") || trimmed.starts_with("/\\") {
@@ -505,25 +791,30 @@ impl DeepLinkTarget {
             }
             abs
         };
-        let query = parsed.query()?;
-        let mut target = Self::default();
-        for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
-            let val = v.trim();
-            if val.is_empty() {
-                continue;
+        if let Some(query) = parsed.query() {
+            let mut target = Self::default();
+            for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+                let val = v.trim();
+                if val.is_empty() {
+                    continue;
+                }
+                match k.as_ref() {
+                    "thread" if target.thread_id.is_none() => {
+                        target.thread_id = Some(val.to_owned())
+                    }
+                    "card" if target.card_id.is_none() => target.card_id = Some(val.to_owned()),
+                    "action" if target.action_id.is_none() => {
+                        target.action_id = Some(val.to_owned())
+                    }
+                    _ => {}
+                }
             }
-            match k.as_ref() {
-                "thread" if target.thread_id.is_none() => target.thread_id = Some(val.to_owned()),
-                "card" if target.card_id.is_none() => target.card_id = Some(val.to_owned()),
-                "action" if target.action_id.is_none() => target.action_id = Some(val.to_owned()),
-                _ => {}
+            if target.thread_id.is_some() || target.card_id.is_some() || target.action_id.is_some()
+            {
+                return Some(target);
             }
         }
-        if target.thread_id.is_some() || target.card_id.is_some() || target.action_id.is_some() {
-            Some(target)
-        } else {
-            None
-        }
+        parsed.fragment().and_then(Self::parse_hash)
     }
 }
 

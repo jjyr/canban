@@ -7840,8 +7840,27 @@ class Player {
       { capture: true, passive: false },
     );
 
-    stack.addEventListener("touchend", () => finish(false), { capture: true, passive: true });
-    stack.addEventListener("touchcancel", () => finish(true), { capture: true, passive: true });
+    const isActiveTouchEnded = (e) => {
+      if (!active) return false;
+      for (const t of e.changedTouches) {
+        if (t.identifier === active.id) return true;
+      }
+      return false;
+    };
+    stack.addEventListener(
+      "touchend",
+      (e) => {
+        if (isActiveTouchEnded(e)) finish(false);
+      },
+      { capture: true, passive: true },
+    );
+    stack.addEventListener(
+      "touchcancel",
+      (e) => {
+        if (isActiveTouchEnded(e)) finish(true);
+      },
+      { capture: true, passive: true },
+    );
   }
 
   /** Back on screen `screen`: `onBackPress` when the app listens, then

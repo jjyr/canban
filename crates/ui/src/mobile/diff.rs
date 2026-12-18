@@ -3,8 +3,8 @@
 use super::{
     MobileSheet, MobileState,
     chrome::{
-        MOBILE_CODE, effective_keyboard_height, is_mobile_os, is_web_offline, mobile_button,
-        mobile_footnote, mobile_subhead, trigger_haptic,
+        MOBILE_CODE, effective_keyboard_height, hairline_list, is_mobile_os, is_web_offline,
+        mobile_button, mobile_field, mobile_footnote, mobile_subhead, trigger_haptic,
     },
 };
 use crate::{
@@ -61,7 +61,9 @@ fn parse_files(data: &Value) -> Vec<DiffFileItem> {
         .unwrap_or_default()
 }
 
-fn render_diff_line(line: DiffLine, wrap: bool) -> AnyElement {
+const DIFF_FONT_SIZES: [(f32, f32); 3] = [(11.5, 17.5), (MOBILE_CODE, 19.0), (14.0, 21.5)];
+
+fn render_diff_line(line: DiffLine, wrap: bool, font_size: f32, line_height: f32) -> AnyElement {
     let (prefix, sign_fg, code_fg, bg_row) = match line.kind {
         '+' => ("+", SUCCESS, TEXT, SUCCESS_SURFACE),
         '-' => ("-", DANGER, TEXT, DANGER_SURFACE),
@@ -75,16 +77,16 @@ fn render_diff_line(line: DiffLine, wrap: bool) -> AnyElement {
         .unwrap_or_else(|| "    ".to_owned());
 
     let sign = text(prefix)
-        .text_size(px(MOBILE_CODE))
-        .line_height(px(19.))
+        .text_size(px(font_size))
+        .line_height(px(line_height))
         .font_family(MONO_FONT)
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(sign_fg)
         .flex_shrink_0();
 
     let code = text(line.text)
-        .text_size(px(MOBILE_CODE))
-        .line_height(px(19.))
+        .text_size(px(font_size))
+        .line_height(px(line_height))
         .font_family(MONO_FONT)
         .text_color(code_fg);
 
@@ -102,8 +104,8 @@ fn render_diff_line(line: DiffLine, wrap: bool) -> AnyElement {
                 .border_color(BORDER)
                 .child(
                     text(ln)
-                        .text_size(px(11.5))
-                        .line_height(px(19.))
+                        .text_size(px((font_size - 1.0).max(10.5)))
+                        .line_height(px(line_height))
                         .font_family(MONO_FONT)
                         .text_color(MUTED)
                         .tabular_nums(),
@@ -134,6 +136,9 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
     let error = signal(String::new());
     let selected_file = signal(String::new());
     let wrap_lines = signal(false);
+    let font_step = signal(1_usize);
+    let picker_open = signal(false);
+    let picker_query = signal(String::new());
     let collapsed_hunks: Signal<BTreeSet<(String, usize)>> = signal(BTreeSet::new());
     let retry_tick = signal(0u64);
     let fetch_epoch = stored(0u64);
@@ -271,6 +276,7 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
 
     let deliver_cid = card_id.clone();
     let rework_cid = card_id.clone();
+    let quote_cid = card_id.clone();
 
     view()
         .flex_1()
@@ -368,25 +374,29 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                             }
 
                             let chosen = selected_file.get();
-                            let active_file = m
+                            let active_idx = m
                                 .files
                                 .iter()
-                                .find(|f| f.filename == chosen)
-                                .or_else(|| m.files.first())
-                                .cloned();
+                                .position(|f| f.filename == chosen)
+                                .unwrap_or(0);
+                            let active_file = m.files.get(active_idx).cloned();
+                            let file_count = m.files.len();
                             let wrap = wrap_lines.get();
+                            let cur_font_step = font_step.get().min(DIFF_FONT_SIZES.len() - 1);
+                            let (font_size, line_height) = DIFF_FONT_SIZES[cur_font_step];
+                            let is_picker_open = picker_open.get();
 
                             let wrap_btn = press_target()
                                 .min_h(px(44.))
                                 .min_w(px(44.))
-                                .px_3()
+                                .px_2p5()
                                 .rounded_full()
                                 .bg(if wrap { SELECTED } else { SURFACE })
                                 .items_center()
                                 .justify_center()
                                 .active(|s| s.opacity(0.7))
                                 .child(
-                                    text(if wrap { "Wrap: On" } else { "Wrap: Off" })
+                                    text(if wrap { "Wrap" } else { "Scroll" })
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(if wrap { ACCENT } else { MUTED }),
@@ -396,10 +406,61 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                                     wrap_lines.update(|w| *w = !*w);
                                 });
 
+                            let font_dec_btn = press_target()
+                                .min_h(px(44.))
+                                .min_w(px(44.))
+                                .rounded_full()
+                                .bg(SURFACE)
+                                .items_center()
+                                .justify_center()
+                                .active(|s| s.opacity(0.7))
+                                .disabled(cur_font_step == 0)
+                                .disabled_style(|s| s.opacity(0.4))
+                                .accessibility_label(Some(SharedString::from(
+                                    "Decrease diff font size",
+                                )))
+                                .child(
+                                    text("A-")
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(TEXT),
+                                )
+                                .on_press(move |_: &()| {
+                                    trigger_haptic(Haptic::Selection);
+                                    font_step.update(|s| *s = s.saturating_sub(1));
+                                });
+
+                            let font_inc_btn = press_target()
+                                .min_h(px(44.))
+                                .min_w(px(44.))
+                                .rounded_full()
+                                .bg(SURFACE)
+                                .items_center()
+                                .justify_center()
+                                .active(|s| s.opacity(0.7))
+                                .disabled(cur_font_step + 1 >= DIFF_FONT_SIZES.len())
+                                .disabled_style(|s| s.opacity(0.4))
+                                .accessibility_label(Some(SharedString::from(
+                                    "Increase diff font size",
+                                )))
+                                .child(
+                                    text("A+")
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(TEXT),
+                                )
+                                .on_press(move |_: &()| {
+                                    trigger_haptic(Haptic::Selection);
+                                    font_step.update(|s| {
+                                        *s = (*s + 1).min(DIFF_FONT_SIZES.len() - 1);
+                                    });
+                                });
+
                             let mut out = view().w_full().gap_3().child(
                                 view()
                                     .w_full()
                                     .flex_row()
+                                    .flex_wrap()
                                     .items_center()
                                     .justify_between()
                                     .gap_2()
@@ -407,12 +468,11 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                                         view()
                                             .flex_row()
                                             .items_center()
-                                            .gap_2p5()
+                                            .gap_2()
                                             .child(
                                                 text(format!(
-                                                    "{} file{}",
-                                                    m.files.len(),
-                                                    if m.files.len() == 1 { "" } else { "s" }
+                                                    "{file_count} file{}",
+                                                    if file_count == 1 { "" } else { "s" }
                                                 ))
                                                 .text_size(px(15.))
                                                 .font_weight(FontWeight::SEMIBOLD)
@@ -437,58 +497,251 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                                                 m.truncated.then(|| mobile_footnote("Partial")),
                                             ),
                                     )
-                                    .child(wrap_btn),
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1()
+                                            .flex_shrink_0()
+                                            .child(font_dec_btn)
+                                            .child(font_inc_btn)
+                                            .child(wrap_btn),
+                                    ),
                             );
 
-                            out = out.child(scroll().horizontal().scrollbar(false).w_full().child(
-                                view().flex_row().items_center().gap_2().children(
-                                    m.files.iter().map(|f| {
-                                        let fname = f.filename.clone();
-                                        let fname_press = fname.clone();
-                                        let short =
-                                            fname.rsplit('/').next().unwrap_or(&fname).to_owned();
-                                        let is_sel = active_file
-                                            .as_ref()
-                                            .is_some_and(|a| a.filename == fname);
+                            let prev_file = if active_idx > 0 {
+                                m.files.get(active_idx - 1).map(|f| f.filename.clone())
+                            } else {
+                                None
+                            };
+                            let next_file = m.files.get(active_idx + 1).map(|f| f.filename.clone());
+                            let has_prev = prev_file.is_some();
+                            let has_next = next_file.is_some();
+
+                            out = out.child(
+                                view()
+                                    .w_full()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1p5()
+                                    .child(
                                         press_target()
                                             .min_h(px(44.))
                                             .min_w(px(44.))
+                                            .rounded(px(9.))
+                                            .bg(SURFACE)
+                                            .items_center()
+                                            .justify_center()
+                                            .active(|s| s.opacity(0.7))
+                                            .disabled(!has_prev)
+                                            .disabled_style(|s| s.opacity(0.4))
+                                            .accessibility_label(Some(SharedString::from(
+                                                "Previous file",
+                                            )))
+                                            .child(
+                                                icon_tinted(Icon::Back, TEXT).w(px(16.)).h(px(16.)),
+                                            )
+                                            .on_press(move |_: &()| {
+                                                if let Some(target) = &prev_file {
+                                                    trigger_haptic(Haptic::Selection);
+                                                    selected_file.set(target.clone());
+                                                }
+                                            }),
+                                    )
+                                    .child(
+                                        press_target()
+                                            .flex_1()
+                                            .min_w(px(44.))
+                                            .min_h(px(44.))
                                             .px_3()
                                             .rounded(px(9.))
-                                            .bg(if is_sel { ACCENT_FILL } else { SURFACE })
+                                            .bg(if is_picker_open { SELECTED } else { SURFACE })
                                             .flex_row()
                                             .items_center()
-                                            .gap_1p5()
-                                            .cursor_pointer()
+                                            .justify_between()
+                                            .gap_2()
                                             .active(|s| s.opacity(0.75))
+                                            .accessibility_label(Some(SharedString::from(
+                                                "Toggle file picker",
+                                            )))
                                             .child(
-                                                text(short)
-                                                    .text_size(px(13.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(if is_sel {
-                                                        ON_ACCENT
-                                                    } else {
-                                                        TEXT
-                                                    }),
+                                                text(
+                                                    active_file
+                                                        .as_ref()
+                                                        .map(|f| f.filename.clone())
+                                                        .unwrap_or_default(),
+                                                )
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(MONO_FONT)
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if is_picker_open {
+                                                    ACCENT
+                                                } else {
+                                                    TEXT
+                                                }),
                                             )
                                             .child(
-                                                text(format!("+{} −{}", f.additions, f.deletions))
-                                                    .text_size(px(12.))
-                                                    .text_color(if is_sel {
-                                                        ON_ACCENT
-                                                    } else {
-                                                        MUTED
-                                                    })
-                                                    .opacity(if is_sel { 0.85 } else { 1.0 })
-                                                    .tabular_nums(),
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .flex_shrink_0()
+                                                    .child(
+                                                        text(format!(
+                                                            "{}/{}",
+                                                            active_idx + 1,
+                                                            file_count
+                                                        ))
+                                                        .text_size(px(12.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(if is_picker_open {
+                                                            ACCENT
+                                                        } else {
+                                                            MUTED
+                                                        })
+                                                        .tabular_nums(),
+                                                    )
+                                                    .child(
+                                                        icon_tinted(
+                                                            Icon::ChevronDown,
+                                                            if is_picker_open {
+                                                                ACCENT
+                                                            } else {
+                                                                MUTED
+                                                            },
+                                                        )
+                                                        .w(px(13.))
+                                                        .h(px(13.)),
+                                                    ),
                                             )
                                             .on_press(move |_: &()| {
                                                 trigger_haptic(Haptic::Selection);
-                                                selected_file.set(fname_press.clone());
-                                            })
-                                    }),
-                                ),
-                            ));
+                                                picker_open.update(|o| *o = !*o);
+                                            }),
+                                    )
+                                    .child(
+                                        press_target()
+                                            .min_h(px(44.))
+                                            .min_w(px(44.))
+                                            .rounded(px(9.))
+                                            .bg(SURFACE)
+                                            .items_center()
+                                            .justify_center()
+                                            .active(|s| s.opacity(0.7))
+                                            .disabled(!has_next)
+                                            .disabled_style(|s| s.opacity(0.4))
+                                            .accessibility_label(Some(SharedString::from(
+                                                "Next file",
+                                            )))
+                                            .child(
+                                                icon_tinted(Icon::Forward, TEXT)
+                                                    .w(px(16.))
+                                                    .h(px(16.)),
+                                            )
+                                            .on_press(move |_: &()| {
+                                                if let Some(target) = &next_file {
+                                                    trigger_haptic(Haptic::Selection);
+                                                    selected_file.set(target.clone());
+                                                }
+                                            }),
+                                    ),
+                            );
+
+                            if is_picker_open {
+                                let picker_files: Vec<(String, u64, u64)> = m
+                                    .files
+                                    .iter()
+                                    .map(|f| (f.filename.clone(), f.additions, f.deletions))
+                                    .collect();
+                                let active_name = active_file.as_ref().map(|a| a.filename.clone());
+                                out = out.child(
+                                    super::chrome::surface_block()
+                                        .child(
+                                            view()
+                                                .w_full()
+                                                .p_2()
+                                                .border_b_1()
+                                                .border_color(BORDER)
+                                                .child(
+                                                    mobile_field(picker_query, "Filter files…")
+                                                        .return_key_type(ReturnKeyType::Search),
+                                                ),
+                                        )
+                                        .child(dynamic(move || {
+                                            let needle = picker_query.get().trim().to_lowercase();
+                                            let rows: Vec<AnyElement> = picker_files
+                                                .iter()
+                                                .filter(|(filename, _, _)| {
+                                                    needle.is_empty()
+                                                        || filename.to_lowercase().contains(&needle)
+                                                })
+                                                .map(|(filename, additions, deletions)| {
+                                                    let fname = filename.clone();
+                                                    let fname_press = fname.clone();
+                                                    let is_sel = active_name.as_deref()
+                                                        == Some(fname.as_str());
+                                                    press_target()
+                                                        .w_full()
+                                                        .min_w(px(44.))
+                                                        .min_h(px(44.))
+                                                        .px_3()
+                                                        .py_2()
+                                                        .bg(if is_sel { SELECTED } else { SURFACE })
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap_2()
+                                                        .cursor_pointer()
+                                                        .active(|s| s.opacity(0.72))
+                                                        .child(
+                                                            text(fname)
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .font_family(MONO_FONT)
+                                                                .text_size(px(12.5))
+                                                                .font_weight(if is_sel {
+                                                                    FontWeight::SEMIBOLD
+                                                                } else {
+                                                                    FontWeight::NORMAL
+                                                                })
+                                                                .text_color(if is_sel {
+                                                                    ACCENT
+                                                                } else {
+                                                                    TEXT
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            text(format!(
+                                                                "+{additions} −{deletions}"
+                                                            ))
+                                                            .flex_shrink_0()
+                                                            .text_size(px(12.))
+                                                            .text_color(MUTED)
+                                                            .tabular_nums(),
+                                                        )
+                                                        .on_press(move |_: &()| {
+                                                            trigger_haptic(Haptic::Selection);
+                                                            selected_file.set(fname_press.clone());
+                                                            picker_open.set(false);
+                                                        })
+                                                        .into_element()
+                                                })
+                                                .collect();
+                                            if rows.is_empty() {
+                                                view()
+                                                    .p_3()
+                                                    .child(mobile_footnote("No matching files"))
+                                            } else {
+                                                hairline_list(rows)
+                                            }
+                                        })),
+                                );
+                            }
 
                             if let Some(file) = active_file {
                                 let hunks = parse_unified_hunks(&file.patch);
@@ -576,23 +829,33 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                                     );
                                 } else {
                                     let collapsed_set = collapsed_hunks.get();
+                                    let can_rework_hunk = m.can_rework;
                                     for (hunk_idx, hunk) in hunks.into_iter().enumerate() {
                                         let hunk_key = (file.filename.clone(), hunk_idx);
                                         let is_collapsed = collapsed_set.contains(&hunk_key);
                                         let line_count = hunk.lines.len();
+                                        let citation =
+                                            format!("{}:{}", file.filename, hunk.header.trim());
                                         let header_label = if is_collapsed {
                                             format!("{} · {line_count} lines", hunk.header)
                                         } else {
                                             hunk.header
                                         };
+                                        let quote_card_id = quote_cid.clone();
                                         diff_card = diff_card.child(
+                                    view()
+                                        .w_full()
+                                        .min_w_0()
+                                        .bg(SELECTED)
+                                        .flex_row()
+                                        .items_center()
+                                        .child(
                                             press_target()
-                                                .w_full()
-                                                .min_w_0()
+                                                .flex_1()
+                                                .min_w(px(44.))
                                                 .min_h(px(44.))
                                                 .px_2p5()
                                                 .py_1p5()
-                                                .bg(SELECTED)
                                                 .flex_row()
                                                 .items_center()
                                                 .gap_1p5()
@@ -635,7 +898,41 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                                                         }
                                                     });
                                                 }),
-                                        );
+                                        )
+                                        .child(
+                                            press_target()
+                                                .min_h(px(44.))
+                                                .min_w(px(44.))
+                                                .px_2p5()
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .active(|s| s.opacity(0.65))
+                                                .accessibility_label(Some(SharedString::from(
+                                                    "Quote hunk",
+                                                )))
+                                                .child(
+                                                    text("Quote")
+                                                        .text_size(px(12.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(ACCENT),
+                                                )
+                                                .on_press(move |_: &()| {
+                                                    trigger_haptic(Haptic::Selection);
+                                                    copy_text(ui, citation.clone());
+                                                    if can_rework_hunk {
+                                                        super::card::set_pending_rework_quote(
+                                                            quote_card_id.clone(),
+                                                            format!("> {citation}\n\n"),
+                                                        );
+                                                        state.open_sheet(MobileSheet::Rework(
+                                                            quote_card_id.clone(),
+                                                        ));
+                                                    }
+                                                }),
+                                        ),
+                                );
                                         if !is_collapsed {
                                             let mut lines_col = if wrap {
                                                 view().w_full()
@@ -643,8 +940,12 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                                                 view().min_w(Percentage(1.0))
                                             };
                                             for line in hunk.lines {
-                                                lines_col =
-                                                    lines_col.child(render_diff_line(line, wrap));
+                                                lines_col = lines_col.child(render_diff_line(
+                                                    line,
+                                                    wrap,
+                                                    font_size,
+                                                    line_height,
+                                                ));
                                             }
                                             if wrap {
                                                 diff_card = diff_card.child(lines_col);

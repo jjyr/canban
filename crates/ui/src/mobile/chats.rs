@@ -14,7 +14,7 @@ use super::{
         disclosure_chevron, empty_state, hairline_divider, hairline_divider_inset, hairline_list,
         hairline_list_inset, ios_header_reconnect_item, is_ios, is_web_offline, mobile_button,
         mobile_field, mobile_footnote, mobile_inline_button, mobile_pushed_header, mobile_sheet,
-        mobile_title, section_header, tab_scroll_bottom_pad, trigger_haptic,
+        mobile_title, section_header, swipe_row, tab_scroll_bottom_pad, trigger_haptic,
     },
 };
 use crate::chats::{
@@ -78,6 +78,8 @@ fn is_global_project(project_id: &str) -> bool {
     canban_types::is_global_project_id(bare) || bare == "__global__"
 }
 
+const MAX_MOBILE_ATTACHED_IMAGES: usize = 8;
+
 #[cfg(not(target_arch = "wasm32"))]
 fn pick_mobile_images(ui: Ui, attached_images: Signal<Vec<MobileImageAttachment>>) {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -135,7 +137,11 @@ fn pick_mobile_images(ui: Ui, attached_images: Signal<Vec<MobileImageAttachment>
                 if !added.is_empty()
                     && let Some(mut list) = attached_images.try_get()
                 {
-                    list.extend(added);
+                    let remaining = MAX_MOBILE_ATTACHED_IMAGES.saturating_sub(list.len());
+                    if added.len() > remaining {
+                        ui.notify("Up to 8 images per message");
+                    }
+                    list.extend(added.into_iter().take(remaining));
                     let _ = attached_images.try_set(list);
                 }
             }
@@ -143,6 +149,43 @@ fn pick_mobile_images(ui: Ui, attached_images: Signal<Vec<MobileImageAttachment>
             Err(err) => {
                 let _ = ui.operation_error.try_set(err);
             }
+        }
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn pick_mobile_images(ui: Ui, attached_images: Signal<Vec<MobileImageAttachment>>) {
+    ui.spawn(async move {
+        let picked = crate::backend_web::pick_web_images().await;
+        if picked.is_empty() {
+            return;
+        }
+        let added: Vec<MobileImageAttachment> = picked
+            .into_iter()
+            .filter(|img| !img.data_base64.trim().is_empty())
+            .map(|img| MobileImageAttachment {
+                name: if img.name.trim().is_empty() {
+                    "image.png".to_owned()
+                } else {
+                    img.name
+                },
+                mime_type: if img.media_type.trim().is_empty() {
+                    "image/png".to_owned()
+                } else {
+                    img.media_type
+                },
+                data_base64: img.data_base64,
+            })
+            .collect();
+        if !added.is_empty()
+            && let Some(mut list) = attached_images.try_get()
+        {
+            let remaining = MAX_MOBILE_ATTACHED_IMAGES.saturating_sub(list.len());
+            if added.len() > remaining {
+                ui.notify("Up to 8 images per message");
+            }
+            list.extend(added.into_iter().take(remaining));
+            let _ = attached_images.try_set(list);
         }
     });
 }
@@ -683,6 +726,7 @@ struct ConversationRow {
     title: String,
     group_label: String,
     preview: Option<String>,
+    draft_preview: Option<String>,
     last_message_at: u64,
     created_at: u64,
     unread: u64,
@@ -757,6 +801,14 @@ fn build_chats_list_model(
     let filter = filter_sig.get();
     let filter_active = filter != ChatsRootFilter::All;
     let hosts = ui.hosts.get();
+    let drafts = ui.chats.drafts_by_thread.get();
+    let draft_for = |tid: &str| -> Option<String> {
+        drafts
+            .get(tid)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
     let web_offline = is_web_offline();
     ui.snapshot.with(|s| {
         let mut bots = super::bots::build_bots_list_with_host_runtimes(
@@ -767,6 +819,16 @@ fn build_chats_list_model(
             "",
             &query,
         );
+        for b in bots
+            .primary
+            .iter_mut()
+            .chain(bots.other_host_bots.iter_mut())
+        {
+            b.draft_preview = draft_for(&b.thread_id);
+            for n in &mut b.nested_threads {
+                n.draft_preview = draft_for(&n.thread_id);
+            }
+        }
         let bot_needs_you = |b: &super::bots::BotListRow| -> usize {
             b.needs_you.max(
                 b.active_orchestration
@@ -876,6 +938,7 @@ fn build_chats_list_model(
                 title,
                 group_label,
                 preview: thread.last_preview.clone(),
+                draft_preview: draft_for(&thread.id),
                 last_message_at: thread.last_message_at,
                 created_at: thread.created_at,
                 unread: thread.unread_count,
@@ -1260,8 +1323,89 @@ fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) 
     });
 }
 
-fn conversation_row(row: ConversationRow, now_ms: u64, state: MobileState) -> AnyElement {
+fn draft_badge_pill() -> View {
+    let (bg, fg) = tone_colors(Tone::Attention);
+    view()
+        .px_1p5()
+        .py_0p5()
+        .rounded(px(4.))
+        .bg(bg)
+        .flex_shrink_0()
+        .child(
+            text("Draft")
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(fg),
+        )
+}
+
+fn archive_conversation_from_list(ui: Ui, thread_id: String) {
+    if !ui.has_rpc_dispatcher() {
+        let tid = thread_id.clone();
+        ui.snapshot.update(|s| {
+            if let Some(t) = s.chat_threads.iter_mut().find(|t| t.id == tid) {
+                t.archived = true;
+            }
+        });
+        ui.notify("Conversation archived");
+        return;
+    }
+    if ui.is_entity_pending_untracked(&thread_id) {
+        return;
+    }
+    let op_id = ui.begin_in_flight(
+        thread_id.clone(),
+        InFlightMutationKind::ThreadArchive { archived: true },
+    );
+    let mut params = json!({ "thread_id": thread_id, "archived": true });
+    if let Some(host) = remote_host_for_entity(ui, &thread_id) {
+        params["host_id"] = json!(host);
+    }
+    dispatch_complete_concurrent(ui, "chat.thread.update", params, move |res| match res {
+        Ok(_) => {
+            ui.finish_in_flight(op_id, true, None);
+            ui.notify("Conversation archived");
+        }
+        Err(err) => {
+            ui.finish_in_flight(
+                op_id,
+                false,
+                Some(format!("Failed to archive conversation: {err}")),
+            );
+        }
+    });
+}
+
+fn mark_conversation_read_from_list(ui: Ui, thread_id: String) {
+    let tid = thread_id.clone();
+    ui.snapshot.update(|s| {
+        if let Some(t) = s.chat_threads.iter_mut().find(|t| t.id == tid) {
+            t.unread_count = 0;
+            t.has_unread_error = false;
+        }
+    });
+    if ui.has_rpc_dispatcher() {
+        let host_opt = remote_host_for_entity(ui, &thread_id);
+        let mut params = json!({ "thread_id": thread_id });
+        if let Some(ref h) = host_opt {
+            params["host_id"] = json!(h);
+        }
+        ui.spawn(async move {
+            if let Ok(val) = ui
+                .call_routed_async("chat.mark_read", params, host_opt.as_deref())
+                .await
+            {
+                ui.record_committed_write("chat.mark_read", &val, "");
+            }
+        });
+    }
+    ui.notify("Marked read");
+}
+
+fn conversation_row(ui: Ui, row: ConversationRow, now_ms: u64, state: MobileState) -> AnyElement {
     let tid = row.thread_id.clone();
+    let tid_archive = row.thread_id.clone();
+    let tid_read = row.thread_id.clone();
     let orch_waiting_perm = row
         .active_orchestration
         .as_ref()
@@ -1276,6 +1420,11 @@ fn conversation_row(row: ConversationRow, now_ms: u64, state: MobileState) -> An
             .map(|b| b.waiting_permission_count as usize)
             .unwrap_or(0),
     );
+    let draft_text = row
+        .draft_preview
+        .as_deref()
+        .map(|raw| format_plain_preview(raw, 64))
+        .filter(|s| !s.is_empty());
     let preview_text = row
         .preview
         .as_deref()
@@ -1288,33 +1437,54 @@ fn conversation_row(row: ConversationRow, now_ms: u64, state: MobileState) -> An
     };
     let age_text = (ts > 0).then(|| compact_age(now_ms, ts));
 
-    let secondary_row: Option<AnyElement> = preview_text.map(|preview| {
-        view()
-            .flex_row()
-            .items_center()
-            .gap_1p5()
-            .min_w(px(0.))
-            .child(
-                view()
-                    .w(px(2.))
-                    .h(px(11.))
-                    .rounded_full()
-                    .bg(BORDER)
-                    .flex_shrink_0(),
-            )
-            .child(
-                text(preview)
-                    .text_size(px(12.))
-                    .text_color(MUTED)
-                    .opacity(0.78)
-                    .truncate()
-                    .flex_1()
-                    .min_w(px(0.)),
-            )
-            .into_element()
-    });
+    let secondary_row: Option<AnyElement> = if let Some(draft) = draft_text {
+        Some(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .min_w(px(0.))
+                .child(draft_badge_pill())
+                .child(
+                    text(draft)
+                        .text_size(px(12.))
+                        .text_color(TEXT)
+                        .opacity(0.84)
+                        .truncate()
+                        .flex_1()
+                        .min_w(px(0.)),
+                )
+                .into_element(),
+        )
+    } else {
+        preview_text.map(|preview| {
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .min_w(px(0.))
+                .child(
+                    view()
+                        .w(px(2.))
+                        .h(px(11.))
+                        .rounded_full()
+                        .bg(BORDER)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    text(preview)
+                        .text_size(px(12.))
+                        .text_color(MUTED)
+                        .opacity(0.78)
+                        .truncate()
+                        .flex_1()
+                        .min_w(px(0.)),
+                )
+                .into_element()
+        })
+    };
 
-    press_target()
+    let row_btn = press_target()
         .w_full()
         .min_h(px(48.))
         .py_2()
@@ -1406,8 +1576,29 @@ fn conversation_row(row: ConversationRow, now_ms: u64, state: MobileState) -> An
         .on_press(move |_: &()| {
             trigger_haptic(Haptic::Selection);
             state.push_chat(tid.clone());
-        })
-        .into_element()
+        });
+
+    let on_swipe_left: Option<Rc<dyn Fn()>> = Some(Rc::new(move || {
+        archive_conversation_from_list(ui, tid_archive.clone());
+    }));
+    let on_swipe_right: Option<Rc<dyn Fn()>> = (row.unread > 0).then(|| {
+        Rc::new(move || {
+            mark_conversation_read_from_list(ui, tid_read.clone());
+        }) as Rc<dyn Fn()>
+    });
+
+    swipe_row(
+        row_btn,
+        "Read",
+        Icon::Check,
+        Tone::Info,
+        on_swipe_right,
+        "Archive",
+        Icon::Archive,
+        Tone::Attention,
+        on_swipe_left,
+    )
+    .into_element()
 }
 
 fn acp_runtime_picker_list(
@@ -2391,6 +2582,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                                                     ))
                                                                     .child(dynamic(move || {
                                                                         conversation_row(
+                                                                            ui,
                                                                             row_sig.get(),
                                                                             ui.now_ms(),
                                                                             state,
@@ -3569,6 +3761,244 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
     let bot_settings_open = signal(initial_drawer_open);
     let body = thread_view_inner(ui, state, thread_id.clone(), model, bot_settings_open, None);
     pushed_page_shell(ui, state, thread_id, model, bot_settings_open, body)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ComposerTriggerKind {
+    Slash,
+    Task,
+    Agent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ComposerTrigger {
+    kind: ComposerTriggerKind,
+    start_byte: usize,
+    end_byte: usize,
+    query: String,
+}
+
+fn detect_composer_trigger(text: &str) -> Option<ComposerTrigger> {
+    let token_start_byte = text
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| ch.is_whitespace())
+        .map(|(idx, ch)| idx + ch.len_utf8())
+        .unwrap_or(0);
+    let token = &text[token_start_byte..];
+    let (kind, query) = if let Some(q) = token.strip_prefix('/') {
+        (ComposerTriggerKind::Slash, q)
+    } else if let Some(q) = token.strip_prefix('#') {
+        (ComposerTriggerKind::Task, q)
+    } else {
+        let q = token.strip_prefix('@')?;
+        (ComposerTriggerKind::Agent, q)
+    };
+    Some(ComposerTrigger {
+        kind,
+        start_byte: token_start_byte,
+        end_byte: text.len(),
+        query: query.to_owned(),
+    })
+}
+
+fn apply_composer_completion(
+    text: &str,
+    trigger: &ComposerTrigger,
+    prefix: char,
+    value: &str,
+) -> String {
+    let start = trigger.start_byte.min(text.len());
+    let end = trigger.end_byte.clamp(start, text.len());
+    let after = &text[end..];
+    let mut out = String::with_capacity(text.len() + value.len() + 2);
+    out.push_str(&text[..start]);
+    out.push(prefix);
+    out.push_str(value);
+    if !after.starts_with(char::is_whitespace) {
+        out.push(' ');
+    }
+    out.push_str(after);
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ComposerTaskCandidate {
+    number: u64,
+    title: String,
+    stage: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ComposerAgentCandidate {
+    handle: String,
+    label: String,
+    tag: &'static str,
+}
+
+fn collect_task_candidates(
+    ui: Ui,
+    scope_id: Option<&str>,
+    host_id: &str,
+    query: &str,
+    limit: usize,
+) -> Vec<ComposerTaskCandidate> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let needle = query.trim().trim_start_matches('#').to_ascii_lowercase();
+    let preferred_project = scope_id
+        .map(str::trim)
+        .filter(|pid| !pid.is_empty() && !is_global_project(pid))
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            let sel = ui.project.get_untracked();
+            let trimmed = sel.trim();
+            (!trimmed.is_empty() && !is_global_project(trimmed)).then(|| trimmed.to_owned())
+        });
+    ui.snapshot.with_untracked(|s| {
+        let mut ranked: Vec<(u8, bool, u64, ComposerTaskCandidate)> = s
+            .cards
+            .iter()
+            .filter(|c| c.archived_at.is_none())
+            .filter(|c| {
+                if let Some(ref pref) = preferred_project {
+                    c.project_id == *pref
+                        || (s.host_of(&c.project_id) == host_id
+                            && strip_host_prefix(&c.project_id) == strip_host_prefix(pref))
+                } else {
+                    host_id.is_empty() || s.host_of(&c.project_id) == host_id
+                }
+            })
+            .filter_map(|c| {
+                let num_str = c.number.to_string();
+                let title_lower = c.title.to_ascii_lowercase();
+                let rank = if needle.is_empty() || num_str == needle {
+                    0
+                } else if num_str.starts_with(&needle) {
+                    1
+                } else if title_lower.starts_with(&needle) {
+                    2
+                } else if title_lower.contains(&needle) {
+                    3
+                } else {
+                    return None;
+                };
+                let is_done = c.stage.eq_ignore_ascii_case("done");
+                Some((
+                    rank,
+                    is_done,
+                    c.number,
+                    ComposerTaskCandidate {
+                        number: c.number,
+                        title: c.title.clone(),
+                        stage: c.stage.clone(),
+                    },
+                ))
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| b.2.cmp(&a.2))
+        });
+        ranked.into_iter().take(limit).map(|x| x.3).collect()
+    })
+}
+
+fn collect_agent_candidates(
+    ui: Ui,
+    host_id: &str,
+    query: &str,
+    limit: usize,
+) -> Vec<ComposerAgentCandidate> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let needle = query.trim().trim_start_matches('@').to_ascii_lowercase();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut raw: Vec<ComposerAgentCandidate> = Vec::new();
+
+    ui.snapshot.with_untracked(|s| {
+        for bot in &s.bots {
+            if !bot.enabled {
+                continue;
+            }
+            if !host_id.is_empty() && s.host_of(&bot.id) != host_id {
+                continue;
+            }
+            let display = format_bot_title(&bot.name, is_main_bot(bot));
+            let handle = if !bot.slug.trim().is_empty() {
+                bot.slug.trim().to_owned()
+            } else {
+                display
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect::<String>()
+            };
+            if handle.is_empty() {
+                continue;
+            }
+            let key = handle.to_ascii_lowercase();
+            if seen.insert(key) {
+                raw.push(ComposerAgentCandidate {
+                    handle,
+                    label: display,
+                    tag: "bot",
+                });
+            }
+        }
+    });
+
+    let host_runtimes = ui
+        .chats
+        .acp_runtimes_by_host
+        .with_untracked(|map| map.get(host_id).cloned())
+        .unwrap_or_else(|| ui.chats.acp_runtimes.get_untracked());
+    for rt in host_runtimes.runtimes {
+        if !rt.installed {
+            continue;
+        }
+        let handle = rt.id.trim().to_owned();
+        if handle.is_empty() {
+            continue;
+        }
+        let key = handle.to_ascii_lowercase();
+        if seen.insert(key) {
+            let label = if rt.name.trim().is_empty() {
+                handle.clone()
+            } else {
+                rt.name.trim().to_owned()
+            };
+            raw.push(ComposerAgentCandidate {
+                handle,
+                label,
+                tag: "runtime",
+            });
+        }
+    }
+
+    let mut ranked: Vec<(u8, String, ComposerAgentCandidate)> = raw
+        .into_iter()
+        .filter_map(|cand| {
+            let h_lower = cand.handle.to_ascii_lowercase();
+            let l_lower = cand.label.to_ascii_lowercase();
+            let rank = if needle.is_empty() || h_lower == needle {
+                0
+            } else if h_lower.starts_with(&needle) {
+                1
+            } else if l_lower.starts_with(&needle) {
+                2
+            } else if h_lower.contains(&needle) || l_lower.contains(&needle) {
+                3
+            } else {
+                return None;
+            };
+            Some((rank, h_lower, cand))
+        })
+        .collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    ranked.into_iter().take(limit).map(|x| x.2).collect()
 }
 
 fn thread_view_inner(
@@ -4856,6 +5286,25 @@ fn thread_view_inner(
     };
 
     let open_actions_memo = computed(move || model.with(|m| m.open_actions.clone()));
+    effect(move || {
+        let Some(target_aid) = state.pending_focus_action.get() else {
+            return;
+        };
+        let target = target_aid.trim();
+        if target.is_empty() {
+            state.pending_focus_action.set(None);
+            return;
+        }
+        let matches_open = open_actions_memo.with(|actions| {
+            actions
+                .iter()
+                .any(|a| a.id == target || strip_host_prefix(&a.id) == strip_host_prefix(target))
+        });
+        if matches_open {
+            needs_you_expanded.set(true);
+            state.pending_focus_action.set(None);
+        }
+    });
     let streaming_phase_memo = computed(move || {
         let active_state = model.with(|m| m.active_acp_state);
         messages.with(|msgs| streaming_phase_label(active_state, msgs))
@@ -5466,6 +5915,8 @@ fn thread_view_inner(
                             press_target()
                                 .w(px(44.))
                                 .h(px(44.))
+                                .min_w(px(44.))
+                                .min_h(px(44.))
                                 .rounded_full()
                                 .items_center()
                                 .justify_center()
@@ -5485,128 +5936,288 @@ fn thread_view_inner(
             row.into_element()
         }))
         .child({
-            let slash_trigger: Memo<Option<chat_commands::SlashTrigger>> = computed(move || {
+            let composer_trigger: Memo<Option<ComposerTrigger>> = computed(move || {
                 let text_val = draft.get();
-                chat_commands::detect_slash_trigger(&text_val, None)
+                detect_composer_trigger(&text_val)
             });
-            let slash_enabled = computed(move || {
+            let composer_picker_enabled = computed(move || {
                 let m = model.get();
                 m.bot_enabled && m.has_acp_runtime
             });
-            let tid_slash = thread_id.clone();
+            let tid_picker = thread_id.clone();
             dynamic(move || {
-                let Some(trigger) = slash_trigger.get() else {
+                let Some(trigger) = composer_trigger.get() else {
                     return view().into_element();
                 };
-                if !slash_enabled.get() {
-                    return view().into_element();
-                }
-                let matches: Vec<BotCommandInfo> = bot_commands.with(|cmds| {
-                    chat_commands::filter_commands(
-                        cmds,
-                        &trigger.query,
-                        chat_commands::MOBILE_MAX_VISIBLE_COMMANDS,
-                    )
-                    .into_iter()
-                    .cloned()
-                    .collect()
-                });
-                if matches.is_empty() {
+                if !composer_picker_enabled.get() {
                     return view().into_element();
                 }
                 let mut list = view().w_full().gap_0();
-                for (idx, cmd) in matches.into_iter().enumerate() {
-                    let cmd_name = cmd.name.clone();
-                    let tid_cmd = tid_slash.clone();
-                    let is_project_skill = chat_commands::is_project_skill(&cmd);
-                    let is_skill = cmd.kind.as_deref() == Some("skill");
-                    let hint = cmd
-                        .input_hint
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned);
-                    let mut row = press_target()
-                        .w_full()
-                        .min_h(px(44.))
-                        .px_3()
-                        .py_2()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .active(|s| s.bg(INSET).opacity(0.72))
-                        .on_press(move |_: &()| {
-                            trigger_haptic(Haptic::Selection);
-                            let cur = draft.get_untracked();
-                            if let Some(active_trigger) =
-                                chat_commands::detect_slash_trigger(&cur, None)
-                            {
-                                let updated = chat_commands::apply_slash_completion(
-                                    &cur,
-                                    &active_trigger,
-                                    &cmd_name,
-                                );
-                                draft.set(updated.clone());
-                                ui.chats.drafts_by_thread.update(|m| {
-                                    if updated.is_empty() {
-                                        m.remove(&tid_cmd);
-                                    } else {
-                                        m.insert(tid_cmd.clone(), updated);
+                let mut count = 0usize;
+                match trigger.kind {
+                    ComposerTriggerKind::Slash => {
+                        let matches: Vec<BotCommandInfo> = bot_commands.with(|cmds| {
+                            chat_commands::filter_commands(
+                                cmds,
+                                &trigger.query,
+                                chat_commands::MOBILE_MAX_VISIBLE_COMMANDS,
+                            )
+                            .into_iter()
+                            .cloned()
+                            .collect()
+                        });
+                        for (idx, cmd) in matches.into_iter().enumerate() {
+                            count += 1;
+                            let cmd_name = cmd.name.clone();
+                            let tid_cmd = tid_picker.clone();
+                            let is_project_skill = chat_commands::is_project_skill(&cmd);
+                            let is_skill = cmd.kind.as_deref() == Some("skill");
+                            let hint = cmd
+                                .input_hint
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned);
+                            let mut row = press_target()
+                                .w_full()
+                                .min_h(px(44.))
+                                .px_3()
+                                .py_2()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .active(|s| s.bg(INSET).opacity(0.72))
+                                .on_press(move |_: &()| {
+                                    trigger_haptic(Haptic::Selection);
+                                    let cur = draft.get_untracked();
+                                    if let Some(active_trigger) =
+                                        chat_commands::detect_slash_trigger(&cur, None)
+                                    {
+                                        let updated = chat_commands::apply_slash_completion(
+                                            &cur,
+                                            &active_trigger,
+                                            &cmd_name,
+                                        );
+                                        draft.set(updated.clone());
+                                        ui.chats.drafts_by_thread.update(|m| {
+                                            if updated.is_empty() {
+                                                m.remove(&tid_cmd);
+                                            } else {
+                                                m.insert(tid_cmd.clone(), updated);
+                                            }
+                                        });
                                     }
                                 });
+                            if idx > 0 {
+                                row = row.border_t_1().border_color(BORDER);
                             }
-                        });
-                    if idx > 0 {
-                        row = row.border_t_1().border_color(BORDER);
+                            row = row.child(
+                                text(format!("/{}", cmd.name))
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(TEXT)
+                                    .flex_shrink_0(),
+                            );
+                            if let Some(h) = hint {
+                                row = row.child(
+                                    text(h)
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(12.))
+                                        .text_color(MUTED)
+                                        .flex_shrink_0(),
+                                );
+                            }
+                            if is_skill {
+                                row = row.child(
+                                    view()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(4.))
+                                        .bg(INSET)
+                                        .flex_shrink_0()
+                                        .child(
+                                            text(if is_project_skill {
+                                                "project skill"
+                                            } else {
+                                                "skill"
+                                            })
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(MUTED),
+                                        ),
+                                );
+                            }
+                            if !cmd.description.trim().is_empty() {
+                                row = row.child(
+                                    text(cmd.description)
+                                        .text_size(px(12.5))
+                                        .text_color(MUTED)
+                                        .truncate()
+                                        .min_w(px(0.))
+                                        .flex_1(),
+                                );
+                            }
+                            list = list.child(row);
+                        }
                     }
-                    row = row.child(
-                        text(format!("/{}", cmd.name))
-                            .font_family(MONO_FONT)
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(TEXT)
-                            .flex_shrink_0(),
-                    );
-                    if let Some(h) = hint {
-                        row = row.child(
-                            text(h)
-                                .font_family(MONO_FONT)
-                                .text_size(px(12.))
-                                .text_color(MUTED)
-                                .flex_shrink_0(),
+                    ComposerTriggerKind::Task => {
+                        let (scope_id, host_id) =
+                            model.with_untracked(|m| (m.scope_id.clone(), m.host_id.clone()));
+                        let matches = collect_task_candidates(
+                            ui,
+                            scope_id.as_deref(),
+                            &host_id,
+                            &trigger.query,
+                            chat_commands::MOBILE_MAX_VISIBLE_COMMANDS,
                         );
-                    }
-                    if is_skill {
-                        row = row.child(
-                            view()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded(px(4.))
-                                .bg(INSET)
-                                .flex_shrink_0()
+                        for (idx, card) in matches.into_iter().enumerate() {
+                            count += 1;
+                            let num_str = card.number.to_string();
+                            let tid_task = tid_picker.clone();
+                            let mut row = press_target()
+                                .w_full()
+                                .min_h(px(44.))
+                                .px_3()
+                                .py_2()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .active(|s| s.bg(INSET).opacity(0.72))
+                                .on_press(move |_: &()| {
+                                    trigger_haptic(Haptic::Selection);
+                                    let cur = draft.get_untracked();
+                                    if let Some(active_trigger) = detect_composer_trigger(&cur)
+                                        && active_trigger.kind == ComposerTriggerKind::Task
+                                    {
+                                        let updated = apply_composer_completion(
+                                            &cur,
+                                            &active_trigger,
+                                            '#',
+                                            &num_str,
+                                        );
+                                        draft.set(updated.clone());
+                                        ui.chats.drafts_by_thread.update(|m| {
+                                            if updated.is_empty() {
+                                                m.remove(&tid_task);
+                                            } else {
+                                                m.insert(tid_task.clone(), updated);
+                                            }
+                                        });
+                                    }
+                                });
+                            if idx > 0 {
+                                row = row.border_t_1().border_color(BORDER);
+                            }
+                            row = row
                                 .child(
-                                    text(if is_project_skill {
-                                        "project skill"
-                                    } else {
-                                        "skill"
-                                    })
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(MUTED),
-                                ),
-                        );
+                                    text(format!("#{}", card.number))
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ACCENT)
+                                        .tabular_nums()
+                                        .flex_shrink_0(),
+                                )
+                                .child(
+                                    text(card.title)
+                                        .text_size(px(13.))
+                                        .text_color(TEXT)
+                                        .truncate()
+                                        .min_w(px(0.))
+                                        .flex_1(),
+                                );
+                            if !card.stage.trim().is_empty() {
+                                row = row.child(mobile_footnote(card.stage).flex_shrink_0());
+                            }
+                            list = list.child(row);
+                        }
                     }
-                    if !cmd.description.trim().is_empty() {
-                        row = row.child(
-                            text(cmd.description)
-                                .text_size(px(12.5))
-                                .text_color(MUTED)
-                                .truncate()
-                                .min_w(px(0.))
-                                .flex_1(),
+                    ComposerTriggerKind::Agent => {
+                        let host_id = model.with_untracked(|m| m.host_id.clone());
+                        let matches = collect_agent_candidates(
+                            ui,
+                            &host_id,
+                            &trigger.query,
+                            chat_commands::MOBILE_MAX_VISIBLE_COMMANDS,
                         );
+                        for (idx, agent) in matches.into_iter().enumerate() {
+                            count += 1;
+                            let handle_insert = agent.handle.clone();
+                            let tid_agent = tid_picker.clone();
+                            let mut row = press_target()
+                                .w_full()
+                                .min_h(px(44.))
+                                .px_3()
+                                .py_2()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .active(|s| s.bg(INSET).opacity(0.72))
+                                .on_press(move |_: &()| {
+                                    trigger_haptic(Haptic::Selection);
+                                    let cur = draft.get_untracked();
+                                    if let Some(active_trigger) = detect_composer_trigger(&cur)
+                                        && active_trigger.kind == ComposerTriggerKind::Agent
+                                    {
+                                        let updated = apply_composer_completion(
+                                            &cur,
+                                            &active_trigger,
+                                            '@',
+                                            &handle_insert,
+                                        );
+                                        draft.set(updated.clone());
+                                        ui.chats.drafts_by_thread.update(|m| {
+                                            if updated.is_empty() {
+                                                m.remove(&tid_agent);
+                                            } else {
+                                                m.insert(tid_agent.clone(), updated);
+                                            }
+                                        });
+                                    }
+                                });
+                            if idx > 0 {
+                                row = row.border_t_1().border_color(BORDER);
+                            }
+                            row = row
+                                .child(
+                                    text(format!("@{}", agent.handle))
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(TEXT)
+                                        .flex_shrink_0(),
+                                )
+                                .child(
+                                    view()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(4.))
+                                        .bg(INSET)
+                                        .flex_shrink_0()
+                                        .child(
+                                            text(agent.tag)
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(MUTED),
+                                        ),
+                                );
+                            if !agent.label.eq_ignore_ascii_case(&agent.handle) {
+                                row = row.child(
+                                    text(agent.label)
+                                        .text_size(px(12.5))
+                                        .text_color(MUTED)
+                                        .truncate()
+                                        .min_w(px(0.))
+                                        .flex_1(),
+                                );
+                            }
+                            list = list.child(row);
+                        }
                     }
-                    list = list.child(row);
+                }
+                if count == 0 {
+                    return view().into_element();
                 }
                 view()
                     .w_full()
@@ -5700,11 +6311,12 @@ fn thread_view_inner(
                 });
                 let tid_cancel = tid_for_stop.clone();
                 let tid_draft = tid_for_stop.clone();
-                #[cfg(not(target_arch = "wasm32"))]
                 let attach_btn = supports_image.then(|| {
                     press_target()
                         .w(px(44.))
                         .h(px(44.))
+                        .min_w(px(44.))
+                        .min_h(px(44.))
                         .rounded_full()
                         .items_center()
                         .justify_center()
@@ -5717,11 +6329,6 @@ fn thread_view_inner(
                             pick_mobile_images(ui, attached_images);
                         })
                 });
-                #[cfg(target_arch = "wasm32")]
-                let attach_btn: Option<View> = {
-                    let _ = supports_image;
-                    None
-                };
                 view()
                     .app_class("canban-mobile-bottom-safe canban-glass-bar")
                     .label("Chat composer")

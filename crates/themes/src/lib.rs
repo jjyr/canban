@@ -1,4 +1,4 @@
-//! Built-in named dark themes, shared by preference validation and renderers.
+//! Built-in named dark and light themes, shared by preference validation and renderers.
 //! Classic palette provenance: ../README.md and third_party/iTerm2-Color-Schemes-LICENSE.txt.
 #[derive(Debug)]
 pub struct Theme {
@@ -199,6 +199,17 @@ pub static THEMES: &[Theme] = &[
             0x686868, 0xf28779, 0xd5ff80, 0xffd173, 0x73d0ff, 0xdfbfff, 0x95e6cb, 0xffffff,
         ],
     },
+    Theme {
+        id: "paper",
+        name: "Paper",
+        background: 0xfafbfd,
+        foreground: 0x0f172a,
+        cursor: 0x2563eb,
+        ansi: [
+            0x0f172a, 0xb91c1c, 0x15803d, 0xa16207, 0x2563eb, 0x7c3aed, 0x0e7490, 0x475569,
+            0x64748b, 0xdc2626, 0x16a34a, 0xca8a04, 0x1d4ed8, 0x9333ea, 0x0891b2, 0x0f172a,
+        ],
+    },
 ];
 
 pub fn find(id: &str) -> Option<&'static Theme> {
@@ -210,6 +221,11 @@ pub fn resolve(id: &str) -> &'static Theme {
 /// Semantic chrome colors: background, surface, inset, text, muted, border,
 /// accent, accent fill, on-accent, danger, success, selected, attention and tints.
 impl Theme {
+    /// Returns `true` for light-mode themes (background relative luminance > 0.5).
+    pub fn is_light(&self) -> bool {
+        luminance(self.background) > 0.5
+    }
+
     /// A readable purple/magenta highlight distinct from success and runtime activity.
     pub fn highlight(&self) -> (u32, u32) {
         let foreground = readable(self.ansi[13], self.background);
@@ -222,6 +238,9 @@ impl Theme {
         if self.id == DEFAULT {
             return 0x1f2634;
         }
+        if self.id == "paper" {
+            return 0xffffff;
+        }
         mix(self.background, self.foreground, 0.06)
     }
 
@@ -229,6 +248,9 @@ impl Theme {
     pub fn danger_fill(&self) -> u32 {
         if self.id == DEFAULT {
             return 0xb93838;
+        }
+        if self.id == "paper" {
+            return 0xb91c1c;
         }
         let chrome = self.chrome();
         solid_fill(chrome[9], chrome[8])
@@ -239,6 +261,9 @@ impl Theme {
         if self.id == DEFAULT {
             return 0x9a6700;
         }
+        if self.id == "paper" {
+            return 0xa16207;
+        }
         let chrome = self.chrome();
         solid_fill(chrome[12], chrome[8])
     }
@@ -248,6 +273,12 @@ impl Theme {
             return [
                 0x0c0f14, 0x171c26, 0x141922, 0xe5eaf2, 0x9aa8bb, 0x262e3d, 0x80aaff, 0x2f63b8,
                 0xffffff, 0xffa39c, 0x7dd6b5, 0x26364e, 0xf0c679, 0x3a3020, 0x20392f, 0x402a2a,
+            ];
+        }
+        if self.id == "paper" {
+            return [
+                0xfafbfd, 0xffffff, 0xf1f4f8, 0x0f172a, 0x64748b, 0xe2e8f0, 0x2563eb, 0x1d4ed8,
+                0xffffff, 0xb91c1c, 0x15803d, 0xeff6ff, 0xa16207, 0xfefce8, 0xf0fdf4, 0xfef2f2,
             ];
         }
         let bg = self.background;
@@ -357,7 +388,7 @@ mod tests {
     use super::*;
     #[test]
     fn catalog_is_unique_dark_and_readable_with_sixteen_classics_and_canban() {
-        assert_eq!(THEMES.len(), 17);
+        assert_eq!(THEMES.len(), 18);
         let mut ids = std::collections::HashSet::new();
         for theme in THEMES {
             assert!(ids.insert(theme.id));
@@ -367,7 +398,11 @@ mod tests {
                     .bytes()
                     .all(|c| c.is_ascii_lowercase() || c == b'-')
             );
-            assert!(luminance(theme.background) < 0.1, "{}", theme.id);
+            if theme.is_light() {
+                assert!(luminance(theme.background) > 0.5, "{}", theme.id);
+            } else {
+                assert!(luminance(theme.background) < 0.1, "{}", theme.id);
+            }
             let chrome = theme.chrome();
             let (highlight_surface, highlight) = theme.highlight();
             assert!(

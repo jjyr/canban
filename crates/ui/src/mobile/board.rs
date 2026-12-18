@@ -19,6 +19,52 @@ use nsh_core::{Haptic, HapticImpact, prelude::*};
 use serde_json::json;
 use std::{collections::BTreeMap, rc::Rc};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BoardFilter {
+    #[default]
+    All,
+    Mine,
+    NeedsAttention,
+    HasPr,
+}
+
+impl BoardFilter {
+    const ALL: [Self; 4] = [Self::All, Self::Mine, Self::NeedsAttention, Self::HasPr];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Mine => "Mine",
+            Self::NeedsAttention => "Needs Attention",
+            Self::HasPr => "Has PR",
+        }
+    }
+}
+
+fn card_matches_filter(
+    card: &Card,
+    snapshot: &canban_types::Snapshot,
+    filter: BoardFilter,
+) -> bool {
+    match filter {
+        BoardFilter::All => true,
+        BoardFilter::Mine => card.assignee.is_some(),
+        BoardFilter::NeedsAttention => {
+            card.human_gate.is_some()
+                || card
+                    .attention
+                    .as_deref()
+                    .is_some_and(|a| !a.trim().is_empty())
+                || snapshot.terminals.iter().any(|t| {
+                    t.agent.as_ref().is_some_and(|a| {
+                        a.card_id == card.id && !a.finished() && a.state == "blocked"
+                    })
+                })
+        }
+        BoardFilter::HasPr => card.pull_request.is_some() || card.is_github_pr(),
+    }
+}
+
 #[derive(Clone, PartialEq)]
 struct BoardHeaderModel {
     project_id: String,
@@ -628,6 +674,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         state.push_card(cid, CardSegment::Conversation);
     });
     let archive_open = signal(false);
+    let board_filter = signal(BoardFilter::All);
     let header_model = computed(move || build_board_header(ui));
     let stage_structure = computed(move || {
         let hm = header_model.get();
@@ -701,6 +748,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
 
     let stage_raw_cards_map = computed(move || {
         let hm = header_model.get();
+        let active_filter = board_filter.get();
         let mut by_stage: BTreeMap<String, Vec<Card>> = BTreeMap::new();
         if hm.project_id.is_empty() {
             return by_stage;
@@ -717,6 +765,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         } else {
                             c.project_id == hm.project_id
                         }
+                        && card_matches_filter(c, s, active_filter)
                 })
                 .cloned()
                 .collect();
@@ -740,6 +789,30 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         if structure.stages.is_empty() {
             return view().hidden();
         }
+        let stage_count = structure.stages.len();
+        let stage_scroll_ref = element_ref();
+        let strip_viewport_w = Rc::new(std::cell::Cell::new(390.0_f32));
+        let pill_bounds = Rc::new(std::cell::RefCell::new(vec![
+            (0.0_f32, 0.0_f32);
+            stage_count
+        ]));
+        {
+            let strip_viewport_w = Rc::clone(&strip_viewport_w);
+            let pill_bounds = Rc::clone(&pill_bounds);
+            effect(move || {
+                let cur_idx = active_stage_idx.get();
+                let vw = strip_viewport_w.get();
+                let target = pill_bounds.borrow().get(cur_idx).copied();
+                if let Some((pill_x, pill_w)) = target
+                    && pill_w > 0.0
+                {
+                    let x = (pill_x + pill_w * 0.5 - vw * 0.5).max(0.0);
+                    stage_scroll_ref
+                        .scroll_to(Point::new(px(x), px(0.)), !canban_ui_kit::motion::reduced());
+                }
+            });
+        }
+        let strip_viewport_w_layout = Rc::clone(&strip_viewport_w);
         view()
             .w_full()
             .flex_shrink_0()
@@ -750,10 +823,16 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             .items_center()
             .child(
                 scroll()
+                    .element_ref(&stage_scroll_ref)
                     .horizontal()
                     .scrollbar(false)
                     .flex_1()
                     .min_w(px(0.))
+                    .on_layout(move |b: &Bounds<Points>| {
+                        if b.size.width.0 > 0.0 {
+                            strip_viewport_w_layout.set(b.size.width.0);
+                        }
+                    })
                     .child(
                         view()
                             .px_4()
@@ -761,81 +840,86 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                             .flex_row()
                             .items_center()
                             .gap_1p5()
-                            .children(structure.stages.into_iter().map(|(id, name)| {
-                                let id_bg = id.clone();
-                                let id_name = id.clone();
-                                let id_count = id.clone();
-                                let id_count_style = id.clone();
-                                let next_id = id;
-                                press_target()
-                                    .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
-                                    .min_h(px(44.))
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .active(|s| s.opacity(0.75).scale(0.96))
-                                    .child(
-                                        view()
-                                            .app_class(canban_ui_kit::motion::COLOR_TRANSITION)
-                                            .h(px(32.))
-                                            .px_3()
-                                            .rounded_full()
-                                            .bg(SURFACE)
-                                            .style_when(
-                                                move || active_stage.with(|cur| cur == &id_bg),
-                                                |s| s.bg(ELEVATED),
-                                            )
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .pointer_events(PointerEvents::None)
-                                            .child(
-                                                text(name)
-                                                    .text_size(px(13.5))
+                            .children(structure.stages.into_iter().enumerate().map(
+                                move |(pill_idx, (id, name))| {
+                                    let id_bg = id.clone();
+                                    let id_name = id.clone();
+                                    let id_count = id.clone();
+                                    let id_count_style = id.clone();
+                                    let next_id = id;
+                                    let pill_bounds_layout = Rc::clone(&pill_bounds);
+                                    press_target()
+                                        .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                                        .min_h(px(44.))
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .active(|s| s.opacity(0.75).scale(0.96))
+                                        .on_layout(move |b: &Bounds<Points>| {
+                                            if let Some(slot) =
+                                                pill_bounds_layout.borrow_mut().get_mut(pill_idx)
+                                            {
+                                                *slot = (b.origin.x.0, b.size.width.0);
+                                            }
+                                        })
+                                        .child(
+                                            view()
+                                                .app_class(canban_ui_kit::motion::COLOR_TRANSITION)
+                                                .h(px(32.))
+                                                .px_3()
+                                                .rounded_full()
+                                                .bg(SURFACE)
+                                                .style_when(
+                                                    move || active_stage.with(|cur| cur == &id_bg),
+                                                    |s| s.bg(ELEVATED),
+                                                )
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .pointer_events(PointerEvents::None)
+                                                .child(
+                                                    text(name)
+                                                        .text_size(px(13.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(MUTED)
+                                                        .style_when(
+                                                            move || {
+                                                                active_stage
+                                                                    .with(|cur| cur == &id_name)
+                                                            },
+                                                            |s| {
+                                                                s.font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_color(TEXT)
+                                                            },
+                                                        ),
+                                                )
+                                                .child(
+                                                    text(move || {
+                                                        stage_raw_cards_map
+                                                            .with(|m| {
+                                                                m.get(&id_count).map_or(0, Vec::len)
+                                                            })
+                                                            .to_string()
+                                                    })
+                                                    .text_size(px(12.))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(MUTED)
                                                     .style_when(
                                                         move || {
-                                                            active_stage.with(|cur| cur == &id_name)
+                                                            active_stage
+                                                                .with(|cur| cur == &id_count_style)
                                                         },
-                                                        |s| {
-                                                            s.font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(TEXT)
-                                                        },
-                                                    ),
-                                            )
-                                            .child(
-                                                text(move || {
-                                                    header_model
-                                                        .with(|hm| {
-                                                            hm.stages
-                                                                .iter()
-                                                                .find(|(sid, _, _)| {
-                                                                    sid == &id_count
-                                                                })
-                                                                .map(|(_, _, c)| *c)
-                                                                .unwrap_or(0)
-                                                        })
-                                                        .to_string()
-                                                })
-                                                .text_size(px(12.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(MUTED)
-                                                .style_when(
-                                                    move || {
-                                                        active_stage
-                                                            .with(|cur| cur == &id_count_style)
-                                                    },
-                                                    |s| s.text_color(TEXT),
-                                                )
-                                                .tabular_nums(),
-                                            ),
-                                    )
-                                    .on_press(move |_: &()| {
-                                        trigger_haptic(Haptic::Selection);
-                                        state.board_stage.set(next_id.clone());
-                                    })
-                            })),
+                                                        |s| s.text_color(TEXT),
+                                                    )
+                                                    .tabular_nums(),
+                                                ),
+                                        )
+                                        .on_press(move |_: &()| {
+                                            trigger_haptic(Haptic::Selection);
+                                            state.board_stage.set(next_id.clone());
+                                        })
+                                },
+                            )),
                     ),
             )
             .child(when(
@@ -988,26 +1072,50 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                         },
                                         move || {
                                             let pid_btn = pid_create.clone();
-                                            empty_state(
-                                                Icon::Board,
-                                                Tone::Neutral,
-                                                format!("No Cards in {stage_name}"),
-                                                "",
-                                                Some(
-                                                    mobile_inline_button(
-                                                        "New Card",
-                                                        Variant::Secondary,
-                                                        move |_| {
-                                                            state.open_sheet(
-                                                                MobileSheet::CreateCard(
-                                                                    pid_btn.clone(),
-                                                                ),
-                                                            );
-                                                        },
+                                            let sname = stage_name.clone();
+                                            dynamic(move || {
+                                                let pid_inner = pid_btn.clone();
+                                                if board_filter.get() != BoardFilter::All {
+                                                    empty_state(
+                                                        Icon::Board,
+                                                        Tone::Neutral,
+                                                        "No matching Cards",
+                                                        "",
+                                                        Some(
+                                                            mobile_inline_button(
+                                                                "Show All",
+                                                                Variant::Secondary,
+                                                                move |_| {
+                                                                    board_filter
+                                                                        .set(BoardFilter::All);
+                                                                },
+                                                            )
+                                                            .into_element(),
+                                                        ),
                                                     )
-                                                    .into_element(),
-                                                ),
-                                            )
+                                                } else {
+                                                    empty_state(
+                                                        Icon::Board,
+                                                        Tone::Neutral,
+                                                        format!("No Cards in {sname}"),
+                                                        "",
+                                                        Some(
+                                                            mobile_inline_button(
+                                                                "New Card",
+                                                                Variant::Secondary,
+                                                                move |_| {
+                                                                    state.open_sheet(
+                                                                        MobileSheet::CreateCard(
+                                                                            pid_inner.clone(),
+                                                                        ),
+                                                                    );
+                                                                },
+                                                            )
+                                                            .into_element(),
+                                                        ),
+                                                    )
+                                                }
+                                            })
                                         },
                                     ))
                                     .child(each(
@@ -1155,6 +1263,65 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                 .into_element()
         }));
 
+    let filter_strip = when(
+        move || !stage_structure.with(|s| s.stages.is_empty()),
+        move || {
+            view()
+                .w_full()
+                .flex_shrink_0()
+                .px_4()
+                .py_1()
+                .border_b_1()
+                .border_color(BORDER)
+                .bg(BACKGROUND)
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5()
+                .children(BoardFilter::ALL.into_iter().map(|filter| {
+                    press_target()
+                        .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                        .min_h(px(44.))
+                        .min_w(px(44.))
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .active(|s| s.opacity(0.75).scale(0.96))
+                        .child(
+                            view()
+                                .app_class(canban_ui_kit::motion::COLOR_TRANSITION)
+                                .h(px(32.))
+                                .px_2p5()
+                                .rounded_full()
+                                .bg(SURFACE)
+                                .style_when(
+                                    move || board_filter.get() == filter,
+                                    |s| s.bg(ELEVATED),
+                                )
+                                .items_center()
+                                .justify_center()
+                                .pointer_events(PointerEvents::None)
+                                .child(
+                                    text(filter.label())
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(MUTED)
+                                        .style_when(
+                                            move || board_filter.get() == filter,
+                                            |s| {
+                                                s.font_weight(FontWeight::SEMIBOLD).text_color(TEXT)
+                                            },
+                                        ),
+                                ),
+                        )
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            board_filter.set(filter);
+                        })
+                }))
+        },
+    );
+
     view()
         .size_full()
         .relative()
@@ -1162,6 +1329,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         .min_h(px(0.))
         .bg(BACKGROUND)
         .child(stage_strip)
+        .child(filter_strip)
         .child(pager)
         .child(when(
             move || archive_open.get(),
