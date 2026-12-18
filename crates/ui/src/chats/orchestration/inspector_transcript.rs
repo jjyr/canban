@@ -1,5 +1,4 @@
-use super::inline::{desktop_elapsed_el, hairline_sep, inset_chip};
-use super::inspector_board::feed_pill_status_dot;
+use super::inline::{desktop_elapsed_el, desktop_status_indicator, hairline_sep, inset_chip};
 use super::model::*;
 use super::rpc::*;
 use super::{render_worker_worktree_actions, resolve_worker_worktree};
@@ -8,7 +7,16 @@ use crate::presenter::Ui;
 use canban_types::{AgentRunControlAction, AgentRunRecord, AgentRunStatus, ChildTranscriptItem};
 use canban_ui_kit::tokens::*;
 use canban_ui_kit::*;
+use nsh_core::element::desktop::{MenuItem, popup_menu_at};
 use nsh_core::prelude::*;
+
+#[derive(Clone, PartialEq)]
+struct TranscriptHeaderState {
+    selected_run_id: String,
+    run: Option<AgentRunRecord>,
+    nested_runs: Vec<AgentRunRecord>,
+    roster: Vec<AgentRunRecord>,
+}
 
 pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm: bool) -> View {
     let orch = ui.chats.orchestration;
@@ -19,203 +27,488 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
     let show_latest = signal(false);
 
     let tid_sel = thread_id.to_owned();
-    let selector_bar = view()
-        .w_full()
-        .px_2p5()
-        .py_1p5()
-        .bg(BACKGROUND)
-        .border_b_1()
-        .border_color(BORDER)
-        .flex_shrink_0()
-        .child(dynamic(move || {
-            let td = orch.transcript_data.get();
-            let sw = orch.swarm_data.get();
-            let mut col = view().w_full().min_w(px(0.)).gap_1();
+    let header_state: Memo<TranscriptHeaderState> = computed(move || {
+        let (selected_run_id, run, nested_runs) = orch.transcript_data.with(|td| {
+            (
+                td.selected_run_id.clone(),
+                td.run.clone(),
+                td.nested_runs.clone(),
+            )
+        });
+        let roster = if is_swarm {
+            orch.swarm_data.with(|sw| sw.roster.clone())
+        } else {
+            Vec::new()
+        };
+        TranscriptHeaderState {
+            selected_run_id,
+            run,
+            nested_runs,
+            roster,
+        }
+    });
 
-            // Worker selector pills for Swarm mode.
-            if is_swarm && !sw.roster.is_empty() {
-                let mut pills = view()
+    let selector_bar = dynamic(move || {
+        let TranscriptHeaderState {
+            selected_run_id,
+            run: run_opt,
+            nested_runs,
+            roster,
+        } = header_state.get();
+
+        let effective_run: Option<AgentRunRecord> = run_opt.or_else(|| {
+            if is_swarm {
+                roster.iter().find(|w| w.id == selected_run_id).cloned()
+            } else {
+                None
+            }
+        });
+        let trail = build_nested_run_trail(&nested_runs, &selected_run_id);
+        let children: Vec<&AgentRunRecord> = nested_runs
+            .iter()
+            .filter(|r| r.parent_run_id.as_deref() == Some(selected_run_id.as_str()))
+            .collect();
+        let show_nested_bar =
+            (!is_swarm && nested_runs.len() > 1) || trail.len() > 1 || !children.is_empty();
+
+        if effective_run.is_none() && !show_nested_bar {
+            return view().into_element();
+        }
+
+        let mut col = view()
+            .w_full()
+            .min_w(px(0.))
+            .px_2p5()
+            .py_1p5()
+            .bg(BACKGROUND)
+            .border_b_1()
+            .border_color(BORDER)
+            .flex_shrink_0()
+            .gap_1();
+
+        if is_swarm && let Some(ref run) = effective_run {
+            let st = classify_agent_run_enum(run.status);
+            let worker_label = run_display_label(run);
+            let runtime_caps = runtime_orchestration_caps_for_thread(ui, &tid_sel);
+            let has_child_session = run
+                .provider_session_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let caps = control_caps_for_run(runtime_caps, run.status, has_child_session);
+
+            // Line 1: status_indicator + @worker (clickable popup_menu_at if >1 worker) + right-aligned elapsed · N tools
+            let worker_left: AnyElement = if roster.len() > 1 {
+                let switcher_ref = element_ref();
+                let roster_for_menu = roster.clone();
+                let cur_run_id = selected_run_id.clone();
+                press_target()
+                    .element_ref(&switcher_ref)
+                    .h(px(22.))
+                    .px_1()
+                    .rounded(px(4.))
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .min_w(px(0.))
+                    .hover(|s| s.bg(INSET))
+                    .focus(|s| s.border_1().border_color(ACCENT))
+                    .on_press(move || {
+                        let items: Vec<MenuItem> = roster_for_menu
+                            .iter()
+                            .map(|w| {
+                                let wid = w.id.clone();
+                                let is_cur = w.id == cur_run_id;
+                                let (glyph, _) = agent_run_glyph(classify_agent_run_enum(w.status));
+                                let lbl = format!("{glyph} {}", run_display_label(w));
+                                MenuItem::new(lbl).checked(is_cur).on_select(move || {
+                                    select_transcript_worker(ui, wid.clone());
+                                })
+                            })
+                            .collect();
+                        ui.spawn(async move {
+                            if let Some(bounds) = switcher_ref.measure().await {
+                                popup_menu_at(
+                                    items,
+                                    point(bounds.page.x, bounds.page.y + bounds.frame.size.height),
+                                )
+                                .await;
+                            }
+                        });
+                    })
+                    .child(desktop_status_indicator(st))
+                    .child(
+                        label(worker_label)
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(TEXT)
+                            .truncate()
+                            .min_w(px(0.)),
+                    )
+                    .child(muted("▾").text_size(px(10.)).flex_shrink_0())
+                    .into_element()
+            } else {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .min_w(px(0.))
+                    .child(desktop_status_indicator(st))
+                    .child(
+                        label(worker_label)
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(TEXT)
+                            .truncate()
+                            .min_w(px(0.)),
+                    )
+                    .into_element()
+            };
+
+            let elapsed_el = desktop_elapsed_el(
+                ui,
+                (run.started_at > 0).then_some(run.started_at),
+                run.finished_at,
+                st == AgentRunVisualState::Running,
+            );
+            let mut line1_right = view().flex_row().items_center().gap_1().flex_shrink_0();
+            let has_elapsed = elapsed_el.is_some();
+            if let Some(el) = elapsed_el {
+                line1_right = line1_right.child(el);
+            }
+            if run.step_count > 0 {
+                if has_elapsed {
+                    line1_right = line1_right.child(muted("·").text_size(px(11.)).flex_shrink_0());
+                }
+                let steps_txt = if run.step_count == 1 {
+                    "1 tool".to_owned()
+                } else {
+                    format!("{} tools", run.step_count)
+                };
+                line1_right = line1_right.child(
+                    muted(steps_txt)
+                        .font_family(MONO_FONT)
+                        .text_size(px(10.5))
+                        .tabular_nums()
+                        .flex_shrink_0(),
+                );
+            }
+
+            let line1 = view()
+                .w_full()
+                .min_w(px(0.))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_1p5()
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex_row()
+                        .items_center()
+                        .child(worker_left),
+                )
+                .child(line1_right);
+            col = col.child(line1);
+
+            // Line 2: model · workspace_mode + right-aligned [Diff] [Files] [>_] + capability-gated [Interrupt] / [Stop] / [Resume]
+            let model_val = run
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let mode_val = run
+                .workspace_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("inherit"))
+                .map(str::to_owned);
+            let wt_opt = resolve_worker_worktree(ui, &tid_sel, run);
+            let has_ctrl_btns = caps.interrupt || caps.kill || caps.resume;
+
+            if model_val.is_some() || mode_val.is_some() || wt_opt.is_some() || has_ctrl_btns {
+                let mut left_meta = view()
+                    .flex_row()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_1()
+                    .flex_1()
+                    .min_w(px(0.));
+                if let Some(m) = model_val {
+                    left_meta = left_meta.child(inset_chip(m, MUTED));
+                }
+                if let Some(mode) = mode_val {
+                    left_meta = left_meta.child(inset_chip(mode, ACCENT));
+                }
+
+                let mut right_actions = view()
+                    .flex_row()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_1()
+                    .flex_shrink_0();
+                if let Some(wt) = wt_opt {
+                    right_actions = right_actions.child(render_worker_worktree_actions(ui, wt));
+                }
+                if has_ctrl_btns {
+                    let rid_busy = run.id.clone();
+                    let busy = computed(move || orch.control_busy.with(|s| s.contains(&rid_busy)));
+                    if caps.interrupt {
+                        let tid_i = tid_sel.clone();
+                        let rid_i = run.id.clone();
+                        right_actions = right_actions.child(
+                            press_target()
+                                .h(px(20.))
+                                .px_1p5()
+                                .rounded(px(4.))
+                                .bg(INSET)
+                                .hover(|s| s.bg(SELECTED))
+                                .focus(|s| s.border_1().border_color(ACCENT))
+                                .items_center()
+                                .justify_center()
+                                .disabled(move || busy.get())
+                                .on_press(move || {
+                                    send_run_control(
+                                        ui,
+                                        tid_i.clone(),
+                                        rid_i.clone(),
+                                        AgentRunControlAction::Interrupt,
+                                    );
+                                })
+                                .child(
+                                    text("Interrupt")
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(TEXT),
+                                ),
+                        );
+                    }
+                    if caps.kill {
+                        let tid_k = tid_sel.clone();
+                        let rid_k = run.id.clone();
+                        right_actions = right_actions.child(
+                            press_target()
+                                .h(px(20.))
+                                .px_1p5()
+                                .rounded(px(4.))
+                                .bg(INSET)
+                                .hover(|s| s.bg(SELECTED))
+                                .focus(|s| s.border_1().border_color(ACCENT))
+                                .items_center()
+                                .justify_center()
+                                .disabled(move || busy.get())
+                                .on_press(move || {
+                                    send_run_control(
+                                        ui,
+                                        tid_k.clone(),
+                                        rid_k.clone(),
+                                        AgentRunControlAction::Cancel,
+                                    );
+                                })
+                                .child(
+                                    text("Stop")
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(DANGER),
+                                ),
+                        );
+                    }
+                    if caps.resume {
+                        let tid_r = tid_sel.clone();
+                        let rid_r = run.id.clone();
+                        right_actions = right_actions.child(
+                            press_target()
+                                .h(px(20.))
+                                .px_1p5()
+                                .rounded(px(4.))
+                                .bg(INSET)
+                                .hover(|s| s.bg(SELECTED))
+                                .focus(|s| s.border_1().border_color(ACCENT))
+                                .items_center()
+                                .justify_center()
+                                .disabled(move || busy.get())
+                                .on_press(move || {
+                                    send_run_control(
+                                        ui,
+                                        tid_r.clone(),
+                                        rid_r.clone(),
+                                        AgentRunControlAction::Resume { text: None },
+                                    );
+                                })
+                                .child(
+                                    text("Resume")
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ACCENT),
+                                ),
+                        );
+                    }
+                }
+
+                col = col.child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.))
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_1p5()
+                        .child(left_meta)
+                        .child(right_actions),
+                );
+            }
+
+            if !caps.steer {
+                col = col.child(when(
+                    move || !orch.control_error.with(String::is_empty),
+                    move || {
+                        label(move || orch.control_error.get())
+                            .text_size(px(11.5))
+                            .text_color(ATTENTION)
+                    },
+                ));
+            }
+        }
+
+        // Nested depth >= 2 breadcrumb + children bar ONLY when nested runs exist.
+        if show_nested_bar {
+            let mut crumb = view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_1();
+            for (i, r) in trail.iter().enumerate() {
+                if i > 0 {
+                    crumb = crumb.child(muted("›").text_size(px(11.)));
+                }
+                let rid = r.id.clone();
+                let active = r.id == selected_run_id;
+                crumb = crumb.child(
+                    press_target()
+                        .px_1()
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(if active { SELECTED } else { CLEAR })
+                        .hover(|s| s.bg(INSET))
+                        .focus(|s| s.border_1().border_color(ACCENT))
+                        .on_press(move || select_transcript_worker(ui, rid.clone()))
+                        .child(
+                            text(run_display_label(r))
+                                .text_size(px(11.5))
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if active { TEXT } else { MUTED }),
+                        ),
+                );
+            }
+            col = col.child(crumb);
+
+            if !children.is_empty() {
+                let mut child_bar = view()
                     .w_full()
                     .flex_row()
                     .flex_wrap()
                     .items_center()
                     .gap_1();
-                for w in &sw.roster {
-                    let selected = w.id == td.selected_run_id;
-                    let wid = w.id.clone();
-                    let w_state = classify_agent_run_enum(w.status);
-                    pills = pills.child(
+                for ch in children {
+                    let cid = ch.id.clone();
+                    let (glyph, color) = agent_run_glyph(classify_agent_run_enum(ch.status));
+                    child_bar = child_bar.child(
                         press_target()
-                            .h(px(20.))
                             .px_1p5()
+                            .py(px(1.))
                             .rounded(px(4.))
-                            .bg(if selected { SELECTED } else { INSET })
+                            .bg(INSET)
                             .hover(|s| s.bg(SELECTED))
                             .focus(|s| s.border_1().border_color(ACCENT))
                             .flex_row()
                             .items_center()
                             .gap_1()
-                            .on_press(move || select_transcript_worker(ui, wid.clone()))
-                            .child(feed_pill_status_dot(w_state))
+                            .on_press(move || select_transcript_worker(ui, cid.clone()))
+                            .child(text(glyph).text_size(px(10.5)).text_color(color))
                             .child(
-                                text(run_display_label(w))
+                                text(format!("Nested · {}", run_display_label(ch)))
                                     .text_size(px(11.))
-                                    .font_weight(if selected {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(if selected { TEXT } else { MUTED }),
+                                    .text_color(TEXT),
                             ),
                     );
                 }
-                col = col.child(pills);
+                col = col.child(child_bar);
             }
+        }
 
-            // Nested depth >= 2 breadcrumb + switcher when nested runs exist (standalone AND Swarm).
-            let trail = build_nested_run_trail(&td.nested_runs, &td.selected_run_id);
-            let children: Vec<&AgentRunRecord> = td
-                .nested_runs
-                .iter()
-                .filter(|r| r.parent_run_id.as_deref() == Some(td.selected_run_id.as_str()))
-                .collect();
-            let show_nested_bar =
-                (!is_swarm && td.nested_runs.len() > 1) || trail.len() > 1 || !children.is_empty();
-            if show_nested_bar {
-                let mut crumb = view()
-                    .w_full()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1();
-                for (i, r) in trail.iter().enumerate() {
-                    if i > 0 {
-                        crumb = crumb.child(muted("›").text_size(px(11.)));
-                    }
-                    let rid = r.id.clone();
-                    let active = r.id == td.selected_run_id;
-                    crumb = crumb.child(
-                        press_target()
-                            .px_1()
-                            .py(px(1.))
-                            .rounded(px(4.))
-                            .bg(if active { SELECTED } else { CLEAR })
-                            .hover(|s| s.bg(INSET))
-                            .focus(|s| s.border_1().border_color(ACCENT))
-                            .on_press(move || select_transcript_worker(ui, rid.clone()))
-                            .child(
-                                text(run_display_label(r))
-                                    .text_size(px(11.5))
-                                    .font_weight(if active {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(if active { TEXT } else { MUTED }),
-                            ),
-                    );
-                }
-                col = col.child(crumb);
-
-                if !children.is_empty() {
-                    let mut child_bar = view()
-                        .w_full()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1();
-                    for ch in children {
-                        let cid = ch.id.clone();
-                        let (glyph, color) = agent_run_glyph(classify_agent_run_enum(ch.status));
-                        child_bar = child_bar.child(
-                            press_target()
-                                .px_1p5()
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(INSET)
-                                .hover(|s| s.bg(SELECTED))
-                                .focus(|s| s.border_1().border_color(ACCENT))
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .on_press(move || select_transcript_worker(ui, cid.clone()))
-                                .child(text(glyph).text_size(px(10.5)).text_color(color))
-                                .child(
-                                    text(format!("Nested · {}", run_display_label(ch)))
-                                        .text_size(px(11.))
-                                        .text_color(TEXT),
-                                ),
-                        );
-                    }
-                    col = col.child(child_bar);
-                }
+        // Standalone Subagent Inspector meta row (unchanged).
+        if !is_swarm && let Some(ref run) = effective_run {
+            let st = classify_agent_run_enum(run.status);
+            let mut left_meta = view()
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap_1p5()
+                .flex_1()
+                .min_w(px(0.));
+            if let Some(ref m) = run.model
+                && !m.trim().is_empty()
+            {
+                left_meta = left_meta.child(inset_chip(m.trim().to_owned(), MUTED));
             }
-
-            if let Some(ref run) = td.run {
-                let st = classify_agent_run_enum(run.status);
-                let mut left_meta = view()
-                    .flex_row()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_1p5()
-                    .flex_1()
-                    .min_w(px(0.));
-                if let Some(ref m) = run.model
-                    && !m.trim().is_empty()
-                {
-                    left_meta = left_meta.child(inset_chip(m.trim().to_owned(), MUTED));
-                }
-                if let Some(ref mode) = run.workspace_mode
-                    && !mode.trim().is_empty()
-                    && !mode.eq_ignore_ascii_case("inherit")
-                {
-                    left_meta = left_meta.child(inset_chip(mode.trim().to_owned(), ACCENT));
-                }
+            if let Some(ref mode) = run.workspace_mode
+                && !mode.trim().is_empty()
+                && !mode.eq_ignore_ascii_case("inherit")
+            {
+                left_meta = left_meta.child(inset_chip(mode.trim().to_owned(), ACCENT));
+            }
+            left_meta = left_meta.child(
+                muted(agent_run_status_label(st))
+                    .text_size(px(11.))
+                    .flex_shrink_0(),
+            );
+            if let Some(el) = desktop_elapsed_el(
+                ui,
+                (run.started_at > 0).then_some(run.started_at),
+                run.finished_at,
+                st == AgentRunVisualState::Running,
+            ) {
+                left_meta = left_meta.child(el);
+            }
+            if run.step_count > 0 {
+                let steps_txt = if run.step_count == 1 {
+                    "1 tool".to_owned()
+                } else {
+                    format!("{} tools", run.step_count)
+                };
                 left_meta = left_meta.child(
-                    muted(agent_run_status_label(st))
-                        .text_size(px(11.))
+                    muted(steps_txt)
+                        .font_family(MONO_FONT)
+                        .text_size(px(10.5))
+                        .tabular_nums()
                         .flex_shrink_0(),
                 );
-                if let Some(el) = desktop_elapsed_el(
-                    ui,
-                    (run.started_at > 0).then_some(run.started_at),
-                    run.finished_at,
-                    st == AgentRunVisualState::Running,
-                ) {
-                    left_meta = left_meta.child(el);
-                }
-                if run.step_count > 0 {
-                    let steps_txt = if run.step_count == 1 {
-                        "1 tool".to_owned()
-                    } else {
-                        format!("{} tools", run.step_count)
-                    };
-                    left_meta = left_meta.child(
-                        muted(steps_txt)
-                            .font_family(MONO_FONT)
-                            .text_size(px(10.5))
-                            .tabular_nums()
-                            .flex_shrink_0(),
-                    );
-                }
-
-                let mut meta_row = view()
-                    .w_full()
-                    .min_w(px(0.))
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_1p5()
-                    .child(left_meta);
-
-                if let Some(wt) = resolve_worker_worktree(ui, &tid_sel, run) {
-                    meta_row = meta_row.child(render_worker_worktree_actions(ui, wt));
-                }
-                col = col.child(meta_row);
             }
 
-            col.into_element()
-        }));
+            let mut meta_row = view()
+                .w_full()
+                .min_w(px(0.))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_1p5()
+                .child(left_meta);
+
+            if let Some(wt) = resolve_worker_worktree(ui, &tid_sel, run) {
+                meta_row = meta_row.child(render_worker_worktree_actions(ui, wt));
+            }
+            col = col.child(meta_row);
+        }
+
+        col.into_element()
+    });
 
     let items_scroll = scroll()
         .element_ref(&scroll_ref)
@@ -340,13 +633,30 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
                 })),
         );
 
-    // Capability-gated Steer / Interrupt / Stop footer gated on narrow Memo so scroll & delta
-    // updates NEVER remount the Steer input or drop keyboard focus.
-    let footer_key: Memo<Option<(String, AgentRunStatus, bool)>> = computed(move || {
-        orch.transcript_data.with(|td| {
+    // Capability-gated Steer footer (Level 2A Swarm: Steer only; Standalone Subagent: full controls)
+    // gated on narrow Memo so scroll & delta updates NEVER remount the Steer input or drop focus.
+    let footer_key: Memo<Option<(String, String, AgentRunStatus, bool)>> = computed(move || {
+        let from_td = orch.transcript_data.with(|td| {
             td.run.as_ref().map(|run| {
                 (
                     run.id.clone(),
+                    run_display_label(run),
+                    run.status,
+                    run.provider_session_id
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty()),
+                )
+            })
+        });
+        if from_td.is_some() || !is_swarm {
+            return from_td;
+        }
+        let selected_id = orch.transcript_data.with(|td| td.selected_run_id.clone());
+        orch.swarm_data.with(|sw| {
+            sw.roster.iter().find(|w| w.id == selected_id).map(|run| {
+                (
+                    run.id.clone(),
+                    run_display_label(run),
                     run.status,
                     run.provider_session_id
                         .as_deref()
@@ -355,13 +665,26 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
             })
         })
     });
+    let tid_has_footer = thread_id.to_owned();
+    let has_footer = computed(move || {
+        let Some((_, _, run_status, has_child_session)) = footer_key.get() else {
+            return false;
+        };
+        let runtime_caps = runtime_orchestration_caps_for_thread(ui, &tid_has_footer);
+        let caps = control_caps_for_run(runtime_caps, run_status, has_child_session);
+        if is_swarm { caps.steer } else { caps.any() }
+    });
     let control_footer = dynamic(move || {
-        let Some((run_id, run_status, has_child_session)) = footer_key.get() else {
+        let Some((run_id, worker_label, run_status, has_child_session)) = footer_key.get() else {
             return view().into_element();
         };
         let runtime_caps = runtime_orchestration_caps_for_thread(ui, &tid_footer);
         let caps = control_caps_for_run(runtime_caps, run_status, has_child_session);
-        if !caps.any() {
+        if is_swarm {
+            if !caps.steer {
+                return view().into_element();
+            }
+        } else if !caps.any() {
             return view().into_element();
         }
         let rid_busy = run_id.clone();
@@ -390,6 +713,11 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
             let rid_enter = run_id.clone();
             let tid_s = tid_footer.clone();
             let rid_s = run_id.clone();
+            let placeholder = if is_swarm {
+                format!("Steer {worker_label}…")
+            } else {
+                "Steer worker…".to_owned()
+            };
             row = row
                 .child(
                     nsh_base::input()
@@ -406,7 +734,7 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
                                 );
                             }
                         })
-                        .placeholder("Steer worker…")
+                        .placeholder(placeholder)
                         .flex_1()
                         .min_w(px(0.))
                         .h(px(26.))
@@ -433,50 +761,52 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
         } else {
             row = row.child(view().flex_1().min_w(px(0.)));
         }
-        if caps.interrupt {
-            let tid_i = tid_footer.clone();
-            let rid_i = run_id.clone();
-            row = row.child(
-                compact_action("Interrupt", Variant::Quiet, move |_| {
-                    send_run_control(
-                        ui,
-                        tid_i.clone(),
-                        rid_i.clone(),
-                        AgentRunControlAction::Interrupt,
-                    );
-                })
-                .disabled(move || busy.get()),
-            );
-        }
-        if caps.kill {
-            let tid_k = tid_footer.clone();
-            let rid_k = run_id.clone();
-            row = row.child(
-                compact_action("Stop", Variant::Quiet, move |_| {
-                    send_run_control(
-                        ui,
-                        tid_k.clone(),
-                        rid_k.clone(),
-                        AgentRunControlAction::Cancel,
-                    );
-                })
-                .disabled(move || busy.get()),
-            );
-        }
-        if caps.resume {
-            let tid_r = tid_footer.clone();
-            let rid_r = run_id.clone();
-            row = row.child(
-                compact_action("Resume", Variant::Secondary, move |_| {
-                    send_run_control(
-                        ui,
-                        tid_r.clone(),
-                        rid_r.clone(),
-                        AgentRunControlAction::Resume { text: None },
-                    );
-                })
-                .disabled(move || busy.get()),
-            );
+        if !is_swarm {
+            if caps.interrupt {
+                let tid_i = tid_footer.clone();
+                let rid_i = run_id.clone();
+                row = row.child(
+                    compact_action("Interrupt", Variant::Quiet, move |_| {
+                        send_run_control(
+                            ui,
+                            tid_i.clone(),
+                            rid_i.clone(),
+                            AgentRunControlAction::Interrupt,
+                        );
+                    })
+                    .disabled(move || busy.get()),
+                );
+            }
+            if caps.kill {
+                let tid_k = tid_footer.clone();
+                let rid_k = run_id.clone();
+                row = row.child(
+                    compact_action("Stop", Variant::Quiet, move |_| {
+                        send_run_control(
+                            ui,
+                            tid_k.clone(),
+                            rid_k.clone(),
+                            AgentRunControlAction::Cancel,
+                        );
+                    })
+                    .disabled(move || busy.get()),
+                );
+            }
+            if caps.resume {
+                let tid_r = tid_footer.clone();
+                let rid_r = run_id.clone();
+                row = row.child(
+                    compact_action("Resume", Variant::Secondary, move |_| {
+                        send_run_control(
+                            ui,
+                            tid_r.clone(),
+                            rid_r.clone(),
+                            AgentRunControlAction::Resume { text: None },
+                        );
+                    })
+                    .disabled(move || busy.get()),
+                );
+            }
         }
         footer.child(row).into_element()
     });
@@ -492,9 +822,14 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
         .child(when(
             move || show_latest.get(),
             move || {
+                let bottom_offset = if has_footer.get_untracked() {
+                    px(52.)
+                } else {
+                    px(12.)
+                };
                 view()
                     .absolute()
-                    .bottom(px(52.))
+                    .bottom(bottom_offset)
                     .right(px(12.))
                     .child(compact_action(
                         "↓ Latest",

@@ -9,17 +9,6 @@ use canban_ui_kit::*;
 use nsh_core::prelude::*;
 use std::collections::BTreeMap;
 
-pub(super) fn feed_pill_status_dot(state: AgentRunVisualState) -> AnyElement {
-    match state {
-        AgentRunVisualState::Running => live_dot(ACCENT).into_element(),
-        AgentRunVisualState::WaitingPermission | AgentRunVisualState::Failed => {
-            live_dot(ATTENTION).into_element()
-        }
-        AgentRunVisualState::Completed => status_dot(SUCCESS).into_element(),
-        _ => status_dot(MUTED).into_element(),
-    }
-}
-
 pub(super) fn render_inspector_board_tab(ui: Ui, thread_id: String) -> View {
     let orch = ui.chats.orchestration;
     let scroll_ref = element_ref();
@@ -43,139 +32,6 @@ pub(super) fn render_inspector_board_tab(ui: Ui, thread_id: String) -> View {
         } else {
             0
         }
-    });
-
-    // Pinned Compact Worker Pill Strip (1px bottom hairline).
-    let worker_pill_strip = dynamic(move || {
-        let roster = orch.swarm_data.with(|d| d.roster.clone());
-        let active_filter = orch.board_worker_filter.get();
-        if roster.is_empty() {
-            return view().into_element();
-        }
-        let mut strip = view()
-            .w_full()
-            .min_w(px(0.))
-            .px_2p5()
-            .py_1()
-            .bg(BACKGROUND)
-            .border_b_1()
-            .border_color(BORDER)
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap_1()
-            .flex_shrink_0();
-
-        let all_active = active_filter.is_none();
-        strip = strip.child(
-            press_target()
-                .h(px(20.))
-                .px_1p5()
-                .rounded(px(4.))
-                .bg(if all_active { SELECTED } else { INSET })
-                .hover(|s| s.bg(SELECTED))
-                .focus(|s| s.border_1().border_color(ACCENT))
-                .items_center()
-                .justify_center()
-                .on_press(move || orch.board_worker_filter.set(None))
-                .child(
-                    text("All")
-                        .text_size(px(11.))
-                        .font_weight(if all_active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if all_active { TEXT } else { MUTED }),
-                ),
-        );
-
-        for w in &roster {
-            let st = classify_agent_run_enum(w.status);
-            let display = run_display_label(w);
-            let handle = normalize_handle(&display);
-            let is_selected = active_filter.as_deref() == Some(handle.as_str());
-            let handle_toggle = handle.clone();
-            let wid_trace = w.id.clone();
-            let trace_hint = format!("Open {display} Trace");
-
-            let pill_bg = if is_selected {
-                SELECTED
-            } else if matches!(
-                st,
-                AgentRunVisualState::WaitingPermission | AgentRunVisualState::Failed
-            ) {
-                ATTENTION_SURFACE
-            } else {
-                INSET
-            };
-
-            let pill = view()
-                .h(px(20.))
-                .rounded(px(4.))
-                .bg(pill_bg)
-                .flex_row()
-                .items_center()
-                .flex_shrink_0()
-                .child(
-                    press_target()
-                        .h_full()
-                        .pl_1p5()
-                        .pr_1()
-                        .rounded(px(4.))
-                        .hover(|s| s.bg(SELECTED))
-                        .focus(|s| s.border_1().border_color(ACCENT))
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .on_press(move || {
-                            orch.board_worker_filter.update(|cur| {
-                                if cur.as_deref() == Some(handle_toggle.as_str()) {
-                                    *cur = None;
-                                } else {
-                                    *cur = Some(handle_toggle.clone());
-                                }
-                            });
-                        })
-                        .child(feed_pill_status_dot(st))
-                        .child(
-                            text(display)
-                                .text_size(px(11.))
-                                .font_weight(if is_selected {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(if is_selected {
-                                    TEXT
-                                } else if matches!(
-                                    st,
-                                    AgentRunVisualState::WaitingPermission
-                                        | AgentRunVisualState::Failed
-                                ) {
-                                    ATTENTION
-                                } else {
-                                    MUTED
-                                }),
-                        ),
-                )
-                .child(
-                    press_target()
-                        .h_full()
-                        .px_1()
-                        .rounded(px(4.))
-                        .hover(|s| s.bg(SELECTED))
-                        .focus(|s| s.border_1().border_color(ACCENT))
-                        .items_center()
-                        .justify_center()
-                        .tooltip(hint_tooltip(trace_hint))
-                        .on_press(move || select_transcript_worker(ui, wid_trace.clone()))
-                        .child(muted("›").text_size(px(11.))),
-                );
-            strip = strip.child(pill);
-        }
-
-        strip.into_element()
     });
 
     let tid_feed = thread_id.clone();
@@ -524,7 +380,7 @@ pub(super) fn render_inspector_board_tab(ui: Ui, thread_id: String) -> View {
                     .value(move || orch.swarm_steer_draft.get())
                     .on_change(move |v: &str| orch.swarm_steer_draft.set(v.to_owned()))
                     .on_submit(move |_: &str| dispatch_enter(&tid_submit))
-                    .placeholder("Steer @coordinator or @worker…")
+                    .placeholder("Post to board…")
                     .flex_1()
                     .min_w(px(0.))
                     .h(px(26.))
@@ -553,7 +409,6 @@ pub(super) fn render_inspector_board_tab(ui: Ui, thread_id: String) -> View {
         .min_w(px(0.))
         .flex_col()
         .bg(BACKGROUND)
-        .child(worker_pill_strip)
         .child(list)
         .child(when(
             move || show_latest.get(),

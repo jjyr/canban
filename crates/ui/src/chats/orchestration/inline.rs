@@ -966,7 +966,7 @@ pub(super) fn render_inline_control_bar(
 pub(crate) fn render_swarm_anchor(
     ui: Ui,
     thread_id: &str,
-    part_key: &str,
+    _part_key: &str,
     swarm_id: &str,
     title: &str,
     status: &str,
@@ -977,20 +977,16 @@ pub(crate) fn render_swarm_anchor(
     latest_board_preview: Option<&SwarmBoardPreview>,
     attention_count: u16,
     plan_progress: Option<SwarmPlanProgress>,
-    expanded_keys: Signal<BTreeSet<String>>,
+    _expanded_keys: Signal<BTreeSet<String>>,
 ) -> AnyElement {
-    let anchor_key = format!("{part_key}:swarm:{swarm_id}");
-    let anchor_key_check = anchor_key.clone();
-    let anchor_key_toggle = anchor_key.clone();
-    let status_owned = status.to_owned();
-    let expanded = computed(move || {
-        expanded_keys.with(|set| {
-            is_swarm_anchor_expanded(&anchor_key_check, &status_owned, attention_count, set)
-        })
-    });
-
     let swarm_status = SwarmStatus::from_str_lossy(status);
-    let rail_color = swarm_rail_color(swarm_status, attention_count);
+    let rail_color = if attention_count > 0 {
+        ATTENTION
+    } else if swarm_status == SwarmStatus::Failed {
+        DANGER
+    } else {
+        swarm_rail_color(swarm_status, attention_count)
+    };
     let clean_title = if title.trim().is_empty() {
         "Swarm".to_owned()
     } else {
@@ -1013,25 +1009,38 @@ pub(crate) fn render_swarm_anchor(
         finished_at,
         swarm_status == SwarmStatus::Active,
     );
-    let collapsed_meta = format_swarm_collapsed_summary(roster, board_message_count, plan_progress);
+    let summary_text = format_swarm_anchor_summary(roster, plan_progress, swarm_status);
 
-    let mut header_press = press_target()
-        .flex_1()
+    let open_tid = thread_id.to_owned();
+    let open_sid = swarm_id.to_owned();
+    let open_title = clean_title.clone();
+    let preview_owned = latest_board_preview.cloned();
+
+    let mut main_row = press_target()
+        .w_full()
         .min_w(px(0.))
         .flex_row()
         .items_center()
         .gap_1p5()
-        .py_0p5()
-        .px_1()
+        .py_1()
+        .px_1p5()
         .rounded(px(4.))
         .hover(|s| s.bg(INSET))
+        .focus(|s| s.border_1().border_color(ACCENT))
         .on_press(move || {
-            let cur = expanded.get_untracked();
-            toggle_pinned_expansion(ui, &anchor_key_toggle, cur);
+            open_swarm_inspector(
+                ui,
+                open_tid.clone(),
+                open_sid.clone(),
+                open_title.clone(),
+                InspectorTab::Roster,
+                None,
+            );
+            seed_swarm_board_preview(ui, &open_sid, preview_owned.clone(), board_message_count);
         })
         .child(desktop_status_indicator(indicator_state))
         .child(
-            label(format!("Swarm · {clean_title}"))
+            label(clean_title.clone())
                 .text_size(px(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(TEXT)
@@ -1040,279 +1049,192 @@ pub(crate) fn render_swarm_anchor(
                 .flex_1(),
         );
 
-    let collapsed_meta_sig = collapsed_meta.clone();
-    header_press = header_press.child(dynamic(move || {
-        if !expanded.get() && !collapsed_meta_sig.is_empty() {
-            muted(collapsed_meta_sig.clone())
-                .text_size(px(11.5))
-                .flex_shrink_0()
-                .into_element()
-        } else if let Some(plan) = plan_progress
-            && plan.total > 0
-        {
-            muted(format!("{}/{} plan", plan.done, plan.total))
+    if !summary_text.is_empty() {
+        main_row = main_row.child(
+            muted(summary_text)
                 .text_size(px(11.5))
                 .tabular_nums()
-                .flex_shrink_0()
-                .into_element()
-        } else {
-            view().into_element()
-        }
-    }));
-
-    if let Some(elapsed) = elapsed_el {
-        header_press = header_press.child(elapsed);
+                .flex_shrink_0(),
+        );
     }
+    if let Some(elapsed) = elapsed_el {
+        main_row = main_row.child(elapsed);
+    }
+    main_row = main_row.child(muted("›").text_size(px(12.)).flex_shrink_0());
 
-    header_press = header_press.child(
-        muted(move || if expanded.get() { "▾" } else { "▸" })
-            .text_size(px(11.))
-            .flex_shrink_0(),
-    );
-
-    let inspect_tid = thread_id.to_owned();
-    let inspect_sid = swarm_id.to_owned();
-    let inspect_title = clean_title.clone();
-    let header_row = view()
-        .w_full()
-        .min_w(px(0.))
-        .flex_row()
-        .items_center()
-        .gap_1p5()
-        .child(header_press)
-        .child(compact_action("Inspect ↗", Variant::Quiet, move |_| {
-            open_swarm_inspector(
-                ui,
-                inspect_tid.clone(),
-                inspect_sid.clone(),
-                inspect_title.clone(),
-                InspectorTab::Board,
-                None,
-            );
-        }));
-
-    let roster_owned = roster.to_vec();
-    let preview_owned = latest_board_preview.cloned();
-    let tid_body = thread_id.to_owned();
-    let sid_body = swarm_id.to_owned();
-    let title_body = clean_title;
-
-    view()
-        .w_full()
-        .min_w(px(0.))
-        .pl_2p5()
-        .py_1()
-        .border_l(px(2.))
-        .border_color(rail_color)
-        .gap_1()
-        .child(header_row)
-        .child(when(
-            move || expanded.get(),
-            move || {
-                let mut body = view().w_full().min_w(px(0.)).gap_1().pt_0p5();
-                if !roster_owned.is_empty() {
-                    body = body.child(hairline_sep());
-                    let visible = roster_owned.len().min(MAX_INLINE_SWARM_VISIBLE_WORKERS);
-                    for worker in &roster_owned[..visible] {
-                        let w_state = classify_agent_run_status(&worker.status);
-                        let w_tid = tid_body.clone();
-                        let w_sid = sid_body.clone();
-                        let w_title = title_body.clone();
-                        let w_run_id = worker.run_id.clone();
-                        let mut w_row = press_target()
-                            .w_full()
-                            .min_w(px(0.))
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .py_0p5()
-                            .px_1()
-                            .rounded(px(4.))
-                            .hover(|s| s.bg(INSET))
-                            .on_press(move || {
-                                open_swarm_inspector(
-                                    ui,
-                                    w_tid.clone(),
-                                    w_sid.clone(),
-                                    w_title.clone(),
-                                    InspectorTab::Transcript,
-                                    Some(w_run_id.clone()),
-                                );
-                            })
-                            .child(desktop_status_indicator(w_state))
-                            .child(
-                                label(format!("@{}", worker.name.trim_start_matches('@')))
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(TEXT)
-                                    .flex_shrink_0(),
-                            );
-                        if let Some(m) = worker
-                            .model
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            w_row =
-                                w_row.child(muted(m.to_owned()).text_size(px(11.)).flex_shrink_0());
-                        }
-                        if w_state == AgentRunVisualState::WaitingPermission
-                            || worker.attention_count > 0
-                        {
-                            w_row = w_row.child(attention_chip("Approval"));
-                        }
-                        if let Some(act) = worker
-                            .latest_activity
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            w_row = w_row.child(
-                                muted(truncate_inline(act, 72))
-                                    .text_size(px(11.5))
-                                    .truncate()
-                                    .min_w(px(0.))
-                                    .flex_1(),
-                            );
-                        } else {
-                            w_row = w_row.child(
-                                muted(agent_run_status_label(w_state))
-                                    .text_size(px(11.5))
-                                    .flex_1()
-                                    .min_w(px(0.)),
-                            );
-                        }
-                        body = body.child(w_row);
-                    }
-                    if roster_owned.len() > MAX_INLINE_SWARM_VISIBLE_WORKERS {
-                        let extra = roster_owned.len() - MAX_INLINE_SWARM_VISIBLE_WORKERS;
-                        let m_tid = tid_body.clone();
-                        let m_sid = sid_body.clone();
-                        let m_title = title_body.clone();
-                        body = body.child(
-                            press_target()
-                                .self_start()
-                                .px_1()
-                                .py_0p5()
-                                .rounded(px(4.))
-                                .hover(|s| s.bg(INSET))
-                                .on_press(move || {
-                                    open_swarm_inspector(
-                                        ui,
-                                        m_tid.clone(),
-                                        m_sid.clone(),
-                                        m_title.clone(),
-                                        InspectorTab::Roster,
-                                        None,
-                                    );
-                                })
-                                .child(
-                                    text(format!("+{extra} more"))
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(ACCENT),
-                                ),
-                        );
-                    }
-                }
-
-                if board_message_count > 0 || preview_owned.is_some() || attention_count > 0 {
-                    body = body.child(hairline_sep());
-                }
-
-                if board_message_count > 0 || preview_owned.is_some() {
-                    let b_tid = tid_body.clone();
-                    let b_sid = sid_body.clone();
-                    let b_title = title_body.clone();
-                    let mut board_row = press_target()
-                        .w_full()
+    let sub_row: Option<AnyElement> = if attention_count > 0 {
+        let waiting_worker = roster
+            .iter()
+            .find(|w| {
+                classify_agent_run_status(&w.status) == AgentRunVisualState::WaitingPermission
+                    || w.attention_count > 0
+            })
+            .map(|w| format!("@{}", w.name.trim_start_matches('@')));
+        let attn_text = match (attention_count, waiting_worker) {
+            (1, Some(worker)) => format!("1 approval needed · {worker}"),
+            (1, None) => "1 approval needed".to_owned(),
+            (n, Some(worker)) => format!("{n} approvals needed · {worker}"),
+            (n, None) => format!("{n} approvals needed"),
+        };
+        let sub_tid = thread_id.to_owned();
+        let sub_sid = swarm_id.to_owned();
+        let sub_title = clean_title;
+        let sub_preview = latest_board_preview.cloned();
+        Some(
+            press_target()
+                .w_full()
+                .min_w(px(0.))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .py_0p5()
+                .px_1p5()
+                .rounded(px(4.))
+                .hover(|s| s.bg(INSET))
+                .focus(|s| s.border_1().border_color(ACCENT))
+                .on_press(move || {
+                    open_swarm_inspector(
+                        ui,
+                        sub_tid.clone(),
+                        sub_sid.clone(),
+                        sub_title.clone(),
+                        InspectorTab::Roster,
+                        None,
+                    );
+                    seed_swarm_board_preview(
+                        ui,
+                        &sub_sid,
+                        sub_preview.clone(),
+                        board_message_count,
+                    );
+                })
+                .child(
+                    view()
+                        .flex_1()
                         .min_w(px(0.))
                         .flex_row()
                         .items_center()
                         .gap_1p5()
-                        .py_0p5()
-                        .px_1()
-                        .rounded(px(4.))
-                        .hover(|s| s.bg(INSET))
-                        .on_press(move || {
-                            open_swarm_inspector(
-                                ui,
-                                b_tid.clone(),
-                                b_sid.clone(),
-                                b_title.clone(),
-                                InspectorTab::Board,
-                                None,
-                            );
-                        })
+                        .child(status_dot(ATTENTION))
                         .child(
-                            label(format!("Board ({board_message_count})"))
+                            text(attn_text)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ATTENTION)
+                                .truncate()
+                                .min_w(px(0.)),
+                        ),
+                )
+                .child(
+                    text("Review ›")
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ATTENTION)
+                        .flex_shrink_0(),
+                )
+                .into_element(),
+        )
+    } else if swarm_status == SwarmStatus::Failed {
+        let failed_worker = roster
+            .iter()
+            .find(|w| classify_agent_run_status(&w.status) == AgentRunVisualState::Failed);
+        let fail_text = match failed_worker {
+            Some(w) => {
+                let w_name = format!("@{}", w.name.trim_start_matches('@'));
+                if let Some(act) = w
+                    .latest_activity
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    format!("Failed · {w_name} · {}", truncate_inline(act, 64))
+                } else {
+                    format!("Failed · {w_name}")
+                }
+            }
+            None => "Swarm failed".to_owned(),
+        };
+        let sub_tid = thread_id.to_owned();
+        let sub_sid = swarm_id.to_owned();
+        let sub_title = clean_title;
+        let sub_preview = latest_board_preview.cloned();
+        Some(
+            press_target()
+                .w_full()
+                .min_w(px(0.))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .py_0p5()
+                .px_1p5()
+                .rounded(px(4.))
+                .hover(|s| s.bg(INSET))
+                .focus(|s| s.border_1().border_color(ACCENT))
+                .on_press(move || {
+                    open_swarm_inspector(
+                        ui,
+                        sub_tid.clone(),
+                        sub_sid.clone(),
+                        sub_title.clone(),
+                        InspectorTab::Roster,
+                        None,
+                    );
+                    seed_swarm_board_preview(
+                        ui,
+                        &sub_sid,
+                        sub_preview.clone(),
+                        board_message_count,
+                    );
+                })
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            text("×")
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(MUTED)
+                                .text_color(DANGER)
                                 .flex_shrink_0(),
-                        );
-                    if let Some(ref prev) = preview_owned {
-                        board_row = board_row.child(
-                            muted(format!(
-                                "#{} @{}: {}",
-                                prev.seq,
-                                prev.sender.trim_start_matches('@'),
-                                truncate_inline(&prev.text, 96)
-                            ))
-                            .text_size(px(11.5))
-                            .truncate()
-                            .min_w(px(0.))
-                            .flex_1(),
-                        );
-                    }
-                    body = body.child(board_row);
-                }
+                        )
+                        .child(
+                            text(fail_text)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(DANGER)
+                                .truncate()
+                                .min_w(px(0.)),
+                        ),
+                )
+                .child(
+                    text("Review ›")
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(DANGER)
+                        .flex_shrink_0(),
+                )
+                .into_element(),
+        )
+    } else {
+        None
+    };
 
-                if attention_count > 0 {
-                    let r_tid = tid_body.clone();
-                    let r_sid = sid_body.clone();
-                    let r_title = title_body.clone();
-                    let attn_label = if attention_count == 1 {
-                        "1 approval pending".to_owned()
-                    } else {
-                        format!("{attention_count} approvals pending")
-                    };
-                    body = body.child(
-                        view()
-                            .w_full()
-                            .min_w(px(0.))
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .px_1()
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(status_dot(ATTENTION))
-                                    .child(
-                                        text(attn_label)
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(ATTENTION),
-                                    ),
-                            )
-                            .child(compact_action("Review →", Variant::Quiet, move |_| {
-                                open_swarm_inspector(
-                                    ui,
-                                    r_tid.clone(),
-                                    r_sid.clone(),
-                                    r_title.clone(),
-                                    InspectorTab::Roster,
-                                    None,
-                                );
-                            })),
-                    );
-                }
-                body
-            },
-        ))
-        .into_element()
+    let mut container = view()
+        .w_full()
+        .min_w(px(0.))
+        .pl_2()
+        .py_0p5()
+        .border_l(px(2.))
+        .border_color(rail_color)
+        .gap_0p5()
+        .child(main_row);
+    if let Some(sub) = sub_row {
+        container = container.child(sub);
+    }
+    container.into_element()
 }

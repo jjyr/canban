@@ -7,7 +7,8 @@ use crate::backend::{
 use crate::chats::state;
 use crate::presenter::Ui;
 use canban_types::{
-    AgentRunControlAction, ChildTranscriptItem, SwarmBoardMessageRecord, SwarmGroupRecord,
+    AgentRunControlAction, ChildTranscriptItem, SwarmBoardMessageRecord, SwarmBoardPreview,
+    SwarmGroupRecord,
 };
 use nsh_core::prelude::*;
 use serde_json::json;
@@ -64,6 +65,7 @@ pub fn open_swarm_inspector(
             .with_untracked(|d| d.swarm_id != swarm_id || d.thread_id != thread_id);
         if switching_swarm {
             orch.board_worker_filter.set(None);
+            orch.plan_expanded.set(false);
             orch.expanded_trace_items.set(BTreeSet::new());
         }
         orch.swarm_data.update(|d| {
@@ -137,6 +139,36 @@ pub fn open_swarm_inspector(
             Some(orch.swarm_data.with_untracked(|d| d.swarm_id.clone())),
         );
     }
+}
+
+/// Seed the Overview's cached latest board preview and minimum board count without changing
+/// `open_swarm_inspector`'s signature or triggering an eager `swarm.board.list` RPC.
+pub fn seed_swarm_board_preview(
+    ui: Ui,
+    swarm_id: &str,
+    preview: Option<SwarmBoardPreview>,
+    board_message_count: u32,
+) {
+    if swarm_id.trim().is_empty() {
+        return;
+    }
+    let orch = ui.chats.orchestration;
+    orch.swarm_data.update(|d| {
+        if d.swarm_id != swarm_id {
+            return;
+        }
+        d.board_head_seq = d.board_head_seq.max(u64::from(board_message_count));
+        if let Some(prev) = preview {
+            d.board_head_seq = d.board_head_seq.max(prev.seq);
+            let replace = d
+                .latest_board_preview
+                .as_ref()
+                .is_none_or(|cur| prev.seq >= cur.seq);
+            if replace {
+                d.latest_board_preview = Some(prev);
+            }
+        }
+    });
 }
 
 pub fn open_subagent_inspector(
@@ -294,10 +326,17 @@ pub fn select_transcript_worker(ui: Ui, run_id: String) {
         nested_runs: preserved_nested,
         ..Default::default()
     });
+    let swarm_id_for_nested = match &target {
+        InspectorTarget::Swarm { swarm_id, .. } => Some(swarm_id.clone()),
+        InspectorTarget::Subagent { .. } => None,
+    };
     if target.is_swarm() {
         orch.tab.set(InspectorTab::Transcript);
     }
-    fetch_run_transcript_page(ui, thread_id, run_id, None, None);
+    fetch_run_transcript_page(ui, thread_id.clone(), run_id, None, None);
+    if let Some(sid) = swarm_id_for_nested {
+        fetch_nested_runs(ui, thread_id, None, Some(sid));
+    }
 }
 
 pub fn load_older_board_messages(ui: Ui) {
@@ -693,6 +732,7 @@ pub fn fetch_swarm_board_page(
             Ok(resp) => {
                 let on_board_tab = orch.tab.get_untracked() == InspectorTab::Board;
                 batch(move || {
+                    let mut latest_preview: Option<SwarmBoardPreview> = None;
                     orch.board_data.update(|b| {
                         b.loading = false;
                         b.loading_older = false;
@@ -705,10 +745,19 @@ pub fn fetch_swarm_board_page(
                         if before_seq.is_some() || after_seq.is_none() {
                             b.has_more = resp.has_more;
                         }
+                        latest_preview = b.messages.last().map(|m| SwarmBoardPreview {
+                            seq: m.seq,
+                            sender: m.sender.clone(),
+                            text: m.text.clone(),
+                            at: m.created_at,
+                        });
                     });
                     orch.swarm_data.update(|s| {
                         if s.swarm_id == swarm_id {
                             s.board_head_seq = s.board_head_seq.max(resp.head_seq);
+                            if let Some(prev) = latest_preview {
+                                s.latest_board_preview = Some(prev);
+                            }
                         }
                     });
                 });

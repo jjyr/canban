@@ -5,8 +5,8 @@ use canban_runtimes::{
 };
 use canban_types::{
     AgentRunRecord, AgentRunStatus, ChatContentPart, ChildTranscriptItem, PendingAction,
-    SubagentVisibilityTier, SwarmBoardMessageRecord, SwarmGroupRecord, SwarmPlanProgress,
-    SwarmPlanStep, SwarmStatus, SwarmWorkerSummary, ThreadOrchestrationBadge,
+    SubagentVisibilityTier, SwarmBoardMessageRecord, SwarmBoardPreview, SwarmGroupRecord,
+    SwarmPlanProgress, SwarmPlanStep, SwarmStatus, SwarmWorkerSummary, ThreadOrchestrationBadge,
 };
 use canban_ui_kit::tokens::*;
 use nsh_core::prelude::*;
@@ -86,6 +86,7 @@ pub struct SwarmInspectorData {
     pub roster: Vec<AgentRunRecord>,
     pub plan_steps: Vec<SwarmPlanStep>,
     pub board_head_seq: u64,
+    pub latest_board_preview: Option<SwarmBoardPreview>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -138,6 +139,7 @@ pub struct OrchestrationInspectorState {
     pub board_data: Signal<BoardInspectorData>,
     pub transcript_data: Signal<TranscriptInspectorData>,
     pub board_worker_filter: Signal<Option<String>>,
+    pub plan_expanded: Signal<bool>,
     pub swarm_steer_draft: Signal<String>,
     pub expanded_trace_items: Signal<BTreeSet<String>>,
     pub board_follow: Stored<bool>,
@@ -165,12 +167,13 @@ impl OrchestrationInspectorState {
     pub fn new() -> Self {
         Self {
             target: signal(None),
-            tab: signal(InspectorTab::Board),
+            tab: signal(InspectorTab::Roster),
             swarm_list: signal(SwarmListData::default()),
             swarm_data: signal(SwarmInspectorData::default()),
             board_data: signal(BoardInspectorData::default()),
             transcript_data: signal(TranscriptInspectorData::default()),
             board_worker_filter: signal(None),
+            plan_expanded: signal(false),
             swarm_steer_draft: signal(String::new()),
             expanded_trace_items: signal(BTreeSet::new()),
             board_follow: stored(true),
@@ -208,6 +211,7 @@ impl OrchestrationInspectorState {
             let _ = self.control_error.try_set(String::new());
             let _ = self.inline_steer_open.try_set(None);
             let _ = self.board_worker_filter.try_set(None);
+            let _ = self.plan_expanded.try_set(false);
             let _ = self.swarm_steer_draft.try_set(String::new());
             let _ = self.expanded_trace_items.try_set(BTreeSet::new());
             let _ = self.swarm_data.try_set(SwarmInspectorData::default());
@@ -799,6 +803,126 @@ pub fn format_swarm_collapsed_summary(
         parts.push(format!("{board_message_count} board"));
     }
     parts.join(" · ")
+}
+
+/// Format compact 1-line summary for Level 0 inline `SwarmAnchor`.
+pub fn format_swarm_anchor_summary(
+    roster: &[SwarmWorkerSummary],
+    plan_progress: Option<SwarmPlanProgress>,
+    status: SwarmStatus,
+) -> String {
+    let mut active = 0usize;
+    let mut done = 0usize;
+    let mut failed = 0usize;
+    for w in roster {
+        match classify_agent_run_status(&w.status) {
+            AgentRunVisualState::Running | AgentRunVisualState::WaitingPermission => active += 1,
+            AgentRunVisualState::Completed => done += 1,
+            AgentRunVisualState::Failed => failed += 1,
+            _ => {}
+        }
+    }
+    let total = roster.len();
+    let mut parts = Vec::new();
+    if let Some(plan) = plan_progress
+        && plan.total > 0
+    {
+        parts.push(format!("{}/{} steps", plan.done, plan.total));
+        if active > 0 {
+            parts.push(format!("{active} active"));
+        }
+    } else if total > 0 {
+        if active > 0 {
+            parts.push(format!("{active}/{total} active"));
+        } else if failed > 0 && done == 0 {
+            parts.push(format!("{failed}/{total} failed"));
+        } else if done > 0 {
+            parts.push(format!("{done}/{total} done"));
+        } else {
+            parts.push(format!("{total} workers"));
+        }
+    } else {
+        let lbl = match status {
+            SwarmStatus::Active => "Active",
+            SwarmStatus::Waiting => "Waiting",
+            SwarmStatus::Completed => "Completed",
+            SwarmStatus::Failed => "Failed",
+            SwarmStatus::Cancelled => "Cancelled",
+        };
+        parts.push(lbl.to_owned());
+    }
+    parts.join(" · ")
+}
+
+/// Format 1-line abstract summary and optional measurable `(done, total)` ratio
+/// for the Level 1 Swarm Overview Progress Strip.
+pub fn format_swarm_overview_summary(
+    plan: Option<SwarmPlanProgress>,
+    roster: &[AgentRunRecord],
+    status: SwarmStatus,
+) -> (String, Option<(usize, usize)>) {
+    let mut active = 0usize;
+    let mut waiting = 0usize;
+    let mut approval = 0usize;
+    let mut done = 0usize;
+    let mut failed = 0usize;
+    for w in roster {
+        match classify_agent_run_enum(w.status) {
+            AgentRunVisualState::Running => active += 1,
+            AgentRunVisualState::Waiting => waiting += 1,
+            AgentRunVisualState::WaitingPermission => approval += 1,
+            AgentRunVisualState::Completed => done += 1,
+            AgentRunVisualState::Failed => failed += 1,
+            _ => {}
+        }
+    }
+    let total = roster.len();
+    let mut segments = Vec::new();
+    let progress = if let Some(p) = plan
+        && p.total > 0
+    {
+        segments.push(format!("{}/{} steps", p.done, p.total));
+        Some((p.done as usize, p.total as usize))
+    } else if total > 0 {
+        Some((done, total))
+    } else {
+        None
+    };
+
+    if active > 0 {
+        segments.push(format!("{active} active"));
+    }
+    if waiting > 0 {
+        segments.push(format!("{waiting} waiting"));
+    }
+    if approval > 0 {
+        segments.push(format!("{approval} approval"));
+    }
+    if failed > 0 {
+        segments.push(format!("{failed} failed"));
+    }
+    if plan.is_none_or(|p| p.total == 0) && done > 0 {
+        if active == 0 && waiting == 0 && approval == 0 && failed == 0 {
+            segments.push(format!("{done}/{total} done"));
+        } else {
+            segments.push(format!("{done} done"));
+        }
+    }
+    if segments.is_empty() {
+        if total > 0 {
+            segments.push(format!("{total} workers"));
+        } else {
+            let lbl = match status {
+                SwarmStatus::Active => "Active",
+                SwarmStatus::Waiting => "Waiting",
+                SwarmStatus::Completed => "Completed",
+                SwarmStatus::Failed => "Failed",
+                SwarmStatus::Cancelled => "Cancelled",
+            };
+            segments.push(lbl.to_owned());
+        }
+    }
+    (segments.join(" · "), progress)
 }
 
 /// Derive compact worker breakdown counters for mobile inline `SwarmAnchor`.

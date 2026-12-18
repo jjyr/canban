@@ -7,7 +7,7 @@ use super::sidebar::{self, WorkbenchTab};
 use super::*;
 use crate::chats::orchestration::{
     InspectorTab, SwarmSwitcherEntry, build_swarm_switcher_menu, collect_switcher_swarms_untracked,
-    desktop_elapsed_el, fetch_swarm_list, open_swarm_inspector, render_pin_toggle,
+    desktop_elapsed_el, fetch_swarm_list, open_swarm_inspector, render_swarm_overflow_menu_button,
 };
 use canban_types::SwarmStatus;
 use nsh_core::element::desktop::popup_menu_at;
@@ -114,7 +114,7 @@ pub(super) fn ensure_active_swarm_target_untracked(ui: Ui) {
             .or_else(|| s.chat_threads.iter().find_map(pick_from))
     });
     if let Some((tid, sid, title)) = found {
-        open_swarm_inspector(pane, tid, sid, title, InspectorTab::Board, None);
+        open_swarm_inspector(pane, tid, sid, title, InspectorTab::Roster, None);
     }
 }
 
@@ -177,7 +177,7 @@ fn render_empty_swarm_context_strip(ui: Ui) -> View {
                 )
                 .child(muted("▾").text_size(px(10.))),
         )
-        .child(render_pin_toggle(ui))
+        .child(render_swarm_overflow_menu_button(ui, None))
 }
 
 pub(super) fn workbench_swarm(ui: Ui) -> impl IntoElement {
@@ -315,7 +315,7 @@ pub(super) fn workbench_swarm(ui: Ui) -> impl IntoElement {
                                     tid.clone(),
                                     sid.clone(),
                                     title.clone(),
-                                    InspectorTab::Board,
+                                    InspectorTab::Roster,
                                     None,
                                 );
                             })

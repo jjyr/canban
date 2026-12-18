@@ -53,7 +53,7 @@ use nsh_core::element::desktop::{MenuItem, popup_menu_at};
 #[cfg(not(target_arch = "wasm32"))]
 use nsh_core::prelude::*;
 #[cfg(not(target_arch = "wasm32"))]
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 // ---------------------------------------------------------------------------
 // Desktop Orchestration Inspector (Right Workbench `Swarm` Tab)
@@ -245,7 +245,7 @@ pub(crate) fn build_swarm_switcher_menu(
                 tid.clone(),
                 sid.clone(),
                 title.clone(),
-                InspectorTab::Board,
+                InspectorTab::Roster,
                 None,
             );
         }));
@@ -273,7 +273,7 @@ pub(crate) fn build_swarm_switcher_menu(
                 tid.clone(),
                 sid.clone(),
                 title.clone(),
-                InspectorTab::Board,
+                InspectorTab::Roster,
                 None,
             );
         }));
@@ -301,7 +301,87 @@ pub(crate) fn build_swarm_switcher_menu(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn render_pin_toggle(ui: Ui) -> impl IntoElement {
+pub(crate) fn render_swarm_overflow_menu_button(
+    ui: Ui,
+    active_swarm: Option<(String, String, String)>,
+) -> impl IntoElement {
+    let btn_ref = element_ref();
+    press_target()
+        .element_ref(&btn_ref)
+        .w(px(22.))
+        .h(px(20.))
+        .rounded(px(4.))
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .hover(|s| s.bg(INSET))
+        .focus(|s| s.border_1().border_color(ACCENT))
+        .accessibility_label("Swarm actions")
+        .tooltip(hint_tooltip("Swarm actions"))
+        .on_press(move || {
+            let pinned = ui.files.swarm_pinned.get_untracked();
+            let mut items = vec![
+                MenuItem::new(if pinned { "Unpin Tab" } else { "Pin Tab" }).on_select(move || {
+                    ui.files.swarm_pinned.update(|p| *p = !*p);
+                }),
+            ];
+            if let Some((ref tid, ref sid, ref fallback_title)) = active_swarm {
+                let selected_tid = ui.chats.selected_thread.get_untracked();
+                if !tid.is_empty() && !selected_tid.is_empty() && selected_tid != *tid {
+                    let open_tid = tid.clone();
+                    let open_sid = sid.clone();
+                    let open_title = ui
+                        .chats
+                        .orchestration
+                        .swarm_data
+                        .with_untracked(|d| {
+                            d.swarm
+                                .as_ref()
+                                .map(|s| s.title.trim().to_owned())
+                                .filter(|s| !s.is_empty())
+                        })
+                        .unwrap_or_else(|| fallback_title.clone());
+                    items.push(MenuItem::new("Open Thread ↗").on_select(move || {
+                        open_swarm_owning_thread(
+                            ui,
+                            open_tid.clone(),
+                            open_sid.clone(),
+                            open_title.clone(),
+                        );
+                    }));
+                }
+            }
+            if !pinned {
+                let has_swarm = active_swarm.is_some();
+                items.push(MenuItem::separator());
+                items.push(MenuItem::new("Close").on_select(move || {
+                    if has_swarm {
+                        close_inspector(ui);
+                    } else {
+                        crate::files::sidebar::close(ui);
+                    }
+                }));
+            }
+            ui.spawn(async move {
+                if let Some(bounds) = btn_ref.measure().await {
+                    popup_menu_at(
+                        items,
+                        point(bounds.page.x, bounds.page.y + bounds.frame.size.height),
+                    )
+                    .await;
+                }
+            });
+        })
+        .child(
+            text("···")
+                .text_size(px(12.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(MUTED),
+        )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn render_pin_toggle(ui: Ui) -> impl IntoElement {
     let pinned = ui.files.swarm_pinned;
     press_target()
         .h(px(20.))
@@ -467,16 +547,14 @@ pub fn render_inspector_pane(ui: Ui) -> AnyElement {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn render_swarm_context_strip(ui: Ui, thread_id: String, swarm_id: String, title: String) -> View {
+fn render_swarm_overview_header(
+    ui: Ui,
+    thread_id: String,
+    swarm_id: String,
+    title: String,
+) -> View {
     let orch = ui.chats.orchestration;
     let switcher_ref = element_ref();
-
-    let board_unread = computed(move || {
-        let tab = orch.tab.get();
-        let head = orch.swarm_data.with(|s| s.board_head_seq);
-        let seen = orch.board_data.with(|b| b.last_seen_seq);
-        board_unread_count(tab, head, seen)
-    });
 
     let header_meta = computed(move || {
         orch.swarm_data.with(|d| {
@@ -494,15 +572,20 @@ fn render_swarm_context_strip(ui: Ui, thread_id: String, swarm_id: String, title
                 .iter()
                 .filter(|w| w.status == AgentRunStatus::WaitingPermission)
                 .count() as u16;
-            let plan = compute_swarm_plan_progress(&d.plan_steps);
-            (status, attention, started_at, finished_at, plan, sw_title)
+            (status, attention, started_at, finished_at, sw_title)
         })
     });
 
-    let tid_cross = thread_id.clone();
-    let is_cross_thread = computed(move || {
-        let cur = ui.chats.selected_thread.get();
-        !tid_cross.is_empty() && !cur.is_empty() && cur != tid_cross
+    let has_switcher_swarms = computed(move || {
+        let rpc_non_empty = orch.swarm_list.with(|l| !l.swarms.is_empty());
+        let snap_active = ui.snapshot.with(|s| {
+            s.chat_threads.iter().any(|t| {
+                t.active_orchestration
+                    .as_ref()
+                    .is_some_and(|o| o.active_swarm_id.is_some())
+            })
+        });
+        rpc_non_empty || snap_active
     });
 
     let tid_menu = thread_id.clone();
@@ -524,7 +607,7 @@ fn render_swarm_context_strip(ui: Ui, thread_id: String, swarm_id: String, title
         .on_press(move || {
             let cur_title = header_meta
                 .get_untracked()
-                .5
+                .4
                 .unwrap_or_else(|| title_menu.clone());
             fetch_swarm_list(ui, Some(tid_menu.clone()), true);
             let items = build_swarm_switcher_menu(
@@ -544,7 +627,7 @@ fn render_swarm_context_strip(ui: Ui, thread_id: String, swarm_id: String, title
             });
         })
         .child(dynamic(move || {
-            let (status, attention, _, _, _, _) = header_meta.get();
+            let (status, attention, _, _, _) = header_meta.get();
             let indicator_state = if attention > 0 {
                 AgentRunVisualState::WaitingPermission
             } else {
@@ -562,7 +645,7 @@ fn render_swarm_context_strip(ui: Ui, thread_id: String, swarm_id: String, title
             text(move || {
                 header_meta
                     .get()
-                    .5
+                    .4
                     .unwrap_or_else(|| title_fallback.clone())
             })
             .text_size(px(12.))
@@ -571,128 +654,272 @@ fn render_swarm_context_strip(ui: Ui, thread_id: String, swarm_id: String, title
             .truncate()
             .min_w(px(0.)),
         )
-        .child(muted("▾").text_size(px(10.)).flex_shrink_0());
+        .child(when(
+            move || has_switcher_swarms.get(),
+            || muted("▾").text_size(px(10.)).flex_shrink_0(),
+        ));
 
-    let tid_open_thread = thread_id;
-    let sid_open_thread = swarm_id;
-    let title_open_thread = title;
-
-    let open_thread_btn = when(
-        move || is_cross_thread.get(),
-        move || {
-            let tid = tid_open_thread.clone();
-            let sid = sid_open_thread.clone();
-            let ttl = title_open_thread.clone();
-            press_target()
-                .h(px(20.))
-                .px_1p5()
-                .rounded(px(4.))
-                .hover(|s| s.bg(INSET))
-                .focus(|s| s.border_1().border_color(ACCENT))
-                .flex_shrink_0()
-                .items_center()
-                .justify_center()
-                .tooltip(hint_tooltip("Open swarm thread"))
-                .on_press(move || {
-                    let cur_title = header_meta.get_untracked().5.unwrap_or_else(|| ttl.clone());
-                    open_swarm_owning_thread(ui, tid.clone(), sid.clone(), cur_title);
-                })
-                .child(
-                    text("Open Thread ↗")
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ACCENT),
-                )
-        },
-    );
-
-    let middle_meta = dynamic(move || {
-        let (status, _, started_at, finished_at, plan, _) = header_meta.get();
-        let mut row = view().flex_row().items_center().gap_1p5().flex_shrink_0();
+    let elapsed_meta = dynamic(move || {
+        let (status, _, started_at, finished_at, _) = header_meta.get();
         if let Some(elapsed) =
             desktop_elapsed_el(ui, started_at, finished_at, status == SwarmStatus::Active)
         {
-            row = row.child(elapsed);
+            elapsed
+        } else {
+            view().into_element()
         }
-        if let Some(p) = plan
-            && p.total > 0
-        {
-            row = row.child(
-                muted(format!("{}/{}", p.done, p.total))
-                    .font_family(MONO_FONT)
-                    .text_size(px(10.5))
-                    .tabular_nums()
-                    .flex_shrink_0(),
-            );
-        }
-        row.into_element()
     });
 
-    let seg_btn = move |label_txt: &'static str, target_tab: InspectorTab| {
-        press_target()
-            .h(px(20.))
-            .px_1p5()
-            .rounded(px(3.5))
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .flex_shrink_0()
-            .bg(move || {
-                if orch.tab.get() == target_tab {
-                    SELECTED
-                } else {
-                    CLEAR
-                }
-            })
-            .hover(|s| s.bg(INSET))
-            .focus(|s| s.border_1().border_color(ACCENT))
-            .on_press(move || select_inspector_tab(ui, target_tab))
-            .child(
-                text(label_txt)
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || {
-                        if orch.tab.get() == target_tab {
-                            TEXT
-                        } else {
-                            MUTED
-                        }
-                    }),
-            )
-            .child(when(
-                move || {
-                    (target_tab == InspectorTab::Board && board_unread.get() > 0)
-                        || (target_tab == InspectorTab::Roster
-                            && orch.tab.get() != InspectorTab::Roster
-                            && header_meta.get().1 > 0)
-                },
-                move || {
-                    let dot_color = if target_tab == InspectorTab::Roster {
-                        ATTENTION
-                    } else {
-                        ACCENT
-                    };
-                    view()
-                        .w(px(5.))
-                        .h(px(5.))
-                        .rounded(px(2.5))
-                        .bg(dot_color)
-                        .flex_shrink_0()
-                },
-            ))
-    };
-
-    let sub_view_seg = view()
+    view()
+        .w_full()
+        .h(px(30.))
+        .px_2()
+        .bg(BACKGROUND)
+        .border_b_1()
+        .border_color(BORDER)
         .flex_row()
         .items_center()
-        .gap(px(2.))
-        .p(px(2.))
-        .rounded(px(5.))
-        .bg(INSET)
+        .justify_between()
+        .gap_1p5()
         .flex_shrink_0()
-        .child(seg_btn("Feed", InspectorTab::Board))
-        .child(seg_btn("Roster", InspectorTab::Roster))
-        .child(seg_btn("Trace", InspectorTab::Transcript));
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .flex_row()
+                .items_center()
+                .child(switcher_btn),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .flex_shrink_0()
+                .child(elapsed_meta)
+                .child(render_swarm_overflow_menu_button(
+                    ui,
+                    Some((thread_id, swarm_id, title)),
+                )),
+        )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn render_swarm_worker_detail_header(
+    ui: Ui,
+    thread_id: String,
+    swarm_id: String,
+    title: String,
+) -> View {
+    let orch = ui.chats.orchestration;
+    let title_fallback = title.clone();
+    let live_title = computed(move || {
+        orch.swarm_data.with(|d| {
+            d.swarm
+                .as_ref()
+                .map(|sw| sw.title.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+    });
+
+    let back_btn = press_target()
+        .h(px(22.))
+        .px_1p5()
+        .rounded(px(4.))
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .min_w(px(0.))
+        .hover(|s| s.bg(INSET))
+        .focus(|s| s.border_1().border_color(ACCENT))
+        .on_press(move || select_inspector_tab(ui, InspectorTab::Roster))
+        .child(
+            muted("‹")
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .flex_shrink_0(),
+        )
+        .child(
+            text(move || live_title.get().unwrap_or_else(|| title_fallback.clone()))
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(TEXT)
+                .truncate()
+                .min_w(px(0.)),
+        );
+
+    view()
+        .w_full()
+        .h(px(30.))
+        .px_2()
+        .bg(BACKGROUND)
+        .border_b_1()
+        .border_color(BORDER)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_1p5()
+        .flex_shrink_0()
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .flex_row()
+                .items_center()
+                .child(back_btn),
+        )
+        .child(render_swarm_overflow_menu_button(
+            ui,
+            Some((thread_id, swarm_id, title)),
+        ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn render_swarm_board_detail_header(ui: Ui, title: String) -> View {
+    let orch = ui.chats.orchestration;
+    let filter_ref = element_ref();
+    let title_fallback = title;
+    let live_title = computed(move || {
+        orch.swarm_data.with(|d| {
+            d.swarm
+                .as_ref()
+                .map(|sw| sw.title.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+    });
+
+    let back_btn = press_target()
+        .h(px(22.))
+        .px_1p5()
+        .rounded(px(4.))
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .min_w(px(0.))
+        .hover(|s| s.bg(INSET))
+        .focus(|s| s.border_1().border_color(ACCENT))
+        .on_press(move || select_inspector_tab(ui, InspectorTab::Roster))
+        .child(
+            muted("‹")
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .flex_shrink_0(),
+        )
+        .child(
+            text(move || live_title.get().unwrap_or_else(|| title_fallback.clone()))
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(TEXT)
+                .truncate()
+                .min_w(px(0.)),
+        );
+
+    let filter_btn = press_target()
+        .element_ref(&filter_ref)
+        .h(px(22.))
+        .px_1p5()
+        .rounded(px(4.))
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .flex_shrink_0()
+        .bg(move || {
+            if orch.board_worker_filter.with(Option::is_some) {
+                SELECTED
+            } else {
+                INSET
+            }
+        })
+        .hover(|s| s.bg(SELECTED))
+        .focus(|s| s.border_1().border_color(ACCENT))
+        .on_press(move || {
+            let active_filter = orch.board_worker_filter.get_untracked();
+            let mut items = vec![
+                MenuItem::new("All")
+                    .checked(active_filter.is_none())
+                    .on_select(move || orch.board_worker_filter.set(None)),
+            ];
+            let mut seen_handles: BTreeSet<String> = BTreeSet::new();
+            let roster_entries: Vec<(String, String, &'static str)> =
+                orch.swarm_data.with_untracked(|d| {
+                    d.roster
+                        .iter()
+                        .filter_map(|w| {
+                            let display = run_display_label(w);
+                            let handle = normalize_handle(&display);
+                            if handle.is_empty() {
+                                return None;
+                            }
+                            let (glyph, _) = agent_run_glyph(classify_agent_run_enum(w.status));
+                            Some((handle, display, glyph))
+                        })
+                        .collect()
+                });
+            let extra_senders: Vec<(String, String)> = orch.board_data.with_untracked(|b| {
+                let mut extras = Vec::new();
+                for m in &b.messages {
+                    let clean = m.sender.trim().trim_start_matches('@');
+                    let handle = normalize_handle(clean);
+                    if !handle.is_empty() {
+                        extras.push((handle, format!("@{clean}")));
+                    }
+                }
+                extras
+            });
+
+            if !roster_entries.is_empty() || !extra_senders.is_empty() {
+                items.push(MenuItem::separator());
+            }
+            for (handle, display, glyph) in roster_entries {
+                if !seen_handles.insert(handle.clone()) {
+                    continue;
+                }
+                let is_cur = active_filter.as_deref() == Some(handle.as_str());
+                let h_sel = handle;
+                items.push(
+                    MenuItem::new(format!("{glyph} {display}"))
+                        .checked(is_cur)
+                        .on_select(move || orch.board_worker_filter.set(Some(h_sel.clone()))),
+                );
+            }
+            for (handle, display) in extra_senders {
+                if !seen_handles.insert(handle.clone()) {
+                    continue;
+                }
+                let is_cur = active_filter.as_deref() == Some(handle.as_str());
+                let h_sel = handle;
+                items.push(
+                    MenuItem::new(display)
+                        .checked(is_cur)
+                        .on_select(move || orch.board_worker_filter.set(Some(h_sel.clone()))),
+                );
+            }
+            ui.spawn(async move {
+                if let Some(bounds) = filter_ref.measure().await {
+                    popup_menu_at(
+                        items,
+                        point(bounds.page.x, bounds.page.y + bounds.frame.size.height),
+                    )
+                    .await;
+                }
+            });
+        })
+        .child(
+            text(move || match orch.board_worker_filter.get() {
+                Some(ref h) => format!("Filter: @{h}"),
+                None => "Filter: All".to_owned(),
+            })
+            .text_size(px(11.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || {
+                if orch.board_worker_filter.with(Option::is_some) {
+                    TEXT
+                } else {
+                    MUTED
+                }
+            }),
+        )
+        .child(muted("▾").text_size(px(10.)).flex_shrink_0());
 
     view()
         .w_full()
@@ -713,25 +940,19 @@ fn render_swarm_context_strip(ui: Ui, thread_id: String, swarm_id: String, title
                 .flex_row()
                 .items_center()
                 .gap_1()
-                .child(switcher_btn)
-                .child(open_thread_btn),
+                .child(back_btn)
+                .child(muted("/ Board").text_size(px(11.5)).flex_shrink_0()),
         )
-        .child(middle_meta)
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .flex_shrink_0()
-                .child(sub_view_seg)
-                .child(render_pin_toggle(ui)),
-        )
+        .child(filter_btn)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn render_swarm_inspector(ui: Ui, thread_id: String, swarm_id: String, title: String) -> View {
     let orch = ui.chats.orchestration;
-    let tid_body = thread_id.clone();
+    let tid_hdr = thread_id.clone();
+    let sid_hdr = swarm_id;
+    let title_hdr = title;
+    let tid_body = thread_id;
 
     view()
         .size_full()
@@ -739,7 +960,25 @@ fn render_swarm_inspector(ui: Ui, thread_id: String, swarm_id: String, title: St
         .min_h(px(0.))
         .flex_col()
         .bg(BACKGROUND)
-        .child(render_swarm_context_strip(ui, thread_id, swarm_id, title))
+        .child(dynamic(move || match orch.tab.get() {
+            InspectorTab::Roster => render_swarm_overview_header(
+                ui,
+                tid_hdr.clone(),
+                sid_hdr.clone(),
+                title_hdr.clone(),
+            )
+            .into_element(),
+            InspectorTab::Transcript => render_swarm_worker_detail_header(
+                ui,
+                tid_hdr.clone(),
+                sid_hdr.clone(),
+                title_hdr.clone(),
+            )
+            .into_element(),
+            InspectorTab::Board => {
+                render_swarm_board_detail_header(ui, title_hdr.clone()).into_element()
+            }
+        }))
         .child(
             view()
                 .flex_1()

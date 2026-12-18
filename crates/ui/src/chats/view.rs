@@ -1314,6 +1314,9 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
         })
     });
     let thread_swarm_chip = computed(move || {
+        if ui.files.sidebar_open.get() {
+            return None;
+        }
         let tid = ui.chats.selected_thread.get();
         ui.snapshot.with(|s| {
             let t = s.chat_threads.iter().find(|t| t.id == tid)?;
@@ -1513,7 +1516,7 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                         .items_center()
                         .gap_1()
                         .flex_shrink_0()
-                        .tooltip(hint_tooltip("Open Swarm Board"))
+                        .tooltip(hint_tooltip("Open Swarm"))
                         .on_press(move || {
                             if let Some(ref sid) = swarm_id {
                                 super::orchestration::open_swarm_inspector(
@@ -1521,7 +1524,7 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                                     tid.clone(),
                                     sid.clone(),
                                     title.clone(),
-                                    super::orchestration::InspectorTab::Board,
+                                    super::orchestration::InspectorTab::Roster,
                                     None,
                                 );
                             } else {
