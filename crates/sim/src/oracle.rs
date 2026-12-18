@@ -1395,6 +1395,7 @@ impl InvariantOracle {
         self.check_outbox_drained(world)?;
         self.check_client_server_convergence_cached(world, &cache, |_| false)?;
         crate::oracle_bots::check_bots_client_server_parity_cached(world, &cache)?;
+        Self::check_task_timeline_parity_cached(world, &cache)?;
         self.interactive_latency.verify_all(world)?;
         self.check_ui_quick_merge_oracle_cached(world, true, &cache)?;
         if !self.shadow_ui_writes.is_empty() || self.shadow_ui_receipt_count > 0 {
@@ -1404,6 +1405,200 @@ impl InvariantOracle {
         Self::check_sqlite_integrity(world)?;
         Self::check_post_bounce_recovery_all(world)?;
         world.hit("oracle.quiescent_invariants_checked");
+        Ok(())
+    }
+
+    /// Zero-network quiescent Comments & `TimelineEvent` integrity + `ReadCache` parity check:
+    /// 1. Asserts every live server's SQLite event journal has zero duplicate `(card_id, id)` or
+    ///    `(card_id, sequence)` rows and strictly increasing per-card sequences.
+    /// 2. For every client and connected remote host, checks any cached `timeline.list` response
+    ///    in `ReadCache` against Server DB for zero duplicate/ghost rows and exact `(id, sequence,
+    ///    kind, message)` content parity (and full parity when cache reaches server `highwater`).
+    fn check_task_timeline_parity_cached(
+        world: &SimWorld,
+        cache: &StepSnapshotCache,
+    ) -> Result<()> {
+        let mut checked_any = false;
+        let mut server_events_by_host: BTreeMap<
+            String,
+            BTreeMap<String, Vec<canban_types::Event>>,
+        > = BTreeMap::new();
+
+        for (host_name, handle) in &world.servers {
+            let Some(server) = handle.server() else {
+                continue;
+            };
+            let Ok(all_events) = server.events() else {
+                continue;
+            };
+            let mut by_card: BTreeMap<String, Vec<canban_types::Event>> = BTreeMap::new();
+            for ev in all_events {
+                if ev.card_id.is_empty() {
+                    continue;
+                }
+                by_card.entry(ev.card_id.clone()).or_default().push(ev);
+            }
+            for (cid, evs) in &mut by_card {
+                evs.sort_by_key(|e| e.sequence);
+                let mut seen_ids = BTreeSet::new();
+                let mut seen_seqs = BTreeSet::new();
+                for (idx, ev) in evs.iter().enumerate() {
+                    ensure!(
+                        seen_ids.insert(ev.id.as_str()),
+                        "[{host_name}][card:{cid}] SERVER TIMELINE DUPLICATE EVENT ID: '{}'",
+                        ev.id
+                    );
+                    ensure!(
+                        seen_seqs.insert(ev.sequence),
+                        "[{host_name}][card:{cid}] SERVER TIMELINE DUPLICATE SEQUENCE: {}",
+                        ev.sequence
+                    );
+                    if idx > 0 {
+                        ensure!(
+                            ev.sequence > evs[idx - 1].sequence,
+                            "[{host_name}][card:{cid}] SERVER TIMELINE OUT OF ORDER: {} -> {}",
+                            evs[idx - 1].sequence,
+                            ev.sequence
+                        );
+                    }
+                }
+                checked_any = true;
+            }
+            server_events_by_host.insert(host_name.clone(), by_card);
+        }
+
+        for client_name in world.client_names() {
+            let Some(client) = world.client_named(&client_name) else {
+                continue;
+            };
+            let Some(merged) = cache.client(&client_name) else {
+                continue;
+            };
+            let summaries = world.client_host_summaries_on(&client_name);
+            let sync_items = world.client_sync_items_on(&client_name);
+            let conflict_cards: BTreeSet<(String, String)> = sync_items
+                .iter()
+                .filter(|it| matches!(it.state, SyncItemState::Conflict | SyncItemState::Failed))
+                .map(|it| {
+                    (
+                        normalize_client_host_id(&it.host_id),
+                        strip_host_prefix(&it.card_id),
+                    )
+                })
+                .collect();
+
+            for (host_name, by_card) in &server_events_by_host {
+                let client_host_id = if host_name == "local-server" {
+                    "local"
+                } else {
+                    host_name.as_str()
+                };
+                if client_host_id == "local" {
+                    continue;
+                }
+                if let Some(summary) = summaries.iter().find(|s| s.id == client_host_id)
+                    && !matches!(summary.connection, HostConnectionState::Connected { .. })
+                {
+                    continue;
+                }
+                for c in &merged.cards {
+                    if !entity_belongs_to_host(merged, &c.id, client_host_id) {
+                        continue;
+                    }
+                    let raw_cid = strip_host_prefix(&c.id);
+                    if conflict_cards.contains(&(client_host_id.to_owned(), raw_cid.clone())) {
+                        continue;
+                    }
+                    let Some(cached_val) = client.read_cached_response(
+                        "timeline.list",
+                        &serde_json::json!({ "card_id": c.id }),
+                        Some(c.project_id.as_str()),
+                    ) else {
+                        continue;
+                    };
+                    let cached_events: Vec<canban_types::Event> = serde_json::from_value(
+                        cached_val
+                            .get("events")
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!([])),
+                    )
+                    .with_context(|| {
+                        format!(
+                            "[{client_name}][{host_name}] failed to parse ReadCache timeline.list for card '{raw_cid}'"
+                        )
+                    })?;
+                    let srv_events = by_card.get(&raw_cid).map(Vec::as_slice).unwrap_or(&[]);
+                    let ctx =
+                        format!("{client_name}][{host_name}][read_cache][timeline][card:{raw_cid}");
+
+                    // Always enforce zero duplicates & monotonic order in ReadCache timeline.
+                    let mut seen_ids = BTreeSet::new();
+                    let mut seen_seqs = BTreeSet::new();
+                    for (idx, ce) in cached_events.iter().enumerate() {
+                        ensure!(
+                            seen_ids.insert(strip_host_prefix(&ce.id)),
+                            "[{ctx}] READ_CACHE DUPLICATE TIMELINE EVENT ID: '{}'",
+                            ce.id
+                        );
+                        ensure!(
+                            seen_seqs.insert(ce.sequence),
+                            "[{ctx}] READ_CACHE DUPLICATE TIMELINE SEQUENCE: {}",
+                            ce.sequence
+                        );
+                        if idx > 0 {
+                            ensure!(
+                                ce.sequence > cached_events[idx - 1].sequence,
+                                "[{ctx}] READ_CACHE TIMELINE OUT OF ORDER: {} -> {}",
+                                cached_events[idx - 1].sequence,
+                                ce.sequence
+                            );
+                        }
+                    }
+
+                    let srv_highwater = srv_events.last().map(|e| e.sequence).unwrap_or(0);
+                    let cli_highwater = cached_events.last().map(|e| e.sequence).unwrap_or(0);
+                    if cli_highwater == srv_highwater {
+                        let first_seq = cached_events.first().map(|e| e.sequence).unwrap_or(0);
+                        let srv_tail: Vec<canban_types::Event> = srv_events
+                            .iter()
+                            .filter(|e| e.sequence >= first_seq)
+                            .cloned()
+                            .collect();
+                        assert_task_timeline_events_parity(&srv_tail, &cached_events, &ctx)?;
+                    } else {
+                        let srv_by_seq: BTreeMap<u64, &canban_types::Event> =
+                            srv_events.iter().map(|e| (e.sequence, e)).collect();
+                        for ce in &cached_events {
+                            let Some(se) = srv_by_seq.get(&ce.sequence) else {
+                                bail!(
+                                    "[{ctx}] READ_CACHE GHOST TIMELINE EVENT: id='{}' seq={} does not exist on server",
+                                    ce.id,
+                                    ce.sequence
+                                );
+                            };
+                            ensure!(
+                                strip_host_prefix(&ce.id) == strip_host_prefix(&se.id)
+                                    && ce.kind == se.kind
+                                    && ce.message == se.message,
+                                "[{ctx}] READ_CACHE TIMELINE CONTENT MISMATCH at seq {}: server=({:?},{:?},{:?}) client=({:?},{:?},{:?})",
+                                ce.sequence,
+                                se.id,
+                                se.kind,
+                                se.message,
+                                ce.id,
+                                ce.kind,
+                                ce.message
+                            );
+                        }
+                    }
+                    checked_any = true;
+                }
+            }
+        }
+
+        if checked_any {
+            world.hit("oracle.task_timeline_parity_checked");
+        }
         Ok(())
     }
 
@@ -4256,6 +4451,467 @@ fn normalize_human_gate(
     })
 }
 
+fn normalize_workflow_history_entry(val: &serde_json::Value) -> serde_json::Value {
+    match val {
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for key in [
+                "step", "visit", "event", "decision", "outcome", "status", "error", "feedback",
+                "outputs",
+            ] {
+                if let Some(v) = map.get(key) {
+                    out.insert(key.to_owned(), v.clone());
+                }
+            }
+            serde_json::Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn entity_belongs_to_host(snap: &Snapshot, id: &str, host_id: &str) -> bool {
+    let target = normalize_client_host_id(host_id);
+    if let Some((h, _)) = canban_types::split_qualified_host_id(id) {
+        return normalize_client_host_id(h) == target;
+    }
+    if snap.entity_hosts.is_empty() {
+        return true;
+    }
+    snap.entity_hosts
+        .get(id)
+        .map(|h| normalize_client_host_id(h) == target)
+        .unwrap_or(target == "local")
+}
+
+fn assert_card_substantive_parity(ctx: &str, raw_id: &str, sc: &Card, mc: &Card) -> Result<()> {
+    let sc_proj = strip_host_prefix(&sc.project_id);
+    let mc_proj = strip_host_prefix(&mc.project_id);
+    ensure!(
+        mc_proj == sc_proj
+            && mc.title == sc.title
+            && mc.body == sc.body
+            && mc.stage == sc.stage
+            && mc.assignee == sc.assignee
+            && mc.revision == sc.revision
+            && mc.archived_at == sc.archived_at
+            && mc.removed_at == sc.removed_at
+            && mc.resolution == sc.resolution
+            && mc.attention == sc.attention
+            && normalize_human_gate(&mc.human_gate) == normalize_human_gate(&sc.human_gate)
+            && mc.delivery == sc.delivery
+            && mc.pull_request == sc.pull_request
+            && mc.board_order == sc.board_order
+            && mc.hold_auto_merge == sc.hold_auto_merge
+            && mc.content == sc.content
+            && mc.workspace == sc.workspace
+            && mc.worktree == sc.worktree
+            && mc.branch == sc.branch
+            && mc.base_commit == sc.base_commit
+            && mc.delivery_mode == sc.delivery_mode
+            && mc.pull_request_history == sc.pull_request_history
+            && mc.github_links == sc.github_links
+            && mc.context_notes == sc.context_notes
+            && mc.archive_error == sc.archive_error,
+        "[{ctx}] Card {raw_id} diverged at quiescence:\n  server: proj={:?} title={:?} body_len={} stage={:?} assignee={:?} rev={} archived={:?} removed={:?} res={:?} attn={:?} gate={:?} delivery={:?} mode={:?} pr={:?} pr_hist={} gh_links={} notes={:?} content={:?} ws={:?} wt={:?} branch={:?} base={:?} archive_err={:?} order={:?} hold={}\n  client: proj={:?} title={:?} body_len={} stage={:?} assignee={:?} rev={} archived={:?} removed={:?} res={:?} attn={:?} gate={:?} delivery={:?} mode={:?} pr={:?} pr_hist={} gh_links={} notes={:?} content={:?} ws={:?} wt={:?} branch={:?} base={:?} archive_err={:?} order={:?} hold={}",
+        sc_proj,
+        sc.title,
+        sc.body.len(),
+        sc.stage,
+        sc.assignee,
+        sc.revision,
+        sc.archived_at,
+        sc.removed_at,
+        sc.resolution,
+        sc.attention,
+        sc.human_gate,
+        sc.delivery,
+        sc.delivery_mode,
+        sc.pull_request,
+        sc.pull_request_history.len(),
+        sc.github_links.len(),
+        sc.context_notes,
+        sc.content,
+        sc.workspace,
+        sc.worktree,
+        sc.branch,
+        sc.base_commit,
+        sc.archive_error,
+        sc.board_order,
+        sc.hold_auto_merge,
+        mc_proj,
+        mc.title,
+        mc.body.len(),
+        mc.stage,
+        mc.assignee,
+        mc.revision,
+        mc.archived_at,
+        mc.removed_at,
+        mc.resolution,
+        mc.attention,
+        mc.human_gate,
+        mc.delivery,
+        mc.delivery_mode,
+        mc.pull_request,
+        mc.pull_request_history.len(),
+        mc.github_links.len(),
+        mc.context_notes,
+        mc.content,
+        mc.workspace,
+        mc.worktree,
+        mc.branch,
+        mc.base_commit,
+        mc.archive_error,
+        mc.board_order,
+        mc.hold_auto_merge,
+    );
+    Ok(())
+}
+
+fn assert_workflow_run_substantive_parity(
+    ctx: &str,
+    raw_id: &str,
+    sr: &WorkflowRun,
+    mr: &WorkflowRun,
+) -> Result<()> {
+    let srv_card = sr.card_id.as_deref().map(strip_host_prefix);
+    let cli_card = mr.card_id.as_deref().map(strip_host_prefix);
+    ensure!(
+        mr.state == sr.state
+            && mr.step == sr.step
+            && mr.visit == sr.visit
+            && cli_card == srv_card
+            && mr.outputs == sr.outputs
+            && mr.error == sr.error
+            && mr.history.len() == sr.history.len(),
+        "[{ctx}] WorkflowRun {raw_id} diverged:\n  server=(state={}, step={:?}, visit={}, card={:?}, error={:?}, outputs={:?}, history_len={})\n  client=(state={}, step={:?}, visit={}, card={:?}, error={:?}, outputs={:?}, history_len={})",
+        sr.state,
+        sr.step,
+        sr.visit,
+        srv_card,
+        sr.error,
+        sr.outputs,
+        sr.history.len(),
+        mr.state,
+        mr.step,
+        mr.visit,
+        cli_card,
+        mr.error,
+        mr.outputs,
+        mr.history.len(),
+    );
+    for (idx, (sh, mh)) in sr.history.iter().zip(mr.history.iter()).enumerate() {
+        let norm_s = normalize_workflow_history_entry(sh);
+        let norm_m = normalize_workflow_history_entry(mh);
+        ensure!(
+            norm_s == norm_m,
+            "[{ctx}] WorkflowRun {raw_id} history[{idx}] step outcome diverged:\n  server={norm_s}\n  client={norm_m}",
+        );
+    }
+    Ok(())
+}
+
+/// Verifies committed card comments / timeline events (`id`, `sequence`, `kind`, `body`/`message`)
+/// between authoritative Server DB and a client/WebUI view with zero missing, ghost, or duplicate rows.
+pub fn assert_task_timeline_events_parity(
+    server_events: &[canban_types::Event],
+    client_events: &[canban_types::Event],
+    ctx: &str,
+) -> Result<()> {
+    let mut srv_ids = BTreeSet::new();
+    let mut srv_seqs = BTreeSet::new();
+    for (idx, se) in server_events.iter().enumerate() {
+        let raw_id = strip_host_prefix(&se.id);
+        ensure!(
+            srv_ids.insert(raw_id),
+            "[{ctx}] TIMELINE PARITY VIOLATION: duplicate server event id='{}'",
+            se.id
+        );
+        ensure!(
+            srv_seqs.insert(se.sequence),
+            "[{ctx}] TIMELINE PARITY VIOLATION: duplicate server event sequence={}",
+            se.sequence
+        );
+        if idx > 0 {
+            ensure!(
+                se.sequence > server_events[idx - 1].sequence,
+                "[{ctx}] TIMELINE PARITY VIOLATION: server events out of order ({} -> {})",
+                server_events[idx - 1].sequence,
+                se.sequence
+            );
+        }
+    }
+
+    let mut cli_ids = BTreeSet::new();
+    let mut cli_seqs = BTreeSet::new();
+    for (idx, ce) in client_events.iter().enumerate() {
+        let raw_id = strip_host_prefix(&ce.id);
+        ensure!(
+            cli_ids.insert(raw_id),
+            "[{ctx}] TIMELINE PARITY VIOLATION: duplicate client event id='{}'",
+            ce.id
+        );
+        ensure!(
+            cli_seqs.insert(ce.sequence),
+            "[{ctx}] TIMELINE PARITY VIOLATION: duplicate client event sequence={}",
+            ce.sequence
+        );
+        if idx > 0 {
+            ensure!(
+                ce.sequence > client_events[idx - 1].sequence,
+                "[{ctx}] TIMELINE PARITY VIOLATION: client events out of order ({} -> {})",
+                client_events[idx - 1].sequence,
+                ce.sequence
+            );
+        }
+    }
+
+    ensure!(
+        srv_ids == cli_ids && server_events.len() == client_events.len(),
+        "[{ctx}] TIMELINE PARITY VIOLATION: event set mismatch (server_count={}, client_count={}, missing={:?}, ghost={:?})",
+        server_events.len(),
+        client_events.len(),
+        srv_ids.difference(&cli_ids).collect::<Vec<_>>(),
+        cli_ids.difference(&srv_ids).collect::<Vec<_>>(),
+    );
+
+    for (se, ce) in server_events.iter().zip(client_events.iter()) {
+        ensure!(
+            strip_host_prefix(&ce.id) == strip_host_prefix(&se.id)
+                && ce.sequence == se.sequence
+                && ce.kind == se.kind
+                && ce.message == se.message,
+            "[{ctx}] TIMELINE EVENT CONTENT MISMATCH at seq {}:\n  server=(id={:?}, seq={}, kind={:?}, body={:?})\n  client=(id={:?}, seq={}, kind={:?}, body={:?})",
+            se.sequence,
+            se.id,
+            se.sequence,
+            se.kind,
+            se.message,
+            ce.id,
+            ce.sequence,
+            ce.kind,
+            ce.message,
+        );
+    }
+    Ok(())
+}
+
+/// Active quiescent verification fetching `timeline.list` via each live client for every
+/// non-conflict card with committed timeline events on every connected live server, asserting
+/// 100% content parity (`id`, `sequence`, `kind`, `body`/`message`) with zero missing or
+/// duplicate rows.
+pub fn check_task_timeline_parity(world: &mut SimWorld) -> Result<()> {
+    let client_names = world.client_names();
+    let host_names: Vec<String> = world.servers.keys().cloned().collect();
+    let mut checked_any = false;
+
+    for client_name in client_names {
+        let Some(client) = world.client_named(&client_name) else {
+            continue;
+        };
+        let has_local = client.capabilities().local_host;
+        let merged = world.client_merged_snapshot_on(&client_name)?;
+        let summaries = world.client_host_summaries_on(&client_name);
+        let sync_items = world.client_sync_items_on(&client_name);
+        let conflict_cards: BTreeSet<(String, String)> = sync_items
+            .iter()
+            .filter(|it| matches!(it.state, SyncItemState::Conflict | SyncItemState::Failed))
+            .map(|it| {
+                (
+                    normalize_client_host_id(&it.host_id),
+                    strip_host_prefix(&it.card_id),
+                )
+            })
+            .collect();
+
+        for host_name in &host_names {
+            let client_host_id = if host_name == "local-server" {
+                "local"
+            } else {
+                host_name.as_str()
+            };
+            if client_host_id == "local" && !has_local {
+                continue;
+            }
+            if let Some(summary) = summaries.iter().find(|s| s.id == client_host_id)
+                && !matches!(summary.connection, HostConnectionState::Connected { .. })
+            {
+                continue;
+            }
+            let Some(all_server_events) = world.server(host_name).and_then(|s| s.events().ok())
+            else {
+                continue;
+            };
+            let mut srv_by_card: BTreeMap<String, Vec<canban_types::Event>> = BTreeMap::new();
+            for ev in all_server_events {
+                if ev.card_id.is_empty() {
+                    continue;
+                }
+                srv_by_card.entry(ev.card_id.clone()).or_default().push(ev);
+            }
+            let cli_cards_by_raw: BTreeMap<String, (String, String)> = merged
+                .cards
+                .iter()
+                .filter(|c| entity_belongs_to_host(&merged, &c.id, client_host_id))
+                .map(|c| {
+                    (
+                        strip_host_prefix(&c.id),
+                        (c.id.clone(), c.project_id.clone()),
+                    )
+                })
+                .collect();
+
+            for (raw_cid, mut srv_events) in srv_by_card {
+                if conflict_cards.contains(&(client_host_id.to_owned(), raw_cid.clone())) {
+                    continue;
+                }
+                let Some((cli_cid, cli_pid)) = cli_cards_by_raw.get(&raw_cid) else {
+                    continue;
+                };
+                srv_events.sort_by_key(|e| e.sequence);
+                let cli_resp = world.client_call_on(
+                    &client_name,
+                    "timeline.list",
+                    serde_json::json!({
+                        "card_id": cli_cid,
+                        "limit": 1000,
+                    }),
+                    Some(cli_pid.as_str()),
+                )?;
+                let cli_events: Vec<canban_types::Event> = serde_json::from_value(
+                    cli_resp
+                        .get("events")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!([])),
+                )?;
+                let ctx = format!("{client_name}][{host_name}][timeline][card:{raw_cid}");
+                assert_task_timeline_events_parity(&srv_events, &cli_events, &ctx)?;
+                checked_any = true;
+            }
+        }
+    }
+
+    if checked_any {
+        world.hit("oracle.task_timeline_parity_checked");
+    }
+    Ok(())
+}
+
+/// Reusable quiescent Server <-> WebUI (`WebUiSimSession` / `WebSyncEngine`) convergence oracle.
+///
+/// Compares substantive Tasks (`projects`, `cards`, `workflow_runs`) + Conversations & Bots
+/// (`chat_threads`, `bots`, `bot_schedules`, `pending_actions`, `acp_sessions`,
+/// `channel_accounts`, `channel_bindings`, `channel_pairings`) with bidirectional set equality —
+/// catching BOTH missing items AND ghost deleted items AND duplicate rows on WebUI!
+pub fn assert_webui_snapshot_converged(
+    server_snap: &Snapshot,
+    webui_snap: &Snapshot,
+    host_id: &str,
+) -> Result<()> {
+    let ctx = format!("webui][{host_id}");
+
+    // 1. Projects bidirectional parity.
+    let srv_projects: BTreeMap<String, &canban_types::Project> = server_snap
+        .projects
+        .iter()
+        .map(|p| (strip_host_prefix(&p.id), p))
+        .collect();
+    let mut web_projects: BTreeMap<String, &canban_types::Project> = BTreeMap::new();
+    for p in &webui_snap.projects {
+        if !entity_belongs_to_host(webui_snap, &p.id, host_id) {
+            continue;
+        }
+        let raw_id = strip_host_prefix(&p.id);
+        ensure!(
+            web_projects.insert(raw_id.clone(), p).is_none(),
+            "[{ctx}] WEBUI DUPLICATE PROJECT ID: '{raw_id}'"
+        );
+    }
+    let srv_proj_ids: BTreeSet<&str> = srv_projects.keys().map(String::as_str).collect();
+    let web_proj_ids: BTreeSet<&str> = web_projects.keys().map(String::as_str).collect();
+    ensure!(
+        srv_proj_ids == web_proj_ids,
+        "[{ctx}] WEBUI PROJECT SET MISMATCH (missing={:?}, ghost={:?})",
+        srv_proj_ids.difference(&web_proj_ids).collect::<Vec<_>>(),
+        web_proj_ids.difference(&srv_proj_ids).collect::<Vec<_>>(),
+    );
+    for (raw_id, sp) in &srv_projects {
+        let wp = web_projects[raw_id];
+        ensure!(
+            wp.name == sp.name && wp.directory == sp.directory,
+            "[{ctx}] WEBUI PROJECT '{raw_id}' DIVERGED: server=({:?},{:?}) webui=({:?},{:?})",
+            sp.name,
+            sp.directory,
+            wp.name,
+            wp.directory
+        );
+    }
+
+    // 2. Cards bidirectional set equality + full substantive content parity.
+    let srv_cards: BTreeMap<String, &Card> = server_snap
+        .cards
+        .iter()
+        .map(|c| (strip_host_prefix(&c.id), c))
+        .collect();
+    let mut web_cards: BTreeMap<String, &Card> = BTreeMap::new();
+    for c in &webui_snap.cards {
+        if !entity_belongs_to_host(webui_snap, &c.id, host_id) {
+            continue;
+        }
+        let raw_id = strip_host_prefix(&c.id);
+        ensure!(
+            web_cards.insert(raw_id.clone(), c).is_none(),
+            "[{ctx}] WEBUI DUPLICATE CARD ID: '{raw_id}'"
+        );
+    }
+    let srv_card_ids: BTreeSet<&str> = srv_cards.keys().map(String::as_str).collect();
+    let web_card_ids: BTreeSet<&str> = web_cards.keys().map(String::as_str).collect();
+    ensure!(
+        srv_card_ids == web_card_ids,
+        "[{ctx}] WEBUI CARD SET MISMATCH (missing={:?}, ghost={:?})",
+        srv_card_ids.difference(&web_card_ids).collect::<Vec<_>>(),
+        web_card_ids.difference(&srv_card_ids).collect::<Vec<_>>(),
+    );
+    for (raw_id, sc) in &srv_cards {
+        let wc = web_cards[raw_id];
+        assert_card_substantive_parity(&ctx, raw_id, sc, wc)?;
+    }
+
+    // 3. WorkflowRuns bidirectional set equality + substantive content parity.
+    let srv_runs: BTreeMap<String, &WorkflowRun> = server_snap
+        .workflow_runs
+        .iter()
+        .map(|r| (strip_host_prefix(&r.id), r))
+        .collect();
+    let mut web_runs: BTreeMap<String, &WorkflowRun> = BTreeMap::new();
+    for r in &webui_snap.workflow_runs {
+        if !entity_belongs_to_host(webui_snap, &r.id, host_id) {
+            continue;
+        }
+        let raw_id = strip_host_prefix(&r.id);
+        ensure!(
+            web_runs.insert(raw_id.clone(), r).is_none(),
+            "[{ctx}] WEBUI DUPLICATE WORKFLOW_RUN ID: '{raw_id}'"
+        );
+    }
+    let srv_run_ids: BTreeSet<&str> = srv_runs.keys().map(String::as_str).collect();
+    let web_run_ids: BTreeSet<&str> = web_runs.keys().map(String::as_str).collect();
+    ensure!(
+        srv_run_ids == web_run_ids,
+        "[{ctx}] WEBUI WORKFLOW_RUN SET MISMATCH (missing={:?}, ghost={:?})",
+        srv_run_ids.difference(&web_run_ids).collect::<Vec<_>>(),
+        web_run_ids.difference(&srv_run_ids).collect::<Vec<_>>(),
+    );
+    for (raw_id, sr) in &srv_runs {
+        let wr = web_runs[raw_id];
+        assert_workflow_run_substantive_parity(&ctx, raw_id, sr, wr)?;
+    }
+
+    // 4. Conversations & Bots bidirectional set equality + substantive content parity.
+    crate::oracle_bots::assert_bots_snapshot_parity(server_snap, webui_snap, host_id, "webui")?;
+
+    Ok(())
+}
+
 fn assert_host_converged(
     host_id: &str,
     server_snap: &Snapshot,
@@ -4311,7 +4967,11 @@ fn assert_host_converged(
     let mut merged_cards: BTreeMap<String, &Card> = BTreeMap::new();
     for c in &merged.cards {
         if owner_of(&c.id) == host_id {
-            merged_cards.insert(strip_host_prefix(&c.id), c);
+            let raw_id = strip_host_prefix(&c.id);
+            ensure!(
+                merged_cards.insert(raw_id.clone(), c).is_none(),
+                "[{host_id}] duplicate Card ID '{raw_id}' in client merged_snapshot at quiescence"
+            );
         }
     }
     let non_conflict_srv: BTreeSet<&str> = srv_cards
@@ -4331,47 +4991,7 @@ fn assert_host_converged(
     for raw_id in non_conflict_srv {
         let sc = srv_cards[raw_id];
         let mc = merged_cards[raw_id];
-        ensure!(
-            mc.title == sc.title
-                && mc.body == sc.body
-                && mc.stage == sc.stage
-                && mc.assignee == sc.assignee
-                && mc.revision == sc.revision
-                && mc.archived_at == sc.archived_at
-                && mc.removed_at == sc.removed_at
-                && mc.resolution == sc.resolution
-                && mc.attention == sc.attention
-                && normalize_human_gate(&mc.human_gate) == normalize_human_gate(&sc.human_gate)
-                && mc.delivery == sc.delivery
-                && mc.pull_request == sc.pull_request
-                && mc.board_order == sc.board_order
-                && mc.hold_auto_merge == sc.hold_auto_merge,
-            "[{host_id}] Card {raw_id} diverged at quiescence:\n  server: title={:?} stage={:?} assignee={:?} rev={} archived={:?} res={:?} attn={:?} gate={:?} delivery={:?} pr={:?} order={:?} hold={}\n  client: title={:?} stage={:?} assignee={:?} rev={} archived={:?} res={:?} attn={:?} gate={:?} delivery={:?} pr={:?} order={:?} hold={}",
-            sc.title,
-            sc.stage,
-            sc.assignee,
-            sc.revision,
-            sc.archived_at,
-            sc.resolution,
-            sc.attention,
-            sc.human_gate,
-            sc.delivery,
-            sc.pull_request,
-            sc.board_order,
-            sc.hold_auto_merge,
-            mc.title,
-            mc.stage,
-            mc.assignee,
-            mc.revision,
-            mc.archived_at,
-            mc.resolution,
-            mc.attention,
-            mc.human_gate,
-            mc.delivery,
-            mc.pull_request,
-            mc.board_order,
-            mc.hold_auto_merge,
-        );
+        assert_card_substantive_parity(host_id, raw_id, sc, mc)?;
     }
 
     // Per-column board_cmp ordering convergence for non-conflict cards.
@@ -4434,19 +5054,7 @@ fn assert_host_converged(
         let Some(mr) = merged_runs.get(*raw_id) else {
             bail!("[{host_id}] WorkflowRun {raw_id} missing from client merged_snapshot");
         };
-        ensure!(
-            mr.state == sr.state
-                && mr.step == sr.step
-                && mr.visit == sr.visit
-                && mr.card_id.as_deref().map(strip_host_prefix) == sr.card_id,
-            "[{host_id}] WorkflowRun {raw_id} diverged: server=({},{:?},{}) client=({},{:?},{})",
-            sr.state,
-            sr.step,
-            sr.visit,
-            mr.state,
-            mr.step,
-            mr.visit
-        );
+        assert_workflow_run_substantive_parity(host_id, raw_id, sr, mr)?;
     }
 
     // 4. Terminals convergence.

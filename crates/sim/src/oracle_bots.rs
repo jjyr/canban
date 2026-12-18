@@ -13,19 +13,19 @@
 //!    consistent resolution metadata, and at most one `bot.action_resolved` event per `action_id`.
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use canban_bot_connector::{TELEGRAM_MAX_UTF16_UNITS, utf16_len};
 use canban_bots::{
-    AgentRunStatus, BotScope, ChatContentPart, ChatMessage, ChatSenderKind, MAX_AGENT_RUN_DEPTH,
-    MAX_INLINE_SUBAGENT_STEPS, MAX_INLINE_SWARM_ROSTER, MAX_SWARM_ACTIVITY_CHARS,
-    MAX_SWARM_PREVIEW_CHARS, MAX_SWARM_TITLE_CHARS, PendingAction, PendingActionStatus,
-    SourceTrust, ThreadOrchestrationBadge,
+    AgentRunStatus, BotMemory, BotScope, ChatContentPart, ChatMessage, ChatMessageStatus,
+    ChatSenderKind, MAX_AGENT_RUN_DEPTH, MAX_INLINE_SUBAGENT_STEPS, MAX_INLINE_SWARM_ROSTER,
+    MAX_SWARM_ACTIVITY_CHARS, MAX_SWARM_PREVIEW_CHARS, MAX_SWARM_TITLE_CHARS, PendingAction,
+    PendingActionStatus, ResourceRef, SourceTrust, ThreadOrchestrationBadge, ThreadOwner,
 };
 use canban_mcp::{
     McpActorKind, McpCapabilityDomain, McpPermissionPolicy, McpSourceTrust, McpTokenClaims,
     McpToolSpec, PermissionDecision, PermissionEvaluator,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{oracle::StepSnapshotCache, world::SimWorld};
 
@@ -620,9 +620,834 @@ pub(crate) fn check_bots_invariants_cached(
     Ok(())
 }
 
-/// Quiescent client-server data integrity oracle for Bots, ChatThreads, ChannelBindings,
-/// and PendingActions: asserts 100% parity between every connected server's authoritative
-/// snapshot and every client's `merged_snapshot` after quiescence.
+fn normalize_host_id(host: &str) -> &str {
+    if host == "local-server" {
+        "local"
+    } else {
+        host
+    }
+}
+
+fn entity_belongs_to_host(snap: &canban_types::Snapshot, id: &str, host_id: &str) -> bool {
+    let target = normalize_host_id(host_id);
+    if let Some((h, _)) = canban_types::split_qualified_host_id(id) {
+        return normalize_host_id(h) == target;
+    }
+    if snap.entity_hosts.is_empty() {
+        return true;
+    }
+    snap.entity_hosts
+        .get(id)
+        .map(|h| normalize_host_id(h) == target)
+        .unwrap_or(target == "local")
+}
+
+fn normalize_resource_ref(r: &ResourceRef) -> ResourceRef {
+    let mut out = r.clone();
+    out.id = canban_types::unqualified_entity_id(&out.id).to_owned();
+    out.scope_id = out
+        .scope_id
+        .as_deref()
+        .map(|s| canban_types::unqualified_entity_id(s).to_owned());
+    out
+}
+
+fn normalize_thread_owner(owner: &ThreadOwner) -> ThreadOwner {
+    match owner {
+        ThreadOwner::Bot { bot_id } => ThreadOwner::Bot {
+            bot_id: canban_types::unqualified_entity_id(bot_id).to_owned(),
+        },
+        ThreadOwner::Resource(r) => ThreadOwner::Resource(normalize_resource_ref(r)),
+    }
+}
+
+fn strip_any_host_prefix_in_json(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                let is_id_key = k == "id"
+                    || k.ends_with("_id")
+                    || k.ends_with("_ids")
+                    || k == "thread_id"
+                    || k == "card_id"
+                    || k == "action_id"
+                    || k == "bot_id"
+                    || k == "project_id";
+                let next = if is_id_key {
+                    strip_any_host_prefix_id_value(v)
+                } else {
+                    strip_any_host_prefix_in_json(v)
+                };
+                out.insert(k.clone(), next);
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(strip_any_host_prefix_in_json).collect()),
+        other => other.clone(),
+    }
+}
+
+fn strip_any_host_prefix_id_value(val: &Value) -> Value {
+    match val {
+        Value::String(s) => Value::String(canban_types::unqualified_entity_id(s).to_owned()),
+        Value::Array(arr) => Value::Array(arr.iter().map(strip_any_host_prefix_id_value).collect()),
+        Value::Object(_) => strip_any_host_prefix_in_json(val),
+        other => other.clone(),
+    }
+}
+
+fn normalize_chat_part(part: &ChatContentPart) -> ChatContentPart {
+    match part {
+        ChatContentPart::Text { text } => ChatContentPart::Text { text: text.clone() },
+        ChatContentPart::Image {
+            name,
+            mime_type,
+            data_base64,
+            width,
+            height,
+        } => ChatContentPart::Image {
+            name: name.clone(),
+            mime_type: mime_type.clone(),
+            data_base64: data_base64.clone(),
+            width: *width,
+            height: *height,
+        },
+        ChatContentPart::Thinking { text } => ChatContentPart::Thinking { text: text.clone() },
+        ChatContentPart::Plan { steps } => ChatContentPart::Plan {
+            steps: steps.clone(),
+        },
+        ChatContentPart::ToolCall {
+            id,
+            name,
+            arguments,
+            status,
+            output,
+            error,
+        } => ChatContentPart::ToolCall {
+            id: canban_types::unqualified_entity_id(id).to_owned(),
+            name: name.clone(),
+            arguments: strip_any_host_prefix_in_json(arguments),
+            status: status.clone(),
+            output: output.as_ref().map(strip_any_host_prefix_in_json),
+            error: error.clone(),
+        },
+        ChatContentPart::Subagent {
+            id,
+            role,
+            model,
+            status,
+            task,
+            latest_activity,
+            steps,
+            summary,
+            error,
+            started_at,
+            finished_at,
+            target_thread_id,
+            run_id,
+            parent_run_id,
+            depth,
+            nested_run_count,
+            swarm_id,
+            child_session_id,
+            step_count,
+            has_transcript,
+            pending_action_id,
+            visibility_tier,
+        } => ChatContentPart::Subagent {
+            id: canban_types::unqualified_entity_id(id).to_owned(),
+            role: role.clone(),
+            model: model.clone(),
+            status: status.clone(),
+            task: task.clone(),
+            latest_activity: latest_activity.clone(),
+            steps: steps.clone(),
+            summary: summary.clone(),
+            error: error.clone(),
+            started_at: *started_at,
+            finished_at: *finished_at,
+            target_thread_id: target_thread_id
+                .as_deref()
+                .map(|s| canban_types::unqualified_entity_id(s).to_owned()),
+            run_id: run_id
+                .as_deref()
+                .map(|s| canban_types::unqualified_entity_id(s).to_owned()),
+            parent_run_id: parent_run_id
+                .as_deref()
+                .map(|s| canban_types::unqualified_entity_id(s).to_owned()),
+            depth: *depth,
+            nested_run_count: *nested_run_count,
+            swarm_id: swarm_id
+                .as_deref()
+                .map(|s| canban_types::unqualified_entity_id(s).to_owned()),
+            child_session_id: child_session_id
+                .as_deref()
+                .map(|s| canban_types::unqualified_entity_id(s).to_owned()),
+            step_count: *step_count,
+            has_transcript: *has_transcript,
+            pending_action_id: pending_action_id
+                .as_deref()
+                .map(|s| canban_types::unqualified_entity_id(s).to_owned()),
+            visibility_tier: *visibility_tier,
+        },
+        ChatContentPart::SwarmAnchor {
+            swarm_id,
+            title,
+            status,
+            started_at,
+            finished_at,
+            roster,
+            board_message_count,
+            latest_board_preview,
+            attention_count,
+            plan_progress,
+        } => ChatContentPart::SwarmAnchor {
+            swarm_id: canban_types::unqualified_entity_id(swarm_id).to_owned(),
+            title: title.clone(),
+            status: status.clone(),
+            started_at: *started_at,
+            finished_at: *finished_at,
+            roster: roster.clone(),
+            board_message_count: *board_message_count,
+            latest_board_preview: latest_board_preview.clone(),
+            attention_count: *attention_count,
+            plan_progress: *plan_progress,
+        },
+        ChatContentPart::DiffSummary {
+            summary,
+            files_changed,
+            insertions,
+            deletions,
+            files,
+        } => ChatContentPart::DiffSummary {
+            summary: summary.clone(),
+            files_changed: *files_changed,
+            insertions: *insertions,
+            deletions: *deletions,
+            files: files.clone(),
+        },
+        ChatContentPart::RichEmbed(embed) => {
+            let mut out = embed.clone();
+            out.resource_ref = out.resource_ref.as_ref().map(normalize_resource_ref);
+            out.payload = strip_any_host_prefix_in_json(&out.payload);
+            ChatContentPart::RichEmbed(out)
+        }
+        ChatContentPart::ActionCard(card) => {
+            let mut out = card.clone();
+            out.action_id = canban_types::unqualified_entity_id(&out.action_id).to_owned();
+            out.resource_ref = out.resource_ref.as_ref().map(normalize_resource_ref);
+            out.payload = strip_any_host_prefix_in_json(&out.payload);
+            ChatContentPart::ActionCard(out)
+        }
+    }
+}
+
+/// Asserts full `ChatMessage` content completeness between authoritative server messages and
+/// client/WebUI messages: exact sequence ordering, zero missing messages, zero duplicate IDs or
+/// sequences, exact `status` / `sender_kind` / `sender_id`, and complete `parts` content
+/// (`Text`, `Thinking`, `ToolCall`, `RichEmbed`, `ActionCard`, `Subagent`, `SwarmAnchor`, etc.).
+pub fn assert_chat_messages_content_complete(
+    server_msgs: &[ChatMessage],
+    client_msgs: &[ChatMessage],
+    ctx: &str,
+) -> Result<()> {
+    let mut srv_ids = BTreeSet::new();
+    let mut srv_seqs = BTreeSet::new();
+    for (idx, sm) in server_msgs.iter().enumerate() {
+        let raw_id = canban_types::unqualified_entity_id(&sm.id);
+        ensure!(
+            srv_ids.insert(raw_id),
+            "[{ctx}] CHAT CONTENT COMPLETENESS VIOLATION: duplicate server message id='{}'",
+            sm.id
+        );
+        ensure!(
+            srv_seqs.insert(sm.sequence),
+            "[{ctx}] CHAT CONTENT COMPLETENESS VIOLATION: duplicate server message sequence={}",
+            sm.sequence
+        );
+        if idx > 0 {
+            ensure!(
+                sm.sequence > server_msgs[idx - 1].sequence,
+                "[{ctx}] CHAT CONTENT COMPLETENESS VIOLATION: server messages out of sequence order ({} -> {})",
+                server_msgs[idx - 1].sequence,
+                sm.sequence
+            );
+        }
+    }
+
+    let mut cli_ids = BTreeSet::new();
+    let mut cli_seqs = BTreeSet::new();
+    for (idx, cm) in client_msgs.iter().enumerate() {
+        let raw_id = canban_types::unqualified_entity_id(&cm.id);
+        ensure!(
+            cli_ids.insert(raw_id),
+            "[{ctx}] CHAT CONTENT COMPLETENESS VIOLATION: duplicate client message id='{}'",
+            cm.id
+        );
+        ensure!(
+            cli_seqs.insert(cm.sequence),
+            "[{ctx}] CHAT CONTENT COMPLETENESS VIOLATION: duplicate client message sequence={}",
+            cm.sequence
+        );
+        if idx > 0 {
+            ensure!(
+                cm.sequence > client_msgs[idx - 1].sequence,
+                "[{ctx}] CHAT CONTENT COMPLETENESS VIOLATION: client messages out of sequence order ({} -> {})",
+                client_msgs[idx - 1].sequence,
+                cm.sequence
+            );
+        }
+    }
+
+    ensure!(
+        srv_ids == cli_ids && server_msgs.len() == client_msgs.len(),
+        "[{ctx}] CHAT CONTENT COMPLETENESS VIOLATION: message set mismatch (server_count={}, client_count={}, missing_on_client={:?}, ghost_on_client={:?})",
+        server_msgs.len(),
+        client_msgs.len(),
+        srv_ids.difference(&cli_ids).collect::<Vec<_>>(),
+        cli_ids.difference(&srv_ids).collect::<Vec<_>>(),
+    );
+
+    for (sm, cm) in server_msgs.iter().zip(client_msgs.iter()) {
+        assert_single_chat_message_parity(sm, cm, ctx)?;
+    }
+
+    Ok(())
+}
+
+fn assert_single_chat_message_parity(sm: &ChatMessage, cm: &ChatMessage, ctx: &str) -> Result<()> {
+    ensure!(
+        canban_types::unqualified_entity_id(&cm.id) == canban_types::unqualified_entity_id(&sm.id),
+        "[{ctx}] CHAT MESSAGE ID MISMATCH at seq {}: server='{}' client='{}'",
+        sm.sequence,
+        sm.id,
+        cm.id
+    );
+    ensure!(
+        cm.sequence == sm.sequence,
+        "[{ctx}] CHAT MESSAGE SEQUENCE MISMATCH for '{}': server={} client={}",
+        sm.id,
+        sm.sequence,
+        cm.sequence
+    );
+    ensure!(
+        canban_types::unqualified_entity_id(&cm.thread_id)
+            == canban_types::unqualified_entity_id(&sm.thread_id),
+        "[{ctx}] CHAT MESSAGE THREAD MISMATCH for '{}': server='{}' client='{}'",
+        sm.id,
+        sm.thread_id,
+        cm.thread_id
+    );
+    ensure!(
+        cm.status == sm.status,
+        "[{ctx}] CHAT MESSAGE STATUS MISMATCH for '{}' (seq={}): server={:?} client={:?}",
+        sm.id,
+        sm.sequence,
+        sm.status,
+        cm.status
+    );
+    ensure!(
+        cm.sender_kind == sm.sender_kind
+            && canban_types::unqualified_entity_id(&cm.sender_id)
+                == canban_types::unqualified_entity_id(&sm.sender_id),
+        "[{ctx}] CHAT MESSAGE SENDER MISMATCH for '{}' (seq={}): server=({:?},{:?}) client=({:?},{:?})",
+        sm.id,
+        sm.sequence,
+        sm.sender_kind,
+        sm.sender_id,
+        cm.sender_kind,
+        cm.sender_id
+    );
+    ensure!(
+        cm.parts.len() == sm.parts.len(),
+        "[{ctx}] CHAT MESSAGE PARTS COUNT MISMATCH for '{}' (seq={}): server_parts={} client_parts={}",
+        sm.id,
+        sm.sequence,
+        sm.parts.len(),
+        cm.parts.len()
+    );
+    for (pidx, (sp, cp)) in sm.parts.iter().zip(cm.parts.iter()).enumerate() {
+        let norm_s = normalize_chat_part(sp);
+        let norm_c = normalize_chat_part(cp);
+        ensure!(
+            norm_s == norm_c,
+            "[{ctx}] CHAT MESSAGE PART[{pidx}] CONTENT MISMATCH for '{}' (seq={}):\n  server={norm_s:?}\n  client={norm_c:?}",
+            sm.id,
+            sm.sequence
+        );
+    }
+    Ok(())
+}
+
+/// Asserts full `BotMemory` content completeness between authoritative server memory and
+/// client/WebUI memory (`bot.memory.get`).
+pub fn assert_bot_memory_content_parity(
+    server_mem: &BotMemory,
+    client_mem: &BotMemory,
+    ctx: &str,
+) -> Result<()> {
+    ensure!(
+        canban_types::unqualified_entity_id(&client_mem.bot_id)
+            == canban_types::unqualified_entity_id(&server_mem.bot_id),
+        "[{ctx}] BOT MEMORY BOT_ID MISMATCH: server='{}' client='{}'",
+        server_mem.bot_id,
+        client_mem.bot_id
+    );
+    ensure!(
+        client_mem.revision == server_mem.revision,
+        "[{ctx}] BOT MEMORY REVISION MISMATCH for '{}': server={} client={}",
+        server_mem.bot_id,
+        server_mem.revision,
+        client_mem.revision
+    );
+    ensure!(
+        client_mem.content == server_mem.content,
+        "[{ctx}] BOT MEMORY CONTENT MISMATCH for '{}' (rev={}): server_len={} client_len={}",
+        server_mem.bot_id,
+        server_mem.revision,
+        server_mem.content.len(),
+        client_mem.content.len()
+    );
+    Ok(())
+}
+
+/// Convenience helper parsing `bot.memory.get` JSON responses (`{ "memory": BotMemory }` or direct
+/// `BotMemory`) and delegating to [`assert_bot_memory_content_parity`].
+pub fn assert_bot_memory_rpc_parity(
+    server_resp: &Value,
+    client_resp: &Value,
+    ctx: &str,
+) -> Result<()> {
+    let srv_val = server_resp.get("memory").unwrap_or(server_resp);
+    let cli_val = client_resp.get("memory").unwrap_or(client_resp);
+    let server_mem: BotMemory = serde_json::from_value(srv_val.clone())
+        .with_context(|| format!("[{ctx}] failed to deserialize server BotMemory: {srv_val}"))?;
+    let client_mem: BotMemory = serde_json::from_value(cli_val.clone())
+        .with_context(|| format!("[{ctx}] failed to deserialize client BotMemory: {cli_val}"))?;
+    assert_bot_memory_content_parity(&server_mem, &client_mem, ctx)
+}
+
+/// Bidirectional Server <-> Client/WebUI snapshot parity verifier for Conversations and Bots.
+///
+/// Enforces bidirectional ID set equality (catching BOTH missing items AND ghost deleted items,
+/// plus zero duplicates on client) and substantive content equality for:
+/// - `bots` (`Bot`)
+/// - `chat_threads` (`ChatThreadSummary`)
+/// - `pending_actions` (`PendingAction`)
+/// - `channel_bindings` (`ChannelBinding`)
+/// - `bot_schedules` (`BotSchedule`)
+/// - `acp_sessions` (`AcpSessionRecord`)
+/// - `channel_accounts` (`ChannelAccountSummary`)
+/// - `channel_pairings` (`PairingRequest`)
+pub fn assert_bots_snapshot_parity(
+    server_snap: &canban_types::Snapshot,
+    client_snap: &canban_types::Snapshot,
+    host_id: &str,
+    client_label: &str,
+) -> Result<()> {
+    let ctx = format!("{client_label}][{host_id}");
+
+    // 1. Bots: bidirectional set equality + substantive fields.
+    let srv_bots: BTreeMap<&str, &canban_bots::Bot> = server_snap
+        .bots
+        .iter()
+        .map(|b| (canban_types::unqualified_entity_id(&b.id), b))
+        .collect();
+    let mut cli_bots: BTreeMap<&str, &canban_bots::Bot> = BTreeMap::new();
+    for b in &client_snap.bots {
+        if !entity_belongs_to_host(client_snap, &b.id, host_id) {
+            continue;
+        }
+        let raw_id = canban_types::unqualified_entity_id(&b.id);
+        ensure!(
+            cli_bots.insert(raw_id, b).is_none(),
+            "[{ctx}] DUPLICATE BOT IN CLIENT SNAPSHOT: '{raw_id}'"
+        );
+    }
+    let srv_bot_ids: BTreeSet<&str> = srv_bots.keys().copied().collect();
+    let cli_bot_ids: BTreeSet<&str> = cli_bots.keys().copied().collect();
+    ensure!(
+        srv_bot_ids == cli_bot_ids,
+        "[{ctx}] QUIESCENT PARITY VIOLATION: bot ID set mismatch (missing={:?}, ghost={:?})",
+        srv_bot_ids.difference(&cli_bot_ids).collect::<Vec<_>>(),
+        cli_bot_ids.difference(&srv_bot_ids).collect::<Vec<_>>(),
+    );
+    for (raw_id, s_bot) in &srv_bots {
+        let m_bot = cli_bots[raw_id];
+        ensure!(
+            m_bot.name == s_bot.name
+                && m_bot.enabled == s_bot.enabled
+                && m_bot.acp_agent == s_bot.acp_agent
+                && m_bot.model == s_bot.model
+                && m_bot.mode == s_bot.mode
+                && m_bot.reasoning_effort == s_bot.reasoning_effort
+                && m_bot.orchestrator == s_bot.orchestrator
+                && m_bot.role_instruction == s_bot.role_instruction
+                && m_bot.enabled_toolsets == s_bot.enabled_toolsets
+                && m_bot.permission_policy == s_bot.permission_policy,
+            "[{ctx}] QUIESCENT PARITY VIOLATION: bot '{raw_id}' content diverged:\n  server=(name={:?}, enabled={}, agent={}, model={:?}, mode={:?}, effort={:?}, orch={:?}, toolsets={:?}, policy={:?}, role_len={})\n  client=(name={:?}, enabled={}, agent={}, model={:?}, mode={:?}, effort={:?}, orch={:?}, toolsets={:?}, policy={:?}, role_len={})",
+            s_bot.name,
+            s_bot.enabled,
+            s_bot.acp_agent,
+            s_bot.model,
+            s_bot.mode,
+            s_bot.reasoning_effort,
+            s_bot.orchestrator,
+            s_bot.enabled_toolsets,
+            s_bot.permission_policy,
+            s_bot.role_instruction.len(),
+            m_bot.name,
+            m_bot.enabled,
+            m_bot.acp_agent,
+            m_bot.model,
+            m_bot.mode,
+            m_bot.reasoning_effort,
+            m_bot.orchestrator,
+            m_bot.enabled_toolsets,
+            m_bot.permission_policy,
+            m_bot.role_instruction.len(),
+        );
+    }
+
+    // 2. ChatThreads: bidirectional set equality + substantive state.
+    let srv_threads: BTreeMap<&str, &canban_bots::ChatThreadSummary> = server_snap
+        .chat_threads
+        .iter()
+        .map(|t| (canban_types::unqualified_entity_id(&t.id), t))
+        .collect();
+    let mut cli_threads: BTreeMap<&str, &canban_bots::ChatThreadSummary> = BTreeMap::new();
+    for t in &client_snap.chat_threads {
+        if !entity_belongs_to_host(client_snap, &t.id, host_id) {
+            continue;
+        }
+        let raw_id = canban_types::unqualified_entity_id(&t.id);
+        ensure!(
+            cli_threads.insert(raw_id, t).is_none(),
+            "[{ctx}] DUPLICATE CHAT THREAD IN CLIENT SNAPSHOT: '{raw_id}'"
+        );
+    }
+    let srv_thread_ids: BTreeSet<&str> = srv_threads.keys().copied().collect();
+    let cli_thread_ids: BTreeSet<&str> = cli_threads.keys().copied().collect();
+    ensure!(
+        srv_thread_ids == cli_thread_ids,
+        "[{ctx}] QUIESCENT PARITY VIOLATION: chat_threads ID set mismatch (missing={:?}, ghost={:?})",
+        srv_thread_ids
+            .difference(&cli_thread_ids)
+            .collect::<Vec<_>>(),
+        cli_thread_ids
+            .difference(&srv_thread_ids)
+            .collect::<Vec<_>>(),
+    );
+    for (raw_id, s_th) in &srv_threads {
+        let m_th = cli_threads[raw_id];
+        let s_bot_id = s_th
+            .bot_id
+            .as_deref()
+            .map(canban_types::unqualified_entity_id);
+        let m_bot_id = m_th
+            .bot_id
+            .as_deref()
+            .map(canban_types::unqualified_entity_id);
+        ensure!(
+            m_th.title == s_th.title
+                && m_th.archived == s_th.archived
+                && m_th.last_sequence == s_th.last_sequence
+                && m_th.unread_count == s_th.unread_count
+                && m_th.has_unread_error == s_th.has_unread_error
+                && m_th.last_error == s_th.last_error
+                && m_th.active_acp_state == s_th.active_acp_state
+                && m_th.pinned == s_th.pinned
+                && m_bot_id == s_bot_id
+                && m_th.acp_agent == s_th.acp_agent
+                && m_th.acp_model == s_th.acp_model
+                && m_th.orchestrator == s_th.orchestrator,
+            "[{ctx}] QUIESCENT PARITY VIOLATION: chat thread '{raw_id}' diverged:\n  server=(title={:?}, archived={}, last_seq={}, unread={}, unread_err={}, last_err={:?}, acp_state={:?}, pinned={}, bot={:?}, agent={:?}, model={:?}, orch={:?})\n  client=(title={:?}, archived={}, last_seq={}, unread={}, unread_err={}, last_err={:?}, acp_state={:?}, pinned={}, bot={:?}, agent={:?}, model={:?}, orch={:?})",
+            s_th.title,
+            s_th.archived,
+            s_th.last_sequence,
+            s_th.unread_count,
+            s_th.has_unread_error,
+            s_th.last_error,
+            s_th.active_acp_state,
+            s_th.pinned,
+            s_bot_id,
+            s_th.acp_agent,
+            s_th.acp_model,
+            s_th.orchestrator,
+            m_th.title,
+            m_th.archived,
+            m_th.last_sequence,
+            m_th.unread_count,
+            m_th.has_unread_error,
+            m_th.last_error,
+            m_th.active_acp_state,
+            m_th.pinned,
+            m_bot_id,
+            m_th.acp_agent,
+            m_th.acp_model,
+            m_th.orchestrator,
+        );
+    }
+
+    // 3. PendingActions: bidirectional set equality + substantive fields.
+    let srv_actions: BTreeMap<&str, &PendingAction> = server_snap
+        .pending_actions
+        .iter()
+        .map(|a| (canban_types::unqualified_entity_id(&a.id), a))
+        .collect();
+    let mut cli_actions: BTreeMap<&str, &PendingAction> = BTreeMap::new();
+    for a in &client_snap.pending_actions {
+        if !entity_belongs_to_host(client_snap, &a.id, host_id) {
+            continue;
+        }
+        let raw_id = canban_types::unqualified_entity_id(&a.id);
+        ensure!(
+            cli_actions.insert(raw_id, a).is_none(),
+            "[{ctx}] DUPLICATE PENDING ACTION IN CLIENT SNAPSHOT: '{raw_id}'"
+        );
+    }
+    let srv_act_ids: BTreeSet<&str> = srv_actions.keys().copied().collect();
+    let cli_act_ids: BTreeSet<&str> = cli_actions.keys().copied().collect();
+    ensure!(
+        srv_act_ids == cli_act_ids,
+        "[{ctx}] QUIESCENT PARITY VIOLATION: pending_actions ID set mismatch (missing={:?}, ghost={:?})",
+        srv_act_ids.difference(&cli_act_ids).collect::<Vec<_>>(),
+        cli_act_ids.difference(&srv_act_ids).collect::<Vec<_>>(),
+    );
+    for (raw_id, s_act) in &srv_actions {
+        let m_act = cli_actions[raw_id];
+        let s_payload = strip_any_host_prefix_in_json(&s_act.payload);
+        let m_payload = strip_any_host_prefix_in_json(&m_act.payload);
+        let s_res = s_act.resolution.as_ref().map(strip_any_host_prefix_in_json);
+        let m_res = m_act.resolution.as_ref().map(strip_any_host_prefix_in_json);
+        ensure!(
+            m_act.kind == s_act.kind
+                && m_act.status == s_act.status
+                && m_act.title == s_act.title
+                && m_payload == s_payload
+                && m_res == s_res
+                && !m_act.host_offline,
+            "[{ctx}] QUIESCENT PARITY VIOLATION: pending action '{raw_id}' diverged:\n  server=(kind={:?}, status={:?}, title={:?}, payload={s_payload}, resolution={s_res:?})\n  client=(kind={:?}, status={:?}, title={:?}, payload={m_payload}, resolution={m_res:?}, host_offline={})",
+            s_act.kind,
+            s_act.status,
+            s_act.title,
+            m_act.kind,
+            m_act.status,
+            m_act.title,
+            m_act.host_offline,
+        );
+    }
+
+    // 4. ChannelBindings: bidirectional set equality + substantive fields.
+    let srv_binds: BTreeMap<&str, &canban_bots::ChannelBinding> = server_snap
+        .channel_bindings
+        .iter()
+        .map(|b| (canban_types::unqualified_entity_id(&b.id), b))
+        .collect();
+    let mut cli_binds: BTreeMap<&str, &canban_bots::ChannelBinding> = BTreeMap::new();
+    for b in &client_snap.channel_bindings {
+        if !entity_belongs_to_host(client_snap, &b.id, host_id) {
+            continue;
+        }
+        let raw_id = canban_types::unqualified_entity_id(&b.id);
+        ensure!(
+            cli_binds.insert(raw_id, b).is_none(),
+            "[{ctx}] DUPLICATE CHANNEL BINDING IN CLIENT SNAPSHOT: '{raw_id}'"
+        );
+    }
+    let srv_bind_ids: BTreeSet<&str> = srv_binds.keys().copied().collect();
+    let cli_bind_ids: BTreeSet<&str> = cli_binds.keys().copied().collect();
+    ensure!(
+        srv_bind_ids == cli_bind_ids,
+        "[{ctx}] QUIESCENT PARITY VIOLATION: channel_bindings ID set mismatch (missing={:?}, ghost={:?})",
+        srv_bind_ids.difference(&cli_bind_ids).collect::<Vec<_>>(),
+        cli_bind_ids.difference(&srv_bind_ids).collect::<Vec<_>>(),
+    );
+    for (raw_id, s_bind) in &srv_binds {
+        let m_bind = cli_binds[raw_id];
+        ensure!(
+            canban_types::unqualified_entity_id(&m_bind.bot_id)
+                == canban_types::unqualified_entity_id(&s_bind.bot_id)
+                && canban_types::unqualified_entity_id(&m_bind.account_id)
+                    == canban_types::unqualified_entity_id(&s_bind.account_id)
+                && m_bind.chat_id == s_bind.chat_id
+                && m_bind.topic_id == s_bind.topic_id
+                && m_bind.enabled == s_bind.enabled
+                && m_bind.kind == s_bind.kind,
+            "[{ctx}] QUIESCENT PARITY VIOLATION: channel binding '{raw_id}' diverged (server={s_bind:?}, client={m_bind:?})",
+        );
+    }
+
+    // 5. BotSchedules: bidirectional set equality + substantive config.
+    let srv_scheds: BTreeMap<&str, &canban_bots::BotSchedule> = server_snap
+        .bot_schedules
+        .iter()
+        .map(|s| (canban_types::unqualified_entity_id(&s.id), s))
+        .collect();
+    let mut cli_scheds: BTreeMap<&str, &canban_bots::BotSchedule> = BTreeMap::new();
+    for s in &client_snap.bot_schedules {
+        if !entity_belongs_to_host(client_snap, &s.id, host_id) {
+            continue;
+        }
+        let raw_id = canban_types::unqualified_entity_id(&s.id);
+        ensure!(
+            cli_scheds.insert(raw_id, s).is_none(),
+            "[{ctx}] DUPLICATE BOT SCHEDULE IN CLIENT SNAPSHOT: '{raw_id}'"
+        );
+    }
+    let srv_sched_ids: BTreeSet<&str> = srv_scheds.keys().copied().collect();
+    let cli_sched_ids: BTreeSet<&str> = cli_scheds.keys().copied().collect();
+    ensure!(
+        srv_sched_ids == cli_sched_ids,
+        "[{ctx}] QUIESCENT PARITY VIOLATION: bot_schedules ID set mismatch (missing={:?}, ghost={:?})",
+        srv_sched_ids.difference(&cli_sched_ids).collect::<Vec<_>>(),
+        cli_sched_ids.difference(&srv_sched_ids).collect::<Vec<_>>(),
+    );
+    for (raw_id, s_sched) in &srv_scheds {
+        let m_sched = cli_scheds[raw_id];
+        ensure!(
+            canban_types::unqualified_entity_id(&m_sched.bot_id)
+                == canban_types::unqualified_entity_id(&s_sched.bot_id)
+                && m_sched.name == s_sched.name
+                && m_sched.cron == s_sched.cron
+                && m_sched.timezone == s_sched.timezone
+                && m_sched.prompt == s_sched.prompt
+                && m_sched.enabled == s_sched.enabled
+                && m_sched.last_status == s_sched.last_status,
+            "[{ctx}] QUIESCENT PARITY VIOLATION: bot schedule '{raw_id}' diverged (server={s_sched:?}, client={m_sched:?})",
+        );
+    }
+
+    // 6. AcpSessionRecords: bidirectional set equality + key status fields.
+    let srv_sessions: BTreeMap<&str, &canban_bots::AcpSessionRecord> = server_snap
+        .acp_sessions
+        .iter()
+        .map(|s| (canban_types::unqualified_entity_id(&s.id), s))
+        .collect();
+    let mut cli_sessions: BTreeMap<&str, &canban_bots::AcpSessionRecord> = BTreeMap::new();
+    for s in &client_snap.acp_sessions {
+        if !entity_belongs_to_host(client_snap, &s.id, host_id) {
+            continue;
+        }
+        let raw_id = canban_types::unqualified_entity_id(&s.id);
+        ensure!(
+            cli_sessions.insert(raw_id, s).is_none(),
+            "[{ctx}] DUPLICATE ACP SESSION IN CLIENT SNAPSHOT: '{raw_id}'"
+        );
+    }
+    let srv_sess_ids: BTreeSet<&str> = srv_sessions.keys().copied().collect();
+    let cli_sess_ids: BTreeSet<&str> = cli_sessions.keys().copied().collect();
+    ensure!(
+        srv_sess_ids == cli_sess_ids,
+        "[{ctx}] QUIESCENT PARITY VIOLATION: acp_sessions ID set mismatch (missing={:?}, ghost={:?})",
+        srv_sess_ids.difference(&cli_sess_ids).collect::<Vec<_>>(),
+        cli_sess_ids.difference(&srv_sess_ids).collect::<Vec<_>>(),
+    );
+    for (raw_id, s_sess) in &srv_sessions {
+        let m_sess = cli_sessions[raw_id];
+        ensure!(
+            canban_types::unqualified_entity_id(&m_sess.thread_id)
+                == canban_types::unqualified_entity_id(&s_sess.thread_id)
+                && m_sess.profile_id == s_sess.profile_id
+                && m_sess.backend_kind == s_sess.backend_kind
+                && m_sess.state == s_sess.state
+                && m_sess.generation == s_sess.generation
+                && m_sess.last_error == s_sess.last_error
+                && normalize_thread_owner(&m_sess.owner) == normalize_thread_owner(&s_sess.owner),
+            "[{ctx}] QUIESCENT PARITY VIOLATION: acp_session '{raw_id}' diverged (server={s_sess:?}, client={m_sess:?})",
+        );
+    }
+
+    // 7. ChannelAccountSummary: bidirectional set equality + key config/status fields.
+    let srv_accounts: BTreeMap<&str, &canban_bots::ChannelAccountSummary> = server_snap
+        .channel_accounts
+        .iter()
+        .map(|a| (canban_types::unqualified_entity_id(&a.id), a))
+        .collect();
+    let mut cli_accounts: BTreeMap<&str, &canban_bots::ChannelAccountSummary> = BTreeMap::new();
+    for a in &client_snap.channel_accounts {
+        if !entity_belongs_to_host(client_snap, &a.id, host_id) {
+            continue;
+        }
+        let raw_id = canban_types::unqualified_entity_id(&a.id);
+        ensure!(
+            cli_accounts.insert(raw_id, a).is_none(),
+            "[{ctx}] DUPLICATE CHANNEL ACCOUNT IN CLIENT SNAPSHOT: '{raw_id}'"
+        );
+    }
+    let srv_acc_ids: BTreeSet<&str> = srv_accounts.keys().copied().collect();
+    let cli_acc_ids: BTreeSet<&str> = cli_accounts.keys().copied().collect();
+    ensure!(
+        srv_acc_ids == cli_acc_ids,
+        "[{ctx}] QUIESCENT PARITY VIOLATION: channel_accounts ID set mismatch (missing={:?}, ghost={:?})",
+        srv_acc_ids.difference(&cli_acc_ids).collect::<Vec<_>>(),
+        cli_acc_ids.difference(&srv_acc_ids).collect::<Vec<_>>(),
+    );
+    for (raw_id, s_acc) in &srv_accounts {
+        let m_acc = cli_accounts[raw_id];
+        ensure!(
+            m_acc.platform == s_acc.platform
+                && m_acc.name == s_acc.name
+                && canban_types::unqualified_entity_id(&m_acc.default_bot_id)
+                    == canban_types::unqualified_entity_id(&s_acc.default_bot_id)
+                && m_acc.enabled == s_acc.enabled
+                && m_acc.status == s_acc.status
+                && m_acc.last_error == s_acc.last_error
+                && m_acc.policy == s_acc.policy
+                && m_acc.bot_username == s_acc.bot_username
+                && m_acc.bot_user_id == s_acc.bot_user_id,
+            "[{ctx}] QUIESCENT PARITY VIOLATION: channel_account '{raw_id}' diverged (server={s_acc:?}, client={m_acc:?})",
+        );
+    }
+
+    // 8. PairingRequest: bidirectional set equality + key status fields.
+    let srv_pairings: BTreeMap<&str, &canban_bots::PairingRequest> = server_snap
+        .channel_pairings
+        .iter()
+        .map(|p| (canban_types::unqualified_entity_id(&p.id), p))
+        .collect();
+    let mut cli_pairings: BTreeMap<&str, &canban_bots::PairingRequest> = BTreeMap::new();
+    for p in &client_snap.channel_pairings {
+        if !entity_belongs_to_host(client_snap, &p.id, host_id) {
+            continue;
+        }
+        let raw_id = canban_types::unqualified_entity_id(&p.id);
+        ensure!(
+            cli_pairings.insert(raw_id, p).is_none(),
+            "[{ctx}] DUPLICATE CHANNEL PAIRING IN CLIENT SNAPSHOT: '{raw_id}'"
+        );
+    }
+    let srv_pair_ids: BTreeSet<&str> = srv_pairings.keys().copied().collect();
+    let cli_pair_ids: BTreeSet<&str> = cli_pairings.keys().copied().collect();
+    ensure!(
+        srv_pair_ids == cli_pair_ids,
+        "[{ctx}] QUIESCENT PARITY VIOLATION: channel_pairings ID set mismatch (missing={:?}, ghost={:?})",
+        srv_pair_ids.difference(&cli_pair_ids).collect::<Vec<_>>(),
+        cli_pair_ids.difference(&srv_pair_ids).collect::<Vec<_>>(),
+    );
+    for (raw_id, s_pair) in &srv_pairings {
+        let m_pair = cli_pairings[raw_id];
+        ensure!(
+            canban_types::unqualified_entity_id(&m_pair.account_id)
+                == canban_types::unqualified_entity_id(&s_pair.account_id)
+                && m_pair.platform == s_pair.platform
+                && m_pair.peer_user_id == s_pair.peer_user_id
+                && m_pair.peer_chat_id == s_pair.peer_chat_id
+                && m_pair.code == s_pair.code
+                && m_pair.status == s_pair.status,
+            "[{ctx}] QUIESCENT PARITY VIOLATION: channel_pairing '{raw_id}' diverged (server={s_pair:?}, client={m_pair:?})",
+        );
+    }
+
+    Ok(())
+}
+
+/// Quiescent client-server data integrity oracle for Bots, ChatThreads, BotSchedules,
+/// AcpSessions, ChannelAccounts, ChannelBindings, PairingRequests, PendingActions, and
+/// `ReadCache` `ChatMessage` content completeness: asserts 100% bidirectional parity between
+/// every connected server's authoritative snapshot/DB and every client's `merged_snapshot` /
+/// `ReadCache` after quiescence.
 pub fn check_bots_client_server_parity(world: &SimWorld) -> Result<()> {
     let cache = StepSnapshotCache::capture(world)?;
     check_bots_client_server_parity_cached(world, &cache)
@@ -632,6 +1457,7 @@ pub(crate) fn check_bots_client_server_parity_cached(
     world: &SimWorld,
     cache: &StepSnapshotCache,
 ) -> Result<()> {
+    let mut read_cache_checked = false;
     for client_name in world.client_names() {
         let Some(client) = world.client_named(&client_name) else {
             continue;
@@ -643,7 +1469,7 @@ pub(crate) fn check_bots_client_server_parity_cached(
         let summaries = world.client_host_summaries_on(&client_name);
 
         for (host_name, handle) in &world.servers {
-            let Some(_server) = handle.server() else {
+            let Some(server) = handle.server() else {
                 continue;
             };
             let client_host_id = if host_name == "local-server" {
@@ -666,110 +1492,224 @@ pub(crate) fn check_bots_client_server_parity_cached(
             let Some(server_snap) = cache.server(host_name) else {
                 continue;
             };
-            let qualifies_for_host = |id: &str| -> bool {
-                match canban_types::split_qualified_host_id(id) {
-                    Some((h, _)) => h == client_host_id,
-                    None => {
-                        merged
-                            .entity_hosts
-                            .get(id)
-                            .map(String::as_str)
-                            .unwrap_or("local")
-                            == client_host_id
+
+            assert_bots_snapshot_parity(server_snap, merged, client_host_id, &client_name)?;
+
+            // Verify client `ReadCache` ChatMessage content completeness against Server DB
+            // (zero network I/O) for every thread cached on remote hosts.
+            if client_host_id != "local" {
+                let cli_threads_by_raw: BTreeMap<&str, &str> = merged
+                    .chat_threads
+                    .iter()
+                    .filter(|t| entity_belongs_to_host(merged, &t.id, client_host_id))
+                    .map(|t| (canban_types::unqualified_entity_id(&t.id), t.id.as_str()))
+                    .collect();
+
+                for s_thread in &server_snap.chat_threads {
+                    let Some(&cli_tid) = cli_threads_by_raw.get(s_thread.id.as_str()) else {
+                        continue;
+                    };
+                    let Some(cached_val) = client.read_cached_response(
+                        "chat.messages.list",
+                        &json!({ "thread_id": cli_tid }),
+                        None,
+                    ) else {
+                        continue;
+                    };
+                    read_cache_checked = true;
+                    let cached_msgs: Vec<ChatMessage> = serde_json::from_value(
+                        cached_val
+                            .get("messages")
+                            .cloned()
+                            .unwrap_or_else(|| json!([])),
+                    )
+                    .with_context(|| {
+                        format!(
+                            "[{client_name}][{host_name}] failed to parse ReadCache chat.messages.list for thread '{}'",
+                            s_thread.id
+                        )
+                    })?;
+                    let srv_page = server.call(
+                        "chat.messages.list",
+                        json!({ "thread_id": s_thread.id, "limit": 1000 }),
+                    )?;
+                    let server_msgs: Vec<ChatMessage> = serde_json::from_value(
+                        srv_page
+                            .get("messages")
+                            .cloned()
+                            .unwrap_or_else(|| json!([])),
+                    )?;
+                    let ctx = format!(
+                        "{client_name}][{host_name}][read_cache][thread:{}",
+                        s_thread.id
+                    );
+
+                    // Always verify zero duplicate IDs/sequences and monotonic order in ReadCache.
+                    let mut seen_ids = BTreeSet::new();
+                    let mut seen_seqs = BTreeSet::new();
+                    for (idx, cm) in cached_msgs.iter().enumerate() {
+                        let raw_id = canban_types::unqualified_entity_id(&cm.id);
+                        ensure!(
+                            seen_ids.insert(raw_id),
+                            "[{ctx}] READ_CACHE DUPLICATE CHAT MESSAGE ID: '{}'",
+                            cm.id
+                        );
+                        ensure!(
+                            seen_seqs.insert(cm.sequence),
+                            "[{ctx}] READ_CACHE DUPLICATE CHAT MESSAGE SEQUENCE: {}",
+                            cm.sequence
+                        );
+                        if idx > 0 {
+                            ensure!(
+                                cm.sequence > cached_msgs[idx - 1].sequence,
+                                "[{ctx}] READ_CACHE CHAT MESSAGE OUT OF ORDER: {} -> {}",
+                                cached_msgs[idx - 1].sequence,
+                                cm.sequence
+                            );
+                        }
+                    }
+
+                    let srv_by_seq: BTreeMap<u64, &ChatMessage> =
+                        server_msgs.iter().map(|m| (m.sequence, m)).collect();
+                    let srv_last_seq = server_msgs.last().map(|m| m.sequence).unwrap_or(0);
+                    let cli_last_seq = cached_msgs.last().map(|m| m.sequence).unwrap_or(0);
+                    let has_streaming = cached_msgs
+                        .iter()
+                        .any(|m| m.status == ChatMessageStatus::Streaming);
+
+                    if cli_last_seq == srv_last_seq && !has_streaming {
+                        let first_cached_seq = cached_msgs.first().map(|m| m.sequence).unwrap_or(0);
+                        let srv_tail: Vec<ChatMessage> = server_msgs
+                            .iter()
+                            .filter(|m| m.sequence >= first_cached_seq)
+                            .cloned()
+                            .collect();
+                        assert_chat_messages_content_complete(&srv_tail, &cached_msgs, &ctx)?;
+                    } else {
+                        for cm in &cached_msgs {
+                            let Some(sm) = srv_by_seq.get(&cm.sequence) else {
+                                bail!(
+                                    "[{ctx}] READ_CACHE GHOST CHAT MESSAGE: id='{}' seq={} does not exist on server",
+                                    cm.id,
+                                    cm.sequence
+                                );
+                            };
+                            if cm.status != ChatMessageStatus::Streaming {
+                                assert_single_chat_message_parity(sm, cm, &ctx)?;
+                            } else {
+                                ensure!(
+                                    canban_types::unqualified_entity_id(&cm.id)
+                                        == canban_types::unqualified_entity_id(&sm.id),
+                                    "[{ctx}] READ_CACHE STREAMING MESSAGE ID MISMATCH at seq {}: server='{}' client='{}'",
+                                    cm.sequence,
+                                    sm.id,
+                                    cm.id
+                                );
+                            }
+                        }
                     }
                 }
-            };
-
-            // 1. Bots parity: every server bot exists in client merged_snapshot with matching `enabled`.
-            for s_bot in &server_snap.bots {
-                let matched = merged.bots.iter().find(|m| {
-                    qualifies_for_host(&m.id)
-                        && canban_types::unqualified_entity_id(&m.id) == s_bot.id
-                });
-                let m_bot = matched.ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "[{client_name}] QUIESCENT PARITY VIOLATION: bot '{}' on host '{host_name}' missing from client merged_snapshot",
-                        s_bot.id
-                    )
-                })?;
-                ensure!(
-                    m_bot.enabled == s_bot.enabled && m_bot.name == s_bot.name,
-                    "[{client_name}] QUIESCENT PARITY VIOLATION: bot '{}' on host '{host_name}' diverged (server enabled={} name={:?}, client enabled={} name={:?})",
-                    s_bot.id,
-                    s_bot.enabled,
-                    s_bot.name,
-                    m_bot.enabled,
-                    m_bot.name
-                );
-            }
-
-            // 2. ChatThreads parity: every server thread exists in client merged_snapshot with matching `title` and `archived`.
-            for s_thread in &server_snap.chat_threads {
-                let matched = merged.chat_threads.iter().find(|m| {
-                    qualifies_for_host(&m.id)
-                        && canban_types::unqualified_entity_id(&m.id) == s_thread.id
-                });
-                let m_thread = matched.ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "[{client_name}] QUIESCENT PARITY VIOLATION: chat thread '{}' on host '{host_name}' missing from client merged_snapshot",
-                        s_thread.id
-                    )
-                })?;
-                ensure!(
-                    m_thread.title == s_thread.title && m_thread.archived == s_thread.archived,
-                    "[{client_name}] QUIESCENT PARITY VIOLATION: chat thread '{}' on host '{host_name}' diverged (server title={:?} archived={}, client title={:?} archived={})",
-                    s_thread.id,
-                    s_thread.title,
-                    s_thread.archived,
-                    m_thread.title,
-                    m_thread.archived
-                );
-            }
-
-            // 3. ChannelBindings parity: every server binding exists in client merged_snapshot with matching `enabled` and `bot_id`.
-            for s_bind in &server_snap.channel_bindings {
-                let matched = merged.channel_bindings.iter().find(|m| {
-                    qualifies_for_host(&m.id)
-                        && canban_types::unqualified_entity_id(&m.id) == s_bind.id
-                });
-                let m_bind = matched.ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "[{client_name}] QUIESCENT PARITY VIOLATION: channel binding '{}' on host '{host_name}' missing from client merged_snapshot",
-                        s_bind.id
-                    )
-                })?;
-                ensure!(
-                    m_bind.enabled == s_bind.enabled
-                        && canban_types::unqualified_entity_id(&m_bind.bot_id) == s_bind.bot_id,
-                    "[{client_name}] QUIESCENT PARITY VIOLATION: channel binding '{}' on host '{host_name}' diverged",
-                    s_bind.id
-                );
-            }
-
-            // 4. PendingActions parity: every server action exists in client merged_snapshot with matching `status`.
-            for s_act in &server_snap.pending_actions {
-                let matched = merged.pending_actions.iter().find(|m| {
-                    qualifies_for_host(&m.id)
-                        && canban_types::unqualified_entity_id(&m.id) == s_act.id
-                });
-                let m_act = matched.ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "[{client_name}] QUIESCENT PARITY VIOLATION: pending action '{}' on host '{host_name}' missing from client merged_snapshot",
-                        s_act.id
-                    )
-                })?;
-                ensure!(
-                    m_act.status == s_act.status,
-                    "[{client_name}] QUIESCENT PARITY VIOLATION: pending action '{}' on host '{host_name}' status diverged (server={:?}, client={:?})",
-                    s_act.id,
-                    s_act.status,
-                    m_act.status
-                );
             }
         }
     }
 
+    if read_cache_checked {
+        world.hit("oracle.chat_messages_read_cache_parity_checked");
+    }
     world.hit("oracle.bots_client_server_parity_checked");
+    Ok(())
+}
+
+/// Active quiescent verification fetching `chat.messages.list` over the real remote client
+/// transport for every thread on every connected host and asserting 100% full `ChatMessage`
+/// content completeness against authoritative Server DB.
+pub fn check_chat_messages_remote_parity(world: &mut SimWorld) -> Result<()> {
+    let client_names = world.client_names();
+    let host_names: Vec<String> = world.servers.keys().cloned().collect();
+    let mut checked_any = false;
+
+    for client_name in client_names {
+        let Some(client) = world.client_named(&client_name) else {
+            continue;
+        };
+        let has_local = client.capabilities().local_host;
+        let merged = world.client_merged_snapshot_on(&client_name)?;
+        let summaries = world.client_host_summaries_on(&client_name);
+
+        for host_name in &host_names {
+            let client_host_id = if host_name == "local-server" {
+                "local"
+            } else {
+                host_name.as_str()
+            };
+            if client_host_id == "local" && !has_local {
+                continue;
+            }
+            if let Some(summary) = summaries.iter().find(|s| s.id == client_host_id)
+                && !matches!(
+                    summary.connection,
+                    canban_types::HostConnectionState::Connected { .. }
+                )
+            {
+                continue;
+            }
+            let Some(server_snap) = world.server(host_name).and_then(|s| s.snapshot().ok()) else {
+                continue;
+            };
+            let cli_threads_by_raw: BTreeMap<String, String> = merged
+                .chat_threads
+                .iter()
+                .filter(|t| entity_belongs_to_host(&merged, &t.id, client_host_id))
+                .map(|t| {
+                    (
+                        canban_types::unqualified_entity_id(&t.id).to_owned(),
+                        t.id.clone(),
+                    )
+                })
+                .collect();
+
+            for s_thread in &server_snap.chat_threads {
+                let Some(cli_tid) = cli_threads_by_raw.get(&s_thread.id) else {
+                    bail!(
+                        "[{client_name}][{host_name}] CHAT REMOTE PARITY VIOLATION: thread '{}' missing from client merged_snapshot",
+                        s_thread.id
+                    );
+                };
+                let srv_page = world
+                    .server(host_name)
+                    .with_context(|| format!("server '{host_name}' unavailable"))?
+                    .call(
+                        "chat.messages.list",
+                        json!({ "thread_id": s_thread.id, "limit": 1000 }),
+                    )?;
+                let server_msgs: Vec<ChatMessage> = serde_json::from_value(
+                    srv_page
+                        .get("messages")
+                        .cloned()
+                        .unwrap_or_else(|| json!([])),
+                )?;
+                let cli_page = world.client_call_on(
+                    &client_name,
+                    "chat.messages.list",
+                    json!({ "thread_id": cli_tid, "limit": 1000 }),
+                    None,
+                )?;
+                let client_msgs: Vec<ChatMessage> = serde_json::from_value(
+                    cli_page
+                        .get("messages")
+                        .cloned()
+                        .unwrap_or_else(|| json!([])),
+                )?;
+                let ctx = format!("{client_name}][{host_name}][remote][thread:{}", s_thread.id);
+                assert_chat_messages_content_complete(&server_msgs, &client_msgs, &ctx)?;
+                checked_any = true;
+            }
+        }
+    }
+
+    if checked_any {
+        world.hit("oracle.chat_messages_remote_parity_checked");
+    }
     Ok(())
 }
 

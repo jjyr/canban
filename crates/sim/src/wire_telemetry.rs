@@ -9,7 +9,13 @@ use crate::channel_fake::SimChannelOutboundSummary;
 use canban_transport::TransportWireStats;
 use flate2::{Compression, write::GzEncoder};
 use serde_json::Value;
-use std::{cell::RefCell, collections::BTreeMap, fmt::Write as _, io::Write as _};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+    io::Write as _,
+    sync::{Arc, Mutex},
+};
 
 /// Logical wire channel for RPC payload attribution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -530,4 +536,1117 @@ pub fn merge_into_thread_wire_telemetry(tracker: &WirePayloadTracker) {
 /// Returns and clears the wire payload telemetry accumulated on the current worker thread.
 pub fn take_thread_wire_telemetry() -> WirePayloadTracker {
     THREAD_WIRE_TELEMETRY.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+}
+
+// ---------------------------------------------------------------------------
+// Universal Wire-Level Zero-Duplicate Transmission Oracle (`WireDedupAudit`)
+// ---------------------------------------------------------------------------
+
+/// Deterministic 64-bit FNV-1a hash helper (zero `RandomState` nondeterminism).
+pub fn deterministic_wire_hash(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Deterministic 64-bit hash of a JSON value with sorted object keys.
+pub fn deterministic_json_hash(val: &Value) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    fn mix_u64(state: &mut u64, v: u64) {
+        for b in v.to_le_bytes() {
+            *state ^= u64::from(b);
+            *state = state.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    fn mix_bytes(state: &mut u64, bytes: &[u8]) {
+        mix_u64(state, bytes.len() as u64);
+        for &b in bytes {
+            *state ^= u64::from(b);
+            *state = state.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    fn visit(state: &mut u64, v: &Value) {
+        match v {
+            Value::Null => mix_u64(state, 0),
+            Value::Bool(b) => {
+                mix_u64(state, 1);
+                mix_u64(state, u64::from(*b));
+            }
+            Value::Number(n) => {
+                mix_u64(state, 2);
+                mix_bytes(state, n.to_string().as_bytes());
+            }
+            Value::String(s) => {
+                mix_u64(state, 3);
+                mix_bytes(state, s.as_bytes());
+            }
+            Value::Array(arr) => {
+                mix_u64(state, 4);
+                mix_u64(state, arr.len() as u64);
+                for item in arr {
+                    visit(state, item);
+                }
+            }
+            Value::Object(map) => {
+                mix_u64(state, 5);
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                mix_u64(state, keys.len() as u64);
+                for k in keys {
+                    mix_bytes(state, k.as_bytes());
+                    visit(state, &map[k]);
+                }
+            }
+        }
+    }
+    visit(&mut h, val);
+    h
+}
+
+/// Computes a deterministic substantive-content hash for a serialized `ChatMessage` JSON object
+/// (ignoring noisy metadata timestamps so identical content re-broadcasts are caught while real
+/// content or status progressions produce distinct hashes).
+pub fn chat_message_content_hash(msg: &Value) -> u64 {
+    let substantive = serde_json::json!({
+        "id": msg.get("id"),
+        "thread_id": msg.get("thread_id"),
+        "sequence": msg.get("sequence"),
+        "sender_kind": msg.get("sender_kind"),
+        "sender_id": msg.get("sender_id"),
+        "status": msg.get("status"),
+        "parts": msg.get("parts"),
+    });
+    deterministic_json_hash(&substantive)
+}
+
+/// Kind of `ChatDelta` wire frame observed on push or WebSocket streams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ChatDeltaKind {
+    AppendText,
+    AppendThinking,
+    UpsertPart,
+    FullMessage,
+    Unknown,
+}
+
+impl ChatDeltaKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AppendText => "append_text",
+            Self::AppendThinking => "append_thinking",
+            Self::UpsertPart => "upsert_part",
+            Self::FullMessage => "full_message",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Single observed `ChatDelta` push/WS wire frame for duplicate-transmission auditing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatDeltaWireRecord {
+    pub channel: WireChannel,
+    pub connection_id: String,
+    pub frame_seq: Option<u64>,
+    pub thread_id: String,
+    pub message_id: String,
+    pub delta_kind: ChatDeltaKind,
+    pub part_index: Option<usize>,
+    /// Optional explicit chunk sequence (defaults to `frame_seq` when `None`).
+    pub chunk_seq: Option<u64>,
+    /// Text chunk or deterministic hash string representing incremental payload.
+    pub chunk_hash_or_text: Option<String>,
+    /// Optional message `updated_at` timestamp (for `FullMessage` frames).
+    pub updated_at: Option<u64>,
+    /// Deterministic substantive content hash for `FullMessage` frames.
+    pub full_message_hash: Option<u64>,
+}
+
+/// Observed paginated / list RPC wire response (`chat.messages.list`, `timeline.list`, `card.list`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListRpcWireRecord {
+    pub channel: WireChannel,
+    pub client_id: String,
+    pub host_id: String,
+    pub method: String,
+    /// Scope key such as `thread_id`, `card_id`, or `project_id`.
+    pub scope_id: String,
+    /// `after_sequence` requested by client (if any).
+    pub requested_after_sequence: Option<u64>,
+    /// `before_sequence` requested by client (if any).
+    pub requested_before_sequence: Option<u64>,
+    /// Pagination cursor requested by client (for cursor-based RPCs such as `card.list`).
+    pub requested_cursor: Option<String>,
+    /// Returned row `(id, optional sequence)` pairs in wire order.
+    pub rows: Vec<(String, Option<u64>)>,
+}
+
+/// Observed `app.state` wire transfer record for redundant full-state detection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppStateWireRecord {
+    pub channel: WireChannel,
+    pub client_id: String,
+    pub host_id: String,
+    pub view: String,
+    pub had_if_none_match: bool,
+    pub requested_if_none_match: Option<String>,
+    pub unchanged_flag: bool,
+    pub has_snapshot_payload: bool,
+    pub state_hash: Option<String>,
+    pub wire_bytes: usize,
+}
+
+/// Per-domain summary counters produced by [`WireDedupAudit`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WireDedupSummary {
+    pub chat_delta_frames: u64,
+    pub full_message_frames: u64,
+    pub state_changed_frames: u64,
+    pub list_rpc_responses: u64,
+    pub app_state_transfers: u64,
+    pub app_state_unchanged_hits: u64,
+    pub violations: usize,
+}
+
+type SequencedChunkKey = (
+    WireChannel,
+    String,
+    String,
+    String,
+    ChatDeltaKind,
+    Option<usize>,
+    u64,
+);
+type UnsequencedChunkKey = (
+    WireChannel,
+    String,
+    String,
+    String,
+    ChatDeltaKind,
+    Option<usize>,
+    String,
+);
+type UpsertPartKey = (WireChannel, String, String, String, Option<usize>);
+type FullMessageKey = (WireChannel, String, String, String);
+type FullMessageWatermark = (Option<u64>, Option<u64>);
+
+#[derive(Clone, Debug, Default)]
+struct WireDedupAuditState {
+    // Counters
+    chat_delta_frames: u64,
+    full_message_frames: u64,
+    state_changed_frames: u64,
+    list_rpc_responses: u64,
+    app_state_transfers: u64,
+    app_state_unchanged_hits: u64,
+
+    // Push / WS ChatDelta state
+    last_frame_seq: BTreeMap<(WireChannel, String), u64>,
+    seen_incremental_chunks: BTreeSet<SequencedChunkKey>,
+    seen_unsequenced_chunks: BTreeSet<UnsequencedChunkKey>,
+    last_upsert_part_payload: BTreeMap<UpsertPartKey, String>,
+    last_full_message_state: BTreeMap<FullMessageKey, FullMessageWatermark>,
+    suppressed_state_changed: BTreeSet<(WireChannel, String)>,
+
+    // List / Paginated RPC state
+    /// Highest synced sequence observed per `(client_id, host_id, method, scope_id)`.
+    list_last_synced_seq: BTreeMap<(String, String, String, String), u64>,
+    /// Seen row IDs across an active cursor pagination walk (`card.list`) per
+    /// `(client_id, host_id, method, scope_id)`.
+    cursor_walk_seen_ids: BTreeMap<(String, String, String, String), BTreeSet<String>>,
+
+    // app.state redundant full-transfer state
+    app_state_records: Vec<(u64, AppStateWireRecord)>,
+    client_reset_epochs: BTreeMap<(String, String), u64>,
+    last_app_state_hash: BTreeMap<(String, String, String), String>,
+    idle_state_windows: BTreeSet<(String, String)>,
+
+    // Recorded violations (deterministic order)
+    violations: Vec<String>,
+    app_state_violations: Vec<String>,
+}
+
+impl WireDedupAuditState {
+    fn push_violation(&mut self, msg: String) {
+        self.violations.push(msg);
+    }
+
+    fn push_app_state_violation(&mut self, msg: String) {
+        self.app_state_violations.push(msg.clone());
+        self.violations.push(msg);
+    }
+}
+
+/// Thread-safe universal Wire-Level Zero-Duplicate Transmission Oracle.
+///
+/// Attachable directly to `MultiHostClient` push/RPC streams, `WebUiSimSession`,
+/// `SimWebWsClient`, and HTTP `/api/rpc` handlers to assert:
+/// - Strictly monotonic unique `frame_seq` and zero duplicate incremental/full `ChatDelta` frames.
+/// - Zero spurious `StateChanged` bursts during active streaming suppression windows.
+/// - Zero duplicate or already-synced rows in `chat.messages.list`, `timeline.list`, `card.list`.
+/// - Zero redundant full `app.state` transfers when `if_none_match` matches or during idle windows.
+#[derive(Clone, Debug, Default)]
+pub struct WireDedupAudit {
+    inner: Arc<Mutex<WireDedupAuditState>>,
+}
+
+impl WireDedupAudit {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Enables or disables the `StateChanged` streaming suppression window for `(channel, connection_id)`.
+    /// Pass `connection_id = "*"` to suppress across all connections on `channel`.
+    pub fn set_suppress_state_changed_window(
+        &self,
+        channel: WireChannel,
+        connection_id: &str,
+        active: bool,
+    ) {
+        let mut st = self.inner.lock().unwrap();
+        let key = (channel, connection_id.to_owned());
+        if active {
+            st.suppressed_state_changed.insert(key);
+        } else {
+            st.suppressed_state_changed.remove(&key);
+        }
+    }
+
+    /// Records a `StateChanged` push/WS frame and flags a violation if a streaming suppression
+    /// window is currently active on that connection (or wildcard `"*"` on the channel).
+    pub fn record_state_changed(
+        &self,
+        channel: WireChannel,
+        connection_id: &str,
+        topic: &str,
+        card_id: Option<&str>,
+    ) {
+        let mut st = self.inner.lock().unwrap();
+        st.state_changed_frames += 1;
+        let conn_suppressed = st
+            .suppressed_state_changed
+            .contains(&(channel, connection_id.to_owned()))
+            || st
+                .suppressed_state_changed
+                .contains(&(channel, "*".to_owned()));
+        if conn_suppressed {
+            st.push_violation(format!(
+                "[{}][{}] SPURIOUS STATE_CHANGED BURST DURING STREAMING WINDOW: topic='{}' card_id={:?}",
+                channel.as_str(),
+                connection_id,
+                topic,
+                card_id
+            ));
+        }
+    }
+
+    /// Records a typed `ChatDelta` wire frame and enforces frame monotonicity + dedup invariants.
+    pub fn record_chat_delta(&self, rec: ChatDeltaWireRecord) {
+        let mut st = self.inner.lock().unwrap();
+        st.chat_delta_frames += 1;
+
+        // 1. Strictly monotonic unique `frame_seq` per `(channel, connection_id)` when present.
+        if let Some(seq) = rec.frame_seq {
+            let conn_key = (rec.channel, rec.connection_id.clone());
+            if let Some(&prev) = st.last_frame_seq.get(&conn_key) {
+                if seq <= prev {
+                    st.push_violation(format!(
+                        "[{}][{}] CHAT_DELTA NON-MONOTONIC/DUPLICATE FRAME_SEQ: seq={} <= prev={} (thread='{}' msg='{}' kind={})",
+                        rec.channel.as_str(),
+                        rec.connection_id,
+                        seq,
+                        prev,
+                        rec.thread_id,
+                        rec.message_id,
+                        rec.delta_kind.as_str(),
+                    ));
+                }
+                if seq > prev {
+                    st.last_frame_seq.insert(conn_key, seq);
+                }
+            } else {
+                st.last_frame_seq.insert(conn_key, seq);
+            }
+        }
+
+        // 2. Per-kind duplicate detection.
+        match rec.delta_kind {
+            ChatDeltaKind::AppendText
+            | ChatDeltaKind::AppendThinking
+            | ChatDeltaKind::UpsertPart => {
+                if let Some(cseq) = rec.chunk_seq.or(rec.frame_seq) {
+                    let chunk_key = (
+                        rec.channel,
+                        rec.connection_id.clone(),
+                        rec.thread_id.clone(),
+                        rec.message_id.clone(),
+                        rec.delta_kind,
+                        rec.part_index,
+                        cseq,
+                    );
+                    if !st.seen_incremental_chunks.insert(chunk_key) {
+                        st.push_violation(format!(
+                            "[{}][{}] CHAT_DELTA DUPLICATE INCREMENTAL CHUNK: thread='{}' msg='{}' kind={} part_index={:?} chunk_seq={}",
+                            rec.channel.as_str(),
+                            rec.connection_id,
+                            rec.thread_id,
+                            rec.message_id,
+                            rec.delta_kind.as_str(),
+                            rec.part_index,
+                            cseq,
+                        ));
+                    }
+                } else if let Some(ref payload) = rec.chunk_hash_or_text {
+                    let unseq_key = (
+                        rec.channel,
+                        rec.connection_id.clone(),
+                        rec.thread_id.clone(),
+                        rec.message_id.clone(),
+                        rec.delta_kind,
+                        rec.part_index,
+                        payload.clone(),
+                    );
+                    if !st.seen_unsequenced_chunks.insert(unseq_key) {
+                        st.push_violation(format!(
+                            "[{}][{}] CHAT_DELTA DUPLICATE UNSEQUENCED CHUNK: thread='{}' msg='{}' kind={} part_index={:?}",
+                            rec.channel.as_str(),
+                            rec.connection_id,
+                            rec.thread_id,
+                            rec.message_id,
+                            rec.delta_kind.as_str(),
+                            rec.part_index,
+                        ));
+                    }
+                }
+
+                if rec.delta_kind == ChatDeltaKind::UpsertPart
+                    && let Some(ref payload) = rec.chunk_hash_or_text
+                {
+                    let upsert_key = (
+                        rec.channel,
+                        rec.connection_id.clone(),
+                        rec.thread_id.clone(),
+                        rec.message_id.clone(),
+                        rec.part_index,
+                    );
+                    if st
+                        .last_upsert_part_payload
+                        .get(&upsert_key)
+                        .is_some_and(|prev| prev == payload)
+                    {
+                        st.push_violation(format!(
+                            "[{}][{}] CHAT_DELTA DUPLICATE IDENTICAL UPSERT_PART: thread='{}' msg='{}' part_index={:?} payload_hash={}",
+                            rec.channel.as_str(),
+                            rec.connection_id,
+                            rec.thread_id,
+                            rec.message_id,
+                            rec.part_index,
+                            payload,
+                        ));
+                    } else {
+                        st.last_upsert_part_payload
+                            .insert(upsert_key, payload.clone());
+                    }
+                }
+            }
+            ChatDeltaKind::FullMessage => {
+                st.full_message_frames += 1;
+                let msg_key = (
+                    rec.channel,
+                    rec.connection_id.clone(),
+                    rec.thread_id.clone(),
+                    rec.message_id.clone(),
+                );
+                if let Some(&(prev_updated, prev_hash)) = st.last_full_message_state.get(&msg_key) {
+                    let same_hash =
+                        rec.full_message_hash.is_some() && rec.full_message_hash == prev_hash;
+                    let same_updated_without_hash = rec.full_message_hash.is_none()
+                        && rec.updated_at.is_some()
+                        && rec.updated_at == prev_updated;
+                    if same_hash || same_updated_without_hash {
+                        st.push_violation(format!(
+                            "[{}][{}] CHAT_DELTA DUPLICATE FULL_MESSAGE: thread='{}' msg='{}' updated_at={:?} (prev={:?}) content_hash={:?} (prev={:?})",
+                            rec.channel.as_str(),
+                            rec.connection_id,
+                            rec.thread_id,
+                            rec.message_id,
+                            rec.updated_at,
+                            prev_updated,
+                            rec.full_message_hash,
+                            prev_hash,
+                        ));
+                    }
+                }
+                st.last_full_message_state
+                    .insert(msg_key, (rec.updated_at, rec.full_message_hash));
+            }
+            ChatDeltaKind::Unknown => {}
+        }
+    }
+
+    /// Convenience helper that extracts a [`ChatDeltaWireRecord`] directly from wire JSON
+    /// `(patch, message)` fields delivered by `PushFrame::ChatDelta` or WebSocket `chat.delta`.
+    pub fn record_chat_delta_from_wire(
+        &self,
+        channel: WireChannel,
+        connection_id: &str,
+        frame_seq: Option<u64>,
+        thread_id: &str,
+        patch: Option<&Value>,
+        message: Option<&Value>,
+    ) {
+        let rec = if let Some(p) = patch {
+            let op = p.get("op").and_then(Value::as_str).unwrap_or("");
+            match op {
+                "append_text" => ChatDeltaWireRecord {
+                    channel,
+                    connection_id: connection_id.to_owned(),
+                    frame_seq,
+                    thread_id: thread_id.to_owned(),
+                    message_id: p
+                        .get("message_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    delta_kind: ChatDeltaKind::AppendText,
+                    part_index: p
+                        .get("part_index")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize),
+                    chunk_seq: frame_seq,
+                    chunk_hash_or_text: p.get("delta").and_then(Value::as_str).map(str::to_owned),
+                    updated_at: None,
+                    full_message_hash: None,
+                },
+                "append_thinking" => ChatDeltaWireRecord {
+                    channel,
+                    connection_id: connection_id.to_owned(),
+                    frame_seq,
+                    thread_id: thread_id.to_owned(),
+                    message_id: p
+                        .get("message_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    delta_kind: ChatDeltaKind::AppendThinking,
+                    part_index: p
+                        .get("part_index")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize),
+                    chunk_seq: frame_seq,
+                    chunk_hash_or_text: p.get("delta").and_then(Value::as_str).map(str::to_owned),
+                    updated_at: None,
+                    full_message_hash: None,
+                },
+                "upsert_part" => {
+                    let part_hash = p
+                        .get("part")
+                        .map(|pv| format!("{:016x}", deterministic_json_hash(pv)));
+                    ChatDeltaWireRecord {
+                        channel,
+                        connection_id: connection_id.to_owned(),
+                        frame_seq,
+                        thread_id: thread_id.to_owned(),
+                        message_id: p
+                            .get("message_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        delta_kind: ChatDeltaKind::UpsertPart,
+                        part_index: p
+                            .get("part_index")
+                            .and_then(Value::as_u64)
+                            .map(|n| n as usize),
+                        chunk_seq: frame_seq,
+                        chunk_hash_or_text: part_hash,
+                        updated_at: None,
+                        full_message_hash: None,
+                    }
+                }
+                "full_message" => {
+                    let msg_val = p.get("message").or(message);
+                    ChatDeltaWireRecord {
+                        channel,
+                        connection_id: connection_id.to_owned(),
+                        frame_seq,
+                        thread_id: thread_id.to_owned(),
+                        message_id: msg_val
+                            .and_then(|m| m.get("id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        delta_kind: ChatDeltaKind::FullMessage,
+                        part_index: None,
+                        chunk_seq: frame_seq,
+                        chunk_hash_or_text: None,
+                        updated_at: msg_val
+                            .and_then(|m| m.get("updated_at"))
+                            .and_then(Value::as_u64),
+                        full_message_hash: msg_val.map(chat_message_content_hash),
+                    }
+                }
+                _ => ChatDeltaWireRecord {
+                    channel,
+                    connection_id: connection_id.to_owned(),
+                    frame_seq,
+                    thread_id: thread_id.to_owned(),
+                    message_id: message
+                        .and_then(|m| m.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    delta_kind: ChatDeltaKind::Unknown,
+                    part_index: None,
+                    chunk_seq: frame_seq,
+                    chunk_hash_or_text: Some(format!("{:016x}", deterministic_json_hash(p))),
+                    updated_at: None,
+                    full_message_hash: message.map(chat_message_content_hash),
+                },
+            }
+        } else if let Some(msg_val) = message {
+            ChatDeltaWireRecord {
+                channel,
+                connection_id: connection_id.to_owned(),
+                frame_seq,
+                thread_id: thread_id.to_owned(),
+                message_id: msg_val
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                delta_kind: ChatDeltaKind::FullMessage,
+                part_index: None,
+                chunk_seq: frame_seq,
+                chunk_hash_or_text: None,
+                updated_at: msg_val.get("updated_at").and_then(Value::as_u64),
+                full_message_hash: Some(chat_message_content_hash(msg_val)),
+            }
+        } else {
+            ChatDeltaWireRecord {
+                channel,
+                connection_id: connection_id.to_owned(),
+                frame_seq,
+                thread_id: thread_id.to_owned(),
+                message_id: String::new(),
+                delta_kind: ChatDeltaKind::Unknown,
+                part_index: None,
+                chunk_seq: frame_seq,
+                chunk_hash_or_text: None,
+                updated_at: None,
+                full_message_hash: None,
+            }
+        };
+        self.record_chat_delta(rec);
+    }
+
+    /// Records a paginated / list RPC wire response (`chat.messages.list`, `timeline.list`,
+    /// `card.list`) and enforces intra-response and incremental cursor zero-duplicate invariants.
+    pub fn record_list_rpc(&self, rec: ListRpcWireRecord) {
+        let mut st = self.inner.lock().unwrap();
+        st.list_rpc_responses += 1;
+
+        let mut seen_ids = BTreeSet::new();
+        let mut seen_seqs = BTreeSet::new();
+        let mut max_seq: Option<u64> = None;
+
+        for (id, seq_opt) in &rec.rows {
+            if !id.is_empty() && !seen_ids.insert(id.clone()) {
+                st.push_violation(format!(
+                    "[{}][{}][{}] LIST RPC DUPLICATE ROW ID in '{}' (scope='{}'): duplicate id='{}'",
+                    rec.channel.as_str(),
+                    rec.client_id,
+                    rec.host_id,
+                    rec.method,
+                    rec.scope_id,
+                    id,
+                ));
+            }
+            if let Some(seq) = *seq_opt {
+                if seq != u64::MAX && !seen_seqs.insert(seq) {
+                    st.push_violation(format!(
+                        "[{}][{}][{}] LIST RPC DUPLICATE SEQUENCE in '{}' (scope='{}'): duplicate seq={} (id='{}')",
+                        rec.channel.as_str(),
+                        rec.client_id,
+                        rec.host_id,
+                        rec.method,
+                        rec.scope_id,
+                        seq,
+                        id,
+                    ));
+                }
+                if let Some(after_seq) = rec.requested_after_sequence
+                    && seq <= after_seq
+                {
+                    st.push_violation(format!(
+                        "[{}][{}][{}] LIST RPC RETRANSMITTED ALREADY-SYNCED ROW in '{}' (scope='{}'): row id='{}' seq={} <= requested after_sequence={}",
+                        rec.channel.as_str(),
+                        rec.client_id,
+                        rec.host_id,
+                        rec.method,
+                        rec.scope_id,
+                        id,
+                        seq,
+                        after_seq,
+                    ));
+                }
+                if seq != u64::MAX {
+                    max_seq = Some(max_seq.map_or(seq, |cur| cur.max(seq)));
+                }
+            }
+        }
+
+        let scope_key = (
+            rec.client_id.clone(),
+            rec.host_id.clone(),
+            rec.method.clone(),
+            rec.scope_id.clone(),
+        );
+
+        // Track incremental `after_sequence` sync watermarks on sequence-ordered RPCs.
+        if let Some(after_seq) = rec.requested_after_sequence {
+            if let Some(&known_synced) = st.list_last_synced_seq.get(&scope_key)
+                && after_seq >= known_synced
+            {
+                for (id, seq_opt) in &rec.rows {
+                    if let Some(seq) = *seq_opt
+                        && seq <= known_synced
+                    {
+                        st.push_violation(format!(
+                            "[{}][{}][{}] LIST RPC INCREMENTAL RETRANSMISSION in '{}' (scope='{}'): row id='{}' seq={} <= last_synced_seq={}",
+                            rec.channel.as_str(),
+                            rec.client_id,
+                            rec.host_id,
+                            rec.method,
+                            rec.scope_id,
+                            id,
+                            seq,
+                            known_synced,
+                        ));
+                    }
+                }
+            }
+            let new_watermark = max_seq.map_or(after_seq, |m| m.max(after_seq));
+            st.list_last_synced_seq
+                .entry(scope_key.clone())
+                .and_modify(|cur| *cur = (*cur).max(new_watermark))
+                .or_insert(new_watermark);
+        } else if rec.requested_before_sequence.is_none()
+            && let Some(m) = max_seq
+        {
+            st.list_last_synced_seq
+                .entry(scope_key.clone())
+                .and_modify(|cur| *cur = (*cur).max(m))
+                .or_insert(m);
+        }
+
+        // Track cursor-based pagination walks (`card.list`) for cross-page duplicate row IDs.
+        if rec.method == "card.list" {
+            let is_continuation = rec
+                .requested_cursor
+                .as_deref()
+                .is_some_and(|c| !c.trim().is_empty());
+            if !is_continuation {
+                st.cursor_walk_seen_ids
+                    .insert(scope_key.clone(), BTreeSet::new());
+            }
+            let seen_walk = st.cursor_walk_seen_ids.entry(scope_key).or_default();
+            let mut dup_ids = Vec::new();
+            for (id, _) in &rec.rows {
+                if !id.is_empty() && !seen_walk.insert(id.clone()) && is_continuation {
+                    dup_ids.push(id.clone());
+                }
+            }
+            for id in dup_ids {
+                st.push_violation(format!(
+                    "[{}][{}][{}] CURSOR PAGINATION DUPLICATE ROW in '{}' (scope='{}'): row id='{}' retransmitted across cursor page (cursor={:?})",
+                    rec.channel.as_str(),
+                    rec.client_id,
+                    rec.host_id,
+                    rec.method,
+                    rec.scope_id,
+                    id,
+                    rec.requested_cursor,
+                ));
+            }
+        }
+    }
+
+    /// Marks an idle/unchanged window for `(client_id, host_id)` during which any repeated full
+    /// `app.state` transfer with an identical `state_hash` is flagged as redundant.
+    /// Pass `client_id = "*"` and/or `host_id = "*"` as a wildcard.
+    pub fn set_idle_state_window(&self, client_id: &str, host_id: &str, active: bool) {
+        let mut st = self.inner.lock().unwrap();
+        let key = (client_id.to_owned(), host_id.to_owned());
+        if active {
+            st.idle_state_windows.insert(key);
+        } else {
+            st.idle_state_windows.remove(&key);
+        }
+    }
+
+    /// Notes a cold client restart / cleared local snapshot cache for `(client_id, host_id)`,
+    /// clearing the previous `last_app_state_hash` watermark so the single cold bootstrap fetch
+    /// is not treated as a redundant transfer.
+    pub fn note_client_reset(&self, client_id: &str, host_id: &str) {
+        let mut st = self.inner.lock().unwrap();
+        let epoch = st
+            .client_reset_epochs
+            .entry((client_id.to_owned(), host_id.to_owned()))
+            .or_insert(0);
+        *epoch = epoch.saturating_add(1);
+        st.last_app_state_hash
+            .retain(|(c, h, _), _| !(c == client_id && h == host_id));
+        st.list_last_synced_seq
+            .retain(|(c, h, _, _), _| !(c == client_id && h == host_id));
+        st.cursor_walk_seen_ids
+            .retain(|(c, h, _, _), _| !(c == client_id && h == host_id));
+    }
+
+    /// Records an `app.state` wire transfer and validates `if_none_match` / idle-window dedup.
+    pub fn record_app_state_transfer(&self, rec: AppStateWireRecord) {
+        let mut st = self.inner.lock().unwrap();
+        st.app_state_transfers += 1;
+        if rec.unchanged_flag {
+            st.app_state_unchanged_hits += 1;
+        }
+
+        // 1. If client sent `if_none_match` matching server's `state_hash`, server MUST return `unchanged: true`.
+        if let (Some(req_tag), Some(resp_hash)) = (
+            rec.requested_if_none_match.as_deref(),
+            rec.state_hash.as_deref(),
+        ) && !req_tag.is_empty()
+            && req_tag == resp_hash
+            && !rec.unchanged_flag
+        {
+            st.push_app_state_violation(format!(
+                "[{}][{}][{}] REDUNDANT FULL app.state TRANSFER: if_none_match='{}' matched server state_hash='{}' yet unchanged=false (bytes={})",
+                rec.channel.as_str(),
+                rec.client_id,
+                rec.host_id,
+                req_tag,
+                resp_hash,
+                rec.wire_bytes,
+            ));
+        }
+
+        // 2. If server returned `unchanged: true`, it must NOT include a redundant full snapshot payload.
+        if rec.unchanged_flag && rec.has_snapshot_payload {
+            st.push_app_state_violation(format!(
+                "[{}][{}][{}] REDUNDANT app.state PAYLOAD: unchanged=true response still carried full 'snapshot' object (bytes={})",
+                rec.channel.as_str(),
+                rec.client_id,
+                rec.host_id,
+                rec.wire_bytes,
+            ));
+        }
+
+        // 3. Detect repeated full transfers of identical `state_hash` during idle/unchanged windows
+        //    (or when client already holds that exact hash on the same view).
+        let hash_key = (rec.client_id.clone(), rec.host_id.clone(), rec.view.clone());
+        let in_idle_window = st
+            .idle_state_windows
+            .contains(&(rec.client_id.clone(), rec.host_id.clone()))
+            || st
+                .idle_state_windows
+                .contains(&(rec.client_id.clone(), "*".to_owned()))
+            || st
+                .idle_state_windows
+                .contains(&("*".to_owned(), rec.host_id.clone()))
+            || st
+                .idle_state_windows
+                .contains(&("*".to_owned(), "*".to_owned()));
+
+        if let Some(ref resp_hash) = rec.state_hash
+            && !resp_hash.is_empty()
+        {
+            if !rec.unchanged_flag
+                && st
+                    .last_app_state_hash
+                    .get(&hash_key)
+                    .is_some_and(|prev| prev == resp_hash)
+                && (in_idle_window || rec.had_if_none_match)
+            {
+                st.push_app_state_violation(format!(
+                    "[{}][{}][{}] REDUNDANT IDENTICAL FULL app.state TRANSFER (view='{}'): state_hash='{}' transferred full again (idle_window={}, had_if_none_match={}, bytes={})",
+                    rec.channel.as_str(),
+                    rec.client_id,
+                    rec.host_id,
+                    rec.view,
+                    resp_hash,
+                    in_idle_window,
+                    rec.had_if_none_match,
+                    rec.wire_bytes,
+                ));
+            }
+            st.last_app_state_hash.insert(hash_key, resp_hash.clone());
+        }
+
+        let reset_epoch = st
+            .client_reset_epochs
+            .get(&(rec.client_id.clone(), rec.host_id.clone()))
+            .copied()
+            .unwrap_or(0);
+        st.app_state_records.push((reset_epoch, rec));
+    }
+
+    /// Unified wire hook for any RPC request/response JSON pair. Automatically inspects
+    /// `app.state`, `chat.messages.list`, `timeline.list`, and `card.list`.
+    pub fn record_rpc_response(
+        &self,
+        channel: WireChannel,
+        client_id: &str,
+        host_id: &str,
+        method: &str,
+        req: &Value,
+        resp: &Value,
+    ) {
+        match method {
+            "app.state" => {
+                let wire_bytes = serde_json::to_vec(resp).map(|b| b.len()).unwrap_or(0);
+                let requested_if_none_match = req
+                    .get("if_none_match")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let unchanged_flag = resp
+                    .get("unchanged")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let has_snapshot_payload = resp.get("snapshot").is_some_and(|v| !v.is_null());
+                let state_hash = resp
+                    .get("state_hash")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        resp.get("snapshot")
+                            .and_then(|s| s.get("state_hash"))
+                            .and_then(Value::as_str)
+                    })
+                    .map(str::to_owned);
+                let view = req
+                    .get("view")
+                    .and_then(Value::as_str)
+                    .unwrap_or("full")
+                    .to_owned();
+                self.record_app_state_transfer(AppStateWireRecord {
+                    channel,
+                    client_id: client_id.to_owned(),
+                    host_id: host_id.to_owned(),
+                    view,
+                    had_if_none_match: requested_if_none_match.is_some(),
+                    requested_if_none_match,
+                    unchanged_flag,
+                    has_snapshot_payload,
+                    state_hash,
+                    wire_bytes,
+                });
+            }
+            "chat.messages.list" => {
+                let scope_id = req
+                    .get("thread_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let rows = resp
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|m| {
+                                (
+                                    m.get("id").and_then(Value::as_str).unwrap_or("").to_owned(),
+                                    m.get("sequence").and_then(Value::as_u64),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.record_list_rpc(ListRpcWireRecord {
+                    channel,
+                    client_id: client_id.to_owned(),
+                    host_id: host_id.to_owned(),
+                    method: method.to_owned(),
+                    scope_id,
+                    requested_after_sequence: req.get("after_sequence").and_then(Value::as_u64),
+                    requested_before_sequence: req.get("before_sequence").and_then(Value::as_u64),
+                    requested_cursor: None,
+                    rows,
+                });
+            }
+            "timeline.list" => {
+                let scope_id = req
+                    .get("card_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let rows = resp
+                    .get("events")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|e| {
+                                (
+                                    e.get("id").and_then(Value::as_str).unwrap_or("").to_owned(),
+                                    e.get("sequence").and_then(Value::as_u64),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.record_list_rpc(ListRpcWireRecord {
+                    channel,
+                    client_id: client_id.to_owned(),
+                    host_id: host_id.to_owned(),
+                    method: method.to_owned(),
+                    scope_id,
+                    requested_after_sequence: req.get("after_sequence").and_then(Value::as_u64),
+                    requested_before_sequence: req.get("before_sequence").and_then(Value::as_u64),
+                    requested_cursor: None,
+                    rows,
+                });
+            }
+            "card.list" => {
+                let scope_id = req
+                    .get("project_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("*")
+                    .to_owned();
+                let arr_opt = resp
+                    .get("cards")
+                    .or_else(|| resp.get("items"))
+                    .and_then(Value::as_array);
+                let rows = arr_opt
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|c| {
+                                (
+                                    c.get("id").and_then(Value::as_str).unwrap_or("").to_owned(),
+                                    None,
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.record_list_rpc(ListRpcWireRecord {
+                    channel,
+                    client_id: client_id.to_owned(),
+                    host_id: host_id.to_owned(),
+                    method: method.to_owned(),
+                    scope_id,
+                    requested_after_sequence: None,
+                    requested_before_sequence: None,
+                    requested_cursor: req.get("cursor").and_then(Value::as_str).map(str::to_owned),
+                    rows,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// Asserts zero redundant full `app.state` transfers:
+    /// 1. Every `if_none_match` matching server `state_hash` returned `unchanged: true`.
+    /// 2. No `unchanged: true` response carried a full `snapshot` payload.
+    /// 3. No consecutive full identical `state_hash` transfers occurred for the same
+    ///    `(client_id, host_id, view)` without an intervening state change.
+    pub fn assert_no_redundant_full_state_transfers(&self) -> Result<(), String> {
+        let st = self.inner.lock().unwrap();
+        let mut errs = st.app_state_violations.clone();
+        let mut last_full_hash: BTreeMap<(String, String, String, u64), String> = BTreeMap::new();
+        for (reset_epoch, rec) in &st.app_state_records {
+            let key = (
+                rec.client_id.clone(),
+                rec.host_id.clone(),
+                rec.view.clone(),
+                *reset_epoch,
+            );
+            if let Some(ref hash) = rec.state_hash
+                && !hash.is_empty()
+            {
+                if !rec.unchanged_flag {
+                    if last_full_hash.get(&key).is_some_and(|prev| prev == hash) {
+                        let msg = format!(
+                            "[{}][{}][{}] REDUNDANT CONSECUTIVE FULL app.state TRANSFER (view='{}'): identical state_hash='{}' transferred full twice (had_if_none_match={}, bytes={})",
+                            rec.channel.as_str(),
+                            rec.client_id,
+                            rec.host_id,
+                            rec.view,
+                            hash,
+                            rec.had_if_none_match,
+                            rec.wire_bytes,
+                        );
+                        if !errs.contains(&msg) {
+                            errs.push(msg);
+                        }
+                    }
+                    last_full_hash.insert(key, hash.clone());
+                } else {
+                    last_full_hash.insert(key, hash.clone());
+                }
+            }
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "app.state redundant full-transfer audit failed ({} violation(s)):\n  - {}",
+                errs.len(),
+                errs.join("\n  - ")
+            ))
+        }
+    }
+
+    /// Asserts that zero wire-level duplicate transmission violations occurred across all domains.
+    pub fn assert_all_clean(&self) -> Result<(), String> {
+        let st = self.inner.lock().unwrap();
+        if st.violations.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "WireDedupAudit detected {} violation(s) [chat_deltas={}, full_msgs={}, state_changed={}, list_rpcs={}, app_state={}]:\n  - {}",
+                st.violations.len(),
+                st.chat_delta_frames,
+                st.full_message_frames,
+                st.state_changed_frames,
+                st.list_rpc_responses,
+                st.app_state_transfers,
+                st.violations.join("\n  - "),
+            ))
+        }
+    }
+
+    /// Returns per-domain summary counters.
+    pub fn summary(&self) -> WireDedupSummary {
+        let st = self.inner.lock().unwrap();
+        WireDedupSummary {
+            chat_delta_frames: st.chat_delta_frames,
+            full_message_frames: st.full_message_frames,
+            state_changed_frames: st.state_changed_frames,
+            list_rpc_responses: st.list_rpc_responses,
+            app_state_transfers: st.app_state_transfers,
+            app_state_unchanged_hits: st.app_state_unchanged_hits,
+            violations: st.violations.len(),
+        }
+    }
+
+    /// Returns a cloned snapshot of all recorded violation messages.
+    pub fn violations(&self) -> Vec<String> {
+        self.inner.lock().unwrap().violations.clone()
+    }
+
+    /// Formats a compact one-line deterministic summary of wire dedup counters.
+    pub fn format_report(&self) -> String {
+        let s = self.summary();
+        format!(
+            "WireDedupAudit: chat_delta_frames={}, full_message_frames={}, state_changed_frames={}, list_rpc_responses={}, app_state_transfers={} (304_hits={}), violations={}",
+            s.chat_delta_frames,
+            s.full_message_frames,
+            s.state_changed_frames,
+            s.list_rpc_responses,
+            s.app_state_transfers,
+            s.app_state_unchanged_hits,
+            s.violations,
+        )
+    }
 }
