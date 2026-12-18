@@ -1220,7 +1220,12 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
                 }
                 if !machine_offline && !machine_has_projects {
                     let hid = machine_host_id.clone();
-                    col = col.child(empty_host_new_project_row(move || {
+                    let label_tip = if machine_host_id == "local" {
+                        "New Project".to_owned()
+                    } else {
+                        format!("New Project on {machine_name}")
+                    };
+                    col = col.child(empty_host_new_project_row(label_tip, move || {
                         ui.focused_pane().open_new_project(Some(hid.clone()));
                     }));
                 }
@@ -1553,9 +1558,11 @@ fn machine_heading(
         } else {
             format!("New Project on {machine_name}")
         };
-        mini_icon_btn(Icon::FolderPlus, tip, false, move || {
-            ui.focused_pane().open_new_project(Some(hid.clone()));
-        })
+        view()
+            .flex_shrink_0()
+            .child(mini_icon_btn(Icon::FolderPlus, tip, false, move || {
+                ui.focused_pane().open_new_project(Some(hid.clone()));
+            }))
     });
     let offline_trailing = offline.then(move || {
         let conn = offline_connection.unwrap_or_else(|| HostConnectionState::Offline {
@@ -1640,31 +1647,42 @@ fn machine_heading(
     .children(offline_trailing)
 }
 
-fn empty_host_new_project_row(on_click: impl Fn() + 'static) -> impl IntoElement {
-    press_target()
+fn empty_host_new_project_row(
+    tooltip_text: impl Into<SharedString>,
+    on_click: impl Fn() + 'static,
+) -> impl IntoElement {
+    let tip: SharedString = tooltip_text.into();
+    view()
         .w_full()
         .min_w(px(0.))
-        .overflow_hidden()
-        .min_h(px(26.))
-        .pl_2p5()
-        .pr_2()
-        .py_0p5()
-        .rounded(px(6.))
-        .flex_row()
-        .items_center()
-        .gap_1p5()
-        .bg(CLEAR)
-        .hover(|s| s.bg(INSET))
-        .focus(|s| s.border_1().border_color(ACCENT))
-        .on_press(on_click)
-        .child(icon_tinted(Icon::Plus, MUTED).w(px(12.)).h(px(12.)))
+        .tooltip(hint_tooltip(tip.clone()))
         .child(
-            muted("New project")
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .flex_1()
+            press_target()
+                .w_full()
                 .min_w(px(0.))
-                .truncate(),
+                .overflow_hidden()
+                .min_h(px(26.))
+                .pl_2p5()
+                .pr_2()
+                .py_0p5()
+                .rounded(px(6.))
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .bg(CLEAR)
+                .hover(|s| s.bg(INSET))
+                .focus(|s| s.border_1().border_color(ACCENT))
+                .accessibility_label(tip)
+                .on_press(on_click)
+                .child(icon_tinted(Icon::Plus, MUTED).w(px(12.)).h(px(12.)))
+                .child(
+                    muted("New project")
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate(),
+                ),
         )
 }
 

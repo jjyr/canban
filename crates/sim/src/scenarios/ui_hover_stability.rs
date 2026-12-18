@@ -698,6 +698,8 @@ struct Node {
     events: EventMask,
     states: u16,
     selected: bool,
+    disabled: bool,
+    input_value: String,
     parent: Option<NodeId>,
     frame: Option<nsh_core::geometry::Bounds<nsh_core::geometry::Points>>,
 }
@@ -776,9 +778,13 @@ impl Mounted {
                     MountItem::ViewProps { id, props } => {
                         let node = self.nodes.entry(id).or_default();
                         node.label = props.accessibility.label.as_ref().map(ToString::to_string);
+                        node.disabled = props.accessibility.state.disabled;
                         if props.accessibility.state.selected {
                             node.selected = true;
                         }
+                    }
+                    MountItem::InputValue { id, text, .. } => {
+                        self.nodes.entry(id).or_default().input_value = text;
                     }
                     MountItem::AccessibilityLabel { id, label } => {
                         self.nodes.entry(id).or_default().label =
@@ -6350,6 +6356,8 @@ fn verify_rail_single_slot_status_indicators(now_ms: u64, trace: &mut EventTrace
 const SIDEBAR_NEW_PROJECT_COVERAGE: &str = "desktop_ui.sidebar_new_project_host_preselect_verified";
 const SIDEBAR_NEW_PROJ_GO_BOARD: &str = "__probe_sidebar_new_proj_go_board";
 const SIDEBAR_NEW_PROJ_GLOBAL_OPEN: &str = "__probe_sidebar_new_proj_global_open";
+const SIDEBAR_NEW_PROJ_OFFLINE_DEVPC: &str = "__probe_sidebar_new_proj_offline_devpc";
+const SIDEBAR_NEW_PROJ_REMOVE_DEVPC: &str = "__probe_sidebar_new_proj_remove_devpc";
 
 #[derive(Clone, PartialEq, Props)]
 struct SidebarNewProjectProbeProps {
@@ -6419,6 +6427,30 @@ fn SidebarNewProjectProbe(props: SidebarNewProjectProbeProps) -> impl IntoElemen
                     view()
                         .label(SIDEBAR_NEW_PROJ_GLOBAL_OPEN)
                         .on_press(move |_: &()| ui.navigate("new-project")),
+                )
+                .child(
+                    view()
+                        .label(SIDEBAR_NEW_PROJ_OFFLINE_DEVPC)
+                        .on_press(move |_: &()| {
+                            ui.hosts.update(|list| {
+                                if let Some(h) = list.iter_mut().find(|h| h.id == "devpc") {
+                                    h.connection = HostConnectionState::Offline {
+                                        error: "connection dropped".into(),
+                                        cached_at: Some(now_ms),
+                                    };
+                                }
+                            });
+                        }),
+                )
+                .child(
+                    view()
+                        .label(SIDEBAR_NEW_PROJ_REMOVE_DEVPC)
+                        .on_press(move |_: &()| {
+                            ui.hosts.update(|list| list.retain(|h| h.id != "devpc"));
+                            ui.snapshot.update(|s| {
+                                s.host_summaries.remove("devpc");
+                            });
+                        }),
                 ),
         )
         .child(
@@ -6516,8 +6548,8 @@ fn verify_sidebar_new_project_flow(now_ms: u64, trace: &mut EventTrace) -> Resul
         "online local host must render exactly 1 'New Project' header button"
     );
     ensure!(
-        count_press_label(&mounted, "New Project on devpc") == 1,
-        "online remote host devpc must render exactly 1 'New Project on devpc' header button"
+        count_press_label(&mounted, "New Project on devpc") == 2,
+        "online remote host devpc with 0 projects must render header button + quiet row labeled 'New Project on devpc'"
     );
     ensure!(
         count_press_label(&mounted, "New Project on gpu-box") == 0,
@@ -6618,6 +6650,72 @@ fn verify_sidebar_new_project_flow(now_ms: u64, trace: &mut EventTrace) -> Resul
         probe_state(&mounted) == "page=board|host=|ret=",
         "clicking Cancel must return to previous page (board), got {}",
         probe_state(&mounted)
+    );
+
+    // 5. While on New Project targeting devpc, going offline disables 'Create Project',
+    //    and removing devpc resets target_host back to local ('This Mac') and clears directory.
+    press_by_label(&mut core, &mounted, "New Project on devpc")?;
+    mounted.pump_with_layout(&mut core, &clock)?;
+    ensure!(
+        is_host_segment_selected(&mounted, "devpc"),
+        "expected devpc selected before offline/removal transition"
+    );
+    let dir_input_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, n)| {
+            (n.events.contains(EventKind::ChangeText) && n.label.as_deref() != Some("Project name"))
+                .then_some(id)
+        })
+        .context("missing directory ChangeText input in new_project_form")?;
+    ensure!(
+        core.component_event(
+            dir_input_id,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: "/srv/demo".into(),
+                count: 1,
+            },
+        ),
+        "ChangeText was not handled on directory input"
+    );
+    mounted.pump_with_layout(&mut core, &clock)?;
+    let create_btn_disabled = |mounted: &Mounted| -> Result<bool> {
+        let text_id = mounted
+            .nodes
+            .iter()
+            .find_map(|(&id, n)| (n.text == "Create Project").then_some(id))
+            .context("missing 'Create Project' button text")?;
+        let btn_id = mounted.nodes[&text_id]
+            .parent
+            .context("missing parent button for 'Create Project'")?;
+        let btn = mounted
+            .nodes
+            .get(&btn_id)
+            .context("missing 'Create Project' parent node")?;
+        Ok(btn.disabled || !btn.events.contains(EventKind::Press))
+    };
+    ensure!(
+        !create_btn_disabled(&mounted)?,
+        "'Create Project' must be enabled when devpc is online and directory+name are populated"
+    );
+    press_by_label(&mut core, &mounted, SIDEBAR_NEW_PROJ_OFFLINE_DEVPC)?;
+    mounted.pump_with_layout(&mut core, &clock)?;
+    ensure!(
+        create_btn_disabled(&mounted)?,
+        "'Create Project' must be disabled when selected remote host devpc transitions offline"
+    );
+    press_by_label(&mut core, &mounted, SIDEBAR_NEW_PROJ_REMOVE_DEVPC)?;
+    mounted.pump_with_layout(&mut core, &clock)?;
+    ensure!(
+        is_host_segment_selected(&mounted, "This Mac")
+            && !is_host_segment_selected(&mounted, "devpc"),
+        "removing selected remote host devpc must reset target_host to local ('This Mac')"
+    );
+    let cleared_dir = mounted.nodes.values().all(|n| n.input_value != "/srv/demo");
+    ensure!(
+        cleared_dir,
+        "removing selected remote host devpc must clear stale remote directory input"
     );
 
     trace.record_actor(

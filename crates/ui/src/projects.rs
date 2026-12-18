@@ -1280,6 +1280,24 @@ pub fn new_project_form(
             ui.new_project_host.set(None);
         }
     });
+    effect(move || {
+        let hosts = crate::hosts::effective_hosts(ui);
+        let chosen = target_host.get_untracked();
+        if chosen != "local" && !chosen.is_empty() && !hosts.iter().any(|h| h.id == chosen) {
+            target_host.set("local".to_owned());
+            directory.set(String::new());
+        }
+    });
+    let selected_host_online = computed(move || {
+        let chosen = target_host.get();
+        if chosen == "local" || chosen.is_empty() {
+            true
+        } else {
+            crate::hosts::effective_hosts(ui)
+                .into_iter()
+                .any(|h| h.id == chosen && h.is_connected())
+        }
+    });
     let workflow_expanded = signal(false);
     let workflow_choice = signal(WorkflowChoice::Default);
     let link_github = signal(true);
@@ -1470,10 +1488,34 @@ pub fn new_project_form(
                         }))
                         .child(
                             action("Create Project", Variant::Primary, move |_| {
+                                let chosen_host = target_host.get_untracked();
+                                if chosen_host != "local" && !chosen_host.is_empty() {
+                                    let host = untracked(|| {
+                                        crate::hosts::effective_hosts(ui)
+                                            .into_iter()
+                                            .find(|h| h.id == chosen_host)
+                                    });
+                                    match host {
+                                        Some(h) if h.is_connected() => {}
+                                        Some(h) if h.is_updating() => {
+                                            ui.operation_error.set(
+                                                "Wait for the remote daemon update to finish before creating a new Project on this host."
+                                                    .into(),
+                                            );
+                                            return;
+                                        }
+                                        _ => {
+                                            ui.operation_error.set(
+                                                "Reconnect this remote host before creating a new Project on it."
+                                                    .into(),
+                                            );
+                                            return;
+                                        }
+                                    }
+                                }
                                 let auto_link = detected_github
                                     .get_untracked()
                                     .is_none_or(|_| link_github.get_untracked());
-                                let chosen_host = target_host.get_untracked();
                                 let mut payload = json!({
                                     "host_id": chosen_host,
                                     "name": name.get_untracked().trim(),
@@ -1524,6 +1566,7 @@ pub fn new_project_form(
                             })
                             .disabled(move || {
                                 ui.is_method_pending("project.create")
+                                    || !selected_host_online.get()
                                     || name.get().trim().is_empty()
                                     || directory.get().trim().is_empty()
                             }),
