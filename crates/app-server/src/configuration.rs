@@ -90,7 +90,13 @@ impl AppServer {
                 let mut fresh=p["fresh"]==true || old.is_none();
                 if let Some(old)=&old {
                     let terminal=db.get::<TerminalEntry>(&key)?;
-                    if terminal.runtime.as_ref().is_some_and(|r|r.state!="finished") || old.state=="queued" {
+                    if (terminal
+                        .runtime
+                        .as_ref()
+                        .is_some_and(|r| r.state != "finished" && r.connection != "replaced")
+                        && !matches!(old.state.as_str(), "failed" | "cancelled"))
+                        || old.state == "queued"
+                    {
                         ensure!(p["fresh"]!=true,"End the existing configuration Agent before starting a new conversation");
                         let state = terminal.runtime.as_ref().map(|r|r.state.as_str()).unwrap_or("queued").to_owned();
                         return Ok(json!({"terminal_id":key,"reused":true,"state":state,"terminal":terminal,"session":old}));
@@ -124,30 +130,59 @@ impl AppServer {
     }
     pub(super) fn pump_configuration(&self) -> Result<()> {
         let snapshot = self.terminal_snapshot()?;
+        let inventory = self.runtime_inventory().ok();
         for session in snapshot.configuration_sessions.clone() {
             if session.state != "queued" {
+                if matches!(session.state.as_str(), "finished" | "cancelled" | "failed") {
+                    continue;
+                }
                 if let Some(t) = snapshot
                     .terminals
                     .iter()
                     .find(|t| t.id == session.id)
                     .and_then(|t| t.runtime.as_ref())
                 {
-                    let observed = self.runtime_inventory().ok().and_then(|(_, v)| {
-                        v.into_iter().find(|v| {
-                            Some(v["address"].as_str().unwrap_or_default()) == t.terminal.as_deref()
-                        })
-                    });
-                    let next = if t.state == "finished" {
-                        "finished"
-                    } else if t.state == "unknown" {
-                        "unknown"
+                    let core_replaced = t.connection == "replaced"
+                        || inventory.as_ref().is_some_and(|(core, _)| {
+                            t.core_id.as_deref().is_some_and(|id| id != core)
+                        });
+                    let observed = if core_replaced {
+                        None
                     } else {
-                        observed
-                            .as_ref()
-                            .and_then(|v| v["status"]["state"].as_str())
-                            .unwrap_or("unknown")
+                        inventory.as_ref().and_then(|(core, v)| {
+                            let same_core = t.core_id.as_deref().is_none_or(|id| id == core);
+                            if !same_core {
+                                return None;
+                            }
+                            v.iter().find(|v| {
+                                Some(v["address"].as_str().unwrap_or_default())
+                                    == t.terminal.as_deref()
+                            })
+                        })
                     };
-                    if session.state != next {
+                    let (next, next_error) = if core_replaced {
+                        (
+                            "failed",
+                            Some(t.error.clone().unwrap_or_else(|| {
+                                "Original Core identity changed; configuration session interrupted"
+                                    .to_owned()
+                            })),
+                        )
+                    } else if t.state == "finished" {
+                        ("finished", None)
+                    } else if t.state == "unknown" {
+                        ("unknown", None)
+                    } else {
+                        (
+                            observed
+                                .and_then(|v| v["status"]["state"].as_str())
+                                .unwrap_or("unknown"),
+                            None,
+                        )
+                    };
+                    if session.state != next
+                        || (next_error.is_some() && session.error != next_error)
+                    {
                         let expected_gen = session.generation;
                         let expected_state = session.state.clone();
                         let next_state: String = next.into();
@@ -157,6 +192,9 @@ impl AppServer {
                             if current.generation == expected_gen && current.state == expected_state
                             {
                                 current.state = next_state;
+                                if let Some(err) = next_error {
+                                    current.error = Some(err);
+                                }
                                 db.save(&current)?;
                                 updated = true;
                             }

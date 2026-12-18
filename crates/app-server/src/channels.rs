@@ -223,7 +223,7 @@ fn opt_trimmed_str<'a>(p: &'a Value, keys: &[&str]) -> Option<&'a str> {
 }
 
 /// Target external chat destination for delivering a completed Bot turn reply.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct OutboundReplyTarget {
     pub account_id: String,
     pub chat_id: String,
@@ -232,6 +232,10 @@ pub(crate) struct OutboundReplyTarget {
 }
 
 const MAX_ACKED_DELIVERIES: usize = 1024;
+const CHANNEL_OUTBOUND_ACK_PREFIX: &str = "channel_outbound_ack:";
+const CHANNEL_OUTBOUND_ACK_FP: &str = "channel_outbound_ack";
+const CHANNEL_PENDING_REPLY_PREFIX: &str = "channel_pending_reply:";
+const CHANNEL_PENDING_REPLY_FP: &str = "channel_pending_reply";
 
 pub(crate) struct CachedChannelTransport {
     pub platform: ChannelPlatform,
@@ -1190,6 +1194,7 @@ impl AppServer {
     }
 
     pub(crate) fn poll_channels_with_timeout(&self, timeout_secs: u64) -> Result<usize> {
+        let _ = self.notify_interrupted_channel_replies();
         let accounts: Vec<ChannelAccountSummary> = {
             let store = self.store.lock().unwrap();
             store
@@ -1673,7 +1678,197 @@ impl AppServer {
         Ok(())
     }
 
-    // --- Outbound Reply Delivery ---
+    // --- Outbound Reply Delivery & Durable Ack Tracking ---
+
+    pub(crate) fn persist_pending_channel_reply_target(
+        &self,
+        msg_id: &str,
+        target: &OutboundReplyTarget,
+    ) {
+        let Ok(payload) = serde_json::to_string(target) else {
+            return;
+        };
+        let key = format!("{CHANNEL_PENDING_REPLY_PREFIX}{msg_id}");
+        if let Ok(mut store) = self.store.lock() {
+            let _ = store.write_silent(|db| {
+                db.conn.execute(
+                    "INSERT OR REPLACE INTO operations(id, fingerprint, result) VALUES(?1, ?2, ?3)",
+                    params![key, CHANNEL_PENDING_REPLY_FP, payload],
+                )?;
+                Ok(())
+            });
+        }
+    }
+
+    pub(crate) fn clear_pending_channel_reply_target(&self, msg_id: &str) {
+        if let Ok(mut rt) = self.channel_runtime.lock() {
+            rt.pending_reply_targets.remove(msg_id);
+        }
+        let key = format!("{CHANNEL_PENDING_REPLY_PREFIX}{msg_id}");
+        if let Ok(mut store) = self.store.lock() {
+            let _ = store.write_silent(|db| {
+                db.conn
+                    .execute("DELETE FROM operations WHERE id = ?1", [key])?;
+                Ok(())
+            });
+        }
+    }
+
+    fn load_persisted_pending_channel_reply_target(
+        &self,
+        msg_id: &str,
+    ) -> Option<OutboundReplyTarget> {
+        let key = format!("{CHANNEL_PENDING_REPLY_PREFIX}{msg_id}");
+        let raw: Option<String> = {
+            let store = self.store.lock().unwrap();
+            store
+                .db()
+                .conn
+                .query_row("SELECT result FROM operations WHERE id = ?1", [&key], |r| {
+                    r.get(0)
+                })
+                .ok()
+        };
+        raw.and_then(|s| serde_json::from_str::<OutboundReplyTarget>(&s).ok())
+    }
+
+    fn is_channel_delivery_acked(&self, msg_id: &str) -> bool {
+        {
+            let rt = self.channel_runtime.lock().unwrap();
+            if rt.acked_deliveries.contains(msg_id) {
+                return true;
+            }
+        }
+        let key = format!("{CHANNEL_OUTBOUND_ACK_PREFIX}{msg_id}");
+        let persisted = {
+            let store = self.store.lock().unwrap();
+            store
+                .db()
+                .conn
+                .query_row("SELECT 1 FROM operations WHERE id = ?1", [&key], |_| Ok(()))
+                .is_ok()
+        };
+        if persisted {
+            self.channel_runtime
+                .lock()
+                .unwrap()
+                .record_acked_delivery(msg_id.to_owned());
+        }
+        persisted
+    }
+
+    fn record_channel_delivery_acked(
+        &self,
+        msg_id: &str,
+        thread_id: &str,
+        target: &OutboundReplyTarget,
+    ) {
+        let ack_key = format!("{CHANNEL_OUTBOUND_ACK_PREFIX}{msg_id}");
+        let pending_key = format!("{CHANNEL_PENDING_REPLY_PREFIX}{msg_id}");
+        let ack_val = json!({
+            "message_id": msg_id,
+            "thread_id": thread_id,
+            "account_id": target.account_id,
+            "chat_id": target.chat_id,
+            "acked_at": self.now_ms(),
+        })
+        .to_string();
+        if let Ok(mut store) = self.store.lock() {
+            let _ = store.write_silent(|db| {
+                db.conn.execute(
+                    "INSERT OR IGNORE INTO operations(id, fingerprint, result) VALUES(?1, ?2, ?3)",
+                    params![ack_key, CHANNEL_OUTBOUND_ACK_FP, ack_val],
+                )?;
+                db.conn
+                    .execute("DELETE FROM operations WHERE id = ?1", [&pending_key])?;
+                Ok(())
+            });
+        }
+        self.channel_runtime
+            .lock()
+            .unwrap()
+            .record_acked_delivery(msg_id.to_owned());
+    }
+
+    /// Surfaces a one-time interruption notice on the external channel for any inbound-triggered
+    /// ACP turn that was interrupted across a server restart while its reply target was pending.
+    pub(crate) fn notify_interrupted_channel_replies(&self) -> Result<usize> {
+        let pending_rows: Vec<(String, String)> = {
+            let store = self.store.lock().unwrap();
+            let mut stmt = store.db().conn.prepare(
+                "SELECT id, result FROM operations WHERE fingerprint = ?1 ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map([CHANNEL_PENDING_REPLY_FP], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut notified = 0usize;
+        for (op_key, payload) in pending_rows {
+            let Some(msg_id) = op_key.strip_prefix(CHANNEL_PENDING_REPLY_PREFIX) else {
+                continue;
+            };
+            if self.is_channel_delivery_acked(msg_id) {
+                self.clear_pending_channel_reply_target(msg_id);
+                continue;
+            }
+            let msg_opt = {
+                let store = self.store.lock().unwrap();
+                store.db().get_chat_message(msg_id)?
+            };
+            let Some(msg) = msg_opt else {
+                self.clear_pending_channel_reply_target(msg_id);
+                continue;
+            };
+            if msg.status == ChatMessageStatus::Streaming {
+                // Still actively streaming in this process; do not disturb.
+                continue;
+            }
+            if msg.status != ChatMessageStatus::Interrupted {
+                self.clear_pending_channel_reply_target(msg_id);
+                continue;
+            }
+            let Ok(target) = serde_json::from_str::<OutboundReplyTarget>(&payload) else {
+                self.clear_pending_channel_reply_target(msg_id);
+                continue;
+            };
+            let account_and_secrets = {
+                let store = self.store.lock().unwrap();
+                let db = store.db();
+                match db.get_channel_account(&target.account_id)? {
+                    Some(acc) if acc.enabled => {
+                        let secs = self.load_channel_secrets(db.conn, &acc.id)?;
+                        Some((acc, secs))
+                    }
+                    _ => None,
+                }
+            };
+            let Some((account, secrets)) = account_and_secrets else {
+                self.clear_pending_channel_reply_target(msg_id);
+                continue;
+            };
+            let creds = secrets.as_credentials(account.app_id.as_deref());
+            if validate_platform_credentials(account.platform, creds).is_err() {
+                self.clear_pending_channel_reply_target(msg_id);
+                continue;
+            }
+            let Ok(transport) = self.get_or_build_channel_transport(&account, creds) else {
+                continue;
+            };
+            let send_res = transport.send_message(&OutboundSend {
+                chat_id: target.chat_id.clone(),
+                topic_id: target.topic_id.clone(),
+                reply_to_message_id: target.reply_to_message_id.clone(),
+                text: "Your request was interrupted by a server restart. Please resend your message to continue.".to_owned(),
+                parse_mode: None,
+            });
+            if send_res.is_ok() {
+                self.record_channel_delivery_acked(msg_id, &msg.thread_id, &target);
+                notified += 1;
+            }
+        }
+        Ok(notified)
+    }
 
     /// Delivers a completed assistant or owner message to its bound external channel target
     /// (formatting via Telegram HTML and UTF-16 boundary-aware chunking).
@@ -1686,17 +1881,15 @@ impl AppServer {
         thread_id: &str,
         msg: &ChatMessage,
     ) -> Result<bool> {
-        {
-            let rt = self.channel_runtime.lock().unwrap();
-            if rt.acked_deliveries.contains(&msg.id) {
-                return Ok(false);
-            }
+        if self.is_channel_delivery_acked(&msg.id) {
+            return Ok(false);
         }
 
         let target = {
             let mut rt = self.channel_runtime.lock().unwrap();
             rt.pending_reply_targets.remove(&msg.id)
         }
+        .or_else(|| self.load_persisted_pending_channel_reply_target(&msg.id))
         .or_else(|| {
             parse_channel_thread_id(thread_id).map(|(account_id, _bot_id, chat_id, topic_id)| {
                 OutboundReplyTarget {
@@ -1782,10 +1975,7 @@ impl AppServer {
         // Dual-write failpoint: message sent to external channel, before marking delivery acked.
         self.check_failpoint(canban_types::FP_CHANNEL_AFTER_SEND_BEFORE_ACK)?;
 
-        self.channel_runtime
-            .lock()
-            .unwrap()
-            .record_acked_delivery(msg.id.clone());
+        self.record_channel_delivery_acked(&msg.id, thread_id, &target);
         Ok(true)
     }
 

@@ -1175,17 +1175,33 @@ impl AppServer {
                 (!raw_target.is_empty()).then(|| raw_target.to_owned())
             };
 
+            let recent_msgs = db.list_recent_chat_messages(&thread_id, 1)?;
+            let is_resume = recent_msgs
+                .last()
+                .is_some_and(|m| m.sender_kind != canban_bots::ChatSenderKind::System);
+            let (prompt_text, req_key) = if is_resume {
+                (
+                    format!(
+                        "Server restarted while resolving merge batch `{}`. Inspect `{}` and continue resolving the batch, then report the outcome via `canban batch report`.",
+                        batch.short_id(),
+                        batch.worktree,
+                    ),
+                    format!("merge_batch:{}:resume:{}", batch.id, self.id_gen.next_id()),
+                )
+            } else {
+                (batch.prompt.clone(), format!("merge_batch:{}", batch.id))
+            };
             let msg = canban_bots::ChatMessage {
                 id: format!("msg-{}", self.id_gen.next_id()),
                 thread_id: thread_id.clone(),
                 sequence: 0,
-                client_request_key: Some(format!("merge_batch:{}", batch.id)),
+                client_request_key: Some(req_key),
                 sender_kind: canban_bots::ChatSenderKind::System,
                 sender_id: format!("merge_batch:{}", batch.id),
                 profile_id: profile_id_opt.clone(),
                 external_sender: None,
                 parts: vec![canban_bots::ChatContentPart::Text {
-                    text: batch.prompt.clone(),
+                    text: prompt_text.clone(),
                 }],
                 status: canban_bots::ChatMessageStatus::Completed,
                 created_at: started_ms,
@@ -1202,13 +1218,21 @@ impl AppServer {
                 thread_id,
                 bot_id_opt,
                 profile_id_opt,
+                prompt_text,
                 saved_msg,
                 saved_created,
             )))
         })?;
 
-        let Some((mut batch, thread_id, bot_id_opt, profile_id_opt, saved_msg, saved_created)) =
-            prepared
+        let Some((
+            mut batch,
+            thread_id,
+            bot_id_opt,
+            profile_id_opt,
+            prompt_text,
+            saved_msg,
+            saved_created,
+        )) = prepared
         else {
             return Ok(());
         };
@@ -1218,7 +1242,7 @@ impl AppServer {
 
         let spawn_res = server_arc.spawn_acp_turn(crate::acp_runtime::AcpTurnRequest {
             thread_id: thread_id.clone(),
-            prompt_text: batch.prompt.clone(),
+            prompt_text,
             prompt_blocks: Vec::new(),
             bot_id: bot_id_opt,
             profile_id: profile_id_opt,
@@ -1292,7 +1316,9 @@ impl AppServer {
                 if b.state == "running"
                     && b.thread_id.is_none()
                     && let Ok(t) = db.get::<TerminalEntry>(&b.id)
-                    && t.runtime.as_ref().is_some_and(|r| r.state == "finished")
+                    && t.runtime
+                        .as_ref()
+                        .is_some_and(|r| r.state == "finished" || r.connection == "replaced")
                 {
                     out.push((b, t));
                 }
@@ -1303,7 +1329,7 @@ impl AppServer {
             return Ok(());
         }
         let ops = self.ops();
-        for (mut batch, _) in exited {
+        for (mut batch, term) in exited {
             if let Ok(project) = self
                 .store
                 .lock()
@@ -1313,10 +1339,21 @@ impl AppServer {
             {
                 ops.cleanup_batch_refs(&project, batch.short_id());
             }
-            let reason = format!(
-                "Batch merger @{} exited without calling `canban batch report`",
-                batch.profile_id
-            );
+            let replaced = term
+                .runtime
+                .as_ref()
+                .is_some_and(|r| r.connection == "replaced");
+            let reason = if replaced {
+                format!(
+                    "Batch merger @{} terminal lost after Herdr restart without calling `canban batch report`",
+                    batch.profile_id
+                )
+            } else {
+                format!(
+                    "Batch merger @{} exited without calling `canban batch report`",
+                    batch.profile_id
+                )
+            };
             batch.state = "failed".into();
             batch.error = Some(reason.clone());
             batch.updated_at = self.now_ms();

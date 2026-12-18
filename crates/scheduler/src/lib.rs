@@ -163,7 +163,12 @@ pub fn active_count_at(snapshot: &canban_types::Snapshot, _at: u64) -> usize {
                 matches!(
                     s.state.as_str(),
                     "starting" | "unknown" | "running" | "working"
-                )
+                ) && !snapshot.terminals.iter().any(|t| {
+                    t.id == s.id
+                        && t.runtime
+                            .as_ref()
+                            .is_some_and(|r| r.state == "finished" || r.connection == "replaced")
+                })
             })
             .count()
         + snapshot
@@ -178,7 +183,13 @@ pub fn active_count_at(snapshot: &canban_types::Snapshot, _at: u64) -> usize {
                         .acp_sessions
                         .iter()
                         .any(|s| s.thread_id == tid && s.state.is_active())
-                })
+                }) && !(b.thread_id.is_none()
+                    && snapshot.terminals.iter().any(|t| {
+                        t.id == b.id
+                            && t.runtime.as_ref().is_some_and(|r| {
+                                r.state == "finished" || r.connection == "replaced"
+                            })
+                    }))
             })
             .count()
         + snapshot

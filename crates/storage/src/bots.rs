@@ -1277,6 +1277,27 @@ impl Db<'_> {
     }
 
     pub fn supersede_orphaned_permission_actions(&self, now_ms: u64) -> Result<usize> {
+        let mut q = self.conn.prepare(
+            "SELECT id, thread_id, message_id FROM pending_actions \
+             WHERE status = 'open' AND kind = 'permission' \
+               AND (acp_session_id IS NULL OR acp_session_id NOT IN (\
+                   SELECT id FROM acp_sessions \
+                   WHERE state IN ('starting', 'running', 'waiting_permission')\
+               )) \
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = q.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        let orphaned: Vec<(String, String, Option<String>)> =
+            rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        if orphaned.is_empty() {
+            return Ok(0);
+        }
         let changed = self.conn.execute(
             "UPDATE pending_actions SET status = 'superseded', resolved_at = ?1 \
              WHERE status = 'open' AND kind = 'permission' \
@@ -1286,6 +1307,56 @@ impl Db<'_> {
                ))",
             [now_ms as i64],
         )?;
+        let mut by_msg: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        let mut by_thread_fallback: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for (action_id, thread_id, msg_id) in orphaned {
+            if let Some(msg_id) = msg_id {
+                by_msg.entry(msg_id).or_default().push(action_id);
+            } else {
+                by_thread_fallback
+                    .entry(thread_id)
+                    .or_default()
+                    .push(action_id);
+            }
+        }
+        for (msg_id, action_ids) in by_msg {
+            if let Some(mut msg) = self.get_chat_message(&msg_id)? {
+                let mut touched = false;
+                for part in &mut msg.parts {
+                    if let ChatContentPart::ActionCard(card) = part
+                        && action_ids.iter().any(|id| id == &card.action_id)
+                        && card.status != "superseded"
+                    {
+                        card.status = "superseded".to_owned();
+                        touched = true;
+                    }
+                }
+                if touched {
+                    msg.updated_at = now_ms;
+                    self.update_chat_message(&msg)?;
+                }
+            }
+        }
+        for (thread_id, action_ids) in by_thread_fallback {
+            for mut msg in self.list_recent_chat_messages(&thread_id, 50)? {
+                let mut touched = false;
+                for part in &mut msg.parts {
+                    if let ChatContentPart::ActionCard(card) = part
+                        && action_ids.iter().any(|id| id == &card.action_id)
+                        && card.status != "superseded"
+                    {
+                        card.status = "superseded".to_owned();
+                        touched = true;
+                    }
+                }
+                if touched {
+                    msg.updated_at = now_ms;
+                    self.update_chat_message(&msg)?;
+                }
+            }
+        }
         Ok(changed)
     }
 
@@ -1371,6 +1442,19 @@ impl Db<'_> {
             "UPDATE acp_sessions SET state = 'interrupted', updated_at = ?1 \
              WHERE state IN ('starting', 'running', 'waiting_permission')",
             [now_ms as i64],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn mark_active_acp_sessions_interrupted_for_thread(
+        &self,
+        thread_id: &str,
+        now_ms: u64,
+    ) -> Result<usize> {
+        let changed = self.conn.execute(
+            "UPDATE acp_sessions SET state = 'interrupted', updated_at = ?2 \
+             WHERE thread_id = ?1 AND state IN ('starting', 'running', 'waiting_permission')",
+            params![thread_id, now_ms as i64],
         )?;
         Ok(changed)
     }

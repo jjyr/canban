@@ -1445,7 +1445,10 @@ impl AppServer {
                         }
                     }
                     (Ok((core, _)), _) if runtime.core_id.as_ref().is_some_and(|id| id != core) => {
+                        runtime.state = "finished".into();
                         runtime.connection = "replaced".into();
+                        runtime.agent_status = None;
+                        runtime.agent_turn = None;
                         runtime.observed_agent = None;
                         runtime.waiting = None;
                         runtime.command = None;

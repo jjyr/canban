@@ -66,6 +66,9 @@ impl AppServer {
             Ok(())
         })?;
         let _ = self.reconcile_startup_state()?;
+        if self.inline_workers {
+            let _ = self.notify_interrupted_channel_replies();
+        }
         Ok(())
     }
 

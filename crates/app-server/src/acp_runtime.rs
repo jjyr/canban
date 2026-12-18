@@ -404,12 +404,13 @@ struct ActiveTurnContext {
 }
 
 /// Drop guard that releases an active per-thread turn reservation and ensures any unconsumed
-/// [`DelegationWriteback`] or [`WorkflowTurnHook`] is marked failed if the spawned task panics
-/// or is aborted.
+/// [`DelegationWriteback`], [`WorkflowTurnHook`], [`MergeBatchTurnHook`], or still-streaming
+/// `ChatMessage` / active `AcpSessionRecord` is finalized if the spawned task panics or is aborted.
 struct ActiveTurnGuard {
     server: Arc<AppServer>,
     thread_id: String,
     assistant_msg_id: String,
+    acp_session_id: String,
 }
 
 impl Drop for ActiveTurnGuard {
@@ -421,6 +422,111 @@ impl Drop for ActiveTurnGuard {
             .server
             .sim_abrupt_crash
             .load(std::sync::atomic::Ordering::SeqCst);
+        if !abrupt_crash {
+            if let Ok(mut live_map) = self.server.acp_runtime.live_sessions.lock()
+                && let Some(entry) = live_map.get_mut(&self.thread_id)
+                && entry.active_msg_id.as_deref() == Some(self.assistant_msg_id.as_str())
+            {
+                entry.active_turn = false;
+                entry.active_msg_id = None;
+            }
+            if let Ok(mut folded) = self.server.acp_runtime.folded_swarm_tool_calls.lock() {
+                folded.remove(&self.assistant_msg_id);
+            }
+            let needs_db_cleanup = self.server.store.lock().ok().is_some_and(|store| {
+                let db = store.db();
+                let msg_streaming = db
+                    .get_chat_message(&self.assistant_msg_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|m| m.status == ChatMessageStatus::Streaming);
+                let sess_active = db
+                    .get_acp_session(&self.acp_session_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|s| s.state.is_active());
+                msg_streaming || sess_active
+            });
+            if needs_db_cleanup {
+                self.server
+                    .clear_pending_channel_reply_target(&self.assistant_msg_id);
+                let now_ms = self.server.now_ms();
+                let stopped = self.server.stopped();
+                let (final_msg_status, final_sess_state, err_reason) = if stopped {
+                    (
+                        ChatMessageStatus::Interrupted,
+                        AcpSessionState::Interrupted,
+                        "ACP turn interrupted by server shutdown",
+                    )
+                } else {
+                    (
+                        ChatMessageStatus::Failed,
+                        AcpSessionState::Failed,
+                        "ACP turn terminated unexpectedly",
+                    )
+                };
+                let cleanup_res = self.server.store.lock().ok().and_then(|mut store| {
+                    store
+                        .write_topic("chat", |db| {
+                            let mut finalized_msg = None;
+                            if let Some(mut msg) = db.get_chat_message(&self.assistant_msg_id)?
+                                && msg.status == ChatMessageStatus::Streaming
+                            {
+                                if msg.parts.is_empty()
+                                    && final_msg_status == ChatMessageStatus::Failed
+                                {
+                                    msg.parts.push(ChatContentPart::Text {
+                                        text: err_reason.to_owned(),
+                                    });
+                                }
+                                msg.status = final_msg_status;
+                                msg.updated_at = now_ms;
+                                db.update_chat_message(&msg)?;
+                                finalized_msg = Some(msg);
+                            }
+                            if let Some(mut sess) = db.get_acp_session(&self.acp_session_id)?
+                                && sess.state.is_active()
+                            {
+                                sess.state = final_sess_state;
+                                if final_sess_state == AcpSessionState::Failed {
+                                    sess.last_error = Some(err_reason.to_owned());
+                                }
+                                sess.updated_at = now_ms;
+                                db.save_acp_session(&sess)?;
+                            }
+                            let (orch_count, orch_msgs) = db.reconcile_orchestration_for_thread(
+                                &self.thread_id,
+                                Some(&self.acp_session_id),
+                                now_ms,
+                                err_reason,
+                            )?;
+                            let _ = db.supersede_orphaned_permission_actions(now_ms)?;
+                            if let Some(ref mut msg) = finalized_msg
+                                && let Some(refreshed) = db.get_chat_message(&msg.id)?
+                            {
+                                *msg = refreshed;
+                            }
+                            Ok((finalized_msg, orch_count, orch_msgs))
+                        })
+                        .ok()
+                });
+                if let Some((finalized_msg, orch_count, orch_msgs)) = cleanup_res {
+                    if let Some(ref msg) = finalized_msg {
+                        self.server.emit_chat_delta(&self.thread_id, msg);
+                    }
+                    for extra in &orch_msgs {
+                        if finalized_msg.as_ref().is_none_or(|m| m.id != extra.id) {
+                            self.server.emit_chat_delta(&self.thread_id, extra);
+                        }
+                    }
+                    if orch_count > 0 || !orch_msgs.is_empty() {
+                        self.server
+                            .emit_orchestration_delta(&self.thread_id, None, None, None);
+                    }
+                    self.server.wake_runtime();
+                }
+            }
+        }
         if let Some(hook) = self
             .server
             .acp_runtime
@@ -857,6 +963,18 @@ pub(crate) fn reconcile_startup_db(db: Db<'_>, now_ms: u64) -> Result<ReconcileR
                 "failed",
                 now_ms,
             );
+        }
+    }
+    // Re-queue any in-flight ACP-backed `MergeBatch` (`state == "running"`, `thread_id.is_some()`)
+    // whose in-memory `MergeBatchTurnHook` and ACP process were lost across a restart so
+    // `pump_merge_batches` automatically resumes `@merger` on the preserved `_merge_queue`
+    // worktree with a fresh live hook (and zero leaked `max_agents` slots while queued).
+    for mut batch in db.list::<canban_types::MergeBatch>()? {
+        if batch.state == "running" && batch.thread_id.is_some() {
+            batch.state = "queued".into();
+            batch.started_at = None;
+            batch.updated_at = now_ms;
+            db.save(&batch)?;
         }
     }
     Ok(ReconcileReport {
@@ -2639,6 +2757,7 @@ impl AppServer {
             );
         }
         if let Some(target) = outbound_target {
+            self.persist_pending_channel_reply_target(&assistant_msg_id, &target);
             self.channel_runtime
                 .lock()
                 .unwrap()
@@ -2651,6 +2770,7 @@ impl AppServer {
             server: Arc::clone(self),
             thread_id: canonical_tid,
             assistant_msg_id: assistant_msg_id.clone(),
+            acp_session_id: acp_session_id.clone(),
         };
         handle.spawn(async move {
             let _turn_guard = guard;
@@ -2783,6 +2903,7 @@ impl AppServer {
             server: Arc::clone(self),
             thread_id: canonical_tid,
             assistant_msg_id: assistant_msg_id.clone(),
+            acp_session_id: acp_session_id.clone(),
         };
         if let Err(err) = self
             .drive_acp_turn(
@@ -3771,6 +3892,22 @@ impl AppServer {
         )?;
         if !transitioned {
             cleanup_on_cancel(Some(&active_mcp_session_id));
+            if cancel.is_cancelled() {
+                self.finalize_acp_turn(
+                    &assistant_msg_id,
+                    &thread.id,
+                    &acp_session_id,
+                    ChatMessageStatus::Interrupted,
+                    AcpSessionState::Interrupted,
+                    None,
+                );
+            } else {
+                self.mark_acp_turn_failed(
+                    &assistant_msg_id,
+                    &acp_session_id,
+                    "ACP session state changed unexpectedly before turn started",
+                );
+            }
             return Ok(());
         }
 
@@ -4522,12 +4659,7 @@ impl AppServer {
                         changed = true;
                     }
                 }
-                if let Some(mut sess) = db.latest_acp_session_for_thread(thread_id)?
-                    && sess.state.is_active()
-                {
-                    sess.state = AcpSessionState::Interrupted;
-                    sess.updated_at = now_ms;
-                    db.save_acp_session(&sess)?;
+                if db.mark_active_acp_sessions_interrupted_for_thread(thread_id, now_ms)? > 0 {
                     changed = true;
                 }
                 let (orch_reconciled, orch_msgs) = db.reconcile_orchestration_for_thread(
@@ -4539,16 +4671,23 @@ impl AppServer {
                 if orch_reconciled > 0 || !orch_msgs.is_empty() {
                     changed = true;
                 }
-                // Refresh interrupted messages so emitted chat.delta reflects reconciled inline parts.
+                let superseded_perms = db.supersede_orphaned_permission_actions(now_ms)?;
+                if superseded_perms > 0 {
+                    changed = true;
+                }
+                // Refresh interrupted messages so emitted chat.delta reflects reconciled inline parts
+                // (orchestration updates and superseded permission ActionCards).
                 for msg in &mut interrupted {
-                    if let Some(refreshed) = orch_msgs.iter().find(|m| m.id == msg.id) {
+                    if let Some(refreshed) = db.get_chat_message(&msg.id)? {
+                        *msg = refreshed;
+                    } else if let Some(refreshed) = orch_msgs.iter().find(|m| m.id == msg.id) {
                         *msg = refreshed.clone();
                     }
                 }
-                db.supersede_orphaned_permission_actions(now_ms)?;
                 Ok((changed, interrupted, orch_reconciled, orch_msgs))
             })?;
         for msg in &interrupted_msgs {
+            self.clear_pending_channel_reply_target(&msg.id);
             self.emit_chat_delta(thread_id, msg);
             if let Some(hook) = self.acp_runtime.take_delegation_writeback(&msg.id) {
                 self.apply_delegation_writeback(
@@ -4812,11 +4951,7 @@ impl AppServer {
             if msg_status == ChatMessageStatus::Completed {
                 self.deliver_channel_outbound_reply(thread_id, msg);
             } else {
-                self.channel_runtime
-                    .lock()
-                    .unwrap()
-                    .pending_reply_targets
-                    .remove(&msg.id);
+                self.clear_pending_channel_reply_target(&msg.id);
             }
             if msg_status == ChatMessageStatus::Completed {
                 let preview = msg
@@ -4873,11 +5008,7 @@ impl AppServer {
             .lock()
             .unwrap()
             .remove(msg_id);
-        self.channel_runtime
-            .lock()
-            .unwrap()
-            .pending_reply_targets
-            .remove(msg_id);
+        self.clear_pending_channel_reply_target(msg_id);
         let now_ms = self.now_ms();
         let mut thread_id_opt = None;
         let (final_msg, orch_reconciled, orch_updated_msgs) = {
