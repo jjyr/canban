@@ -22,6 +22,7 @@ use canban_bots::{
     ChatMessageStatus,
 };
 use canban_client::push::{PushFrame, open_async_subscribe};
+use canban_mcp::{JSONRPC_VERSION, JsonRpcId, JsonRpcRequest};
 use canban_transport::TcpAuthMode;
 use canban_types::{AppEvent, FailpointAction, unqualified_entity_id};
 use canban_ui::{BackendRefreshAction, backend::BackendEvent, plan_backend_events};
@@ -38,6 +39,18 @@ use crate::{
 };
 
 const REMOTE_HOST: &str = "remote-a";
+
+fn mcp_tool_call(id: i64, name: &str, arguments: Value) -> JsonRpcRequest {
+    JsonRpcRequest {
+        jsonrpc: JSONRPC_VERSION.to_owned(),
+        id: Some(JsonRpcId::Number(id)),
+        method: "tools/call".to_owned(),
+        params: json!({
+            "name": name,
+            "arguments": arguments,
+        }),
+    }
+}
 
 fn remote_call(world: &mut SimWorld, method: &str, mut params: Value) -> Result<Value> {
     if let Some(obj) = params.as_object_mut() {
@@ -1194,7 +1207,11 @@ pub fn run(seed: u64) -> Result<u64> {
                 .and_then(|s| s.provider_session_id.clone())
                 .context("expected provider_session_id for agy_thread_id before session/load")?
         };
-        let _ = remote_call(world, "chat.cancel", json!({ "thread_id": agy_thread_id }))?;
+        // [B-SETUP] evict warm `agy` process (since `chat.cancel` preserves warm sessions) to force `session/load`
+        world
+            .server(REMOTE_HOST)
+            .unwrap()
+            .evict_live_session(&raw_agy_thread_id);
         acp.enqueue_turn(SimAcpScriptedTurn {
             updates: vec![json!({
                 "sessionUpdate": "agent_message_chunk",
@@ -2170,6 +2187,593 @@ pub fn run(seed: u64) -> Result<u64> {
                 "virtual card thread '{vcard_tid}' must be materialized and persisted after chat.new_context"
             );
             world.hit("acp.card_thread_new_context_persisted");
+        }
+
+        // 10. Warm ACP session preservation across clean `chat.steer` / `chat.cancel`,
+        //     bounded-timeout fallback respawn on hung cancel, and `chat.new_context` eviction.
+        {
+            let warm_tid = remote_call(
+                world,
+                "chat.thread.create",
+                json!({
+                    "scope_id": canban_types::GLOBAL_PROJECT_ID,
+                    "title": format!("Warm cancel & steer {seed}"),
+                }),
+            )?["thread"]["id"]
+                .as_str()
+                .context("warm cancel thread missing id")?
+                .to_owned();
+            let raw_warm_tid = unqualified_entity_id(&warm_tid).to_owned();
+
+            // Establish initial warm ACP child process on `warm_tid`.
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Warm session established." }
+                })],
+                ..SimAcpScriptedTurn::default()
+            });
+            let init_send = remote_call(
+                world,
+                "chat.send",
+                json!({
+                    "thread_id": warm_tid,
+                    "client_request_key": format!("warm-init-{seed}"),
+                    "text": "Initialize warm ACP process",
+                }),
+            )?;
+            let raw_init_aid = unqualified_entity_id(
+                init_send["assistant_message_id"]
+                    .as_str()
+                    .context("warm init missing assistant_message_id")?,
+            )
+            .to_owned();
+            world.wait_until(10_000, |w| {
+                // [B-ORACLE] poll remote-a DB for initial warm turn completion
+                let srv = w.server(REMOTE_HOST).unwrap();
+                let list = srv.call(
+                    "chat.messages.list",
+                    json!({ "thread_id": raw_warm_tid, "limit": 20 }),
+                )?;
+                let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+                Ok(msgs
+                    .iter()
+                    .any(|m| m.id == raw_init_aid && m.status == ChatMessageStatus::Completed))
+            })?;
+
+            let warm_provider_sid = {
+                // [B-ORACLE] inspect provider_session_id for warm_tid
+                let snap = world.server(REMOTE_HOST).unwrap().snapshot()?;
+                snap.acp_sessions
+                    .iter()
+                    .find(|s| s.thread_id == raw_warm_tid)
+                    .and_then(|s| s.provider_session_id.clone())
+                    .context("expected provider_session_id on warm_tid")?
+            };
+            let extract_mcp_token = |psid: &str| -> Result<String> {
+                let rec = acp
+                    .session_record(psid)
+                    .context("SimAcpSessionRecord missing for warm_tid")?;
+                rec.mcp_servers
+                    .iter()
+                    .flat_map(|s| s.env.iter())
+                    .find(|e| e.name == "CANBAN_MCP_TOKEN")
+                    .map(|e| e.value.clone())
+                    .context("CANBAN_MCP_TOKEN missing in ACP session mcp_servers")
+            };
+            let warm_mcp_token = extract_mcp_token(&warm_provider_sid)?;
+            {
+                // [B-ORACLE] verify initial MCP token is valid before steer/cancel
+                let resp = world
+                    .server(REMOTE_HOST)
+                    .unwrap()
+                    .mcp_call_in_process(
+                        &warm_mcp_token,
+                        mcp_tool_call(700, "canban_list_needs_you", json!({})),
+                    )
+                    .context("initial warm MCP call returned None")?;
+                ensure!(
+                    resp.error.is_none(),
+                    "initial warm MCP token should be valid, got: {resp:?}"
+                );
+            }
+
+            // (10a) Warm `chat.steer` reuses the EXACT same ACP child process and MCP token.
+            let conns_before_steer = acp.state().lock().unwrap().connections;
+            let loads_before_steer = acp
+                .session_record(&warm_provider_sid)
+                .map_or(0, |r| r.load_count);
+            let cancels_before_steer = acp.state().lock().unwrap().received_cancels.len();
+
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "Slow turn streaming..." }
+                    }),
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": " SHOULD_BE_CANCELLED" }
+                    }),
+                ],
+                inter_chunk_delay_ms: 4_000,
+                ..SimAcpScriptedTurn::default()
+            });
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Steered cleanly on warm ACP child." }
+                })],
+                ..SimAcpScriptedTurn::default()
+            });
+
+            let slow_send = remote_call(
+                world,
+                "chat.send",
+                json!({
+                    "thread_id": warm_tid,
+                    "client_request_key": format!("warm-steer-slow-{seed}"),
+                    "text": "Start slow streaming turn for warm steer",
+                }),
+            )?;
+            let raw_slow_aid = unqualified_entity_id(
+                slow_send["assistant_message_id"]
+                    .as_str()
+                    .context("warm slow send missing assistant_message_id")?,
+            )
+            .to_owned();
+            world.wait_until(10_000, |w| {
+                // [B-ORACLE] wait until slow turn emits first partial chunk while Streaming
+                let srv = w.server(REMOTE_HOST).unwrap();
+                let list = srv.call(
+                    "chat.messages.list",
+                    json!({ "thread_id": raw_warm_tid, "limit": 20 }),
+                )?;
+                let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+                Ok(msgs.iter().any(|m| {
+                    m.id == raw_slow_aid
+                        && m.status == ChatMessageStatus::Streaming
+                        && m.parts.iter().any(|p| match p {
+                            ChatContentPart::Text { text } => text.contains("Slow turn streaming"),
+                            _ => false,
+                        })
+                }))
+            })?;
+
+            let warm_steer_res = remote_call(
+                world,
+                "chat.steer",
+                json!({
+                    "thread_id": warm_tid,
+                    "client_request_key": format!("warm-steer-next-{seed}"),
+                    "text": "Steer onto warm child without cold respawn",
+                }),
+            )?;
+            ensure!(
+                warm_steer_res["steered"].as_bool() == Some(true)
+                    && warm_steer_res["cancelled_previous"].as_bool() == Some(true),
+                "expected warm chat.steer to cancel active turn: {warm_steer_res}"
+            );
+            let raw_steered_aid = unqualified_entity_id(
+                warm_steer_res["assistant_message_id"]
+                    .as_str()
+                    .context("warm steer missing assistant_message_id")?,
+            )
+            .to_owned();
+            world.wait_until(10_000, |w| {
+                // [B-ORACLE] poll remote-a DB for steered turn completion
+                let srv = w.server(REMOTE_HOST).unwrap();
+                let list = srv.call(
+                    "chat.messages.list",
+                    json!({ "thread_id": raw_warm_tid, "limit": 20 }),
+                )?;
+                let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+                Ok(msgs
+                    .iter()
+                    .any(|m| m.id == raw_steered_aid && m.status == ChatMessageStatus::Completed))
+            })?;
+
+            let conns_after_steer = acp.state().lock().unwrap().connections;
+            let loads_after_steer = acp
+                .session_record(&warm_provider_sid)
+                .map_or(0, |r| r.load_count);
+            let cancels_after_steer = acp.state().lock().unwrap().received_cancels.len();
+            let max_conc_steer = acp
+                .max_concurrent_prompts_by_thread()
+                .get(&raw_warm_tid)
+                .copied()
+                .unwrap_or(0);
+            ensure!(
+                cancels_after_steer == cancels_before_steer + 1,
+                "warm chat.steer must send session/cancel (before={cancels_before_steer}, after={cancels_after_steer})"
+            );
+            ensure!(
+                conns_after_steer == conns_before_steer,
+                "warm chat.steer MUST reuse existing ACP process without cold respawn (before={conns_before_steer}, after={conns_after_steer})"
+            );
+            ensure!(
+                loads_after_steer == loads_before_steer,
+                "warm chat.steer MUST NOT run session/load (before={loads_before_steer}, after={loads_after_steer})"
+            );
+            ensure!(
+                max_conc_steer <= 1,
+                "warm chat.steer MUST serialize prompts with zero dual-process race (max_concurrent={max_conc_steer})"
+            );
+            {
+                // [B-ORACLE] verify preserved MCP token still works after warm steer
+                let resp = world
+                    .server(REMOTE_HOST)
+                    .unwrap()
+                    .mcp_call_in_process(
+                        &warm_mcp_token,
+                        mcp_tool_call(701, "canban_list_needs_you", json!({})),
+                    )
+                    .context("post-steer warm MCP call returned None")?;
+                ensure!(
+                    resp.error.is_none(),
+                    "preserved MCP token MUST still work after warm chat.steer, got: {resp:?}"
+                );
+            }
+            let _ = assert_thread_network_matches_server_db(world, &warm_tid)?;
+            world.hit("acp.warm_session_reused_on_steer");
+
+            // (10b) Warm `chat.cancel` + subsequent `chat.send` reuses the EXACT same ACP process.
+            let conns_before_cancel = acp.state().lock().unwrap().connections;
+            let loads_before_cancel = acp
+                .session_record(&warm_provider_sid)
+                .map_or(0, |r| r.load_count);
+            let cancels_before_cancel = acp.state().lock().unwrap().received_cancels.len();
+
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "Cancellable warm turn..." }
+                    }),
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": " SHOULD_NOT_FINISH" }
+                    }),
+                ],
+                inter_chunk_delay_ms: 4_000,
+                ..SimAcpScriptedTurn::default()
+            });
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Follow-up after warm cancel." }
+                })],
+                ..SimAcpScriptedTurn::default()
+            });
+
+            let cancel_slow_send = remote_call(
+                world,
+                "chat.send",
+                json!({
+                    "thread_id": warm_tid,
+                    "client_request_key": format!("warm-cancel-slow-{seed}"),
+                    "text": "Start slow turn for warm cancel",
+                }),
+            )?;
+            let raw_cancel_slow_aid = unqualified_entity_id(
+                cancel_slow_send["assistant_message_id"]
+                    .as_str()
+                    .context("warm cancel slow send missing assistant_message_id")?,
+            )
+            .to_owned();
+            world.wait_until(10_000, |w| {
+                // [B-ORACLE] wait until slow turn emits first chunk while Streaming
+                let srv = w.server(REMOTE_HOST).unwrap();
+                let list = srv.call(
+                    "chat.messages.list",
+                    json!({ "thread_id": raw_warm_tid, "limit": 20 }),
+                )?;
+                let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+                Ok(msgs.iter().any(|m| {
+                    m.id == raw_cancel_slow_aid
+                        && m.status == ChatMessageStatus::Streaming
+                        && m.parts.iter().any(|p| match p {
+                            ChatContentPart::Text { text } => {
+                                text.contains("Cancellable warm turn")
+                            }
+                            _ => false,
+                        })
+                }))
+            })?;
+
+            let _ = remote_call(world, "chat.cancel", json!({ "thread_id": warm_tid }))?;
+            world.wait_until(10_000, |w| {
+                // [B-ORACLE] wait until cancelled message is Interrupted
+                let srv = w.server(REMOTE_HOST).unwrap();
+                let list = srv.call(
+                    "chat.messages.list",
+                    json!({ "thread_id": raw_warm_tid, "limit": 20 }),
+                )?;
+                let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+                Ok(msgs.iter().any(|m| {
+                    m.id == raw_cancel_slow_aid && m.status == ChatMessageStatus::Interrupted
+                }))
+            })?;
+            world.advance(Duration::from_millis(50))?;
+
+            let post_cancel_send = remote_call(
+                world,
+                "chat.send",
+                json!({
+                    "thread_id": warm_tid,
+                    "client_request_key": format!("warm-post-cancel-{seed}"),
+                    "text": "Send follow-up after warm cancel",
+                }),
+            )?;
+            let raw_post_cancel_aid = unqualified_entity_id(
+                post_cancel_send["assistant_message_id"]
+                    .as_str()
+                    .context("post-cancel send missing assistant_message_id")?,
+            )
+            .to_owned();
+            world.wait_until(10_000, |w| {
+                // [B-ORACLE] wait until follow-up turn completes
+                let srv = w.server(REMOTE_HOST).unwrap();
+                let list = srv.call(
+                    "chat.messages.list",
+                    json!({ "thread_id": raw_warm_tid, "limit": 20 }),
+                )?;
+                let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+                Ok(msgs.iter().any(|m| {
+                    m.id == raw_post_cancel_aid && m.status == ChatMessageStatus::Completed
+                }))
+            })?;
+
+            let conns_after_cancel = acp.state().lock().unwrap().connections;
+            let loads_after_cancel = acp
+                .session_record(&warm_provider_sid)
+                .map_or(0, |r| r.load_count);
+            let cancels_after_cancel = acp.state().lock().unwrap().received_cancels.len();
+            ensure!(
+                cancels_after_cancel == cancels_before_cancel + 1,
+                "warm chat.cancel must send session/cancel (before={cancels_before_cancel}, after={cancels_after_cancel})"
+            );
+            ensure!(
+                conns_after_cancel == conns_before_cancel,
+                "chat.cancel + chat.send MUST reuse warm ACP process (before={conns_before_cancel}, after={conns_after_cancel})"
+            );
+            ensure!(
+                loads_after_cancel == loads_before_cancel,
+                "chat.cancel + chat.send MUST NOT run session/load (before={loads_before_cancel}, after={loads_after_cancel})"
+            );
+            {
+                // [B-ORACLE] verify preserved MCP token still works after warm cancel + send
+                let resp = world
+                    .server(REMOTE_HOST)
+                    .unwrap()
+                    .mcp_call_in_process(
+                        &warm_mcp_token,
+                        mcp_tool_call(702, "canban_list_needs_you", json!({})),
+                    )
+                    .context("post-cancel warm MCP call returned None")?;
+                ensure!(
+                    resp.error.is_none(),
+                    "preserved MCP token MUST still work after warm chat.cancel, got: {resp:?}"
+                );
+            }
+            world.hit("acp.warm_session_reused_on_cancel");
+
+            // (10c) Hung cancel past the 5s settle timeout falls back cleanly to evict + respawn + `session/load`.
+            let conns_before_hung = acp.state().lock().unwrap().connections;
+            let loads_before_hung = acp
+                .session_record(&warm_provider_sid)
+                .map_or(0, |r| r.load_count);
+            // [B-SETUP] arm failpoint simulating an unresponsive ACP child ignoring session/cancel
+            world.failpoints(REMOTE_HOST).arm(
+                "acp.cancel.drop_wire_notification",
+                FailpointAction::FailOnce(
+                    "simulate unresponsive ACP child ignoring session/cancel".into(),
+                ),
+            );
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "Hung turn before timeout..." }
+                    }),
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": " SHOULD_NEVER_ARRIVE" }
+                    }),
+                ],
+                inter_chunk_delay_ms: 15_000,
+                ..SimAcpScriptedTurn::default()
+            });
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Recovered cleanly via bounded timeout respawn + session/load." }
+                })],
+                ..SimAcpScriptedTurn::default()
+            });
+
+            let hung_send = remote_call(
+                world,
+                "chat.send",
+                json!({
+                    "thread_id": warm_tid,
+                    "client_request_key": format!("warm-hung-slow-{seed}"),
+                    "text": "Start hung turn that ignores cancel",
+                }),
+            )?;
+            let raw_hung_aid = unqualified_entity_id(
+                hung_send["assistant_message_id"]
+                    .as_str()
+                    .context("hung send missing assistant_message_id")?,
+            )
+            .to_owned();
+            world.wait_until(10_000, |w| {
+                // [B-ORACLE] wait until hung turn emits first partial chunk while Streaming
+                let srv = w.server(REMOTE_HOST).unwrap();
+                let list = srv.call(
+                    "chat.messages.list",
+                    json!({ "thread_id": raw_warm_tid, "limit": 20 }),
+                )?;
+                let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+                Ok(msgs.iter().any(|m| {
+                    m.id == raw_hung_aid
+                        && m.status == ChatMessageStatus::Streaming
+                        && m.parts.iter().any(|p| match p {
+                            ChatContentPart::Text { text } => {
+                                text.contains("Hung turn before timeout")
+                            }
+                            _ => false,
+                        })
+                }))
+            })?;
+
+            let hung_steer_res = remote_call(
+                world,
+                "chat.steer",
+                json!({
+                    "thread_id": warm_tid,
+                    "client_request_key": format!("warm-hung-steer-{seed}"),
+                    "text": "Steer past hung cancel via bounded 5s timeout fallback",
+                }),
+            )?;
+            let raw_hung_steered_aid = unqualified_entity_id(
+                hung_steer_res["assistant_message_id"]
+                    .as_str()
+                    .context("hung steer missing assistant_message_id")?,
+            )
+            .to_owned();
+            // Must settle shortly after the 5_000ms virtual-clock settle timeout (well under 12s).
+            world.wait_until(12_000, |w| {
+                // [B-ORACLE] poll remote-a DB for timeout-fallback steered turn completion
+                let srv = w.server(REMOTE_HOST).unwrap();
+                let list = srv.call(
+                    "chat.messages.list",
+                    json!({ "thread_id": raw_warm_tid, "limit": 30 }),
+                )?;
+                let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+                Ok(msgs.iter().any(|m| {
+                    m.id == raw_hung_steered_aid && m.status == ChatMessageStatus::Completed
+                }))
+            })?;
+            world.failpoints(REMOTE_HOST).clear();
+
+            let conns_after_hung = acp.state().lock().unwrap().connections;
+            let loads_after_hung = acp
+                .session_record(&warm_provider_sid)
+                .map_or(0, |r| r.load_count);
+            ensure!(
+                conns_after_hung == conns_before_hung + 1,
+                "hung cancel timeout MUST evict and respawn exactly 1 fresh ACP process (before={conns_before_hung}, after={conns_after_hung})"
+            );
+            ensure!(
+                loads_after_hung == loads_before_hung + 1,
+                "hung cancel respawn MUST resume via session/load (before={loads_before_hung}, after={loads_after_hung})"
+            );
+            {
+                // [B-ORACLE] old MCP token from evicted hung session MUST be revoked
+                let old_resp = world
+                    .server(REMOTE_HOST)
+                    .unwrap()
+                    .mcp_call_in_process(
+                        &warm_mcp_token,
+                        mcp_tool_call(703, "canban_list_needs_you", json!({})),
+                    )
+                    .context("old evicted MCP call returned None")?;
+                ensure!(
+                    old_resp.error.is_some(),
+                    "evicted hung session MCP token MUST be revoked, got: {old_resp:?}"
+                );
+                // And the newly respawned session's MCP token MUST work!
+                let respawned_mcp_token = acp
+                    .state()
+                    .lock()
+                    .unwrap()
+                    .launched_configs
+                    .last()
+                    .and_then(|cfg| cfg.mcp_bridge.as_ref())
+                    .map(|b| b.mcp_token.clone())
+                    .context("respawned AcpLaunchConfig missing mcp_bridge token")?;
+                ensure!(
+                    respawned_mcp_token != warm_mcp_token,
+                    "respawned ACP session must receive a fresh MCP token"
+                );
+                let new_resp = world
+                    .server(REMOTE_HOST)
+                    .unwrap()
+                    .mcp_call_in_process(
+                        &respawned_mcp_token,
+                        mcp_tool_call(704, "canban_list_needs_you", json!({})),
+                    )
+                    .context("respawned MCP call returned None")?;
+                ensure!(
+                    new_resp.error.is_none(),
+                    "respawned ACP session MCP token MUST be valid, got: {new_resp:?}"
+                );
+
+                // (10d) `chat.new_context` STILL evicts warm session and revokes MCP token.
+                let conns_before_nc = acp.state().lock().unwrap().connections;
+                let _ = remote_call(world, "chat.new_context", json!({ "thread_id": warm_tid }))?;
+                ensure!(
+                    !world
+                        .server(REMOTE_HOST)
+                        .unwrap()
+                        .has_live_acp_session(&raw_warm_tid),
+                    "chat.new_context MUST evict warm live session"
+                );
+                let nc_revoked_resp = world
+                    .server(REMOTE_HOST)
+                    .unwrap()
+                    .mcp_call_in_process(
+                        &respawned_mcp_token,
+                        mcp_tool_call(705, "canban_list_needs_you", json!({})),
+                    )
+                    .context("post-new_context MCP call returned None")?;
+                ensure!(
+                    nc_revoked_resp.error.is_some(),
+                    "chat.new_context MUST revoke warm session MCP token, got: {nc_revoked_resp:?}"
+                );
+                acp.enqueue_turn(SimAcpScriptedTurn {
+                    updates: vec![json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "Fresh context after eviction." }
+                    })],
+                    ..SimAcpScriptedTurn::default()
+                });
+                let nc_send = remote_call(
+                    world,
+                    "chat.send",
+                    json!({
+                        "thread_id": warm_tid,
+                        "client_request_key": format!("warm-nc-send-{seed}"),
+                        "text": "Fresh turn after new_context",
+                    }),
+                )?;
+                let raw_nc_aid = unqualified_entity_id(
+                    nc_send["assistant_message_id"]
+                        .as_str()
+                        .context("nc send missing assistant_message_id")?,
+                )
+                .to_owned();
+                world.wait_until(10_000, |w| {
+                    // [B-ORACLE] wait for post-new_context turn completion
+                    let srv = w.server(REMOTE_HOST).unwrap();
+                    let list = srv.call(
+                        "chat.messages.list",
+                        json!({ "thread_id": raw_warm_tid, "limit": 30 }),
+                    )?;
+                    let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+                    Ok(msgs
+                        .iter()
+                        .any(|m| m.id == raw_nc_aid && m.status == ChatMessageStatus::Completed))
+                })?;
+                let conns_after_nc = acp.state().lock().unwrap().connections;
+                ensure!(
+                    conns_after_nc == conns_before_nc + 1,
+                    "chat.new_context MUST force a fresh ACP spawn (before={conns_before_nc}, after={conns_after_nc})"
+                );
+            }
+            world.hit("acp.cancel_fallback_respawn_verified");
+            oracle.check_step_invariants(world)?;
         }
 
         world.heal_and_quiesce(15_000)?;
