@@ -1422,7 +1422,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                         chrome_button_disabled(
                             Icon::Archive,
                             "Archive Card",
-                            move || ui.current_card().is_some_and(|c| ui.is_entity_pending(&c.id)),
+                            move || ui.current_card().is_some_and(|c| ui.is_entity_mutating(&c.id)),
                             move |_| {
                                 if let Some(c) = ui.current_card() {
                                     crate::card_actions::apply(
@@ -1695,7 +1695,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                                         resolve::busy(ui)
                                             || ui
                                                 .current_card()
-                                                .is_some_and(|c| ui.is_entity_pending(&c.id))
+                                                .is_some_and(|c| ui.is_entity_mutating(&c.id))
                                     }),
                                 ),
                         ),
@@ -1718,7 +1718,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                                         resolve::busy(ui)
                                             || ui
                                                 .current_card()
-                                                .is_some_and(|c| ui.is_entity_pending(&c.id))
+                                                .is_some_and(|c| ui.is_entity_mutating(&c.id))
                                     }),
                                 ),
                         ),

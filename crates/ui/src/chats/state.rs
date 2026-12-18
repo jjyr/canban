@@ -3220,7 +3220,7 @@ pub fn update_conversation_orchestrator(
     if thread_id.is_empty() {
         return;
     }
-    if ui.has_rpc_dispatcher() && ui.is_entity_pending_untracked(&thread_id) {
+    if ui.has_rpc_dispatcher() && ui.is_entity_mutating_untracked(&thread_id) {
         return;
     }
     let normalized = orchestrator.and_then(OrchestratorConfig::into_non_empty);
@@ -3244,7 +3244,7 @@ pub fn update_conversation_orchestrator(
         ui.notify("Orchestrator updated");
         return;
     }
-    let op_id = ui.begin_in_flight(
+    let guard = ui.begin_in_flight_guard(
         thread_id,
         InFlightMutationKind::ThreadOrchestrator {
             orchestrator: normalized,
@@ -3252,15 +3252,11 @@ pub fn update_conversation_orchestrator(
     );
     dispatch_complete_concurrent(ui, "chat.thread.update", params, move |res| match res {
         Ok(_) => {
-            ui.finish_in_flight(op_id, true, None);
+            guard.finish(true, None);
             ui.notify("Orchestrator updated");
         }
         Err(err) => {
-            ui.finish_in_flight(
-                op_id,
-                false,
-                Some(format!("Failed to update orchestrator: {err}")),
-            );
+            guard.finish(false, Some(format!("Failed to update orchestrator: {err}")));
         }
     });
 }
@@ -3269,7 +3265,7 @@ pub fn update_conversation_effort(ui: Ui, thread_id: String, reasoning_effort: O
     if thread_id.is_empty() {
         return;
     }
-    if ui.has_rpc_dispatcher() && ui.is_entity_pending_untracked(&thread_id) {
+    if ui.has_rpc_dispatcher() && ui.is_entity_mutating_untracked(&thread_id) {
         return;
     }
     let normalized = reasoning_effort
@@ -3297,7 +3293,7 @@ pub fn update_conversation_effort(ui: Ui, thread_id: String, reasoning_effort: O
         ui.notify("Effort updated");
         return;
     }
-    let op_id = ui.begin_in_flight(
+    let guard = ui.begin_in_flight_guard(
         thread_id,
         InFlightMutationKind::ThreadEffort {
             reasoning_effort: normalized,
@@ -3305,15 +3301,11 @@ pub fn update_conversation_effort(ui: Ui, thread_id: String, reasoning_effort: O
     );
     dispatch_complete_concurrent(ui, "chat.thread.update", params, move |res| match res {
         Ok(_) => {
-            ui.finish_in_flight(op_id, true, None);
+            guard.finish(true, None);
             ui.notify("Effort updated");
         }
         Err(err) => {
-            ui.finish_in_flight(
-                op_id,
-                false,
-                Some(format!("Failed to update effort: {err}")),
-            );
+            guard.finish(false, Some(format!("Failed to update effort: {err}")));
         }
     });
 }
@@ -4076,7 +4068,7 @@ pub fn update_conversation(
         return;
     }
 
-    if ui.is_entity_pending_untracked(&thread_id) {
+    if ui.is_entity_mutating_untracked(&thread_id) {
         return;
     }
 
@@ -4088,9 +4080,7 @@ pub fn update_conversation(
             .map(|t| InFlightMutationKind::ThreadRename { title: t.clone() })
     };
     let was_selected = ui.chats.selected_thread.try_get().as_deref() == Some(thread_id.as_str());
-    let op_id = in_flight_kind
-        .map(|kind| ui.begin_in_flight(thread_id.clone(), kind))
-        .unwrap_or(0);
+    let guard = in_flight_kind.map(|kind| ui.begin_in_flight_guard(thread_id.clone(), kind));
     let _ = ui.chats.rename_conv_open.try_set(false);
     if archived == Some(true) && was_selected {
         open_main(ui);
@@ -4099,7 +4089,9 @@ pub fn update_conversation(
     let tid_cb = thread_id.clone();
     dispatch_complete_concurrent(ui, "chat.thread.update", params, move |res| match res {
         Ok(_) => {
-            ui.finish_in_flight(op_id, true, None);
+            if let Some(guard) = guard {
+                guard.finish(true, None);
+            }
             if archived == Some(true)
                 && ui.chats.selected_thread.try_get().as_deref() == Some(tid_cb.as_str())
             {
@@ -4111,11 +4103,12 @@ pub fn update_conversation(
             }
         }
         Err(err) => {
-            ui.finish_in_flight(
-                op_id,
-                false,
-                Some(format!("Failed to update conversation: {err}")),
-            );
+            let notice = Some(format!("Failed to update conversation: {err}"));
+            if let Some(guard) = guard {
+                guard.finish(false, notice);
+            } else if let Some(msg) = notice {
+                ui.notify_error(msg);
+            }
             if archived == Some(true) && was_selected {
                 open_thread(ui, tid_cb);
             }
@@ -4199,12 +4192,12 @@ pub fn delete_conversation(ui: Ui, thread_id: String) {
         return;
     }
 
-    if ui.is_entity_pending_untracked(&thread_id) {
+    if ui.is_entity_mutating_untracked(&thread_id) {
         return;
     }
 
     let was_selected = ui.chats.selected_thread.try_get().as_deref() == Some(thread_id.as_str());
-    let op_id = ui.begin_in_flight(thread_id.clone(), InFlightMutationKind::ThreadDelete);
+    let guard = ui.begin_in_flight_guard(thread_id.clone(), InFlightMutationKind::ThreadDelete);
     let _ = ui.chats.conv_menu_open.try_set(false);
     if was_selected {
         open_main(ui);
@@ -4218,15 +4211,11 @@ pub fn delete_conversation(ui: Ui, thread_id: String) {
     dispatch_complete_concurrent(ui, "chat.thread.delete", params, move |res| match res {
         Ok(_) => {
             clear_thread_local_state(ui, &tid_cb);
-            ui.finish_in_flight(op_id, true, None);
+            guard.finish(true, None);
             ui.notify("Conversation deleted");
         }
         Err(err) => {
-            ui.finish_in_flight(
-                op_id,
-                false,
-                Some(format!("Failed to delete conversation: {err}")),
-            );
+            guard.finish(false, Some(format!("Failed to delete conversation: {err}")));
             if was_selected {
                 open_thread(ui, tid_cb);
             }
@@ -5998,13 +5987,13 @@ fn mark_thread_read(ui: Ui, thread_id: String, sequence: u64) {
     if !needs_mark || ui.is_entity_pending_untracked(&thread_id) {
         return;
     }
-    let op_id = ui.begin_in_flight(thread_id.clone(), InFlightMutationKind::ThreadMarkRead);
+    let guard = ui.begin_in_flight_guard(thread_id.clone(), InFlightMutationKind::ThreadMarkRead);
     let mut params = json!({ "thread_id": thread_id, "sequence": sequence });
     if let Some(host_id) = remote_host_for_thread(ui, &thread_id) {
         params["host_id"] = json!(host_id);
     }
     dispatch_complete_concurrent(ui, "chat.mark_read", params, move |res| {
-        ui.finish_in_flight(op_id, res.is_ok(), None);
+        guard.finish(res.is_ok(), None);
     });
 }
 

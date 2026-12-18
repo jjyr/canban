@@ -725,7 +725,7 @@ fn archive_button(ui: Ui, card: Card) -> View {
     chrome_button_disabled(
         Icon::Archive,
         "Archive Card",
-        move || ui.is_entity_pending(&cid),
+        move || ui.is_entity_mutating(&cid),
         move |_| crate::card_actions::apply(ui, card.clone(), crate::card_actions::Action::Archive),
     )
     .w(px(22.))

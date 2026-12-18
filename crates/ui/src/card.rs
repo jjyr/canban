@@ -243,7 +243,7 @@ fn screen_inner(ui: Ui, embedded: Option<EmbeddedHeader>) -> impl IntoElement {
         let prev_marked = last_marked_read.get();
         last_marked_read.replace(target_seq);
         let cid = mark_read_card.clone();
-        if !crate::backend::is_connected() {
+        if !ui.has_rpc_dispatcher() {
             ui.snapshot.update(|s| {
                 let project_id = s
                     .cards
@@ -271,7 +271,7 @@ fn screen_inner(ui: Ui, embedded: Option<EmbeddedHeader>) -> impl IntoElement {
                 .map(|c| c.project_id.clone())
                 .unwrap_or_default()
         });
-        let op_id = ui.begin_in_flight(
+        let guard = ui.begin_in_flight_guard(
             cid.clone(),
             crate::presenter::submission::InFlightMutationKind::NotificationsRead {
                 project_id,
@@ -279,27 +279,27 @@ fn screen_inner(ui: Ui, embedded: Option<EmbeddedHeader>) -> impl IntoElement {
             },
         );
         ui.spawn(async move {
-            let cid_rpc = cid.clone();
-            let result = blocking(move || {
-                crate::routed_call(
+            let result = ui
+                .call_routed_async(
                     "notifications.read",
-                    serde_json::json!({ "card_id": cid_rpc, "sequence": target_seq }),
+                    serde_json::json!({ "card_id": cid, "sequence": target_seq }),
                     None,
                 )
-            })
-            .await;
-            if let Ok(Ok(value)) = result
+                .await;
+            if let Ok(value) = result
                 && let Ok(read) = serde_json::from_value::<canban_types::CardRead>(value)
             {
                 let _ = ui
                     .committed_writes
                     .try_with(|w| w.record_card_reads(&[read]));
-                ui.finish_in_flight(op_id, true, None);
+                guard.finish(true, None);
             } else {
-                ui.finish_in_flight(op_id, false, None);
-                if last_marked_read.get() == target_seq {
-                    last_marked_read.replace(prev_marked);
-                }
+                guard.finish(false, None);
+                let _ = last_marked_read.try_with(|v| {
+                    if *v == target_seq {
+                        *v = prev_marked;
+                    }
+                });
             }
         });
     });

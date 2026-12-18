@@ -206,7 +206,7 @@ fn conversation_row(ui: Ui, entry: model::ConversationEntry) -> impl IntoElement
     let tid_restore = entry.thread_id.clone();
     let tid_delete = entry.thread_id.clone();
     let tid_pending = entry.thread_id.clone();
-    let pending = computed(move || ui.is_entity_pending(&tid_pending));
+    let pending = computed(move || ui.is_entity_mutating(&tid_pending));
     let confirm_delete = signal(false);
 
     let ts = if entry.last_message_at > 0 {
@@ -430,7 +430,7 @@ fn card_row(ui: Ui, entry: model::Entry) -> impl IntoElement {
                                 crate::card_actions::Action::Restore,
                             )
                         })
-                        .disabled(move || ui.is_entity_pending(&cid)),
+                        .disabled(move || ui.is_entity_mutating(&cid)),
                     )
                 }),
         );

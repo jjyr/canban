@@ -80,7 +80,7 @@ pub fn apply(ui: Ui, card: Card, action: Action) {
         Action::Remove => "card.remove",
         Action::Restore => "card.restore",
     };
-    if ui.is_entity_pending_untracked(&id) {
+    if ui.is_entity_mutating_untracked(&id) {
         return;
     }
     let kind = match action {
@@ -97,7 +97,7 @@ pub fn apply(ui: Ui, card: Card, action: Action) {
         .then(|| selected_card_thread_id(ui, &id))
         .flatten();
     let closed_view = prev_card == id && matches!(action, Action::Remove);
-    let op_id = ui.begin_in_flight(id.clone(), kind);
+    let guard = ui.begin_in_flight_guard(id.clone(), kind);
     if prev_thread.is_some() {
         fallback_archived_card_thread(ui);
     }
@@ -115,9 +115,9 @@ pub fn apply(ui: Ui, card: Card, action: Action) {
         method,
         json!({"card_id":id,"revision":card.revision}),
         move |res| match res {
-            Ok(_) => ui.finish_in_flight(op_id, true, None),
+            Ok(_) => guard.finish(true, None),
             Err(err) => {
-                ui.finish_in_flight(op_id, false, Some(format!("Failed to {verb} Card: {err}")));
+                guard.finish(false, Some(format!("Failed to {verb} Card: {err}")));
                 if let Some(tid) = prev_thread {
                     if ui.page.get_untracked() == "chats" {
                         crate::chats::state::open_thread(ui, tid);
@@ -136,7 +136,7 @@ pub fn apply(ui: Ui, card: Card, action: Action) {
 }
 pub fn items(ui: Ui, card: Card) -> Vec<MenuItem> {
     let inactive = card.archived_at.is_some() || card.removed_at.is_some();
-    let entity_busy = ui.is_entity_pending_untracked(&card.id);
+    let entity_busy = ui.is_entity_mutating_untracked(&card.id);
     let saved = card.clone();
     let mut items = vec![
         MenuItem::new(if inactive {

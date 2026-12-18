@@ -1476,7 +1476,7 @@ fn archive_or_restore_card(ui: Ui, card: Card, archive: bool) {
     } else {
         "card.restore"
     };
-    if ui.is_entity_pending_untracked(&id) {
+    if ui.is_entity_mutating_untracked(&id) {
         return;
     }
     let kind = if archive {
@@ -1486,16 +1486,16 @@ fn archive_or_restore_card(ui: Ui, card: Card, archive: bool) {
     } else {
         crate::presenter::submission::InFlightMutationKind::CardRestore
     };
-    let op_id = ui.begin_in_flight(id.clone(), kind);
+    let guard = ui.begin_in_flight_guard(id.clone(), kind);
     let verb = if archive { "archive" } else { "restore" };
     dispatch_complete_concurrent(
         ui,
         method,
         json!({ "card_id": id, "revision": card.revision }),
         move |res| match res {
-            Ok(_) => ui.finish_in_flight(op_id, true, None),
+            Ok(_) => guard.finish(true, None),
             Err(err) => {
-                ui.finish_in_flight(op_id, false, Some(format!("Failed to {verb} Card: {err}")));
+                guard.finish(false, Some(format!("Failed to {verb} Card: {err}")));
             }
         },
     );

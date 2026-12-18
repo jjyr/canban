@@ -1600,6 +1600,19 @@ pub enum InFlightMutationKind {
     },
 }
 
+impl InFlightMutationKind {
+    /// Passive read-cursor / notification acknowledgements that should never dim rows,
+    /// block navigation, or prevent concurrent user write mutations on the same entity.
+    pub fn is_passive_read(&self) -> bool {
+        matches!(
+            self,
+            Self::ThreadMarkRead
+                | Self::NotificationsRead { .. }
+                | Self::NotificationsReadAll { .. }
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InFlightMutation {
     pub op_id: u64,
@@ -1634,8 +1647,22 @@ impl InFlightMutations {
         self.entries.iter().any(|e| e.entity_id == entity_id)
     }
 
+    pub fn is_entity_mutating(&self, entity_id: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.entity_id == entity_id && !e.kind.is_passive_read())
+    }
+
     pub fn pending_entity_ids(&self) -> BTreeSet<String> {
         self.entries.iter().map(|e| e.entity_id.clone()).collect()
+    }
+
+    pub fn mutating_entity_ids(&self) -> BTreeSet<String> {
+        self.entries
+            .iter()
+            .filter(|e| !e.kind.is_passive_read())
+            .map(|e| e.entity_id.clone())
+            .collect()
     }
 
     pub fn len(&self) -> usize {

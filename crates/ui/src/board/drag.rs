@@ -1070,14 +1070,14 @@ impl BoardDrag {
                 self.sync_internal(true, Some(release));
             });
         } else {
-            let op_id = self.ui.begin_in_flight(
+            let guard = self.ui.begin_in_flight_guard(
                 intent.card_id.clone(),
                 InFlightMutationKind::CardMove {
                     stage: intent.stage.clone(),
                 },
             );
             let on_complete = move |result: Result<serde_json::Value, String>| {
-                self.ui.finish_in_flight(op_id, result.is_ok(), None);
+                guard.finish(result.is_ok(), None);
                 if self.phase.try_get().is_none() {
                     return;
                 }

@@ -1859,14 +1859,14 @@ fn render_active_delivery_banner(ui: Ui, st: State, model: ActiveDeliveryModel) 
         right_controls = right_controls.child(
             compact_action("Return to Develop", Variant::Secondary, move |_| {
                 let cid = cid_outer.clone();
-                if ui.is_method_pending("card.move") || ui.is_entity_pending_untracked(&cid) {
+                if ui.is_method_pending("card.move") || ui.is_entity_mutating_untracked(&cid) {
                     return;
                 }
                 let rev = ui
                     .snapshot
                     .with_untracked(|s| s.cards.iter().find(|c| c.id == cid).map(|c| c.revision))
                     .unwrap_or(fallback_rev);
-                let op_id = ui.begin_in_flight(
+                let guard = ui.begin_in_flight_guard(
                     cid.clone(),
                     submission::InFlightMutationKind::CardMove {
                         stage: "develop".into(),
@@ -1878,13 +1878,12 @@ fn render_active_delivery_banner(ui: Ui, st: State, model: ActiveDeliveryModel) 
                     json!({"card_id": cid, "revision": rev, "stage": "develop"}),
                     move |res| match res {
                         Ok(_) => {
-                            ui.finish_in_flight(op_id, true, None);
+                            guard.finish(true, None);
                             ui.review.set(None);
                             ui.page.set("card".into());
                         }
                         Err(err) => {
-                            ui.finish_in_flight(
-                                op_id,
+                            guard.finish(
                                 false,
                                 Some(format!("Failed to return Card to Develop: {err}")),
                             );
@@ -1893,7 +1892,7 @@ fn render_active_delivery_banner(ui: Ui, st: State, model: ActiveDeliveryModel) 
                 );
             })
             .disabled(move || {
-                ui.is_method_pending("card.move") || ui.is_entity_pending(&cid_disabled)
+                ui.is_method_pending("card.move") || ui.is_entity_mutating(&cid_disabled)
             }),
         );
     }

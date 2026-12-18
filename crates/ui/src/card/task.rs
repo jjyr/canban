@@ -78,7 +78,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
     });
     let archived = computed(move || ui.current_card().is_none_or(|c| c.archived_at.is_some()));
     let syncing_id = id.clone();
-    let card_syncing = computed(move || ui.is_entity_pending(&syncing_id));
+    let card_syncing = computed(move || ui.is_entity_mutating(&syncing_id));
     effect(move || {
         if archived.get() && draft.with_untracked(|d| d.editing) {
             draft.update(|d| d.editing = false);

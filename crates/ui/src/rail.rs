@@ -1414,6 +1414,16 @@ fn mini_icon_btn(
     active: bool,
     on_click: impl Fn() + 'static,
 ) -> impl IntoElement {
+    mini_icon_btn_disabled(icon_kind, tooltip_text, active, || false, on_click)
+}
+
+fn mini_icon_btn_disabled(
+    icon_kind: Icon,
+    tooltip_text: impl Into<SharedString>,
+    active: bool,
+    disabled: impl Fn() -> bool + 'static,
+    on_click: impl Fn() + 'static,
+) -> impl IntoElement {
     let tip: SharedString = tooltip_text.into();
     view().tooltip(hint_tooltip(tip.clone())).child(
         press_target()
@@ -1426,6 +1436,7 @@ fn mini_icon_btn(
             .hover(|s| s.bg(INSET))
             .focus(|s| s.border_1().border_color(ACCENT))
             .accessibility_label(tip)
+            .disabled(disabled)
             .on_press(on_click)
             .child(
                 icon_tinted(icon_kind, if active { ACCENT } else { MUTED })
@@ -2134,7 +2145,7 @@ fn task_conversation_item(
 ) -> impl IntoElement {
     let tooltip_text = format!("#{card_number} {title}");
     let hovered = signal(false);
-    let pending = computed(move || ui.is_entity_pending(&card_id));
+    let mutating = computed(move || ui.is_entity_mutating(&card_id));
     let unread_emphasis = indicator == ThreadIndicator::Replied;
     let mut main_row = press_target()
         .w_full()
@@ -2150,7 +2161,6 @@ fn task_conversation_item(
         .gap_1p5()
         .focus(|s| s.border_1().border_color(ACCENT))
         .tooltip(hint_tooltip(tooltip_text).placement(Placement::Right))
-        .disabled(move || pending.get())
         .on_press(on_click)
         .child(
             view()
@@ -2184,7 +2194,7 @@ fn task_conversation_item(
         main_row = main_row.child(ind);
     } else {
         main_row = main_row.child(when(
-            move || pending.get(),
+            move || mutating.get(),
             || {
                 view()
                     .w(px(14.))
@@ -2206,7 +2216,6 @@ fn task_conversation_item(
         .rounded(px(6.))
         .flex_row()
         .items_center()
-        .opacity(move || if pending.get() { 0.65_f32 } else { 1.0_f32 })
         .bg(move || {
             if selected {
                 ELEVATED
@@ -2241,24 +2250,19 @@ fn task_conversation_item(
                 .bg(INSET)
                 .flex_row()
                 .items_center()
-                .opacity(move || {
-                    if !pending.get() && hovered.get() {
-                        1.0_f32
-                    } else {
-                        0.0_f32
-                    }
-                })
+                .opacity(move || if hovered.get() { 1.0_f32 } else { 0.0_f32 })
                 .pointer_events(move || {
-                    if !pending.get() && hovered.get() {
+                    if hovered.get() {
                         PointerEvents::Auto
                     } else {
                         PointerEvents::None
                     }
                 })
-                .child(mini_icon_btn(
+                .child(mini_icon_btn_disabled(
                     Icon::Archive,
                     "Archive task",
                     false,
+                    move || mutating.get(),
                     on_archive,
                 )),
         )
@@ -2280,7 +2284,7 @@ fn conversation_item(
         ..
     } = conv;
     let hovered = signal(false);
-    let pending = computed(move || ui.is_entity_pending(&thread_id));
+    let mutating = computed(move || ui.is_entity_mutating(&thread_id));
     let unread_emphasis = indicator == ThreadIndicator::Replied;
     let mut main_row = press_target()
         .w_full()
@@ -2296,7 +2300,6 @@ fn conversation_item(
         .gap_1p5()
         .focus(|s| s.border_1().border_color(ACCENT))
         .tooltip(hint_tooltip(title.clone()).placement(Placement::Right))
-        .disabled(move || pending.get())
         .on_press(on_click)
         .child(
             view()
@@ -2329,7 +2332,7 @@ fn conversation_item(
         main_row = main_row.child(ind);
     } else {
         main_row = main_row.child(when(
-            move || pending.get(),
+            move || mutating.get(),
             || {
                 view()
                     .w(px(14.))
@@ -2351,7 +2354,6 @@ fn conversation_item(
         .rounded(px(6.))
         .flex_row()
         .items_center()
-        .opacity(move || if pending.get() { 0.65_f32 } else { 1.0_f32 })
         .bg(move || {
             if selected {
                 ELEVATED
@@ -2387,30 +2389,26 @@ fn conversation_item(
                 .flex_row()
                 .items_center()
                 .gap_0p5()
-                .opacity(move || {
-                    if !pending.get() && hovered.get() {
-                        1.0_f32
-                    } else {
-                        0.0_f32
-                    }
-                })
+                .opacity(move || if hovered.get() { 1.0_f32 } else { 0.0_f32 })
                 .pointer_events(move || {
-                    if !pending.get() && hovered.get() {
+                    if hovered.get() {
                         PointerEvents::Auto
                     } else {
                         PointerEvents::None
                     }
                 })
-                .child(mini_icon_btn(
+                .child(mini_icon_btn_disabled(
                     Icon::Edit,
                     "Rename conversation",
                     false,
+                    move || mutating.get(),
                     on_rename,
                 ))
-                .child(mini_icon_btn(
+                .child(mini_icon_btn_disabled(
                     Icon::Archive,
                     "Archive conversation",
                     false,
+                    move || mutating.get(),
                     on_archive,
                 )),
         )
@@ -2431,7 +2429,7 @@ fn merge_batch_conversation_item(
         ..
     } = conv;
     let hovered = signal(false);
-    let pending = computed(move || ui.is_entity_pending(&thread_id));
+    let mutating = computed(move || ui.is_entity_mutating(&thread_id));
     let unread_emphasis = indicator == ThreadIndicator::Replied;
     let mut main_row = press_target()
         .w_full()
@@ -2447,7 +2445,6 @@ fn merge_batch_conversation_item(
         .gap_1p5()
         .focus(|s| s.border_1().border_color(ACCENT))
         .tooltip(hint_tooltip(title.clone()).placement(Placement::Right))
-        .disabled(move || pending.get())
         .on_press(on_click)
         .child(
             view()
@@ -2481,7 +2478,7 @@ fn merge_batch_conversation_item(
         main_row = main_row.child(ind);
     } else {
         main_row = main_row.child(when(
-            move || pending.get(),
+            move || mutating.get(),
             || {
                 view()
                     .w(px(14.))
@@ -2503,7 +2500,6 @@ fn merge_batch_conversation_item(
         .rounded(px(6.))
         .flex_row()
         .items_center()
-        .opacity(move || if pending.get() { 0.65_f32 } else { 1.0_f32 })
         .bg(move || {
             if selected {
                 ELEVATED
@@ -2538,24 +2534,19 @@ fn merge_batch_conversation_item(
                 .bg(INSET)
                 .flex_row()
                 .items_center()
-                .opacity(move || {
-                    if !pending.get() && hovered.get() {
-                        1.0_f32
-                    } else {
-                        0.0_f32
-                    }
-                })
+                .opacity(move || if hovered.get() { 1.0_f32 } else { 0.0_f32 })
                 .pointer_events(move || {
-                    if !pending.get() && hovered.get() {
+                    if hovered.get() {
                         PointerEvents::Auto
                     } else {
                         PointerEvents::None
                     }
                 })
-                .child(mini_icon_btn(
+                .child(mini_icon_btn_disabled(
                     Icon::Archive,
                     "Archive merge batch",
                     false,
+                    move || mutating.get(),
                     on_archive,
                 )),
         )

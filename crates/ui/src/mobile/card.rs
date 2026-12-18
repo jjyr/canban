@@ -1828,7 +1828,7 @@ pub(crate) fn edit_card_sheet_body(
         .child(
             mobile_button("Save", Variant::Primary, move |_| {
                 let t = title.get_untracked().trim().to_owned();
-                if t.is_empty() || ui.is_entity_pending_untracked(&card_id) {
+                if t.is_empty() || ui.is_entity_mutating_untracked(&card_id) {
                     return;
                 }
                 let b = body.get_untracked();
@@ -1852,7 +1852,7 @@ pub(crate) fn edit_card_sheet_body(
                         .map(|c| (c.revision, c.title.clone(), c.body.clone()))
                         .unwrap_or((init_rev, String::new(), String::new()))
                 });
-                let op_id = ui.begin_in_flight(
+                let guard = ui.begin_in_flight_guard(
                     card_id.clone(),
                     crate::presenter::submission::InFlightMutationKind::CardUpdate {
                         title: t.clone(),
@@ -1875,16 +1875,12 @@ pub(crate) fn edit_card_sheet_body(
                     }),
                     move |res| match res {
                         Ok(_) => {
-                            ui.finish_in_flight(op_id, true, None);
+                            guard.finish(true, None);
                             crate::drafts::remove(ui, &format!("card:{cid_cb}"));
                             ui.notify("Saved");
                         }
                         Err(err) => {
-                            ui.finish_in_flight(
-                                op_id,
-                                false,
-                                Some(format!("Failed to save task: {err}")),
-                            );
+                            guard.finish(false, Some(format!("Failed to save task: {err}")));
                             crate::drafts::put(
                                 ui,
                                 format!("card:{cid_cb}"),
@@ -1904,7 +1900,9 @@ pub(crate) fn edit_card_sheet_body(
                     },
                 );
             })
-            .disabled(move || ui.is_entity_pending(&cid_disabled) || title.get().trim().is_empty()),
+            .disabled(move || {
+                ui.is_entity_mutating(&cid_disabled) || title.get().trim().is_empty()
+            }),
         )
 }
 

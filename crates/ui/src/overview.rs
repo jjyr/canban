@@ -84,7 +84,7 @@ pub fn mark_card_read(ui: Ui, card_id: String, sequence: u64) {
             .map(|c| c.project_id.clone())
             .unwrap_or_default()
     });
-    let op_id = ui.begin_in_flight(
+    let guard = ui.begin_in_flight_guard(
         card_id.clone(),
         crate::presenter::submission::InFlightMutationKind::NotificationsRead {
             project_id,
@@ -96,12 +96,8 @@ pub fn mark_card_read(ui: Ui, card_id: String, sequence: u64) {
         "notifications.read",
         json!({"card_id": card_id, "sequence": sequence}),
         move |res| match res {
-            Ok(_) => ui.finish_in_flight(op_id, true, None),
-            Err(err) => ui.finish_in_flight(
-                op_id,
-                false,
-                Some(format!("Failed to mark card read: {err}")),
-            ),
+            Ok(_) => guard.finish(true, None),
+            Err(err) => guard.finish(false, Some(format!("Failed to mark card read: {err}"))),
         },
     );
 }
@@ -147,7 +143,7 @@ pub fn mark_all_read(ui: Ui, project_scope: Option<String>) {
         .as_deref()
         .map(|pid| format!("notifications:all:{pid}"))
         .unwrap_or_else(|| "notifications:all".into());
-    let op_id = ui.begin_in_flight(
+    let guard = ui.begin_in_flight_guard(
         scope_entity,
         crate::presenter::submission::InFlightMutationKind::NotificationsReadAll {
             reads: op_reads,
@@ -162,15 +158,11 @@ pub fn mark_all_read(ui: Ui, project_scope: Option<String>) {
                 let _ = ui
                     .committed_writes
                     .try_with(|w| w.record_card_reads(&updated_reads));
-                ui.finish_in_flight(op_id, true, None);
+                guard.finish(true, None);
                 ui.notify("Marked updates read");
             }
             Err(err) => {
-                ui.finish_in_flight(
-                    op_id,
-                    false,
-                    Some(format!("Failed to mark updates read: {err}")),
-                );
+                guard.finish(false, Some(format!("Failed to mark updates read: {err}")));
             }
         },
     );

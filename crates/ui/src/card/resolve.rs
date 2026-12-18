@@ -54,7 +54,7 @@ pub(crate) fn tooltip(card: &Card) -> Option<String> {
 }
 
 fn resolve_now(ui: Ui, card_id: &str, revision: u64) {
-    if ui.is_entity_pending_untracked(card_id) || busy(ui) {
+    if ui.is_entity_mutating_untracked(card_id) || busy(ui) {
         return;
     }
     let current = ui
@@ -64,7 +64,7 @@ fn resolve_now(ui: Ui, card_id: &str, revision: u64) {
         ui.notify_error("Card changed while checking; try Resolve again");
         return;
     }
-    let op_id = ui.begin_in_flight(
+    let guard = ui.begin_in_flight_guard(
         card_id.to_owned(),
         InFlightMutationKind::CardResolve {
             resolved_at: ui.now_ms(),
@@ -78,10 +78,8 @@ fn resolve_now(ui: Ui, card_id: &str, revision: u64) {
             "revision": revision,
         }),
         move |res| match res {
-            Ok(_) => ui.finish_in_flight(op_id, true, None),
-            Err(err) => {
-                ui.finish_in_flight(op_id, false, Some(format!("Failed to resolve Card: {err}")))
-            }
+            Ok(_) => guard.finish(true, None),
+            Err(err) => guard.finish(false, Some(format!("Failed to resolve Card: {err}"))),
         },
     );
 }
@@ -261,7 +259,7 @@ pub(crate) fn reopen(ui: Ui, card: Card) {
         || !card.resolved()
         || card.merged()
         || busy(ui)
-        || ui.is_entity_pending_untracked(&card.id)
+        || ui.is_entity_mutating_untracked(&card.id)
     {
         return;
     }
@@ -269,7 +267,7 @@ pub(crate) fn reopen(ui: Ui, card: Card) {
         apply_gallery_reopen(ui, &card.id);
         return;
     }
-    let op_id = ui.begin_in_flight(card.id.clone(), InFlightMutationKind::CardReopen);
+    let guard = ui.begin_in_flight_guard(card.id.clone(), InFlightMutationKind::CardReopen);
     dispatch_complete(
         ui,
         REOPEN,
@@ -278,10 +276,8 @@ pub(crate) fn reopen(ui: Ui, card: Card) {
             "revision": card.revision,
         }),
         move |res| match res {
-            Ok(_) => ui.finish_in_flight(op_id, true, None),
-            Err(err) => {
-                ui.finish_in_flight(op_id, false, Some(format!("Failed to reopen Card: {err}")))
-            }
+            Ok(_) => guard.finish(true, None),
+            Err(err) => guard.finish(false, Some(format!("Failed to reopen Card: {err}"))),
         },
     );
 }

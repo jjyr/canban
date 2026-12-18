@@ -112,7 +112,7 @@ pub fn document(ui: Ui, key: String, initial: Draft) -> Signal<Draft> {
 pub fn save(ui: Ui, key: String, draft: Signal<Draft>, method: &'static str, params: Value) {
     let submitted = draft.get_untracked();
     let saved_key = key.clone();
-    let op_id = if method == "card.update" {
+    let guard = if method == "card.update" {
         let card_id = params["card_id"].as_str().unwrap_or_default().to_owned();
         if !card_id.is_empty() {
             let mut optimistic = submitted.clone();
@@ -120,7 +120,7 @@ pub fn save(ui: Ui, key: String, draft: Signal<Draft>, method: &'static str, par
             optimistic.error.clear();
             put(ui, key.clone(), optimistic.clone());
             draft.try_set(optimistic);
-            Some(ui.begin_in_flight(
+            Some(ui.begin_in_flight_guard(
                 card_id,
                 crate::presenter::submission::InFlightMutationKind::CardUpdate {
                     title: submitted.title.clone(),
@@ -140,8 +140,8 @@ pub fn save(ui: Ui, key: String, draft: Signal<Draft>, method: &'static str, par
         });
         match result {
             Ok(card) => {
-                if let Some(op_id) = op_id {
-                    ui.finish_in_flight(op_id, true, None);
+                if let Some(guard) = guard {
+                    guard.finish(true, None);
                 }
                 value.base_title = if ui
                     .current_card()
@@ -161,12 +161,8 @@ pub fn save(ui: Ui, key: String, draft: Signal<Draft>, method: &'static str, par
                 }
             }
             Err(error) => {
-                if let Some(op_id) = op_id {
-                    ui.finish_in_flight(
-                        op_id,
-                        false,
-                        Some(format!("Failed to save task: {error}")),
-                    );
+                if let Some(guard) = guard {
+                    guard.finish(false, Some(format!("Failed to save task: {error}")));
                 }
                 value.error = error;
                 if method == "card.update" {
@@ -216,7 +212,7 @@ pub fn save_card(ui: Ui, id: String, draft: Signal<Draft>) {
     let uploads_busy = crate::card::attachments::busy(draft, false);
     #[cfg(target_arch = "wasm32")]
     let uploads_busy = false;
-    if ui.is_entity_pending_untracked(&id) || value.title.trim().is_empty() || uploads_busy {
+    if ui.is_entity_mutating_untracked(&id) || value.title.trim().is_empty() || uploads_busy {
         return;
     }
     save(

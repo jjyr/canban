@@ -395,6 +395,7 @@ pub struct Ui {
     pub(crate) in_flight_mutations: Stored<submission::InFlightMutations>,
     pub(crate) base_snapshot: Stored<Option<Snapshot>>,
     pub in_flight_entities: Signal<BTreeSet<String>>,
+    pub in_flight_mutating_entities: Signal<BTreeSet<String>>,
     pub in_flight_count: Signal<usize>,
     pub output: Signal<String>,
     pub output_observed_at: Signal<Option<u64>>,
@@ -491,6 +492,40 @@ pub fn workspace_dismiss_action(page: &str, blocked: bool) -> Option<WorkspaceDi
     }
 }
 
+/// RAII guard for an optimistic in-flight mutation registered via [`Ui::begin_in_flight_guard`].
+///
+/// Calling [`InFlightGuard::finish`] settles the mutation explicitly; if the guard is dropped
+/// without `finish` (e.g., async task cancellation, owner disposal, or unwind), `Drop` releases
+/// `op_id` via `finish_in_flight(op_id, false, None)` so `in_flight_entities` can never leak.
+pub struct InFlightGuard {
+    ui: Ui,
+    op_id: u64,
+}
+
+impl InFlightGuard {
+    pub fn new(ui: Ui, op_id: u64) -> Self {
+        Self { ui, op_id }
+    }
+
+    pub fn op_id(&self) -> u64 {
+        self.op_id
+    }
+
+    pub fn finish(mut self, ok: bool, failure_notice: Option<String>) {
+        let op_id = std::mem::take(&mut self.op_id);
+        self.ui.finish_in_flight(op_id, ok, failure_notice);
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let op_id = std::mem::take(&mut self.op_id);
+        if op_id != 0 {
+            self.ui.finish_in_flight(op_id, false, None);
+        }
+    }
+}
+
 impl Ui {
     /// Apply a server snapshot without losing writes acknowledged since it was
     /// read (including remote hosts whose cached state has not caught up yet),
@@ -526,11 +561,12 @@ impl Ui {
     }
 
     fn sync_in_flight_signals(self) {
-        if let Some((entities, count)) = self
+        if let Some((entities, mutating, count)) = self
             .in_flight_mutations
-            .try_with(|m| (m.pending_entity_ids(), m.len()))
+            .try_with(|m| (m.pending_entity_ids(), m.mutating_entity_ids(), m.len()))
         {
             let _ = self.in_flight_entities.try_set(entities);
+            let _ = self.in_flight_mutating_entities.try_set(mutating);
             let _ = self.in_flight_count.try_set(count);
         }
     }
@@ -558,6 +594,18 @@ impl Ui {
             .with_untracked(|s| s.contains(entity_id))
     }
 
+    /// Whether a non-read mutation (excluding passive `NotificationsRead` /
+    /// `NotificationsReadAll` / `ThreadMarkRead`) is currently in flight for `entity_id`.
+    pub fn is_entity_mutating(self, entity_id: &str) -> bool {
+        self.in_flight_mutating_entities
+            .with(|s| s.contains(entity_id))
+    }
+
+    pub fn is_entity_mutating_untracked(self, entity_id: &str) -> bool {
+        self.in_flight_mutating_entities
+            .with_untracked(|s| s.contains(entity_id))
+    }
+
     pub fn in_flight_mutation_count(self) -> usize {
         self.in_flight_count.get()
     }
@@ -582,6 +630,17 @@ impl Ui {
         self.sync_in_flight_signals();
         self.reproject_snapshot();
         op_id
+    }
+
+    /// Registers an optimistic in-flight mutation and returns an RAII [`InFlightGuard`]
+    /// that automatically releases `op_id` on drop if the async task is cancelled or panics.
+    pub fn begin_in_flight_guard(
+        self,
+        entity_id: impl Into<String>,
+        kind: submission::InFlightMutationKind,
+    ) -> InFlightGuard {
+        let op_id = self.begin_in_flight(entity_id, kind);
+        InFlightGuard::new(self, op_id)
     }
 
     pub fn finish_in_flight(self, op_id: u64, ok: bool, failure_notice: Option<String>) {
@@ -1520,6 +1579,7 @@ impl Ui {
             in_flight_mutations: stored(Default::default()),
             base_snapshot: stored(None),
             in_flight_entities: signal(BTreeSet::new()),
+            in_flight_mutating_entities: signal(BTreeSet::new()),
             in_flight_count: signal(0),
             output: signal(String::new()),
             output_observed_at: signal(None),
@@ -2837,6 +2897,57 @@ pub fn dispatch_complete_concurrent(
     dispatch_complete_inner(ui, method, params, false, after);
 }
 
+struct DispatchLockGuard {
+    ui: Ui,
+    method: &'static str,
+    lock_method: bool,
+    merging_card: Option<String>,
+    released: bool,
+}
+
+impl DispatchLockGuard {
+    fn release(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        if self.lock_method {
+            if let Some(mut methods) = self.ui.pending_methods.try_get() {
+                methods.remove(self.method);
+                let _ = self.ui.pending_methods.try_set(methods);
+            }
+        } else {
+            let _ = self
+                .ui
+                .pending_concurrent
+                .try_with(|n| *n = n.saturating_sub(1));
+        }
+        if let Some(ref cid) = self.merging_card
+            && let Some(mut ids) = self.ui.merging_cards.try_get()
+        {
+            ids.remove(cid);
+            let _ = self.ui.merging_cards.try_set(ids);
+        }
+        let still_pending = self
+            .ui
+            .pending_methods
+            .try_get()
+            .is_some_and(|s| !s.is_empty())
+            || self
+                .ui
+                .pending_concurrent
+                .try_with(|n| *n > 0)
+                .unwrap_or(false);
+        let _ = self.ui.pending.try_set(still_pending);
+    }
+}
+
+impl Drop for DispatchLockGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 fn dispatch_complete_inner(
     ui: Ui,
     method: &'static str,
@@ -2870,6 +2981,13 @@ fn dispatch_complete_inner(
             ids.insert(cid.clone());
         });
     }
+    let lock_guard = DispatchLockGuard {
+        ui,
+        method,
+        lock_method,
+        merging_card,
+        released: false,
+    };
     ui.pending.set(true);
     ui.clear_operation_error();
     ui.status.set(format!("{method}…"));
@@ -2911,6 +3029,7 @@ fn dispatch_complete_inner(
     let epoch = ui.snapshot_epoch.get_untracked();
     let has_snapshot_fetcher = ui.has_snapshot_fetcher();
     ui.spawn(async move {
+        let mut lock_guard = lock_guard;
         type DispatchOutcome =
             Result<anyhow::Result<(Value, Option<(Snapshot, Config)>, bool, bool)>, &'static str>;
         let result: DispatchOutcome = if let Some(rpc) = rpc_dispatcher {
@@ -2970,26 +3089,7 @@ fn dispatch_complete_inner(
             }
             .await)
         };
-        if lock_method {
-            ui.pending_methods.update(|s| {
-                s.remove(method);
-            });
-        } else {
-            let _ = ui
-                .pending_concurrent
-                .try_with(|n| *n = n.saturating_sub(1));
-        }
-        if let Some(ref cid) = merging_card {
-            ui.merging_cards.update(|ids| {
-                ids.remove(cid);
-            });
-        }
-        let still_pending = !ui.pending_methods.with_untracked(BTreeSet::is_empty)
-            || ui
-                .pending_concurrent
-                .try_with(|n| *n > 0)
-                .unwrap_or(false);
-        ui.pending.set(still_pending);
+        lock_guard.release();
         match result {
             Ok(Ok((value, refreshed, refresh_failed, refresh_transient))) => {
                 if refresh_transient {
@@ -3337,10 +3437,10 @@ pub fn move_card(ui: Ui, card_id: &str, target: &str) {
             });
             return;
         }
-        if ui.is_entity_pending_untracked(&c.id) {
+        if ui.is_entity_mutating_untracked(&c.id) {
             return;
         }
-        let op_id = ui.begin_in_flight(
+        let guard = ui.begin_in_flight_guard(
             c.id.clone(),
             submission::InFlightMutationKind::CardMove {
                 stage: target_stage,
@@ -3351,10 +3451,8 @@ pub fn move_card(ui: Ui, card_id: &str, target: &str) {
             "card.move",
             json!({"card_id":c.id,"revision":c.revision,"stage":target}),
             move |res| match res {
-                Ok(_) => ui.finish_in_flight(op_id, true, None),
-                Err(err) => {
-                    ui.finish_in_flight(op_id, false, Some(format!("Failed to move Card: {err}")))
-                }
+                Ok(_) => guard.finish(true, None),
+                Err(err) => guard.finish(false, Some(format!("Failed to move Card: {err}"))),
             },
         );
     }
@@ -3376,11 +3474,11 @@ pub fn hold_auto_merge(ui: Ui, card_id: &str, fallback_revision: u64, hold: bool
         });
         return;
     }
-    if ui.is_entity_pending_untracked(card_id) {
+    if ui.is_entity_mutating_untracked(card_id) {
         return;
     }
     let cid = card_id.to_owned();
-    let op_id = ui.begin_in_flight(
+    let guard = ui.begin_in_flight_guard(
         cid.clone(),
         submission::InFlightMutationKind::CardHoldAutoMerge { hold },
     );
@@ -3389,9 +3487,8 @@ pub fn hold_auto_merge(ui: Ui, card_id: &str, fallback_revision: u64, hold: bool
         "card.hold_auto_merge",
         json!({"card_id":cid,"revision":revision,"hold":hold}),
         move |res| match res {
-            Ok(_) => ui.finish_in_flight(op_id, true, None),
-            Err(err) => ui.finish_in_flight(
-                op_id,
+            Ok(_) => guard.finish(true, None),
+            Err(err) => guard.finish(
                 false,
                 Some(format!("Failed to update auto-merge hold: {err}")),
             ),
@@ -3419,12 +3516,12 @@ pub fn assign_card(ui: Ui, card_id: &str, assignee: Option<&str>) {
         });
         return;
     }
-    if ui.is_entity_pending_untracked(&prev_card.id) {
+    if ui.is_entity_mutating_untracked(&prev_card.id) {
         return;
     }
     let cid = prev_card.id.clone();
     let rev = prev_card.revision;
-    let op_id = ui.begin_in_flight(
+    let guard = ui.begin_in_flight_guard(
         cid.clone(),
         submission::InFlightMutationKind::CardAssign {
             assignee: next_assignee.clone(),
@@ -3435,10 +3532,8 @@ pub fn assign_card(ui: Ui, card_id: &str, assignee: Option<&str>) {
         "card.update",
         json!({"card_id": cid, "revision": rev, "assignee": next_assignee}),
         move |res| match res {
-            Ok(_) => ui.finish_in_flight(op_id, true, None),
-            Err(err) => {
-                ui.finish_in_flight(op_id, false, Some(format!("Failed to assign Card: {err}")))
-            }
+            Ok(_) => guard.finish(true, None),
+            Err(err) => guard.finish(false, Some(format!("Failed to assign Card: {err}"))),
         },
     );
 }
