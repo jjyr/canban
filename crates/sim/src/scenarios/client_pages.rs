@@ -1993,6 +1993,188 @@ pub fn run(seed: u64) -> Result<u64> {
         ensure!(should_apply_usage_push("local", "local"));
         ensure!(!should_apply_usage_push("local", "other-host"));
 
+        // Deterministic end-to-end `usage.refresh` probe via SimExec covering Codex/Claude +
+        // `agy usage --json` (Gemini weekly summary, disabled 3p-5h bucket, stale timeout, logout,
+        // and uninstalled skip).
+        let local_exec = world
+            .exec_runner("local-server")
+            .context("missing local-server SimExec")?;
+        local_exec.register_executable("agy", "/sim/bin/agy");
+        local_exec.set_usage_python_response(Ok(canban_exec::ExecOutput {
+            status_code: 0,
+            stdout: serde_json::to_vec(&json!([
+                {
+                    "provider": "codex",
+                    "account": "eng@example.com",
+                    "auth": "present",
+                    "windows": [
+                        {"name": "Weekly", "used": 41.0, "remaining": 59.0, "resets_at": "2026-12-20T00:00:00Z"}
+                    ],
+                    "error": null
+                },
+                {
+                    "provider": "claude",
+                    "account": "eng@example.com",
+                    "auth": "present",
+                    "windows": [
+                        {"name": "Session", "used": 35.0, "remaining": 65.0, "resets_at": "2026-12-18T05:00:00Z"}
+                    ],
+                    "error": null
+                }
+            ]))?,
+            stderr: Vec::new(),
+        }));
+        local_exec.set_agy_usage_response(Ok(canban_exec::ExecOutput {
+            status_code: 0,
+            stdout: serde_json::to_vec(&json!({
+                "status": "SUCCESS",
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Gemini Models",
+                                "buckets": [
+                                    {
+                                        "id": "gemini-weekly",
+                                        "name": "Weekly Limit Remaining",
+                                        "window": "weekly",
+                                        "remaining_fraction": 0.3142279386520386,
+                                        "reset_time": "2026-12-19T22:19:43Z"
+                                    },
+                                    {
+                                        "id": "gemini-5h",
+                                        "name": "Five Hour Limit Remaining",
+                                        "window": "5h",
+                                        "remaining_fraction": 0.8200648427009583,
+                                        "reset_time": "2026-12-17T18:35:15Z"
+                                    }
+                                ]
+                            },
+                            {
+                                "name": "Claude and GPT models",
+                                "buckets": [
+                                    {
+                                        "id": "3p-weekly",
+                                        "name": "Weekly Limit Remaining",
+                                        "window": "weekly",
+                                        "remaining_fraction": 0,
+                                        "reset_time": "2026-12-19T00:15:42Z"
+                                    },
+                                    {
+                                        "id": "3p-5h",
+                                        "name": "Five Hour Limit Remaining",
+                                        "window": "5h",
+                                        "disabled": true,
+                                        "remaining_fraction": 1
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            }))?,
+            stderr: Vec::new(),
+        }));
+
+        let usage_res = world.client_call("usage.refresh", json!({ "host_id": "local" }), None)?;
+        let usage_rows = usage_res["readings"]
+            .as_array()
+            .context("usage.refresh must return readings array")?;
+        let agy_row = usage_rows
+            .iter()
+            .find(|r| r["provider"] == "agy")
+            .context("usage.refresh missing agy provider reading")?;
+        let agy_windows = agy_row["windows"]
+            .as_array()
+            .context("agy reading missing windows")?;
+        ensure!(
+            agy_windows.len() == 4
+                && agy_windows[0]["id"] == "gemini-weekly"
+                && agy_windows[0]["name"] == "Gemini · Weekly"
+                && agy_windows[0]["remaining"] == 31.42
+                && agy_windows[0]["used"] == 68.58
+                && agy_windows[0]["summary"] == true
+                && agy_windows[1]["id"] == "gemini-5h"
+                && agy_windows[1]["remaining"] == 82.01
+                && agy_windows[1].get("summary").is_none()
+                && agy_windows[2]["id"] == "3p-weekly"
+                && agy_windows[2]["remaining"] == 0.0
+                && agy_windows[3]["id"] == "3p-5h"
+                && agy_windows[3]["disabled"] == true
+                && agy_windows[3].get("remaining").is_none()
+                && agy_windows[3].get("used").is_none(),
+            "unexpected agy usage windows: {agy_windows:?}"
+        );
+        // 2026-12-17T16:00:00Z
+        let tip_now = 1_797_523_200_u64;
+        let agy_tip =
+            canban_ui::utilities::usage_tooltip_lines(std::slice::from_ref(agy_row), tip_now);
+        ensure!(
+            agy_tip
+                == vec![
+                    "Gemini · Weekly: 31% left · 3d",
+                    "Gemini · 5h: 82% left · 3h",
+                    "Claude/GPT · Weekly: 0% left · 2d",
+                    "Claude/GPT · 5h: Disabled",
+                ],
+            "unexpected agy hover tooltip lines: {agy_tip:?}"
+        );
+        let codex_row = usage_rows
+            .iter()
+            .find(|r| r["provider"] == "codex")
+            .context("usage.refresh missing codex provider reading")?;
+        let codex_tip =
+            canban_ui::utilities::usage_tooltip_lines(std::slice::from_ref(codex_row), tip_now);
+        ensure!(
+            codex_tip == vec!["Weekly: 59% left · 3d"],
+            "unexpected codex hover tooltip lines: {codex_tip:?}"
+        );
+
+        // Transient timeout preserves prior agy reading as stale without dropping codex/claude.
+        world.advance(Duration::from_secs(11))?;
+        local_exec.set_agy_usage_response(Err("Command timed out after 20s".into()));
+        let stale_res = world.client_call("usage.refresh", json!({ "host_id": "local" }), None)?;
+        let stale_agy = stale_res["readings"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["provider"] == "agy"))
+            .context("timed-out agy probe must preserve previous reading as stale")?;
+        ensure!(
+            stale_agy["stale"] == true
+                && stale_agy["error"] == "Usage request timed out"
+                && stale_agy["windows"][0]["remaining"] == 31.42,
+            "unexpected stale agy reading: {stale_agy:?}"
+        );
+
+        // Signed-out CLI error hides agy cleanly (auth: none).
+        world.advance(Duration::from_secs(11))?;
+        local_exec.set_agy_usage_response(Ok(canban_exec::ExecOutput {
+            status_code: 1,
+            stdout: Vec::new(),
+            stderr: b"Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.\n".to_vec(),
+        }));
+        let signed_out_res =
+            world.client_call("usage.refresh", json!({ "host_id": "local" }), None)?;
+        ensure!(
+            signed_out_res["readings"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().all(|r| r["provider"] != "agy")
+                    && rows.iter().any(|r| r["provider"] == "codex")),
+            "signed-out agy must be hidden while codex remains: {signed_out_res:?}"
+        );
+
+        // Missing agy executable skips CLI invocation cleanly.
+        world.advance(Duration::from_secs(11))?;
+        local_exec.unregister_executable("agy");
+        let uninstalled_res =
+            world.client_call("usage.refresh", json!({ "host_id": "local" }), None)?;
+        ensure!(
+            uninstalled_res["readings"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().all(|r| r["provider"] != "agy")),
+            "uninstalled agy must stay hidden: {uninstalled_res:?}"
+        );
+
         // `global_env_sync`-only bumps env_sync_epoch without refreshing; `resync` sets all flags;
         // runtime-only escalates to Full when `!snapshot_ready`.
         let env_only_plan = plan_backend_events(vec![host_ev("local", "global_env_sync")], true);

@@ -161,12 +161,20 @@ pub(super) struct Utilities {
 impl Utilities {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(home: &Path) -> Self {
-        Self::new_with_options(home, canban_context::FsDurability::Full, false)
+        Self::new_with_options(
+            home,
+            canban_context::FsDurability::Full,
+            false,
+            canban_types::system_clock(),
+            canban_exec::system_runner(),
+        )
     }
     pub fn new_with_options(
         home: &Path,
         fs_durability: canban_context::FsDurability,
         disable_os_watchers: bool,
+        clock: std::sync::Arc<dyn canban_types::Clock>,
+        exec_runner: std::sync::Arc<dyn canban_exec::CommandRunner>,
     ) -> Self {
         let prefs = std::fs::read(home.join("config/desktop.json"))
             .ok()
@@ -180,7 +188,7 @@ impl Utilities {
                 Power::new()
             },
             fs_durability,
-            usage: Default::default(),
+            usage: canban_usage::Service::with_deps(clock, exec_runner),
         }
     }
     pub fn clear_project(&self, home: &Path, project_id: &str) -> Result<bool> {

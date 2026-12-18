@@ -173,6 +173,8 @@ impl Perturbation {
             Self::Usage => ui.usage.update(|usage| {
                 usage["readings"][0]["windows"][0]["used"] = json!(42);
                 usage["readings"][1]["windows"][0]["used"] = json!(36);
+                usage["readings"][2]["windows"][0]["remaining"] = json!(30.4);
+                usage["readings"][2]["windows"][0]["used"] = json!(69.6);
             }),
             Self::Hosts => ui.hosts.update(|hosts| {
                 hosts[1].last_synced_at = hosts[1].last_synced_at.map(|ms| ms + 5_000);
@@ -242,6 +244,36 @@ fn HoverProbe(props: ProbeProps) -> impl IntoElement {
         ]},
         {"provider": "claude", "account": "engineering", "windows": [
             {"name": "Session", "used": 35, "resets_at": "2026-07-27T12:45:00Z"}
+        ]},
+        {"provider": "agy", "account": "Current account", "windows": [
+            {
+                "id": "gemini-weekly",
+                "name": "Gemini · Weekly",
+                "used": 68.6,
+                "remaining": 31.4,
+                "resets_at": "2026-07-29T11:30:00Z",
+                "summary": true
+            },
+            {
+                "id": "gemini-5h",
+                "name": "Gemini · 5h",
+                "used": 18.0,
+                "remaining": 82.0,
+                "resets_at": "2026-07-27T14:30:00Z"
+            },
+            {
+                "id": "3p-weekly",
+                "name": "Claude/GPT · Weekly",
+                "used": 100.0,
+                "remaining": 0.0,
+                "resets_at": "2026-07-28T11:30:00Z"
+            },
+            {
+                "id": "3p-5h",
+                "name": "Claude/GPT · 5h",
+                "disabled": true,
+                "resets_at": null
+            }
         ]}
     ]}));
     ui.github.gh_status.set(json!({"state": "connected"}));
@@ -2068,8 +2100,12 @@ fn inspect_surface(
             .pump(&mut core, &clock)
             .with_context(|| perturbation.name())?;
         let expected_text: &[&str] = match (surface, perturbation) {
-            (Surface::UtilityBar, Perturbation::UtilityClock) => &["41% · 2m", "35% · 45m"],
-            (Surface::UtilityBar, Perturbation::Usage) => &["42% · 2m", "36% · 45m"],
+            (Surface::UtilityBar, Perturbation::UtilityClock) => {
+                &["59% left · 2m", "65% left · 45m", "31% left · 2d"]
+            }
+            (Surface::UtilityBar, Perturbation::Usage) => {
+                &["58% left · 2m", "64% left · 45m", "30% left · 2d"]
+            }
             _ => &[],
         };
         for label in expected_text {
@@ -2078,6 +2114,12 @@ fn inspect_surface(
                 "{} did not render {label:?} after {}",
                 surface.name(),
                 perturbation.name(),
+            );
+        }
+        if matches!(surface, Surface::UtilityBar) {
+            ensure!(
+                !mounted.has_text("0% left · 1d"),
+                "UtilityBar must display Gemini weekly summary on the agy chip, not exhausted 3p-weekly"
             );
         }
         let after = mounted.controls();
@@ -2144,6 +2186,7 @@ fn validate_fixture(surface: Surface, mounted: &Mounted) -> Result<()> {
         Surface::UtilityBar => &[
             "Refresh Codex subscription usage",
             "Refresh Claude subscription usage",
+            "Refresh Antigravity subscription usage",
         ],
         Surface::Rail => &["Search workspace", "Schedules", "Settings"],
         Surface::Schedules => &["Run now"],

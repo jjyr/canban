@@ -7,10 +7,11 @@ pub mod shell_env;
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 pub use shell_env::{
@@ -119,6 +120,15 @@ impl ExecOutput {
 /// parallel simulation workers). Production defaults to [`SystemRunner`].
 pub trait CommandRunner: Send + Sync + 'static {
     fn run(&self, spec: &CommandSpec) -> anyhow::Result<ExecOutput>;
+    /// Execute `spec` with a hard wall-clock timeout in production runners.
+    /// Simulated/mock runners inherit the default synchronous `run` delegation.
+    fn run_with_timeout(
+        &self,
+        spec: &CommandSpec,
+        _timeout: Duration,
+    ) -> anyhow::Result<ExecOutput> {
+        self.run(spec)
+    }
     fn find_executable(&self, name: &str) -> Option<PathBuf>;
     fn find_executable_with_env(
         &self,
@@ -182,6 +192,91 @@ impl CommandRunner for SystemRunner {
         })
     }
 
+    fn run_with_timeout(
+        &self,
+        spec: &CommandSpec,
+        timeout: Duration,
+    ) -> anyhow::Result<ExecOutput> {
+        const MAX_CAPTURE_BYTES: u64 = 4 * 1024 * 1024;
+        let mut cmd = if spec.env_set.contains_key("PATH") {
+            raw_command(&spec.program)
+        } else {
+            command_with_env(&spec.program, &spec.env_set)
+        };
+        cmd.args(&spec.args);
+        if let Some(cwd) = &spec.cwd {
+            cmd.current_dir(cwd);
+        }
+        for key in &spec.env_remove {
+            cmd.env_remove(key);
+        }
+        cmd.envs(&spec.env_set);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let has_stdin = spec.stdin.as_ref().is_some_and(|b| !b.is_empty());
+        if has_stdin {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+
+        let mut child = cmd.spawn()?;
+        if let Some(input) = &spec.stdin
+            && !input.is_empty()
+            && let Some(mut stdin) = child.stdin.take()
+        {
+            let _ = stdin.write_all(input);
+        }
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let out_handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(pipe) = stdout {
+                let _ = pipe.take(MAX_CAPTURE_BYTES).read_to_end(&mut buf);
+            }
+            buf
+        });
+        let err_handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(pipe) = stderr {
+                let _ = pipe.take(MAX_CAPTURE_BYTES).read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        kill_child_process_group(&mut child);
+                        let _ = out_handle.join();
+                        let _ = err_handle.join();
+                        anyhow::bail!("Command timed out after {}s", timeout.as_secs());
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(err) => {
+                    kill_child_process_group(&mut child);
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(err.into());
+                }
+            }
+        };
+
+        Ok(ExecOutput {
+            status_code: status.code().unwrap_or(-1),
+            stdout: out_handle.join().unwrap_or_default(),
+            stderr: err_handle.join().unwrap_or_default(),
+        })
+    }
+
     fn find_executable(&self, name: &str) -> Option<PathBuf> {
         find_executable(name, &BTreeMap::new())
     }
@@ -207,6 +302,27 @@ impl CommandRunner for SystemRunner {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "canban-host".into())
     }
+}
+
+fn kill_child_process_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const SIGKILL: i32 = 9;
+        if let Ok(pgid) = i32::try_from(child.id())
+            && pgid > 0
+        {
+            // SAFETY: `child` was spawned in its own process group (`process_group(0)`),
+            // so `-pgid` terminates the process and any grandchildren holding stdio open.
+            unsafe {
+                let _ = kill(-pgid, SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn is_executable_file(path: &Path) -> bool {

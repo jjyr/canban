@@ -1020,8 +1020,13 @@ impl AppServer {
             });
         }
 
-        let utilities =
-            utilities::Utilities::new_with_options(&home, fs_durability, disable_os_watchers);
+        let utilities = utilities::Utilities::new_with_options(
+            &home,
+            fs_durability,
+            disable_os_watchers,
+            clock.clone(),
+            exec_runner.clone(),
+        );
         let initial_terminal_size = utilities.default_terminal_size();
         {
             let usage_push_seq = push_seq.clone();

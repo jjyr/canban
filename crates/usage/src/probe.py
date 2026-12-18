@@ -30,7 +30,8 @@ def window(name,percent,reset):
     if isinstance(reset,(int,float)):
         try:reset=datetime.datetime.fromtimestamp(reset,datetime.timezone.utc).isoformat()
         except (ValueError,OverflowError,OSError):reset=None
-    return {'name':name,'used':percent,'resets_at':reset if isinstance(reset,str) else None}
+    remaining=round(max(0.0,min(100.0,100.0-float(percent))),2)
+    return {'name':name,'used':percent,'remaining':remaining,'resets_at':reset if isinstance(reset,str) else None}
 
 def row(provider,auth='none',account='Current account',windows=None,error=None):
     return {'provider':provider,'account':account,'auth':auth,'windows':[w for w in (windows or []) if w], 'error':error}

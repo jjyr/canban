@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
     process::Output,
     sync::Arc,
+    time::Duration,
 };
 
 #[derive(Clone)]
@@ -53,6 +54,32 @@ impl Host {
 
     pub fn run(&self, dir: &Path, args: &[&str], input: Option<&str>) -> Result<Output> {
         self.run_env(dir, &[], args, input)
+    }
+
+    pub fn run_with_timeout(
+        &self,
+        dir: &Path,
+        args: &[&str],
+        input: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Output> {
+        ensure!(!args.is_empty(), "Empty program");
+        let spec = crate::CommandSpec {
+            program: args[0].to_owned(),
+            args: args[1..].iter().map(|s| (*s).to_owned()).collect(),
+            cwd: Some(dir.to_path_buf()),
+            env_set: self.hc_env.clone(),
+            env_remove: vec![
+                "GIT_DIR".into(),
+                "GIT_WORK_TREE".into(),
+                "GIT_INDEX_FILE".into(),
+            ],
+            stdin: input.map(|s| s.as_bytes().to_vec()),
+        };
+        Ok(self
+            .runner
+            .run_with_timeout(&spec, timeout)?
+            .into_std_output())
     }
 
     /// Execute a local command with explicit environment overrides.

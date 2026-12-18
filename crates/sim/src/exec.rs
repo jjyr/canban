@@ -490,6 +490,8 @@ struct State {
     /// Shell `-lc <cmd>` outcomes keyed by command substring (FIFO queue, falls back to `shell_defaults`).
     shell_outcomes: BTreeMap<String, VecDeque<SimShellOutcome>>,
     shell_defaults: BTreeMap<String, SimShellOutcome>,
+    usage_python_response: Result<ExecOutput, String>,
+    agy_usage_response: Result<ExecOutput, String>,
     recorded: Vec<CommandSpec>,
     blocked: Vec<CommandSpec>,
 }
@@ -540,6 +542,11 @@ impl SimExec {
                 script_defaults: BTreeMap::new(),
                 shell_outcomes: BTreeMap::new(),
                 shell_defaults: BTreeMap::new(),
+                usage_python_response: Ok(ok_out("[]")),
+                agy_usage_response: Ok(err_out(
+                    1,
+                    "Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.\n",
+                )),
                 recorded: Vec::new(),
                 blocked: Vec::new(),
             }),
@@ -558,6 +565,24 @@ impl SimExec {
         st.executables
             .insert(path.to_string_lossy().into_owned(), path.clone());
         st.executables.insert(name, path);
+    }
+
+    /// Removes a virtual binary previously registered via [`Self::register_executable`].
+    pub fn unregister_executable(&self, name: &str) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(path) = st.executables.remove(name) {
+            st.executables.remove(&path.to_string_lossy().into_owned());
+        }
+    }
+
+    /// Configures the deterministic response returned when `canban-usage` runs its Python probe.
+    pub fn set_usage_python_response(&self, response: Result<ExecOutput, String>) {
+        self.state.lock().unwrap().usage_python_response = response;
+    }
+
+    /// Configures the deterministic response returned when `canban-usage` runs `agy usage --json`.
+    pub fn set_agy_usage_response(&self, response: Result<ExecOutput, String>) {
+        self.state.lock().unwrap().agy_usage_response = response;
     }
 
     /// Overrides the static [`ShellEnvSnapshot`] returned by this host's `shell_env()`.
@@ -3223,6 +3248,24 @@ impl CommandRunner for SimExec {
                 }
             }
             "git" => Ok(Self::run_git(&mut st, spec)),
+            "python3"
+                if spec.args.first().map(String::as_str) == Some("-c")
+                    && spec
+                        .args
+                        .get(1)
+                        .is_some_and(|script| script.contains("Subscription readers")) =>
+            {
+                st.usage_python_response
+                    .clone()
+                    .map_err(|msg| anyhow::anyhow!(msg))
+            }
+            "agy"
+                if spec.args.len() == 2 && spec.args[0] == "usage" && spec.args[1] == "--json" =>
+            {
+                st.agy_usage_response
+                    .clone()
+                    .map_err(|msg| anyhow::anyhow!(msg))
+            }
             "sh" | "bash" | "zsh" => {
                 if let Some(res) = Self::run_shell(&mut st, spec) {
                     return res;

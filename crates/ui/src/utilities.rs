@@ -574,7 +574,8 @@ fn usage_summary(ui: Ui) -> impl IntoElement {
     let visible = computed(move || {
         ui.usage.with(|usage| {
             let rows = usage["readings"].as_array().into_iter().flatten();
-            ["codex", "claude"].map(|provider| rows.clone().any(|row| row["provider"] == provider))
+            ["codex", "claude", "agy"]
+                .map(|provider| rows.clone().any(|row| row["provider"] == provider))
         })
     });
     let has_usage = computed(move || visible.get().into_iter().any(|present| present));
@@ -594,6 +595,10 @@ fn usage_summary(ui: Ui) -> impl IntoElement {
                 .child(when(
                     move || visible.get()[1],
                     move || usage_chip(ui, "claude", "Claude", Icon::Claude),
+                ))
+                .child(when(
+                    move || visible.get()[2],
+                    move || usage_chip(ui, "agy", "Antigravity", Icon::Agy),
                 ))
         },
     )
@@ -617,13 +622,7 @@ fn usage_chip(ui: Ui, provider: &'static str, provider_name: &'static str, glyph
             let stale = rows
                 .iter()
                 .any(|row| row["stale"] == true || row["error"].is_string());
-            quota_windows(rows)
-                .max_by(|a, b| {
-                    a["used"]
-                        .as_f64()
-                        .unwrap()
-                        .total_cmp(&b["used"].as_f64().unwrap())
-                })
+            summary_quota_window(rows, provider)
                 .map(|window| window_summary(window, now, stale))
                 .unwrap_or_else(|| "Unavailable".into())
         })
@@ -650,14 +649,12 @@ fn usage_chip(ui: Ui, provider: &'static str, provider_name: &'static str, glyph
                     let mut tip = view()
                         .gap_1()
                         .child(label(header).font_weight(FontWeight::SEMIBOLD));
-                    let mut windows = quota_windows(&values).peekable();
-                    if windows.peek().is_none() {
+                    let lines = usage_tooltip_lines(&values, now);
+                    if lines.is_empty() {
                         tip = tip.child(muted("Subscription usage unavailable"));
                     }
-                    for window in windows {
-                        let name = window["name"].as_str().unwrap_or("Quota");
-                        let summary = window_summary(window, now, false);
-                        tip = tip.child(label(format!("{name}: {summary}")));
+                    for line in lines {
+                        tip = tip.child(label(line));
                     }
                     if let Some(err) = values.iter().find_map(|row| row["error"].as_str()) {
                         tip = tip.child(muted(err.to_owned()));
@@ -689,15 +686,68 @@ fn usage_chip(ui: Ui, provider: &'static str, provider_name: &'static str, glyph
         )
 }
 
+fn window_remaining_percent(window: &Value) -> Option<f64> {
+    if window["disabled"] == true {
+        return None;
+    }
+    if let Some(remaining) = window["remaining"].as_f64().filter(|v| v.is_finite()) {
+        return Some(remaining.clamp(0.0, 100.0));
+    }
+    window["used"]
+        .as_f64()
+        .filter(|v| v.is_finite())
+        .map(|used| (100.0 - used).clamp(0.0, 100.0))
+}
+
 fn quota_windows(rows: &[Value]) -> impl Iterator<Item = &Value> {
     rows.iter()
         .flat_map(|row| row["windows"].as_array().into_iter().flatten())
-        .filter(|window| window["used"].as_f64().is_some())
+        .filter(|window| window_remaining_percent(window).is_some())
 }
 
-/// Compact reset countdown for the exact quota window shown beside it.
+fn tooltip_quota_windows(rows: &[Value]) -> impl Iterator<Item = &Value> {
+    rows.iter()
+        .flat_map(|row| row["windows"].as_array().into_iter().flatten())
+        .filter(|window| window["disabled"] == true || window_remaining_percent(window).is_some())
+}
+
+/// Formatted quota lines rendered inside a provider's hover tooltip.
+pub fn usage_tooltip_lines(rows: &[Value], now: u64) -> Vec<String> {
+    tooltip_quota_windows(rows)
+        .map(|window| {
+            let name = window["name"].as_str().unwrap_or("Quota");
+            let summary = window_summary(window, now, false);
+            format!("{name}: {summary}")
+        })
+        .collect()
+}
+
+fn summary_quota_window<'a>(rows: &'a [Value], provider: &str) -> Option<&'a Value> {
+    if let Some(explicit) = quota_windows(rows).find(|window| {
+        window["summary"] == true
+            || (provider == "agy"
+                && (window["id"].as_str() == Some("gemini-weekly")
+                    || window["name"].as_str() == Some("Gemini · Weekly")))
+    }) {
+        return Some(explicit);
+    }
+    quota_windows(rows).min_by(|a, b| {
+        window_remaining_percent(a)
+            .unwrap()
+            .total_cmp(&window_remaining_percent(b).unwrap())
+    })
+}
+
+/// Compact remaining-quota percentage and reset countdown for a quota window.
 fn window_summary(window: &Value, now: u64, stale: bool) -> String {
-    let mut text = format!("{:.0}%", window["used"].as_f64().unwrap_or(0.));
+    let mut text = if window["disabled"] == true {
+        "Disabled".to_owned()
+    } else {
+        format!(
+            "{:.0}% left",
+            window_remaining_percent(window).unwrap_or(0.)
+        )
+    };
     if let Some(reset) = window["resets_at"]
         .as_str()
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
