@@ -86,6 +86,12 @@ impl ThemeColor {
             rgb(current_theme().highlight().0).to_hsla()
         } else if self.0 == 19 {
             rgb(current_theme().highlight().1).to_hsla()
+        } else if self.0 == 20 {
+            rgb(current_theme().elevated()).to_hsla()
+        } else if self.0 == 21 {
+            rgb(current_theme().danger_fill()).to_hsla()
+        } else if self.0 == 22 {
+            rgb(current_theme().attention_fill()).to_hsla()
         } else {
             rgb(current_theme().chrome()[self.0]).to_hsla()
         };
@@ -126,6 +132,9 @@ pub const CLEAR: ThemeColor = ThemeColor(16);
 pub const CARD_HOVER: ThemeColor = ThemeColor(17);
 pub const HIGHLIGHT_SURFACE: ThemeColor = ThemeColor(18);
 pub const HIGHLIGHT: ThemeColor = ThemeColor(19);
+pub const ELEVATED: ThemeColor = ThemeColor(20);
+pub const DANGER_FILL: ThemeColor = ThemeColor(21);
+pub const ATTENTION_FILL: ThemeColor = ThemeColor(22);
 pub const RADIUS: f32 = 8.0;
 pub const CONTROL_HEIGHT: f32 = 34.0;
 pub const BODY_SIZE: f32 = 13.0;
@@ -139,7 +148,7 @@ pub const MONO_FONT: &str = "SF Mono, Menlo, PingFang SC";
 
 #[cfg(target_arch = "wasm32")]
 pub const MONO_FONT: &str =
-    "ui-monospace, SFMono-Regular, Menlo, Roboto Mono, Noto Sans Mono, monospace";
+    "JetBrains Mono, ui-monospace, SFMono-Regular, Menlo, PingFang SC, Noto Sans CJK SC, monospace";
 
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))]
 pub const MONO_FONT: &str = "JetBrains Mono, DejaVu Sans Mono, Liberation Mono, Noto Sans Mono, Noto Sans CJK SC, monospace";

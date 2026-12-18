@@ -281,6 +281,7 @@ pub(crate) fn mobile_pushed_header(
         .children(trailing);
 
     view()
+        .app_class("canban-glass-bar")
         .relative()
         .w_full()
         .h(px(52.))
@@ -312,11 +313,15 @@ pub(crate) fn trigger_haptic(kind: Haptic) {
     } else {
         #[cfg(target_arch = "wasm32")]
         {
+            use nsh_core::HapticNotification;
             let style = match kind {
                 Haptic::Selection => "selection",
                 Haptic::Impact(HapticImpact::Light) => "light",
                 Haptic::Impact(HapticImpact::Medium) => "medium",
                 Haptic::Impact(HapticImpact::Heavy) => "heavy",
+                Haptic::Notification(HapticNotification::Success) => "success",
+                Haptic::Notification(HapticNotification::Warning) => "warning",
+                Haptic::Notification(HapticNotification::Error) => "error",
                 _ => "selection",
             };
             host_post("canban:haptic", serde_json::json!({ "kind": style }));
@@ -718,7 +723,10 @@ pub(crate) fn empty_state(
     subtitle: impl Into<SharedString>,
     cta: Option<AnyElement>,
 ) -> View {
-    let (bg, fg) = tone_colors(tone);
+    let (bg, fg) = match tone {
+        Tone::Neutral => (SURFACE, MUTED),
+        _ => tone_colors(tone),
+    };
     let sub: SharedString = subtitle.into();
     let has_sub = !sub.trim().is_empty();
     view()
@@ -1288,12 +1296,18 @@ pub(crate) fn mobile_header_progress_hairline(ui: Ui, scope_host_id: Option<Stri
                 MobileAmbientKind::Reconnecting | MobileAmbientKind::Degraded => ATTENTION,
                 _ => ACCENT,
             };
-            view()
+            let bar = view()
+                .relative()
                 .w_full()
                 .h(px(2.))
-                .bg(color)
-                .opacity(0.85)
-                .pointer_events(PointerEvents::None)
+                .pointer_events(PointerEvents::None);
+            if cfg!(target_arch = "wasm32") {
+                bar.app_class("canban-progress-sweep")
+                    .bg(CLEAR)
+                    .text_color(color)
+            } else {
+                bar.bg(color).opacity(0.85)
+            }
         }))
 }
 
@@ -1338,8 +1352,22 @@ pub(crate) fn mobile_header_reconnect_indicator(
                     .bg(ATTENTION)
                     .pointer_events(PointerEvents::None)
                     .into_element(),
-                MobileAmbientKind::Reconnecting => mobile_live_dot(ATTENTION).into_element(),
-                MobileAmbientKind::Syncing => mobile_live_dot(ACCENT).into_element(),
+                MobileAmbientKind::Reconnecting => view()
+                    .w(px(8.))
+                    .h(px(8.))
+                    .rounded_full()
+                    .bg(ATTENTION)
+                    .app_class("canban-breathe")
+                    .pointer_events(PointerEvents::None)
+                    .into_element(),
+                MobileAmbientKind::Syncing => view()
+                    .w(px(8.))
+                    .h(px(8.))
+                    .rounded_full()
+                    .bg(ACCENT)
+                    .app_class("canban-breathe")
+                    .pointer_events(PointerEvents::None)
+                    .into_element(),
                 MobileAmbientKind::Connected => view()
                     .w(px(7.))
                     .h(px(7.))
@@ -1350,11 +1378,11 @@ pub(crate) fn mobile_header_reconnect_indicator(
                     .into_element(),
             };
             let badge_bg = match st.kind {
-                MobileAmbientKind::Conflict => DANGER,
+                MobileAmbientKind::Conflict => DANGER_FILL,
                 MobileAmbientKind::Offline
                 | MobileAmbientKind::Reconnecting
-                | MobileAmbientKind::Degraded => ATTENTION,
-                MobileAmbientKind::Syncing | MobileAmbientKind::Connected => ACCENT,
+                | MobileAmbientKind::Degraded => ATTENTION_FILL,
+                MobileAmbientKind::Syncing | MobileAmbientKind::Connected => ACCENT_FILL,
             };
             let badge_el = (st.badge_count > 0).then(|| {
                 view()
@@ -1418,7 +1446,7 @@ pub(crate) fn mobile_tab_bar(
         };
         let items = move || {
             let count = chats_badge();
-            let badge_val = (count > 0).then(|| count.to_string());
+            let badge_val = (count > 0).then(|| format_ambient_badge(count));
             let mut chats_item = TabBarItem::new("Chats").icon(chats_icon);
             if let Some(b) = badge_val {
                 chats_item = chats_item.badge(b);
@@ -1483,9 +1511,18 @@ pub(crate) fn mobile_tab_bar(
                         .accessibility_label(Some(SharedString::from(title)))
                         .child(
                             view()
+                                .app_class(canban_ui_kit::motion::COLOR_TRANSITION)
                                 .relative()
                                 .w(px(48.))
-                                .h(px(24.))
+                                .h(px(28.))
+                                .rounded_full()
+                                .bg(move || {
+                                    if is_active.get() {
+                                        SELECTED.resolve()
+                                    } else {
+                                        CLEAR.resolve()
+                                    }
+                                })
                                 .flex_shrink_0()
                                 .items_center()
                                 .justify_center()
@@ -1501,24 +1538,28 @@ pub(crate) fn mobile_tab_bar(
                                         move || {
                                             view()
                                                 .absolute()
-                                                .top(px(0.))
-                                                .right(px(4.))
-                                                .min_w(px(16.))
-                                                .h(px(16.))
+                                                .top(px(-2.))
+                                                .right(px(2.))
+                                                .min_w(px(18.))
+                                                .h(px(18.))
                                                 .px_1()
                                                 .flex_shrink_0()
                                                 .rounded_full()
-                                                .bg(ACCENT)
+                                                .border_2()
+                                                .border_color(SURFACE)
+                                                .bg(ACCENT_FILL)
                                                 .items_center()
                                                 .justify_center()
                                                 .pointer_events(PointerEvents::None)
                                                 .child(
-                                                    text(move || chats_badge().to_string())
-                                                        .text_size(px(10.))
-                                                        .line_height(px(12.))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(ON_ACCENT)
-                                                        .tabular_nums(),
+                                                    text(move || {
+                                                        format_ambient_badge(chats_badge())
+                                                    })
+                                                    .text_size(px(10.))
+                                                    .line_height(px(12.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(ON_ACCENT)
+                                                    .tabular_nums(),
                                                 )
                                         },
                                     )
@@ -1530,12 +1571,15 @@ pub(crate) fn mobile_tab_bar(
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(move || if is_active.get() { ACCENT } else { MUTED }),
                         )
-                        .on_press(move |_: &()| on_sel(t))
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            on_sel(t);
+                        })
                 }
             }));
 
         let mut bar = view()
-            .app_class("canban-mobile-tab-bar")
+            .app_class("canban-mobile-tab-bar canban-glass-bar")
             .label("Mobile tab bar")
             .w_full()
             .flex_col()
@@ -1557,6 +1601,7 @@ pub(crate) fn mobile_tab_bar(
 
     if is_web {
         view()
+            .app_class("canban-tabbar-shell")
             .w_full()
             .style_when(
                 move || hidden() || effective_keyboard_height() > 0.0,
@@ -1579,49 +1624,65 @@ pub(crate) fn mobile_segmented_control(
 ) -> View {
     view()
         .w_full()
-        .min_h(px(48.))
-        .p_0p5()
-        .rounded(px(10.))
-        .bg(INSET)
-        .flex_row()
+        .min_h(px(44.))
         .items_center()
-        .gap_0p5()
-        .children(titles.iter().enumerate().map(move |(idx, title)| {
-            let active = move || selected_index() == idx;
-            press_target()
-                .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
-                .flex_1()
-                .min_h(px(44.))
-                .h_full()
-                .accessibility_label(format!("Show {title}"))
-                .rounded(px(8.))
+        .justify_center()
+        .child(
+            view()
+                .w_full()
+                .h(px(36.))
+                .p_0p5()
+                .rounded(px(10.))
+                .bg(INSET)
+                .flex_row()
                 .items_center()
-                .justify_center()
-                .bg(move || {
-                    if active() {
-                        SURFACE.resolve()
-                    } else {
-                        CLEAR.resolve()
-                    }
-                })
-                .active(|s| s.opacity(0.72).scale(0.97))
-                .child(
-                    text(*title)
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || {
-                            if active() {
-                                TEXT.resolve()
-                            } else {
-                                MUTED.resolve()
-                            }
-                        }),
-                )
-                .on_press(move |_: &()| {
-                    trigger_haptic(Haptic::Selection);
-                    on_select(idx);
-                })
-        }))
+                .gap_0p5()
+                .children(titles.iter().enumerate().map(move |(idx, title)| {
+                    let active = move || selected_index() == idx;
+                    press_target()
+                        .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                        .flex_1()
+                        .min_h(px(44.))
+                        .h(px(44.))
+                        .accessibility_label(format!("Show {title}"))
+                        .items_center()
+                        .justify_center()
+                        .active(|s| s.opacity(0.72).scale(0.97))
+                        .child(
+                            view()
+                                .app_class(canban_ui_kit::motion::COLOR_TRANSITION)
+                                .w_full()
+                                .h(px(32.))
+                                .rounded(px(8.))
+                                .items_center()
+                                .justify_center()
+                                .pointer_events(PointerEvents::None)
+                                .bg(move || {
+                                    if active() {
+                                        ELEVATED.resolve()
+                                    } else {
+                                        CLEAR.resolve()
+                                    }
+                                })
+                                .child(
+                                    text(*title)
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(move || {
+                                            if active() {
+                                                TEXT.resolve()
+                                            } else {
+                                                MUTED.resolve()
+                                            }
+                                        }),
+                                ),
+                        )
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            on_select(idx);
+                        })
+                })),
+        )
 }
 
 /// Platform-consistent switch control with haptic feedback and a >=44x44px touch target.
@@ -1669,14 +1730,15 @@ pub(crate) fn mobile_switch(
                             BORDER.resolve()
                         }
                     })
-                    .style_when(checked, |s| s.justify_end())
-                    .style_when(move || !checked(), |s| s.justify_start())
+                    .justify_start()
                     .child(
                         view()
+                            .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
                             .w(px(20.))
                             .h(px(20.))
                             .rounded_full()
                             .bg(ON_ACCENT)
+                            .translate_x(move || px(if checked() { 18. } else { 0. }))
                             .pointer_events(PointerEvents::None),
                     ),
             )
@@ -1696,17 +1758,8 @@ pub(crate) fn mobile_sheet(
     body: impl IntoElement + 'static,
 ) -> View {
     let close_btn = on_close.clone();
-    let header_bar = view()
+    let title_row = view()
         .w_full()
-        .flex_shrink_0()
-        .relative()
-        .min_h(px(56.))
-        .px_4()
-        .pt_3()
-        .pb_2()
-        .border_b_1()
-        .border_color(BORDER)
-        .bg(SURFACE)
         .flex_row()
         .items_center()
         .justify_between()
@@ -1741,6 +1794,31 @@ pub(crate) fn mobile_sheet(
                     close_btn();
                 }),
         );
+
+    let header_bar = view()
+        .w_full()
+        .flex_shrink_0()
+        .relative()
+        .min_h(px(54.))
+        .px_4()
+        .pt_1p5()
+        .pb_1()
+        .border_b_1()
+        .border_color(BORDER)
+        .bg(SURFACE)
+        .flex_col()
+        .items_center()
+        .gap_0p5()
+        .child(
+            view()
+                .w(px(36.))
+                .h(px(4.))
+                .rounded_full()
+                .bg(MUTED)
+                .opacity(0.45)
+                .flex_shrink_0(),
+        )
+        .child(title_row);
 
     let body_scroll = scroll().flex_1().min_h(px(0.)).child(
         view()
@@ -1781,21 +1859,12 @@ pub(crate) fn mobile_sheet(
                         .size_full()
                         .flex_col()
                         .min_h(px(0.))
-                        .bg(BACKGROUND)
+                        .bg(SURFACE)
                         .child(header_bar)
                         .child(body_scroll),
                 ),
         );
     }
-
-    let grabber_bar = view().w_full().py_2().items_center().flex_shrink_0().child(
-        view()
-            .w(px(36.))
-            .h(px(5.))
-            .rounded_full()
-            .bg(MUTED)
-            .opacity(0.45),
-    );
 
     let on_backdrop = on_close.clone();
     let sheet_card = if cfg!(target_arch = "wasm32") {
@@ -1807,7 +1876,6 @@ pub(crate) fn mobile_sheet(
             .flex_shrink_0()
             .app_class("canban-mobile-sheet-header")
             .label("Mobile sheet header")
-            .child(grabber_bar)
             .child(header_bar);
         view()
             .w_full()
@@ -1831,7 +1899,7 @@ pub(crate) fn mobile_sheet(
                     .w_full()
                     .flex_1()
                     .min_h(px(0.))
-                    .bg(BACKGROUND)
+                    .bg(SURFACE)
                     .child(body_scroll),
             )
     } else {
@@ -1860,7 +1928,6 @@ pub(crate) fn mobile_sheet(
                     let _ = ty_end.spring(0.0, Spring::default());
                 }
             })
-            .child(grabber_bar)
             .child(header_bar);
         view()
             .w_full()
@@ -1885,20 +1952,27 @@ pub(crate) fn mobile_sheet(
                     .w_full()
                     .flex_1()
                     .min_h(px(0.))
-                    .bg(BACKGROUND)
+                    .bg(SURFACE)
                     .child(body_scroll),
             )
     };
 
+    let sheet_scrim = view()
+        .absolute()
+        .inset_0()
+        .app_class("canban-mobile-sheet-scrim")
+        .bg(modal_scrim())
+        .on_press(move |_: &PressEvent| on_backdrop());
+
     let sheet_overlay = view()
         .size_full()
+        .relative()
         .flex_col()
         .items_center()
         .justify_end()
         .app_class("canban-mobile-sheet-backdrop")
         .label("Mobile sheet backdrop")
-        .bg(modal_scrim())
-        .on_press(move |_: &PressEvent| on_backdrop())
+        .child(sheet_scrim)
         .child(sheet_card);
 
     if cfg!(target_arch = "wasm32") {

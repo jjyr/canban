@@ -15,7 +15,7 @@ pub static THEMES: &[Theme] = &[
     Theme {
         id: "canban",
         name: "Canban",
-        background: 0x191e26,
+        background: 0x171c26,
         foreground: 0xe5eaf2,
         cursor: 0x80aaff,
         ansi: [
@@ -217,10 +217,36 @@ impl Theme {
         (surface, readable(foreground, surface))
     }
 
+    /// Elevated surface step above `SURFACE` (cards, popovers, sheets).
+    pub fn elevated(&self) -> u32 {
+        if self.id == DEFAULT {
+            return 0x1f2634;
+        }
+        mix(self.background, self.foreground, 0.06)
+    }
+
+    /// Solid destructive button fill with WCAG AA (>= 4.5:1) contrast against `ON_ACCENT`.
+    pub fn danger_fill(&self) -> u32 {
+        if self.id == DEFAULT {
+            return 0xb93838;
+        }
+        let chrome = self.chrome();
+        solid_fill(chrome[9], chrome[8])
+    }
+
+    /// Solid attention/warning button fill with WCAG AA (>= 4.5:1) contrast against `ON_ACCENT`.
+    pub fn attention_fill(&self) -> u32 {
+        if self.id == DEFAULT {
+            return 0x9a6700;
+        }
+        let chrome = self.chrome();
+        solid_fill(chrome[12], chrome[8])
+    }
+
     pub fn chrome(&self) -> [u32; 16] {
         if self.id == DEFAULT {
             return [
-                0x101318, 0x191e26, 0x13171d, 0xe5eaf2, 0x9aa8bb, 0x303946, 0x80aaff, 0x315faa,
+                0x0c0f14, 0x171c26, 0x141922, 0xe5eaf2, 0x9aa8bb, 0x262e3d, 0x80aaff, 0x2f63b8,
                 0xffffff, 0xffa39c, 0x7dd6b5, 0x26364e, 0xf0c679, 0x3a3020, 0x20392f, 0x402a2a,
             ];
         }
@@ -305,6 +331,20 @@ fn readable(mut color: u32, background: u32) -> u32 {
     };
     for _ in 0..64 {
         if contrast(color, background) >= 4.5 {
+            return color;
+        }
+        color = mix(color, target, 0.08);
+    }
+    target
+}
+fn solid_fill(mut color: u32, foreground: u32) -> u32 {
+    let target = if luminance(foreground) > 0.5 {
+        0
+    } else {
+        0xffffff
+    };
+    for _ in 0..64 {
+        if contrast(color, foreground) >= 4.5 {
             return color;
         }
         color = mix(color, target, 0.08);

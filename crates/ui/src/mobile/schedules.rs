@@ -3,9 +3,10 @@
 use super::{
     CardSegment, MobileState,
     chrome::{
-        empty_state, hairline_divider, hairline_list_inset, ios_header_reconnect_item, is_ios,
-        mobile_button, mobile_field, mobile_footnote, mobile_inline_button, mobile_pushed_header,
-        mobile_sheet, mobile_switch, mobile_title, section_header, trigger_haptic,
+        confirm_destructive, empty_state, hairline_divider, hairline_list_inset,
+        ios_header_reconnect_item, is_ios, mobile_button, mobile_field, mobile_footnote,
+        mobile_inline_button, mobile_pushed_header, mobile_sheet, mobile_switch, mobile_title,
+        section_header, trigger_haptic,
     },
 };
 use crate::chats::state::{self as chat_state, strip_host_prefix};
@@ -697,7 +698,10 @@ fn screen_with_create(ui: Ui, state: MobileState, create_open: Signal<bool>) -> 
                             .map(|row| {
                                 let sid = row.id.clone();
                                 let sid_dis = row.id.clone();
+                                let sid_toggle = row.id.clone();
                                 let shost = row.host_id.clone();
+                                let shost_toggle = row.host_id.clone();
+                                let enabled = row.enabled;
                                 let meta = if is_multi_host && !row.host_name.trim().is_empty() {
                                     format!(
                                         "{} · {} · {}",
@@ -745,45 +749,130 @@ fn screen_with_create(ui: Ui, state: MobileState, create_open: Signal<bool>) -> 
                                             .child(mobile_footnote(meta).w_full().truncate()),
                                     )
                                     .child(
-                                        mobile_inline_button("Run", Variant::Quiet, move |_| {
-                                            if running_ids.with_untracked(|s| s.contains(&sid)) {
-                                                return;
-                                            }
-                                            trigger_haptic(Haptic::Selection);
-                                            let run_sid = sid.clone();
-                                            running_ids.update(|s| {
-                                                s.insert(run_sid.clone());
-                                            });
-                                            let mut params = json!({ "schedule_id": run_sid });
-                                            if !shost.is_empty() {
-                                                params["host_id"] = json!(&shost);
-                                            }
-                                            dispatch_complete_concurrent(
-                                                ui,
-                                                "schedule.run",
-                                                params,
-                                                move |res| {
-                                                    if let Some(mut set) = running_ids.try_get() {
-                                                        set.remove(&run_sid);
-                                                        let _ = running_ids.try_set(set);
-                                                    }
-                                                    match res {
-                                                        Ok(_) => {
-                                                            ui.notify("Schedule triggered");
-                                                            crate::presenter::refresh(ui);
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1()
+                                            .flex_shrink_0()
+                                            .child(
+                                                mobile_inline_button(
+                                                    "Run",
+                                                    Variant::Quiet,
+                                                    move |_| {
+                                                        if running_ids
+                                                            .with_untracked(|s| s.contains(&sid))
+                                                        {
+                                                            return;
                                                         }
-                                                        Err(err) => {
-                                                            ui.notify_error(format!(
-                                                                "Failed to run schedule: {err}"
-                                                            ));
+                                                        trigger_haptic(Haptic::Selection);
+                                                        let run_sid = sid.clone();
+                                                        running_ids.update(|s| {
+                                                            s.insert(run_sid.clone());
+                                                        });
+                                                        let mut params =
+                                                            json!({ "schedule_id": run_sid });
+                                                        if !shost.is_empty() {
+                                                            params["host_id"] = json!(&shost);
                                                         }
+                                                        dispatch_complete_concurrent(
+                                                            ui,
+                                                            "schedule.run",
+                                                            params,
+                                                            move |res| {
+                                                                if let Some(mut set) =
+                                                                    running_ids.try_get()
+                                                                {
+                                                                    set.remove(&run_sid);
+                                                                    let _ =
+                                                                        running_ids.try_set(set);
+                                                                }
+                                                                match res {
+                                                                    Ok(_) => {
+                                                                        ui.notify(
+                                                                            "Schedule triggered",
+                                                                        );
+                                                                        crate::presenter::refresh(
+                                                                            ui,
+                                                                        );
+                                                                    }
+                                                                    Err(err) => {
+                                                                        ui.notify_error(format!(
+                                                                            "Failed to run schedule: {err}"
+                                                                        ));
+                                                                    }
+                                                                }
+                                                            },
+                                                        );
+                                                    },
+                                                )
+                                                .disabled(move || {
+                                                    running_ids.with(|s| s.contains(&sid_dis))
+                                                }),
+                                            )
+                                            .child(mobile_switch(
+                                                move || enabled,
+                                                "Toggle workflow schedule",
+                                                move |next| {
+                                                    if !ui.has_rpc_dispatcher() {
+                                                        let target_id = sid_toggle.clone();
+                                                        ui.snapshot.update(|s| {
+                                                            if let Some(st) = s
+                                                                .schedule_states
+                                                                .iter_mut()
+                                                                .find(|x| x.id == target_id)
+                                                            {
+                                                                st.enabled = next;
+                                                            }
+                                                        });
+                                                        ui.notify(if next {
+                                                            "Schedule enabled"
+                                                        } else {
+                                                            "Schedule paused"
+                                                        });
+                                                        return;
                                                     }
+                                                    let op_id = ui.begin_in_flight(
+                                                        sid_toggle.clone(),
+                                                        InFlightMutationKind::ScheduleToggle {
+                                                            enabled: next,
+                                                        },
+                                                    );
+                                                    let mut params = json!({
+                                                        "schedule_id": sid_toggle,
+                                                        "enabled": next,
+                                                    });
+                                                    if !shost_toggle.is_empty() {
+                                                        params["host_id"] = json!(&shost_toggle);
+                                                    }
+                                                    dispatch_complete_concurrent(
+                                                        ui,
+                                                        "schedule.toggle",
+                                                        params,
+                                                        move |res| match res {
+                                                            Ok(_) => {
+                                                                ui.finish_in_flight(
+                                                                    op_id, true, None,
+                                                                );
+                                                                ui.notify(if next {
+                                                                    "Schedule enabled"
+                                                                } else {
+                                                                    "Schedule paused"
+                                                                });
+                                                                crate::presenter::refresh(ui);
+                                                            }
+                                                            Err(err) => {
+                                                                ui.finish_in_flight(
+                                                                    op_id,
+                                                                    false,
+                                                                    Some(format!(
+                                                                        "Failed to update schedule: {err}"
+                                                                    )),
+                                                                );
+                                                            }
+                                                        },
+                                                    );
                                                 },
-                                            );
-                                        })
-                                        .disabled(
-                                            move || running_ids.with(|s| s.contains(&sid_dis)),
-                                        ),
+                                            )),
                                     )
                                     .into_element()
                             })
@@ -808,6 +897,9 @@ fn screen_with_create(ui: Ui, state: MobileState, create_open: Signal<bool>) -> 
                             .map(|row| {
                                 let tid = row.thread_id.clone();
                                 let sid = row.id.clone();
+                                let sid_run = row.id.clone();
+                                let sid_del = row.id.clone();
+                                let del_name = row.name.clone();
                                 let enabled = row.enabled;
                                 let scope_tag = if is_multi_host && !row.host_name.trim().is_empty()
                                 {
@@ -880,9 +972,19 @@ fn screen_with_create(ui: Ui, state: MobileState, create_open: Signal<bool>) -> 
                                     .child(
                                         view()
                                             .flex_shrink_0()
-                                            .min_h(px(44.))
+                                            .flex_row()
                                             .items_center()
-                                            .justify_center()
+                                            .gap_1()
+                                            .child(mobile_inline_button(
+                                                "Run",
+                                                Variant::Quiet,
+                                                move |_| {
+                                                    crate::chats::state::run_bot_schedule(
+                                                        ui,
+                                                        sid_run.clone(),
+                                                    );
+                                                },
+                                            ))
                                             .child(mobile_switch(
                                                 move || enabled,
                                                 "Toggle schedule",
@@ -893,7 +995,45 @@ fn screen_with_create(ui: Ui, state: MobileState, create_open: Signal<bool>) -> 
                                                         next,
                                                     );
                                                 },
-                                            )),
+                                            ))
+                                            .child(
+                                                press_target()
+                                                    .app_class(
+                                                        canban_ui_kit::motion::CONTROL_TRANSITION,
+                                                    )
+                                                    .w(px(44.))
+                                                    .h(px(44.))
+                                                    .min_w(px(44.))
+                                                    .min_h(px(44.))
+                                                    .rounded(px(8.))
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .active(|s| s.opacity(0.65).scale(0.94))
+                                                    .accessibility_label(Some(SharedString::from(
+                                                        "Delete schedule",
+                                                    )))
+                                                    .child(
+                                                        icon_tinted(Icon::Close, DANGER)
+                                                            .w(px(16.))
+                                                            .h(px(16.)),
+                                                    )
+                                                    .on_press(move |_: &()| {
+                                                        trigger_haptic(Haptic::Selection);
+                                                        let del_id = sid_del.clone();
+                                                        confirm_destructive(
+                                                            ui,
+                                                            format!("Delete {del_name}?"),
+                                                            "This bot schedule will be removed.",
+                                                            "Delete",
+                                                            move || {
+                                                                crate::chats::state::delete_bot_schedule(
+                                                                    ui,
+                                                                    del_id.clone(),
+                                                                );
+                                                            },
+                                                        );
+                                                    }),
+                                            ),
                                     )
                                     .into_element()
                             })

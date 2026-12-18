@@ -278,7 +278,7 @@ fn conversation_view(
             let rev_retry = m.revision;
             let btn_lbl = match &retry_kind {
                 WorkflowRetryKind::Deliver => "Retry auto-merge",
-                WorkflowRetryKind::Agent(_) => "Retry",
+                WorkflowRetryKind::Agent(_) => "Refresh",
             };
             col = col.child(
                 surface_block()
@@ -316,13 +316,9 @@ fn conversation_view(
                                             |_| {},
                                         );
                                     }
-                                    WorkflowRetryKind::Agent(tid) => {
-                                        dispatch_complete_concurrent(
-                                            ui,
-                                            "execution.retry",
-                                            json!({ "terminal_id": tid }),
-                                            |_| {},
-                                        );
+                                    WorkflowRetryKind::Agent(_) => {
+                                        crate::presenter::refresh(ui);
+                                        ui.notify("Refreshed workflow");
                                     }
                                 }
                             })),
@@ -452,7 +448,7 @@ fn conversation_view(
                         .flex_wrap()
                         .items_center()
                         .gap_1p5()
-                        .child(status(stage_label, Tone::Info))
+                        .child(status(stage_label, Tone::Neutral))
                         .child(status(m.project_name.clone(), Tone::Neutral))
                         .children(assignee_chip)
                         .children(sync_chip)
@@ -505,6 +501,7 @@ fn conversation_view(
                         .child(
                             canban_ui_kit::markdown::reader(move || body_md.clone())
                                 .text_size(px(MOBILE_BODY))
+                                .line_height(px(24.))
                                 .on_link_press(move |e: &nsh_base::TextViewLinkPressEvent| {
                                     crate::links::open(ui, &e.url);
                                 }),

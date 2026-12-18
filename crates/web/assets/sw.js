@@ -35,8 +35,19 @@ self.addEventListener("install", (event) => {
           )
         )
       )
-      .then(() => self.skipWaiting())
+      .then(() => {
+        if (!self.registration.active) {
+          return self.skipWaiting();
+        }
+      })
   );
+});
+
+self.addEventListener("message", (event) => {
+  const msg = event.data;
+  if (msg && msg.type === "canban:sw:skip_waiting") {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener("activate", (event) => {

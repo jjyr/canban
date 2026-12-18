@@ -88,6 +88,7 @@ pub fn reminder_count(
                     })
                     .text_size(px(10.))
                     .font_weight(FontWeight::MEDIUM)
+                    .tabular_nums()
                     .text_color(move || {
                         if pending() {
                             ATTENTION.resolve()
@@ -300,14 +301,15 @@ pub fn loading_panel(
             .h(px(8.))
             .w(Percentage(width))
             .rounded_full()
-            .bg(BORDER);
+            .bg(BORDER)
+            .app_class("canban-shimmer");
         if crate::motion::reduced() {
             bar.opacity(0.55)
         } else {
             bar.opacity(0.45)
         }
     };
-    super::panel()
+    let mut card = super::panel()
         .p_4()
         .gap_2p5()
         .bg(INSET)
@@ -324,15 +326,26 @@ pub fn loading_panel(
                         .font_weight(FontWeight::MEDIUM)
                         .min_w(px(0.))
                         .flex_1(),
-                )
-                .child(live_dot(ACCENT)),
-        )
-        .child(super::muted(detail).min_w(px(0.)))
-        .child(
-            view()
-                .pt_1()
-                .gap_1p5()
-                .child(skeleton_bar(0.72))
-                .child(skeleton_bar(0.48)),
-        )
+                ),
+        );
+    match detail.into_reactive() {
+        Reactive::Static(s) if s.trim().is_empty() => {}
+        Reactive::Static(s) => {
+            card = card.child(super::muted(s).min_w(px(0.)));
+        }
+        Reactive::Bound(f) => {
+            let f_check = f.clone();
+            card = card.child(when(
+                move || !f_check().trim().is_empty(),
+                move || super::muted(Reactive::Bound(f.clone())).min_w(px(0.)),
+            ));
+        }
+    }
+    card.child(
+        view()
+            .pt_1()
+            .gap_1p5()
+            .child(skeleton_bar(0.72))
+            .child(skeleton_bar(0.48)),
+    )
 }

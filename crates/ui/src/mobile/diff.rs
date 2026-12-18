@@ -14,6 +14,7 @@ use crate::{
 use canban_ui_kit::{tokens::*, *};
 use nsh_core::{Haptic, prelude::*};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 #[derive(Clone, PartialEq)]
 struct DiffFileItem {
@@ -61,11 +62,11 @@ fn parse_files(data: &Value) -> Vec<DiffFileItem> {
 }
 
 fn render_diff_line(line: DiffLine, wrap: bool) -> AnyElement {
-    let (prefix, color_fg, bg_row) = match line.kind {
-        '+' => ("+", SUCCESS, SUCCESS_SURFACE),
-        '-' => ("-", DANGER, DANGER_SURFACE),
-        '\\' => ("\\", MUTED, CLEAR),
-        _ => (" ", TEXT, CLEAR),
+    let (prefix, sign_fg, code_fg, bg_row) = match line.kind {
+        '+' => ("+", SUCCESS, TEXT, SUCCESS_SURFACE),
+        '-' => ("-", DANGER, TEXT, DANGER_SURFACE),
+        '\\' => ("\\", MUTED, MUTED, CLEAR),
+        _ => (" ", MUTED, TEXT, CLEAR),
     };
     let ln = line
         .new_line
@@ -73,34 +74,57 @@ fn render_diff_line(line: DiffLine, wrap: bool) -> AnyElement {
         .map(|n| format!("{n:>4}"))
         .unwrap_or_else(|| "    ".to_owned());
 
-    let code = text(format!("{prefix}{}", line.text))
+    let sign = text(prefix)
         .text_size(px(MOBILE_CODE))
         .line_height(px(19.))
         .font_family(MONO_FONT)
-        .text_color(color_fg);
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(sign_fg)
+        .flex_shrink_0();
+
+    let code = text(line.text)
+        .text_size(px(MOBILE_CODE))
+        .line_height(px(19.))
+        .font_family(MONO_FONT)
+        .text_color(code_fg);
 
     view()
         .w_full()
         .flex_row()
-        .items_start()
-        .gap_2()
-        .px_2p5()
-        .py_0p5()
+        .items_stretch()
         .bg(bg_row)
         .child(
-            text(ln)
-                .text_size(px(11.5))
-                .line_height(px(19.))
-                .font_family(MONO_FONT)
-                .text_color(MUTED)
-                .tabular_nums()
-                .flex_shrink_0(),
+            view()
+                .flex_shrink_0()
+                .px_2()
+                .py_0p5()
+                .border_r_1()
+                .border_color(BORDER)
+                .child(
+                    text(ln)
+                        .text_size(px(11.5))
+                        .line_height(px(19.))
+                        .font_family(MONO_FONT)
+                        .text_color(MUTED)
+                        .tabular_nums(),
+                ),
         )
-        .child(if wrap {
-            code.flex_1().min_w(px(0.)).into_element()
-        } else {
-            code.flex_shrink_0().into_element()
-        })
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .flex_row()
+                .items_start()
+                .gap_1()
+                .px_2()
+                .py_0p5()
+                .child(sign)
+                .child(if wrap {
+                    code.flex_1().min_w(px(0.)).into_element()
+                } else {
+                    code.flex_shrink_0().into_element()
+                }),
+        )
         .into_element()
 }
 
@@ -110,6 +134,7 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
     let error = signal(String::new());
     let selected_file = signal(String::new());
     let wrap_lines = signal(false);
+    let collapsed_hunks: Signal<BTreeSet<(String, usize)>> = signal(BTreeSet::new());
     let retry_tick = signal(0u64);
     let fetch_epoch = stored(0u64);
 
@@ -509,37 +534,126 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                                                     )
                                                 })),
                                         )
-                                        .child(view().flex_shrink_0().child(badge(file.status))),
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_1()
+                                                .flex_shrink_0()
+                                                .children((!file.patch.is_empty()).then(|| {
+                                                    let patch_copy = file.patch.clone();
+                                                    press_target()
+                                                .app_class(
+                                                    canban_ui_kit::motion::CONTROL_TRANSITION,
+                                                )
+                                                .w(px(44.))
+                                                .h(px(44.))
+                                                .min_w(px(44.))
+                                                .min_h(px(44.))
+                                                .rounded(px(8.))
+                                                .items_center()
+                                                .justify_center()
+                                                .active(|s| s.opacity(0.65).scale(0.94))
+                                                .accessibility_label(Some(SharedString::from(
+                                                    "Copy Patch",
+                                                )))
+                                                .child(
+                                                    icon_tinted(Icon::Copy, ACCENT)
+                                                        .w(px(16.))
+                                                        .h(px(16.)),
+                                                )
+                                                .on_press(move |_: &()| {
+                                                    trigger_haptic(Haptic::Selection);
+                                                    copy_text(ui, patch_copy.clone());
+                                                })
+                                                }))
+                                                .child(badge(file.status)),
+                                        ),
                                 );
                                 if hunks.is_empty() {
                                     diff_card = diff_card.child(
                                         view().p_4().child(mobile_subhead("No patch lines")),
                                     );
                                 } else {
-                                    let mut hunks_col = if wrap {
-                                        view().w_full()
-                                    } else {
-                                        view().min_w(Percentage(1.0))
-                                    };
-                                    for hunk in hunks {
-                                        hunks_col = hunks_col.child(
-                                            view().w_full().px_2p5().py_1p5().bg(SELECTED).child(
-                                                text(hunk.header)
-                                                    .text_size(px(11.5))
-                                                    .font_family(MONO_FONT)
-                                                    .text_color(ACCENT),
-                                            ),
+                                    let collapsed_set = collapsed_hunks.get();
+                                    for (hunk_idx, hunk) in hunks.into_iter().enumerate() {
+                                        let hunk_key = (file.filename.clone(), hunk_idx);
+                                        let is_collapsed = collapsed_set.contains(&hunk_key);
+                                        let line_count = hunk.lines.len();
+                                        let header_label = if is_collapsed {
+                                            format!("{} · {line_count} lines", hunk.header)
+                                        } else {
+                                            hunk.header
+                                        };
+                                        diff_card = diff_card.child(
+                                            press_target()
+                                                .w_full()
+                                                .min_w_0()
+                                                .min_h(px(44.))
+                                                .px_2p5()
+                                                .py_1p5()
+                                                .bg(SELECTED)
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .cursor_pointer()
+                                                .active(|s| s.opacity(0.72))
+                                                .accessibility_label(Some(SharedString::from(
+                                                    if is_collapsed {
+                                                        "Expand hunk"
+                                                    } else {
+                                                        "Collapse hunk"
+                                                    },
+                                                )))
+                                                .child(
+                                                    icon_tinted(
+                                                        if is_collapsed {
+                                                            Icon::Forward
+                                                        } else {
+                                                            Icon::ChevronDown
+                                                        },
+                                                        ACCENT,
+                                                    )
+                                                    .w(px(12.))
+                                                    .h(px(12.))
+                                                    .flex_shrink_0(),
+                                                )
+                                                .child(
+                                                    text(header_label)
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(px(11.5))
+                                                        .font_family(MONO_FONT)
+                                                        .text_color(ACCENT),
+                                                )
+                                                .on_press(move |_: &()| {
+                                                    trigger_haptic(Haptic::Selection);
+                                                    collapsed_hunks.update(|set| {
+                                                        if !set.remove(&hunk_key) {
+                                                            set.insert(hunk_key.clone());
+                                                        }
+                                                    });
+                                                }),
                                         );
-                                        for line in hunk.lines {
-                                            hunks_col =
-                                                hunks_col.child(render_diff_line(line, wrap));
+                                        if !is_collapsed {
+                                            let mut lines_col = if wrap {
+                                                view().w_full()
+                                            } else {
+                                                view().min_w(Percentage(1.0))
+                                            };
+                                            for line in hunk.lines {
+                                                lines_col =
+                                                    lines_col.child(render_diff_line(line, wrap));
+                                            }
+                                            if wrap {
+                                                diff_card = diff_card.child(lines_col);
+                                            } else {
+                                                diff_card = diff_card.child(
+                                                    scroll().horizontal().w_full().child(lines_col),
+                                                );
+                                            }
                                         }
-                                    }
-                                    if wrap {
-                                        diff_card = diff_card.child(hunks_col);
-                                    } else {
-                                        diff_card = diff_card
-                                            .child(scroll().horizontal().w_full().child(hunks_col));
                                     }
                                 }
                                 out = out.child(diff_card);

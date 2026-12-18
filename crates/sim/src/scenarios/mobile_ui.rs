@@ -2058,13 +2058,13 @@ fn verify_mobile_multihost_bots_parity(now_ms: u64) -> Result<()> {
     ensure!(
         mounted.contains_text("Remote Reviewer")
             && mounted.contains_text("DevPC Ops Group")
-            && mounted.has_text("▸ 1 other host bot"),
+            && mounted.has_text("1 other host bot"),
         "mounted Mobile Chats missing expected Option A bot rows or collapsed toggle: {:?}",
         mounted.all_texts()
     );
     mounted.press(&mut core, &clock, "1 other host bot")?;
     ensure!(
-        mounted.has_text("▾ 1 other host bot") && mounted.contains_text("gpu-box"),
+        mounted.has_text("1 other host bot") && mounted.contains_text("gpu-box"),
         "tapping '1 other host bot' must expand and reveal collapsed gpu-box bot: {:?}",
         mounted.all_texts()
     );

@@ -347,6 +347,8 @@ struct WebState {
     vapid_prefetching: bool,
     navigate_listener: Option<Rc<dyn Fn(String)>>,
     pending_navigate_url: Option<String>,
+    sw_update_ready: Option<Signal<bool>>,
+    sw_update_ready_value: bool,
 }
 
 impl Default for WebState {
@@ -427,6 +429,8 @@ impl Default for WebState {
             vapid_prefetching: false,
             navigate_listener: None,
             pending_navigate_url: None,
+            sw_update_ready: None,
+            sw_update_ready_value: false,
         }
     }
 }
@@ -1737,6 +1741,63 @@ pub async fn current_pair_query_param() -> Option<String> {
 
 pub fn clear_pair_query_param() {
     host_post("canban:location:clear_pair", json!({}));
+}
+
+/// Removes consumed `?thread`, `?card`, and `?action` query parameters from the
+/// current browser URL without creating a duplicate history entry.
+pub fn clear_deep_link_query_params() {
+    spawn_root(async move {
+        let Some(href) = app_url().await else {
+            return;
+        };
+        let Ok(mut parsed) = url::Url::parse(&href) else {
+            return;
+        };
+        let mut changed = false;
+        let kept: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter_map(|(k, v)| {
+                if matches!(k.as_ref(), "thread" | "card" | "action") {
+                    changed = true;
+                    None
+                } else {
+                    Some((k.into_owned(), v.into_owned()))
+                }
+            })
+            .collect();
+        if !changed {
+            return;
+        }
+        if kept.is_empty() {
+            parsed.set_query(None);
+        } else {
+            let mut pairs = parsed.query_pairs_mut();
+            pairs.clear();
+            for (k, v) in kept {
+                pairs.append_pair(&k, &v);
+            }
+        }
+        let frag = parsed
+            .fragment()
+            .map(|f| format!("#{f}"))
+            .unwrap_or_default();
+        let next = if let Some(q) = parsed.query() {
+            format!("{}?{}{}", parsed.path(), q, frag)
+        } else {
+            format!("{}{}", parsed.path(), frag)
+        };
+        let _ = set_app_url(&next);
+    });
+}
+
+/// Updates the PWA Badging API count (`navigator.setAppBadge` / `clearAppBadge`).
+pub fn set_app_badge(count: usize) {
+    host_post("canban:badge:set", json!({ "count": count }));
+}
+
+/// Triggers the waiting Service Worker to skip waiting and reload the page.
+pub fn apply_sw_update() {
+    host_post("canban:sw:apply_update", json!({}));
 }
 
 async fn fetch_json(
@@ -4229,27 +4290,39 @@ fn set_push_test_status_val(msg: impl Into<String>) {
 
 pub fn install_push_bridge() {
     install_root_owner();
-    let (need_status, need_busy, need_error, need_test, already) = STATE.with(|s| {
-        let mut st = s.borrow_mut();
-        let need_status = st.push_status.is_none();
-        let need_busy = st.push_busy.is_none();
-        let need_error = st.push_error.is_none();
-        let need_test = st.push_test_status.is_none();
-        let already = if st.push_installed {
-            true
-        } else {
-            st.push_installed = true;
-            false
-        };
-        (need_status, need_busy, need_error, need_test, already)
-    });
-    if need_status || need_busy || need_error || need_test {
+    let (need_status, need_busy, need_error, need_test, need_sw, sw_initial, already) =
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            let need_status = st.push_status.is_none();
+            let need_busy = st.push_busy.is_none();
+            let need_error = st.push_error.is_none();
+            let need_test = st.push_test_status.is_none();
+            let need_sw = st.sw_update_ready.is_none();
+            let sw_initial = st.sw_update_ready_value;
+            let already = if st.push_installed {
+                true
+            } else {
+                st.push_installed = true;
+                false
+            };
+            (
+                need_status,
+                need_busy,
+                need_error,
+                need_test,
+                need_sw,
+                sw_initial,
+                already,
+            )
+        });
+    if need_status || need_busy || need_error || need_test || need_sw {
         let created = run_in_root_owner(|| {
             (
                 need_status.then(|| signal(WebPushStatus::default())),
                 need_busy.then(|| signal(false)),
                 need_error.then(|| signal(String::new())),
                 need_test.then(|| signal(String::new())),
+                need_sw.then(|| signal(sw_initial)),
             )
         });
         STATE.with(|s| {
@@ -4265,6 +4338,9 @@ pub fn install_push_bridge() {
             }
             if st.push_test_status.is_none() {
                 st.push_test_status = created.3;
+            }
+            if st.sw_update_ready.is_none() {
+                st.sw_update_ready = created.4;
             }
         });
     }
@@ -4407,6 +4483,29 @@ pub fn install_push_bridge() {
             cb(url);
         }
     });
+
+    on_host_event("canban:sw:update_ready", |payload| {
+        let ready = payload
+            .get("ready")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            st.sw_update_ready_value = ready;
+            if let Some(sig) = st.sw_update_ready {
+                let _ = sig.try_set(ready);
+            }
+        });
+    });
+}
+
+/// Reactive signal indicating a newer Service Worker bundle is waiting to activate.
+pub fn sw_update_ready() -> bool {
+    install_push_bridge();
+    STATE
+        .with(|s| s.borrow().sw_update_ready)
+        .map(|sig| sig.get())
+        .unwrap_or(false)
 }
 
 pub fn set_on_navigate(cb: impl Fn(String) + 'static) {

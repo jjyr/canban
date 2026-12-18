@@ -912,42 +912,62 @@ pub(crate) fn render_bots_section(
         if has_primary {
             list_col = list_col.child(hairline_divider_inset(16.0));
         }
-        list_col = list_col.child(dynamic(move || {
-            let expanded = other_hosts_expanded.get();
-            let chevron = if expanded { "▾" } else { "▸" };
-            let label = format!("{chevron} {other_count} {noun}");
-            let mut block = view().w_full().min_w(px(0.)).child(
-                press_target()
-                    .w_full()
-                    .min_w(px(0.))
-                    .min_h(px(44.))
-                    .px_4()
-                    .py_2()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .active(|s| s.bg(INSET).opacity(0.72))
-                    .accessibility_label(Some(SharedString::from(format!("{other_count} {noun}"))))
-                    .child(
-                        text(label)
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(MUTED)
-                            .truncate()
-                            .min_w(px(0.)),
-                    )
-                    .on_press(move |_: &()| {
-                        trigger_haptic(Haptic::Selection);
-                        other_hosts_expanded.update(|v| *v = !*v);
-                    }),
-            );
-            if expanded {
-                block = block.child(hairline_divider_inset(16.0));
-                block =
-                    append_bot_rows(block, other_host_bots.clone(), is_multi_host, now_ms, state);
-            }
-            block
-        }));
+        let other_rows = append_bot_rows(
+            view()
+                .w_full()
+                .min_w(px(0.))
+                .child(hairline_divider_inset(16.0)),
+            other_host_bots,
+            is_multi_host,
+            now_ms,
+            state,
+        );
+        let label = format!("{other_count} {noun}");
+        list_col = list_col.child(
+            nsh_base::collapsible()
+                .open(other_hosts_expanded)
+                .reveal(move || !motion::reduced())
+                .child(
+                    press_target()
+                        .w_full()
+                        .min_w(px(0.))
+                        .min_h(px(44.))
+                        .px_4()
+                        .py_2()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .active(|s| s.bg(INSET).opacity(0.72))
+                        .accessibility_label(Some(SharedString::from(label.clone())))
+                        .child(dynamic(move || {
+                            icon_tinted(
+                                if other_hosts_expanded.get() {
+                                    Icon::ChevronDown
+                                } else {
+                                    Icon::Forward
+                                },
+                                MUTED,
+                            )
+                            .w(px(12.))
+                            .h(px(12.))
+                            .flex_shrink_0()
+                            .into_element()
+                        }))
+                        .child(
+                            text(label)
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(MUTED)
+                                .truncate()
+                                .min_w(px(0.)),
+                        )
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            other_hosts_expanded.update(|v| *v = !*v);
+                        }),
+                )
+                .content(other_rows),
+        );
     }
 
     view()

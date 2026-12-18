@@ -207,14 +207,14 @@ const MOMENTUM_MOST_MS = 5000;
 /** Screen motion (the Linux backend's): a push or pop slides for SLIDE_MS
  * while the screen under it moves by PARALLAX of the width, a fade takes
  * FADE_MS, both easing out cubically (1 - (1 - t)^3, exactly). */
-const SLIDE_MS = 300;
+const SLIDE_MS = 320;
 const FADE_MS = 200;
 /** How long a back that popped pages waits for the app's answer (a page's
  * `onDismiss` follows its slide; an app's own motion may last longer)
  * before its address is the app's `change` (`settlePop`). */
 const POP_ANSWER_MS = 1500;
 const PARALLAX = 0.3;
-const EASE_OUT_CUBIC = "cubic-bezier(0.333,1,0.667,1)";
+const EASE_OUT_CUBIC = "cubic-bezier(0.32, 0.72, 0, 1)";
 // Browsers that order Tab and screen readers by `reading-order`
 // (`orderReading`); the others keep the DOM's order.
 const READING_ORDER = typeof CSS !== "undefined" && !!CSS.supports?.("reading-flow", "source-order");
@@ -471,7 +471,7 @@ a.nsh-link { color: inherit; text-decoration: none; outline: none; }
 .nsh-page-header { z-index: 1; }
 .nsh-screen { isolation: isolate; }
 /* Modals: transparent layers over the root; what shows is the app's. */
-.nsh-modal { transition: transform .35s cubic-bezier(.2,.8,.2,1), opacity .25s ease; z-index: 100; }
+.nsh-modal { transition: transform 340ms cubic-bezier(0.32, 0.72, 0, 1), opacity 240ms ease; z-index: 100; }
 /* Dialogs and alerts over the window (dialogs: "viewport") are popovers in
    the top layer: above the page, wherever the container is, and as large as
    the window. The second rule undoes the popover's own box; an alert's
@@ -3498,7 +3498,10 @@ class Player {
     }
     if (kind === "screen") el.classList.add("nsh-screen");
     if (kind === "modal") el.classList.add("nsh-modal");
-    if (kind === "stack") el.classList.add("nsh-clip");
+    if (kind === "stack") {
+      el.classList.add("nsh-clip", "nsh-stack");
+      this.bindStackSwipeBack(el);
+    }
     if (this.layoutAnimation?.create) this.appearing.push([el, this.layoutAnimation.create]);
     this.views.set(id, el);
   }
@@ -6792,7 +6795,8 @@ class Player {
     const over = -v;
     // Refreshing, the spinner's room is the pull's start.
     const space = this.refreshSpace(el);
-    this.setPull(el, el._refreshing ? Math.min(over, space) + Math.max(0, over - space) * 0.5 : over * 0.5);
+    const damp = (d) => (d * 0.55) / (1 + d / 240);
+    this.setPull(el, el._refreshing ? Math.min(over, space) + damp(Math.max(0, over - space)) : damp(over));
   }
 
   releasePull(el) {
@@ -6819,6 +6823,10 @@ class Player {
     this.stopPull(el);
     const from = el._pull ?? 0;
     if (from === target) return;
+    if (this.reduceMotion()) {
+      this.setPull(el, target);
+      return;
+    }
     const t0 = performance.now();
     const step = (now) => {
       // Running while a frame is asked for: not after the last, nor after
@@ -7639,6 +7647,201 @@ class Player {
   screenInsets(screen) {
     const safe = this.safeProbe ? this.safeArea() : [0, 0, 0, 0];
     return screen._screen?.header != null ? [0, safe[1], safe[2], safe[3]] : safe;
+  }
+
+  /** Interactive left-edge swipe-back gesture on `.nsh-stack` (iOS-style edge pan). */
+  bindStackSwipeBack(stack) {
+    if (stack._swipeBackBound) return;
+    stack._swipeBackBound = true;
+    const hasHorizontalScrollAncestor = (target, stopEl) => {
+      let node = target instanceof Element ? target : target?.parentElement ?? null;
+      while (node && node !== stopEl && stopEl.contains(node)) {
+        if (node.scrollWidth > node.clientWidth + 1) {
+          const ox = getComputedStyle(node).overflowX;
+          if (ox === "auto" || ox === "scroll") return true;
+        }
+        node = node.parentElement;
+      }
+      return false;
+    };
+    let active = null;
+    const ensureScrim = (st) => {
+      if (st.scrim) return st.scrim;
+      const scrim = document.createElement("div");
+      scrim.style.position = "absolute";
+      scrim.style.inset = "0";
+      scrim.style.background = "#000";
+      scrim.style.opacity = "0.18";
+      scrim.style.pointerEvents = "none";
+      scrim.style.zIndex = "999";
+      st.below.append(scrim);
+      st.scrim = scrim;
+      return scrim;
+    };
+    const cleanup = (st, keepBelowVisible) => {
+      st.top.style.transition = "";
+      st.top.style.boxShadow = "";
+      st.below.style.transition = "";
+      if (st.scrim) {
+        st.scrim.remove();
+        st.scrim = null;
+      }
+      if (!keepBelowVisible && st.wasHidden) {
+        st.below.classList.add("nsh-hidden");
+      }
+    };
+    const finish = (cancelled) => {
+      const st = active;
+      active = null;
+      if (!st || !st.dragging) return;
+      const { top, below, width, lastDx, lastVx } = st;
+      const commit = !cancelled && (lastDx > width * 0.35 || (lastDx > 16 && lastVx > 0.5));
+      const reduced = this.reduceMotion();
+      if (commit) {
+        if (top._events?.has("onBackRequest")) this.event(top._id, "onBackRequest");
+        if (top._screen?.preventBack) {
+          restoreTransform(top);
+          restoreTransform(below);
+          cleanup(st, false);
+          return;
+        }
+        clearTimeout(stack._hideTimer);
+        stack._top = below;
+        top._popping = true;
+        top.style.pointerEvents = "none";
+        this.dismissing = (this.dismissing ?? 0) + 1;
+        const done = () => {
+          top.style.visibility = "hidden";
+          top.style.pointerEvents = "";
+          restoreTransform(top);
+          restoreTransform(below);
+          cleanup(st, true);
+          this.dismissing -= 1;
+          this.event(top._id, "onDismiss");
+          if (this.popAnswer) setTimeout(() => this.settlePop(), 0);
+        };
+        if (reduced) {
+          done();
+        } else {
+          const dur = 220;
+          const ease = `transform ${dur}ms ${EASE_OUT_CUBIC}`;
+          top.style.transition = ease;
+          below.style.transition = ease;
+          if (st.scrim) st.scrim.style.transition = `opacity ${dur}ms ease`;
+          setTransientTransform(top, `translateX(${width}px)`);
+          restoreTransform(below);
+          if (st.scrim) st.scrim.style.opacity = "0";
+          setTimeout(done, dur);
+        }
+        this.syncHistorySoon();
+      } else {
+        if (reduced) {
+          restoreTransform(top);
+          restoreTransform(below);
+          cleanup(st, false);
+          return;
+        }
+        const dur = 220;
+        const ease = `transform ${dur}ms ${EASE_OUT_CUBIC}`;
+        top.style.transition = ease;
+        below.style.transition = ease;
+        if (st.scrim) st.scrim.style.transition = `opacity ${dur}ms ease`;
+        restoreTransform(top);
+        setTransientTransform(below, `translateX(${-PARALLAX * 100}%)`);
+        if (st.scrim) st.scrim.style.opacity = "0.18";
+        setTimeout(() => {
+          restoreTransform(below);
+          cleanup(st, false);
+        }, dur);
+      }
+    };
+
+    stack.addEventListener(
+      "touchstart",
+      (e) => {
+        if (active || e.touches.length !== 1 || this.topModal()) return;
+        const screens = this.screensOf(stack);
+        if (screens.length <= 1) return;
+        const top = screens[screens.length - 1];
+        const below = screens[screens.length - 2];
+        if (!top || !below || top._screen?.preventBack || top._popping) return;
+        const rect = stack.getBoundingClientRect();
+        if (rect.width <= 0) return;
+        const touch = e.touches[0];
+        if (touch.clientX - rect.left > 24) return;
+        if (hasHorizontalScrollAncestor(e.target, top)) return;
+        active = {
+          id: touch.identifier,
+          top,
+          below,
+          width: rect.width,
+          startX: touch.clientX,
+          startY: touch.clientY,
+          prevX: touch.clientX,
+          prevT: performance.now(),
+          lastDx: 0,
+          lastVx: 0,
+          dragging: false,
+          aborted: false,
+          wasHidden: below.classList.contains("nsh-hidden"),
+          scrim: null,
+        };
+      },
+      { capture: true, passive: true },
+    );
+
+    stack.addEventListener(
+      "touchmove",
+      (e) => {
+        if (!active || active.aborted) return;
+        let touch = null;
+        for (const t of e.touches) {
+          if (t.identifier === active.id) {
+            touch = t;
+            break;
+          }
+        }
+        if (!touch) return;
+        const dx = touch.clientX - active.startX;
+        const dy = touch.clientY - active.startY;
+        if (!active.dragging) {
+          if (dx < -6 || (Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(dx))) {
+            active.aborted = true;
+            return;
+          }
+          if (dx > 8 && dx > Math.abs(dy) * 1.2) {
+            active.dragging = true;
+            active.below.classList.remove("nsh-hidden");
+            active.top.style.transition = "none";
+            active.below.style.transition = "none";
+            active.top.style.boxShadow = "-8px 0 24px rgba(0, 0, 0, 0.28)";
+            ensureScrim(active);
+          } else {
+            return;
+          }
+        }
+        if (e.cancelable) e.preventDefault();
+        const clamped = Math.max(0, Math.min(active.width, dx));
+        const now = performance.now();
+        const dt = now - active.prevT;
+        if (dt > 0) {
+          active.lastVx = (touch.clientX - active.prevX) / dt;
+          active.prevX = touch.clientX;
+          active.prevT = now;
+        }
+        active.lastDx = clamped;
+        const progress = clamped / active.width;
+        setTransientTransform(active.top, `translateX(${clamped}px)`);
+        setTransientTransform(active.below, `translateX(${-PARALLAX * (1 - progress) * 100}%)`);
+        if (active.scrim) {
+          active.scrim.style.opacity = String(Math.max(0, (1 - progress) * 0.18));
+        }
+      },
+      { capture: true, passive: false },
+    );
+
+    stack.addEventListener("touchend", () => finish(false), { capture: true, passive: true });
+    stack.addEventListener("touchcancel", () => finish(true), { capture: true, passive: true });
   }
 
   /** Back on screen `screen`: `onBackPress` when the app listens, then
@@ -8744,7 +8947,7 @@ class Player {
       el._showTimer = setTimeout(() => {
         el._showTimer = 0;
         this.event(el._id, "onShow");
-      }, motion === "none" ? 0 : 350);
+      }, motion === "none" ? 0 : 340);
     };
     requestAnimationFrame(() => requestAnimationFrame(enter));
     setTimeout(enter, ENTER_LATE_MS);
@@ -8786,6 +8989,10 @@ class Player {
       el.style.opacity = "0";
       el.style.pointerEvents = "none";
     } else {
+      if (motion !== "none" && el.style.transition !== "none") {
+        el.style.transition =
+          "transform 240ms cubic-bezier(0.32, 0, 0.67, 0), opacity 240ms cubic-bezier(0.32, 0, 0.67, 0)";
+      }
       this.hideModal(el, motion);
     }
     this.scopeFocus();
@@ -8805,7 +9012,7 @@ class Player {
         this.dropLeftWith(el);
       }
       if (!reported) this.event(el._id, "onDismiss");
-    }, motion === "none" ? 0 : 350);
+    }, motion === "none" ? 0 : 240);
   }
 
   /** Shows `el`, a child of the root, in the top layer over what is there
@@ -9080,9 +9287,16 @@ class Player {
           modal.querySelector('[aria-label="Mobile sheet"], .canban-mobile-sheet') ||
           modal.firstElementChild?.firstElementChild;
         if (!sheet) return null;
-        const backdrop =
+        const scrim = modal.querySelector(".canban-mobile-sheet-scrim");
+        const fallbackBackdrop =
           modal.querySelector('[aria-label="Mobile sheet backdrop"], .canban-mobile-sheet-backdrop') ||
           sheet.parentElement;
+        const backdrop =
+          scrim && !scrim.contains(sheet)
+            ? scrim
+            : fallbackBackdrop && !fallbackBackdrop.contains(sheet)
+              ? fallbackBackdrop
+              : null;
         return {
           sheet,
           backdrop,
@@ -9140,7 +9354,7 @@ class Player {
         }
         return;
       }
-      sheet.style.transition = "transform 260ms cubic-bezier(.2, .8, .2, 1)";
+      sheet.style.transition = "transform 340ms cubic-bezier(0.32, 0.72, 0, 1)";
       restoreTransform(sheet);
       if (backdrop) {
         backdrop.style.transition = "opacity 240ms ease";
@@ -9149,7 +9363,7 @@ class Player {
       setTimeout(() => {
         sheet.style.transition = "";
         if (backdrop) backdrop.style.transition = "";
-      }, 280);
+      }, 360);
     };
 
     const finishDrag = (cancelled) => {
@@ -9169,34 +9383,35 @@ class Player {
           dismissing = false;
           return;
         }
-        sheet.style.transition = "transform 220ms cubic-bezier(.2, .8, .2, 1)";
+        sheet.style.transition = "transform 240ms cubic-bezier(0.32, 0, 0.67, 0)";
         setTransientTransform(sheet, `translateY(${Math.ceil(h + 24)}px)`);
         if (backdrop) {
-          backdrop.style.transition = "opacity 200ms ease";
+          backdrop.style.transition = "opacity 240ms cubic-bezier(0.32, 0, 0.67, 0)";
           backdrop.style.opacity = "0";
         }
         setTimeout(() => {
           onDismiss();
           dismissing = false;
-        }, 200);
+        }, 240);
       } else {
         resetStyles(sheet, backdrop, cancelled);
       }
     };
 
     const applyOffset = (st, clientY, now) => {
-      const offset = Math.max(0, clientY - st.dragStartY);
+      const dy = clientY - st.dragStartY;
+      const offset = dy < 0 ? -Math.pow(-dy, 0.65) : dy;
       const dt = now - st.prevT;
       if (dt > 0) {
         st.lastVy = (clientY - st.prevY) / dt;
         st.prevY = clientY;
         st.prevT = now;
       }
-      st.lastOffset = offset;
+      st.lastOffset = Math.max(0, offset);
       setTransientTransform(st.sheet, `translateY(${offset}px)`);
       if (st.backdrop) {
         const h = Math.max(200, st.sheet.getBoundingClientRect().height);
-        st.backdrop.style.opacity = String(Math.max(0.2, 1 - (offset / h) * 0.75));
+        st.backdrop.style.opacity = String(Math.max(0.2, 1 - (Math.max(0, offset) / h) * 0.75));
       }
     };
 

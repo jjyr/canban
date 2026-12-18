@@ -4,10 +4,10 @@
 use super::{
     CardSegment, MobileRoute, MobileSheet, MobileState,
     chrome::{
-        MOBILE_BODY, MOBILE_CAPTION, MOBILE_FOOTNOTE, debounced_search_signal, disclosure_chevron,
-        empty_state, hairline_divider_inset, hairline_list_inset, is_mobile_os, mobile_button,
-        mobile_field, mobile_footnote, mobile_inline_button, mobile_sheet, mobile_subhead,
-        mobile_title, section_header, tab_scroll_bottom_pad, trigger_haptic,
+        MOBILE_BODY, MOBILE_CAPTION, MOBILE_FOOTNOTE, debounced_search_signal, empty_state,
+        hairline_divider_inset, hairline_list_inset, is_mobile_os, mobile_button, mobile_field,
+        mobile_footnote, mobile_inline_button, mobile_sheet, mobile_subhead, mobile_title,
+        section_header, tab_scroll_bottom_pad, trigger_haptic,
     },
     mobile_hosts,
 };
@@ -225,6 +225,35 @@ fn mobile_card_row(
         })
     };
 
+    let needs_attention = attention_tooltip.is_some()
+        || card.human_gate.is_some()
+        || running
+            .iter()
+            .any(|b| b.herdr_status == canban_types::HerdrStatus::Blocked)
+        || ephemeral_agents
+            .iter()
+            .any(|b| b.herdr_status == canban_types::HerdrStatus::Blocked);
+    let move_id_btn = card_id.clone();
+    let quick_actions_btn = (!is_mobile_os()).then(|| {
+        press_target()
+            .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+            .w(px(44.))
+            .h(px(44.))
+            .min_w(px(44.))
+            .min_h(px(44.))
+            .flex_shrink_0()
+            .rounded_full()
+            .items_center()
+            .justify_center()
+            .active(|s| s.opacity(0.65).scale(0.94))
+            .accessibility_label(Some(SharedString::from("Card actions")))
+            .child(icon_tinted(Icon::More, MUTED).w(px(16.)).h(px(16.)))
+            .on_press(move |_: &()| {
+                trigger_haptic(Haptic::Selection);
+                state.open_sheet(MobileSheet::MoveCard(move_id_btn.clone()));
+            })
+    });
+
     let top_row = view()
         .w_full()
         .flex_row()
@@ -257,10 +286,10 @@ fn mobile_card_row(
             view()
                 .flex_row()
                 .items_center()
-                .gap_1p5()
+                .gap_1()
                 .flex_shrink_0()
                 .children(actor_chip)
-                .child(disclosure_chevron()),
+                .children(quick_actions_btn),
         );
 
     let title_view = mobile_title(card.title.clone())
@@ -310,12 +339,23 @@ fn mobile_card_row(
 
     let mut card_surface = view()
         .w_full()
+        .relative()
         .px_4()
         .py_3p5()
         .gap_1p5()
         .bg(BACKGROUND)
         .cursor_pointer()
         .active(|s| s.opacity(0.72))
+        .children(needs_attention.then(|| {
+            view()
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .w(px(2.5))
+                .bg(ATTENTION)
+                .pointer_events(PointerEvents::None)
+        }))
         .child(top_row)
         .child(title_view)
         .children(github_meta)
@@ -730,53 +770,66 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                 press_target()
                                     .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
                                     .min_h(px(44.))
-                                    .px_3p5()
-                                    .py_2p5()
-                                    .rounded_full()
-                                    .bg(SURFACE)
-                                    .style_when(
-                                        move || active_stage.with(|cur| cur == &id_bg),
-                                        |s| s.bg(ACCENT_FILL),
-                                    )
-                                    .flex_row()
                                     .items_center()
-                                    .gap_1p5()
+                                    .justify_center()
                                     .cursor_pointer()
                                     .active(|s| s.opacity(0.75).scale(0.96))
                                     .child(
-                                        text(name)
-                                            .text_size(px(13.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(TEXT)
+                                        view()
+                                            .app_class(canban_ui_kit::motion::COLOR_TRANSITION)
+                                            .h(px(32.))
+                                            .px_3()
+                                            .rounded_full()
+                                            .bg(SURFACE)
                                             .style_when(
-                                                move || active_stage.with(|cur| cur == &id_name),
-                                                |s| {
-                                                    s.font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(ON_ACCENT)
-                                                },
-                                            ),
-                                    )
-                                    .child(
-                                        text(move || {
-                                            header_model
-                                                .with(|hm| {
-                                                    hm.stages
-                                                        .iter()
-                                                        .find(|(sid, _, _)| sid == &id_count)
-                                                        .map(|(_, _, c)| *c)
-                                                        .unwrap_or(0)
+                                                move || active_stage.with(|cur| cur == &id_bg),
+                                                |s| s.bg(ELEVATED),
+                                            )
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .pointer_events(PointerEvents::None)
+                                            .child(
+                                                text(name)
+                                                    .text_size(px(13.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(MUTED)
+                                                    .style_when(
+                                                        move || {
+                                                            active_stage.with(|cur| cur == &id_name)
+                                                        },
+                                                        |s| {
+                                                            s.font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(TEXT)
+                                                        },
+                                                    ),
+                                            )
+                                            .child(
+                                                text(move || {
+                                                    header_model
+                                                        .with(|hm| {
+                                                            hm.stages
+                                                                .iter()
+                                                                .find(|(sid, _, _)| {
+                                                                    sid == &id_count
+                                                                })
+                                                                .map(|(_, _, c)| *c)
+                                                                .unwrap_or(0)
+                                                        })
+                                                        .to_string()
                                                 })
-                                                .to_string()
-                                        })
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(MUTED)
-                                        .opacity(1.0)
-                                        .style_when(
-                                            move || active_stage.with(|cur| cur == &id_count_style),
-                                            |s| s.text_color(ON_ACCENT).opacity(0.85),
-                                        )
-                                        .tabular_nums(),
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(MUTED)
+                                                .style_when(
+                                                    move || {
+                                                        active_stage
+                                                            .with(|cur| cur == &id_count_style)
+                                                    },
+                                                    |s| s.text_color(TEXT),
+                                                )
+                                                .tabular_nums(),
+                                            ),
                                     )
                                     .on_press(move |_: &()| {
                                         trigger_haptic(Haptic::Selection);

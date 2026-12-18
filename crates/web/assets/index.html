@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#101318">
+<meta name="theme-color" content="#0c0f14">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -23,6 +23,12 @@
     --sab: env(safe-area-inset-bottom, 0px);
     --sal: env(safe-area-inset-left, 0px);
   }
+  html, body, #app {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Inter", "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
   html, body {
     margin: 0;
     width: 100%;
@@ -31,7 +37,7 @@
     min-height: 100lvh;
     min-height: 100dvh;
     min-height: -webkit-fill-available;
-    background: #101318;
+    background: #0c0f14;
     overflow: hidden;
     overscroll-behavior: none;
     -webkit-text-size-adjust: 100%;
@@ -53,11 +59,105 @@
   }
   [aria-label="Mobile sheet"] .nsh-scroll,
   .canban-mobile-sheet .nsh-scroll {
-    overscroll-behavior-y: contain;
+    overscroll-behavior-y: contain !important;
   }
   #app .canban-composer-ta textarea {
     padding-top: 10px;
     box-sizing: border-box;
+    overscroll-behavior: contain;
+  }
+  .canban-glass-bar {
+    backdrop-filter: saturate(180%) blur(20px);
+    -webkit-backdrop-filter: saturate(180%) blur(20px);
+  }
+  .canban-tabbar-shell {
+    transition: transform 220ms cubic-bezier(0.32, 0.72, 0, 1), opacity 180ms ease;
+    will-change: transform, opacity;
+  }
+  @keyframes canban-shimmer {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(100%); }
+  }
+  .canban-shimmer {
+    overflow: hidden;
+  }
+  .canban-shimmer::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.14) 50%, transparent 100%);
+    transform: translateX(-100%);
+    animation: canban-shimmer 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    pointer-events: none;
+  }
+  @keyframes canban-dot-pulse {
+    0%, 80%, 100% { opacity: 0.3; transform: scale(0.85); }
+    40% { opacity: 1; transform: scale(1); }
+  }
+  .canban-dot-1,
+  .canban-dot-2,
+  .canban-dot-3 {
+    animation: canban-dot-pulse 1.2s ease-in-out infinite;
+    will-change: transform, opacity;
+  }
+  .canban-dot-1 { animation-delay: 0ms; }
+  .canban-dot-2 { animation-delay: 160ms; }
+  .canban-dot-3 { animation-delay: 320ms; }
+  @keyframes canban-breathe {
+    0%, 100% { opacity: 0.45; transform: scale(0.92); }
+    50% { opacity: 1; transform: scale(1.06); }
+  }
+  .canban-breathe {
+    animation: canban-breathe 2.2s ease-in-out infinite;
+    will-change: transform, opacity;
+  }
+  @keyframes canban-progress-sweep {
+    0% { transform: translateX(-100%) scaleX(0.35); }
+    50% { transform: translateX(40%) scaleX(0.6); }
+    100% { transform: translateX(180%) scaleX(0.35); }
+  }
+  .canban-progress-sweep {
+    overflow: hidden;
+  }
+  .canban-progress-sweep::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(90deg, transparent 0%, currentColor 50%, transparent 100%);
+    transform-origin: left center;
+    animation: canban-progress-sweep 1.3s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    pointer-events: none;
+  }
+  @keyframes canban-msg-in {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  .canban-msg-in {
+    animation: canban-msg-in 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .nsh-reduce .canban-shimmer::after,
+  .nsh-reduce .canban-dot-1,
+  .nsh-reduce .canban-dot-2,
+  .nsh-reduce .canban-dot-3,
+  .nsh-reduce .canban-breathe,
+  .nsh-reduce .canban-progress-sweep::after,
+  .nsh-reduce .canban-msg-in,
+  .nsh-reduce .canban-tabbar-shell {
+    animation: none !important;
+    transition: none !important;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .canban-shimmer::after,
+    .canban-dot-1,
+    .canban-dot-2,
+    .canban-dot-3,
+    .canban-breathe,
+    .canban-progress-sweep::after,
+    .canban-msg-in,
+    .canban-tabbar-shell {
+      animation: none !important;
+      transition: none !important;
+    }
   }
   #app .canban-chat-msg,
   #app .canban-chat-prose,
@@ -179,6 +279,9 @@
   let bootFinished = false;
   let statusRevealTimer = 0;
   let swRegistered = false;
+  let swRegistration = null;
+  let swUpdateReady = false;
+  let swReloading = false;
   let prefetchedAuthPromise = null;
 
   const appEl = document.getElementById("app");
@@ -267,12 +370,37 @@
     logBoot(`unhandledrejection: ${e.reason?.message ?? e.reason}`);
   });
 
+  function notifySwUpdateReady() {
+    swUpdateReady = true;
+    if (activePlayer) {
+      activePlayer.hostEvent("canban:sw:update_ready", { ready: true });
+    }
+  }
+
+  function observeSwRegistration(reg) {
+    if (!reg) return;
+    swRegistration = reg;
+    if (reg.waiting && navigator.serviceWorker.controller) {
+      notifySwUpdateReady();
+    }
+    reg.addEventListener("updatefound", () => {
+      const installing = reg.installing;
+      if (!installing) return;
+      installing.addEventListener("statechange", () => {
+        if (installing.state === "installed" && navigator.serviceWorker.controller) {
+          notifySwUpdateReady();
+        }
+      });
+    });
+  }
+
   function registerServiceWorker() {
     if (swRegistered || !("serviceWorker" in navigator)) return;
     swRegistered = true;
     navigator.serviceWorker
       .register("/sw.js")
-      .then(() => {
+      .then((reg) => {
+        observeSwRegistration(reg);
         if (activePlayer) queryPushStatus();
       })
       .catch((err) => {
@@ -285,6 +413,11 @@
     if (navigator.serviceWorker.controller) {
       registerServiceWorker();
     }
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (swReloading) {
+        location.reload();
+      }
+    });
     navigator.serviceWorker.addEventListener("message", (event) => {
       const msg = event.data;
       if (msg && msg.type === "canban:navigate") {
@@ -1059,9 +1192,53 @@
           typeof window.matchMedia === "function" &&
           window.matchMedia("(prefers-reduced-motion: reduce)").matches;
         if (!reduced && typeof navigator.vibrate === "function") {
-          navigator.vibrate(8);
+          const patterns = {
+            selection: 6,
+            light: 8,
+            medium: 14,
+            heavy: 22,
+            success: [8, 36, 12],
+            warning: [12, 40, 12],
+            error: [18, 40, 18, 40, 18],
+          };
+          const kind =
+            args && typeof args.kind === "string"
+              ? args.kind
+              : args && typeof args.pattern === "string"
+                ? args.pattern
+                : "light";
+          navigator.vibrate(patterns[kind] ?? patterns.light);
         }
       } catch {}
+      return { ok: true };
+    }
+    if (name === "canban:badge:set") {
+      try {
+        const raw = args && typeof args.count === "number" ? args.count : Number(args?.count ?? 0);
+        const count = Number.isFinite(raw) ? Math.max(0, Math.floor(raw)) : 0;
+        if (count > 0 && typeof navigator.setAppBadge === "function") {
+          Promise.resolve(navigator.setAppBadge(count)).catch(() => {});
+        } else if (count === 0 && typeof navigator.clearAppBadge === "function") {
+          Promise.resolve(navigator.clearAppBadge()).catch(() => {});
+        }
+      } catch {}
+      return { ok: true };
+    }
+    if (name === "canban:sw:apply_update") {
+      try {
+        swReloading = true;
+        const waiting = swRegistration && swRegistration.waiting;
+        if (waiting) {
+          waiting.postMessage({ type: "canban:sw:skip_waiting" });
+          setTimeout(() => {
+            if (swReloading) location.reload();
+          }, 1500);
+        } else {
+          location.reload();
+        }
+      } catch {
+        location.reload();
+      }
       return { ok: true };
     }
     if (name === "canban:storage:get") {
@@ -1131,7 +1308,7 @@
   const theme = params.get("theme");
   if (theme === "dark" || theme === "light") {
     options.dark = theme === "dark";
-    applyThemeBg(options.dark ? "#101318" : "#ffffff", options.dark);
+    applyThemeBg(options.dark ? "#0c0f14" : "#ffffff", options.dark);
   }
   const idiom = params.get("idiom");
   if (idiom === "desktop" || idiom === "phone" || idiom === "pad") {
@@ -1347,6 +1524,9 @@
     hideStatusOverlay();
     player.runRust();
     registerServiceWorker();
+    if (swUpdateReady) {
+      player.hostEvent("canban:sw:update_ready", { ready: true });
+    }
     notifyKeyboardState(lastKbOpen, lastKbHeight);
     queryPushStatus();
     if (pendingNavigateUrl) {

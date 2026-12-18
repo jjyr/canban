@@ -151,6 +151,7 @@ pub enum MobileSheet {
     CreateBot,
     BotSettings(String),
     BindChannel(String),
+    QuickSearch,
     AgentRun {
         thread_id: String,
         run_id: String,
@@ -664,6 +665,271 @@ fn root_back_title(tab: MobileTab) -> &'static str {
     }
 }
 
+fn quick_search_sheet_body(ui: Ui, state: MobileState) -> impl IntoElement {
+    #[derive(Clone, PartialEq)]
+    enum QuickSearchTarget {
+        Project(String),
+        Card(String),
+        Chat(String),
+    }
+
+    #[derive(Clone, PartialEq)]
+    struct QuickSearchEntry {
+        icon: Icon,
+        title: String,
+        subtitle: String,
+        search_fields: Vec<String>,
+        target: QuickSearchTarget,
+        category: &'static str,
+    }
+
+    let raw_query = signal(String::new());
+    let debounced = chrome::debounced_search_signal(raw_query, 80);
+
+    let index = computed(move || {
+        ui.snapshot.with(|s| {
+            let mut entries: Vec<QuickSearchEntry> = Vec::new();
+            let proj_names: std::collections::BTreeMap<&str, &str> = s
+                .projects
+                .iter()
+                .map(|p| (p.id.as_str(), p.name.as_str()))
+                .collect();
+
+            for proj in &s.projects {
+                let name = if proj.name.trim().is_empty() {
+                    proj.id.clone()
+                } else {
+                    proj.name.clone()
+                };
+                let active_count = s
+                    .cards
+                    .iter()
+                    .filter(|c| c.project_id == proj.id && c.active())
+                    .count();
+                entries.push(QuickSearchEntry {
+                    icon: Icon::Folder,
+                    title: name.clone(),
+                    subtitle: format!(
+                        "{active_count} active card{}",
+                        if active_count == 1 { "" } else { "s" }
+                    ),
+                    search_fields: vec![name, proj.id.clone()],
+                    target: QuickSearchTarget::Project(proj.id.clone()),
+                    category: "PROJECTS",
+                });
+            }
+
+            for card in s.cards.iter().filter(|c| c.active()) {
+                let num_tag = if card.number > 0 {
+                    format!("#{}", card.number)
+                } else {
+                    "Local".to_owned()
+                };
+                let proj_name = proj_names
+                    .get(card.project_id.as_str())
+                    .copied()
+                    .unwrap_or("General");
+                let title = if card.number > 0 {
+                    format!("#{} {}", card.number, card.title)
+                } else {
+                    card.title.clone()
+                };
+                entries.push(QuickSearchEntry {
+                    icon: Icon::Board,
+                    title,
+                    subtitle: format!("{proj_name} · {}", card.stage),
+                    search_fields: vec![
+                        card.title.clone(),
+                        num_tag,
+                        proj_name.to_owned(),
+                        card.stage.clone(),
+                    ],
+                    target: QuickSearchTarget::Card(card.id.clone()),
+                    category: "CARDS",
+                });
+            }
+
+            for bot in &s.bots {
+                let name = crate::chats::state::bot_display_name(bot);
+                let tid = crate::chats::state::find_bot_primary_thread_id(s, bot);
+                let sub = if bot.acp_agent.trim().is_empty() {
+                    "Bot".to_owned()
+                } else {
+                    bot.acp_agent.clone()
+                };
+                entries.push(QuickSearchEntry {
+                    icon: Icon::Agent,
+                    title: name.clone(),
+                    subtitle: sub.clone(),
+                    search_fields: vec![name, bot.slug.clone(), bot.id.clone(), sub],
+                    target: QuickSearchTarget::Chat(tid),
+                    category: "BOTS",
+                });
+            }
+
+            for thread in s.chat_threads.iter().filter(|t| !t.archived) {
+                let title = if thread.title.trim().is_empty() {
+                    "Chat".to_owned()
+                } else {
+                    thread.title.clone()
+                };
+                let sub = thread
+                    .last_preview
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or("Conversation")
+                    .to_owned();
+                entries.push(QuickSearchEntry {
+                    icon: Icon::MessageSquare,
+                    title: title.clone(),
+                    subtitle: sub.clone(),
+                    search_fields: vec![title, sub, thread.id.clone()],
+                    target: QuickSearchTarget::Chat(thread.id.clone()),
+                    category: "CHATS",
+                });
+            }
+
+            entries
+        })
+    });
+
+    let results = computed(move || {
+        let q = debounced.get();
+        let trimmed = q.trim();
+        let all = index.get();
+        if trimmed.is_empty() {
+            let mut out: Vec<QuickSearchEntry> = Vec::new();
+            for cat in ["PROJECTS", "CARDS", "BOTS", "CHATS"] {
+                out.extend(all.iter().filter(|e| e.category == cat).take(5).cloned());
+            }
+            return out;
+        }
+        let mut scored: Vec<(usize, QuickSearchEntry)> = all
+            .into_iter()
+            .filter_map(|entry| {
+                canban_ui_kit::search::score(&entry.search_fields, trimmed).map(|sc| (sc, entry))
+            })
+            .collect();
+        scored.sort_by_key(|(sc, _)| *sc);
+        scored.into_iter().take(40).map(|(_, e)| e).collect()
+    });
+
+    view()
+        .w_full()
+        .gap_4()
+        .child(chrome::mobile_field(
+            raw_query,
+            "Search projects, cards, bots, chats…",
+        ))
+        .child(dynamic(move || {
+            let matched = results.get();
+            if matched.is_empty() {
+                return chrome::empty_state(Icon::Search, Tone::Neutral, "No matches", "", None)
+                    .into_element();
+            }
+            let mut sections = view().w_full().gap_5();
+            for cat in ["PROJECTS", "CARDS", "BOTS", "CHATS"] {
+                let group: Vec<QuickSearchEntry> = matched
+                    .iter()
+                    .filter(|e| e.category == cat)
+                    .cloned()
+                    .collect();
+                if group.is_empty() {
+                    continue;
+                }
+                let rows: Vec<AnyElement> = group
+                    .into_iter()
+                    .map(|entry| {
+                        let target = entry.target.clone();
+                        press_target()
+                            .w_full()
+                            .min_h(px(50.))
+                            .px_1()
+                            .py_2p5()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .cursor_pointer()
+                            .active(|s| s.opacity(0.72))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_3()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .child(
+                                        icon_tinted(entry.icon, MUTED)
+                                            .w(px(17.))
+                                            .h(px(17.))
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .overflow_hidden()
+                                            .gap_0p5()
+                                            .child(
+                                                text(entry.title)
+                                                    .text_size(px(chrome::MOBILE_BODY))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(TEXT)
+                                                    .truncate()
+                                                    .min_w(px(0.)),
+                                            )
+                                            .child(
+                                                chrome::mobile_footnote(entry.subtitle)
+                                                    .truncate()
+                                                    .min_w(px(0.)),
+                                            ),
+                                    ),
+                            )
+                            .child(chrome::disclosure_chevron())
+                            .on_press(move |_: &()| {
+                                chrome::trigger_haptic(Haptic::Selection);
+                                state.close_sheet();
+                                match &target {
+                                    QuickSearchTarget::Project(pid) => {
+                                        switch_project(ui, state, pid.clone());
+                                        state.select_tab(MobileTab::Board);
+                                    }
+                                    QuickSearchTarget::Card(cid) => {
+                                        state.navigate_deep_link(
+                                            ui,
+                                            DeepLinkTarget {
+                                                card_id: Some(cid.clone()),
+                                                ..Default::default()
+                                            },
+                                        );
+                                    }
+                                    QuickSearchTarget::Chat(tid) => {
+                                        state.open_tab_route(
+                                            MobileTab::Chats,
+                                            MobileRoute::Chat {
+                                                thread_id: tid.clone(),
+                                            },
+                                        );
+                                    }
+                                }
+                            })
+                            .into_element()
+                    })
+                    .collect();
+                sections = sections.child(
+                    view()
+                        .w_full()
+                        .child(chrome::section_header(cat, None))
+                        .child(chrome::hairline_list_inset(rows, 32.0)),
+                );
+            }
+            sections.into_element()
+        }))
+}
+
 fn render_sheet_modal(ui: Ui, state: MobileState, active: MobileSheet) -> AnyElement {
     let medium_default = active.is_medium_default();
     let is_agent_run_sheet = matches!(active, MobileSheet::AgentRun { .. });
@@ -743,6 +1009,10 @@ fn render_sheet_modal(ui: Ui, state: MobileState, active: MobileSheet) -> AnyEle
             "Bind Channel".into(),
             channels::bind_channel_sheet_body(ui, state, bot_id).into_element(),
         ),
+        MobileSheet::QuickSearch => (
+            "Search".into(),
+            quick_search_sheet_body(ui, state).into_element(),
+        ),
         MobileSheet::AgentRun {
             thread_id,
             run_id,
@@ -816,40 +1086,67 @@ fn gallery_root_header(
 
     let tab_action = dynamic(move || {
         let m = nav_model.get();
+        let search_btn = || {
+            press_target()
+                .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                .w(px(44.))
+                .h(px(44.))
+                .flex_shrink_0()
+                .rounded_full()
+                .items_center()
+                .justify_center()
+                .active(|s| s.opacity(0.65).scale(0.94))
+                .accessibility_label(Some(SharedString::from("Search")))
+                .child(icon_tinted(Icon::Search, MUTED).w(px(18.)).h(px(18.)))
+                .on_press(move |_: &()| {
+                    chrome::trigger_haptic(Haptic::Selection);
+                    state.open_sheet(MobileSheet::QuickSearch);
+                })
+        };
         match m.tab {
-            MobileTab::Chats => view().hidden().into_element(),
+            MobileTab::Chats => search_btn().into_element(),
             MobileTab::Board => {
                 let pid = m.active_project_id.clone();
                 let has_proj = !pid.is_empty();
-                press_target()
-                    .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
-                    .w(px(44.))
-                    .h(px(44.))
-                    .flex_shrink_0()
-                    .rounded_full()
+                view()
+                    .flex_row()
                     .items_center()
-                    .justify_center()
-                    .active(|s| s.opacity(0.72).scale(0.94))
-                    .disabled(move || !has_proj)
-                    .disabled_style(|s| s.opacity(0.4))
-                    .accessibility_label(Some(SharedString::from("New Card")))
+                    .gap_0p5()
+                    .flex_shrink_0()
+                    .child(search_btn())
                     .child(
-                        view()
-                            .w(px(34.))
-                            .h(px(34.))
+                        press_target()
+                            .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                            .w(px(44.))
+                            .h(px(44.))
+                            .flex_shrink_0()
                             .rounded_full()
-                            .bg(ACCENT_FILL)
                             .items_center()
                             .justify_center()
-                            .pointer_events(PointerEvents::None)
-                            .child(icon_tinted(Icon::Plus, ON_ACCENT).w(px(17.)).h(px(17.))),
+                            .active(|s| s.opacity(0.72).scale(0.94))
+                            .disabled(move || !has_proj)
+                            .disabled_style(|s| s.opacity(0.4))
+                            .accessibility_label(Some(SharedString::from("New Card")))
+                            .child(
+                                view()
+                                    .w(px(34.))
+                                    .h(px(34.))
+                                    .rounded_full()
+                                    .bg(ACCENT_FILL)
+                                    .items_center()
+                                    .justify_center()
+                                    .pointer_events(PointerEvents::None)
+                                    .child(
+                                        icon_tinted(Icon::Plus, ON_ACCENT).w(px(17.)).h(px(17.)),
+                                    ),
+                            )
+                            .on_press(move |_: &()| {
+                                if has_proj {
+                                    chrome::trigger_haptic(Haptic::Selection);
+                                    state.open_sheet(MobileSheet::CreateCard(pid.clone()));
+                                }
+                            }),
                     )
-                    .on_press(move |_: &()| {
-                        if has_proj {
-                            chrome::trigger_haptic(Haptic::Selection);
-                            state.open_sheet(MobileSheet::CreateCard(pid.clone()));
-                        }
-                    })
                     .into_element()
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -893,6 +1190,7 @@ fn gallery_root_header(
         .child(tab_action);
 
     view()
+        .app_class("canban-glass-bar")
         .relative()
         .w_full()
         .h(px(52.))
@@ -942,7 +1240,15 @@ fn ios_tab_right_items(
     tab: MobileTab,
 ) -> Vec<HeaderItem> {
     let mut items = match tab {
-        MobileTab::Chats => Vec::new(),
+        MobileTab::Chats => vec![
+            HeaderItem::symbol("magnifyingglass")
+                .key("chats-quick-search")
+                .label("Search")
+                .on_press(move || {
+                    chrome::trigger_haptic(Haptic::Selection);
+                    state.open_sheet(MobileSheet::QuickSearch);
+                }),
+        ],
         MobileTab::Board => {
             let m = root_nav_model.get();
             let active_pid = m.active_project_id;
@@ -977,6 +1283,13 @@ fn ios_tab_right_items(
             );
 
             vec![
+                HeaderItem::symbol("magnifyingglass")
+                    .key("board-quick-search")
+                    .label("Search")
+                    .on_press(move || {
+                        chrome::trigger_haptic(Haptic::Selection);
+                        state.open_sheet(MobileSheet::QuickSearch);
+                    }),
                 HeaderItem::symbol("plus")
                     .key("board-add-card")
                     .label("New Card")
@@ -1226,16 +1539,39 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
     #[cfg(target_arch = "wasm32")]
     let shell_child: AnyElement = main_shell.into_element();
 
+    let error_open = computed(move || !ui.operation_error.with(String::is_empty));
+    let error_presence = canban_ui_kit::motion::Presence::new(error_open);
+    let last_error_text = signal(String::new());
+    effect(move || {
+        let cur = ui.operation_error.get();
+        if !cur.is_empty() {
+            last_error_text.set(cur);
+        }
+    });
+
+    let toast_open = computed(move || !ui.toast.with(String::is_empty));
+    let toast_presence = canban_ui_kit::motion::Presence::new(toast_open);
+    let last_toast_text = signal(String::new());
+    effect(move || {
+        let cur = ui.toast.get();
+        if !cur.is_empty() {
+            last_toast_text.set(cur);
+        }
+    });
+
     let app_column = {
-        let col = view()
+        #[allow(unused_mut)]
+        let mut col = view()
             .relative()
             .overflow_hidden()
             .bg(BACKGROUND)
             .child(shell_child)
             .child(when(
-                move || !ui.operation_error.with(String::is_empty),
+                move || error_presence.mounted.get(),
                 move || {
                     view()
+                        .element_ref(&error_presence.region)
+                        .bind_opacity(&error_presence.opacity)
                         .absolute()
                         .top(move || {
                             px(if chrome::is_mobile_os() {
@@ -1252,17 +1588,26 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                 .max_h(px(260.))
                                 .overflow_hidden()
                                 .rounded(px(12.))
+                                .border_1()
+                                .border_color(DANGER)
                                 .p_3()
-                                .bg(DANGER_SURFACE)
+                                .bg(ELEVATED)
                                 .flex_row()
                                 .items_start()
                                 .justify_between()
                                 .gap_2p5()
                                 .child(
+                                    icon_tinted(Icon::TriangleAlert, DANGER)
+                                        .w(px(16.))
+                                        .h(px(16.))
+                                        .mt_0p5()
+                                        .flex_shrink_0(),
+                                )
+                                .child(
                                     scroll().flex_1().min_w(px(0.)).max_h(px(236.)).child(
                                         text(move || {
                                             canban_types::sanitize_error_message(
-                                                &ui.operation_error.get(),
+                                                &last_error_text.get(),
                                                 canban_types::MAX_ERROR_MESSAGE_BYTES,
                                             )
                                         })
@@ -1288,7 +1633,7 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                             CARD_HOVER,
                                             Placement::Bottom,
                                             move || {
-                                                let msg = ui.operation_error.get_untracked();
+                                                let msg = last_error_text.get_untracked();
                                                 if !msg.is_empty() {
                                                     drop(set_clipboard_text(&msg));
                                                     ui.status
@@ -1320,9 +1665,11 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                 },
             ))
             .child(when(
-                move || !ui.toast.with(String::is_empty),
+                move || toast_presence.mounted.get(),
                 move || {
                     view()
+                        .element_ref(&toast_presence.region)
+                        .bind_opacity(&toast_presence.opacity)
                         .absolute()
                         .bottom(move || {
                             px(if chrome::is_mobile_os() {
@@ -1343,14 +1690,23 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         .items_center()
                         .child(
                             view()
-                                .px_4()
+                                .px_3p5()
                                 .py_2p5()
                                 .rounded_full()
                                 .border_1()
                                 .border_color(BORDER)
-                                .bg(SURFACE)
+                                .bg(ELEVATED)
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
                                 .child(
-                                    text(move || ui.toast.get())
+                                    icon_tinted(Icon::Check, SUCCESS)
+                                        .w(px(15.))
+                                        .h(px(15.))
+                                        .flex_shrink_0(),
+                                )
+                                .child(
+                                    text(move || last_toast_text.get())
                                         .text_size(px(13.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(TEXT),
@@ -1358,6 +1714,48 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         )
                 },
             ));
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            col = col.child(when(crate::backend_web::sw_update_ready, move || {
+                view()
+                    .absolute()
+                    .top(px(60.))
+                    .left(px(16.))
+                    .right(px(16.))
+                    .pointer_events(PointerEvents::BoxNone)
+                    .items_center()
+                    .child(
+                        press_target()
+                            .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                            .min_h(px(44.))
+                            .px_4()
+                            .rounded_full()
+                            .bg(ACCENT_FILL)
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .active(|s| s.opacity(0.75).scale(0.96))
+                            .child(
+                                icon_tinted(Icon::Refresh, ON_ACCENT)
+                                    .w(px(14.))
+                                    .h(px(14.))
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                text("Update ready · Reload")
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ON_ACCENT),
+                            )
+                            .on_press(move |_: &()| {
+                                chrome::trigger_haptic(Haptic::Selection);
+                                crate::backend_web::apply_sw_update();
+                            }),
+                    )
+            }));
+        }
+
         if is_web_layout {
             col.w_full().max_w(px(720.)).h_full().min_h(px(0.))
         } else {

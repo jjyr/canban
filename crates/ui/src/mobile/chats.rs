@@ -392,6 +392,7 @@ fn render_mobile_markdown(ui: Ui, source: &str) -> View {
                 container = container.child(
                     canban_ui_kit::markdown::reader_doc(doc)
                         .text_size(px(MOBILE_BODY))
+                        .line_height(px(24.))
                         .on_link_press(move |e: &nsh_base::TextViewLinkPressEvent| {
                             crate::links::open_mobile_chat_link(ui, &e.url)
                         }),
@@ -580,23 +581,23 @@ fn streaming_phase_label(
 }
 
 fn pulsing_dots() -> View {
-    let dot = |opacity: f32| {
-        view()
-            .w(px(6.))
-            .h(px(6.))
-            .rounded_full()
-            .bg(ACCENT)
-            .opacity(opacity)
-            .animate_pulse()
+    let reduced = motion::reduced();
+    let dot = |cls: &'static str, static_opacity: f32| {
+        let base = view().w(px(6.)).h(px(6.)).rounded_full().bg(ACCENT);
+        if reduced {
+            base.opacity(static_opacity)
+        } else {
+            base.app_class(cls)
+        }
     };
     view()
         .flex_row()
         .items_center()
         .gap_1()
         .flex_shrink_0()
-        .child(dot(1.0))
-        .child(dot(0.65))
-        .child(dot(0.35))
+        .child(dot("canban-dot-1", 1.0))
+        .child(dot("canban-dot-2", 0.65))
+        .child(dot("canban-dot-3", 0.35))
 }
 
 fn chat_thread_loading_skeleton() -> View {
@@ -605,32 +606,42 @@ fn chat_thread_loading_skeleton() -> View {
             .w(Percentage(width_pct))
             .h(px(height))
             .rounded(px(6.))
-            .bg(INSET)
+            .bg(SURFACE)
+            .app_class("canban-shimmer")
     };
     let assistant_block_one = view()
         .w_full()
         .gap_2()
-        .animate_pulse()
-        .child(view().w(px(68.)).h(px(12.)).rounded_full().bg(INSET))
-        .child(bar(0.88, 14.))
-        .child(bar(0.64, 14.));
-    let user_block = view()
-        .w_full()
-        .flex_row()
-        .justify_end()
-        .animate_pulse()
         .child(
             view()
-                .w(Percentage(0.62))
-                .h(px(44.))
-                .rounded(px(12.))
-                .bg(INSET),
-        );
+                .w(px(68.))
+                .h(px(12.))
+                .rounded_full()
+                .bg(SURFACE)
+                .app_class("canban-shimmer"),
+        )
+        .child(bar(0.88, 14.))
+        .child(bar(0.64, 14.));
+    let user_block = view().w_full().flex_row().justify_end().child(
+        view()
+            .w(Percentage(0.62))
+            .h(px(44.))
+            .rounded(px(18.))
+            .rounded_br(px(5.))
+            .bg(SURFACE)
+            .app_class("canban-shimmer"),
+    );
     let assistant_block_two = view()
         .w_full()
         .gap_2()
-        .animate_pulse()
-        .child(view().w(px(76.)).h(px(12.)).rounded_full().bg(INSET))
+        .child(
+            view()
+                .w(px(76.))
+                .h(px(12.))
+                .rounded_full()
+                .bg(SURFACE)
+                .app_class("canban-shimmer"),
+        )
         .child(bar(0.92, 14.))
         .child(bar(0.76, 14.))
         .child(bar(0.48, 14.));
@@ -691,12 +702,22 @@ struct ConversationGroup {
 
 type MachineChatSection = chat_state::MachineChatGroup<ConversationGroup, ConversationGroup>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChatsRootFilter {
+    All,
+    NeedsYou,
+    Unread,
+}
+
 #[derive(Clone, PartialEq)]
 struct ChatsListModel {
     has_acp_runtime: bool,
     installed_acp_count: usize,
     show_onboarding: bool,
     search_active: bool,
+    filter_active: bool,
+    needs_you_total: usize,
+    unread_total: u64,
     bots: super::bots::MobileBotsList,
     machines: Vec<MachineChatSection>,
     archived_conversations: Vec<ConversationRow>,
@@ -721,7 +742,11 @@ fn thread_conversation_project_id(thread: &ChatThreadSummary) -> Option<&str> {
     }
 }
 
-fn build_chats_list_model(ui: Ui, search_query: Signal<String>) -> ChatsListModel {
+fn build_chats_list_model(
+    ui: Ui,
+    search_query: Signal<String>,
+    filter_sig: Signal<ChatsRootFilter>,
+) -> ChatsListModel {
     let profiles = ui.runtimes.get();
     let runtimes = ui.chats.acp_runtimes.get();
     let runtimes_by_host = ui.chats.acp_runtimes_by_host.get();
@@ -729,10 +754,12 @@ fn build_chats_list_model(ui: Ui, search_query: Signal<String>) -> ChatsListMode
     let installed_acp_count = runtimes.runtimes.iter().filter(|r| r.installed).count();
     let query = search_query.get().trim().to_owned();
     let search_active = !query.is_empty();
+    let filter = filter_sig.get();
+    let filter_active = filter != ChatsRootFilter::All;
     let hosts = ui.hosts.get();
     let web_offline = is_web_offline();
     ui.snapshot.with(|s| {
-        let bots = super::bots::build_bots_list_with_host_runtimes(
+        let mut bots = super::bots::build_bots_list_with_host_runtimes(
             s,
             &hosts,
             &runtimes,
@@ -740,6 +767,67 @@ fn build_chats_list_model(ui: Ui, search_query: Signal<String>) -> ChatsListMode
             "",
             &query,
         );
+        let bot_needs_you = |b: &super::bots::BotListRow| -> usize {
+            b.needs_you.max(
+                b.active_orchestration
+                    .as_ref()
+                    .map(|o| o.waiting_permission_count as usize)
+                    .unwrap_or(0),
+            ) + b
+                .nested_threads
+                .iter()
+                .map(|n| {
+                    n.needs_you.max(
+                        n.active_orchestration
+                            .as_ref()
+                            .map(|o| o.waiting_permission_count as usize)
+                            .unwrap_or(0),
+                    )
+                })
+                .sum::<usize>()
+        };
+        let bot_unread = |b: &super::bots::BotListRow| -> u64 {
+            b.unread + b.nested_threads.iter().map(|n| n.unread).sum::<u64>()
+        };
+        let mut needs_you_total: usize = bots
+            .primary
+            .iter()
+            .chain(bots.other_host_bots.iter())
+            .map(bot_needs_you)
+            .sum();
+        let mut unread_total: u64 = bots
+            .primary
+            .iter()
+            .chain(bots.other_host_bots.iter())
+            .map(bot_unread)
+            .sum();
+
+        if filter_active {
+            let keep_bot = |b: &mut super::bots::BotListRow| -> bool {
+                match filter {
+                    ChatsRootFilter::All => true,
+                    ChatsRootFilter::NeedsYou => {
+                        b.nested_threads.retain(|n| {
+                            n.needs_you > 0
+                                || n.active_orchestration
+                                    .as_ref()
+                                    .is_some_and(|o| o.waiting_permission_count > 0)
+                        });
+                        b.needs_you > 0
+                            || b.active_orchestration
+                                .as_ref()
+                                .is_some_and(|o| o.waiting_permission_count > 0)
+                            || !b.nested_threads.is_empty()
+                    }
+                    ChatsRootFilter::Unread => {
+                        b.nested_threads.retain(|n| n.unread > 0);
+                        b.unread > 0 || !b.nested_threads.is_empty()
+                    }
+                }
+            };
+            bots.primary.retain_mut(keep_bot);
+            bots.other_host_bots.retain_mut(keep_bot);
+        }
 
         let mut general_by_host: BTreeMap<String, Vec<ConversationRow>> = BTreeMap::new();
         let mut by_project: BTreeMap<String, Vec<ConversationRow>> = BTreeMap::new();
@@ -797,13 +885,35 @@ fn build_chats_list_model(ui: Ui, search_query: Signal<String>) -> ChatsListMode
             };
             if thread.archived {
                 archived_conversations.push(row);
-            } else if let Some(proj) = matched_project {
-                by_project.entry(proj.id.clone()).or_default().push(row);
             } else {
-                general_by_host
-                    .entry(thread_host.to_owned())
-                    .or_default()
-                    .push(row);
+                needs_you_total += row.needs_you.max(
+                    row.active_orchestration
+                        .as_ref()
+                        .map(|o| o.waiting_permission_count as usize)
+                        .unwrap_or(0),
+                );
+                unread_total += row.unread;
+                let keep_conv = match filter {
+                    ChatsRootFilter::All => true,
+                    ChatsRootFilter::NeedsYou => {
+                        row.needs_you > 0
+                            || row
+                                .active_orchestration
+                                .as_ref()
+                                .is_some_and(|o| o.waiting_permission_count > 0)
+                    }
+                    ChatsRootFilter::Unread => row.unread > 0,
+                };
+                if keep_conv {
+                    if let Some(proj) = matched_project {
+                        by_project.entry(proj.id.clone()).or_default().push(row);
+                    } else {
+                        general_by_host
+                            .entry(thread_host.to_owned())
+                            .or_default()
+                            .push(row);
+                    }
+                }
             }
         }
 
@@ -835,9 +945,9 @@ fn build_chats_list_model(ui: Ui, search_query: Signal<String>) -> ChatsListMode
                 let mut convs = general_by_host.remove(host_id).unwrap_or_default();
                 if search_active {
                     convs.retain(|row| conversation_matches_query(row, Some(machine_name), &query));
-                    if convs.is_empty() {
-                        return None;
-                    }
+                }
+                if (search_active || filter_active) && convs.is_empty() {
+                    return None;
                 }
                 Some(ConversationGroup {
                     project_id: scope_id,
@@ -851,9 +961,9 @@ fn build_chats_list_model(ui: Ui, search_query: Signal<String>) -> ChatsListMode
                 let mut convs = by_project.remove(&project.id).unwrap_or_default();
                 if search_active {
                     convs.retain(|row| conversation_matches_query(row, Some(machine_name), &query));
-                    if convs.is_empty() {
-                        return None;
-                    }
+                }
+                if (search_active || filter_active) && convs.is_empty() {
+                    return None;
                 }
                 Some(ConversationGroup {
                     project_id: project.id.clone(),
@@ -872,6 +982,9 @@ fn build_chats_list_model(ui: Ui, search_query: Signal<String>) -> ChatsListMode
             installed_acp_count,
             show_onboarding,
             search_active,
+            filter_active,
+            needs_you_total,
+            unread_total,
             bots,
             machines,
             archived_conversations,
@@ -1267,7 +1380,7 @@ fn conversation_row(row: ConversationRow, now_ms: u64, state: MobileState) -> An
                         .py_0p5()
                         .rounded_full()
                         .bg(if orch_waiting_perm {
-                            ATTENTION
+                            ATTENTION_FILL
                         } else {
                             ACCENT_FILL
                         })
@@ -1704,16 +1817,18 @@ fn archived_conversations_entry_row(
 /// Root `Chats` tab screen.
 pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
     let debounced_search = debounced_search_signal(ui.chats.bot_search, 120);
-    let model = computed(move || build_chats_list_model(ui, debounced_search));
+    let root_filter = signal(ChatsRootFilter::All);
+    let model = computed(move || build_chats_list_model(ui, debounced_search, root_filter));
     let onboarding_memo = computed(move || {
         model.with(|m| {
             (
-                m.show_onboarding && !m.search_active,
+                m.show_onboarding && !m.search_active && !m.filter_active,
                 m.has_acp_runtime,
                 m.installed_acp_count,
             )
         })
     });
+    let triage_counts_memo = computed(move || model.with(|m| (m.needs_you_total, m.unread_total)));
     let search_empty_memo = computed(move || {
         model.with(|m| {
             let has_machine_convs = m.machines.iter().any(|mach| {
@@ -1723,10 +1838,11 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     || mach.projects.iter().any(|p| !p.conversations.is_empty())
             });
             let bots_empty = m.bots.primary.is_empty() && m.bots.other_host_bots.is_empty();
-            m.search_active && bots_empty && !has_machine_convs
+            (m.search_active || m.filter_active) && bots_empty && !has_machine_convs
         })
     });
-    let bots_memo = computed(move || model.with(|m| (m.bots.clone(), m.search_active)));
+    let bots_memo =
+        computed(move || model.with(|m| (m.bots.clone(), m.search_active || m.filter_active)));
     let machines_memo = computed(move || model.with(|m| m.machines.clone()));
     let archived_count_memo = computed(move || model.with(|m| m.archived_conversations.len()));
     let other_hosts_expanded = signal(false);
@@ -1807,6 +1923,139 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                 )),
                         ),
                     )
+                    .child(dynamic(move || {
+                        let (needs_cnt, unread_cnt) = triage_counts_memo.get();
+                        let cur = root_filter.get();
+                        let pill = |target: ChatsRootFilter, label_text: String| {
+                            let active = cur == target;
+                            press_target()
+                                .min_h(px(44.))
+                                .min_w(px(44.))
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .active(|s| s.opacity(0.75))
+                                .child(
+                                    view()
+                                        .h(px(32.))
+                                        .px_3()
+                                        .rounded_full()
+                                        .bg(if active { ELEVATED } else { SURFACE })
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            text(label_text)
+                                                .text_size(px(12.5))
+                                                .font_weight(if active {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .tabular_nums()
+                                                .text_color(if active { TEXT } else { MUTED }),
+                                        ),
+                                )
+                                .on_press(move |_: &()| {
+                                    trigger_haptic(Haptic::Selection);
+                                    root_filter.set(target);
+                                })
+                        };
+                        let needs_lbl = if needs_cnt > 0 {
+                            format!("Needs You {needs_cnt}")
+                        } else {
+                            "Needs You".to_owned()
+                        };
+                        let unread_lbl = if unread_cnt > 0 {
+                            format!("Unread {unread_cnt}")
+                        } else {
+                            "Unread".to_owned()
+                        };
+                        let mut bar = view()
+                            .w_full()
+                            .px_4()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .flex_wrap()
+                                    .child(pill(ChatsRootFilter::All, "All".to_owned()))
+                                    .child(pill(ChatsRootFilter::NeedsYou, needs_lbl))
+                                    .child(pill(ChatsRootFilter::Unread, unread_lbl)),
+                            );
+                        if unread_cnt > 0 {
+                            bar = bar.child(
+                                press_target()
+                                    .min_h(px(44.))
+                                    .min_w(px(44.))
+                                    .px_2p5()
+                                    .rounded_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .active(|s| s.bg(INSET).opacity(0.72))
+                                    .accessibility_label(Some(SharedString::from("Mark All Read")))
+                                    .child(
+                                        text("Mark All Read")
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(ACCENT),
+                                    )
+                                    .on_press(move |_: &()| {
+                                        trigger_haptic(Haptic::Selection);
+                                        let targets: Vec<(String, Option<String>)> =
+                                            ui.snapshot.with_untracked(|s| {
+                                                s.chat_threads
+                                                    .iter()
+                                                    .filter(|t| {
+                                                        !t.archived
+                                                            && (t.unread_count > 0
+                                                                || t.has_unread_error)
+                                                    })
+                                                    .map(|t| {
+                                                        (
+                                                            t.id.clone(),
+                                                            remote_host_for_entity(ui, &t.id),
+                                                        )
+                                                    })
+                                                    .collect()
+                                            });
+                                        if targets.is_empty() {
+                                            return;
+                                        }
+                                        ui.snapshot.update(|s| {
+                                            for t in &mut s.chat_threads {
+                                                if !t.archived {
+                                                    t.unread_count = 0;
+                                                    t.has_unread_error = false;
+                                                }
+                                            }
+                                        });
+                                        ui.spawn(async move {
+                                            for (tid, host_opt) in targets {
+                                                let mut params = json!({ "thread_id": tid });
+                                                if let Some(ref h) = host_opt {
+                                                    params["host_id"] = json!(h);
+                                                }
+                                                let _ = ui
+                                                    .call_routed_async(
+                                                        "chat.mark_read",
+                                                        params,
+                                                        host_opt.as_deref(),
+                                                    )
+                                                    .await;
+                                            }
+                                        });
+                                        ui.notify("Marked all read");
+                                    }),
+                            );
+                        }
+                        bar.into_element()
+                    }))
                     .child(dynamic(move || {
                         let (show, has_acp, installed_count) = onboarding_memo.get();
                         if show {
@@ -3145,6 +3394,21 @@ fn thread_diff_card_id(ui: Ui, m: &ChatThreadViewModel) -> Option<String> {
     })
 }
 
+fn encode_thread_query(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+    }
+    out
+}
+
 fn handle_workbench_action(
     ui: Ui,
     state: MobileState,
@@ -3161,6 +3425,76 @@ fn handle_workbench_action(
             if m.is_conversation {
                 archive_conversation(ui, state, m.thread_id.clone(), bot_settings_open);
             }
+        }
+        "promote_to_card" => {
+            let tid = m.thread_id.clone();
+            let scope_id = m.scope_id.clone().filter(|p| !is_global_project(p));
+            let host_opt = remote_host_for_entity(ui, &tid);
+            let msg_id = ui.chats.threads.with_untracked(|map| {
+                map.get(&tid).and_then(|st| {
+                    st.messages
+                        .iter()
+                        .rev()
+                        .find(|msg| {
+                            !msg.id.starts_with("optimistic:")
+                                && msg.parts.iter().any(|p| {
+                                    matches!(p, ChatContentPart::Text { text } if !text.trim().is_empty())
+                                })
+                        })
+                        .or_else(|| {
+                            st.messages
+                                .iter()
+                                .rev()
+                                .find(|msg| !msg.id.starts_with("optimistic:"))
+                        })
+                        .map(|msg| msg.id.clone())
+                })
+            });
+            let Some(message_id) = msg_id else {
+                ui.notify("No message to promote");
+                return;
+            };
+            ui.spawn(async move {
+                let mut params = json!({
+                    "thread_id": tid,
+                    "message_id": message_id,
+                });
+                if let Some(pid) = scope_id {
+                    params["project_id"] = json!(pid);
+                }
+                if let Some(ref h) = host_opt {
+                    params["host_id"] = json!(h);
+                }
+                match ui
+                    .call_routed_async("chat.promote_to_card", params, host_opt.as_deref())
+                    .await
+                {
+                    Ok(_) => ui.notify("Promoted to Card"),
+                    Err(err) => ui.notify(format!("Promote failed: {err}")),
+                }
+            });
+        }
+        "new_context" => {
+            let tid = m.thread_id.clone();
+            let host_opt = remote_host_for_entity(ui, &tid);
+            ui.spawn(async move {
+                let mut params = json!({ "thread_id": tid });
+                if let Some(ref h) = host_opt {
+                    params["host_id"] = json!(h);
+                }
+                match ui
+                    .call_routed_async("chat.new_context", params, host_opt.as_deref())
+                    .await
+                {
+                    Ok(_) => ui.notify("Started new context"),
+                    Err(err) => ui.notify(format!("New context failed: {err}")),
+                }
+            });
+        }
+        "copy_link" => {
+            let link = format!("/?thread={}", encode_thread_query(&m.thread_id));
+            drop(set_clipboard_text(&link));
+            ui.notify("Link copied");
         }
         "board" => {
             if let Some(pid) = m.scope_id.clone().filter(|p| !is_global_project(p)) {
@@ -3278,6 +3612,8 @@ fn thread_view_inner(
     }
     let scroll_ref = element_ref();
     let follow = signal(true);
+    let unseen_below = signal(0_usize);
+    let prev_msg_len = stored(messages.with_untracked(Vec::len));
     let retry_tick = signal(0u64);
     let force_reload_tick = signal(0u64);
     let loading = signal(false);
@@ -3327,11 +3663,23 @@ fn thread_view_inner(
         let tid = model.with(|m| m.thread_id.clone());
         let msg_len = messages.with(Vec::len);
         let is_hydrated = hydrated.get();
+        let is_following = follow.get();
         if last_scroll_tid.replace(tid.clone()) != tid {
             pending_prepend_anchor.replace(None);
             follow.set(true);
+            unseen_below.set(0);
+            prev_msg_len.replace(msg_len);
+        } else {
+            let prev_len = prev_msg_len.replace(msg_len);
+            if is_following {
+                if unseen_below.get_untracked() > 0 {
+                    unseen_below.set(0);
+                }
+            } else if msg_len > prev_len && pending_prepend_anchor.get().is_none() {
+                unseen_below.update(|n| *n = n.saturating_add(msg_len - prev_len));
+            }
         }
-        if is_hydrated && msg_len > 0 && follow.get_untracked() {
+        if is_hydrated && msg_len > 0 && is_following {
             scroll_ref.scroll_to_end(false);
         }
     });
@@ -4534,6 +4882,23 @@ fn thread_view_inner(
         })
     });
 
+    let show_jump_pill = computed(move || hydrated.get() && !follow.get());
+    let jump_presence = motion::Presence::new(show_jump_pill);
+    let has_streaming_msg = computed(move || {
+        messages.with(|list| {
+            list.iter()
+                .any(|m| m.status == ChatMessageStatus::Streaming)
+        })
+    });
+    let retry_sender: Rc<dyn Fn(String)> = {
+        let dispatch_retry = dispatch_chat.clone();
+        Rc::new(move |prompt: String| {
+            if !prompt.trim().is_empty() {
+                dispatch_retry("chat.send", prompt, Vec::new(), false, Vec::new());
+            }
+        })
+    };
+
     view()
         .size_full()
         .relative()
@@ -4546,65 +4911,71 @@ fn thread_view_inner(
                 return view().into_element();
             }
             let count = open_actions.len();
-            let expanded = needs_you_expanded.get();
-            let mut strip = view()
+            let rows: Vec<AnyElement> = open_actions
+                .iter()
+                .map(|act| render_sticky_needs_you_row(ui, act).into_element())
+                .collect();
+            let drawer_body = view()
+                .w_full()
+                .child(hairline_divider())
+                .child(hairline_list_inset(rows, 16.0));
+            view()
                 .w_full()
                 .border_b_1()
                 .border_color(BORDER)
                 .bg(SURFACE)
                 .child(
-                    press_target()
-                        .w_full()
-                        .min_h(px(44.))
-                        .px_4()
-                        .py_2()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .active(|s| s.bg(INSET).opacity(0.72))
+                    nsh_base::collapsible()
+                        .open(needs_you_expanded)
+                        .reveal(move || !motion::reduced())
                         .child(
-                            view()
+                            press_target()
+                                .w_full()
+                                .min_h(px(44.))
+                                .px_4()
+                                .py_2()
                                 .flex_row()
                                 .items_center()
+                                .justify_between()
                                 .gap_2()
-                                .child(view().w(px(7.)).h(px(7.)).rounded_full().bg(ACCENT))
+                                .active(|s| s.bg(INSET).opacity(0.72))
                                 .child(
-                                    text(format!("Needs You ({count})"))
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(TEXT)
-                                        .tabular_nums(),
-                                ),
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            view().w(px(7.)).h(px(7.)).rounded_full().bg(ATTENTION),
+                                        )
+                                        .child(
+                                            text(format!("Needs You ({count})"))
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(TEXT)
+                                                .tabular_nums(),
+                                        ),
+                                )
+                                .child(dynamic(move || {
+                                    icon_tinted(
+                                        if needs_you_expanded.get() {
+                                            Icon::ChevronDown
+                                        } else {
+                                            Icon::Forward
+                                        },
+                                        MUTED,
+                                    )
+                                    .w(px(13.))
+                                    .h(px(13.))
+                                    .into_element()
+                                }))
+                                .on_press(move |_: &()| {
+                                    trigger_haptic(Haptic::Selection);
+                                    needs_you_expanded.update(|v| *v = !*v);
+                                }),
                         )
-                        .child(
-                            icon_tinted(
-                                if expanded {
-                                    Icon::ChevronDown
-                                } else {
-                                    Icon::Forward
-                                },
-                                MUTED,
-                            )
-                            .w(px(13.))
-                            .h(px(13.)),
-                        )
-                        .on_press(move |_: &()| {
-                            trigger_haptic(Haptic::Selection);
-                            needs_you_expanded.update(|v| *v = !*v);
-                        }),
-                );
-
-            if expanded {
-                let rows: Vec<AnyElement> = open_actions
-                    .iter()
-                    .map(|act| render_sticky_needs_you_row(ui, act).into_element())
-                    .collect();
-                strip = strip
-                    .child(hairline_divider())
-                    .child(hairline_list_inset(rows, 16.0));
-            }
-            strip.into_element()
+                        .content(drawer_body),
+                )
+                .into_element()
         }))
         .child({
             let msg_env = computed(move || {
@@ -4619,230 +4990,316 @@ fn thread_view_inner(
                         .collect(),
                 })
             });
+            let retry_for_list = retry_sender.clone();
 
-            scroll()
-                .element_ref(&scroll_ref)
+            view()
+                .relative()
                 .w_full()
                 .flex_1()
                 .min_h(px(0.))
-                .on_scroll(move |e: &ScrollEvent| {
-                    last_scroll_metrics.replace((e.offset.y.0, e.content_size.height.0));
-                    let dist = e.content_size.height.0 - e.offset.y.0 - e.size.height.0;
-                    follow.set(next_chat_follow_state(follow.get_untracked(), dist, 48.));
-                })
                 .child(
-                    view()
-                        .w_full()
-                        .px_4()
-                        .py_3()
-                        .gap_3()
-                        .on_layout(move |bounds: &Bounds<Points>| {
-                            let new_h = bounds.size.height.0;
-                            let cur_y = last_scroll_metrics.get().0;
-                            last_scroll_metrics.replace((cur_y, new_h));
-                            if let Some((prev_y, prev_h)) = pending_prepend_anchor.replace(None) {
-                                if new_h > prev_h + 0.5 {
-                                    let target_y = (prev_y + (new_h - prev_h)).max(0.0);
-                                    scroll_ref.scroll_to_offset(px(target_y), false);
-                                    last_scroll_metrics.replace((target_y, new_h));
-                                } else if (new_h - prev_h).abs() <= 0.5 {
-                                    pending_prepend_anchor.replace(Some((prev_y, prev_h)));
-                                }
-                            } else if hydrated.get_untracked() && follow.get_untracked() {
-                                scroll_ref.scroll_to_end(false);
+                    scroll()
+                        .element_ref(&scroll_ref)
+                        .size_full()
+                        .on_scroll(move |e: &ScrollEvent| {
+                            last_scroll_metrics.replace((e.offset.y.0, e.content_size.height.0));
+                            let dist = e.content_size.height.0 - e.offset.y.0 - e.size.height.0;
+                            let next = next_chat_follow_state(follow.get_untracked(), dist, 48.);
+                            follow.set(next);
+                            if next && unseen_below.get_untracked() > 0 {
+                                unseen_below.set(0);
                             }
                         })
-                        .children(top_slot)
-                        .child(when(
-                            move || {
-                                !load_error.with(String::is_empty) && messages.with(Vec::is_empty)
-                            },
-                            move || {
-                                let (bg, fg) = tone_colors(Tone::Danger);
-                                view()
-                                    .w_full()
-                                    .min_w(px(0.))
-                                    .px_3()
-                                    .py_2()
-                                    .rounded(px(8.))
-                                    .bg(bg)
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        text(move || load_error.get())
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .text_size(px(13.))
-                                            .text_color(fg),
-                                    )
-                                    .child(
-                                        view()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_1()
-                                            .flex_shrink_0()
-                                            .child(
-                                                press_target()
-                                                    .min_h(px(44.))
-                                                    .min_w(px(44.))
-                                                    .px_2p5()
-                                                    .rounded(px(8.))
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .active(|s| s.opacity(0.72))
-                                                    .child(
-                                                        text("Retry")
-                                                            .text_size(px(13.))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(fg),
-                                                    )
-                                                    .on_press(move |_: &()| {
-                                                        trigger_haptic(Haptic::Selection);
-                                                        load_error.set(String::new());
-                                                        force_reload_tick
-                                                            .update(|n| *n = n.wrapping_add(1));
-                                                    }),
-                                            )
-                                            .child(when(
-                                                move || model.with(|m| m.is_conversation),
-                                                move || {
-                                                    press_target()
-                                                        .min_h(px(44.))
-                                                        .min_w(px(44.))
-                                                        .px_2p5()
-                                                        .rounded(px(8.))
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .active(|s| s.opacity(0.72))
-                                                        .child(
-                                                            text("Archive")
-                                                                .text_size(px(13.))
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(fg),
-                                                        )
-                                                        .on_press(move |_: &()| {
-                                                            let tid = model.with_untracked(|m| {
-                                                                m.thread_id.clone()
-                                                            });
-                                                            archive_conversation(
-                                                                ui,
-                                                                state,
-                                                                tid,
-                                                                bot_settings_open,
-                                                            );
-                                                        })
-                                                },
-                                            )),
-                                    )
-                            },
-                        ))
-                        .child(when(
-                            move || {
-                                !hydrated.get() || (loading.get() && messages.with(Vec::is_empty))
-                            },
-                            chat_thread_loading_skeleton,
-                        ))
-                        .child(when(
-                            move || {
-                                hydrated.get()
-                                    && messages.with(|list| list.len() > visible_limit.get())
-                            },
-                            move || {
-                                press_target()
-                                    .w_full()
-                                    .min_h(px(44.))
-                                    .rounded(px(10.))
-                                    .bg(INSET)
-                                    .items_center()
-                                    .justify_center()
-                                    .active(|s| s.opacity(0.72))
-                                    .child(
-                                        text("Load earlier")
-                                            .text_size(px(13.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(ACCENT),
-                                    )
-                                    .on_press(move |_: &()| {
-                                        trigger_haptic(Haptic::Selection);
-                                        follow.set(false);
-                                        let (prev_y, prev_h) = last_scroll_metrics.get();
-                                        pending_prepend_anchor.replace(Some((prev_y, prev_h)));
-                                        visible_limit.update(|n| *n = n.saturating_add(20));
-                                    })
-                            },
-                        ))
-                        .child(each(
-                            move || {
-                                if !hydrated.get() {
-                                    return Vec::new();
-                                }
-                                let limit = visible_limit.get();
-                                messages.with(|list| {
-                                    if list.len() > limit {
-                                        list[list.len() - limit..].to_vec()
-                                    } else {
-                                        list.clone()
+                        .child(
+                            view()
+                                .w_full()
+                                .px_4()
+                                .py_3()
+                                .gap_0()
+                                .on_layout(move |bounds: &Bounds<Points>| {
+                                    let new_h = bounds.size.height.0;
+                                    let cur_y = last_scroll_metrics.get().0;
+                                    last_scroll_metrics.replace((cur_y, new_h));
+                                    if let Some((prev_y, prev_h)) =
+                                        pending_prepend_anchor.replace(None)
+                                    {
+                                        if new_h > prev_h + 0.5 {
+                                            let target_y = (prev_y + (new_h - prev_h)).max(0.0);
+                                            scroll_ref.scroll_to_offset(px(target_y), false);
+                                            last_scroll_metrics.replace((target_y, new_h));
+                                        } else if (new_h - prev_h).abs() <= 0.5 {
+                                            pending_prepend_anchor.replace(Some((prev_y, prev_h)));
+                                        }
+                                    } else if hydrated.get_untracked() && follow.get_untracked() {
+                                        scroll_ref.scroll_to_end(false);
                                     }
                                 })
-                            },
-                            |msg: &ChatMessage| msg.id.clone(),
-                            move |msg_sig, idx_sig| {
-                                view()
-                                    .w_full()
-                                    .min_w(px(0.))
-                                    .style_when(move || idx_sig.get() > 0, |s| s.pt_3())
-                                    .child(dynamic(move || {
-                                        let msg = msg_sig.get();
-                                        let env = msg_env.get();
-                                        let msg_ctx = MobileMessageCtx {
-                                            ui,
-                                            state,
-                                            now_ms: ui.now_ms(),
-                                            expanded_tools,
-                                        };
-                                        render_mobile_message(msg_ctx, &msg, true, &env)
-                                    }))
-                            },
-                        ))
-                        .child(when(
-                            move || {
-                                hydrated.get()
-                                    && !loading.get()
-                                    && messages.with(Vec::is_empty)
-                                    && msg_env.with(|env| env.action_map.is_empty())
-                            },
-                            || {
-                                empty_state(
-                                    Icon::MessageSquare,
-                                    Tone::Neutral,
-                                    "No messages",
-                                    "",
-                                    None,
-                                )
-                            },
-                        ))
-                        .child(when(
-                            move || is_streaming.get(),
-                            move || {
-                                view()
-                                    .w_full()
-                                    .min_w(px(0.))
-                                    .overflow_hidden()
-                                    .pt_2()
-                                    .border_t_1()
-                                    .border_color(BORDER)
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
+                                .children(top_slot)
+                                .child(when(
+                                    move || {
+                                        !load_error.with(String::is_empty)
+                                            && messages.with(Vec::is_empty)
+                                    },
+                                    move || {
+                                        let (bg, fg) = tone_colors(Tone::Danger);
                                         view()
-                                            .flex_1()
+                                            .w_full()
+                                            .min_w(px(0.))
+                                            .px_3()
+                                            .py_2()
+                                            .rounded(px(8.))
+                                            .bg(bg)
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                text(move || load_error.get())
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .text_size(px(13.))
+                                                    .text_color(fg),
+                                            )
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .flex_shrink_0()
+                                                    .child(
+                                                        press_target()
+                                                            .min_h(px(44.))
+                                                            .min_w(px(44.))
+                                                            .px_2p5()
+                                                            .rounded(px(8.))
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .active(|s| s.opacity(0.72))
+                                                            .child(
+                                                                text("Retry")
+                                                                    .text_size(px(13.))
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(fg),
+                                                            )
+                                                            .on_press(move |_: &()| {
+                                                                trigger_haptic(Haptic::Selection);
+                                                                load_error.set(String::new());
+                                                                force_reload_tick.update(|n| {
+                                                                    *n = n.wrapping_add(1)
+                                                                });
+                                                            }),
+                                                    )
+                                                    .child(when(
+                                                        move || model.with(|m| m.is_conversation),
+                                                        move || {
+                                                            press_target()
+                                                                .min_h(px(44.))
+                                                                .min_w(px(44.))
+                                                                .px_2p5()
+                                                                .rounded(px(8.))
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .active(|s| s.opacity(0.72))
+                                                                .child(
+                                                                    text("Archive")
+                                                                        .text_size(px(13.))
+                                                                        .font_weight(
+                                                                            FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .text_color(fg),
+                                                                )
+                                                                .on_press(move |_: &()| {
+                                                                    let tid =
+                                                                        model.with_untracked(|m| {
+                                                                            m.thread_id.clone()
+                                                                        });
+                                                                    archive_conversation(
+                                                                        ui,
+                                                                        state,
+                                                                        tid,
+                                                                        bot_settings_open,
+                                                                    );
+                                                                })
+                                                        },
+                                                    )),
+                                            )
+                                    },
+                                ))
+                                .child(when(
+                                    move || {
+                                        !hydrated.get()
+                                            || (loading.get() && messages.with(Vec::is_empty))
+                                    },
+                                    chat_thread_loading_skeleton,
+                                ))
+                                .child(when(
+                                    move || {
+                                        hydrated.get()
+                                            && messages
+                                                .with(|list| list.len() > visible_limit.get())
+                                    },
+                                    move || {
+                                        press_target()
+                                            .w_full()
+                                            .min_h(px(44.))
+                                            .rounded(px(10.))
+                                            .bg(INSET)
+                                            .items_center()
+                                            .justify_center()
+                                            .active(|s| s.opacity(0.72))
+                                            .child(
+                                                text("Load earlier")
+                                                    .text_size(px(13.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(ACCENT),
+                                            )
+                                            .on_press(move |_: &()| {
+                                                trigger_haptic(Haptic::Selection);
+                                                follow.set(false);
+                                                let (prev_y, prev_h) = last_scroll_metrics.get();
+                                                pending_prepend_anchor
+                                                    .replace(Some((prev_y, prev_h)));
+                                                visible_limit.update(|n| *n = n.saturating_add(20));
+                                            })
+                                    },
+                                ))
+                                .child(each(
+                                    move || {
+                                        if !hydrated.get() {
+                                            return Vec::new();
+                                        }
+                                        let limit = visible_limit.get();
+                                        messages.with(|list| {
+                                            let start = list.len().saturating_sub(limit);
+                                            let slice = &list[start..];
+                                            let mut last_user_prompt: Option<String> = list
+                                                [..start]
+                                                .iter()
+                                                .rev()
+                                                .find(|m| m.sender_kind == ChatSenderKind::User)
+                                                .and_then(|m| {
+                                                    let joined = m
+                                                        .parts
+                                                        .iter()
+                                                        .filter_map(|p| match p {
+                                                            ChatContentPart::Text { text }
+                                                                if !text.trim().is_empty() =>
+                                                            {
+                                                                Some(text.trim())
+                                                            }
+                                                            _ => None,
+                                                        })
+                                                        .collect::<Vec<_>>()
+                                                        .join("\n\n");
+                                                    (!joined.is_empty()).then_some(joined)
+                                                });
+                                            let mut prev_speaker: Option<(ChatSenderKind, String)> =
+                                                None;
+                                            slice
+                                                .iter()
+                                                .map(|msg| {
+                                                    let cur_speaker =
+                                                        (msg.sender_kind, msg.sender_id.clone());
+                                                    let speaker_switched = prev_speaker
+                                                        .as_ref()
+                                                        .is_some_and(|prev| prev != &cur_speaker);
+                                                    prev_speaker = Some(cur_speaker);
+                                                    if msg.sender_kind == ChatSenderKind::User {
+                                                        let joined = msg
+                                                            .parts
+                                                            .iter()
+                                                            .filter_map(|p| match p {
+                                                                ChatContentPart::Text { text }
+                                                                    if !text.trim().is_empty() =>
+                                                                {
+                                                                    Some(text.trim())
+                                                                }
+                                                                _ => None,
+                                                            })
+                                                            .collect::<Vec<_>>()
+                                                            .join("\n\n");
+                                                        if !joined.is_empty() {
+                                                            last_user_prompt = Some(joined);
+                                                        }
+                                                    }
+                                                    let retry_prompt = if msg.sender_kind
+                                                        != ChatSenderKind::User
+                                                        && matches!(
+                                                            msg.status,
+                                                            ChatMessageStatus::Failed
+                                                                | ChatMessageStatus::Interrupted
+                                                        ) {
+                                                        last_user_prompt.clone()
+                                                    } else {
+                                                        None
+                                                    };
+                                                    (msg.clone(), speaker_switched, retry_prompt)
+                                                })
+                                                .collect::<Vec<_>>()
+                                        })
+                                    },
+                                    |(msg, _, _): &(ChatMessage, bool, Option<String>)| {
+                                        msg.id.clone()
+                                    },
+                                    move |item_sig, idx_sig| {
+                                        let retry_cb = retry_for_list.clone();
+                                        view()
+                                            .w_full()
+                                            .min_w(px(0.))
+                                            .style_with(move |s| {
+                                                if idx_sig.get() == 0 {
+                                                    s
+                                                } else if item_sig
+                                                    .with(|(_, switched, _)| *switched)
+                                                {
+                                                    s.pt_5()
+                                                } else {
+                                                    s.pt_2()
+                                                }
+                                            })
+                                            .child(dynamic(move || {
+                                                let (msg, _, retry_prompt) = item_sig.get();
+                                                let env = msg_env.get();
+                                                let msg_ctx = MobileMessageCtx {
+                                                    ui,
+                                                    state,
+                                                    now_ms: ui.now_ms(),
+                                                    expanded_tools,
+                                                    retry_prompt,
+                                                    on_retry: Some(retry_cb.clone()),
+                                                };
+                                                render_mobile_message(msg_ctx, &msg, true, &env)
+                                            }))
+                                    },
+                                ))
+                                .child(when(
+                                    move || {
+                                        hydrated.get()
+                                            && !loading.get()
+                                            && messages.with(Vec::is_empty)
+                                            && msg_env.with(|env| env.action_map.is_empty())
+                                    },
+                                    || {
+                                        empty_state(
+                                            Icon::MessageSquare,
+                                            Tone::Neutral,
+                                            "No messages",
+                                            "",
+                                            None,
+                                        )
+                                    },
+                                ))
+                                .child(when(
+                                    move || is_streaming.get() && !has_streaming_msg.get(),
+                                    move || {
+                                        view()
+                                            .w_full()
                                             .min_w(px(0.))
                                             .overflow_hidden()
+                                            .pt_4()
                                             .flex_row()
                                             .items_center()
                                             .gap_2()
@@ -4851,36 +5308,73 @@ fn thread_view_inner(
                                                 text(move || streaming_phase_memo.get())
                                                     .text_size(px(13.))
                                                     .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(ACCENT)
+                                                    .text_color(MUTED)
                                                     .flex_1()
                                                     .min_w(px(0.))
                                                     .truncate(),
-                                            ),
-                                    )
-                                    .child(dynamic(move || {
-                                        let tid_cancel = model.with(|m| m.thread_id.clone());
-                                        let stopping = ui
-                                            .chats
-                                            .stopping_threads
-                                            .with(|s| s.contains(&tid_cancel));
-                                        if stopping {
-                                            status("Stopping…", Tone::Attention).into_element()
-                                        } else {
-                                            mobile_inline_button(
-                                                "Cancel",
-                                                Variant::Quiet,
-                                                move |_| {
-                                                    let tid_c = model
-                                                        .with_untracked(|m| m.thread_id.clone());
-                                                    chat_state::cancel_streaming(ui, tid_c);
-                                                },
                                             )
-                                            .into_element()
-                                        }
-                                    }))
-                            },
-                        )),
+                                    },
+                                )),
+                        ),
                 )
+                .child(when(
+                    move || jump_presence.mounted.get(),
+                    move || {
+                        view()
+                            .element_ref(&jump_presence.region)
+                            .bind_opacity(&jump_presence.opacity)
+                            .absolute()
+                            .right_4()
+                            .bottom_3()
+                            .child(dynamic(move || {
+                                let count = unseen_below.get();
+                                let mut pill = press_target()
+                                    .min_h(px(44.))
+                                    .min_w(px(44.))
+                                    .rounded_full()
+                                    .bg(ELEVATED)
+                                    .border_1()
+                                    .border_color(BORDER)
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_1p5()
+                                    .active(|s| s.opacity(0.78))
+                                    .accessibility_label(Some(SharedString::from(if count > 0 {
+                                        format!("Jump to bottom, {count} new")
+                                    } else {
+                                        "Jump to bottom".to_owned()
+                                    })))
+                                    .on_press(move |_: &()| {
+                                        trigger_haptic(Haptic::Selection);
+                                        unseen_below.set(0);
+                                        follow.set(true);
+                                        scroll_ref.scroll_to_end(!motion::reduced());
+                                    });
+                                if count > 0 {
+                                    pill = pill
+                                        .px_3p5()
+                                        .child(
+                                            icon_tinted(Icon::ArrowDown, ACCENT)
+                                                .w(px(15.))
+                                                .h(px(15.)),
+                                        )
+                                        .child(
+                                            text(format!("{count} new"))
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(TEXT)
+                                                .tabular_nums(),
+                                        );
+                                } else {
+                                    pill = pill.child(
+                                        icon_tinted(Icon::ArrowDown, TEXT).w(px(18.)).h(px(18.)),
+                                    );
+                                }
+                                pill.into_element()
+                            }))
+                    },
+                ))
         })
         .child(dynamic({
             let steer_bar = steer_now.clone();
@@ -5229,7 +5723,7 @@ fn thread_view_inner(
                     None
                 };
                 view()
-                    .app_class("canban-mobile-bottom-safe")
+                    .app_class("canban-mobile-bottom-safe canban-glass-bar")
                     .label("Chat composer")
                     .w_full()
                     .flex_shrink_0()
@@ -5244,36 +5738,54 @@ fn thread_view_inner(
                     .gap_2()
                     .children(attach_btn)
                     .child(
-                        crate::components::composer::mobile_composer_card().child(
-                            nsh_base::input()
-                                .element_ref(&composer_input_ref)
-                                .app_class("canban-composer-ta")
-                                .value(move || draft.get())
-                                .on_change(move |v: &str| {
-                                    let owned = v.to_owned();
-                                    draft.set(owned.clone());
-                                    ui.chats.drafts_by_thread.update(|m| {
-                                        if owned.is_empty() {
-                                            m.remove(&tid_draft);
-                                        } else {
-                                            m.insert(tid_draft.clone(), owned);
-                                        }
-                                    });
-                                })
-                                .on_focus(move |_: &()| composer_focused.set(true))
-                                .on_blur(move |_: &()| composer_focused.set(false))
-                                .multiline(true)
-                                .submit_behavior(SubmitBehavior::Newline)
-                                .placeholder(move || composer_placeholder.get())
-                                .w_full()
-                                .min_w(px(0.))
-                                .min_h(px(44.))
-                                .max_h(px(110.))
-                                .py_0()
-                                .text_size(px(MOBILE_BODY))
-                                .line_height(px(21.))
-                                .text_color(TEXT),
-                        ),
+                        view()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .min_h(px(44.))
+                            .justify_center()
+                            .rounded(px(22.))
+                            .bg(SURFACE)
+                            .border_1()
+                            .app_class(motion::COLOR_TRANSITION)
+                            .border_color(move || {
+                                if composer_focused.get() {
+                                    ACCENT.resolve()
+                                } else {
+                                    BORDER.resolve()
+                                }
+                            })
+                            .overflow_hidden()
+                            .px_3p5()
+                            .child(
+                                nsh_base::input()
+                                    .element_ref(&composer_input_ref)
+                                    .app_class("canban-composer-ta")
+                                    .value(move || draft.get())
+                                    .on_change(move |v: &str| {
+                                        let owned = v.to_owned();
+                                        draft.set(owned.clone());
+                                        ui.chats.drafts_by_thread.update(|m| {
+                                            if owned.is_empty() {
+                                                m.remove(&tid_draft);
+                                            } else {
+                                                m.insert(tid_draft.clone(), owned);
+                                            }
+                                        });
+                                    })
+                                    .on_focus(move |_: &()| composer_focused.set(true))
+                                    .on_blur(move |_: &()| composer_focused.set(false))
+                                    .multiline(true)
+                                    .submit_behavior(SubmitBehavior::Newline)
+                                    .placeholder(move || composer_placeholder.get())
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .min_h(px(44.))
+                                    .max_h(px(110.))
+                                    .py_0()
+                                    .text_size(px(MOBILE_BODY))
+                                    .line_height(px(21.))
+                                    .text_color(TEXT),
+                            ),
                     )
                     .child(dynamic(move || {
                         let send_cb = send_btn.clone();
@@ -5425,6 +5937,9 @@ fn chat_actions_sheet_body(
         actions.push(("archive", "Archive", Icon::Archive, false));
         actions.push(("delete", "Delete", Icon::Close, true));
     }
+    actions.push(("promote_to_card", "Promote to Card", Icon::Plus, false));
+    actions.push(("new_context", "New Context", Icon::Refresh, false));
+    actions.push(("copy_link", "Copy Link", Icon::Copy, false));
     actions.push(("board", "Board", Icon::Board, false));
     if thread_diff_card_id(ui, &m).is_some() {
         actions.push(("diff", "Diff", Icon::Compare, false));
@@ -5896,17 +6411,36 @@ fn render_sticky_needs_you_row(ui: Ui, act: &PendingAction) -> View {
                         .items_center()
                         .gap_1p5()
                         .children(is_channel_pairing.then(|| {
+                            let plat = act
+                                .payload
+                                .get("platform")
+                                .and_then(Value::as_str)
+                                .map(canban_types::ChannelPlatform::from_str_lossy)
+                                .unwrap_or(canban_types::ChannelPlatform::Telegram);
+                            let plat_label = match plat {
+                                canban_types::ChannelPlatform::Telegram => "Telegram",
+                                canban_types::ChannelPlatform::Discord => "Discord",
+                                canban_types::ChannelPlatform::Slack => "Slack",
+                                canban_types::ChannelPlatform::Feishu => "Feishu",
+                            };
                             view()
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded(px(4.))
                                 .bg(INSET)
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
                                 .flex_shrink_0()
                                 .child(
-                                    text("TG")
+                                    icon_tinted(super::bots::channel_platform_icon(plat), ACCENT)
+                                        .w(px(11.))
+                                        .h(px(11.)),
+                                )
+                                .child(
+                                    text(plat_label)
                                         .text_size(px(10.5))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .font_family(MONO_FONT)
                                         .text_color(ACCENT),
                                 )
                         }))
@@ -6182,88 +6716,94 @@ fn render_mobile_card_embed(ui: Ui, state: MobileState, embed: &RichEmbed) -> Vi
         .w_full()
         .min_w(px(0.))
         .min_h(px(44.))
+        .rounded(px(12.))
         .overflow_hidden()
-        .pl_2p5()
-        .pr_2p5()
-        .py_2()
-        .bg(INSET)
-        .border_l(px(2.))
-        .border_color(ACCENT)
-        .gap_1p5()
+        .bg(SURFACE)
+        .flex_row()
+        .items_stretch()
         .active(|s| s.opacity(0.72))
-        .child(dynamic(move || {
-            let info = live_info.get();
-            let mut title_row = view()
-                .w_full()
-                .min_w(px(0.))
-                .flex_row()
-                .items_start()
-                .justify_between()
-                .gap_2();
-            let mut left = view()
+        .child(view().w(px(3.)).self_stretch().bg(ACCENT).flex_shrink_0())
+        .child(
+            view()
                 .flex_1()
                 .min_w(px(0.))
-                .flex_row()
-                .items_baseline()
-                .gap_1p5();
-            if let Some(num) = info.number {
-                left = left.child(
-                    text(format!("#{num}"))
-                        .text_size(px(12.5))
-                        .font_family(MONO_FONT)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(MUTED)
-                        .tabular_nums()
-                        .flex_shrink_0(),
-                );
-            }
-            left = left.child(
-                text(info.title)
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(TEXT)
-                    .flex_1()
-                    .min_w(px(0.)),
-            );
-            title_row = title_row.child(left);
-            if tappable {
-                title_row = title_row.child(disclosure_chevron());
-            }
-
-            let mut meta_row = view()
-                .w_full()
-                .min_w(px(0.))
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap_1p5();
-            if !info.project_name.is_empty() {
-                meta_row = meta_row.child(mobile_footnote(info.project_name));
-            }
-            if !info.stage.is_empty() {
-                meta_row = meta_row.child(status_pill(info.stage, Tone::Neutral));
-            }
-            if let Some((lbl, tone, is_live)) = info.exec_status {
-                if is_live {
-                    meta_row = meta_row.child(live_status(lbl, tone));
-                } else {
-                    meta_row = meta_row.child(status_pill(lbl, tone));
-                }
-            }
-            if let Some(pr) = &info.pr_view
-                && let Some(pr_pill) = crate::components::pr_status::pill(ui, pr, true)
-            {
-                meta_row = meta_row.child(pr_pill);
-            }
-
-            view()
-                .w_full()
-                .min_w(px(0.))
+                .px_3()
+                .py_2p5()
                 .gap_1p5()
-                .child(title_row)
-                .child(meta_row)
-                .into_element()
-        }));
+                .child(dynamic(move || {
+                    let info = live_info.get();
+                    let mut title_row = view()
+                        .w_full()
+                        .min_w(px(0.))
+                        .flex_row()
+                        .items_start()
+                        .justify_between()
+                        .gap_2();
+                    let mut left = view()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex_row()
+                        .items_baseline()
+                        .gap_1p5();
+                    if let Some(num) = info.number {
+                        left = left.child(
+                            text(format!("#{num}"))
+                                .text_size(px(12.5))
+                                .font_family(MONO_FONT)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(MUTED)
+                                .tabular_nums()
+                                .flex_shrink_0(),
+                        );
+                    }
+                    left = left.child(
+                        text(info.title)
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(TEXT)
+                            .flex_1()
+                            .min_w(px(0.)),
+                    );
+                    title_row = title_row.child(left);
+                    if tappable {
+                        title_row = title_row.child(disclosure_chevron());
+                    }
+
+                    let mut meta_row = view()
+                        .w_full()
+                        .min_w(px(0.))
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5();
+                    if !info.project_name.is_empty() {
+                        meta_row = meta_row.child(mobile_footnote(info.project_name));
+                    }
+                    if !info.stage.is_empty() {
+                        meta_row = meta_row.child(status_pill(info.stage, Tone::Neutral));
+                    }
+                    if let Some((lbl, tone, is_live)) = info.exec_status {
+                        if is_live {
+                            meta_row = meta_row.child(live_status(lbl, tone));
+                        } else {
+                            meta_row = meta_row.child(status_pill(lbl, tone));
+                        }
+                    }
+                    if let Some(pr) = &info.pr_view
+                        && let Some(pr_pill) = crate::components::pr_status::pill(ui, pr, true)
+                    {
+                        meta_row = meta_row.child(pr_pill);
+                    }
+
+                    view()
+                        .w_full()
+                        .min_w(px(0.))
+                        .gap_1p5()
+                        .child(title_row)
+                        .child(meta_row)
+                        .into_element()
+                })),
+        );
 
     if tappable {
         card_btn = card_btn.cursor_pointer().on_press(move |_: &()| {
@@ -6279,12 +6819,14 @@ fn render_mobile_card_embed(ui: Ui, state: MobileState, embed: &RichEmbed) -> Vi
         .child(card_btn)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct MobileMessageCtx {
     ui: Ui,
     state: MobileState,
     now_ms: u64,
     expanded_tools: Signal<BTreeSet<String>>,
+    retry_prompt: Option<String>,
+    on_retry: Option<Rc<dyn Fn(String)>>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -6306,6 +6848,8 @@ fn render_mobile_message(
         state,
         now_ms,
         expanded_tools,
+        retry_prompt,
+        on_retry,
     } = ctx;
     let bot_names = &env.bot_names;
     let action_map = &env.action_map;
@@ -6473,7 +7017,11 @@ fn render_mobile_message(
                         )
                         .children(status_pill_opt.map(|(s, t)| status_pill(s, t))),
                 )
-                .child(mobile_footnote(compact_age(now_ms, msg.created_at)).flex_shrink_0()),
+                .child(
+                    mobile_footnote(compact_age(now_ms, msg.created_at))
+                        .tabular_nums()
+                        .flex_shrink_0(),
+                ),
         );
     } else if !is_user {
         let source_tag: Option<String> = match msg.sender_kind {
@@ -6518,7 +7066,11 @@ fn render_mobile_message(
                             }))
                             .children(status_pill_opt.map(|(s, t)| status_pill(s, t))),
                     )
-                    .child(mobile_footnote(compact_age(now_ms, msg.created_at)).flex_shrink_0()),
+                    .child(
+                        mobile_footnote(compact_age(now_ms, msg.created_at))
+                            .tabular_nums()
+                            .flex_shrink_0(),
+                    ),
             );
         }
     }
@@ -6638,10 +7190,14 @@ fn render_mobile_message(
                         .border_color(BORDER)
                         .gap_1();
                     for step in steps {
-                        let glyph = match step.status.as_str() {
-                            "completed" | "done" => "✓",
-                            "in_progress" | "running" => "●",
-                            _ => "○",
+                        let indicator: AnyElement = match step.status.as_str() {
+                            "completed" | "done" => icon_tinted(Icon::Check, SUCCESS)
+                                .w(px(12.))
+                                .h(px(12.))
+                                .flex_shrink_0()
+                                .into_element(),
+                            "in_progress" | "running" => status_dot(ACCENT).into_element(),
+                            _ => status_dot(MUTED).into_element(),
                         };
                         list = list.child(
                             view()
@@ -6650,7 +7206,7 @@ fn render_mobile_message(
                                 .flex_row()
                                 .items_center()
                                 .gap_1p5()
-                                .child(mobile_footnote(glyph).flex_shrink_0())
+                                .child(indicator)
                                 .child(
                                     mobile_footnote(step.label.clone())
                                         .text_color(TEXT)
@@ -6799,12 +7355,27 @@ fn render_mobile_message(
                             .border_color(ACCENT)
                             .gap_1()
                             .child(
-                                text(format!("⎇ {branch}"))
-                                    .text_size(px(13.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(TEXT)
+                                view()
                                     .w_full()
-                                    .min_w(px(0.)),
+                                    .min_w(px(0.))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        icon_tinted(Icon::Branch, ACCENT)
+                                            .w(px(13.))
+                                            .h(px(13.))
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        text(branch)
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(TEXT)
+                                            .truncate()
+                                            .flex_1()
+                                            .min_w(px(0.)),
+                                    ),
                             )
                             .child(stats_row),
                     );
@@ -6987,19 +7558,12 @@ fn render_mobile_message(
                 .overflow_hidden()
                 .flex_row()
                 .items_center()
-                .gap_1p5()
+                .gap_2()
                 .py_0p5()
-                .child(
-                    view()
-                        .w(px(6.))
-                        .h(px(6.))
-                        .rounded(px(3.))
-                        .bg(ACCENT)
-                        .flex_shrink_0(),
-                )
+                .child(pulsing_dots())
                 .child(
                     text(phase)
-                        .text_size(px(12.))
+                        .text_size(px(12.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(MUTED)
                         .flex_1()
@@ -7009,30 +7573,71 @@ fn render_mobile_message(
         );
     }
 
-    if !is_user && !copy_text.is_empty() && msg.status == ChatMessageStatus::Completed {
-        let copy_val = copy_text.clone();
+    let can_retry = !is_user
+        && matches!(
+            msg.status,
+            ChatMessageStatus::Failed | ChatMessageStatus::Interrupted
+        )
+        && retry_prompt.is_some()
+        && on_retry.is_some();
+    let show_assistant_footer = !is_user
+        && msg.status != ChatMessageStatus::Streaming
+        && (!copy_text.is_empty() || can_retry);
+    if show_assistant_footer {
+        let mut actions = view().flex_row().items_center().gap_1().flex_shrink_0();
+        if let (true, Some(prompt), Some(retry_cb)) = (can_retry, retry_prompt, on_retry) {
+            actions = actions.child(
+                press_target()
+                    .min_h(px(44.))
+                    .px_2p5()
+                    .rounded(px(8.))
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .active(|s| s.bg(INSET).opacity(0.72))
+                    .accessibility_label(Some(SharedString::from("Retry")))
+                    .child(icon_tinted(Icon::Refresh, ACCENT).w(px(13.)).h(px(13.)))
+                    .child(
+                        text("Retry")
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ACCENT),
+                    )
+                    .on_press(move |_: &()| {
+                        trigger_haptic(Haptic::Selection);
+                        retry_cb(prompt.clone());
+                    }),
+            );
+        }
+        if !copy_text.is_empty() {
+            let copy_val = copy_text.clone();
+            actions = actions.child(
+                press_target()
+                    .w(px(44.))
+                    .h(px(44.))
+                    .rounded(px(8.))
+                    .items_center()
+                    .justify_center()
+                    .active(|s| s.bg(INSET).opacity(0.72))
+                    .accessibility_label(Some(SharedString::from("Copy message")))
+                    .child(icon_tinted(Icon::Copy, MUTED).w(px(15.)).h(px(15.)))
+                    .on_press(move |_: &()| {
+                        trigger_haptic(Haptic::Selection);
+                        drop(set_clipboard_text(&copy_val));
+                        ui.notify("Copied");
+                    }),
+            );
+        }
         row = row.child(
             view()
                 .w_full()
+                .h(px(28.))
                 .flex_row()
                 .items_center()
-                .justify_end()
-                .child(
-                    press_target()
-                        .w(px(44.))
-                        .h(px(44.))
-                        .rounded(px(8.))
-                        .items_center()
-                        .justify_center()
-                        .active(|s| s.bg(INSET).opacity(0.72))
-                        .accessibility_label(Some(SharedString::from("Copy message")))
-                        .child(icon_tinted(Icon::Copy, MUTED).w(px(15.)).h(px(15.)))
-                        .on_press(move |_: &()| {
-                            trigger_haptic(Haptic::Selection);
-                            drop(set_clipboard_text(&copy_val));
-                            ui.notify("Copied");
-                        }),
-                ),
+                .justify_between()
+                .gap_2()
+                .child(mobile_footnote(msg_timestamp.clone()).tabular_nums())
+                .child(actions),
         );
     }
 
@@ -7041,17 +7646,48 @@ fn render_mobile_message(
             .max_w(Percentage(0.82))
             .min_w(px(0.))
             .bg(SELECTED)
-            .rounded(px(12.))
+            .rounded(px(18.))
+            .rounded_br(px(5.))
+            .app_class("canban-msg-in")
             .px_3p5()
             .py_2p5()
             .gap_2()
             .child(row);
-        return view()
+        let mut col = view()
             .w_full()
             .min_w(px(0.))
-            .flex_row()
-            .justify_end()
+            .items_end()
+            .gap_0p5()
             .child(bubble);
+        if !copy_text.is_empty() {
+            let copy_val = copy_text.clone();
+            col = col.child(
+                view()
+                    .h(px(28.))
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap_1()
+                    .child(mobile_footnote(msg_timestamp).tabular_nums())
+                    .child(
+                        press_target()
+                            .w(px(44.))
+                            .h(px(44.))
+                            .rounded(px(8.))
+                            .items_center()
+                            .justify_center()
+                            .active(|s| s.bg(INSET).opacity(0.72))
+                            .accessibility_label(Some(SharedString::from("Copy message")))
+                            .child(icon_tinted(Icon::Copy, MUTED).w(px(14.)).h(px(14.)))
+                            .on_press(move |_: &()| {
+                                trigger_haptic(Haptic::Selection);
+                                drop(set_clipboard_text(&copy_val));
+                                ui.notify("Copied");
+                            }),
+                    ),
+            );
+        }
+        return col;
     }
 
     row
@@ -7424,43 +8060,31 @@ pub(crate) fn render_mobile_action_card(
             .child(status_pill(effective_status.as_str(), Tone::Neutral));
     }
 
-    let mut block = view()
-        .w_full()
-        .min_w(px(0.))
-        .overflow_hidden()
-        .pl_3()
-        .pr_3()
-        .py_2p5()
-        .rounded(px(8.))
-        .bg(SURFACE)
-        .border_l(px(2.))
-        .border_color(ACCENT)
-        .gap_2()
-        .child(
-            view()
-                .w_full()
-                .min_w(px(0.))
-                .flex_row()
-                .items_start()
-                .justify_between()
-                .gap_2()
-                .child(
-                    text(card.title.clone())
-                        .text_size(px(14.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(TEXT)
-                        .flex_1()
-                        .min_w(px(0.)),
-                )
-                .child(if host_offline {
-                    status_pill("Host offline", Tone::Attention)
-                } else {
-                    status_pill("Needs You", Tone::Info)
-                }),
-        );
+    let mut inner = view().flex_1().min_w(px(0.)).px_3().py_2p5().gap_2().child(
+        view()
+            .w_full()
+            .min_w(px(0.))
+            .flex_row()
+            .items_start()
+            .justify_between()
+            .gap_2()
+            .child(
+                text(card.title.clone())
+                    .text_size(px(14.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(TEXT)
+                    .flex_1()
+                    .min_w(px(0.)),
+            )
+            .child(if host_offline {
+                status_pill("Host offline", Tone::Attention)
+            } else {
+                status_pill("Needs You", Tone::Attention)
+            }),
+    );
 
     if !card.body.trim().is_empty() {
-        block = block.child(mobile_footnote(card.body.clone()).w_full().min_w(px(0.)));
+        inner = inner.child(mobile_footnote(card.body.clone()).w_full().min_w(px(0.)));
     }
 
     let options = if card.options.is_empty() {
@@ -7507,9 +8131,24 @@ pub(crate) fn render_mobile_action_card(
             .disabled(move || ui.chats.resolving_actions.with(|s| s.contains(&aid_busy))),
         );
     }
-    block = block.child(btn_row);
+    inner = inner.child(btn_row);
 
-    block
+    view()
+        .w_full()
+        .min_w(px(0.))
+        .rounded(px(12.))
+        .overflow_hidden()
+        .bg(SURFACE)
+        .flex_row()
+        .items_stretch()
+        .child(
+            view()
+                .w(px(3.))
+                .self_stretch()
+                .bg(ATTENTION)
+                .flex_shrink_0(),
+        )
+        .child(inner)
 }
 
 fn is_mobile_outcome_report_tool(name: &str) -> bool {
@@ -7771,91 +8410,114 @@ fn render_mobile_task_brief_block(
     let is_open = computed(move || expanded_tools.with(|set| set.contains(&k_check)));
     let has_body = !raw_prompt.trim().is_empty();
 
-    dynamic(move || {
-        let open = is_open.get();
-        let toggle_key = expand_key.clone();
-        let mut header_row = view()
+    let toggle_key = expand_key;
+    let mut header_row = view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            text(header_meta)
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(MUTED)
+                .tabular_nums()
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .truncate(),
+        );
+
+    if has_body {
+        header_row = header_row.child(
+            press_target()
+                .px_2()
+                .py_1()
+                .rounded(px(6.))
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .active(|s| s.bg(INSET).opacity(0.72))
+                .flex_shrink_0()
+                .on_press(move |_: &()| {
+                    trigger_haptic(Haptic::Selection);
+                    expanded_tools.update(|set| {
+                        if !set.remove(&toggle_key) {
+                            set.insert(toggle_key.clone());
+                        }
+                    });
+                })
+                .child(
+                    text("Prompt")
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(MUTED),
+                )
+                .child(dynamic(move || {
+                    icon_tinted(
+                        if is_open.get() {
+                            Icon::ChevronDown
+                        } else {
+                            Icon::Forward
+                        },
+                        MUTED,
+                    )
+                    .w(px(11.))
+                    .h(px(11.))
+                    .into_element()
+                })),
+        );
+    }
+
+    let head = view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .gap_1()
+        .child(header_row)
+        .child(
+            text(summary_line)
+                .text_size(px(13.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(TEXT)
+                .w_full()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .truncate(),
+        );
+
+    let mut block = view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .pl_2p5()
+        .py_1p5()
+        .border_l(px(2.))
+        .border_color(ACCENT);
+    if has_body {
+        let body = view()
             .w_full()
             .min_w(px(0.))
             .overflow_hidden()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(
-                text(header_meta.clone())
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(MUTED)
-                    .flex_1()
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .truncate(),
-            );
-
-        if has_body {
-            header_row = header_row.child(
-                press_target()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(6.))
-                    .active(|s| s.bg(INSET).opacity(0.72))
-                    .flex_shrink_0()
-                    .on_press(move |_: &()| {
-                        trigger_haptic(Haptic::Selection);
-                        expanded_tools.update(|set| {
-                            if !set.remove(&toggle_key) {
-                                set.insert(toggle_key.clone());
-                            }
-                        });
-                    })
-                    .child(
-                        text(if open { "Prompt ▾" } else { "Prompt ▸" })
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(MUTED),
-                    ),
-            );
-        }
-
-        let mut block = view()
-            .w_full()
-            .min_w(px(0.))
-            .overflow_hidden()
-            .pl_2p5()
-            .py_1p5()
-            .border_l(px(2.))
-            .border_color(ACCENT)
-            .gap_1()
-            .child(header_row)
-            .child(
-                text(summary_line.clone())
-                    .text_size(px(13.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(TEXT)
-                    .w_full()
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .truncate(),
-            );
-
-        if has_body && open {
-            block = block.child(
-                view()
-                    .w_full()
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .mt_1()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(BORDER)
-                    .child(text(raw_prompt.clone()).text_size(px(13.)).text_color(TEXT)),
-            );
-        }
-
-        block.into_element()
-    })
-    .into_element()
+            .mt_1()
+            .pt_2()
+            .border_t_1()
+            .border_color(BORDER)
+            .child(text(raw_prompt).text_size(px(13.)).text_color(TEXT));
+        block = block.child(
+            nsh_base::collapsible()
+                .open(is_open)
+                .reveal(move || !motion::reduced())
+                .child(head)
+                .content(body),
+        );
+    } else {
+        block = block.child(head);
+    }
+    block.into_element()
 }
 
 struct MobileOutcomeReportData {
@@ -7996,25 +8658,29 @@ fn mobile_outcome_data_from_embed(
     }
 }
 
-fn mobile_outcome_visual_style(outcome: &str) -> (&'static str, String, ThemeColor) {
+fn mobile_outcome_visual_style(outcome: &str) -> (Icon, String, ThemeColor) {
     match outcome.trim().to_ascii_lowercase().as_str() {
-        "completed" | "done" | "succeeded" | "ok" => ("✓", "Completed".to_owned(), SUCCESS),
-        "blocked" | "needs_input" | "waiting" | "paused" => {
-            ("!", "Blocked · Needs input".to_owned(), ATTENTION)
-        }
+        "completed" | "done" | "succeeded" | "ok" => (Icon::Check, "Completed".to_owned(), SUCCESS),
+        "blocked" | "needs_input" | "waiting" | "paused" => (
+            Icon::TriangleAlert,
+            "Blocked · Needs input".to_owned(),
+            ATTENTION,
+        ),
         "failed" | "error" | "aborted" | "cancelled" | "canceled" => {
-            ("×", "Failed".to_owned(), DANGER)
+            (Icon::Close, "Failed".to_owned(), DANGER)
         }
-        "backlog" | "returned" | "requeued" => ("↩", "Returned to Backlog".to_owned(), MUTED),
+        "backlog" | "returned" | "requeued" => {
+            (Icon::Undo, "Returned to Backlog".to_owned(), MUTED)
+        }
         other if !other.is_empty() => {
             let mut chars = other.chars();
             let title = match chars.next() {
                 Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
                 None => "Outcome".to_owned(),
             };
-            ("•", title, ACCENT)
+            (Icon::Info, title, ACCENT)
         }
-        _ => ("•", "Outcome".to_owned(), ACCENT),
+        _ => (Icon::Info, "Outcome".to_owned(), ACCENT),
     }
 }
 
@@ -8024,7 +8690,7 @@ fn render_mobile_outcome_report(
     data: MobileOutcomeReportData,
     timestamp: &str,
 ) -> View {
-    let (icon_glyph, status_title, tone_color) = mobile_outcome_visual_style(&data.outcome);
+    let (icon_kind, status_title, tone_color) = mobile_outcome_visual_style(&data.outcome);
 
     let mut header_left = view()
         .flex_1()
@@ -8034,10 +8700,9 @@ fn render_mobile_outcome_report(
         .items_center()
         .gap_1p5()
         .child(
-            text(icon_glyph)
-                .text_size(px(13.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(tone_color)
+            icon_tinted(icon_kind, tone_color)
+                .w(px(14.))
+                .h(px(14.))
                 .flex_shrink_0(),
         )
         .child(
@@ -8236,316 +8901,308 @@ fn render_mobile_tool_group(
         .collect();
     let msg_id_owned = msg_id.to_owned();
 
-    dynamic(move || {
-        let open = is_open.get();
-        let toggle_key = group_key.clone();
-        let mut header = press_target()
-            .w_full()
-            .max_w(Percentage(1.0))
-            .min_w(px(0.))
-            .overflow_hidden()
-            .min_h(px(44.))
-            .py_1()
-            .flex_row()
-            .items_center()
-            .gap_1p5()
-            .active(|s| s.opacity(0.72))
-            .on_press(move |_: &()| {
-                expanded_tools.update(|set| {
-                    if !set.remove(&toggle_key) {
-                        set.insert(toggle_key.clone());
-                    }
-                });
+    let toggle_key = group_key;
+    let mut header = press_target()
+        .w_full()
+        .max_w(Percentage(1.0))
+        .min_w(px(0.))
+        .overflow_hidden()
+        .min_h(px(44.))
+        .py_1()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .active(|s| s.opacity(0.72))
+        .on_press(move |_: &()| {
+            expanded_tools.update(|set| {
+                if !set.remove(&toggle_key) {
+                    set.insert(toggle_key.clone());
+                }
             });
-        header = if is_running {
-            header.child(
-                view()
-                    .w(px(6.))
-                    .h(px(6.))
-                    .rounded(px(3.))
-                    .bg(ACCENT)
-                    .flex_shrink_0(),
-            )
-        } else if any_failed {
-            header.child(
-                text("×")
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(DANGER)
-                    .flex_shrink_0(),
-            )
-        } else {
-            header.child(
-                text("✓")
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(SUCCESS)
-                    .flex_shrink_0(),
-            )
-        };
+        });
+    header = if is_running {
+        header.child(status_dot(ACCENT))
+    } else if any_failed {
+        header.child(
+            icon_tinted(Icon::Close, DANGER)
+                .w(px(12.))
+                .h(px(12.))
+                .flex_shrink_0(),
+        )
+    } else {
+        header.child(
+            icon_tinted(Icon::Check, SUCCESS)
+                .w(px(12.))
+                .h(px(12.))
+                .flex_shrink_0(),
+        )
+    };
+    header = header.child(
+        text(summary_main)
+            .text_size(px(12.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if is_running { TEXT } else { MUTED })
+            .flex_1()
+            .min_w(px(0.))
+            .truncate(),
+    );
+    if let Some(count_text) = summary_count {
         header = header.child(
-            text(summary_main.clone())
-                .text_size(px(12.5))
+            text(count_text)
+                .text_size(px(12.))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(if is_running { TEXT } else { MUTED })
-                .flex_1()
-                .min_w(px(0.))
-                .truncate(),
-        );
-        if let Some(ref count_text) = summary_count {
-            header = header.child(
-                text(count_text.clone())
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(MUTED)
-                    .flex_shrink_0(),
-            );
-        }
-        header = header.child(
-            text(if open { "▾" } else { "▸" })
-                .text_size(px(11.))
                 .text_color(MUTED)
                 .flex_shrink_0(),
         );
+    }
+    header = header.child(dynamic(move || {
+        icon_tinted(
+            if is_open.get() {
+                Icon::ChevronDown
+            } else {
+                Icon::Forward
+            },
+            MUTED,
+        )
+        .w(px(12.))
+        .h(px(12.))
+        .flex_shrink_0()
+        .into_element()
+    }));
 
-        let mut container = view()
+    let body: View = if owned_parts.len() == 1
+        && let ChatContentPart::ToolCall { output, error, .. } = &owned_parts[0].1
+    {
+        let mut detail = view()
             .w_full()
-            .max_w(Percentage(1.0))
             .min_w(px(0.))
             .overflow_hidden()
-            .gap_1()
-            .child(header);
-        if open {
-            if owned_parts.len() == 1
-                && let ChatContentPart::ToolCall { output, error, .. } = &owned_parts[0].1
-            {
-                let mut detail = view()
-                    .w_full()
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .pl_2p5()
-                    .border_l(px(1.))
-                    .border_color(BORDER)
-                    .gap_1();
-                if let Some(err) = error.as_deref().filter(|s| !s.is_empty()) {
-                    detail =
-                        detail.child(text(err.to_owned()).text_size(px(12.)).text_color(DANGER));
-                } else if let Some(out) = output.as_ref().filter(|v| !v.is_null()) {
-                    let s = out
-                        .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| serde_json::to_string_pretty(out).unwrap_or_default());
-                    detail = detail.child(mobile_footnote(s));
-                }
-                container = container.child(detail);
-                return container;
-            }
-            let mut list = view()
-                .w_full()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .pl_2p5()
-                .border_l(px(1.))
-                .border_color(if is_running {
-                    ACCENT
-                } else if any_failed {
-                    DANGER
-                } else {
-                    BORDER
-                })
-                .gap_1p5();
-            for (part_idx, part) in &owned_parts {
-                match part {
-                    ChatContentPart::Thinking { text: thought } => {
-                        let non_empty: Vec<&str> = thought
-                            .lines()
-                            .map(str::trim)
-                            .filter(|l| !l.is_empty())
-                            .collect();
-                        let first_line = non_empty.first().copied().unwrap_or("");
-                        let preview = if non_empty.len() > 1 {
-                            format!("{first_line}…")
-                        } else {
-                            first_line.to_owned()
-                        };
-                        let t_key = format!("{msg_id_owned}:m-thought:{part_idx}");
-                        let t_check = t_key.clone();
-                        let t_open =
-                            computed(move || expanded_tools.with(|set| set.contains(&t_check)));
-                        let full = thought.trim().to_owned();
-                        list = list.child(
-                            view()
-                                .w_full()
-                                .gap_1()
-                                .child(
-                                    press_target()
-                                        .w_full()
-                                        .min_h(px(44.))
-                                        .py_1()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .active(|s| s.opacity(0.72))
-                                        .child(
-                                            text(move || if t_open.get() { "▾" } else { "▸" })
-                                                .text_size(px(11.))
-                                                .text_color(MUTED),
-                                        )
-                                        .child(
-                                            text("Thought")
-                                                .text_size(px(11.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(MUTED)
-                                                .flex_shrink_0(),
-                                        )
-                                        .child(
-                                            text(preview)
-                                                .text_size(px(11.5))
-                                                .text_color(MUTED)
-                                                .truncate()
-                                                .min_w(px(0.))
-                                                .flex_1(),
-                                        )
-                                        .on_press(move |_: &()| {
-                                            expanded_tools.update(|set| {
-                                                if !set.remove(&t_key) {
-                                                    set.insert(t_key.clone());
-                                                }
-                                            });
-                                        }),
-                                )
-                                .child(when(
-                                    move || t_open.get(),
-                                    move || view().pl_3().child(mobile_footnote(full.clone())),
-                                )),
-                        );
-                    }
-                    ChatContentPart::ToolCall {
-                        id,
-                        name,
-                        status,
-                        output,
-                        error,
-                        ..
-                    } => {
-                        let item_key = if id.is_empty() {
-                            format!("{msg_id_owned}:t:{part_idx}")
-                        } else {
-                            format!("{msg_id_owned}:{id}")
-                        };
-                        let i_check = item_key.clone();
-                        let item_open =
-                            computed(move || expanded_tools.with(|set| set.contains(&i_check)));
-                        let toggle_item = item_key.clone();
-                        let glyph = if !is_mobile_tool_done(status) {
-                            "●"
-                        } else if is_mobile_tool_failed(status) {
-                            "×"
-                        } else {
-                            "✓"
-                        };
-                        let glyph_color = if !is_mobile_tool_done(status) {
-                            ACCENT
-                        } else if is_mobile_tool_failed(status) {
-                            DANGER
-                        } else {
-                            SUCCESS
-                        };
-                        let err_owned = error.clone();
-                        let out_owned = output.clone();
-                        let item_name = normalize_inline_text(name);
-                        list = list.child(
-                            view()
-                                .w_full()
-                                .min_w(px(0.))
-                                .overflow_hidden()
-                                .gap_1()
-                                .child(
-                                    press_target()
-                                        .w_full()
-                                        .min_w(px(0.))
-                                        .overflow_hidden()
-                                        .min_h(px(44.))
-                                        .py_1()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .active(|s| s.opacity(0.72))
-                                        .child(
-                                            text(glyph)
-                                                .text_size(px(11.5))
-                                                .text_color(glyph_color)
-                                                .flex_shrink_0(),
-                                        )
-                                        .child(
-                                            text(item_name)
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(TEXT)
-                                                .truncate()
-                                                .min_w(px(0.))
-                                                .flex_1(),
-                                        )
-                                        .child(
-                                            text(move || if item_open.get() { "▾" } else { "▸" })
-                                                .text_size(px(11.))
-                                                .text_color(MUTED)
-                                                .flex_shrink_0(),
-                                        )
-                                        .on_press(move |_: &()| {
-                                            expanded_tools.update(|set| {
-                                                if !set.remove(&toggle_item) {
-                                                    set.insert(toggle_item.clone());
-                                                }
-                                            });
-                                        }),
-                                )
-                                .child(when(
-                                    move || item_open.get(),
-                                    move || {
-                                        if let Some(err) =
-                                            err_owned.as_deref().filter(|s| !s.is_empty())
-                                        {
-                                            view()
-                                                .w_full()
-                                                .min_w(px(0.))
-                                                .overflow_hidden()
-                                                .pl_3()
-                                                .child(
-                                                    text(err.to_owned())
-                                                        .text_size(px(12.))
-                                                        .text_color(DANGER),
-                                                )
-                                                .into_element()
-                                        } else if let Some(out) =
-                                            out_owned.as_ref().filter(|v| !v.is_null())
-                                        {
-                                            let s = out.as_str().map(str::to_owned).unwrap_or_else(
-                                                || {
-                                                    serde_json::to_string_pretty(out)
-                                                        .unwrap_or_default()
-                                                },
-                                            );
-                                            view()
-                                                .w_full()
-                                                .min_w(px(0.))
-                                                .overflow_hidden()
-                                                .pl_3()
-                                                .child(mobile_footnote(s))
-                                                .into_element()
-                                        } else {
-                                            view().into_element()
-                                        }
-                                    },
-                                )),
-                        );
-                    }
-                    _ => {}
-                }
-            }
-            container = container.child(list);
+            .pt_1()
+            .pl_2p5()
+            .border_l(px(1.))
+            .border_color(BORDER)
+            .gap_1();
+        if let Some(err) = error.as_deref().filter(|s| !s.is_empty()) {
+            detail = detail.child(text(err.to_owned()).text_size(px(12.)).text_color(DANGER));
+        } else if let Some(out) = output.as_ref().filter(|v| !v.is_null()) {
+            let s = out
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| serde_json::to_string_pretty(out).unwrap_or_default());
+            detail = detail.child(mobile_footnote(s));
         }
-        container
-    })
-    .into_element()
+        detail
+    } else {
+        let mut list = view()
+            .w_full()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .pt_1()
+            .pl_2p5()
+            .border_l(px(1.))
+            .border_color(if is_running {
+                ACCENT
+            } else if any_failed {
+                DANGER
+            } else {
+                BORDER
+            })
+            .gap_1p5();
+        for (part_idx, part) in &owned_parts {
+            match part {
+                ChatContentPart::Thinking { text: thought } => {
+                    let non_empty: Vec<&str> = thought
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .collect();
+                    let first_line = non_empty.first().copied().unwrap_or("");
+                    let preview = if non_empty.len() > 1 {
+                        format!("{first_line}…")
+                    } else {
+                        first_line.to_owned()
+                    };
+                    let t_key = format!("{msg_id_owned}:m-thought:{part_idx}");
+                    let t_check = t_key.clone();
+                    let t_open =
+                        computed(move || expanded_tools.with(|set| set.contains(&t_check)));
+                    let full = thought.trim().to_owned();
+                    list = list.child(
+                        nsh_base::collapsible()
+                            .open(t_open)
+                            .reveal(move || !motion::reduced())
+                            .child(
+                                press_target()
+                                    .w_full()
+                                    .min_h(px(44.))
+                                    .py_1()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .active(|s| s.opacity(0.72))
+                                    .child(dynamic(move || {
+                                        icon_tinted(
+                                            if t_open.get() {
+                                                Icon::ChevronDown
+                                            } else {
+                                                Icon::Forward
+                                            },
+                                            MUTED,
+                                        )
+                                        .w(px(11.))
+                                        .h(px(11.))
+                                        .flex_shrink_0()
+                                        .into_element()
+                                    }))
+                                    .child(
+                                        text("Thought")
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(MUTED)
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        text(preview)
+                                            .text_size(px(11.5))
+                                            .text_color(MUTED)
+                                            .truncate()
+                                            .min_w(px(0.))
+                                            .flex_1(),
+                                    )
+                                    .on_press(move |_: &()| {
+                                        expanded_tools.update(|set| {
+                                            if !set.remove(&t_key) {
+                                                set.insert(t_key.clone());
+                                            }
+                                        });
+                                    }),
+                            )
+                            .content(view().pl_3().pt_1().child(mobile_footnote(full))),
+                    );
+                }
+                ChatContentPart::ToolCall {
+                    id,
+                    name,
+                    status,
+                    output,
+                    error,
+                    ..
+                } => {
+                    let item_key = if id.is_empty() {
+                        format!("{msg_id_owned}:t:{part_idx}")
+                    } else {
+                        format!("{msg_id_owned}:{id}")
+                    };
+                    let i_check = item_key.clone();
+                    let item_open =
+                        computed(move || expanded_tools.with(|set| set.contains(&i_check)));
+                    let toggle_item = item_key.clone();
+                    let status_indicator: AnyElement = if !is_mobile_tool_done(status) {
+                        status_dot(ACCENT).into_element()
+                    } else if is_mobile_tool_failed(status) {
+                        icon_tinted(Icon::Close, DANGER)
+                            .w(px(12.))
+                            .h(px(12.))
+                            .flex_shrink_0()
+                            .into_element()
+                    } else {
+                        icon_tinted(Icon::Check, SUCCESS)
+                            .w(px(12.))
+                            .h(px(12.))
+                            .flex_shrink_0()
+                            .into_element()
+                    };
+                    let item_name = normalize_inline_text(name);
+                    let item_content = if let Some(err) = error.as_deref().filter(|s| !s.is_empty())
+                    {
+                        view()
+                            .w_full()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .pl_3()
+                            .pt_1()
+                            .child(text(err.to_owned()).text_size(px(12.)).text_color(DANGER))
+                    } else if let Some(out) = output.as_ref().filter(|v| !v.is_null()) {
+                        let s = out.as_str().map(str::to_owned).unwrap_or_else(|| {
+                            serde_json::to_string_pretty(out).unwrap_or_default()
+                        });
+                        view()
+                            .w_full()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .pl_3()
+                            .pt_1()
+                            .child(mobile_footnote(s))
+                    } else {
+                        view()
+                    };
+                    list = list.child(
+                        nsh_base::collapsible()
+                            .open(item_open)
+                            .reveal(move || !motion::reduced())
+                            .child(
+                                press_target()
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .min_h(px(44.))
+                                    .py_1()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .active(|s| s.opacity(0.72))
+                                    .child(status_indicator)
+                                    .child(
+                                        text(item_name)
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(TEXT)
+                                            .truncate()
+                                            .min_w(px(0.))
+                                            .flex_1(),
+                                    )
+                                    .child(dynamic(move || {
+                                        icon_tinted(
+                                            if item_open.get() {
+                                                Icon::ChevronDown
+                                            } else {
+                                                Icon::Forward
+                                            },
+                                            MUTED,
+                                        )
+                                        .w(px(11.))
+                                        .h(px(11.))
+                                        .flex_shrink_0()
+                                        .into_element()
+                                    }))
+                                    .on_press(move |_: &()| {
+                                        expanded_tools.update(|set| {
+                                            if !set.remove(&toggle_item) {
+                                                set.insert(toggle_item.clone());
+                                            }
+                                        });
+                                    }),
+                            )
+                            .content(item_content),
+                    );
+                }
+                _ => {}
+            }
+        }
+        list
+    };
+
+    view()
+        .w_full()
+        .max_w(Percentage(1.0))
+        .min_w(px(0.))
+        .overflow_hidden()
+        .child(
+            nsh_base::collapsible()
+                .open(is_open)
+                .reveal(move || !motion::reduced())
+                .child(header)
+                .content(body),
+        )
+        .into_element()
 }

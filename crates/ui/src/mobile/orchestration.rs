@@ -41,20 +41,71 @@ use nsh_base::nav_page;
 use nsh_core::{Haptic, prelude::*};
 use std::collections::BTreeSet;
 
+fn disclosure_chevron(open: Memo<bool>) -> AnyElement {
+    dynamic(move || {
+        icon_tinted(
+            if open.get() {
+                Icon::ChevronDown
+            } else {
+                Icon::Forward
+            },
+            MUTED,
+        )
+        .w(px(12.))
+        .h(px(12.))
+        .flex_shrink_0()
+        .into_element()
+    })
+    .into_element()
+}
+
+fn step_status_icon(status: &str) -> AnyElement {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "completed" | "done" | "ok" => icon_tinted(Icon::Check, SUCCESS)
+            .w(px(12.))
+            .h(px(12.))
+            .flex_shrink_0()
+            .into_element(),
+        "failed" | "error" => icon_tinted(Icon::TriangleAlert, ATTENTION)
+            .w(px(12.))
+            .h(px(12.))
+            .flex_shrink_0()
+            .into_element(),
+        "running" | "in_progress" | "pending" | "" => status_dot(ACCENT).into_element(),
+        _ => status_dot(MUTED).into_element(),
+    }
+}
+
 fn mobile_status_indicator(state: AgentRunVisualState) -> AnyElement {
     match state {
         AgentRunVisualState::Running => mobile_live_dot(ACCENT).into_element(),
         AgentRunVisualState::Waiting => status_dot(MUTED).into_element(),
         AgentRunVisualState::WaitingPermission => status_dot(ATTENTION).into_element(),
-        _ => {
-            let (glyph, color) = agent_run_glyph(state);
-            text(glyph)
-                .text_size(px(12.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(color)
-                .flex_shrink_0()
-                .into_element()
-        }
+        AgentRunVisualState::Completed => icon_tinted(Icon::Check, SUCCESS)
+            .w(px(12.5))
+            .h(px(12.5))
+            .flex_shrink_0()
+            .into_element(),
+        AgentRunVisualState::Failed => icon_tinted(Icon::TriangleAlert, ATTENTION)
+            .w(px(12.5))
+            .h(px(12.5))
+            .flex_shrink_0()
+            .into_element(),
+        AgentRunVisualState::Stopped => icon_tinted(Icon::CirclePause, MUTED)
+            .w(px(12.5))
+            .h(px(12.5))
+            .flex_shrink_0()
+            .into_element(),
+        AgentRunVisualState::Delegated => icon_tinted(Icon::Forward, MUTED)
+            .w(px(12.5))
+            .h(px(12.5))
+            .flex_shrink_0()
+            .into_element(),
+        AgentRunVisualState::Cancelled => icon_tinted(Icon::Close, MUTED)
+            .w(px(12.5))
+            .h(px(12.5))
+            .flex_shrink_0()
+            .into_element(),
     }
 }
 
@@ -173,6 +224,22 @@ fn render_mobile_inline_approval(
     });
     let aid_busy = action_id.clone();
     let busy = computed(move || ui.chats.resolving_actions.with(|s| s.contains(&aid_busy)));
+    let was_busy = stored(false);
+    let aid_err = action_id.clone();
+    effect(move || {
+        let now_busy = busy.get();
+        let prev_busy = was_busy.replace(now_busy);
+        if prev_busy && !now_busy && locally_resolved.get_untracked() {
+            let failed = ui
+                .chats
+                .resolution_keys
+                .try_with(|map| map.keys().any(|(id, _)| id == &aid_err))
+                .unwrap_or(false);
+            if failed {
+                locally_resolved.set(false);
+            }
+        }
+    });
 
     view().w_full().min_w(px(0.)).child(dynamic(move || {
         if !is_open.get() {
@@ -288,67 +355,63 @@ pub(crate) fn render_mobile_subagent_group(
     let thread_id_owned = thread_id.to_owned();
     let pending_owned = pending_actions.to_vec();
 
+    let mut list = view().w_full().min_w(px(0.)).pt_1p5().gap_2().pl_1();
+    for (part_idx, part) in &owned_parts {
+        let key = format!("{msg_id_owned}:subagent:{part_idx}");
+        list = list.child(render_mobile_single_subagent(
+            ui,
+            state,
+            &thread_id_owned,
+            &msg_id_owned,
+            &key,
+            part,
+            &pending_owned,
+            expanded_tools,
+        ));
+    }
+
     view()
         .w_full()
         .min_w(px(0.))
-        .gap_1p5()
         .child(
-            press_target()
-                .self_start()
-                .min_h(px(44.))
-                .py_1()
-                .flex_row()
-                .items_center()
-                .gap_1p5()
-                .active(|s| s.opacity(0.72))
-                .child(mobile_status_indicator(group_state))
+            nsh_base::collapsible()
+                .open(expanded)
+                .reveal(move || !motion::reduced())
                 .child(
-                    text(header_label)
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(
-                            if matches!(
-                                group_state,
-                                AgentRunVisualState::Running
-                                    | AgentRunVisualState::WaitingPermission
-                            ) {
-                                TEXT
-                            } else {
-                                MUTED
-                            },
-                        ),
+                    press_target()
+                        .self_start()
+                        .min_h(px(44.))
+                        .py_1()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .active(|s| s.opacity(0.72))
+                        .child(mobile_status_indicator(group_state))
+                        .child(
+                            text(header_label)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(
+                                    if matches!(
+                                        group_state,
+                                        AgentRunVisualState::Running
+                                            | AgentRunVisualState::WaitingPermission
+                                    ) {
+                                        TEXT
+                                    } else {
+                                        MUTED
+                                    },
+                                ),
+                        )
+                        .child(disclosure_chevron(expanded))
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            let cur = expanded.get_untracked();
+                            toggle_pinned_expansion_in_set(expanded_tools, &group_key_toggle, cur);
+                        }),
                 )
-                .child(
-                    text(move || if expanded.get() { "▾" } else { "▸" })
-                        .text_size(px(11.5))
-                        .text_color(MUTED),
-                )
-                .on_press(move |_: &()| {
-                    trigger_haptic(Haptic::Selection);
-                    let cur = expanded.get_untracked();
-                    toggle_pinned_expansion_in_set(expanded_tools, &group_key_toggle, cur);
-                }),
+                .content(list),
         )
-        .child(when(
-            move || expanded.get(),
-            move || {
-                let mut list = view().w_full().min_w(px(0.)).gap_2().pl_1();
-                for (part_idx, part) in &owned_parts {
-                    let key = format!("{msg_id_owned}:subagent:{part_idx}");
-                    list = list.child(render_mobile_single_subagent(
-                        ui,
-                        state,
-                        &thread_id_owned,
-                        &msg_id_owned,
-                        &key,
-                        part,
-                        &pending_owned,
-                        expanded_tools,
-                    ));
-                }
-                list
-            },
-        ))
         .into_element()
 }
 
@@ -512,12 +575,9 @@ pub(crate) fn render_mobile_single_subagent(
                 ),
         );
     }
-    top_line = top_line.child(view().flex_1().min_w(px(0.))).child(
-        text(move || if expanded.get() { "▾" } else { "▸" })
-            .text_size(px(11.5))
-            .text_color(MUTED)
-            .flex_shrink_0(),
-    );
+    top_line = top_line
+        .child(view().flex_1().min_w(px(0.)))
+        .child(disclosure_chevron(expanded));
 
     let mut header_press = press_target()
         .flex_1()
@@ -625,6 +685,140 @@ pub(crate) fn render_mobile_single_subagent(
         })
     };
 
+    let mut detail = view().w_full().min_w(px(0.)).pt_1().gap_1p5();
+    if !task_owned.is_empty() {
+        detail = detail.child(mobile_footnote(task_owned.clone()));
+    }
+    if let Some(ref aid) = pending_action_id_owned {
+        let aid_render = aid.clone();
+        detail = detail.child(dynamic(move || match inline_approval_state.get() {
+            Some(pa) => render_mobile_inline_approval(ui, aid_render.clone(), pa).into_element(),
+            None => view().into_element(),
+        }));
+    }
+    if show_steps {
+        let toggle_steps = toggle_steps_key.clone();
+        let steps_data = steps_owned.clone();
+        let label_copy = steps_label.clone();
+        let mut col = view().w_full().min_w(px(0.)).pl_2().pt_1().gap_1();
+        for step in &steps_data {
+            let mut step_row = view()
+                .w_full()
+                .min_w(px(0.))
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .child(step_status_icon(&step.status))
+                .child(
+                    text(step.name.clone())
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(TEXT)
+                        .flex_shrink_0(),
+                );
+            if let Some(step_detail) = step
+                .detail
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                step_row = step_row.child(
+                    text(truncate_inline(step_detail, 72))
+                        .text_size(px(11.5))
+                        .text_color(MUTED)
+                        .truncate()
+                        .min_w(px(0.))
+                        .flex_1(),
+                );
+            }
+            col = col.child(step_row);
+        }
+        detail = detail.child(
+            nsh_base::collapsible()
+                .open(steps_expanded)
+                .reveal(move || !motion::reduced())
+                .child(
+                    press_target()
+                        .self_start()
+                        .min_h(px(44.))
+                        .py_1()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .active(|s| s.opacity(0.72))
+                        .child(
+                            text(label_copy)
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(MUTED),
+                        )
+                        .child(disclosure_chevron(steps_expanded))
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            expanded_tools.update(|set| {
+                                if !set.remove(&toggle_steps) {
+                                    set.insert(toggle_steps.clone());
+                                }
+                            });
+                        }),
+                )
+                .content(col),
+        );
+    }
+    if let Some(sum) = summary_owned.as_deref() {
+        detail = detail.child(
+            text(sum.to_owned())
+                .text_size(px(13.))
+                .text_color(TEXT)
+                .select_text(),
+        );
+    }
+    if let Some(err) = error_owned.as_deref() {
+        detail = detail.child(
+            text(err.to_owned())
+                .text_size(px(12.5))
+                .text_color(ATTENTION)
+                .select_text(),
+        );
+    }
+    if show_transcript {
+        let tid = transcript_tid.clone();
+        let rid = transcript_run_id.clone();
+        let role = transcript_role.clone();
+        let mid = transcript_mid.clone();
+        detail = detail.child(
+            press_target()
+                .self_start()
+                .min_h(px(44.))
+                .py_1()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .active(|s| s.opacity(0.72))
+                .child(
+                    text("Transcript ›")
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ACCENT),
+                )
+                .on_press(move |_: &()| {
+                    trigger_haptic(Haptic::Selection);
+                    open_subagent_inspector(
+                        ui,
+                        tid.clone(),
+                        rid.clone(),
+                        role.clone(),
+                        mid.clone(),
+                    );
+                    state.open_sheet(MobileSheet::AgentRun {
+                        thread_id: tid.clone(),
+                        run_id: rid.clone(),
+                        role: role.clone(),
+                    });
+                }),
+        );
+    }
+
     view()
         .w_full()
         .min_w(px(0.))
@@ -632,168 +826,13 @@ pub(crate) fn render_mobile_single_subagent(
         .py_0p5()
         .border_l(px(2.))
         .border_color(accent)
-        .gap_1()
-        .child(header_row)
-        .child(when(
-            move || expanded.get(),
-            move || {
-                let mut detail = view().w_full().min_w(px(0.)).pt_0p5().gap_1p5();
-                if !task_owned.is_empty() {
-                    detail = detail.child(mobile_footnote(task_owned.clone()));
-                }
-                if let Some(ref aid) = pending_action_id_owned {
-                    let aid_render = aid.clone();
-                    detail = detail.child(dynamic(move || match inline_approval_state.get() {
-                        Some(pa) => {
-                            render_mobile_inline_approval(ui, aid_render.clone(), pa).into_element()
-                        }
-                        None => view().into_element(),
-                    }));
-                }
-                if show_steps {
-                    let toggle_steps = toggle_steps_key.clone();
-                    let steps_data = steps_owned.clone();
-                    let label_copy = steps_label.clone();
-                    detail = detail
-                        .child(
-                            press_target()
-                                .self_start()
-                                .min_h(px(44.))
-                                .py_1()
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .active(|s| s.opacity(0.72))
-                                .child(
-                                    text(label_copy)
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(MUTED),
-                                )
-                                .child(
-                                    text(move || if steps_expanded.get() { "▾" } else { "▸" })
-                                        .text_size(px(11.))
-                                        .text_color(MUTED),
-                                )
-                                .on_press(move |_: &()| {
-                                    trigger_haptic(Haptic::Selection);
-                                    expanded_tools.update(|set| {
-                                        if !set.remove(&toggle_steps) {
-                                            set.insert(toggle_steps.clone());
-                                        }
-                                    });
-                                }),
-                        )
-                        .child(when(
-                            move || steps_expanded.get(),
-                            move || {
-                                let mut col = view().w_full().min_w(px(0.)).pl_2().gap_1();
-                                for step in &steps_data {
-                                    let (glyph, color) =
-                                        match step.status.trim().to_ascii_lowercase().as_str() {
-                                            "completed" | "done" | "ok" => ("✓", SUCCESS),
-                                            "failed" | "error" => ("!", ATTENTION),
-                                            "running" | "in_progress" | "pending" | "" => {
-                                                ("●", ACCENT)
-                                            }
-                                            _ => ("○", MUTED),
-                                        };
-                                    let mut step_row = view()
-                                        .w_full()
-                                        .min_w(px(0.))
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .child(
-                                            text(glyph)
-                                                .text_size(px(11.5))
-                                                .text_color(color)
-                                                .flex_shrink_0(),
-                                        )
-                                        .child(
-                                            text(step.name.clone())
-                                                .text_size(px(12.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(TEXT)
-                                                .flex_shrink_0(),
-                                        );
-                                    if let Some(step_detail) = step
-                                        .detail
-                                        .as_deref()
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                    {
-                                        step_row = step_row.child(
-                                            text(truncate_inline(step_detail, 72))
-                                                .text_size(px(11.5))
-                                                .text_color(MUTED)
-                                                .truncate()
-                                                .min_w(px(0.))
-                                                .flex_1(),
-                                        );
-                                    }
-                                    col = col.child(step_row);
-                                }
-                                col
-                            },
-                        ));
-                }
-                if let Some(sum) = summary_owned.as_deref() {
-                    detail = detail.child(
-                        text(sum.to_owned())
-                            .text_size(px(13.))
-                            .text_color(TEXT)
-                            .select_text(),
-                    );
-                }
-                if let Some(err) = error_owned.as_deref() {
-                    detail = detail.child(
-                        text(err.to_owned())
-                            .text_size(px(12.5))
-                            .text_color(ATTENTION)
-                            .select_text(),
-                    );
-                }
-                if show_transcript {
-                    let tid = transcript_tid.clone();
-                    let rid = transcript_run_id.clone();
-                    let role = transcript_role.clone();
-                    let mid = transcript_mid.clone();
-                    detail = detail.child(
-                        press_target()
-                            .self_start()
-                            .min_h(px(44.))
-                            .py_1()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .active(|s| s.opacity(0.72))
-                            .child(
-                                text("Transcript ›")
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(ACCENT),
-                            )
-                            .on_press(move |_: &()| {
-                                trigger_haptic(Haptic::Selection);
-                                open_subagent_inspector(
-                                    ui,
-                                    tid.clone(),
-                                    rid.clone(),
-                                    role.clone(),
-                                    mid.clone(),
-                                );
-                                state.open_sheet(MobileSheet::AgentRun {
-                                    thread_id: tid.clone(),
-                                    run_id: rid.clone(),
-                                    role: role.clone(),
-                                });
-                            }),
-                    );
-                }
-                detail
-            },
-        ))
+        .child(
+            nsh_base::collapsible()
+                .open(expanded)
+                .reveal(move || !motion::reduced())
+                .child(header_row)
+                .content(detail),
+        )
         .into_element()
 }
 
@@ -880,17 +919,66 @@ pub(crate) fn render_mobile_swarm_anchor(
     if let Some(elapsed) = elapsed_el {
         top = top.child(elapsed);
     }
-    top = top.child(
-        text(move || if expanded.get() { "▾" } else { "▸" })
-            .text_size(px(11.5))
-            .text_color(MUTED)
-            .flex_shrink_0(),
-    );
+    top = top.child(disclosure_chevron(expanded));
 
     let tid_push = thread_id.to_owned();
     let sid_push = swarm_id.to_owned();
     let title_push = clean_title;
     let preview_owned = latest_board_preview.cloned();
+
+    let mut body = view().w_full().min_w(px(0.)).pt_1().gap_1();
+    body = body.child(
+        text(counts_line.clone())
+            .text_size(px(12.))
+            .text_color(if attention_count > 0 {
+                ATTENTION
+            } else {
+                MUTED
+            })
+            .tabular_nums(),
+    );
+    if let Some(ref prev) = preview_owned {
+        body = body.child(
+            mobile_footnote(format!(
+                "#{} @{}: {}",
+                prev.seq,
+                prev.sender.trim_start_matches('@'),
+                truncate_inline(&prev.text, 72)
+            ))
+            .truncate(),
+        );
+    }
+    let tid = tid_push.clone();
+    let sid = sid_push.clone();
+    let title = title_push.clone();
+    body = body.child(
+        press_target()
+            .self_start()
+            .min_h(px(44.))
+            .py_1()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .active(|s| s.opacity(0.72))
+            .child(
+                text("Inspect ›")
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ACCENT),
+            )
+            .on_press(move |_: &()| {
+                trigger_haptic(Haptic::Selection);
+                open_swarm_inspector(
+                    ui,
+                    tid.clone(),
+                    sid.clone(),
+                    title.clone(),
+                    InspectorTab::Roster,
+                    None,
+                );
+                state.push_swarm(tid.clone(), sid.clone(), title.clone());
+            }),
+    );
 
     view()
         .w_full()
@@ -899,91 +987,37 @@ pub(crate) fn render_mobile_swarm_anchor(
         .py_1()
         .border_l(px(2.))
         .border_color(rail_color)
-        .gap_1()
         .child(
-            press_target()
-                .w_full()
-                .min_w(px(0.))
-                .min_h(px(44.))
-                .justify_center()
-                .gap_0p5()
-                .active(|s| s.opacity(0.72))
-                .on_press(move |_: &()| {
-                    trigger_haptic(Haptic::Selection);
-                    let cur = expanded.get_untracked();
-                    toggle_pinned_expansion_in_set(expanded_tools, &anchor_key_toggle, cur);
-                })
-                .child(top)
-                .child(when(
-                    {
-                        let meta_check = collapsed_meta.clone();
-                        move || !expanded.get() && !meta_check.is_empty()
-                    },
-                    {
-                        let meta = collapsed_meta.clone();
-                        move || mobile_footnote(meta.clone()).truncate()
-                    },
-                )),
-        )
-        .child(when(
-            move || expanded.get(),
-            move || {
-                let mut body = view().w_full().min_w(px(0.)).gap_1();
-                body = body.child(
-                    text(counts_line.clone())
-                        .text_size(px(12.))
-                        .text_color(if attention_count > 0 {
-                            ATTENTION
-                        } else {
-                            MUTED
-                        })
-                        .tabular_nums(),
-                );
-                if let Some(ref prev) = preview_owned {
-                    body = body.child(
-                        mobile_footnote(format!(
-                            "#{} @{}: {}",
-                            prev.seq,
-                            prev.sender.trim_start_matches('@'),
-                            truncate_inline(&prev.text, 72)
-                        ))
-                        .truncate(),
-                    );
-                }
-                let tid = tid_push.clone();
-                let sid = sid_push.clone();
-                let title = title_push.clone();
-                body = body.child(
+            nsh_base::collapsible()
+                .open(expanded)
+                .reveal(move || !motion::reduced())
+                .child(
                     press_target()
-                        .self_start()
+                        .w_full()
+                        .min_w(px(0.))
                         .min_h(px(44.))
-                        .py_1()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
+                        .justify_center()
+                        .gap_0p5()
                         .active(|s| s.opacity(0.72))
-                        .child(
-                            text("Inspect ›")
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(ACCENT),
-                        )
                         .on_press(move |_: &()| {
                             trigger_haptic(Haptic::Selection);
-                            open_swarm_inspector(
-                                ui,
-                                tid.clone(),
-                                sid.clone(),
-                                title.clone(),
-                                InspectorTab::Roster,
-                                None,
-                            );
-                            state.push_swarm(tid.clone(), sid.clone(), title.clone());
-                        }),
-                );
-                body
-            },
-        ))
+                            let cur = expanded.get_untracked();
+                            toggle_pinned_expansion_in_set(expanded_tools, &anchor_key_toggle, cur);
+                        })
+                        .child(top)
+                        .child(when(
+                            {
+                                let meta_check = collapsed_meta.clone();
+                                move || !expanded.get() && !meta_check.is_empty()
+                            },
+                            {
+                                let meta = collapsed_meta.clone();
+                                move || mobile_footnote(meta.clone()).truncate()
+                            },
+                        )),
+                )
+                .content(body),
+        )
         .into_element()
 }
 
@@ -1328,12 +1362,6 @@ fn render_mobile_swarm_roster(ui: Ui, thread_id: &str) -> impl IntoElement {
                         .text_color(MUTED),
                 );
                 for step in &data.plan_steps {
-                    let (glyph, color) = match step.status.as_str() {
-                        "done" | "completed" => ("✓", SUCCESS),
-                        "running" | "in_progress" => ("●", ACCENT),
-                        "failed" => ("!", ATTENTION),
-                        _ => ("○", MUTED),
-                    };
                     col = col.child(
                         view()
                             .w_full()
@@ -1341,12 +1369,7 @@ fn render_mobile_swarm_roster(ui: Ui, thread_id: &str) -> impl IntoElement {
                             .items_center()
                             .gap_2()
                             .py_0p5()
-                            .child(
-                                text(glyph)
-                                    .text_size(px(12.5))
-                                    .text_color(color)
-                                    .flex_shrink_0(),
-                            )
+                            .child(step_status_icon(&step.status))
                             .child(
                                 text(step.label.clone())
                                     .text_size(px(13.))
@@ -1865,19 +1888,7 @@ fn render_mobile_transcript_view(
 fn render_mobile_transcript_item(item: &ChildTranscriptItem) -> View {
     let kind = item.kind.trim().to_ascii_lowercase();
     if kind == "tool_call" || kind == "step" || item.name.is_some() {
-        let (glyph, color) = match item
-            .status
-            .as_deref()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "completed" | "done" | "ok" => ("✓", SUCCESS),
-            "failed" | "error" => ("!", ATTENTION),
-            "running" | "in_progress" | "pending" | "" => ("●", ACCENT),
-            _ => ("○", MUTED),
-        };
+        let status_str = item.status.as_deref().unwrap_or("");
         let name = item
             .name
             .as_deref()
@@ -1897,12 +1908,7 @@ fn render_mobile_transcript_item(item: &ChildTranscriptItem) -> View {
             .flex_row()
             .items_center()
             .gap_1p5()
-            .child(
-                text(glyph)
-                    .text_size(px(12.))
-                    .text_color(color)
-                    .flex_shrink_0(),
-            )
+            .child(step_status_icon(status_str))
             .child(
                 text(name)
                     .font_family(MONO_FONT)

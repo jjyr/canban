@@ -339,6 +339,7 @@ pub fn is_rpc_allowed(method: &str) -> bool {
         "config.get",
         "profile.presets",
         "diagnostics.status",
+        "diagnostics.logs",
         "utilities.state",
         "usage.state",
         "usage.status",
@@ -352,6 +353,7 @@ pub fn is_rpc_allowed(method: &str) -> bool {
     ];
     const ALLOWED_PREFIXES: &[&str] = &[
         "bot.",
+        "channel.",
         "chat.",
         "action.",
         "acp.",

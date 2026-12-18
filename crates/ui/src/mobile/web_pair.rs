@@ -277,6 +277,7 @@ pub fn CanbanWeb() -> impl IntoElement {
 
     // Return to Pairing screen if any RPC reports 401 Unauthorized or WS closes with 4401.
     backend_web::set_on_unauthorized(move || {
+        backend_web::set_app_badge(0);
         let _ = phase.try_set(AuthPhase::Unauthenticated);
         let _ = startup_reconnecting.try_set(false);
         let _ = busy.try_set(false);
@@ -298,11 +299,25 @@ pub fn CanbanWeb() -> impl IntoElement {
         let _ = ui.chats.acp_runtimes_by_host.try_set(BTreeMap::new());
     });
 
+    // Sync PWA app badge with unread Chats badge count while authenticated.
+    let last_app_badge = stored(usize::MAX);
+    effect(move || {
+        let count = if phase.get() == AuthPhase::Authenticated {
+            super::chats::badge_count(ui)
+        } else {
+            0
+        };
+        if last_app_badge.replace(count) != count {
+            backend_web::set_app_badge(count);
+        }
+    });
+
     // Live ServiceWorker push notification deep-link navigation (`canban:navigate`).
     backend_web::set_on_navigate(move |url| {
         if let Some(target) = DeepLinkTarget::parse_url(&url) {
             if phase.get_untracked() == AuthPhase::Authenticated {
                 state.navigate_deep_link(ui, target);
+                backend_web::clear_deep_link_query_params();
                 crate::presenter::refresh(ui);
             } else {
                 let _ = pending_deep_link.try_set(Some(target));
@@ -326,6 +341,7 @@ pub fn CanbanWeb() -> impl IntoElement {
         }
         pending_deep_link.set(None);
         state.navigate_deep_link(ui, target);
+        backend_web::clear_deep_link_query_params();
     });
 
     if let Some(mut events_rx) = ui.subscribe_backend() {

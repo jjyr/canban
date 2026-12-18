@@ -7,7 +7,7 @@ use super::{
         MOBILE_BODY, MOBILE_CAPTION, MOBILE_FOOTNOTE, MOBILE_SUBHEAD, MobileAmbientKind,
         active_mobile_ambient_status, confirm_destructive, disclosure_chevron, empty_state,
         hairline_list, hairline_list_inset, host_connection_status, ios_header_reconnect_item,
-        is_ios, is_mobile_os, mobile_button, mobile_footnote, mobile_inline_button,
+        is_ios, is_mobile_os, mobile_button, mobile_field, mobile_footnote, mobile_inline_button,
         mobile_pushed_header, mobile_subhead, mobile_switch, mobile_title, section_header,
         surface_block, tab_scroll_bottom_pad, trigger_haptic,
     },
@@ -18,7 +18,8 @@ use canban_types::{HostConnectionState, HostSummary, SyncAction, SyncItemState, 
 use canban_ui_kit::{pull_refresh_scroll, tokens::*, *};
 use nsh_base::nav_page;
 use nsh_core::{Haptic, element::rgb, prelude::*};
-use serde_json::json;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 const ROW_ICON_SIZE: f32 = 17.0;
 /// `px_4()` (16px) + `ROW_ICON_SIZE` (17px) + `gap_3()` (12px) = 45px text start.
@@ -298,6 +299,261 @@ fn current_theme_name(ui: Ui) -> String {
         .find(|t| t.id == id)
         .map(|t| t.name.to_owned())
         .unwrap_or(id)
+}
+
+fn usage_window_remaining_percent(window: &Value) -> Option<f64> {
+    if window["disabled"] == true {
+        return None;
+    }
+    if let Some(remaining) = window["remaining"].as_f64().filter(|v| v.is_finite()) {
+        return Some(remaining.clamp(0.0, 100.0));
+    }
+    window["used"]
+        .as_f64()
+        .filter(|v| v.is_finite())
+        .map(|used| (100.0 - used).clamp(0.0, 100.0))
+}
+
+fn usage_window_countdown(window: &Value, now_secs: u64) -> Option<String> {
+    let reset = window["resets_at"]
+        .as_str()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())?;
+    let seconds = reset.timestamp().saturating_sub(now_secs as i64).max(0) as u64;
+    Some(if seconds == 0 {
+        "due".to_owned()
+    } else if seconds >= 86400 {
+        format!("{}d", seconds.div_ceil(86400))
+    } else if seconds >= 3600 {
+        format!("{}h", seconds.div_ceil(3600))
+    } else {
+        format!("{}m", seconds.div_ceil(60))
+    })
+}
+
+fn usage_summary_window<'a>(rows: &'a [Value], provider: &str) -> Option<&'a Value> {
+    let windows = rows
+        .iter()
+        .flat_map(|row| row["windows"].as_array().into_iter().flatten())
+        .filter(|w| usage_window_remaining_percent(w).is_some());
+    if let Some(explicit) = windows.clone().find(|w| {
+        w["summary"] == true
+            || (provider == "agy"
+                && (w["id"].as_str() == Some("gemini-weekly")
+                    || w["name"].as_str() == Some("Gemini · Weekly")))
+    }) {
+        return Some(explicit);
+    }
+    windows.min_by(|a, b| {
+        usage_window_remaining_percent(a)
+            .unwrap_or(0.0)
+            .total_cmp(&usage_window_remaining_percent(b).unwrap_or(0.0))
+    })
+}
+
+fn usage_quota_section(ui: Ui) -> impl IntoElement {
+    let usage_model = computed(move || {
+        let now_secs = ui.utility_clock.get();
+        let loading = ui.usage_loading.get();
+        let all_readings = ui.usage.with(crate::utilities::readings);
+        let providers = [
+            ("agy", "Antigravity", Icon::Agy),
+            ("codex", "Codex", Icon::Codex),
+            ("claude", "Claude", Icon::Claude),
+        ];
+        let mut items = Vec::new();
+        for (pid, name, ic) in providers {
+            let rows: Vec<Value> = all_readings
+                .iter()
+                .filter(|r| r["provider"] == pid)
+                .cloned()
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            let stale = rows
+                .iter()
+                .any(|r| r["stale"] == true || r["error"].is_string());
+            let account = rows.iter().find_map(|r| {
+                r["account"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+            let (pct, countdown) = usage_summary_window(&rows, pid)
+                .map(|w| {
+                    (
+                        usage_window_remaining_percent(w),
+                        usage_window_countdown(w, now_secs),
+                    )
+                })
+                .unwrap_or((None, None));
+            let err = rows.iter().find_map(|r| {
+                r["error"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+            items.push((pid, name, ic, account, pct, countdown, stale, err));
+        }
+        (loading, items)
+    });
+
+    dynamic(move || {
+        let (loading, items) = usage_model.get();
+        let refresh_btn = section_action_button(
+            if loading { "Refreshing…" } else { "Refresh" },
+            move |_| {
+                crate::utilities::usage(ui, crate::utilities::host(ui), true);
+            },
+        );
+        if items.is_empty() {
+            let placeholder = press_target()
+                .w_full()
+                .min_h(px(50.))
+                .px_4()
+                .py_2p5()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .active(|s| s.opacity(0.72))
+                .child(
+                    text(if loading {
+                        "Loading quota…"
+                    } else {
+                        "No quota readings"
+                    })
+                    .text_size(px(MOBILE_BODY))
+                    .text_color(MUTED),
+                )
+                .on_press(move |_: &()| {
+                    trigger_haptic(Haptic::Selection);
+                    crate::utilities::usage(ui, crate::utilities::host(ui), true);
+                })
+                .into_element();
+            return view()
+                .w_full()
+                .child(
+                    view()
+                        .px_4()
+                        .child(section_header("USAGE & QUOTA", Some(refresh_btn))),
+                )
+                .child(hairline_list(vec![placeholder]));
+        }
+
+        let rows: Vec<AnyElement> = items
+            .into_iter()
+            .map(|(_pid, name, ic, account, pct, countdown, stale, err)| {
+                let pct_f = pct.unwrap_or(0.0);
+                let bar_color = if pct.is_none() {
+                    MUTED
+                } else if pct_f < 20.0 {
+                    DANGER
+                } else if pct_f < 50.0 {
+                    ATTENTION
+                } else {
+                    SUCCESS
+                };
+                let mut right_label = match pct {
+                    Some(v) => format!("{v:.0}% left"),
+                    None => "Unavailable".to_owned(),
+                };
+                if let Some(cd) = countdown {
+                    right_label.push_str(&format!(" · {cd}"));
+                }
+                if stale {
+                    right_label.push_str(" · stale");
+                }
+                let title = match account {
+                    Some(acc) => format!("{name} · {acc}"),
+                    None => name.to_owned(),
+                };
+                press_target()
+                    .w_full()
+                    .min_h(px(56.))
+                    .px_4()
+                    .py_2p5()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .cursor_pointer()
+                    .active(|s| s.opacity(0.72))
+                    .child(
+                        icon_tinted(ic, TEXT)
+                            .w(px(ROW_ICON_SIZE))
+                            .h(px(ROW_ICON_SIZE))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap_1p5()
+                            .child(
+                                view()
+                                    .w_full()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        text(title)
+                                            .text_size(px(15.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(TEXT)
+                                            .truncate()
+                                            .flex_1()
+                                            .min_w(px(0.)),
+                                    )
+                                    .child(
+                                        text(right_label)
+                                            .text_size(px(MOBILE_FOOTNOTE))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if pct.is_some_and(|v| v < 20.0) {
+                                                DANGER
+                                            } else {
+                                                MUTED
+                                            })
+                                            .tabular_nums()
+                                            .flex_shrink_0(),
+                                    ),
+                            )
+                            .children(pct.map(|v| {
+                                view()
+                                    .w_full()
+                                    .h(px(4.))
+                                    .rounded_full()
+                                    .bg(INSET)
+                                    .overflow_hidden()
+                                    .child(
+                                        view()
+                                            .h_full()
+                                            .w(Percentage((v as f32 / 100.0).clamp(0.0, 1.0)))
+                                            .rounded_full()
+                                            .bg(bar_color),
+                                    )
+                            }))
+                            .children(err.map(|e| mobile_footnote(e).truncate().min_w(px(0.)))),
+                    )
+                    .on_press(move |_: &()| {
+                        trigger_haptic(Haptic::Selection);
+                        crate::utilities::usage(ui, crate::utilities::host(ui), true);
+                    })
+                    .into_element()
+            })
+            .collect();
+
+        view()
+            .w_full()
+            .child(
+                view()
+                    .px_4()
+                    .child(section_header("USAGE & QUOTA", Some(refresh_btn))),
+            )
+            .child(hairline_list_inset(rows, ICON_ROW_DIVIDER_INSET))
+    })
 }
 
 pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
@@ -1036,52 +1292,99 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             section
         });
 
-        let sign_out_row = press_target()
-            .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
-            .w_full()
-            .min_h(px(50.))
-            .px_4()
-            .py_2p5()
-            .flex_row()
-            .items_center()
-            .gap_3()
-            .cursor_pointer()
-            .active(|s| s.opacity(0.72).scale(0.99))
-            .child(
-                icon_tinted(Icon::Close, DANGER)
-                    .w(px(ROW_ICON_SIZE))
-                    .h(px(ROW_ICON_SIZE))
-                    .flex_shrink_0(),
-            )
-            .child(
-                text("Sign Out")
-                    .text_size(px(MOBILE_BODY))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(DANGER)
-                    .flex_1()
-                    .min_w(px(0.))
-                    .truncate(),
-            )
-            .on_press(move |_: &()| {
-                trigger_haptic(Haptic::Selection);
-                confirm_destructive(
-                    ui,
-                    "Sign out?",
-                    "You will need a new pairing code to reconnect.",
-                    "Sign Out",
-                    move || {
-                        ui.spawn(async move {
-                            let _ = crate::backend_web::auth_logout().await;
-                        });
-                    },
-                );
-            })
-            .into_element();
+        let account_section = dynamic(move || {
+            let sign_out_row = press_target()
+                .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                .w_full()
+                .min_h(px(50.))
+                .px_4()
+                .py_2p5()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .cursor_pointer()
+                .active(|s| s.opacity(0.72).scale(0.99))
+                .child(
+                    icon_tinted(Icon::Close, DANGER)
+                        .w(px(ROW_ICON_SIZE))
+                        .h(px(ROW_ICON_SIZE))
+                        .flex_shrink_0(),
+                )
+                .child(
+                    text("Sign Out")
+                        .text_size(px(MOBILE_BODY))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(DANGER)
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate(),
+                )
+                .on_press(move |_: &()| {
+                    trigger_haptic(Haptic::Selection);
+                    confirm_destructive(
+                        ui,
+                        "Sign out?",
+                        "You will need a new pairing code to reconnect.",
+                        "Sign Out",
+                        move || {
+                            ui.spawn(async move {
+                                let _ = crate::backend_web::auth_logout().await;
+                            });
+                        },
+                    );
+                })
+                .into_element();
 
-        let account_section = view()
-            .w_full()
-            .child(view().px_4().child(section_header("ACCOUNT", None)))
-            .child(hairline_list(vec![sign_out_row]));
+            let mut account_rows = vec![sign_out_row];
+            if crate::backend_web::sw_update_ready() {
+                let update_row = press_target()
+                    .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                    .w_full()
+                    .min_h(px(50.))
+                    .px_4()
+                    .py_2p5()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .cursor_pointer()
+                    .active(|s| s.opacity(0.72).scale(0.99))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(
+                                icon_tinted(Icon::Refresh, ACCENT)
+                                    .w(px(ROW_ICON_SIZE))
+                                    .h(px(ROW_ICON_SIZE))
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                text("Update Available")
+                                    .text_size(px(MOBILE_BODY))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ACCENT)
+                                    .truncate()
+                                    .min_w(px(0.)),
+                            ),
+                    )
+                    .child(status("Reload", Tone::Info).flex_shrink_0())
+                    .on_press(move |_: &()| {
+                        trigger_haptic(Haptic::Selection);
+                        crate::backend_web::apply_sw_update();
+                    })
+                    .into_element();
+                account_rows.insert(0, update_row);
+            }
+
+            view()
+                .w_full()
+                .child(view().px_4().child(section_header("ACCOUNT", None)))
+                .child(hairline_list_inset(account_rows, ICON_ROW_DIVIDER_INSET))
+        });
 
         view()
             .w_full()
@@ -1166,6 +1469,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         .w_full()
         .gap_6()
         .child(hosts_section)
+        .child(usage_quota_section(ui))
         .child(acp_runtimes_section())
         .child(prefs_section)
         .child(sync_section)
@@ -1176,6 +1480,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         .w_full()
         .gap_6()
         .child(hosts_section)
+        .child(usage_quota_section(ui))
         .child(acp_runtimes_section())
         .child(prefs_section)
         .child(sync_section);
@@ -1896,7 +2201,24 @@ pub(crate) fn sync_conflicts_sheet_body(ui: Ui) -> impl IntoElement {
             return empty_state(Icon::Check, Tone::Success, "Sync queue empty", "", None)
                 .into_element();
         }
+        let retryable: Vec<(String, String)> = items
+            .iter()
+            .filter(|i| matches!(i.state, SyncItemState::Failed | SyncItemState::Queued))
+            .map(|i| (i.host_id.clone(), i.mutation_id.clone()))
+            .collect();
         let mut col = view().w_full().gap_3();
+        if !retryable.is_empty() {
+            let count = retryable.len();
+            col = col.child(mobile_button(
+                format!("Retry All ({count})"),
+                Variant::Primary,
+                move |_| {
+                    for (hid, mid) in &retryable {
+                        dispatch_sync(ui, hid.clone(), mid.clone(), SyncAction::Retry);
+                    }
+                },
+            ));
+        }
         for item in items {
             let (state_lbl, tone) = match item.state {
                 SyncItemState::Queued => ("Queued", Tone::Neutral),
@@ -1904,6 +2226,16 @@ pub(crate) fn sync_conflicts_sheet_body(ui: Ui) -> impl IntoElement {
                 SyncItemState::Failed => ("Failed", Tone::Danger),
                 SyncItemState::Conflict => ("Conflict", Tone::Attention),
             };
+            let has_field_conflicts =
+                item.state == SyncItemState::Conflict && !item.conflict_fields.is_empty();
+            let merge_open = signal(false);
+            let mut initial_fields = BTreeMap::new();
+            for f in &item.conflict_fields {
+                let val = item.mine.get(f).cloned().unwrap_or_default();
+                initial_fields.insert(f.clone(), val);
+            }
+            let edited_fields: Signal<BTreeMap<String, String>> = signal(initial_fields);
+
             let mut card = surface_block()
                 .p_4()
                 .gap_3()
@@ -1925,19 +2257,25 @@ pub(crate) fn sync_conflicts_sheet_body(ui: Ui) -> impl IntoElement {
                 .child(mobile_subhead(format!("{} — {}", item.kind, item.message)));
 
             for field_name in &item.conflict_fields {
-                let mine = item.mine.get(field_name).map(String::as_str).unwrap_or("");
-                let server = item
-                    .server
-                    .get(field_name)
-                    .map(String::as_str)
-                    .unwrap_or("");
+                let mine = item.mine.get(field_name).cloned().unwrap_or_default();
+                let server = item.server.get(field_name).cloned().unwrap_or_default();
+                let field_sig = signal(mine.clone());
+                let fname_sync = field_name.clone();
+                effect(move || {
+                    let v = field_sig.get();
+                    edited_fields.update(|map| {
+                        map.insert(fname_sync.clone(), v);
+                    });
+                });
+                let mine_fill = mine.clone();
+                let server_fill = server.clone();
                 card = card.child(
                     view()
                         .w_full()
                         .p_3()
                         .rounded(px(8.))
                         .bg(INSET)
-                        .gap_1()
+                        .gap_1p5()
                         .child(
                             text(field_name.clone())
                                 .text_size(px(MOBILE_FOOTNOTE))
@@ -1945,7 +2283,34 @@ pub(crate) fn sync_conflicts_sheet_body(ui: Ui) -> impl IntoElement {
                                 .text_color(TEXT),
                         )
                         .child(mobile_footnote(format!("Mine: {mine}")))
-                        .child(mobile_footnote(format!("Server: {server}"))),
+                        .child(mobile_footnote(format!("Server: {server}")))
+                        .child(when(
+                            move || merge_open.get(),
+                            move || {
+                                let mf = mine_fill.clone();
+                                let sf = server_fill.clone();
+                                view()
+                                    .w_full()
+                                    .pt_1()
+                                    .gap_1p5()
+                                    .child(mobile_field(field_sig, "Merged value"))
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .gap_1p5()
+                                            .child(mobile_inline_button(
+                                                "Use Mine",
+                                                Variant::Quiet,
+                                                move |_| field_sig.set(mf.clone()),
+                                            ))
+                                            .child(mobile_inline_button(
+                                                "Use Server",
+                                                Variant::Quiet,
+                                                move |_| field_sig.set(sf.clone()),
+                                            )),
+                                    )
+                            },
+                        )),
                 );
             }
 
@@ -1953,23 +2318,76 @@ pub(crate) fn sync_conflicts_sheet_body(ui: Ui) -> impl IntoElement {
             let mid_a = item.mutation_id.clone();
             let hid_b = item.host_id.clone();
             let mid_b = item.mutation_id.clone();
+            let hid_c = item.host_id.clone();
+            let mid_c = item.mutation_id.clone();
 
             let actions = match item.state {
                 SyncItemState::Conflict => view()
                     .w_full()
-                    .flex_row()
                     .gap_2()
-                    .child(
-                        mobile_inline_button("Discard Mine", Variant::Secondary, move |_| {
-                            dispatch_sync(ui, hid_b.clone(), mid_b.clone(), SyncAction::Discard);
+                    .children(has_field_conflicts.then(|| {
+                        dynamic(move || {
+                            if merge_open.get() {
+                                let hid_save = hid_c.clone();
+                                let mid_save = mid_c.clone();
+                                mobile_button("Save Merged", Variant::Primary, move |_| {
+                                    let fields = edited_fields.get_untracked();
+                                    dispatch_sync(
+                                        ui,
+                                        hid_save.clone(),
+                                        mid_save.clone(),
+                                        SyncAction::UseEdited { fields },
+                                    );
+                                })
+                                .into_element()
+                            } else {
+                                mobile_inline_button(
+                                    "Edit & Merge",
+                                    Variant::Secondary,
+                                    move |_| {
+                                        merge_open.set(true);
+                                    },
+                                )
+                                .w_full()
+                                .into_element()
+                            }
                         })
-                        .flex_1(),
-                    )
+                    }))
                     .child(
-                        mobile_inline_button("Overwrite Remote", Variant::Primary, move |_| {
-                            dispatch_sync(ui, hid_a.clone(), mid_a.clone(), SyncAction::UseMine);
-                        })
-                        .flex_1(),
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .gap_2()
+                            .child(
+                                mobile_inline_button(
+                                    "Discard Mine",
+                                    Variant::Secondary,
+                                    move |_| {
+                                        dispatch_sync(
+                                            ui,
+                                            hid_b.clone(),
+                                            mid_b.clone(),
+                                            SyncAction::Discard,
+                                        );
+                                    },
+                                )
+                                .flex_1(),
+                            )
+                            .child(
+                                mobile_inline_button(
+                                    "Overwrite Remote",
+                                    Variant::Primary,
+                                    move |_| {
+                                        dispatch_sync(
+                                            ui,
+                                            hid_a.clone(),
+                                            mid_a.clone(),
+                                            SyncAction::UseMine,
+                                        );
+                                    },
+                                )
+                                .flex_1(),
+                            ),
                     ),
                 SyncItemState::Failed => view()
                     .w_full()
