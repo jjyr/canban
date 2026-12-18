@@ -207,6 +207,13 @@ pub fn close(ui: Ui) {
         ui.files.sidebar_open.set(false);
         ui.files.sidebar_focused.set(false);
         ui.files.drilled_card.set(None);
+        let _ = ui.files.workbench_notes_drawer_open.try_set(false);
+        let _ = ui.files.workbench_send_picker_open.try_set(false);
+        let _ = ui.files.workbench_file_composer.try_set(None);
+        let _ = ui
+            .files
+            .workbench_file_composer_draft
+            .try_set(String::new());
         if let Some(preview_cid) = ui.files.workbench_card_preview.get_untracked() {
             ui.files.workbench_card_preview.set(None);
             if focused.card.get_untracked() == preview_cid && focused.page.get_untracked() != "card"
@@ -592,6 +599,13 @@ pub fn workbench_panel(ui: Ui) -> impl IntoElement {
     let active_checkout = computed(move || resolve_workbench_checkout(ui));
     let git_status = signal(None::<(String, WorkbenchGitStatus)>);
     let git_fetch_ticket = signal(0_u64);
+
+    // Keep the unified Right Workbench annotation pool synchronized to the active checkout
+    // across both `Diff` and `Files` tabs so switching worktrees/projects isolates notes cleanly.
+    effect(move || {
+        let checkout = active_checkout.get();
+        super::workbench_annotations::sync_workbench_draft_scope(ui, checkout.as_ref());
+    });
 
     let timeline_loaded_for = stored(String::new());
     effect(move || {
@@ -1031,6 +1045,12 @@ pub fn workbench_panel(ui: Ui) -> impl IntoElement {
                     move || super::workbench_shell::workbench_shell(ui),
                 )),
         )
+        // Unified Bottom Annotation Bar + Notes/Conversation Drawers shared across Diff & Files
+        .child(super::workbench_annotations::workbench_annotation_bar(
+            ui,
+            active_checkout,
+            tab,
+        ))
 }
 
 fn workbench_tab_button(
@@ -2602,7 +2622,7 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
     let active_checkout = computed(move || resolve_workbench_checkout(ui));
     let diff_project = signal(String::new());
     let diff_card = signal(String::new());
-    let diff_review_state = crate::review::State::new();
+    let diff_review_state = ui.files.workbench_review_state;
     diff_review_state.compact.set(true);
     diff_review_state.sidebar_open.set(false);
     let diff_ui = Ui {
@@ -2653,7 +2673,6 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
                 let _ = diff_card.try_set(next_card);
                 if proj_changed || repo_changed {
                     diff_ui.review_state.read_context.with(String::clear);
-                    let _ = diff_ui.review_state.active_draft_scope.try_set(None);
                 }
                 let _ = diff_ui.review_state.checkout_cwd.try_set(next_cwd);
                 let _ = diff_ui.review_state.review_card_id.try_set(String::new());
@@ -2666,6 +2685,7 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
                 let _ = diff_ui.review_state.active_line.try_set(None);
                 let _ = diff_ui.review_state.error.try_set(String::new());
             });
+            super::workbench_annotations::sync_workbench_draft_scope(ui, checkout.as_ref());
             if (cwd_changed || repo_changed) && !proj_changed && diff_ui.has_rpc_dispatcher() {
                 crate::review::invalidate_reads(diff_ui);
                 crate::review::load_refs_and_compare(diff_ui, true);

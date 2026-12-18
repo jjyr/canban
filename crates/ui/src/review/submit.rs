@@ -7,38 +7,52 @@ use nsh_core::element::desktop::{MenuItem, popup_menu};
 use nsh_core::prelude::*;
 use serde_json::{Value, json};
 
-fn summary_editor(value: Signal<String>) -> View {
+fn summary_editor(value: Signal<String>, compact: bool) -> View {
     let focused = signal(false);
-    view()
-        .h(px(76.))
-        .min_w(px(0.))
-        .rounded(px(RADIUS))
-        .border_1()
-        .border_color(move || if focused.get() { ACCENT } else { BORDER })
-        .bg(BACKGROUND)
-        .overflow_hidden()
-        .child(
-            nsh_base::editor()
-                .value(move || Some(value.get().into()))
-                .on_change(move |v: &SharedString| value.set(v.to_string()))
-                .on_focus(move |_: &()| focused.set(true))
-                .on_blur(move |_: &()| focused.set(false))
-                .accessibility_label("Overall review summary")
-                .placeholder("Review summary (optional)")
-                .line_numbers(false)
-                .folding(false)
-                .soft_wrap(true)
-                .active_line(false)
-                .indent_guides(false)
-                .auto_close(false)
-                .auto_indent(false)
-                .font_size(px(12.5))
-                .line_height(px(18.))
-                .text_color(TEXT)
-                .px_2()
-                .py_1()
-                .size_full(),
-        )
+    let container = if compact {
+        view()
+            .h(px(64.))
+            .min_w(px(0.))
+            .border_b_1()
+            .border_color(move || if focused.get() { ACCENT } else { BORDER })
+            .bg(BACKGROUND)
+            .overflow_hidden()
+    } else {
+        view()
+            .h(px(76.))
+            .min_w(px(0.))
+            .rounded(px(RADIUS))
+            .border_1()
+            .border_color(move || if focused.get() { ACCENT } else { BORDER })
+            .bg(BACKGROUND)
+            .overflow_hidden()
+    };
+    container.child(
+        nsh_base::editor()
+            .value(move || Some(value.get().into()))
+            .on_change(move |v: &SharedString| value.set(v.to_string()))
+            .on_focus(move |_: &()| {
+                let _ = focused.try_set(true);
+            })
+            .on_blur(move |_: &()| {
+                let _ = focused.try_set(false);
+            })
+            .accessibility_label("Overall review summary")
+            .placeholder("Review summary (optional)")
+            .line_numbers(false)
+            .folding(false)
+            .soft_wrap(true)
+            .active_line(false)
+            .indent_guides(false)
+            .auto_close(false)
+            .auto_indent(false)
+            .font_size(px(12.5))
+            .line_height(px(18.))
+            .text_color(TEXT)
+            .px_2()
+            .py_1()
+            .size_full(),
+    )
 }
 
 fn default_profile_id(ui: Ui) -> String {
@@ -82,7 +96,8 @@ pub fn open_submit_panel(ui: Ui) {
     if st.submit_profile.get_untracked().is_empty() {
         st.submit_profile.set(default_profile_id(ui));
     }
-    let has_card = ui.current_card().is_some() && st.mode.get_untracked() != "git";
+    let has_card = ui.current_card().is_some()
+        && (st.compact.get_untracked() || st.mode.get_untracked() != "git");
     let is_pr = st.mode.get_untracked() == "github_pr" || st.pr_target.get_untracked().is_some();
     let has_agent_drafts = st
         .pending_comments
@@ -120,75 +135,9 @@ pub fn render_bottom_bar(ui: Ui) -> impl IntoElement {
     let st = ui.review_state;
     dynamic(move || {
         if st.compact.get() {
-            let count = st.pending_comments.with(Vec::len);
-            let open = st.submit_open.get();
-            if count == 0 && !open {
-                return view().into_element();
-            }
-            return view()
-                .w_full()
-                .min_w(px(0.))
-                .flex_shrink_0()
-                .border_t_1()
-                .border_color(BORDER)
-                .bg(SURFACE)
-                .child(when(
-                    move || st.submit_open.get(),
-                    move || render_submit_drawer(ui),
-                ))
-                .child(
-                    view()
-                        .w_full()
-                        .min_w(px(0.))
-                        .h(px(32.))
-                        .px_2()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_1p5()
-                        .child(
-                            label(format!(
-                                "{count} comment{}",
-                                if count == 1 { "" } else { "s" }
-                            ))
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(TEXT)
-                            .truncate()
-                            .min_w(px(0.)),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .flex_shrink_0()
-                                .child(compact_action(
-                                    move || {
-                                        if st.submit_open.get() {
-                                            "Hide ▾"
-                                        } else {
-                                            "Review & Send ▾"
-                                        }
-                                    },
-                                    Variant::Primary,
-                                    move |_| {
-                                        if st.submit_open.get_untracked() {
-                                            st.submit_open.set(false);
-                                        } else {
-                                            open_submit_panel(ui);
-                                        }
-                                    },
-                                ))
-                                .child(compact_action("Clear", Variant::Quiet, move |_| {
-                                    super::ensure_active_draft_scope(ui);
-                                    st.pending_comments.set(Vec::new());
-                                    st.submit_open.set(false);
-                                    super::sync_pending_draft_to_server(ui);
-                                })),
-                        ),
-                )
-                .into_element();
+            // In Right Workbench compact mode, the unified Bottom Annotation Bar is owned
+            // at the Workbench level across both Diff and Files tabs.
+            return view().into_element();
         }
         render_full_bottom_bar(ui).into_element()
     })
@@ -312,9 +261,10 @@ fn render_full_bottom_bar(ui: Ui) -> impl IntoElement {
         )
 }
 
-fn render_submit_drawer(ui: Ui) -> impl IntoElement {
+pub(crate) fn render_submit_drawer(ui: Ui) -> impl IntoElement {
     let st = ui.review_state;
-    let has_card = ui.current_card().is_some() && st.mode.get_untracked() != "git";
+    let has_card = ui.current_card().is_some()
+        && (st.compact.get_untracked() || st.mode.get_untracked() != "git");
     let pr_info = st.pr_target.get_untracked().or_else(|| {
         ui.current_card().and_then(|c| {
             if c.is_github_pr() {
@@ -475,7 +425,7 @@ fn render_submit_drawer(ui: Ui) -> impl IntoElement {
                         .collect::<Vec<_>>(),
                 ),
         )
-        .child(summary_editor(st.submit_summary))
+        .child(summary_editor(st.submit_summary, is_compact))
         .child(dynamic(move || {
             let act = st.submit_action.get();
             match act.as_str() {
@@ -735,7 +685,10 @@ fn submit_primary_button(ui: Ui, pr_info: Option<Value>) -> impl IntoElement {
     };
 
     action(btn_label, Variant::Primary, move |_| {
-        let submitted_scope = super::current_draft_scope(ui);
+        let submitted_scope = st
+            .active_draft_scope
+            .get_untracked()
+            .unwrap_or_else(|| super::current_draft_scope(ui));
         let action_kind = st.submit_action.get_untracked();
         let summary = st.submit_summary.get_untracked();
         let pending = st.pending_comments.get_untracked();
@@ -744,7 +697,7 @@ fn submit_primary_button(ui: Ui, pr_info: Option<Value>) -> impl IntoElement {
             .map(|c| {
                 json!({
                     "path": c.path,
-                    "line": c.line,
+                    "line": c.line.max(1),
                     "side": c.side,
                     "snippet": c.snippet,
                     "body": if c.section.is_empty() { c.body.clone() } else { format!("[{}]\n{}", c.section, c.body) },
@@ -752,7 +705,7 @@ fn submit_primary_button(ui: Ui, pr_info: Option<Value>) -> impl IntoElement {
             })
             .collect();
 
-        if !crate::backend::is_connected() {
+        if !ui.has_rpc_dispatcher() {
             // Gallery mode: simulate clean completion with toast feedback.
             super::clear_draft_for_scope(ui, &submitted_scope);
             ui.notify(format!("Gallery preview · dispatched ({action_kind})"));
@@ -780,7 +733,7 @@ fn submit_primary_button(ui: Ui, pr_info: Option<Value>) -> impl IntoElement {
                 .map(|c| {
                     json!({
                         "path": c.path,
-                        "line": c.line,
+                        "line": c.line.max(1),
                         "side": c.side,
                         "body": if c.section.is_empty() { c.body.clone() } else { format!("[{}]\n{}", c.section, c.body) },
                     })
@@ -854,17 +807,35 @@ fn submit_primary_button(ui: Ui, pr_info: Option<Value>) -> impl IntoElement {
                 "comments": inline_json,
                 "context_label": ctx_label,
             }),
-            _ => json!({
-                "mode": "terminal",
-                "project_id": project_id,
-                "profile_id": profile_id,
-                "compare_ref": st.compare_ref.get_untracked(),
-                "create_worktree": st.submit_create_worktree.get_untracked(),
-                "cwd": st.compare_data.get_untracked()["cwd"].as_str(),
-                "summary": summary,
-                "comments": inline_json,
-                "context_label": ctx_label,
-            }),
+            _ => {
+                let effective_cwd = st
+                    .compare_data
+                    .get_untracked()
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        let c = st.checkout_cwd.get_untracked();
+                        (!c.is_empty()).then_some(c)
+                    })
+                    .or_else(|| {
+                        ui.current_project()
+                            .map(|p| p.directory)
+                            .filter(|d| !d.is_empty())
+                    });
+                json!({
+                    "mode": "terminal",
+                    "project_id": project_id,
+                    "profile_id": profile_id,
+                    "compare_ref": st.compare_ref.get_untracked(),
+                    "create_worktree": st.submit_create_worktree.get_untracked(),
+                    "cwd": effective_cwd,
+                    "summary": summary,
+                    "comments": inline_json,
+                    "context_label": ctx_label,
+                })
+            }
         };
 
         let clear_scope = submitted_scope;

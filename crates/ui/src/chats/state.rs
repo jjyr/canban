@@ -2368,13 +2368,20 @@ pub fn bot_for_thread(snapshot: &Snapshot, thread_id: &str) -> Option<Bot> {
             .find(|b| is_main_bot(b) && snapshot.host_of(&b.id) == target_host)
             .cloned();
     }
-    let thread_host = snapshot.host_of(thread_id);
+    let thread_host = canban_types::split_qualified_host_id(thread_id)
+        .map(|(h, _)| h)
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| snapshot.host_of(thread_id));
     snapshot
         .bots
         .iter()
         .find(|b| {
+            let bot_host = canban_types::split_qualified_host_id(&b.id)
+                .map(|(h, _)| h)
+                .filter(|h| !h.is_empty())
+                .unwrap_or_else(|| snapshot.host_of(&b.id));
             !is_main_bot(b)
-                && snapshot.host_of(&b.id) == thread_host
+                && bot_host == thread_host
                 && strip_host_prefix(thread_id) == bot_thread_id(strip_host_prefix(&b.id))
         })
         .cloned()
@@ -3311,6 +3318,12 @@ pub fn update_conversation_effort(ui: Ui, thread_id: String, reasoning_effort: O
 }
 
 fn remote_host_for_thread(ui: Ui, thread_id: &str) -> Option<String> {
+    if let Some((host, _)) = canban_types::split_qualified_host_id(thread_id)
+        && !host.is_empty()
+        && host != "local"
+    {
+        return Some(host.to_owned());
+    }
     ui.snapshot.with_untracked(|snap| {
         let host = snap.host_of(thread_id);
         if !host.is_empty() && host != "local" {
@@ -6376,6 +6389,69 @@ pub fn remove_queued_head(ui: Ui, thread_id: String) {
     });
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirectSendOutcome {
+    Sent,
+    Queued,
+    Blocked(String),
+}
+
+/// Directly sends or queues a text prompt to any target conversation, enforcing offline-host,
+/// disabled-bot, and archived-thread guards, and respecting active streaming turns by queueing
+/// identically to manual chat send without mutating the active chat composer draft.
+pub fn send_or_queue_text(ui: Ui, thread_id: String, text: String) -> DirectSendOutcome {
+    send_or_queue_text_with_rollback(ui, thread_id, text, None)
+}
+
+/// Same as [`send_or_queue_text`], invoking `on_error` if the async `chat.send` RPC fails so
+/// callers (e.g. Workbench annotations) can roll back optimistic clears without data loss.
+pub fn send_or_queue_text_with_rollback(
+    ui: Ui,
+    thread_id: String,
+    text: String,
+    on_error: Option<Box<dyn FnOnce(String) + 'static>>,
+) -> DirectSendOutcome {
+    let trimmed = text.trim().to_owned();
+    if trimmed.is_empty() {
+        return DirectSendOutcome::Blocked("Nothing to send".into());
+    }
+    let guard_err = ui.snapshot.with_untracked(|snap| {
+        ui.hosts.with_untracked(|hosts| {
+            crate::review::model::thread_send_guard_error(snap, hosts, &thread_id)
+        })
+    });
+    if let Some(reason) = guard_err {
+        return DirectSendOutcome::Blocked(reason);
+    }
+    if thread_is_streaming_in_ui(ui, &thread_id) {
+        let now_ms = ui.now_ms();
+        let qid = ui.chats.next_request_key("queue", now_ms);
+        let item = QueuedChatMessage {
+            id: qid,
+            text: trimmed,
+            images: Vec::new(),
+        };
+        ui.chats.cancelled_threads.update(|s| {
+            s.remove(&thread_id);
+        });
+        ui.chats.queued_messages.update(|q| {
+            q.entry(thread_id).or_default().push(item);
+        });
+        return DirectSendOutcome::Queued;
+    }
+    send_payload_with_queue_restore_and_error(
+        ui,
+        thread_id,
+        trimmed,
+        Vec::new(),
+        "chat.send",
+        false,
+        Vec::new(),
+        on_error,
+    );
+    DirectSendOutcome::Sent
+}
+
 pub fn send_text_prompt(ui: Ui, text: String) {
     if !selected_bot_is_enabled(ui) {
         return;
@@ -6432,6 +6508,29 @@ fn send_payload_with_queue_restore(
     method: &'static str,
     clear_composer: bool,
     restore_queue: Vec<QueuedChatMessage>,
+) {
+    send_payload_with_queue_restore_and_error(
+        ui,
+        thread_id,
+        text,
+        images,
+        method,
+        clear_composer,
+        restore_queue,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_payload_with_queue_restore_and_error(
+    ui: Ui,
+    thread_id: String,
+    text: String,
+    images: Vec<ChatImageAttachment>,
+    method: &'static str,
+    clear_composer: bool,
+    restore_queue: Vec<QueuedChatMessage>,
+    on_error: Option<Box<dyn FnOnce(String) + 'static>>,
 ) {
     if thread_id.is_empty() || (text.trim().is_empty() && images.is_empty()) {
         return;
@@ -6819,6 +6918,9 @@ fn send_payload_with_queue_restore(
         }
         Err(err) => {
             ui.chats.mark_suppress_next_drain(&tid_cb);
+            if let Some(cb) = on_error {
+                cb(err.clone());
+            }
             if ui.chats.epoch.try_get().is_some() {
                 ui.chats.pending_turns.update(|m| {
                     if m.get(&tid_cb).is_some_and(|p| p.request_key == req_key_cb) {

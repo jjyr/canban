@@ -204,7 +204,9 @@ impl ReviewDraftSnapshot {
                 path: c.path.clone(),
                 section: c.section.clone(),
                 line: c.line,
+                end_line: None,
                 side: c.side.clone(),
+                source: AnnotationSource::Diff,
                 snippet: c.snippet.clone(),
                 body: c.body.clone(),
                 author: c.author.clone(),
@@ -382,17 +384,57 @@ pub fn rail_pending_count_pure(
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AnnotationSource {
+    #[default]
+    Diff,
+    File,
+}
+
+impl AnnotationSource {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Diff => "Diff",
+            Self::File => "File",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingInlineComment {
     pub id: String,
     pub path: String,
     pub section: String,
     pub line: u64,
+    pub end_line: Option<u64>,
     pub side: String, // "LEFT" | "RIGHT"
+    pub source: AnnotationSource,
     pub snippet: String,
     pub body: String,
     pub author: Option<String>,
     pub edited_by_user: bool,
+}
+
+impl PendingInlineComment {
+    pub fn normalized_range(&self) -> Option<(u64, u64)> {
+        if self.line == 0 {
+            return None;
+        }
+        let end = self.end_line.unwrap_or(self.line).max(self.line);
+        Some((self.line, end))
+    }
+
+    pub fn anchor_line(&self) -> u64 {
+        self.normalized_range().map_or(0, |(_, end)| end)
+    }
+
+    pub fn location_display(&self) -> String {
+        match self.normalized_range() {
+            None => self.path.clone(),
+            Some((start, end)) if start == end => format!("{}:L{start}", self.path),
+            Some((start, end)) => format!("{}:L{start}-L{end}", self.path),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -400,9 +442,34 @@ pub struct LineTarget {
     pub path: String,
     pub section: String,
     pub line: u64,
+    pub end_line: Option<u64>,
     pub side: String,
+    pub source: AnnotationSource,
     pub snippet: String,
     pub editing_author: Option<String>,
+    pub editing_id: Option<String>,
+}
+
+impl LineTarget {
+    pub fn normalized_range(&self) -> Option<(u64, u64)> {
+        if self.line == 0 {
+            return None;
+        }
+        let end = self.end_line.unwrap_or(self.line).max(self.line);
+        Some((self.line, end))
+    }
+
+    pub fn anchor_line(&self) -> u64 {
+        self.normalized_range().map_or(0, |(_, end)| end)
+    }
+
+    pub fn location_display(&self) -> String {
+        match self.normalized_range() {
+            None => format!("{} (file)", self.path),
+            Some((start, end)) if start == end => format!("{}:L{start}", self.path),
+            Some((start, end)) => format!("{}:L{start}-L{end}", self.path),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -862,6 +929,80 @@ pub fn parse_unified_hunk_lines(patch: &str) -> Vec<DiffLine> {
     out
 }
 
+fn append_formatted_annotation(out: &mut String, idx: usize, item: &PendingInlineComment) {
+    let location = item.location_display();
+    let file_note = if item.line == 0 { " (file)" } else { "" };
+    let side_note = if item.source == AnnotationSource::Diff && item.side == "LEFT" {
+        " (old)"
+    } else {
+        ""
+    };
+    let source_note = if item.section.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", item.section)
+    };
+    out.push_str(&format!(
+        "\n{}. **`{location}`**{file_note}{side_note}{source_note}\n",
+        idx + 1,
+    ));
+    let snippet = item.snippet.trim_matches('\n');
+    if !snippet.trim().is_empty() {
+        if snippet.contains('\n') {
+            let fence = if snippet.contains("```") {
+                "````"
+            } else {
+                "```"
+            };
+            out.push_str(&format!("   {fence}\n"));
+            for sline in snippet.lines() {
+                out.push_str(&format!("   {sline}\n"));
+            }
+            out.push_str(&format!("   {fence}\n"));
+        } else {
+            let trimmed = snippet.trim();
+            if trimmed.contains('`') {
+                out.push_str(&format!("   > `` {trimmed} ``\n"));
+            } else {
+                out.push_str(&format!("   > `{trimmed}`\n"));
+            }
+        }
+    }
+    if !item.body.trim().is_empty() {
+        for line in item.body.trim().lines() {
+            out.push_str(&format!("   {line}\n"));
+        }
+    }
+}
+
+/// Formats unified Diff + Files annotations into clean Agent-ready Markdown.
+pub fn format_agent_annotations(
+    context_label: &str,
+    summary: &str,
+    comments: &[PendingInlineComment],
+) -> String {
+    if comments.is_empty() && summary.trim().is_empty() {
+        return String::new();
+    }
+    let ctx = context_label.trim();
+    let mut out = if ctx.is_empty() {
+        "### Review Notes\n".to_owned()
+    } else {
+        format!("### Review Notes ({ctx})\n")
+    };
+    if !summary.trim().is_empty() {
+        out.push('\n');
+        out.push_str(summary.trim());
+        out.push('\n');
+    }
+    if !comments.is_empty() {
+        for (idx, item) in comments.iter().enumerate() {
+            append_formatted_annotation(&mut out, idx, item);
+        }
+    }
+    out
+}
+
 pub fn format_pending_markdown(
     context_label: &str,
     summary: &str,
@@ -876,29 +1017,384 @@ pub fn format_pending_markdown(
     if !comments.is_empty() {
         out.push_str("\n#### Inline Comments\n");
         for (idx, item) in comments.iter().enumerate() {
-            let side_note = if item.side == "LEFT" { " (old)" } else { "" };
-            let source_note = if item.section.is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", item.section)
-            };
-            out.push_str(&format!(
-                "\n{}. **`{}:{}`**{side_note}{source_note}\n",
-                idx + 1,
-                item.path,
-                item.line
-            ));
-            if !item.snippet.trim().is_empty() {
-                out.push_str(&format!("   > `{}`\n", item.snippet.trim()));
-            }
-            if !item.body.trim().is_empty() {
-                for line in item.body.trim().lines() {
-                    out.push_str(&format!("   {line}\n"));
-                }
-            }
+            append_formatted_annotation(&mut out, idx, item);
         }
     }
     out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ConversationTargetGroup {
+    Current,
+    Project,
+    Bots,
+}
+
+impl ConversationTargetGroup {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Current => "Current",
+            Self::Project => "Project Conversations",
+            Self::Bots => "Bots",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConversationTarget {
+    pub thread_id: String,
+    pub label: String,
+    pub detail: Option<String>,
+    pub host_id: String,
+    pub group: ConversationTargetGroup,
+    pub rank: u8,
+    pub is_main_bot: bool,
+    pub last_message_at: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ConversationRankInput<'a> {
+    pub focused_on_chats: bool,
+    pub focused_thread_id: Option<&'a str>,
+    pub active_host_id: &'a str,
+    pub active_project_id: Option<&'a str>,
+    pub active_checkout_cwd: Option<&'a str>,
+    pub active_card_id: Option<&'a str>,
+}
+
+/// Validates whether sending to `thread_id` is currently allowed (online host, enabled bot, non-archived).
+pub fn thread_send_guard_error(
+    snapshot: &canban_types::Snapshot,
+    hosts: &[canban_types::HostSummary],
+    thread_id: &str,
+) -> Option<String> {
+    let tid = thread_id.trim();
+    if tid.is_empty() {
+        return Some("No target conversation selected".into());
+    }
+    if let Some(summary) = snapshot.chat_threads.iter().find(|t| t.id == tid) {
+        if summary.archived {
+            return Some("Conversation is archived".into());
+        }
+        if summary.external_channel.is_some() {
+            return Some("External channel conversations cannot receive review notes".into());
+        }
+    }
+    let host_id = canban_types::split_qualified_host_id(tid)
+        .map(|(h, _)| h)
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| snapshot.host_of(tid));
+    let effective_host = if host_id.is_empty() { "local" } else { host_id };
+    if crate::chats::state::is_host_offline(snapshot, hosts, effective_host) {
+        let display = hosts
+            .iter()
+            .find(|h| h.id == effective_host)
+            .map(|h| h.name.trim())
+            .filter(|n| !n.is_empty())
+            .or_else(|| {
+                snapshot
+                    .host_summaries
+                    .get(effective_host)
+                    .map(|h| h.name.trim())
+                    .filter(|n| !n.is_empty())
+            })
+            .unwrap_or(effective_host);
+        return Some(format!("Host '{display}' is currently offline"));
+    }
+    if let Some(bot) = crate::chats::state::bot_for_thread(snapshot, tid)
+        && !bot.enabled
+    {
+        return Some(format!(
+            "Bot '{}' is disabled",
+            crate::chats::state::bot_display_name(&bot)
+        ));
+    }
+    None
+}
+
+fn describe_thread_label(
+    snapshot: &canban_types::Snapshot,
+    thread_id: &str,
+) -> (String, Option<String>, bool, u64) {
+    if let Some(card) = crate::chats::state::card_for_thread(snapshot, thread_id) {
+        let last_at = snapshot
+            .chat_threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .map_or(card.created_at, |t| t.last_message_at.max(t.created_at));
+        let title = card.title.trim();
+        let label = if title.is_empty() {
+            format!("#{}", card.number)
+        } else {
+            format!("#{} {title}", card.number)
+        };
+        return (label, Some("Task".into()), false, last_at);
+    }
+    if let Some(summary) = snapshot.chat_threads.iter().find(|t| t.id == thread_id) {
+        let last_at = summary.last_message_at.max(summary.created_at);
+        if matches!(summary.owner, canban_types::ThreadOwner::Bot { .. })
+            || crate::chats::state::is_main_thread_id(&summary.id)
+        {
+            if let Some(bot) = crate::chats::state::bot_for_thread(snapshot, &summary.id) {
+                let is_main = crate::chats::state::is_main_bot(&bot);
+                return (
+                    crate::chats::state::bot_display_name(&bot),
+                    Some(if is_main { "Main Bot" } else { "Bot" }.into()),
+                    is_main,
+                    last_at,
+                );
+            }
+            let title = summary.title.trim();
+            let is_main = crate::chats::state::is_main_thread_id(&summary.id);
+            return (
+                if title.is_empty() {
+                    if is_main { "Main Bot" } else { "Bot" }.to_owned()
+                } else {
+                    title.to_owned()
+                },
+                Some(if is_main { "Main Bot" } else { "Bot" }.into()),
+                is_main,
+                last_at,
+            );
+        }
+        let title = summary.title.trim();
+        let label = if title.is_empty() {
+            "Conversation".to_owned()
+        } else {
+            title.to_owned()
+        };
+        return (label, None, false, last_at);
+    }
+    if let Some(bot) = crate::chats::state::bot_for_thread(snapshot, thread_id) {
+        let is_main = crate::chats::state::is_main_bot(&bot);
+        return (
+            crate::chats::state::bot_display_name(&bot),
+            Some(if is_main { "Main Bot" } else { "Bot" }.into()),
+            is_main,
+            0,
+        );
+    }
+    (thread_id.to_owned(), None, false, 0)
+}
+
+fn thread_host_id(snapshot: &canban_types::Snapshot, thread_id: &str) -> String {
+    let raw = canban_types::split_qualified_host_id(thread_id)
+        .map(|(h, _)| h)
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| snapshot.host_of(thread_id));
+    if raw.is_empty() {
+        "local".to_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn is_valid_known_thread(snapshot: &canban_types::Snapshot, thread_id: &str) -> bool {
+    snapshot
+        .chat_threads
+        .iter()
+        .any(|t| t.id == thread_id && !t.archived && t.external_channel.is_none())
+        || crate::chats::state::card_for_thread(snapshot, thread_id).is_some()
+        || crate::chats::state::bot_for_thread(snapshot, thread_id).is_some()
+}
+
+/// Deterministic smart-default conversation ranking for direct annotation sending:
+/// 1. Currently selected conversation in the focused pane (if on `chats` page and sendable).
+/// 2. Task conversation linked to the active checkout's Card / worktree.
+/// 3. Most recent active conversations in the active project.
+/// 4. Main Bot (followed by enabled custom bots on the target host).
+pub fn rank_conversation_targets(
+    snapshot: &canban_types::Snapshot,
+    hosts: &[canban_types::HostSummary],
+    input: &ConversationRankInput<'_>,
+) -> Vec<ConversationTarget> {
+    let mut results: Vec<ConversationTarget> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+
+    let target_host = {
+        let h = input.active_host_id.trim();
+        if h.is_empty() {
+            crate::chats::state::operating_host_id(hosts, snapshot)
+        } else {
+            h.to_owned()
+        }
+    };
+
+    // Tier 1: Currently selected conversation in the focused pane if on `chats` page & sendable.
+    if input.focused_on_chats
+        && let Some(tid) = input
+            .focused_thread_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && is_valid_known_thread(snapshot, tid)
+        && thread_send_guard_error(snapshot, hosts, tid).is_none()
+        && seen.insert(tid.to_owned())
+    {
+        let (label, detail, is_main_bot, last_message_at) = describe_thread_label(snapshot, tid);
+        results.push(ConversationTarget {
+            thread_id: tid.to_owned(),
+            label,
+            detail,
+            host_id: thread_host_id(snapshot, tid),
+            group: ConversationTargetGroup::Current,
+            rank: 1,
+            is_main_bot,
+            last_message_at,
+        });
+    }
+
+    // Tier 2: Task conversation linked to the active checkout's Card / worktree.
+    let active_card = input
+        .active_card_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .and_then(|cid| {
+            snapshot
+                .cards
+                .iter()
+                .find(|c| c.id == cid && c.removed_at.is_none())
+        })
+        .or_else(|| {
+            let norm_cwd = input
+                .active_checkout_cwd
+                .map(trim_checkout_path)
+                .filter(|c| !c.is_empty())?;
+            snapshot.cards.iter().find(|c| {
+                if c.removed_at.is_none()
+                    && input
+                        .active_project_id
+                        .is_none_or(|pid| pid.is_empty() || c.project_id == pid)
+                    && snapshot.card_host(&c.id) == target_host
+                {
+                    let wt = c
+                        .worktree
+                        .as_deref()
+                        .or_else(|| c.workspace.as_ref().map(|w| w.path.as_str()))
+                        .map(trim_checkout_path)
+                        .unwrap_or("");
+                    !wt.is_empty() && wt == norm_cwd
+                } else {
+                    false
+                }
+            })
+        });
+    if let Some(card) = active_card {
+        let tid = crate::chats::state::resolve_card_thread_id(snapshot, &card.id);
+        if thread_send_guard_error(snapshot, hosts, &tid).is_none() && seen.insert(tid.clone()) {
+            let (label, detail, is_main_bot, last_message_at) =
+                describe_thread_label(snapshot, &tid);
+            results.push(ConversationTarget {
+                thread_id: tid.clone(),
+                label,
+                detail,
+                host_id: thread_host_id(snapshot, &tid),
+                group: ConversationTargetGroup::Project,
+                rank: 2,
+                is_main_bot,
+                last_message_at,
+            });
+        }
+    }
+
+    // Tier 3: Most recent active conversations in the active project.
+    if let Some(pid) = input
+        .active_project_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mut proj_candidates: Vec<ConversationTarget> = Vec::new();
+        for t in &snapshot.chat_threads {
+            if t.archived || t.external_channel.is_some() {
+                continue;
+            }
+            let belongs_to_project = if t.owner.is_conversation() {
+                crate::chats::state::conversation_project_id(t).as_deref() == Some(pid)
+            } else if let Some(card) = crate::chats::state::card_for_thread(snapshot, &t.id) {
+                card.project_id == pid && card.archived_at.is_none()
+            } else {
+                false
+            };
+            if !belongs_to_project {
+                continue;
+            }
+            if seen.contains(&t.id) || thread_send_guard_error(snapshot, hosts, &t.id).is_some() {
+                continue;
+            }
+            let (label, detail, is_main_bot, last_message_at) =
+                describe_thread_label(snapshot, &t.id);
+            proj_candidates.push(ConversationTarget {
+                thread_id: t.id.clone(),
+                label,
+                detail,
+                host_id: thread_host_id(snapshot, &t.id),
+                group: ConversationTargetGroup::Project,
+                rank: 3,
+                is_main_bot,
+                last_message_at: last_message_at.max(t.created_at),
+            });
+        }
+        proj_candidates.sort_by(|a, b| {
+            b.last_message_at
+                .cmp(&a.last_message_at)
+                .then_with(|| a.thread_id.cmp(&b.thread_id))
+        });
+        for item in proj_candidates {
+            if seen.insert(item.thread_id.clone()) {
+                results.push(item);
+            }
+        }
+    }
+
+    // Tier 4: Main Bot on target host, then enabled custom bots on target host.
+    let main_tid = crate::chats::state::find_main_thread_id_for_host(snapshot, &target_host);
+    if !main_tid.is_empty()
+        && thread_send_guard_error(snapshot, hosts, &main_tid).is_none()
+        && seen.insert(main_tid.clone())
+    {
+        let (label, detail, _, last_message_at) = describe_thread_label(snapshot, &main_tid);
+        results.push(ConversationTarget {
+            thread_id: main_tid.clone(),
+            label,
+            detail: detail.or_else(|| Some("Main Bot".into())),
+            host_id: thread_host_id(snapshot, &main_tid),
+            group: ConversationTargetGroup::Bots,
+            rank: 4,
+            is_main_bot: true,
+            last_message_at,
+        });
+    }
+
+    let mut custom_bots: Vec<&canban_types::Bot> = snapshot
+        .bots
+        .iter()
+        .filter(|b| {
+            b.enabled
+                && !crate::chats::state::is_main_bot(b)
+                && snapshot.host_of(&b.id) == target_host
+        })
+        .collect();
+    custom_bots.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    for bot in custom_bots {
+        let tid = crate::chats::state::find_bot_primary_thread_id(snapshot, bot);
+        if !tid.is_empty()
+            && thread_send_guard_error(snapshot, hosts, &tid).is_none()
+            && seen.insert(tid.clone())
+        {
+            let (label, detail, _, last_message_at) = describe_thread_label(snapshot, &tid);
+            results.push(ConversationTarget {
+                thread_id: tid.clone(),
+                label,
+                detail: detail.or_else(|| Some("Bot".into())),
+                host_id: thread_host_id(snapshot, &tid),
+                group: ConversationTargetGroup::Bots,
+                rank: 5,
+                is_main_bot: false,
+                last_message_at,
+            });
+        }
+    }
+
+    results
 }
 
 /// The same path may have independent index and working-directory patches.

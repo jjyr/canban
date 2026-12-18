@@ -73,6 +73,15 @@ pub fn press_target() -> nsh_base::ButtonElement {
         .cursor_pointer()
         .disabled_style(|s| s.cursor(Cursor::Default))
 }
+/// Unstyled press target backed by `View` for clickable surfaces that require
+/// raw `PressEvent` fields (such as modifier keys for Shift+click range selection).
+pub fn press_target_view() -> View {
+    view()
+        .role(AccessibilityRole::Button)
+        .focusable(true)
+        .cursor_pointer()
+        .disabled_style(|s| s.cursor(Cursor::Default))
+}
 fn foreground(variant: Variant) -> ThemeColor {
     match variant {
         Variant::Primary => ON_ACCENT,

@@ -7,7 +7,7 @@ pub mod surface;
 pub mod tokens;
 pub use button::{
     Variant, action, action_with_icon, compact_action, compact_action_with_icon, press_target,
-    switch, toggle,
+    press_target_view, switch, toggle,
 };
 pub use checkbox::checkbox;
 pub use input::{bound_field, cell_field, cell_secret_field, field, secret_field};

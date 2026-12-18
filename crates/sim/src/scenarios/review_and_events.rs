@@ -35,10 +35,10 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use canban_types::{Card, Note, NoteEvent};
 use canban_ui::review::model::{
-    DraftScopeInput, HydrateAction, MAX_SCOPED_REVIEW_DRAFTS, PendingInlineComment,
-    ReviewDraftScope, ReviewDraftSnapshot, ReviewDraftStore, normalize_checkout_path,
-    plan_server_draft_hydration, rail_pending_count_pure, resolve_draft_scope,
-    switch_draft_scope_pure,
+    AnnotationSource, DraftScopeInput, HydrateAction, MAX_SCOPED_REVIEW_DRAFTS,
+    PendingInlineComment, ReviewDraftScope, ReviewDraftSnapshot, ReviewDraftStore,
+    normalize_checkout_path, plan_server_draft_hydration, rail_pending_count_pure,
+    resolve_draft_scope, switch_draft_scope_pure,
 };
 use rand::Rng;
 use serde_json::{Value, json};
@@ -1109,7 +1109,9 @@ pub fn run(seed: u64) -> Result<u64> {
                 path: "src/main.rs".into(),
                 section: String::new(),
                 line: 4,
+                end_line: None,
                 side: "RIGHT".into(),
+                source: AnnotationSource::Diff,
                 snippet: String::new(),
                 body: "Main checkout comment 1".into(),
                 author: None,
@@ -1120,7 +1122,9 @@ pub fn run(seed: u64) -> Result<u64> {
                 path: "src/main.rs".into(),
                 section: String::new(),
                 line: 9,
+                end_line: None,
                 side: "RIGHT".into(),
+                source: AnnotationSource::Diff,
                 snippet: String::new(),
                 body: "Main checkout comment 2".into(),
                 author: None,
@@ -1184,7 +1188,9 @@ pub fn run(seed: u64) -> Result<u64> {
             path: "src/wt.rs".into(),
             section: String::new(),
             line: 7,
+            end_line: None,
             side: "RIGHT".into(),
+            source: AnnotationSource::Diff,
             snippet: String::new(),
             body: "Worktree-only comment".into(),
             author: None,
@@ -1430,7 +1436,9 @@ pub fn run(seed: u64) -> Result<u64> {
             path: "README.md".into(),
             section: String::new(),
             line: 1,
+            end_line: None,
             side: "RIGHT".into(),
+            source: AnnotationSource::Diff,
             snippet: String::new(),
             body: "Standalone PR comment".into(),
             author: None,

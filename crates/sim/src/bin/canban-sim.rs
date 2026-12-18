@@ -1261,6 +1261,7 @@ fn full_suite_required_coverage() -> Vec<&'static str> {
         FULL_SUITE_REQUIRED_COVERAGE,
         UI_PERF_ASYNC_REQUIRED_COVERAGE,
         MULTIHOST_CHAT_FASTPATH_REQUIRED_COVERAGE,
+        canban_sim::scenarios::workbench_annotations::WORKBENCH_ANNOTATIONS_REQUIRED_COVERAGE,
     ]
     .concat()
 }
@@ -1544,6 +1545,9 @@ fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
             canban_sim::scenarios::codex_subagent::CODEX_SUBAGENT_REQUIRED_COVERAGE
         }
         Scenario::SubagentSwarmUi => canban_sim::scenarios::subagent_swarm_ui::COVERAGE_PROPERTIES,
+        Scenario::WorkbenchAnnotations => {
+            canban_sim::scenarios::workbench_annotations::WORKBENCH_ANNOTATIONS_REQUIRED_COVERAGE
+        }
         _ => &[],
     }
 }

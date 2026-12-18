@@ -40,7 +40,12 @@ pub(super) fn relative_display_path(path: &str, scope: &Scope) -> String {
 }
 
 pub(super) fn selection_line_range(doc: &Document) -> (u32, u32) {
-    let sels = doc.selection.get_untracked();
+    let sels = doc
+        .editor
+        .api::<EditorApi>()
+        .map(|api| api.selections())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| doc.selection.get_untracked());
     let Some(sel) = sels.first() else {
         return (1, 1);
     };
@@ -114,6 +119,7 @@ fn common_file_items(ui: Ui, key: &Key, doc: &Document) -> Vec<MenuItem> {
     let path_opt = key.path().map(str::to_owned);
     let saving = doc.saving.get_untracked();
     let uneditable = doc.uneditable.with_untracked(Option::is_some);
+    let comment_disabled = uneditable || doc.preview.get_untracked();
     let save_disabled = uneditable || !can_save_untracked(key, doc);
     let revert_disabled = uneditable || !can_revert_untracked(key, doc);
     let reload_disabled = path_opt.is_none() || saving || uneditable;
@@ -148,6 +154,9 @@ fn common_file_items(ui: Ui, key: &Key, doc: &Document) -> Vec<MenuItem> {
             .on_select(move || reload_from_disk(ui, reload_key.clone(), reload_doc.clone())),
     ];
 
+    let comment_key = key.clone();
+    let comment_doc = doc.clone();
+
     if let Some(path) = path_opt {
         let rel = relative_display_path(&path, &doc.scope);
         let path_line = format_path_with_line(&rel, doc);
@@ -158,6 +167,18 @@ fn common_file_items(ui: Ui, key: &Key, doc: &Document) -> Vec<MenuItem> {
         let copy_abs = path.clone();
 
         items.push(MenuItem::separator());
+        items.push(
+            MenuItem::new("Add Comment")
+                .shortcut("mod+shift+m")
+                .disabled(comment_disabled)
+                .on_select(move || {
+                    workbench_annotations::open_file_annotation_composer(
+                        ui,
+                        &comment_key,
+                        &comment_doc,
+                    )
+                }),
+        );
         items.push(
             MenuItem::new("Quote selection to Chat")
                 .disabled(uneditable)
@@ -195,6 +216,18 @@ fn common_file_items(ui: Ui, key: &Key, doc: &Document) -> Vec<MenuItem> {
         }
     } else {
         items.push(MenuItem::separator());
+        items.push(
+            MenuItem::new("Add Comment")
+                .shortcut("mod+shift+m")
+                .disabled(comment_disabled)
+                .on_select(move || {
+                    workbench_annotations::open_file_annotation_composer(
+                        ui,
+                        &comment_key,
+                        &comment_doc,
+                    )
+                }),
+        );
         items.push(MenuItem::new("Quote selection to Chat").disabled(true));
         items.push(MenuItem::new("Open in Diff").disabled(true));
         items.push(MenuItem::separator());
@@ -257,6 +290,54 @@ pub(super) fn open_document_menu(ui: Ui, key: Key, doc: Document, find: find::Fi
 
     ui.spawn(async move {
         popup_menu(items).await;
+    });
+}
+
+pub(super) fn open_editor_context_menu(ui: Ui, key: Key, doc: Document, position: Point<Points>) {
+    let uneditable = doc.uneditable.with_untracked(Option::is_some);
+    let comment_disabled = uneditable || doc.preview.get_untracked();
+    let comment_key = key.clone();
+    let comment_doc = doc.clone();
+    let mut items = vec![
+        MenuItem::new("Add Comment")
+            .shortcut("mod+shift+m")
+            .disabled(comment_disabled)
+            .on_select(move || {
+                workbench_annotations::open_file_annotation_composer(
+                    ui,
+                    &comment_key,
+                    &comment_doc,
+                );
+            }),
+    ];
+    if let Some(path) = key.path().map(str::to_owned) {
+        let rel = relative_display_path(&path, &doc.scope);
+        let path_line = format_path_with_line(&rel, &doc);
+        let quote_key = key.clone();
+        let quote_doc = doc.clone();
+        let diff_rel = rel.clone();
+        items.push(
+            MenuItem::new("Quote selection to Chat")
+                .disabled(uneditable)
+                .on_select(move || quote_selection_to_chat(ui, &quote_key, &quote_doc)),
+        );
+        items.push(MenuItem::separator());
+        items.push(
+            MenuItem::new("Open in Diff")
+                .on_select(move || sidebar::open_diff_file(ui, diff_rel.clone())),
+        );
+        items.push(
+            MenuItem::new("Copy path:line")
+                .disabled(uneditable)
+                .on_select(move || copy_text(ui, &path_line, "Copied path and line")),
+        );
+        items.push(
+            MenuItem::new("Copy Relative Path")
+                .on_select(move || copy_text(ui, &rel, "Copied relative path")),
+        );
+    }
+    ui.spawn(async move {
+        popup_menu_at(items, position).await;
     });
 }
 

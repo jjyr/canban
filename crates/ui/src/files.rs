@@ -4,6 +4,7 @@ mod find;
 mod menu;
 pub mod sidebar;
 mod tree;
+pub mod workbench_annotations;
 mod workbench_shell;
 mod workbench_swarm;
 mod workbench_tasks;
@@ -157,6 +158,12 @@ pub(crate) struct State {
     pub swarm_pinned: Signal<bool>,
     pub workbench_card_preview: Signal<Option<String>>,
     pub shell_terminal_id: Signal<String>,
+    pub workbench_review_state: crate::review::State,
+    pub workbench_notes_drawer_open: Signal<bool>,
+    pub workbench_send_picker_open: Signal<bool>,
+    pub workbench_file_composer: Signal<Option<workbench_annotations::FileAnnotationTarget>>,
+    pub workbench_file_composer_draft: Signal<String>,
+    pub workbench_last_copied: Signal<String>,
     pub(crate) tree_open: Signal<bool>,
     pub(crate) tree: tree::TreeState,
     docs: Signal<BTreeMap<Key, Document>>,
@@ -177,6 +184,9 @@ pub(crate) struct State {
 
 impl State {
     pub(crate) fn new() -> Self {
+        let workbench_review_state = crate::review::State::new();
+        workbench_review_state.compact.set(true);
+        workbench_review_state.sidebar_open.set(false);
         Self {
             sidebar_open: signal(false),
             sidebar_focused: signal(false),
@@ -191,6 +201,12 @@ impl State {
             swarm_pinned: signal(false),
             workbench_card_preview: signal(None),
             shell_terminal_id: signal(String::new()),
+            workbench_review_state,
+            workbench_notes_drawer_open: signal(false),
+            workbench_send_picker_open: signal(false),
+            workbench_file_composer: signal(None),
+            workbench_file_composer_draft: signal(String::new()),
+            workbench_last_copied: signal(String::new()),
             tree_open: signal(false),
             tree: tree::TreeState::new(),
             docs: signal(BTreeMap::new()),
@@ -2422,6 +2438,8 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
     let save_as_doc = doc.clone();
     let save_as_key = key.clone();
     let close_key = key.clone();
+    let comment_shortcut_doc = doc.clone();
+    let comment_shortcut_key = key.clone();
     let find = find::FindBar::new(&doc);
     effect(move || {
         if !ui.files.sidebar_open.get()
@@ -2438,6 +2456,21 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
             ..Default::default()
         };
         find.bind(keys);
+        {
+            let doc = comment_shortcut_doc.clone();
+            let key = comment_shortcut_key.clone();
+            on_key_with(
+                "mod+shift+m",
+                KeyOptions {
+                    when: When::Always,
+                    over_focused: nsh_core::keymap::OverFocused::Always,
+                    ..Default::default()
+                },
+                move |_| {
+                    workbench_annotations::open_file_annotation_composer(ui, &key, &doc);
+                },
+            );
+        }
         {
             let doc = save_doc.clone();
             let key = save_key.clone();
@@ -2484,6 +2517,90 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
     let status_uneditable = doc.uneditable;
 
     let mut right_actions = view().flex_row().items_center().gap_0p5().flex_shrink_0();
+
+    {
+        let comment_btn_key = key.clone();
+        let comment_btn_doc = doc.clone();
+        let comment_uneditable = doc.uneditable;
+        let comment_preview = doc.preview;
+        let comment_sel = doc.selection;
+        let comment_badge = computed(move || {
+            comment_sel.with(|sels| {
+                let Some(sel) = sels.first() else {
+                    return String::new();
+                };
+                let start = sel.anchor.min(sel.head);
+                let end = sel.anchor.max(sel.head);
+                let start_line = start.line + 1;
+                let end_line = if end.line > start.line && end.column == 0 {
+                    end.line
+                } else {
+                    end.line + 1
+                }
+                .max(start_line);
+                if end_line > start_line {
+                    format!("L{start_line}-{end_line}")
+                } else {
+                    format!("L{start_line}")
+                }
+            })
+        });
+        right_actions = right_actions.child(
+            view()
+                .flex_shrink_0()
+                .tooltip(hint_tooltip("Add Comment").placement(Placement::Bottom))
+                .child(
+                    press_target()
+                        .h(px(22.))
+                        .px_1()
+                        .rounded(px(4.))
+                        .flex_shrink_0()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap_0p5()
+                        .bg(CLEAR)
+                        .hover(|s| s.bg(INSET))
+                        .focus(|s| s.border_1().border_color(ACCENT))
+                        .disabled_style(|s| s.opacity(0.45))
+                        .disabled(move || {
+                            comment_uneditable.with(Option::is_some) || comment_preview.get()
+                        })
+                        .accessibility_label("Add Comment")
+                        .on_press(move || {
+                            ui.files.sidebar_focused.set(true);
+                            workbench_annotations::open_file_annotation_composer(
+                                ui,
+                                &comment_btn_key,
+                                &comment_btn_doc,
+                            );
+                        })
+                        .child(
+                            icon_tinted(Icon::MessageSquare, MUTED)
+                                .w(px(12.))
+                                .h(px(12.))
+                                .flex_shrink_0(),
+                        )
+                        .child(dynamic(move || {
+                            let badge_txt = comment_badge.get();
+                            if badge_txt.is_empty() {
+                                text("+")
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(10.5))
+                                    .text_color(MUTED)
+                                    .into_element()
+                            } else {
+                                text(badge_txt)
+                                    .font_family(MONO_FONT)
+                                    .tabular_nums()
+                                    .text_size(px(10.5))
+                                    .text_color(MUTED)
+                                    .into_element()
+                            }
+                        })),
+                ),
+        );
+    }
 
     if let Some(rel) = diff_rel_path {
         right_actions = right_actions.child(
@@ -2635,6 +2752,9 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
     );
 
     let key_for_placeholder = key.clone();
+    let key_for_composer = key.clone();
+    let key_for_ctx_menu = key.clone();
+    let doc_for_ctx_menu = doc.clone();
     let scope_for_md = scope.clone();
     let doc_for_md = doc.clone();
 
@@ -2661,6 +2781,11 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
                 .child(breadcrumbs_view(ui, &key, &scope))
                 .child(right_actions),
         )
+        // Flat inline annotation composer strip below the 28px breadcrumb strip
+        .child(workbench_annotations::file_composer_strip(
+            ui,
+            key_for_composer,
+        ))
         .child(find.view(ui))
         // Narrow-safe 2-row compact disk conflict banner (2px ATTENTION left rail)
         .child(when(
@@ -2774,45 +2899,62 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
             let focus_doc = focus_doc.clone();
             let blur_doc = blur_doc.clone();
             let lang = lang.clone();
+            let ctx_key = key_for_ctx_menu.clone();
+            let ctx_doc = doc_for_ctx_menu.clone();
             untracked(|| {
-                nsh_base::editor()
+                view()
                     .flex_1()
                     .min_h(px(0.))
                     .min_w(px(0.))
-                    .component_ref(&editor)
-                    .accessibility_label("Source file")
-                    .font_family(MONO_FONT)
-                    .language(lang)
-                    .search(move || find.search())
-                    .on_search_change(move |r: &EditorSearchResult| find.update(r))
-                    .line_numbers(true)
-                    .highlighting(true)
-                    .active_line(true)
-                    .read_only(move || edit_doc.read_only.get() || edit_doc.disk_view.get())
-                    .value(move || {
-                        if value_doc.disk_view.get() {
-                            return value_doc
-                                .changed
-                                .with(|file| file.as_ref().map(|file| file.text.clone().into()));
-                        }
-                        Some(value_doc.text.get().into())
+                    .flex_col()
+                    .on_context_menu(move |ev: &nsh_core::ContextMenuEvent| {
+                        menu::open_editor_context_menu(
+                            ui,
+                            ctx_key.clone(),
+                            ctx_doc.clone(),
+                            ev.page_position,
+                        );
                     })
-                    .on_change(move |value: &SharedString| {
-                        if !snapshot_doc.disk_view.get_untracked() {
-                            snapshot_doc.text.set(value.to_string());
-                            if snapshot_doc.disk_status.with_untracked(Option::is_some) {
-                                snapshot_doc.disk_status.set(None);
-                            }
-                        }
-                    })
-                    .on_focus(move |_: &()| {
-                        focus_doc.focused.set(true);
-                        ui.files.sidebar_focused.set(true);
-                    })
-                    .on_blur(move |_: &()| blur_doc.focused.set(false))
-                    .on_selection_change(move |selections: &Vec<EditorSelection>| {
-                        selection.set(selections.clone())
-                    })
+                    .child(
+                        nsh_base::editor()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .min_w(px(0.))
+                            .component_ref(&editor)
+                            .accessibility_label("Source file")
+                            .font_family(MONO_FONT)
+                            .language(lang)
+                            .search(move || find.search())
+                            .on_search_change(move |r: &EditorSearchResult| find.update(r))
+                            .line_numbers(true)
+                            .highlighting(true)
+                            .active_line(true)
+                            .read_only(move || edit_doc.read_only.get() || edit_doc.disk_view.get())
+                            .value(move || {
+                                if value_doc.disk_view.get() {
+                                    return value_doc.changed.with(|file| {
+                                        file.as_ref().map(|file| file.text.clone().into())
+                                    });
+                                }
+                                Some(value_doc.text.get().into())
+                            })
+                            .on_change(move |value: &SharedString| {
+                                if !snapshot_doc.disk_view.get_untracked() {
+                                    snapshot_doc.text.set(value.to_string());
+                                    if snapshot_doc.disk_status.with_untracked(Option::is_some) {
+                                        snapshot_doc.disk_status.set(None);
+                                    }
+                                }
+                            })
+                            .on_focus(move |_: &()| {
+                                focus_doc.focused.set(true);
+                                ui.files.sidebar_focused.set(true);
+                            })
+                            .on_blur(move |_: &()| blur_doc.focused.set(false))
+                            .on_selection_change(move |selections: &Vec<EditorSelection>| {
+                                selection.set(selections.clone())
+                            }),
+                    )
                     .into_element()
             })
         }))
@@ -2943,6 +3085,16 @@ pub fn active_editor(ui: Ui) -> Option<std::rc::Rc<EditorApi>> {
     ui.files
         .docs
         .with_untracked(|docs| docs.get(&key)?.editor.api())
+}
+
+/// Shared Right Workbench annotation review state (shared by both Diff and Files tabs).
+pub fn workbench_review_state(ui: Ui) -> crate::review::State {
+    ui.files.workbench_review_state
+}
+
+/// Returns the most recent Markdown copied via the Workbench annotation bar `Copy` action.
+pub fn workbench_last_copied_annotations(ui: Ui) -> String {
+    ui.files.workbench_last_copied.get_untracked()
 }
 
 pub fn screen(ui: Ui) -> impl IntoElement {

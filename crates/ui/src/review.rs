@@ -16,8 +16,10 @@ pub mod sidebar;
 pub mod submit;
 
 pub use model::{
+    AnnotationSource, ConversationRankInput, ConversationTarget, ConversationTargetGroup,
     LineTarget, PendingInlineComment, PullRefreshTarget, RepositoryLocation, ReviewDraftScope,
-    ReviewDraftSnapshot, ReviewDraftStore, State,
+    ReviewDraftSnapshot, ReviewDraftStore, State, format_agent_annotations,
+    rank_conversation_targets, thread_send_guard_error,
 };
 
 use crate::presenter::*;
@@ -406,6 +408,103 @@ fn reset_transient_review_inputs(st: State) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn sync_draft_scope_for_state(st: State, next: model::ReviewDraftScope) -> bool {
+    if st
+        .active_draft_scope
+        .with_untracked(|cur| cur.as_ref() == Some(&next))
+    {
+        return false;
+    }
+    let mut active_scope = st.active_draft_scope.get_untracked();
+    let mut current = read_live_draft_snapshot(st);
+    let was_empty = current.is_empty();
+    let switched = st.draft_store.with(|store| {
+        model::switch_draft_scope_pure(&mut active_scope, &mut current, store, None, next)
+    });
+    batch(|| {
+        st.active_draft_scope.set(active_scope);
+        if switched || (was_empty && !current.is_empty()) {
+            apply_live_draft_snapshot(st, current);
+        }
+        if switched {
+            reset_transient_review_inputs(st);
+        }
+        st.draft_store_revision.update(|n| *n += 1);
+    });
+    switched
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_live_draft_snapshot_for_state(st: State) -> model::ReviewDraftSnapshot {
+    read_live_draft_snapshot(st)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn merge_restored_snapshot(
+    current: &mut model::ReviewDraftSnapshot,
+    saved: model::ReviewDraftSnapshot,
+) {
+    let existing_ids: std::collections::BTreeSet<String> = current
+        .pending_comments
+        .iter()
+        .map(|c| c.id.clone())
+        .collect();
+    let mut merged: Vec<model::PendingInlineComment> = saved
+        .pending_comments
+        .into_iter()
+        .filter(|c| !existing_ids.contains(&c.id))
+        .collect();
+    merged.append(&mut current.pending_comments);
+    current.pending_comments = merged;
+    if current.submit_summary.trim().is_empty() && !saved.submit_summary.trim().is_empty() {
+        current.submit_summary = saved.submit_summary;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn restore_draft_for_state_scope(
+    st: State,
+    scope: &model::ReviewDraftScope,
+    saved: model::ReviewDraftSnapshot,
+) {
+    if saved.pending_comments.is_empty() && saved.submit_summary.trim().is_empty() {
+        return;
+    }
+    let is_active = st
+        .active_draft_scope
+        .with_untracked(|cur| cur.as_ref() == Some(scope) || cur.is_none());
+    batch(|| {
+        if is_active {
+            let mut current = read_live_draft_snapshot(st);
+            merge_restored_snapshot(&mut current, saved);
+            apply_live_draft_snapshot(st, current);
+        } else {
+            st.draft_store.with(|store| {
+                let mut existing = store.load(scope);
+                merge_restored_snapshot(&mut existing, saved);
+                store.save(scope.clone(), existing);
+            });
+        }
+        st.draft_store_revision.update(|n| *n += 1);
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn clear_draft_for_state_scope(st: State, scope: &model::ReviewDraftScope) {
+    let is_active = st
+        .active_draft_scope
+        .with_untracked(|cur| cur.as_ref() == Some(scope) || cur.is_none());
+    batch(|| {
+        st.draft_store.with(|store| store.clear_scope(scope));
+        if is_active {
+            apply_live_draft_snapshot(st, model::ReviewDraftSnapshot::default());
+            reset_transient_review_inputs(st);
+        }
+        st.draft_store_revision.update(|n| *n += 1);
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn sync_draft_scope(ui: Ui) {
     let st = ui.review_state;
     let next = current_draft_scope(ui);
@@ -561,7 +660,7 @@ pub fn sync_pending_draft_to_server(ui: Ui) {
                 "id": c.id,
                 "path": c.path,
                 "section": c.section,
-                "line": c.line,
+                "line": c.line.max(1),
                 "side": c.side,
                 "snippet": c.snippet,
                 "body": c.body,
@@ -2020,7 +2119,9 @@ mod tests {
                 path: "src/lib.rs".into(),
                 section: String::new(),
                 line: 12,
+                end_line: None,
                 side: "RIGHT".into(),
+                source: AnnotationSource::Diff,
                 snippet: String::new(),
                 body: "Check PR edge case".into(),
                 author: None,
@@ -2055,7 +2156,9 @@ mod tests {
                 path: "src/main.rs".into(),
                 section: String::new(),
                 line: 5,
+                end_line: None,
                 side: "RIGHT".into(),
+                source: AnnotationSource::Diff,
                 snippet: String::new(),
                 body: "Commit comment".into(),
                 author: None,

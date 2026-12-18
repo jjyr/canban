@@ -4,13 +4,15 @@ use super::context::{
 };
 use super::git_ops;
 use super::model::{
-    AnchorEdge, AutoFoldReason, DiffLine, LineTarget, PendingInlineComment, auto_fold_reason,
-    parse_unified_hunks,
+    AnchorEdge, AnnotationSource, AutoFoldReason, DiffHunk, DiffLine, LineTarget,
+    PendingInlineComment, auto_fold_reason, parse_unified_hunks,
 };
 use super::sidebar::LayoutDensity;
 use crate::presenter::*;
 use canban_ui_kit::tokens::*;
 use canban_ui_kit::*;
+use nsh_base::editor::{Editor, EditorApi};
+use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -35,8 +37,12 @@ fn multiline_comment_input(
             nsh_base::editor()
                 .value(move || Some(value.get().into()))
                 .on_change(move |v: &SharedString| value.set(v.to_string()))
-                .on_focus(move |_: &()| focused.set(true))
-                .on_blur(move |_: &()| focused.set(false))
+                .on_focus(move |_: &()| {
+                    let _ = focused.try_set(true);
+                })
+                .on_blur(move |_: &()| {
+                    let _ = focused.try_set(false);
+                })
                 .accessibility_label(label_text)
                 .placeholder(placeholder)
                 .line_numbers(false)
@@ -1211,7 +1217,10 @@ fn code_content(
         };
         let unrendered_comments: Vec<_> = pending
             .iter()
-            .filter(|item| !is_expanded(&super::model::diff_key(&item.section, &item.path)))
+            .filter(|item| {
+                item.source == AnnotationSource::Diff
+                    && !is_expanded(&super::model::diff_key(&item.section, &item.path))
+            })
             .collect();
         let unrendered_composer = active
             .filter(|target| !is_expanded(&super::model::diff_key(&target.section, &target.path)));
@@ -1358,15 +1367,71 @@ fn file_fold_title(section: &str, path: &str) -> String {
 }
 
 fn open_file_comment_composer(st: super::State, path: String, section: String) {
+    let key = super::model::diff_key(&section, &path);
+    st.collapsed_files.update(|set| {
+        set.remove(&key);
+    });
     st.active_line.set(Some(LineTarget {
         path,
         section,
-        line: 1,
+        line: 0,
+        end_line: None,
         side: "RIGHT".into(),
+        source: AnnotationSource::Diff,
         snippet: String::new(),
         editing_author: None,
+        editing_id: None,
     }));
     st.line_draft.set(String::new());
+}
+
+fn extract_hunk_range_snippet(
+    hunks: &[DiffHunk],
+    cached_file: Option<&super::cache::CachedFileLines>,
+    side: &str,
+    start: u64,
+    end: u64,
+) -> String {
+    let mut by_line: BTreeMap<u64, String> = BTreeMap::new();
+    for hunk in hunks {
+        for dl in &hunk.lines {
+            if dl.kind == '\\' {
+                continue;
+            }
+            let (matches_side, line_opt) = if side == "LEFT" {
+                (dl.kind == '-' || dl.kind == ' ', dl.old_line)
+            } else {
+                (
+                    dl.kind == '+' || dl.kind == ' ',
+                    dl.new_line.or(dl.old_line),
+                )
+            };
+            if matches_side
+                && let Some(ln) = line_opt
+                && ln >= start
+                && ln <= end
+            {
+                by_line.entry(ln).or_insert_with(|| dl.text.clone());
+            }
+        }
+    }
+    if let Some(cached) = cached_file {
+        for ln in start..=end {
+            if by_line.len() >= 12 {
+                break;
+            }
+            if !by_line.contains_key(&ln)
+                && let Some(raw) = cached.lines.get(ln.saturating_sub(1) as usize)
+            {
+                by_line.insert(ln, raw.clone());
+            }
+        }
+    }
+    by_line
+        .into_values()
+        .take(12)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn can_stage_file(item: &FileCardItem) -> bool {
@@ -1599,6 +1664,19 @@ fn render_file_header(
 
     let openable = can_open_in_files(ui, ctx);
     let jump_line = first_changed_line(&ctx.hunks);
+    {
+        let comment_path = path.clone();
+        let comment_section = section.clone();
+        let (wrapper, btn) = compact_file_action_button(
+            "Add file comment",
+            format!("Add file comment on {}", ctx.path),
+            icon_tinted(Icon::MessageSquare, MUTED)
+                .w(px(12.))
+                .h(px(12.)),
+            move || open_file_comment_composer(st, comment_path.clone(), comment_section.clone()),
+        );
+        right = right.child(wrapper.child(btn));
+    }
     if openable {
         let open_ctx = ctx.clone();
         let (wrapper, btn) = compact_file_action_button(
@@ -1778,7 +1856,11 @@ fn render_file_card(
     let file_pending = computed(move || {
         st.pending_comments.with(|all| {
             all.iter()
-                .filter(|c| c.path == pend_path && c.section == pend_section)
+                .filter(|c| {
+                    c.source == AnnotationSource::Diff
+                        && c.path == pend_path
+                        && c.section == pend_section
+                })
                 .cloned()
                 .collect::<Vec<_>>()
         })
@@ -1967,13 +2049,19 @@ fn render_file_body(
     }
     let mut pending_by_line: HashMap<(u64, &str), Vec<&PendingInlineComment>> = HashMap::new();
     for item in pending_all {
-        pending_by_line
-            .entry((item.line, item.side.as_str()))
-            .or_default()
-            .push(item);
+        if item.line > 0 {
+            pending_by_line
+                .entry((item.anchor_line(), item.side.as_str()))
+                .or_default()
+                .push(item);
+        }
     }
 
     let mut rendered_comment_ids = BTreeSet::new();
+    let active_editing_id = active_line.as_ref().and_then(|t| t.editing_id.clone());
+    if let Some(ref edit_id) = active_editing_id {
+        rendered_comment_ids.insert(edit_id.clone());
+    }
 
     let body = if ctx.patch.trim().is_empty() {
         view().p_3().child(muted("No textual diff")).into_element()
@@ -2326,55 +2414,126 @@ fn render_diff_line_row(
             .unwrap_or_else(|| "    ".into());
         format!("{old_str} {new_str}")
     };
-    let gutter_w = if is_compact { 38. } else { 74. };
+    let gutter_w = if is_compact { 48. } else { 84. };
     let prefix = dl.kind;
     let snippet_for_target = dl.text.clone();
     let line_path = ctx.path.clone();
     let line_section = ctx.section.clone();
     let side_owned = comment_side.to_owned();
+    let in_active_range = active_line.as_ref().is_some_and(|target| {
+        target.side == comment_side
+            && target
+                .normalized_range()
+                .is_some_and(|(start, end)| comment_line >= start && comment_line <= end)
+    });
 
     let text_col = match dl.kind {
         '+' => SUCCESS,
         '-' => DANGER,
         _ => TEXT,
     };
-    let row_bg = match dl.kind {
-        '+' => SUCCESS_SURFACE,
-        '-' => DANGER_SURFACE,
-        _ => CLEAR,
+    let row_bg = if in_active_range {
+        SELECTED
+    } else {
+        match dl.kind {
+            '+' => SUCCESS_SURFACE,
+            '-' => DANGER_SURFACE,
+            _ => CLEAR,
+        }
     };
 
+    let row_hovered = signal(false);
     let open_comment_path = line_path.clone();
     let open_comment_section = line_section.clone();
     let open_comment_side = side_owned.clone();
     let open_comment_snippet = snippet_for_target.clone();
-    let gutter_btn = canban_ui_kit::press_target()
+    let hunks_for_gutter = ctx.hunks.clone();
+    let cache_key_for_gutter = ctx.cache_key();
+    let gutter_btn = canban_ui_kit::press_target_view()
         .w(px(gutter_w))
         .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .px_0p5()
         .rounded(px(3.))
-        .bg(CLEAR)
+        .bg(if in_active_range { SELECTED } else { CLEAR })
         .hover(|s| s.bg(CARD_HOVER))
         .focus(|s| s.border_1().border_color(ACCENT))
-        .accessibility_label(format!(
+        .label(format!(
             "Add review comment on {} line {comment_line}",
             ctx.path
         ))
-        .on_press(move |_: &()| {
+        .on_press(move |ev: &PressEvent| {
+            if ev.modifiers.shift
+                && let Some(cur) = st.active_line.get_untracked()
+                && cur.path == open_comment_path
+                && cur.section == open_comment_section
+                && cur.side == open_comment_side
+                && cur.line > 0
+            {
+                let anchor_start = cur.line;
+                let start = anchor_start.min(comment_line);
+                let end = anchor_start.max(comment_line);
+                let cached = st.file_lines_cache.with(|c| c.get(&cache_key_for_gutter));
+                let range_snippet = extract_hunk_range_snippet(
+                    &hunks_for_gutter,
+                    cached.as_ref(),
+                    &open_comment_side,
+                    start,
+                    end,
+                );
+                st.active_line.set(Some(LineTarget {
+                    path: cur.path,
+                    section: cur.section,
+                    line: start,
+                    end_line: (end > start).then_some(end),
+                    side: cur.side,
+                    source: AnnotationSource::Diff,
+                    snippet: if range_snippet.is_empty() {
+                        open_comment_snippet.clone()
+                    } else {
+                        range_snippet
+                    },
+                    editing_author: cur.editing_author,
+                    editing_id: cur.editing_id,
+                }));
+                return;
+            }
             st.active_line.set(Some(LineTarget {
                 path: open_comment_path.clone(),
                 section: open_comment_section.clone(),
                 line: comment_line,
+                end_line: None,
                 side: open_comment_side.clone(),
+                source: AnnotationSource::Diff,
                 snippet: open_comment_snippet.clone(),
                 editing_author: None,
+                editing_id: None,
             }));
             st.line_draft.set(String::new());
         })
         .child(
+            text("+")
+                .font_family(MONO_FONT)
+                .text_size(px(11.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ACCENT)
+                .w(px(10.))
+                .flex_shrink_0()
+                .opacity(move || {
+                    if row_hovered.get() || in_active_range {
+                        1.0_f32
+                    } else {
+                        0.0_f32
+                    }
+                }),
+        )
+        .child(
             label(gutter_text)
                 .font_family(MONO_FONT)
                 .text_size(px(11.))
-                .text_color(MUTED),
+                .text_color(if in_active_range { ACCENT } else { MUTED }),
         );
 
     let jump_line = dl.new_line.or(dl.old_line);
@@ -2391,6 +2550,12 @@ fn render_diff_line_row(
         .gap(px(if is_compact { 6. } else { 8. }))
         .bg(row_bg)
         .hover(|s| s.bg(SELECTED))
+        .on_mouse_enter(move |_: &MouseEvent| {
+            let _ = row_hovered.try_set(true);
+        })
+        .on_mouse_leave(move |_: &MouseEvent| {
+            let _ = row_hovered.try_set(false);
+        })
         .on_context_menu(move |ev: &nsh_core::ContextMenuEvent| {
             use nsh_core::element::desktop::{MenuItem, popup_menu_at};
             let pos = ev.page_position;
@@ -2407,9 +2572,12 @@ fn render_diff_line_row(
                             path: c_path.clone(),
                             section: c_section.clone(),
                             line: comment_line,
+                            end_line: None,
                             side: c_side.clone(),
+                            source: AnnotationSource::Diff,
                             snippet: c_snippet.clone(),
                             editing_author: None,
+                            editing_id: None,
                         }));
                         st.line_draft.set(String::new());
                     }),
@@ -2606,11 +2774,10 @@ fn render_diff_line_row(
         }
     }
 
-    // Render active inline composer right beneath the clicked line
-    if active_line
-        .as_ref()
-        .is_some_and(|target| target.line == comment_line && target.side == comment_side)
-        && let Some(target) = active_line.take()
+    // Render active inline composer right beneath the clicked line (or range end line)
+    if active_line.as_ref().is_some_and(|target| {
+        target.line > 0 && target.anchor_line() == comment_line && target.side == comment_side
+    }) && let Some(target) = active_line.take()
     {
         builder.push_full_width(inline_composer_box(ui, target));
     }
@@ -2639,7 +2806,8 @@ fn render_pending_comment_card_with_jump(
     } else {
         Tone::Info
     };
-    let side_note = if item.side == "LEFT" { " (LEFT)" } else { "" };
+    let side_note = if item.side == "LEFT" { " (old)" } else { "" };
+    let file_note = if item.line == 0 { " (file)" } else { "" };
     let section_note = if item.section.is_empty() {
         String::new()
     } else {
@@ -2668,16 +2836,16 @@ fn render_pending_comment_card_with_jump(
         .child(
             compact_action("Edit", Variant::Quiet, move |_| {
                 let cur = edit_item.clone();
-                st.pending_comments.update(|list| {
-                    list.retain(|x| x.id != cur.id);
-                });
                 st.active_line.set(Some(LineTarget {
                     path: cur.path,
                     section: cur.section,
                     line: cur.line,
+                    end_line: cur.end_line,
                     side: cur.side,
+                    source: cur.source,
                     snippet: cur.snippet,
                     editing_author: cur.author,
+                    editing_id: Some(cur.id),
                 }));
                 st.line_draft.set(cur.body);
             })
@@ -2691,17 +2859,49 @@ fn render_pending_comment_card_with_jump(
             super::sync_pending_draft_to_server(ui);
         }));
     let is_compact = st.compact.get_untracked();
-    let card = if is_compact {
+    let loc_txt = format!(
+        "{}{file_note}{side_note}{section_note}",
+        item.location_display()
+    );
+    let content_col = view()
+        .flex_1()
+        .min_w(px(0.))
+        .flex_col()
+        .gap_1p5()
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .child(status(badge_label, tone))
+                        .child(muted(loc_txt).font_family(MONO_FONT).text_size(px(11.))),
+                )
+                .child(actions),
+        )
+        .child(
+            canban_ui_kit::markdown::reader(move || body_txt.clone()).on_link_press(
+                move |e: &nsh_base::TextViewLinkPressEvent| crate::links::open(ui, &e.url),
+            ),
+        );
+    if is_compact {
         view()
             .w_full()
             .min_w(px(0.))
-            .px_2()
-            .py_1p5()
+            .flex_row()
             .border_t_1()
             .border_b_1()
-            .border_color(ACCENT)
+            .border_color(BORDER)
             .bg(SURFACE)
-            .gap_1p5()
+            .child(view().w(px(2.)).flex_shrink_0().bg(ACCENT))
+            .child(content_col.px_2().py_1p5())
     } else {
         view()
             .mx_4()
@@ -2711,60 +2911,258 @@ fn render_pending_comment_card_with_jump(
             .border_1()
             .border_color(ACCENT)
             .bg(SURFACE)
-            .gap_1p5()
-    };
-    card.child(
-        view()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1p5()
-                    .child(status(badge_label, tone))
-                    .child(
-                        muted(format!(
-                            "{}:{}{side_note}{section_note}",
-                            item.path, item.line
-                        ))
-                        .font_family(MONO_FONT)
-                        .text_size(px(11.)),
-                    ),
-            )
-            .child(actions),
-    )
-    .child(
-        canban_ui_kit::markdown::reader(move || body_txt.clone()).on_link_press(
-            move |e: &nsh_base::TextViewLinkPressEvent| crate::links::open(ui, &e.url),
-        ),
-    )
+            .child(content_col)
+    }
+}
+
+fn commit_inline_composer(ui: Ui, target: &LineTarget) {
+    let st = ui.review_state;
+    let body = st.line_draft.get_untracked();
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    super::ensure_active_draft_scope(ui);
+    let trimmed_owned = trimmed.to_owned();
+    st.pending_comments.update(|list| {
+        if let Some(ref edit_id) = target.editing_id
+            && let Some(existing) = list.iter_mut().find(|c| &c.id == edit_id)
+        {
+            existing.line = target.line;
+            existing.end_line = target.end_line;
+            existing.snippet = target.snippet.clone();
+            existing.body = trimmed_owned.clone();
+            existing.edited_by_user = existing.author.is_some();
+            return;
+        }
+        list.push(PendingInlineComment {
+            id: canban_types::id(),
+            path: target.path.clone(),
+            section: target.section.clone(),
+            line: target.line,
+            end_line: target.end_line,
+            side: target.side.clone(),
+            source: target.source,
+            snippet: target.snippet.clone(),
+            body: trimmed_owned,
+            author: target.editing_author.clone(),
+            edited_by_user: target.editing_author.is_some(),
+        });
+    });
+    st.active_line.set(None);
+    st.line_draft.set(String::new());
+    super::sync_pending_draft_to_server(ui);
 }
 
 fn inline_composer_box(ui: Ui, target: LineTarget) -> View {
     let st = ui.review_state;
     let is_compact = st.compact.get_untracked();
-    let loc_label = format!(
-        "{}:{} ({})",
-        target.path,
-        target.line,
-        if target.side == "LEFT" { "old" } else { "new" }
+    let side_note = if target.line > 0 && target.side == "LEFT" {
+        " (old)"
+    } else {
+        ""
+    };
+    let loc_label = format!("{}{side_note}", target.location_display());
+    let is_editing = target.editing_id.is_some();
+    let submit_label = if is_editing {
+        "Save"
+    } else if is_compact {
+        "Add"
+    } else {
+        "Add to Review"
+    };
+
+    let editor_ref: ComponentRef<Editor> = component_ref();
+    let focused = signal(false);
+    ui.spawn(async move {
+        next_frame().await;
+        if let Some(api) = editor_ref.api::<EditorApi>() {
+            api.focus();
+        }
+    });
+
+    let key_target = target.clone();
+    effect(move || {
+        if !focused.get() {
+            return;
+        }
+        let kt = key_target.clone();
+        on_key_with(
+            "mod+enter",
+            KeyOptions {
+                when: When::Always,
+                over_focused: OverFocused::Always,
+                ..Default::default()
+            },
+            move |_| commit_inline_composer(ui, &kt),
+        );
+        on_key_with(
+            "escape",
+            KeyOptions {
+                when: When::Always,
+                over_focused: OverFocused::Always,
+                ..Default::default()
+            },
+            move |_| {
+                st.active_line.set(None);
+                st.line_draft.set(String::new());
+            },
+        );
+    });
+
+    let input_h = if is_compact { 56. } else { 72. };
+    let editor_box = if is_compact {
+        view()
+            .h(px(input_h))
+            .min_w(px(0.))
+            .bg(BACKGROUND)
+            .border_b_1()
+            .border_color(move || if focused.get() { ACCENT } else { BORDER })
+            .overflow_hidden()
+            .child(
+                nsh_base::editor()
+                    .component_ref(&editor_ref)
+                    .value(move || Some(st.line_draft.get().into()))
+                    .on_change(move |v: &SharedString| st.line_draft.set(v.to_string()))
+                    .on_focus(move |_: &()| {
+                        let _ = focused.try_set(true);
+                    })
+                    .on_blur(move |_: &()| {
+                        let _ = focused.try_set(false);
+                    })
+                    .accessibility_label("Inline review comment")
+                    .placeholder("Add a comment…")
+                    .line_numbers(false)
+                    .folding(false)
+                    .soft_wrap(true)
+                    .active_line(false)
+                    .indent_guides(false)
+                    .auto_close(false)
+                    .auto_indent(false)
+                    .font_size(px(12.5))
+                    .line_height(px(18.))
+                    .text_color(TEXT)
+                    .px_2()
+                    .py_1()
+                    .size_full(),
+            )
+    } else {
+        view()
+            .h(px(input_h))
+            .min_w(px(0.))
+            .rounded(px(RADIUS))
+            .border_1()
+            .border_color(move || if focused.get() { ACCENT } else { BORDER })
+            .bg(BACKGROUND)
+            .overflow_hidden()
+            .child(
+                nsh_base::editor()
+                    .component_ref(&editor_ref)
+                    .value(move || Some(st.line_draft.get().into()))
+                    .on_change(move |v: &SharedString| st.line_draft.set(v.to_string()))
+                    .on_focus(move |_: &()| {
+                        let _ = focused.try_set(true);
+                    })
+                    .on_blur(move |_: &()| {
+                        let _ = focused.try_set(false);
+                    })
+                    .accessibility_label("Inline review comment")
+                    .placeholder("Add a comment…")
+                    .line_numbers(false)
+                    .folding(false)
+                    .soft_wrap(true)
+                    .active_line(false)
+                    .indent_guides(false)
+                    .auto_close(false)
+                    .auto_indent(false)
+                    .font_size(px(12.5))
+                    .line_height(px(18.))
+                    .text_color(TEXT)
+                    .px_2()
+                    .py_1()
+                    .size_full(),
+            )
+    };
+
+    let submit_target = target.clone();
+    let snippet_preview = target.snippet.trim().to_owned();
+    let mut inner = view().flex_1().min_w(px(0.)).flex_col().gap_1p5().child(
+        view()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_1()
+            .child(
+                label(loc_label)
+                    .font_family(MONO_FONT)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .truncate()
+                    .min_w(px(0.))
+                    .flex_1(),
+            )
+            .child(chrome_button(
+                Icon::Close,
+                "Cancel inline comment",
+                move |_| {
+                    st.active_line.set(None);
+                    st.line_draft.set(String::new());
+                },
+            )),
     );
-    let container = if is_compact {
+    if !snippet_preview.is_empty() && target.end_line.is_some() {
+        let first_line = snippet_preview.lines().next().unwrap_or("").trim();
+        let line_count = snippet_preview.lines().count();
+        let preview_txt = if line_count > 1 {
+            format!("{first_line} (+{} lines)", line_count - 1)
+        } else {
+            first_line.to_owned()
+        };
+        inner = inner.child(
+            muted(preview_txt)
+                .font_family(MONO_FONT)
+                .text_size(px(11.))
+                .truncate()
+                .min_w(px(0.)),
+        );
+    }
+    inner = inner.child(editor_box).child(
+        view()
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .gap_1p5()
+            .child(
+                compact_action("Cancel", Variant::Quiet, move |_| {
+                    st.active_line.set(None);
+                    st.line_draft.set(String::new());
+                })
+                .accessibility_label("Cancel diff annotation"),
+            )
+            .child(
+                compact_action(submit_label, Variant::Primary, move |_| {
+                    commit_inline_composer(ui, &submit_target);
+                })
+                .accessibility_label(if is_editing {
+                    "Save diff annotation"
+                } else {
+                    "Add diff annotation"
+                })
+                .disabled(move || st.line_draft.with(|s| s.trim().is_empty())),
+            ),
+    );
+
+    if is_compact {
         view()
             .w_full()
             .min_w(px(0.))
-            .px_2()
-            .py_2()
+            .flex_row()
             .border_t_1()
             .border_b_1()
-            .border_color(ACCENT)
+            .border_color(BORDER)
             .bg(INSET)
-            .gap_1p5()
+            .child(view().w(px(2.)).flex_shrink_0().bg(ACCENT))
+            .child(inner.px_2().py_1p5())
     } else {
         view()
             .mx_4()
@@ -2774,76 +3172,8 @@ fn inline_composer_box(ui: Ui, target: LineTarget) -> View {
             .border_1()
             .border_color(ACCENT)
             .bg(INSET)
-            .gap_2()
-    };
-    container
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_1()
-                .child(
-                    label(loc_label)
-                        .font_family(MONO_FONT)
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .truncate()
-                        .min_w(px(0.))
-                        .flex_1(),
-                )
-                .child(chrome_button(
-                    Icon::Close,
-                    "Cancel inline comment",
-                    move |_| {
-                        st.active_line.set(None);
-                        st.line_draft.set(String::new());
-                    },
-                )),
-        )
-        .child(multiline_comment_input(
-            st.line_draft,
-            "Inline review comment",
-            "Add a comment…",
-            if is_compact { 64. } else { 72. },
-        ))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap_2()
-                .child(compact_action("Cancel", Variant::Quiet, move |_| {
-                    st.active_line.set(None);
-                    st.line_draft.set(String::new());
-                }))
-                .child(
-                    compact_action("Add to Review", Variant::Primary, move |_| {
-                        let body = st.line_draft.get_untracked();
-                        if body.trim().is_empty() {
-                            return;
-                        }
-                        super::ensure_active_draft_scope(ui);
-                        st.pending_comments.update(|list| {
-                            list.push(PendingInlineComment {
-                                id: canban_types::id(),
-                                path: target.path.clone(),
-                                section: target.section.clone(),
-                                line: target.line,
-                                side: target.side.clone(),
-                                snippet: target.snippet.clone(),
-                                body: body.trim().to_owned(),
-                                author: target.editing_author.clone(),
-                                edited_by_user: target.editing_author.is_some(),
-                            });
-                        });
-                        st.active_line.set(None);
-                        st.line_draft.set(String::new());
-                        super::sync_pending_draft_to_server(ui);
-                    })
-                    .disabled(move || st.line_draft.with(|s| s.trim().is_empty())),
-                ),
-        )
+            .child(inner)
+    }
 }
 
 fn remote_pr_comment_editor(ui: Ui, comment_id: u64, pr_target: Option<Value>) -> View {

@@ -39,6 +39,7 @@ mod ui_hover_stability;
 pub mod ui_perf_async;
 pub mod web_flaky_reconnect_and_stream;
 pub mod web_gateway_lifecycle;
+pub mod workbench_annotations;
 pub mod workflow_bot_acp_execution;
 pub mod workflow_faults;
 pub mod workspaces_delivery;
@@ -100,6 +101,7 @@ pub enum Scenario {
     ChannelMultiplatformAndAcpMode,
     CodexSubagent,
     SubagentSwarmUi,
+    WorkbenchAnnotations,
     Chaos,
 }
 
@@ -143,6 +145,7 @@ impl Scenario {
         Scenario::ChannelMultiplatformAndAcpMode,
         Scenario::CodexSubagent,
         Scenario::SubagentSwarmUi,
+        Scenario::WorkbenchAnnotations,
     ];
 
     pub fn name(&self) -> &'static str {
@@ -186,6 +189,7 @@ impl Scenario {
             Scenario::ChannelMultiplatformAndAcpMode => "channel_multiplatform_and_acp_mode",
             Scenario::CodexSubagent => "codex_subagent",
             Scenario::SubagentSwarmUi => "subagent_swarm_ui",
+            Scenario::WorkbenchAnnotations => "workbench_annotations",
             Scenario::Chaos => "chaos",
         }
     }
@@ -261,6 +265,7 @@ impl Scenario {
             }
             "codex_subagent" | "codex" => Ok(Scenario::CodexSubagent),
             "subagent_swarm_ui" | "orchestration_ui" => Ok(Scenario::SubagentSwarmUi),
+            "workbench_annotations" | "annotations" => Ok(Scenario::WorkbenchAnnotations),
             "chaos" | "fuzz" => Ok(Scenario::Chaos),
             other => bail!(
                 "Unknown scenario '{other}'. Expected one of: card_automation, remote_faults, github_sync, client_pages, env_sync, herdr_lifecycle, reclaim, notifications, schedules_and_budget, workflow_faults, multi_client_sync, transport_auth, workspaces_delivery, project_import_export, sessions_and_adoption, review_and_events, scheduler_cross_contention, ui_hover_stability, ui_perf_async, acp_lifecycle_recovery, mcp_permission_and_security, bot_kanban_decoupling, chat_to_kanban_delivery, multihost_chief_aggregation, multi_host_web_payload, web_flaky_reconnect_and_stream, web_gateway_lifecycle, workflow_bot_acp_execution, channel_telegram_lifecycle, channel_security_and_formatting, chaos"
@@ -310,6 +315,7 @@ pub fn run_scenario(scenario: Scenario, seed: u64, ops: usize) -> Result<u64> {
         Scenario::ChannelMultiplatformAndAcpMode => channel_multiplatform_and_acp_mode::run(seed),
         Scenario::CodexSubagent => codex_subagent::run(seed),
         Scenario::SubagentSwarmUi => subagent_swarm_ui::run(seed),
+        Scenario::WorkbenchAnnotations => workbench_annotations::run(seed),
         Scenario::Chaos => chaos::run(seed, ops),
     }
 }
