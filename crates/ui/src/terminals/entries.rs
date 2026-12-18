@@ -319,6 +319,18 @@ impl Entry {
         }
         let has_agent = self.saved.agent_engine.is_some() || r.agent_status.is_some();
         if !has_agent {
+            if let Some(cmd) = self.saved.shell_command()
+                && cmd.exit_code.is_none()
+            {
+                let detail = if cmd.label.is_empty() {
+                    "A command is currently running in this shell.".to_owned()
+                } else {
+                    format!("`{}` is currently running in this shell.", cmd.label)
+                };
+                return Some(format!(
+                    "{detail} Closing this terminal terminates its live process."
+                ));
+            }
             return None;
         }
         let status = if r.connection != "connected" {
@@ -390,6 +402,14 @@ impl Entry {
             "unavailable".into()
         }
     }
+    pub fn has_running_shell_command(&self) -> bool {
+        !self.ended()
+            && self.agent.is_none()
+            && self
+                .saved
+                .shell_command()
+                .is_some_and(|cmd| cmd.exit_code.is_none())
+    }
     pub fn binding(&self) -> Option<Value> {
         if let Some(row) = &self.agent {
             return row_binding(row);
@@ -408,6 +428,26 @@ impl Entry {
         Some(
             json!({"id":self.saved.id,"core_id":r.core_id.as_ref()?,"terminal":r.terminal.as_ref()?,"read_only":!input_status.is_empty(),"input_status":input_status}),
         )
+    }
+    /// Binding used by the Right Workbench auxiliary Shell view.
+    /// Keeps the underlying `(core_id, terminal)` key stable after a shell exits
+    /// (`state == "finished"`) so the terminal view preserves its final scrollback
+    /// read-only until the user restarts or closes the exited tab.
+    pub fn workbench_binding(&self) -> Option<Value> {
+        if !self.ended() {
+            return self.binding();
+        }
+        if self.agent.is_some() {
+            return None;
+        }
+        let r = self.saved.runtime.as_ref()?;
+        Some(json!({
+            "id": self.saved.id,
+            "core_id": r.core_id.as_ref()?,
+            "terminal": r.terminal.as_ref()?,
+            "read_only": true,
+            "input_status": "Ended",
+        }))
     }
     /// Resolves the live PTY binding target using this entry's authoritative `host_id`
     /// rather than re-looking up `binding()["id"]` (which for Agent terminals is

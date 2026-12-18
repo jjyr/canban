@@ -132,12 +132,110 @@ pub(crate) fn launch_terminal_size(ui: Ui, for_card_split: bool) -> Option<(u16,
     }
 }
 
+pub(crate) fn estimate_terminal_size_for_pane_bounds(
+    pane_w: f32,
+    pane_h: f32,
+    font_size: u16,
+    cell_metrics_milli: Option<(u32, u32)>,
+) -> Option<(u16, u16)> {
+    if pane_w <= 60.0 || pane_h <= 40.0 {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    const PAD_X: f32 = 8.0;
+    #[cfg(not(target_os = "macos"))]
+    const PAD_X: f32 = 6.0;
+    const PAD_Y: f32 = 6.0;
+
+    let (cw, ch) = match cell_metrics_milli {
+        Some((wm, hm)) if wm >= 4000 && hm >= 8000 => (wm as f32 / 1000.0, hm as f32 / 1000.0),
+        _ => {
+            let sz = f32::from(font_size.clamp(9, 32));
+            ((sz * 0.60).max(4.0), (sz * 1.38).ceil().max(8.0))
+        }
+    };
+    let inner_w = (pane_w - PAD_X * 2.0).max(cw * 2.0);
+    let inner_h = (pane_h - PAD_Y * 2.0).max(ch);
+    let cols = (inner_w / cw).floor().clamp(20.0, 500.0) as u16;
+    let rows = (inner_h / ch).floor().clamp(5.0, 200.0) as u16;
+    Some((cols, rows))
+}
+
 pub(crate) fn attach_launch_size(params: &mut Value, ui: Ui, for_card_split: bool) {
     if params.get("size").is_none()
         && let Some((cols, rows)) = launch_terminal_size(ui, for_card_split)
     {
         params["size"] = json!({ "cols": cols, "rows": rows });
     }
+}
+
+pub(crate) fn attach_launch_size_for_bounds(
+    params: &mut Value,
+    ui: Ui,
+    pane_bounds: Option<(f32, f32)>,
+    for_card_split: bool,
+) {
+    if params.get("size").is_some() {
+        return;
+    }
+    if let Some((pane_w, pane_h)) = pane_bounds {
+        let font_size = ui.utility.with_untracked(|v| {
+            v["preferences"]["terminal_font_size"]
+                .as_u64()
+                .map(|n| n as u16)
+                .unwrap_or(crate::utilities::DEFAULT_TERMINAL_FONT_SIZE)
+        });
+        let cell_metrics = {
+            #[cfg(feature = "native-client")]
+            {
+                canban_terminal::last_cell_metrics_milli()
+            }
+            #[cfg(not(feature = "native-client"))]
+            {
+                None
+            }
+        };
+        if let Some((cols, rows)) =
+            estimate_terminal_size_for_pane_bounds(pane_w, pane_h, font_size, cell_metrics)
+        {
+            params["size"] = json!({ "cols": cols, "rows": rows });
+            return;
+        }
+    }
+    attach_launch_size(params, ui, for_card_split);
+}
+
+#[derive(Clone, Copy)]
+struct WorkbenchDismissedShells(Signal<std::collections::BTreeSet<String>>);
+
+pub(crate) fn workbench_dismissed_shells(ui: Ui) -> Signal<std::collections::BTreeSet<String>> {
+    if let Some(existing) = ui.owner.run(use_context::<WorkbenchDismissedShells>) {
+        return existing.0;
+    }
+    ui.owner.run(|| {
+        let sig = signal(std::collections::BTreeSet::new());
+        provide_context(WorkbenchDismissedShells(sig));
+        sig
+    })
+}
+
+pub(crate) fn mark_workbench_shell_dismissed(ui: Ui, id: &str) {
+    if id.is_empty() {
+        return;
+    }
+    let sig = workbench_dismissed_shells(ui);
+    if !sig.with_untracked(|s| s.contains(id)) {
+        sig.update(|s| {
+            s.insert(id.to_owned());
+        });
+    }
+}
+
+pub(crate) fn open_rename_dialog(ui: Ui, id: String) {
+    if id.is_empty() {
+        return;
+    }
+    ui.terminal_rename.set(Some(id));
 }
 
 pub fn watch(ui: Ui) {
@@ -648,6 +746,7 @@ pub(crate) fn begin_optimistic_close(ui: Ui, id: &str) -> Option<OptimisticClose
     if id.is_empty() || ui.closing_terminals.with_untracked(|c| c.contains(id)) {
         return None;
     }
+    mark_workbench_shell_dismissed(ui, id);
     ui.terminal_close_confirm.set(None);
     let entry = ui
         .terminal_entries
@@ -739,6 +838,7 @@ pub fn close_entry_confirmed(ui: Ui, id: &str) {
         return;
     }
     if !ui.has_rpc_dispatcher() {
+        mark_workbench_shell_dismissed(ui, id);
         ui.terminal_close_confirm.set(None);
         ui.snapshot.update(|s| {
             mark_entry_finished_in_snapshot(s, id);
