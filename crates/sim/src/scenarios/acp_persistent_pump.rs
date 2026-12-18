@@ -47,6 +47,7 @@ pub const ACP_PERSISTENT_PUMP_REQUIRED_COVERAGE: &[&str] = &[
     "acp_pump.idle_burst_no_backpressure_deadlock_verified",
     "acp_pump.idle_closed_evict_and_respawn_verified",
     "acp_pump.idle_commands_and_empty_noop_verified",
+    "acp_pump.idle_swarm_updates_zero_ghost_message_verified",
     "oracle.bots_invariants_checked",
     "oracle.quiescent_invariants_checked",
 ];
@@ -140,13 +141,40 @@ pub fn run(seed: u64) -> Result<u64> {
         let acp = world.servers[REMOTE_HOST].acp.clone();
 
         // ---------------------------------------------------------------------
-        // Turn 1: establish warm idle ACP session.
+        // Turn 1: establish warm idle ACP session with an active agy swarm anchor.
         // ---------------------------------------------------------------------
         acp.enqueue_turn(SimAcpScriptedTurn {
-            updates: vec![json!({
-                "sessionUpdate": "agent_message_chunk",
-                "content": { "type": "text", "text": "Swarm workers spawned; waiting asynchronously." }
-            })],
+            updates: vec![
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-pump-swarm-title",
+                    "title": "swarm",
+                    "status": "completed",
+                    "rawInput": {
+                        "action": "title",
+                        "title": "Async Pump Swarm"
+                    }
+                }),
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-pump-swarm-add",
+                    "title": "swarm",
+                    "status": "completed",
+                    "rawInput": {
+                        "action": "add",
+                        "name": "worker-1",
+                        "brief": "Run background audit"
+                    },
+                    "rawOutput": {
+                        "conversation_id": "worker-conv-pump-1",
+                        "seq": 1
+                    }
+                }),
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Swarm workers spawned; waiting asynchronously." }
+                }),
+            ],
             ..SimAcpScriptedTurn::default()
         });
         let send1 = remote_call(
@@ -181,6 +209,60 @@ pub fn run(seed: u64) -> Result<u64> {
                 .has_live_acp_session(&raw_thread_id),
             "expected warm live ACP session after turn 1"
         );
+        oracle.check_step_invariants(world)?;
+
+        // ---------------------------------------------------------------------
+        // Case 0 (Red-Team regression): Idle agy swarm updates on an existing active
+        // SwarmGroup anchored on Turn 1 must update the existing SwarmGroup & Turn 1
+        // SwarmAnchor with ZERO ghost empty assistant message (including folded
+        // tool_call_update omitting `title`).
+        // ---------------------------------------------------------------------
+        let msg_count_before_swarm_idle = list_thread_messages(world, &thread_id)?.len();
+        acp.inject_unsolicited_action(
+            &provider_sid_1,
+            SimAcpUnsolicitedAction::SessionUpdate(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-idle-swarm-post",
+                "title": "post_message",
+                "status": "completed",
+                "rawInput": { "text": "@worker-1 Idle board ping" },
+                "rawOutput": { "seq": 2 }
+            })),
+        )?;
+        acp.inject_unsolicited_action(
+            &provider_sid_1,
+            SimAcpUnsolicitedAction::SessionUpdate(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-idle-swarm-wait",
+                "title": "swarm_wait",
+                "status": "running",
+                "rawInput": { "since": 2 }
+            })),
+        )?;
+        acp.inject_unsolicited_action(
+            &provider_sid_1,
+            SimAcpUnsolicitedAction::SessionUpdate(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-idle-swarm-wait",
+                "status": "completed"
+            })),
+        )?;
+        world.advance(Duration::from_millis(2_500))?;
+        let msgs_after_swarm_idle = list_thread_messages(world, &thread_id)?;
+        ensure!(
+            msgs_after_swarm_idle.len() == msg_count_before_swarm_idle,
+            "idle swarm updates on active swarm must NOT create ghost assistant messages (before={msg_count_before_swarm_idle}, after={}): {msgs_after_swarm_idle:?}",
+            msgs_after_swarm_idle.len()
+        );
+        let swarms_val = remote_call(world, "swarm.list", json!({ "thread_id": thread_id }))?;
+        let swarms_arr = swarms_val["swarms"]
+            .as_array()
+            .context("swarm.list missing swarms array")?;
+        ensure!(
+            swarms_arr.len() == 1 && swarms_arr[0]["board_head_seq"].as_u64().unwrap_or(0) >= 2,
+            "expected idle swarm post_message to advance existing SwarmGroup board_head_seq >= 2: {swarms_val}"
+        );
+        world.hit("acp_pump.idle_swarm_updates_zero_ghost_message_verified");
         oracle.check_step_invariants(world)?;
 
         // ---------------------------------------------------------------------
