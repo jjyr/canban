@@ -324,20 +324,5 @@ pub fn build_update_base(snapshot: &Snapshot, card_id: &str, params: &Value) -> 
 
 /// Whether `method` responses are stored in and served from the per-host bounded read cache.
 pub fn is_read_cacheable_method(method: &str) -> bool {
-    matches!(
-        method,
-        "timeline.list"
-            | "chat.messages.list"
-            | "git.compare"
-            | "git.refs"
-            | "git.log"
-            | "git.commit_detail"
-            | "review.preview"
-            | "git.file_lines"
-            | "acp.runtimes.list"
-            | "swarm.get"
-            | "swarm.board.list"
-            | "agent.runs.list"
-            | "agent.run.transcript"
-    )
+    canban_types::RpcPolicy::for_method(method).cacheable_read
 }

@@ -2838,23 +2838,7 @@ impl MultiHostClient {
                     _ => "local".into(),
                 };
             }
-            if method.starts_with("utilities.")
-                || method.starts_with("update.")
-                || method.starts_with("workflow.default.")
-                || method.starts_with("acp.runtimes.")
-                || method == "host.discover"
-                || method == "host.discover_canban"
-                || method == "activity.record"
-                || method.starts_with("github.auth.")
-                || matches!(
-                    method,
-                    "github.status"
-                        | "github.search"
-                        | "github.item"
-                        | "review.github_pr"
-                        | "review.github_pr_file"
-                )
-            {
+            if canban_types::RpcPolicy::for_method(method).local_only {
                 return "local".into();
             }
         }
@@ -3463,51 +3447,7 @@ impl MultiHostClient {
         ) {
             return;
         }
-        let is_read_only = matches!(
-            method,
-            "app.ping"
-                | "app.state"
-                | "runtime.state"
-                | "app.snapshot"
-                | "agent.catalog"
-                | "diagnostics.status"
-                | "diagnostics.logs"
-                | "directory.list"
-                | "project.detect_github"
-                | "project.archived.list"
-                | "project.export"
-                | "git.compare"
-                | "git.refs"
-                | "git.log"
-                | "git.commit_detail"
-                | "git.file_lines"
-                | "review.preview"
-                | "card.resolve.preview"
-                | "execution.output"
-                | "resource.read"
-                | "timeline.list"
-                | "activity.record"
-                | "insights.events"
-                | "insights.activity"
-                | "insights.activity_buckets"
-                | "env.preview"
-                | "host.env.keys"
-                | "usage.status"
-                | "usage.refresh"
-                | "viewer.presence"
-                | "chat.messages.list"
-                | "chat.threads.list"
-                | "acp.runtimes.list"
-                | "acp.commands.list"
-                | "bot.commands.list"
-                | "bot.memory.get"
-                | "agent.runs.list"
-                | "agent.run.transcript"
-                | "swarm.list"
-                | "swarm.get"
-                | "swarm.board.list"
-        );
-        if is_read_only {
+        if canban_types::RpcPolicy::for_method(method).read_only {
             self.qualify_remote_response(host_id, res);
             return;
         }

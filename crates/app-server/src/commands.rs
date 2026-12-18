@@ -142,32 +142,7 @@ impl AppServer {
 
     fn call_business(&self, method: &str, p: Value, defer_stop: bool) -> Result<Value> {
         if canban_updater::handoff::active(&self.home)
-            && !matches!(
-                method,
-                "app.ping"
-                    | "app.shutdown"
-                    | "app.state"
-                    | "runtime.state"
-                    | "app.snapshot"
-                    | "device.list"
-                    | "host.probe"
-                    | "host.discover"
-                    | "host.discover_canban"
-                    | "diagnostics.status"
-                    | "diagnostics.logs"
-                    | "update.state"
-                    | "utilities.state"
-                    | "usage.status"
-                    | "config.get"
-                    | "profile.presets"
-                    | "agent.catalog"
-                    | "draft.list"
-                    | "herdr.check"
-                    | "project.detect_github"
-                    | "workflow.default.get"
-                    | "viewer.presence"
-                    | "app.focus"
-            )
+            && !canban_types::RpcPolicy::for_method(method).upgrade_safe
         {
             bail!("Canban is upgrading; retry after the service handoff");
         }
