@@ -1056,6 +1056,11 @@ pub fn open_swarm_inspector(
     let initial_worker_for_batch = initial_worker_run_id.clone();
     orch.bump_all_gens();
     batch(move || {
+        orch.target.set(Some(InspectorTarget::Swarm {
+            thread_id: thread_id.clone(),
+            swarm_id: swarm_id.clone(),
+            title: clean_title,
+        }));
         // Mutual exclusion with Bot Settings drawer; host inside Right Workbench Swarm tab.
         ui.chats.drawer_open.set(false);
         #[cfg(not(target_arch = "wasm32"))]
@@ -1063,12 +1068,6 @@ pub fn open_swarm_inspector(
             ui.focused_pane().chats.drawer_open.set(false);
             crate::files::sidebar::open_tab(ui, crate::files::sidebar::WorkbenchTab::Swarm);
         }
-
-        orch.target.set(Some(InspectorTarget::Swarm {
-            thread_id: thread_id.clone(),
-            swarm_id: swarm_id.clone(),
-            title: clean_title,
-        }));
         orch.tab.set(initial_tab);
         orch.control_error.set(String::new());
         let switching_swarm = orch
@@ -1166,6 +1165,12 @@ pub fn open_subagent_inspector(
     };
     orch.bump_all_gens();
     batch(move || {
+        orch.target.set(Some(InspectorTarget::Subagent {
+            thread_id: thread_id.clone(),
+            run_id: run_id.clone(),
+            role: clean_role,
+            message_id: message_id.clone(),
+        }));
         // Mutual exclusion with Bot Settings drawer; host inside Right Workbench Swarm tab.
         ui.chats.drawer_open.set(false);
         #[cfg(not(target_arch = "wasm32"))]
@@ -1173,13 +1178,6 @@ pub fn open_subagent_inspector(
             ui.focused_pane().chats.drawer_open.set(false);
             crate::files::sidebar::open_tab(ui, crate::files::sidebar::WorkbenchTab::Swarm);
         }
-
-        orch.target.set(Some(InspectorTarget::Subagent {
-            thread_id: thread_id.clone(),
-            run_id: run_id.clone(),
-            role: clean_role,
-            message_id: message_id.clone(),
-        }));
         orch.tab.set(InspectorTab::Transcript);
         orch.control_error.set(String::new());
         orch.swarm_data.set(SwarmInspectorData::default());

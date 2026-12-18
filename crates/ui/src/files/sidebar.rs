@@ -299,10 +299,10 @@ pub(super) fn picker(ui: Ui) {
     }
 }
 
-pub(crate) fn workspace(ui: Ui, main: impl IntoElement) -> impl IntoElement {
+pub fn workspace(ui: Ui, main: impl IntoElement) -> impl IntoElement {
     const MIN_WORKBENCH: f32 = 280.;
     const MIN_MAIN: f32 = 376.;
-    let total = signal(0_f32);
+    let total = signal(ui.window_size.get_untracked().0);
     let preferred = signal(None::<f32>);
     let saved_standard = signal(None::<f32>);
     let open = ui.files.sidebar_open;

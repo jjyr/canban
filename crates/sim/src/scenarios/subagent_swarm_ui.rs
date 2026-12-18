@@ -578,6 +578,7 @@ fn mock_orchestration_rpc(
 ) -> Result<Value> {
     log.record(method, params.clone());
     match method {
+        "swarm.list" => Ok(json!({ "swarms": [] })),
         "swarm.get" => {
             let swarm_id = params["swarm_id"].as_str().unwrap_or("swarm-1");
             let thread_id = params["thread_id"].as_str().unwrap_or(SWARM_THREAD_ID);
@@ -1258,6 +1259,7 @@ fn DesktopOrchProbe(props: DesktopOrchProbeProps) -> impl IntoElement {
 
     batch(move || {
         ui.runtime_clock.set(NOW_MS);
+        ui.window_size.set((1360.0, 900.0));
         ui.apply_hosts(hosts);
         ui.snapshot.set(snap);
         ui.chats.acp_runtimes.set(build_runtimes_state());
@@ -1301,7 +1303,6 @@ fn DesktopOrchProbe(props: DesktopOrchProbeProps) -> impl IntoElement {
 
     view()
         .size_full()
-        .flex_row()
         .child(
             view()
                 .absolute()
@@ -1363,8 +1364,17 @@ fn DesktopOrchProbe(props: DesktopOrchProbeProps) -> impl IntoElement {
                     );
                 }),
         )
-        .child(rail::sidebar(ui))
-        .child(chats::screen(ui))
+        .child(canban_ui::files::sidebar::workspace(
+            ui,
+            view()
+                .size_full()
+                .flex_1()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .flex_row()
+                .child(rail::sidebar(ui))
+                .child(chats::screen(ui)),
+        ))
 }
 
 #[derive(Clone, PartialEq, Props)]
@@ -1390,6 +1400,7 @@ fn MobileOrchProbe(props: MobileOrchProbeProps) -> impl IntoElement {
     let push_tid = props.push_chat_thread.get_untracked();
     batch(move || {
         ui.runtime_clock.set(NOW_MS);
+        ui.window_size.set((1360.0, 900.0));
         ui.apply_hosts(hosts);
         ui.snapshot.set(snap);
         ui.chats.acp_runtimes.set(build_runtimes_state());
@@ -1555,38 +1566,22 @@ fn verify_desktop_full_swarm_and_inspector(trace: &mut EventTrace) -> Result<()>
         "Desktop sidebar active_orchestration mono counters missing: {texts:?}"
     );
 
-    // Open Swarm Inspector via REAL rendered "Inspect ↗" button on SwarmAnchor
+    // Open Swarm Inspector via REAL rendered "Inspect ↗" button on SwarmAnchor (defaults to Feed)
     mounted.press_text_exact(&mut core, &clock, "Inspect ↗")?;
     ensure!(
-        log.count("swarm.get") >= 1,
-        "pressing Inspect ↗ must call swarm.get"
-    );
-    let roster_texts = mounted.all_texts();
-    ensure!(
-        roster_texts.iter().any(|t| t.contains("WORKERS (3)")),
-        "Inspector Roster tab must render WORKERS count: {roster_texts:?}"
-    );
-    ensure!(
-        roster_texts.iter().any(|t| t.contains("PLAN (1/3)")),
-        "Inspector Roster tab must render PLAN progress"
-    );
-
-    // Switch to Board tab via REAL rendered "Board · 7" tab button -> fetches swarm.board.list
-    mounted.press_text_exact(&mut core, &clock, "Board · 7")?;
-    ensure!(
-        log.count("swarm.board.list") >= 1,
-        "pressing Board tab must call swarm.board.list"
+        log.count("swarm.get") >= 1 && log.count("swarm.board.list") >= 1,
+        "pressing Inspect ↗ must call swarm.get and swarm.board.list"
     );
     let board_texts = mounted.all_texts();
     ensure!(
         board_texts
             .iter()
             .any(|t| t.contains("Posted unified AgentRun")),
-        "Board tab must render latest board message"
+        "Feed tab must render latest board message: {board_texts:?}"
     );
     ensure!(
         board_texts.iter().any(|t| t.contains("↑ Load older")),
-        "Board tab with has_more=true must expose upward pagination"
+        "Feed tab with has_more=true must expose upward pagination"
     );
 
     // Trigger upward pagination via REAL rendered "↑ Load older" button
@@ -1606,43 +1601,47 @@ fn verify_desktop_full_swarm_and_inspector(trace: &mut EventTrace) -> Result<()>
         "older board messages must prepend into view"
     );
 
-    // Switch back to Roster via REAL rendered "Roster" tab button, emit OrchestrationDelta -> Board · 2!
+    // Switch to Roster via REAL rendered "Roster" tab button -> verify WORKERS · 3 & PLAN · 1/3
     mounted.press_text_exact(&mut core, &clock, "Roster")?;
+    let roster_texts = mounted.all_texts();
+    ensure!(
+        roster_texts.iter().any(|t| t.contains("WORKERS · 3")),
+        "Inspector Roster tab must render WORKERS count: {roster_texts:?}"
+    );
+    ensure!(
+        roster_texts.iter().any(|t| t.contains("PLAN · 1/3")),
+        "Inspector Roster tab must render PLAN progress: {roster_texts:?}"
+    );
     let board_calls_before = log.count("swarm.board.list");
     mounted.press_label(&mut core, &clock, "probe:emit-delta")?;
     ensure!(
         log.count("swarm.board.list") == board_calls_before,
-        "OrchestrationDelta while on Roster tab must refresh ONLY Roster, not Board"
-    );
-    let unread_texts = mounted.all_texts();
-    ensure!(
-        unread_texts.iter().any(|t| t.contains("Board · 2")),
-        "OrchestrationDelta board_head_seq=9 must show Board · 2 unread counter: {unread_texts:?}"
+        "OrchestrationDelta while on Roster tab must refresh ONLY Roster, not Feed"
     );
     record_coverage_hit("subagent_swarm_ui.orchestration_delta_narrow_refresh");
 
-    // Switching back to Board via REAL rendered "Board · 2" tab button clears unread and fetches after_seq=7
-    mounted.press_text_exact(&mut core, &clock, "Board · 2")?;
+    // Switching back to Feed via REAL rendered "Feed" tab button clears unread and fetches after_seq=7
+    mounted.press_text_exact(&mut core, &clock, "Feed")?;
     let after_calls = log.calls_for("swarm.board.list");
     ensure!(
         after_calls
             .iter()
             .any(|p| p.get("after_seq").and_then(Value::as_u64) == Some(7)),
-        "switching to Board tab with unread delta must fetch after_seq=7: {after_calls:?}"
+        "switching to Feed tab with unread delta must fetch after_seq=7: {after_calls:?}"
     );
 
-    // Switch to Transcript via REAL rendered "Transcript" tab button -> renders nested child link
-    mounted.press_text_exact(&mut core, &clock, "Transcript")?;
+    // Switch to Trace via REAL rendered "Trace" tab button -> renders nested child link
+    mounted.press_text_exact(&mut core, &clock, "Trace")?;
     ensure!(
         log.count("agent.run.transcript") >= 1,
-        "Transcript tab must call agent.run.transcript"
+        "Trace tab must call agent.run.transcript"
     );
     let tx_texts = mounted.all_texts();
     ensure!(
         tx_texts
             .iter()
             .any(|t| t.contains("Nested · Schema Helper")),
-        "Swarm Transcript tab must render nested depth>=2 child link: {tx_texts:?}"
+        "Swarm Trace tab must render nested depth>=2 child link: {tx_texts:?}"
     );
     // Drill into nested depth >= 2 run inside Swarm via REAL rendered button -> breadcrumb renders!
     mounted.press_text_contains(&mut core, &clock, "Nested · Schema Helper")?;
@@ -1652,28 +1651,31 @@ fn verify_desktop_full_swarm_and_inspector(trace: &mut EventTrace) -> Result<()>
         "drilling into nested depth>=2 run inside Swarm must show ancestry breadcrumb: {nested_swarm_texts:?}"
     );
 
-    // Mutual exclusivity: opening Bot Drawer closes Orchestration Inspector
+    // Mutual exclusivity: opening Bot Drawer closes Right Workbench Swarm Inspector
     mounted.press_label(&mut core, &clock, "probe:open-drawer")?;
     let after_drawer = mounted.all_texts();
     ensure!(
-        !after_drawer.iter().any(|t| t.contains("WORKERS (3)")),
+        !after_drawer
+            .iter()
+            .any(|t| t.contains("Nested · Schema Helper")),
         "opening Bot Drawer must close Orchestration Inspector"
     );
 
-    // Re-open via REAL rendered "Inspect ↗", then switch thread -> Inspector MUST close!
+    // Re-open via REAL rendered "Inspect ↗", then switch thread -> target clears cleanly!
     mounted.press_text_exact(&mut core, &clock, "Inspect ↗")?;
+    mounted.press_text_exact(&mut core, &clock, "Roster")?;
     ensure!(
         mounted
             .all_texts()
             .iter()
-            .any(|t| t.contains("WORKERS (3)")),
+            .any(|t| t.contains("WORKERS · 3")),
         "re-opening Swarm Inspector via Inspect ↗ must restore Roster"
     );
     mounted.press_label(&mut core, &clock, "probe:switch-thread")?;
     let after_switch = mounted.all_texts();
     ensure!(
-        !after_switch.iter().any(|t| t.contains("WORKERS (3)")),
-        "switching threads must close Orchestration Inspector cleanly"
+        !after_switch.iter().any(|t| t.contains("WORKERS · 3")),
+        "switching threads must clear active Orchestration Inspector target cleanly"
     );
 
     trace.mix_u64(0x5A01_0001);
@@ -1734,14 +1736,12 @@ fn verify_desktop_codex_claude_coarse_and_pi(trace: &mut EventTrace) -> Result<(
     );
     let sub_texts = mounted.all_texts();
     ensure!(
-        sub_texts
-            .iter()
-            .any(|t| t.contains("Subagent · Codebase Explorer")),
-        "standalone Subagent Inspector header missing"
+        sub_texts.iter().any(|t| t.contains("Codebase Explorer")),
+        "standalone Subagent Inspector header missing: {sub_texts:?}"
     );
     ensure!(
-        !sub_texts.iter().any(|t| t == "Roster" || t == "Board"),
-        "standalone Subagent Inspector must omit Roster and Board tabs"
+        !sub_texts.iter().any(|t| t == "Roster" || t == "Feed"),
+        "standalone Subagent Inspector must omit Roster and Feed tabs"
     );
     ensure!(
         sub_texts.iter().any(|t| t.contains("Nested · Schema Leaf")),
@@ -2270,11 +2270,12 @@ fn verify_hardening_and_concurrency(trace: &mut EventTrace) -> Result<()> {
     let mut nmounted = Mounted::default();
     nmounted.pump(&mut ncore, &clock);
     nmounted.press_text_exact(&mut ncore, &clock, "Inspect ↗")?;
+    nmounted.press_text_exact(&mut ncore, &clock, "Roster")?;
     ensure!(
         nmounted
             .all_texts()
             .iter()
-            .any(|t| t.contains("WORKERS (3)")),
+            .any(|t| t.contains("WORKERS · 3")),
         "narrow viewport Inspector must render cleanly"
     );
 
