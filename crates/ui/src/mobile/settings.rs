@@ -4,17 +4,18 @@
 use super::{
     MobileSheet, MobileState,
     chrome::{
-        MOBILE_BODY, MOBILE_CAPTION, MOBILE_FOOTNOTE, MOBILE_SUBHEAD, confirm_destructive,
-        disclosure_chevron, empty_state, hairline_list, hairline_list_inset,
-        host_connection_status, ios_header_reconnect_item, is_ios, is_mobile_os, mobile_footnote,
-        mobile_header_reconnect_indicator, mobile_inline_button, mobile_subhead, mobile_switch,
-        mobile_title, section_header, surface_block, tab_scroll_bottom_pad, trigger_haptic,
+        MOBILE_BODY, MOBILE_CAPTION, MOBILE_FOOTNOTE, MOBILE_SUBHEAD, MobileAmbientKind,
+        active_mobile_ambient_status, confirm_destructive, disclosure_chevron, empty_state,
+        hairline_list, hairline_list_inset, host_connection_status, ios_header_reconnect_item,
+        is_ios, is_mobile_os, mobile_button, mobile_footnote, mobile_inline_button,
+        mobile_pushed_header, mobile_subhead, mobile_switch, mobile_title, section_header,
+        surface_block, tab_scroll_bottom_pad, trigger_haptic,
     },
     is_tailscale_auto_host, mobile_hosts,
 };
 use crate::presenter::*;
 use canban_types::{HostConnectionState, HostSummary, SyncAction, SyncItemState, SyncItemView};
-use canban_ui_kit::{tokens::*, *};
+use canban_ui_kit::{pull_refresh_scroll, tokens::*, *};
 use nsh_base::nav_page;
 use nsh_core::{Haptic, element::rgb, prelude::*};
 use serde_json::json;
@@ -127,8 +128,7 @@ fn sync_items_for_ui(ui: Ui) -> Vec<SyncItemView> {
     if !ui.is_backend_connected() {
         return ui.sync_preview.get();
     }
-    let _ = ui.snapshot.get();
-    let _ = ui.hosts.get();
+    let _ = ui.hosts.with(Vec::len);
     ui.sync_items()
 }
 
@@ -1202,19 +1202,21 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         .child(prefs_section)
         .child(sync_section);
 
-    let bottom_pad = if cfg!(target_arch = "wasm32") {
-        tab_scroll_bottom_pad().max(80.0)
-    } else {
-        tab_scroll_bottom_pad()
-    };
+    let scroll_ref = element_ref();
+    let refreshing = signal(false);
 
-    scroll().size_full().bg(BACKGROUND).child(
-        view()
-            .w_full()
-            .pt_2()
-            .pb(px(bottom_pad))
-            .gap_6()
-            .child(body),
+    pull_refresh_scroll(
+        scroll().size_full().bg(BACKGROUND).child(
+            view()
+                .w_full()
+                .pt_2()
+                .pb(px(tab_scroll_bottom_pad()))
+                .gap_6()
+                .child(body),
+        ),
+        scroll_ref,
+        move || refreshing.get(),
+        move || refresh_from_pull(ui, refreshing),
     )
 }
 
@@ -1322,46 +1324,15 @@ pub(crate) fn host_detail_page(ui: Ui, state: MobileState, host_id: String) -> i
             .unwrap_or_else(|| "Host".to_owned())
     };
 
-    let desktop_header = view()
-        .w_full()
-        .h(px(52.))
-        .px_3()
-        .border_b_1()
-        .border_color(BORDER)
-        .bg(BACKGROUND)
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .child(
-            press_target()
-                .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
-                .min_h(px(44.))
-                .min_w(px(44.))
-                .px_2()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .active(|s| s.opacity(0.65).scale(0.96))
-                .child(icon_tinted(Icon::Back, ACCENT).w(px(18.)).h(px(18.)))
-                .child(
-                    text("Settings")
-                        .text_size(px(15.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ACCENT),
-                )
-                .on_press(move |_: &()| state.pop()),
-        )
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .child(mobile_title(title_fn).truncate().min_w(px(0.))),
-        )
-        .child(view().flex_row().items_center().flex_shrink_0().child(
-            mobile_header_reconnect_indicator(ui, state, Some(host_id.clone())),
-        ));
+    let desktop_header = mobile_pushed_header(
+        ui,
+        state,
+        Some(host_id.clone()),
+        "Settings",
+        move || state.pop(),
+        mobile_title(title_fn).truncate().min_w(px(0.)),
+        None,
+    );
 
     let hid_ios = host_id.clone();
     let mut page = nav_page()
@@ -1749,6 +1720,193 @@ pub(crate) fn host_detail_page(ui: Ui, state: MobileState, host_id: String) -> i
                 })),
         ),
     )
+}
+
+fn format_sync_relative_age(last_synced_at: Option<u64>, now_ms: u64) -> String {
+    let Some(ts) = last_synced_at.filter(|&v| v > 0) else {
+        return "Never".to_owned();
+    };
+    let delta_secs = now_ms.saturating_sub(ts) / 1000;
+    if delta_secs < 5 {
+        "Just now".to_owned()
+    } else if delta_secs < 60 {
+        format!("{delta_secs}s ago")
+    } else if delta_secs < 3_600 {
+        format!("{}m ago", delta_secs / 60)
+    } else if delta_secs < 86_400 {
+        format!("{}h ago", delta_secs / 3_600)
+    } else {
+        format!("{}d ago", delta_secs / 86_400)
+    }
+}
+
+/// Unified medium-detent bottom sheet for `MobileSheet::NetworkSync`, opened from the
+/// fixed `44×44` ambient status button on any mobile screen.
+pub(crate) fn network_sync_sheet_body(ui: Ui) -> impl IntoElement {
+    let status_memo = computed(move || active_mobile_ambient_status(ui, None));
+    let sync_clock = signal(ui.runtime_clock.get_untracked().max(ui.now_ms()));
+    let clock_timer = set_interval(std::time::Duration::from_secs(15), move || {
+        let _ = sync_clock.try_set(ui.now_ms());
+    });
+    cleanup(move || clock_timer.cancel());
+
+    view()
+        .w_full()
+        .gap_5()
+        .child(dynamic(move || {
+            let st = status_memo.get();
+            let state_color = match st.kind {
+                MobileAmbientKind::Conflict => DANGER,
+                MobileAmbientKind::Offline
+                | MobileAmbientKind::Reconnecting
+                | MobileAmbientKind::Degraded => ATTENTION,
+                MobileAmbientKind::Syncing => ACCENT,
+                MobileAmbientKind::Connected => SUCCESS,
+            };
+            let state_row = view()
+                .w_full()
+                .min_h(px(50.))
+                .px(px(4.))
+                .py_2p5()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    text("Status")
+                        .text_size(px(MOBILE_BODY))
+                        .text_color(TEXT)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap_1p5()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(
+                            view()
+                                .w(px(7.))
+                                .h(px(7.))
+                                .rounded_full()
+                                .bg(state_color)
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            text(st.label.clone())
+                                .text_size(px(MOBILE_SUBHEAD))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(state_color)
+                                .tabular_nums()
+                                .truncate()
+                                .min_w(px(0.)),
+                        ),
+                )
+                .into_element();
+
+            let last_synced = st.last_synced_at;
+            let synced_row = view()
+                .w_full()
+                .min_h(px(50.))
+                .px(px(4.))
+                .py_2p5()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    text("Last synced")
+                        .text_size(px(MOBILE_BODY))
+                        .text_color(TEXT)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    text(move || {
+                        format_sync_relative_age(
+                            last_synced,
+                            sync_clock
+                                .get()
+                                .max(ui.runtime_clock.get())
+                                .max(ui.now_ms()),
+                        )
+                    })
+                    .text_size(px(MOBILE_SUBHEAD))
+                    .text_color(MUTED)
+                    .tabular_nums()
+                    .text_right()
+                    .truncate()
+                    .flex_1()
+                    .min_w(px(0.)),
+                )
+                .into_element();
+
+            let pending_val = if st.pending_total == 0 {
+                "None".to_owned()
+            } else {
+                format!("{} queued", st.pending_total)
+            };
+            let mut rows = vec![
+                state_row,
+                synced_row,
+                sheet_key_value_row("Pending", pending_val),
+            ];
+            if st.conflict_total > 0 {
+                rows.push(sheet_key_value_row(
+                    "Conflicts",
+                    st.conflict_total.to_string(),
+                ));
+            }
+            if let Some(rtt) = st.rtt_ms {
+                rows.push(sheet_key_value_row("Latency", format!("{rtt}ms")));
+            }
+
+            let needs_reconnect = matches!(
+                st.kind,
+                MobileAmbientKind::Offline
+                    | MobileAmbientKind::Reconnecting
+                    | MobileAmbientKind::Conflict
+            );
+            let btn_label = if needs_reconnect {
+                "Reconnect"
+            } else {
+                "Sync Now"
+            };
+            let btn_variant = if needs_reconnect {
+                Variant::Primary
+            } else {
+                Variant::Secondary
+            };
+            let action_btn = mobile_button(btn_label, btn_variant, move |_| {
+                if needs_reconnect {
+                    #[cfg(target_arch = "wasm32")]
+                    crate::backend_web::retry_ws_connect();
+                    #[cfg(not(target_arch = "wasm32"))]
+                    crate::hosts::reconnect_host(ui, None);
+                }
+                refresh(ui);
+            });
+
+            view()
+                .w_full()
+                .gap_3()
+                .child(
+                    view()
+                        .w_full()
+                        .child(section_header("CONNECTION", None))
+                        .child(hairline_list(rows)),
+                )
+                .child(action_btn)
+                .into_element()
+        }))
+        .child(
+            view()
+                .w_full()
+                .gap_2()
+                .child(section_header("SYNC QUEUE & CONFLICTS", None))
+                .child(sync_conflicts_sheet_body(ui)),
+        )
 }
 
 pub(crate) fn sync_conflicts_sheet_body(ui: Ui) -> impl IntoElement {

@@ -967,6 +967,12 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "mobile_ui.rapid_nav_dom_bounded",
     "mobile_ui.multihost_bots_parity_verified",
     canban_sim::scenarios::MOBILE_COMPOSER_QUEUE_BAR_COVERAGE,
+    "mobile_ui.create_card_stays_on_board_verified",
+    "mobile_ui.ambient_status_zero_layout_shift",
+    "mobile_ui.offline_cached_diff_renders",
+    "mobile_ui.chat_draft_survives_nav",
+    "mobile_ui.swarm_header_ambient_status",
+    "mobile_ui.web_safe_area_and_reconnect_recovery_verified",
     // Phase 2A: core RPC, schedule, workflow & configuration session migrations
     "review_events.comments_notes_tags",
     "review_events.git_client_rpcs",
@@ -1097,12 +1103,25 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "web_flaky.streaming_zero_state_changed_storm",
     "web_flaky.web_sync_engine_outbox_and_sync_actions",
     "web_flaky.web_sync_engine_monotonic_read_cache",
+    "web_flaky.cold_boot_delayed_storage_restore_verified",
+    "web_flaky.quota_exceeded_priority_eviction_verified",
+    "web_flaky.corrupt_storage_lossy_recovery_verified",
+    "web_flaky.multi_tab_reload_convergence_verified",
+    "web_flaky.ws_stale_socket_fencing_verified",
+    "web_flaky.startup_auth_transient_recovery_verified",
+    "web_flaky.ws_zombie_ping_and_network_wakeup_verified",
+    "web_flaky.outbox_long_offline_and_502_transient_verified",
+    "web_flaky.offline_cold_boot_snapshot_hydrate",
+    "web_flaky.quota_eviction_preserves_outbox",
+    "web_flaky.non_hol_per_entity_outbox",
+    "web_flaky.network_health_degraded_and_watchdog",
     "multihost_ui.issue1_zero_lag_remote_chat_and_deltas",
     "multihost_ui.issue2_composer_input_history",
     "multihost_ui.issue3_offline_local_intent_and_fifo_replay",
     "multihost_ui.issue4_cache_first_instant_switching",
     "multihost_ui.issue5_no_banners_and_compact_reconnect_status",
     "multihost_ui.webui_mounted_sync_engine_and_wan_bounds",
+    "multihost_ui.webui_slow_wan_health_and_optimistic_online_chat",
     "multihost_ui.item4_lifecycle_queue_drain_and_dedup",
     "multihost_ui.item6_wan_jitter_and_monotonic_sync",
     "multihost_ui.item7_idle_zero_rpc_and_streaming_efficiency",
@@ -1196,6 +1215,7 @@ const UI_PERF_ASYNC_REQUIRED_COVERAGE: &[&str] = &[
     "ui_perf_async.conv_create_failure_rollback_and_retry",
     "ui_perf_async.conv_create_offline_local_intent_queue",
     "ui_perf_async.mobile_conv_create_feedback_and_concurrency",
+    "ui_perf_async.transient_refresh_and_mutation_decoupled",
 ];
 
 const MULTIHOST_CHAT_FASTPATH_REQUIRED_COVERAGE: &[&str] = &[
@@ -1224,6 +1244,7 @@ const MULTIHOST_UI_INTERACTION_REQUIRED_COVERAGE: &[&str] = &[
     "multihost_ui.issue4_cache_first_instant_switching",
     "multihost_ui.issue5_no_banners_and_compact_reconnect_status",
     "multihost_ui.webui_mounted_sync_engine_and_wan_bounds",
+    "multihost_ui.webui_slow_wan_health_and_optimistic_online_chat",
     "multihost_ui.item4_lifecycle_queue_drain_and_dedup",
     "multihost_ui.item6_wan_jitter_and_monotonic_sync",
     "multihost_ui.item7_idle_zero_rpc_and_streaming_efficiency",
@@ -1387,6 +1408,41 @@ const WEB_FLAKY_RECONNECT_AND_STREAM_REQUIRED_COVERAGE: &[&str] = &[
     "web_flaky.streaming_zero_state_changed_storm",
     "web_flaky.web_sync_engine_outbox_and_sync_actions",
     "web_flaky.web_sync_engine_monotonic_read_cache",
+    "web_flaky.cold_boot_delayed_storage_restore_verified",
+    "web_flaky.quota_exceeded_priority_eviction_verified",
+    "web_flaky.corrupt_storage_lossy_recovery_verified",
+    "web_flaky.multi_tab_reload_convergence_verified",
+    "web_flaky.ws_stale_socket_fencing_verified",
+    "web_flaky.startup_auth_transient_recovery_verified",
+    "web_flaky.ws_zombie_ping_and_network_wakeup_verified",
+    "web_flaky.outbox_long_offline_and_502_transient_verified",
+    "web_flaky.offline_cold_boot_snapshot_hydrate",
+    "web_flaky.quota_eviction_preserves_outbox",
+    "web_flaky.non_hol_per_entity_outbox",
+    "web_flaky.network_health_degraded_and_watchdog",
+];
+
+const CLIENT_PAGES_REQUIRED_COVERAGE: &[&str] = &[
+    "client_pages.ui_presenter_pagination_checked",
+    "client_pages.ui_event_batch_checked",
+    "client_pages.mobile_terminal_ui_checked",
+    "client_pages.comment_draft_survives_sync",
+    "client_pages.mobile_terminal_keyboard_enter",
+    "client_pages.mobile_chat_embed_and_refresh_checked",
+    "client_pages.insights_and_activity",
+    "client_pages.remote_last_project_preference",
+    "client_pages.cross_host_entity_scoping",
+    "client_pages.remote_agent_terminal_host_routing",
+    "client_pages.assignee_picker_projection",
+    "mobile_ui.rapid_nav_dom_bounded",
+    "mobile_ui.multihost_bots_parity_verified",
+    canban_sim::scenarios::MOBILE_COMPOSER_QUEUE_BAR_COVERAGE,
+    "mobile_ui.create_card_stays_on_board_verified",
+    "mobile_ui.ambient_status_zero_layout_shift",
+    "mobile_ui.offline_cached_diff_renders",
+    "mobile_ui.chat_draft_survives_nav",
+    "mobile_ui.swarm_header_ambient_status",
+    "mobile_ui.web_safe_area_and_reconnect_recovery_verified",
 ];
 
 const WORKFLOW_BOT_ACP_EXECUTION_REQUIRED_COVERAGE: &[&str] = &[
@@ -1434,6 +1490,7 @@ const AGY_SWARM_REQUIRED_COVERAGE: &[&str] = &[
 
 fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
     match sc {
+        Scenario::ClientPages => CLIENT_PAGES_REQUIRED_COVERAGE,
         Scenario::SchedulerCrossContention => SCHEDULER_CONTENTION_REQUIRED_COVERAGE,
         Scenario::TransportAuth => TRANSPORT_AUTH_REQUIRED_COVERAGE,
         Scenario::UiHoverStability => &[
@@ -3009,8 +3066,8 @@ mod tests {
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(
             all.len(),
-            325,
-            "full suite coverage gate must require 325 properties"
+            344,
+            "full suite coverage gate must require 344 properties"
         );
         assert_eq!(
             unique.len(),
@@ -3032,6 +3089,7 @@ mod tests {
 
         // Per-scenario coverage properties must be unique and included in Gate A.
         for sc in [
+            Scenario::ClientPages,
             Scenario::SchedulerCrossContention,
             Scenario::TransportAuth,
             Scenario::UiHoverStability,
@@ -3039,6 +3097,7 @@ mod tests {
             Scenario::MultihostChatFastpath,
             Scenario::MultihostUiInteraction,
             Scenario::MultiHostWebPayload,
+            Scenario::WebFlakyReconnectAndStream,
             Scenario::WebGatewayLifecycle,
         ] {
             let per_sc = required_coverage_for_scenario(sc);

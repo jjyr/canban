@@ -48,7 +48,11 @@ use canban_ui::{
         WS_CLOSE_SESSION_REVOKED, WS_PING_PROBE_TIMEOUT_MS, WebClientEngine, WebHost as _,
         WebRpcError, WsAction, WsConnectionState, restore_project_from_prefs,
     },
-    web_sync::{ReplayOutcome, WebSyncEngine},
+    web_sync::{
+        DEGRADED_EWMA_RTT_MS, DEGRADED_IN_FLIGHT_MS, MAX_ADAPTIVE_PING_TIMEOUT_MS,
+        MAX_CONCURRENT_OUTBOX_IN_FLIGHT, MIN_ADAPTIVE_PING_TIMEOUT_MS, QuotaEvictionStep,
+        ReplayOutcome, WEB_SNAPSHOT_STORAGE_KEY, WS_SILENCE_PROBE_MS, WebSyncEngine,
+    },
 };
 use serde_json::{Value, json};
 
@@ -2062,9 +2066,643 @@ pub fn run(seed: u64) -> Result<u64> {
         // =====================================================================
         verify_full_stack_web_engine_resilience(world, seed)?;
 
+        // =====================================================================
+        // Test 8: Round 1 `WebSyncEngine` Offline Cold-Boot Snapshot Hydration,
+        //         Quota Eviction, Non-HoL Per-Entity Outbox, & `WebNetworkHealth`
+        // =====================================================================
+        verify_web_sync_engine_round1_resilience(world, seed, &session_id)?;
+
         oracle.check_quiescent_invariants(world)?;
         Ok(finalize_digest(world))
     })
+}
+
+fn verify_web_sync_engine_round1_resilience(
+    world: &mut crate::world::SimWorld,
+    seed: u64,
+    session_id: &str,
+) -> Result<()> {
+    // -------------------------------------------------------------------------
+    // 8.1 Offline cold-boot snapshot + read-cache + outbox JSON persistence &
+    //     hydration -> offline mutations -> online reconcile
+    // -------------------------------------------------------------------------
+    let t0 = world.now_ms();
+    let init_state = world.server_call("local-server", "app.state", json!({ "view": "mobile" }))?;
+    let init_snap: canban_types::Snapshot = serde_json::from_value(init_state["snapshot"].clone())
+        .context("Test 8.1 deserialize mobile snapshot")?;
+
+    let mut eng1 = WebSyncEngine::new();
+    eng1.reset_for_session(Some(session_id.to_owned()));
+    ensure!(
+        eng1.snapshot_storage_key() == WEB_SNAPSHOT_STORAGE_KEY,
+        "unexpected snapshot_storage_key: {}",
+        eng1.snapshot_storage_key()
+    );
+    eng1.update_server_snapshot_at(init_snap.clone(), t0);
+
+    let list_params = json!({ "thread_id": MAIN_THREAD_ID, "limit": MAX_MESSAGES_PER_THREAD });
+    let list_resp = world.server_call("local-server", "chat.messages.list", list_params.clone())?;
+    ensure!(
+        eng1.record_online_read("chat.messages.list", &list_params, &list_resp, t0),
+        "Test 8.1 failed to cache chat.messages.list"
+    );
+    let rt_params = json!({});
+    let rt_resp = world.server_call("local-server", "acp.runtimes.list", rt_params.clone())?;
+    ensure!(
+        eng1.record_online_read("acp.runtimes.list", &rt_params, &rt_resp, t0),
+        "Test 8.1 failed to cache acp.runtimes.list"
+    );
+
+    // Enqueue offline mutations before simulated browser cold close/reopen.
+    let cold_msg_1_key = format!("r1-cold-msg1-{seed}");
+    let cold_msg_1_text = format!("Cold-boot offline message #1 (seed={seed})");
+    let cold_card_key = format!("r1-cold-card-{seed}");
+    let cold_card_title = format!("Cold-boot offline card {seed}");
+    let r_msg1 = eng1
+        .try_enqueue_offline(
+            "chat.send",
+            &json!({
+                "thread_id": MAIN_THREAD_ID,
+                "client_request_key": cold_msg_1_key,
+                "text": cold_msg_1_text,
+                "trigger_turn": false,
+            }),
+            t0 + 10,
+        )
+        .context("chat.send must be queueable offline")??;
+    ensure!(r_msg1["offline_queued"] == true);
+    let r_card = eng1
+        .try_enqueue_offline(
+            "card.create",
+            &json!({
+                "project_id": GLOBAL_PROJECT_ID,
+                "request_key": cold_card_key,
+                "title": cold_card_title,
+                "body": "Created before offline cold boot",
+            }),
+            t0 + 20,
+        )
+        .context("card.create must be queueable offline")??;
+    ensure!(r_card["offline_queued"] == true);
+
+    let snap_json = eng1
+        .export_snapshot_json()
+        .context("Test 8.1 export_snapshot_json returned None")?;
+    let cache_json = eng1
+        .export_cache_json()
+        .context("Test 8.1 export_cache_json returned None")?;
+    let outbox_json = eng1
+        .export_outbox_json()
+        .context("Test 8.1 export_outbox_json returned None")?;
+
+    // Wrong session MUST be rejected for all 3 persisted blobs.
+    let mut wrong_sess = WebSyncEngine::new();
+    wrong_sess.reset_for_session(Some("wrong-session-id".to_owned()));
+    ensure!(
+        !wrong_sess.import_snapshot_json(&snap_json, t0 + 100)
+            && !wrong_sess.import_cache_json(&cache_json)
+            && !wrong_sess.import_outbox_json(&outbox_json),
+        "Test 8.1 persisted blobs must reject mismatched session_id"
+    );
+
+    // Cold boot completely offline with ZERO network RPCs.
+    world.advance(Duration::from_millis(500))?;
+    let t_boot = world.now_ms();
+    let mut eng2 = WebSyncEngine::new();
+    eng2.reset_for_session(Some(session_id.to_owned()));
+    ensure!(
+        eng2.import_snapshot_json(&snap_json, t_boot),
+        "Test 8.1 cold-boot import_snapshot_json failed"
+    );
+    ensure!(
+        eng2.snapshot_cached_at_ms == Some(t0) && eng2.health.snapshot_cached_at_ms == Some(t0),
+        "Test 8.1 import_snapshot_json must preserve original cached_at_ms={t0}: snap={:?} health={:?}",
+        eng2.snapshot_cached_at_ms,
+        eng2.health.snapshot_cached_at_ms
+    );
+    // Second import MUST NOT clobber an already-loaded live snapshot.
+    ensure!(
+        !eng2.import_snapshot_json(&snap_json, t_boot + 50),
+        "Test 8.1 import_snapshot_json must not overwrite an already-loaded snapshot"
+    );
+    ensure!(eng2.import_cache_json(&cache_json));
+    ensure!(eng2.import_outbox_json(&outbox_json));
+    ensure!(eng2.pending_count() == 2);
+
+    // Verify immediate offline projection + cached reads + second offline mutation on cold-booted engine.
+    let cold_projected = eng2
+        .projected_snapshot()
+        .context("Test 8.1 projected_snapshot missing after cold boot")?;
+    ensure!(
+        cold_projected
+            .cards
+            .iter()
+            .any(|c| c.title == cold_card_title),
+        "Test 8.1 cold-boot projected snapshot missing offline-created card"
+    );
+    ensure!(
+        eng2.cached_read("acp.runtimes.list", &rt_params, t_boot)
+            .is_some(),
+        "Test 8.1 cold-boot ReadCache missing cached acp.runtimes.list"
+    );
+    let cold_msg_2_key = format!("r1-cold-msg2-{seed}");
+    let cold_msg_2_text = format!("Cold-boot offline message #2 (seed={seed})");
+    let _ = eng2
+        .try_enqueue_offline(
+            "chat.send",
+            &json!({
+                "thread_id": MAIN_THREAD_ID,
+                "client_request_key": cold_msg_2_key,
+                "text": cold_msg_2_text,
+                "trigger_turn": false,
+            }),
+            t_boot + 10,
+        )
+        .context("second offline chat.send must queue")??;
+    let cached_chat_offline = eng2
+        .cached_read("chat.messages.list", &list_params, t_boot + 20)
+        .context("Test 8.1 cold-boot cached chat.messages.list missing")?;
+    let cached_chat_msgs: Vec<ChatMessage> =
+        serde_json::from_value(cached_chat_offline["messages"].clone())?;
+    ensure!(
+        cached_chat_msgs
+            .iter()
+            .any(|m| m.client_request_key.as_deref() == Some(cold_msg_1_key.as_str()))
+            && cached_chat_msgs
+                .iter()
+                .any(|m| m.client_request_key.as_deref() == Some(cold_msg_2_key.as_str())),
+        "Test 8.1 cold-boot cached_read must dynamically augment both offline messages"
+    );
+
+    // Reconnect online and reconcile all 3 queued mutations against real local-server.
+    world.advance(Duration::from_millis(200))?;
+    let mut safety_rounds = 0usize;
+    while eng2.pending_count() > 0 {
+        safety_rounds += 1;
+        ensure!(
+            safety_rounds <= 16,
+            "Test 8.1 online reconcile did not converge"
+        );
+        let now = world.now_ms();
+        let ready = eng2.next_ready_replays(now, MAX_CONCURRENT_OUTBOX_IN_FLIGHT);
+        ensure!(
+            !ready.is_empty(),
+            "Test 8.1 expected ready replays on reconnect"
+        );
+        for replay in ready {
+            let reply = world.server_call("local-server", replay.method, replay.params)?;
+            let outcome = eng2.record_replay_ok(&replay.mutation_id, &reply, now);
+            ensure!(
+                matches!(outcome, ReplayOutcome::Applied { .. }),
+                "Test 8.1 expected Applied outcome for {}, got {outcome:?}",
+                replay.method
+            );
+        }
+    }
+    let synced_at = world.now_ms();
+    let synced_state =
+        world.server_call("local-server", "app.state", json!({ "view": "mobile" }))?;
+    let synced_snap: canban_types::Snapshot =
+        serde_json::from_value(synced_state["snapshot"].clone())?;
+    eng2.update_server_snapshot_at(synced_snap.clone(), synced_at);
+    ensure!(
+        eng2.pending_count() == 0
+            && eng2.health.last_synced_at_ms == Some(synced_at)
+            && synced_snap.cards.iter().any(|c| c.title == cold_card_title),
+        "Test 8.1 reconciled server snapshot missing cold-boot card or sync timestamp"
+    );
+    let server_msgs_after_cold: Vec<ChatMessage> = serde_json::from_value(
+        world.server_call("local-server", "chat.messages.list", list_params.clone())?["messages"]
+            .clone(),
+    )?;
+    for key in [&cold_msg_1_key, &cold_msg_2_key] {
+        let cnt = server_msgs_after_cold
+            .iter()
+            .filter(|m| m.client_request_key.as_deref() == Some(key.as_str()))
+            .count();
+        ensure!(
+            cnt == 1,
+            "Test 8.1 expected exact 1 server DB copy of {key}, got {cnt}"
+        );
+    }
+    world.hit("web_flaky.offline_cold_boot_snapshot_hydrate");
+
+    // -------------------------------------------------------------------------
+    // 8.2 Priority `QuotaExceeded` eviction (`evict_for_quota`):
+    //     oldest read-cache -> clear read-cache -> drop persisted snapshot ->
+    //     Exhausted (NEVER drops mutation outbox!)
+    // -------------------------------------------------------------------------
+    let t_q = world.now_ms();
+    let mut q_eng = WebSyncEngine::new();
+    q_eng.reset_for_session(Some(session_id.to_owned()));
+    q_eng.update_server_snapshot_at(synced_snap.clone(), t_q);
+
+    let q_params: Vec<Value> = (1..=4)
+        .map(|i| json!({ "card_id": format!("quota-card-{i}-{seed}"), "target": "main" }))
+        .collect();
+    for (idx, params) in q_params.iter().enumerate() {
+        ensure!(
+            q_eng.record_online_read(
+                "git.compare",
+                params,
+                &json!({ "files": [{ "filename": format!("f{idx}.rs"), "status": "modified" }] }),
+                t_q + (idx as u64 + 1) * 10,
+            ),
+            "Test 8.2 failed to seed read-cache entry {idx}"
+        );
+    }
+    for i in 1..=2 {
+        let _ = q_eng
+            .try_enqueue_offline(
+                "chat.send",
+                &json!({
+                    "thread_id": MAIN_THREAD_ID,
+                    "client_request_key": format!("r1-quota-outbox-{i}-{seed}"),
+                    "text": format!("Must survive QuotaExceeded #{i}"),
+                    "trigger_turn": false,
+                }),
+                t_q + 100 + i,
+            )
+            .context("Test 8.2 outbox enqueue")??;
+    }
+
+    // Step 1: evict oldest half (2 of 4 read-cache entries).
+    let step1 = q_eng.evict_for_quota();
+    ensure!(
+        step1
+            == QuotaEvictionStep::EvictedReadCacheEntries {
+                evicted: 2,
+                remaining: 2
+            },
+        "Test 8.2 step1 expected EvictedReadCacheEntries(2, 2), got {step1:?}"
+    );
+    ensure!(
+        q_eng
+            .cached_read("git.compare", &q_params[0], t_q + 200)
+            .is_none()
+            && q_eng
+                .cached_read("git.compare", &q_params[1], t_q + 200)
+                .is_none()
+            && q_eng
+                .cached_read("git.compare", &q_params[2], t_q + 200)
+                .is_some()
+            && q_eng
+                .cached_read("git.compare", &q_params[3], t_q + 200)
+                .is_some(),
+        "Test 8.2 step1 did not evict strictly the 2 oldest read-cache entries"
+    );
+    ensure!(q_eng.export_snapshot_json().is_some() && q_eng.pending_count() == 2);
+
+    // Step 2: evict oldest half of remaining 2 (1 of 2).
+    let step2 = q_eng.evict_for_quota();
+    ensure!(
+        step2
+            == QuotaEvictionStep::EvictedReadCacheEntries {
+                evicted: 1,
+                remaining: 1
+            },
+        "Test 8.2 step2 expected EvictedReadCacheEntries(1, 1), got {step2:?}"
+    );
+    ensure!(q_eng.export_snapshot_json().is_some() && q_eng.pending_count() == 2);
+
+    // Step 3: clear last remaining read-cache entry.
+    let step3 = q_eng.evict_for_quota();
+    ensure!(
+        step3 == QuotaEvictionStep::ClearedReadCache && q_eng.reads.is_empty(),
+        "Test 8.2 step3 expected ClearedReadCache, got {step3:?}"
+    );
+    ensure!(q_eng.export_snapshot_json().is_some() && q_eng.pending_count() == 2);
+
+    // Step 4: drop persisted snapshot (keeping in-memory snapshot intact for UI, outbox intact).
+    let step4 = q_eng.evict_for_quota();
+    ensure!(
+        step4 == QuotaEvictionStep::DroppedPersistedSnapshot
+            && q_eng.export_snapshot_json().is_none()
+            && q_eng.last_server_snapshot.is_some()
+            && q_eng.pending_count() == 2
+            && q_eng.export_outbox_json().is_some(),
+        "Test 8.2 step4 expected DroppedPersistedSnapshot with outbox preserved, got {step4:?}"
+    );
+
+    // Step 5: Exhausted — outbox MUST NEVER be dropped.
+    let step5 = q_eng.evict_for_quota();
+    ensure!(
+        step5 == QuotaEvictionStep::Exhausted
+            && q_eng.pending_count() == 2
+            && q_eng.export_outbox_json().is_some(),
+        "Test 8.2 step5 expected Exhausted with outbox strictly preserved, got {step5:?}"
+    );
+    world.hit("web_flaky.quota_eviction_preserves_outbox");
+
+    // -------------------------------------------------------------------------
+    // 8.3 Per-entity non-HoL concurrent outbox replay (`next_ready_replays`):
+    //     up to 4 distinct `block_key()`s in-flight simultaneously, strict
+    //     per-entity FIFO, and entity A backoff NEVER stalls entities B..E!
+    // -------------------------------------------------------------------------
+    let mut hol_cards = Vec::with_capacity(4);
+    for label in ['B', 'C', 'D', 'E'] {
+        let created = world.server_call(
+            "local-server",
+            "card.create",
+            json!({
+                "project_id": GLOBAL_PROJECT_ID,
+                "title": format!("NonHoL-{label}-Init-{seed}"),
+                "body": "initial",
+            }),
+        )?;
+        let cid = created["id"].as_str().context("hol card id")?.to_owned();
+        let rev = created["revision"].as_u64().unwrap_or(1);
+        hol_cards.push((label, cid, rev));
+    }
+    let hol_snap: canban_types::Snapshot = serde_json::from_value(
+        world.server_call("local-server", "app.state", json!({ "view": "mobile" }))?["snapshot"]
+            .clone(),
+    )?;
+    let t_hol = world.now_ms();
+    let mut hol_eng = WebSyncEngine::new();
+    hol_eng.reset_for_session(Some(session_id.to_owned()));
+    hol_eng.update_server_snapshot_at(hol_snap, t_hol);
+
+    let a1_key = format!("r1-nonhol-a1-{seed}");
+    let a2_key = format!("r1-nonhol-a2-{seed}");
+    let _ = hol_eng
+        .try_enqueue_offline(
+            "chat.send",
+            &json!({
+                "thread_id": MAIN_THREAD_ID,
+                "client_request_key": a1_key,
+                "text": format!("NonHoL Entity A #1 (seed={seed})"),
+                "trigger_turn": false,
+            }),
+            t_hol + 1,
+        )
+        .context("enqueue A1")??;
+    let _ = hol_eng
+        .try_enqueue_offline(
+            "chat.send",
+            &json!({
+                "thread_id": MAIN_THREAD_ID,
+                "client_request_key": a2_key,
+                "text": format!("NonHoL Entity A #2 (seed={seed})"),
+                "trigger_turn": false,
+            }),
+            t_hol + 2,
+        )
+        .context("enqueue A2")??;
+    let mut card_keys = Vec::with_capacity(4);
+    for (idx, (label, cid, rev)) in hol_cards.iter().enumerate() {
+        let rk = format!("r1-nonhol-card-{label}-{seed}");
+        let _ = hol_eng
+            .try_enqueue_offline(
+                "card.update",
+                &json!({
+                    "card_id": cid,
+                    "revision": rev,
+                    "request_key": rk,
+                    "title": format!("NonHoL-{label}-Updated-{seed}"),
+                }),
+                t_hol + 10 + idx as u64,
+            )
+            .context("enqueue card update")??;
+        card_keys.push((label, cid.clone(), rk));
+    }
+    ensure!(hol_eng.pending_count() == 6);
+
+    // Batch 1: MUST dispatch exactly 4 distinct entities (`A1`, `B1`, `C1`, `D1`), holding back
+    // `A2` (same entity as `A1`) and `E1` (5th distinct entity exceeding concurrency cap 4).
+    let batch1 = hol_eng.next_ready_replays(t_hol + 20, 8);
+    let batch1_ids: Vec<&str> = batch1.iter().map(|r| r.mutation_id.as_str()).collect();
+    ensure!(
+        batch1.len() == MAX_CONCURRENT_OUTBOX_IN_FLIGHT
+            && hol_eng.in_flight_count() == MAX_CONCURRENT_OUTBOX_IN_FLIGHT
+            && batch1_ids
+                == vec![
+                    a1_key.as_str(),
+                    card_keys[0].2.as_str(),
+                    card_keys[1].2.as_str(),
+                    card_keys[2].2.as_str(),
+                ],
+        "Test 8.3 batch1 expected [A1, B1, C1, D1], got {batch1_ids:?}"
+    );
+    ensure!(
+        hol_eng.next_ready_replays(t_hol + 20, 4).is_empty(),
+        "Test 8.3 must not exceed MAX_CONCURRENT_OUTBOX_IN_FLIGHT=4"
+    );
+
+    // Fail `A1` transiently -> backs off for 1000ms. `A2` stays blocked, but `E1` launches IMMEDIATELY!
+    let fail_a1 = hol_eng.record_replay_err(&a1_key, "HTTP 503 unavailable", false, t_hol + 20);
+    ensure!(
+        fail_a1
+            == ReplayOutcome::RetryBackoff {
+                retry_at_ms: t_hol + 1_020
+            },
+        "Test 8.3 expected A1 RetryBackoff at +1000ms, got {fail_a1:?}"
+    );
+    let batch2 = hol_eng.next_ready_replays(t_hol + 20, 4);
+    ensure!(
+        batch2.len() == 1 && batch2[0].mutation_id == card_keys[3].2,
+        "Test 8.3 Entity E must dispatch immediately while Entity A is backed off (and A2 must remain blocked): got {:?}",
+        batch2.iter().map(|r| &r.mutation_id).collect::<Vec<_>>()
+    );
+
+    // Complete B1, C1, D1, E1 against real server while Entity A is still in backoff!
+    for replay in batch1.into_iter().skip(1).chain(batch2) {
+        let reply = world.server_call("local-server", replay.method, replay.params)?;
+        let out = hol_eng.record_replay_ok(&replay.mutation_id, &reply, t_hol + 50);
+        ensure!(matches!(out, ReplayOutcome::Applied { .. }));
+    }
+    ensure!(
+        hol_eng.pending_count() == 2 && hol_eng.in_flight_count() == 0,
+        "Test 8.3 only Entity A (A1, A2) should remain pending after B..E commit"
+    );
+    // Still inside A1 backoff window -> neither A1 nor A2 may dispatch!
+    ensure!(
+        hol_eng.next_ready_replays(t_hol + 500, 4).is_empty(),
+        "Test 8.3 A2 must NEVER leapfrog backed-off A1"
+    );
+
+    // Backoff expires -> ONLY A1 dispatches (strict per-entity FIFO), then A2 after A1 commits!
+    let batch3 = hol_eng.next_ready_replays(t_hol + 1_020, 4);
+    ensure!(
+        batch3.len() == 1 && batch3[0].mutation_id == a1_key,
+        "Test 8.3 expected only A1 ready after backoff, got {:?}",
+        batch3.iter().map(|r| &r.mutation_id).collect::<Vec<_>>()
+    );
+    let a1_reply = world.server_call("local-server", batch3[0].method, batch3[0].params.clone())?;
+    ensure!(matches!(
+        hol_eng.record_replay_ok(&batch3[0].mutation_id, &a1_reply, t_hol + 1_030),
+        ReplayOutcome::Applied { .. }
+    ));
+    let batch4 = hol_eng.next_ready_replays(t_hol + 1_030, 4);
+    ensure!(
+        batch4.len() == 1 && batch4[0].mutation_id == a2_key,
+        "Test 8.3 expected A2 ready immediately after A1 applied, got {:?}",
+        batch4.iter().map(|r| &r.mutation_id).collect::<Vec<_>>()
+    );
+    let a2_reply = world.server_call("local-server", batch4[0].method, batch4[0].params.clone())?;
+    ensure!(matches!(
+        hol_eng.record_replay_ok(&batch4[0].mutation_id, &a2_reply, t_hol + 1_040),
+        ReplayOutcome::Applied { .. }
+    ));
+    ensure!(hol_eng.pending_count() == 0);
+
+    // Verify strict FIFO order on server DB (`A1.sequence < A2.sequence`) and all 4 cards updated.
+    let hol_msgs: Vec<ChatMessage> = serde_json::from_value(
+        world.server_call("local-server", "chat.messages.list", list_params)?["messages"].clone(),
+    )?;
+    let seq_a1 = hol_msgs
+        .iter()
+        .find(|m| m.client_request_key.as_deref() == Some(a1_key.as_str()))
+        .context("A1 missing in server DB")?
+        .sequence;
+    let seq_a2 = hol_msgs
+        .iter()
+        .find(|m| m.client_request_key.as_deref() == Some(a2_key.as_str()))
+        .context("A2 missing in server DB")?
+        .sequence;
+    ensure!(
+        seq_a1 < seq_a2,
+        "Test 8.3 per-entity FIFO violated: A1 seq={seq_a1} >= A2 seq={seq_a2}"
+    );
+    let post_hol_snap = world
+        .server("local-server")
+        .context("local-server")?
+        .snapshot()?;
+    for (label, cid, _) in &card_keys {
+        let card = post_hol_snap
+            .cards
+            .iter()
+            .find(|c| c.id == *cid)
+            .with_context(|| format!("Test 8.3 card {label} missing"))?;
+        ensure!(
+            card.title == format!("NonHoL-{label}-Updated-{seed}"),
+            "Test 8.3 card {label} title mismatch: {}",
+            card.title
+        );
+    }
+    world.hit("web_flaky.non_hol_per_entity_outbox");
+
+    // -------------------------------------------------------------------------
+    // 8.4 `WebNetworkHealth` degraded / RTT / adaptive-ping / 35s-silence-probe
+    // -------------------------------------------------------------------------
+    let t_h = world.now_ms();
+    let mut h_eng = WebSyncEngine::new();
+    ensure!(
+        !h_eng.health.is_degraded(t_h)
+            && h_eng.health.effective_rtt_ms(t_h) == 0
+            && h_eng.health.adaptive_ping_timeout_ms() == MIN_ADAPTIVE_PING_TIMEOUT_MS
+            && !h_eng.health.needs_ws_silence_probe(t_h),
+        "Test 8.4 unexpected initial WebNetworkHealth: {:?}",
+        h_eng.health
+    );
+
+    // Fast 100ms RPC -> healthy EWMA, adaptive ping clamped to MIN (4000ms).
+    h_eng.health.record_rpc_start(1, t_h);
+    h_eng.health.record_rpc_ok(1, t_h + 100);
+    ensure!(
+        h_eng.health.ewma_rtt_ms == Some(100)
+            && h_eng.health.effective_rtt_ms(t_h + 100) == 100
+            && !h_eng.health.is_degraded(t_h + 100)
+            && h_eng.health.adaptive_ping_timeout_ms() == MIN_ADAPTIVE_PING_TIMEOUT_MS,
+        "Test 8.4 fast RPC health mismatch: {:?}",
+        h_eng.health
+    );
+
+    // In-flight RPC crossing `DEGRADED_IN_FLIGHT_MS` (3000ms) surfaces degraded BEFORE timeout.
+    let t_slow = t_h + 1_000;
+    h_eng.health.record_rpc_start(2, t_slow);
+    ensure!(
+        !h_eng.health.is_degraded(t_slow + DEGRADED_IN_FLIGHT_MS - 1)
+            && h_eng
+                .health
+                .effective_rtt_ms(t_slow + DEGRADED_IN_FLIGHT_MS - 1)
+                == 100,
+        "Test 8.4 in-flight RPC below 3000ms must not report degraded prematurely"
+    );
+    ensure!(
+        h_eng.health.is_degraded(t_slow + DEGRADED_IN_FLIGHT_MS)
+            && h_eng
+                .health
+                .effective_rtt_ms(t_slow + DEGRADED_IN_FLIGHT_MS)
+                == DEGRADED_IN_FLIGHT_MS,
+        "Test 8.4 in-flight RPC >= 3000ms must immediately report degraded & effective_rtt_ms=3000"
+    );
+    h_eng.health.record_rpc_cancel(2);
+    ensure!(
+        h_eng.health.in_flight_count() == 0 && !h_eng.health.is_degraded(t_slow + 4_000),
+        "Test 8.4 record_rpc_cancel must clear in-flight tracking cleanly"
+    );
+
+    // Sustained high RTT lifts EWMA >= DEGRADED_EWMA_RTT_MS (2500ms) & scales adaptive ping timeout.
+    let mut t_cur = t_slow + 5_000;
+    for id in 10..20 {
+        h_eng.health.record_rpc_start(id, t_cur);
+        h_eng.health.record_rpc_ok(id, t_cur + 3_200);
+        t_cur += 3_500;
+    }
+    let mid_ewma = h_eng.health.ewma_rtt_ms.unwrap_or(0);
+    let mid_ping = h_eng.health.adaptive_ping_timeout_ms();
+    ensure!(
+        mid_ewma >= DEGRADED_EWMA_RTT_MS
+            && h_eng.health.is_degraded(t_cur)
+            && mid_ping == mid_ewma * 3
+            && mid_ping > MIN_ADAPTIVE_PING_TIMEOUT_MS
+            && mid_ping < MAX_ADAPTIVE_PING_TIMEOUT_MS,
+        "Test 8.4 sustained 3200ms RTT must degrade EWMA & scale adaptive ping: ewma={mid_ewma} ping={mid_ping}"
+    );
+
+    // Extreme RTT clamps adaptive ping timeout at MAX_ADAPTIVE_PING_TIMEOUT_MS (15_000ms).
+    for id in 20..35 {
+        h_eng.health.record_rpc_start(id, t_cur);
+        h_eng.health.record_rpc_ok(id, t_cur + 8_000);
+        t_cur += 8_500;
+    }
+    ensure!(
+        h_eng.health.adaptive_ping_timeout_ms() == MAX_ADAPTIVE_PING_TIMEOUT_MS,
+        "Test 8.4 extreme RTT must clamp adaptive ping timeout to {MAX_ADAPTIVE_PING_TIMEOUT_MS}ms, got {}",
+        h_eng.health.adaptive_ping_timeout_ms()
+    );
+
+    // Transport error increments consecutive_http_timeouts -> degraded; next ok clears counter.
+    h_eng.health.reset();
+    h_eng.health.record_rpc_start(40, t_cur);
+    h_eng.health.record_rpc_transport_error(40, t_cur + 500);
+    ensure!(
+        h_eng.health.consecutive_http_timeouts == 1 && h_eng.health.is_degraded(t_cur + 500),
+        "Test 8.4 transport error must set consecutive_http_timeouts=1 and is_degraded=true"
+    );
+    h_eng.health.record_rpc_start(41, t_cur + 600);
+    h_eng.health.record_rpc_ok(41, t_cur + 700);
+    ensure!(
+        h_eng.health.consecutive_http_timeouts == 0 && !h_eng.health.is_degraded(t_cur + 700),
+        "Test 8.4 successful fast RPC must clear consecutive_http_timeouts and degraded state"
+    );
+
+    // 35s WebSocket silence watchdog (`WS_SILENCE_PROBE_MS`).
+    let t_ws = t_cur + 1_000;
+    h_eng.health.record_ws_frame(t_ws);
+    ensure!(
+        !h_eng
+            .health
+            .needs_ws_silence_probe(t_ws + WS_SILENCE_PROBE_MS - 1),
+        "Test 8.4 WS silence probe must NOT fire before 35_000ms"
+    );
+    ensure!(
+        h_eng
+            .health
+            .needs_ws_silence_probe(t_ws + WS_SILENCE_PROBE_MS),
+        "Test 8.4 WS silence probe MUST fire at >= 35_000ms silence"
+    );
+    h_eng.health.record_ws_frame(t_ws + WS_SILENCE_PROBE_MS);
+    ensure!(
+        !h_eng
+            .health
+            .needs_ws_silence_probe(t_ws + WS_SILENCE_PROBE_MS),
+        "Test 8.4 incoming WS frame must reset silence watchdog"
+    );
+    world.hit("web_flaky.network_health_degraded_and_watchdog");
+
+    Ok(())
 }
 
 fn verify_full_stack_web_engine_resilience(

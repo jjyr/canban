@@ -34,7 +34,7 @@ use canban_ui::{
     navigation,
     presenter::Ui,
     terminals,
-    web_sync::{PendingReplay, ReplayOutcome, WebSyncEngine},
+    web_sync::{MAX_CONCURRENT_OUTBOX_IN_FLIGHT, PendingReplay, ReplayOutcome, WebSyncEngine},
 };
 use canban_web::SESSION_COOKIE_NAME;
 use nsh_core::{
@@ -547,6 +547,7 @@ pub struct WebRecordedRpc {
 
 enum InFlightWebRpc {
     WaitingUplink {
+        rpc_id: u64,
         method: &'static str,
         params: Value,
         exec_at_ms: u64,
@@ -556,6 +557,7 @@ enum InFlightWebRpc {
         is_snapshot_refresh: bool,
     },
     InFlightTurmoil {
+        rpc_id: u64,
         method: &'static str,
         params: Value,
         downlink_ms: u64,
@@ -565,6 +567,7 @@ enum InFlightWebRpc {
         is_snapshot_refresh: bool,
     },
     WaitingDownlink {
+        rpc_id: u64,
         method: &'static str,
         params: Value,
         reply_at_ms: u64,
@@ -629,10 +632,74 @@ impl SimWebUiBackend {
         self.last_state_hash.lock().unwrap().clone()
     }
 
+    fn raw_server_host_summary(&self, base: &Snapshot) -> HostSummary {
+        HostSummary {
+            id: self.host_id.clone(),
+            name: self.host_name.clone(),
+            is_local: false,
+            transport_label: "web".to_owned(),
+            endpoint_label: "http://127.0.0.1:4000".to_owned(),
+            ssh_target: None,
+            server_id: None,
+            server_pubkey_fingerprint: None,
+            connection: HostConnectionState::Connected {
+                rtt_ms: 0,
+                api_version: 123,
+                version: "sim-web".to_owned(),
+                platform: "wasm".to_owned(),
+            },
+            active_agents: 0,
+            max_agents: 4,
+            project_count: base.projects.len(),
+            reconnect_count: 0,
+            last_synced_at: None,
+            pending_mutations: 0,
+            sync_conflicts: 0,
+            next_retry_at: None,
+        }
+    }
+
+    fn ws_connection_state(
+        eng: &WebSyncEngine,
+        is_offline: bool,
+        now_ms: u64,
+    ) -> (HostConnectionState, Option<u64>) {
+        let cached_at = eng
+            .snapshot_cached_at_ms
+            .or(eng.health.snapshot_cached_at_ms);
+        let ws_retry_at = eng.next_retry_wakeup_ms();
+        if is_offline {
+            (
+                HostConnectionState::Offline {
+                    error: "WebSocket disconnected".to_owned(),
+                    cached_at,
+                },
+                ws_retry_at,
+            )
+        } else {
+            (
+                HostConnectionState::Connected {
+                    rtt_ms: eng.health.effective_rtt_ms(now_ms),
+                    api_version: 123,
+                    version: "sim-web".to_owned(),
+                    platform: "wasm".to_owned(),
+                },
+                ws_retry_at,
+            )
+        }
+    }
+
     fn project_cached_snapshot(&self) -> Snapshot {
         let eng = self.engine.lock().unwrap();
-        let base = eng.last_server_snapshot.clone().unwrap_or_default();
-        eng.project_snapshot(&base)
+        let is_offline = *self.offline.lock().unwrap();
+        let now_ms = self.world_now_ms.load(Ordering::SeqCst);
+        let mut base = eng.last_server_snapshot.clone().unwrap_or_default();
+        if base.host_summaries.is_empty() {
+            base.host_summaries
+                .insert(self.host_id.clone(), self.raw_server_host_summary(&base));
+        }
+        let (ws_conn, ws_retry_at) = Self::ws_connection_state(&eng, is_offline, now_ms);
+        eng.project_snapshot_with_health(&base, !is_offline, &ws_conn, ws_retry_at, now_ms)
     }
 
     fn blocking_epoch(&self) -> u64 {
@@ -663,40 +730,15 @@ impl SimWebUiBackend {
         let eng = self.engine.lock().unwrap();
         let is_offline = *self.offline.lock().unwrap();
         let now_ms = self.world_now_ms.load(Ordering::SeqCst);
-        vec![HostSummary {
-            id: self.host_id.clone(),
-            name: self.host_name.clone(),
-            is_local: false,
-            transport_label: "web".to_owned(),
-            endpoint_label: "http://127.0.0.1:4000".to_owned(),
-            ssh_target: None,
-            server_id: None,
-            server_pubkey_fingerprint: None,
-            connection: if is_offline {
-                HostConnectionState::Offline {
-                    error: "WebSocket disconnected".to_owned(),
-                    cached_at: Some(now_ms),
-                }
-            } else {
-                HostConnectionState::Connected {
-                    rtt_ms: 0,
-                    api_version: 123,
-                    version: "sim-web".to_owned(),
-                    platform: "wasm".to_owned(),
-                }
-            },
-            active_agents: 0,
-            max_agents: 4,
-            project_count: eng
-                .last_server_snapshot
-                .as_ref()
-                .map_or(0, |s| s.projects.len()),
-            reconnect_count: 0,
-            last_synced_at: Some(now_ms),
-            pending_mutations: eng.pending_count(),
-            sync_conflicts: eng.conflict_count(),
-            next_retry_at: None,
-        }]
+        let base = eng.last_server_snapshot.clone().unwrap_or_default();
+        let (ws_conn, ws_retry_at) = Self::ws_connection_state(&eng, is_offline, now_ms);
+        let mut host = base
+            .host_summaries
+            .get(&self.host_id)
+            .cloned()
+            .unwrap_or_else(|| self.raw_server_host_summary(&base));
+        eng.overlay_host_health(&mut host, !is_offline, &ws_conn, ws_retry_at, now_ms, true);
+        vec![host]
     }
 }
 
@@ -1182,6 +1224,7 @@ pub struct WebUiSimSession {
     pub http_app_state_unchanged: Arc<AtomicUsize>,
     refresh_requested: Arc<AtomicBool>,
     text_input_seq: u32,
+    next_health_rpc_id: u64,
 }
 
 impl WebUiSimSession {
@@ -1269,7 +1312,8 @@ impl WebUiSimSession {
 
         let mut eng = WebSyncEngine::new();
         eng.reset_for_session(Some(session_id.clone()));
-        eng.update_server_snapshot(initial_snap.clone());
+        eng.update_server_snapshot_at(initial_snap.clone(), now_ms);
+        eng.health.record_ws_frame(now_ms);
         let _ = eng.on_ws_open(false, now_ms);
         eng.mark_resynced(now_ms);
         let engine = Arc::new(Mutex::new(eng));
@@ -1343,6 +1387,7 @@ impl WebUiSimSession {
             http_app_state_unchanged,
             refresh_requested,
             text_input_seq: 0,
+            next_health_rpc_id: 1,
         };
         session.set_wan_latency(world, wan_uplink_ms, wan_downlink_ms);
         Ok(session)
@@ -1510,22 +1555,27 @@ impl WebUiSimSession {
         Ok(())
     }
 
-    /// Simulates a full browser page reload via `WebSyncEngine::export_outbox_json` /
-    /// `import_outbox_json` and `export_cache_json` / `import_cache_json`.
+    /// Simulates a full browser page reload via `WebSyncEngine::export_snapshot_json` /
+    /// `import_snapshot_json`, `export_outbox_json` / `import_outbox_json`, and
+    /// `export_cache_json` / `import_cache_json` (no in-RAM snapshot clone).
     pub fn simulate_browser_reload(&mut self, now_ms: u64) -> Result<(bool, bool)> {
-        let (outbox_json, cache_json, last_snap) = {
+        let (outbox_json, cache_json, snap_json) = {
             let eng = self.engine.lock().unwrap();
             (
                 eng.export_outbox_json(),
                 eng.export_cache_json(),
-                eng.last_server_snapshot.clone(),
+                eng.export_snapshot_json(),
             )
         };
         let mut fresh = WebSyncEngine::new();
         fresh.reset_for_session(Some(self.session_id.clone()));
-        if let Some(snap) = last_snap {
-            fresh.update_server_snapshot(snap);
-        }
+        let restored_snap = snap_json
+            .as_deref()
+            .is_some_and(|raw| fresh.import_snapshot_json(raw, now_ms));
+        ensure!(
+            snap_json.is_none() || restored_snap,
+            "simulate_browser_reload failed to hydrate persisted snapshot JSON"
+        );
         let restored_outbox = outbox_json
             .as_deref()
             .is_some_and(|raw| fresh.import_outbox_json(raw));
@@ -1631,6 +1681,11 @@ impl WebUiSimSession {
             {
                 backend.set_state_hash(Some(h.to_owned()));
             }
+            self.engine
+                .lock()
+                .unwrap()
+                .health
+                .record_snapshot_synced(now_ms);
             return Ok((true, result_bytes));
         }
         let snap: Snapshot = serde_json::from_value(val["snapshot"].clone())?;
@@ -1642,7 +1697,10 @@ impl WebUiSimSession {
                     .map(str::to_owned),
             );
         }
-        self.engine.lock().unwrap().update_server_snapshot(snap);
+        self.engine
+            .lock()
+            .unwrap()
+            .update_server_snapshot_at(snap, now_ms);
         self.push_projected_snapshot_to_ui(now_ms)?;
         Ok((false, result_bytes))
     }
@@ -1687,7 +1745,7 @@ impl WebUiSimSession {
     pub fn type_composer(&mut self, text: &str) -> Result<()> {
         let input = self
             .mounted
-            .input_by_placeholder("Message #Task")
+            .input_by_placeholder("Message or /command…")
             .or_else(|| self.mounted.input_by_placeholder("Reply as @"))
             .context("missing mounted WebUI chat composer input")?;
         self.text_input_seq = self.text_input_seq.wrapping_add(1);
@@ -1760,59 +1818,77 @@ impl WebUiSimSession {
                 delivered_immediate = true;
                 continue;
             }
-            let should_queue_offline = is_offline
-                || self
-                    .engine
-                    .lock()
-                    .unwrap()
-                    .has_pending_ops_for_entity(req.method, &req.params);
-            if should_queue_offline {
+            let decision = canban_sync::classify_remote_mutation(req.method, &req.params);
+            let is_queueable = matches!(decision, canban_sync::QueueDecision::Queue(_));
+            // Faithfully mirror `backend_web::call_routed`: route ALL queueable mutations through
+            // `WebSyncEngine::try_enqueue_offline` at t=0ms, tagging online enqueues with
+            // `optimistic_online: true` so `mobile/chats.rs` & `presenter.rs` distinguish them
+            // from true offline queuing.
+            if is_queueable {
                 let maybe_enqueued = self.engine.lock().unwrap().try_enqueue_offline(
                     req.method,
                     &req.params,
                     now_ms,
                 );
-                if let Some(res) = maybe_enqueued {
+                if let Some(mut res) = maybe_enqueued {
+                    if !is_offline
+                        && let Ok(ref mut receipt) = res
+                        && let Some(obj) = receipt.as_object_mut()
+                    {
+                        obj.insert("optimistic_online".into(), json!(true));
+                    }
                     self.rpc_log.push(WebRecordedRpc {
                         method: req.method,
                         params: req.params,
-                        queued_offline: true,
+                        queued_offline: is_offline,
                     });
                     projected_dirty = true;
                     let _ = req.response.send(res);
                     delivered_immediate = true;
                     continue;
                 }
-                if is_offline {
-                    let cached =
-                        self.engine
-                            .lock()
-                            .unwrap()
-                            .cached_read(req.method, &req.params, now_ms);
+            }
+            if is_offline {
+                if let canban_sync::QueueDecision::RejectOffline(msg) = decision {
                     self.rpc_log.push(WebRecordedRpc {
                         method: req.method,
                         params: req.params,
                         queued_offline: true,
                     });
-                    let _ = req
-                        .response
-                        .send(cached.ok_or_else(|| anyhow!("offline: {} unavailable", req.method)));
+                    let _ = req.response.send(Err(anyhow!("{msg}")));
                     delivered_immediate = true;
                     continue;
                 }
+                let cached =
+                    self.engine
+                        .lock()
+                        .unwrap()
+                        .cached_read(req.method, &req.params, now_ms);
+                self.rpc_log.push(WebRecordedRpc {
+                    method: req.method,
+                    params: req.params,
+                    queued_offline: true,
+                });
+                let _ = req
+                    .response
+                    .send(cached.ok_or_else(|| anyhow!("offline: {} unavailable", req.method)));
+                delivered_immediate = true;
+                continue;
             }
 
-            let wire_params = self
-                .engine
-                .lock()
-                .unwrap()
-                .prepare_online_mutation_params(req.method, req.params, now_ms);
+            let rpc_id = self.alloc_health_rpc_id();
+            let wire_params = {
+                let mut eng = self.engine.lock().unwrap();
+                eng.health.record_rpc_start(rpc_id, now_ms);
+                eng.prepare_online_mutation_params(req.method, req.params, now_ms)
+            };
             self.rpc_log.push(WebRecordedRpc {
                 method: req.method,
                 params: wire_params.clone(),
                 queued_offline: false,
             });
             self.in_flight.push(InFlightWebRpc::WaitingUplink {
+                rpc_id,
                 method: req.method,
                 params: wire_params,
                 exec_at_ms: now_ms.saturating_add(self.wan_uplink_ms),
@@ -1831,14 +1907,31 @@ impl WebUiSimSession {
         Ok(delivered_immediate)
     }
 
+    fn alloc_health_rpc_id(&mut self) -> u64 {
+        let id = self.next_health_rpc_id;
+        self.next_health_rpc_id = self.next_health_rpc_id.wrapping_add(1).max(1);
+        id
+    }
+
     fn pump_outbox_replay(&mut self, now_ms: u64) {
         if *self.offline.lock().unwrap() {
             return;
         }
-        let next: Option<PendingReplay> = self.engine.lock().unwrap().next_ready_replay(now_ms);
-        if let Some(replay) = next {
+        let batch: Vec<PendingReplay> = self
+            .engine
+            .lock()
+            .unwrap()
+            .next_ready_replays(now_ms, MAX_CONCURRENT_OUTBOX_IN_FLIGHT);
+        for replay in batch {
+            let rpc_id = self.alloc_health_rpc_id();
+            self.engine
+                .lock()
+                .unwrap()
+                .health
+                .record_rpc_start(rpc_id, now_ms);
             let (dummy_tx, _dummy_rx) = mpsc::unbounded_channel();
             self.in_flight.push(InFlightWebRpc::WaitingUplink {
+                rpc_id,
                 method: replay.method,
                 params: replay.params,
                 exec_at_ms: now_ms.saturating_add(self.wan_uplink_ms),
@@ -1881,8 +1974,15 @@ impl WebUiSimSession {
         if let Some(h) = etag {
             params["if_none_match"] = json!(h);
         }
+        let rpc_id = self.alloc_health_rpc_id();
+        self.engine
+            .lock()
+            .unwrap()
+            .health
+            .record_rpc_start(rpc_id, now_ms);
         let (dummy_tx, _dummy_rx) = mpsc::unbounded_channel();
         self.in_flight.push(InFlightWebRpc::WaitingUplink {
+            rpc_id,
             method: "app.state",
             params,
             exec_at_ms: now_ms.saturating_add(self.wan_uplink_ms),
@@ -1934,11 +2034,11 @@ impl WebUiSimSession {
                 break;
             }
             let item = self.pending_ws.pop_front().unwrap();
-            let parsed = self
-                .engine
-                .lock()
-                .unwrap()
-                .parse_ws_event_frame(&item.frame, now_ms);
+            let parsed = {
+                let mut eng = self.engine.lock().unwrap();
+                eng.health.record_ws_frame(now_ms);
+                eng.parse_ws_event_frame(&item.frame, now_ms)
+            };
             if let Some(ev) = parsed {
                 match &ev {
                     BackendEvent::ChatDelta { .. } => {
@@ -1981,6 +2081,14 @@ impl WebUiSimSession {
         Ok(had_events)
     }
 
+    /// Triggers a real `canban_ui::presenter::refresh(ui)` pass and waits until it settles.
+    pub fn trigger_presenter_refresh(&mut self) -> Result<()> {
+        self.act(|ui, _| {
+            canban_ui::presenter::refresh(ui);
+        })?;
+        self.wait_refresh_settled()
+    }
+
     fn wait_refresh_settled(&mut self) -> Result<()> {
         let backend = self
             .driver
@@ -2014,6 +2122,7 @@ impl WebUiSimSession {
             if is_offline {
                 match item {
                     InFlightWebRpc::WaitingUplink {
+                        rpc_id,
                         method,
                         params,
                         response,
@@ -2022,6 +2131,7 @@ impl WebUiSimSession {
                         ..
                     } => {
                         completed_outbox_or_ui.push((
+                            rpc_id,
                             method,
                             params,
                             Err(anyhow!("WebUI offline: network partitioned")),
@@ -2031,6 +2141,7 @@ impl WebUiSimSession {
                         ));
                     }
                     InFlightWebRpc::InFlightTurmoil {
+                        rpc_id,
                         method,
                         params,
                         response,
@@ -2039,6 +2150,7 @@ impl WebUiSimSession {
                         ..
                     }
                     | InFlightWebRpc::WaitingDownlink {
+                        rpc_id,
                         method,
                         params,
                         response,
@@ -2047,6 +2159,7 @@ impl WebUiSimSession {
                         ..
                     } => {
                         completed_outbox_or_ui.push((
+                            rpc_id,
                             method,
                             params,
                             Err(anyhow!("WebUI offline: network partitioned")),
@@ -2060,6 +2173,7 @@ impl WebUiSimSession {
             }
             match item {
                 InFlightWebRpc::WaitingUplink {
+                    rpc_id,
                     method,
                     params,
                     exec_at_ms,
@@ -2151,6 +2265,7 @@ impl WebUiSimSession {
                             let _ = res_tx.send(res);
                         })?;
                         next_flight.push(InFlightWebRpc::InFlightTurmoil {
+                            rpc_id,
                             method,
                             params,
                             downlink_ms,
@@ -2161,6 +2276,7 @@ impl WebUiSimSession {
                         });
                     } else {
                         next_flight.push(InFlightWebRpc::WaitingUplink {
+                            rpc_id,
                             method,
                             params,
                             exec_at_ms,
@@ -2172,6 +2288,7 @@ impl WebUiSimSession {
                     }
                 }
                 InFlightWebRpc::InFlightTurmoil {
+                    rpc_id,
                     method,
                     params,
                     downlink_ms,
@@ -2183,6 +2300,7 @@ impl WebUiSimSession {
                     Ok(res) => {
                         if downlink_ms == 0 {
                             completed_outbox_or_ui.push((
+                                rpc_id,
                                 method,
                                 params,
                                 res,
@@ -2192,6 +2310,7 @@ impl WebUiSimSession {
                             ));
                         } else {
                             next_flight.push(InFlightWebRpc::WaitingDownlink {
+                                rpc_id,
                                 method,
                                 params,
                                 reply_at_ms: now_before.saturating_add(downlink_ms),
@@ -2204,6 +2323,7 @@ impl WebUiSimSession {
                     }
                     Err(mpsc::error::TryRecvError::Disconnected) => {
                         completed_outbox_or_ui.push((
+                            rpc_id,
                             method,
                             params,
                             Err(anyhow!("turmoil WebUI HTTP task closed unexpectedly")),
@@ -2214,6 +2334,7 @@ impl WebUiSimSession {
                     }
                     Err(mpsc::error::TryRecvError::Empty) => {
                         next_flight.push(InFlightWebRpc::InFlightTurmoil {
+                            rpc_id,
                             method,
                             params,
                             downlink_ms,
@@ -2225,6 +2346,7 @@ impl WebUiSimSession {
                     }
                 },
                 InFlightWebRpc::WaitingDownlink {
+                    rpc_id,
                     method,
                     params,
                     reply_at_ms,
@@ -2235,6 +2357,7 @@ impl WebUiSimSession {
                 } => {
                     if reply_at_ms <= now_before {
                         completed_outbox_or_ui.push((
+                            rpc_id,
                             method,
                             params,
                             result,
@@ -2244,6 +2367,7 @@ impl WebUiSimSession {
                         ));
                     } else {
                         next_flight.push(InFlightWebRpc::WaitingDownlink {
+                            rpc_id,
                             method,
                             params,
                             reply_at_ms,
@@ -2260,9 +2384,17 @@ impl WebUiSimSession {
 
         let had_completed = !completed_outbox_or_ui.is_empty();
         let mut should_refresh_ui_snap = false;
-        for (method, params, res, response, outbox_op_id, is_snapshot_refresh) in
+        for (rpc_id, method, params, res, response, outbox_op_id, is_snapshot_refresh) in
             completed_outbox_or_ui
         {
+            {
+                let mut eng = self.engine.lock().unwrap();
+                if res.is_ok() {
+                    eng.health.record_rpc_ok(rpc_id, now_before);
+                } else {
+                    eng.health.record_rpc_transport_error(rpc_id, now_before);
+                }
+            }
             if is_snapshot_refresh {
                 self.http_app_state_calls.fetch_add(1, Ordering::SeqCst);
                 if let Ok(val) = res {
@@ -2273,6 +2405,11 @@ impl WebUiSimSession {
                         {
                             backend.set_state_hash(Some(h.to_owned()));
                         }
+                        self.engine
+                            .lock()
+                            .unwrap()
+                            .health
+                            .record_snapshot_synced(now_before);
                     } else if let Ok(snap) =
                         serde_json::from_value::<Snapshot>(val["snapshot"].clone())
                     {
@@ -2281,22 +2418,51 @@ impl WebUiSimSession {
                         {
                             backend.set_state_hash(Some(h.to_owned()));
                         }
-                        self.engine.lock().unwrap().update_server_snapshot(snap);
+                        self.engine
+                            .lock()
+                            .unwrap()
+                            .update_server_snapshot_at(snap, now_before);
                         should_refresh_ui_snap = true;
                     }
                 }
             } else if let Some(op_id) = outbox_op_id {
-                let mut eng = self.engine.lock().unwrap();
-                match res {
-                    Ok(val) => {
-                        let outcome = eng.record_replay_ok(&op_id, &val, now_before);
-                        if matches!(outcome, ReplayOutcome::Applied { .. }) {
-                            should_refresh_ui_snap = true;
+                let mut replay_delta: Option<(String, Value)> = None;
+                {
+                    let mut eng = self.engine.lock().unwrap();
+                    match res {
+                        Ok(val) => {
+                            let outcome = eng.record_replay_ok(&op_id, &val, now_before);
+                            if let ReplayOutcome::Applied {
+                                emitted_chat_delta, ..
+                            } = outcome
+                            {
+                                should_refresh_ui_snap = true;
+                                if emitted_chat_delta
+                                    && let Some(msg_val) = val.get("message")
+                                    && let Some(tid) = msg_val
+                                        .get("thread_id")
+                                        .and_then(Value::as_str)
+                                        .or_else(|| params.get("thread_id").and_then(Value::as_str))
+                                {
+                                    replay_delta = Some((tid.to_owned(), msg_val.clone()));
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let _ =
+                                eng.record_replay_err(&op_id, &err.to_string(), false, now_before);
                         }
                     }
-                    Err(err) => {
-                        let _ = eng.record_replay_err(&op_id, &err.to_string(), false, now_before);
-                    }
+                }
+                if let Some((tid, msg_val)) = replay_delta
+                    && let Some(backend) = self.driver.backend.as_ref()
+                {
+                    backend.push_event(BackendEvent::ChatDelta {
+                        host_id: "local".to_owned(),
+                        thread_id: tid,
+                        patch: None,
+                        message: Some(msg_val),
+                    });
                 }
             } else {
                 if let Ok(ref val) = res {
@@ -2322,6 +2488,7 @@ impl WebUiSimSession {
             self.pump()?;
         }
         self.flush_ui_requests(now_after)?;
+        self.pump_outbox_replay(now_after);
         self.pump_snapshot_refresh(now_after);
         Ok(())
     }

@@ -334,5 +334,10 @@ pub fn is_read_cacheable_method(method: &str) -> bool {
             | "git.commit_detail"
             | "review.preview"
             | "git.file_lines"
+            | "acp.runtimes.list"
+            | "swarm.get"
+            | "swarm.board.list"
+            | "agent.runs.list"
+            | "agent.run.transcript"
     )
 }

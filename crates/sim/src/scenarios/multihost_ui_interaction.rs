@@ -285,6 +285,7 @@ struct MountedTree {
     attached: Vec<NodeId>,
     parents: HashMap<NodeId, NodeId>,
     transparent: HashMap<NodeId, bool>,
+    frames: HashMap<NodeId, nsh_core::geometry::Bounds<nsh_core::geometry::Points>>,
 }
 
 impl MountedTree {
@@ -352,6 +353,10 @@ impl MountedTree {
                         self.events.remove(&id);
                         self.input_configs.remove(&id);
                         self.input_values.remove(&id);
+                        self.frames.remove(&id);
+                    }
+                    MountItem::Frame { id, frame } => {
+                        self.frames.insert(id, frame);
                     }
                     MountItem::Remove { id } => {
                         self.parents.remove(&id);
@@ -417,6 +422,21 @@ impl MountedTree {
                     .get(id)
                     .is_some_and(|cfg| cfg.placeholder.contains(needle))
         })
+    }
+
+    fn abs_rect(&self, id: NodeId) -> Option<(f32, f32, f32, f32)> {
+        let frame = *self.frames.get(&id)?;
+        let mut x = frame.origin.x.0;
+        let mut y = frame.origin.y.0;
+        let mut cur = self.parents.get(&id).copied();
+        while let Some(pid) = cur {
+            if let Some(pframe) = self.frames.get(&pid) {
+                x += pframe.origin.x.0;
+                y += pframe.origin.y.0;
+            }
+            cur = self.parents.get(&pid).copied();
+        }
+        Some((x, y, frame.size.width.0, frame.size.height.0))
     }
 
     fn visible(&self, mut id: NodeId) -> bool {
@@ -1300,7 +1320,7 @@ impl MobileSimSession {
     fn type_composer(&mut self, text: &str) -> Result<()> {
         let input = self
             .mounted
-            .input_by_placeholder("Message #Task")
+            .input_by_placeholder("Message or /command…")
             .or_else(|| self.mounted.input_by_placeholder("Reply as @"))
             .context("missing mounted Mobile chat composer input")?;
         self.text_input_seq = self.text_input_seq.wrapping_add(1);
@@ -3402,13 +3422,44 @@ pub fn run(seed: u64) -> Result<u64> {
             !ms.mounted.text("showing cached data") && !ms.mounted.text("pending change"),
             "Issue 5 Mobile: legacy offline_sync_banner / ws_reconnect_banner MUST NOT render in body"
         );
-        // Assert compact header reconnect indicator IS rendered with status text and triggers reconnect!
-        ensure!(
-            ms.mounted
-                .node(MOBILE_HEADER_RECONNECT_A11Y_LABEL)
-                .is_some(),
-            "Issue 5 Mobile: compact header reconnect indicator ({MOBILE_HEADER_RECONNECT_A11Y_LABEL:?}) must be visible while devpc is offline/reconnecting"
-        );
+        // Assert always-visible fixed 44x44 ambient status button IS rendered while devpc is
+        // offline/reconnecting, and tapping it opens `MobileSheet::NetworkSync` where pressing
+        // `"Reconnect"` triggers reconnect without blocking UI!
+        let assert_ambient_44x44 = |mounted: &MountedTree,
+                                    ctx: &str,
+                                    min_count: usize|
+         -> Result<(f32, f32, f32, f32)> {
+            let btns: Vec<NodeId> = mounted
+                .attached
+                .iter()
+                .copied()
+                .filter(|id| {
+                    mounted.visible(*id)
+                        && mounted
+                            .labels
+                            .get(id)
+                            .is_some_and(|l| l == MOBILE_HEADER_RECONNECT_A11Y_LABEL)
+                })
+                .collect();
+            ensure!(
+                btns.len() >= min_count,
+                "Issue 5 Mobile ({ctx}): expected >= {min_count} mounted ambient status button(s), found {}",
+                btns.len()
+            );
+            let mut last_rect = None;
+            for btn_id in btns {
+                let rect = mounted.abs_rect(btn_id).with_context(|| {
+                    format!("Issue 5 Mobile ({ctx}): ambient status button rect missing")
+                })?;
+                ensure!(
+                    (rect.2 - 44.0).abs() <= 0.5 && (rect.3 - 44.0).abs() <= 0.5,
+                    "Issue 5 Mobile ({ctx}): ambient status button must be fixed 44x44, got {rect:?}"
+                );
+                last_rect = Some(rect);
+            }
+            last_rect.context("ambient status button rect missing")
+        };
+        let offline_ambient_rect = assert_ambient_44x44(&ms.mounted, "root-offline", 1)?;
         let mobile_backend = ms
             .driver
             .backend
@@ -3417,45 +3468,41 @@ pub fn run(seed: u64) -> Result<u64> {
         let _ = mobile_backend.take_reconnect_calls();
         ms.act(|ui, _| ui.toast.set(String::new()))?;
         ms.press(MOBILE_HEADER_RECONNECT_A11Y_LABEL)?;
+        let opened_offline_sheet = ms.read(|_, st| st.sheet.get_untracked())?;
+        ensure!(
+            opened_offline_sheet == Some(MobileSheet::NetworkSync),
+            "Issue 5 Mobile: pressing ambient status button while offline must open MobileSheet::NetworkSync, got {opened_offline_sheet:?}"
+        );
+        ms.press_enabled_button("Reconnect")?;
         let mobile_retry_calls = wait_reconnect_recorded(&mobile_backend, &mut || {
             ms.pump_at_now()?;
             ms.read_at_now(|ui, _| ui.toast.get_untracked())
         })?;
         ensure!(
-            mobile_retry_calls
-                .iter()
-                .any(|c| c.as_deref() == Some("devpc")),
-            "Issue 5 Mobile: pressing header reconnect indicator must trigger reconnect_host(Some('devpc')), got {mobile_retry_calls:?}"
+            !mobile_retry_calls.is_empty(),
+            "Issue 5 Mobile: pressing 'Reconnect' inside MobileSheet::NetworkSync must trigger reconnect_host without blocking UI, got {mobile_retry_calls:?}"
         );
+        ms.act(|_, st| st.close_sheet())?;
 
         // Pushed Mobile routes (`MobileRoute::Chat`, `MobileRoute::Card`) MUST ALSO display the
-        // compact header reconnect indicator while `devpc` is offline (directly tests P1 #4!).
+        // fixed 44x44 ambient status button while `devpc` is offline.
         {
             let tid = thread_a.clone();
             ms.act(move |_, st| st.push_chat(tid))?;
         }
-        ensure!(
-            ms.mounted
-                .node(MOBILE_HEADER_RECONNECT_A11Y_LABEL)
-                .is_some(),
-            "Issue 5 Mobile (P1 #4): pushed MobileRoute::Chat must display compact reconnect indicator while devpc is offline"
-        );
+        let _ = assert_ambient_44x44(&ms.mounted, "chat-offline", 2)?;
         {
             let cid = devpc_card_id.clone();
             ms.act(move |_, st| st.push_card(cid, CardSegment::Conversation))?;
         }
-        ensure!(
-            ms.mounted
-                .node(MOBILE_HEADER_RECONNECT_A11Y_LABEL)
-                .is_some(),
-            "Issue 5 Mobile (P1 #4): pushed MobileRoute::Card must display compact reconnect indicator while devpc is offline"
-        );
+        let _ = assert_ambient_44x44(&ms.mounted, "card-offline", 3)?;
         ms.act(|_, st| {
             st.pop();
             st.pop();
         })?;
 
-        // Inject sync conflict -> header indicator shows "1 sync issue" and pressing it opens SyncConflicts sheet!
+        // Inject sync conflict -> ambient button stays fixed 44x44 with <= 1px layout shift,
+        // and pressing it opens `MobileSheet::NetworkSync` surfacing `"1 sync issue"`.
         let conflict_host = make_host(connected_host.connection.clone(), 0, 1, None);
         ms.act(move |ui, _| {
             let mut hosts = ui.hosts.get_untracked();
@@ -3469,33 +3516,53 @@ pub fn run(seed: u64) -> Result<u64> {
                 snap.host_summaries.insert("devpc".into(), conflict_host);
             });
         })?;
+        let conflict_ambient_rect = assert_ambient_44x44(&ms.mounted, "root-conflict", 1)?;
         ensure!(
-            ms.mounted.text("1 sync issue"),
-            "Issue 5 Mobile: header indicator must display '1 sync issue' on sync conflict"
+            (conflict_ambient_rect.0 - offline_ambient_rect.0).abs() <= 1.0
+                && (conflict_ambient_rect.1 - offline_ambient_rect.1).abs() <= 1.0,
+            "Issue 5 Mobile: ambient status button shifted > 1px on Offline->Conflict: offline={offline_ambient_rect:?} conflict={conflict_ambient_rect:?}"
         );
         ms.press(MOBILE_HEADER_RECONNECT_A11Y_LABEL)?;
         let opened_sheet = ms.read(|_, st| st.sheet.get_untracked())?;
         ensure!(
-            opened_sheet == Some(MobileSheet::SyncConflicts),
-            "Issue 5 Mobile: pressing conflict indicator must open MobileSheet::SyncConflicts, got {opened_sheet:?}"
+            opened_sheet == Some(MobileSheet::NetworkSync),
+            "Issue 5 Mobile: pressing conflict ambient status button must open MobileSheet::NetworkSync, got {opened_sheet:?}"
+        );
+        ensure!(
+            ms.mounted.text("1 sync issue"),
+            "Issue 5 Mobile: MobileSheet::NetworkSync must display '1 sync issue' on sync conflict"
         );
 
-        // Heal `devpc` back to Connected -> header reconnect indicator MUST disappear completely!
+        // Heal `devpc` back to Connected -> always-visible fixed 44x44 ambient status button
+        // remains mounted with <= 1px layout shift, and tapping it opens `MobileSheet::NetworkSync`
+        // with `"Sync Now"`!
         world.repair(PRIMARY_CLIENT, "devpc");
         world.heal_and_quiesce(20_000)?;
         ms.act(|_, st| st.close_sheet())?;
         ms.sync_world_snapshot(world)?;
+        let healthy_ambient_rect = assert_ambient_44x44(&ms.mounted, "root-healthy", 1)?;
         ensure!(
-            ms.mounted
-                .node(MOBILE_HEADER_RECONNECT_A11Y_LABEL)
-                .is_none(),
-            "Issue 5 Mobile: compact header reconnect indicator must disappear when all hosts are healthy"
+            (healthy_ambient_rect.0 - offline_ambient_rect.0).abs() <= 1.0
+                && (healthy_ambient_rect.1 - offline_ambient_rect.1).abs() <= 1.0,
+            "Issue 5 Mobile: ambient status button shifted > 1px on Offline->Connected: offline={offline_ambient_rect:?} healthy={healthy_ambient_rect:?}"
         );
+        ms.press(MOBILE_HEADER_RECONNECT_A11Y_LABEL)?;
+        let opened_healthy_sheet = ms.read(|_, st| st.sheet.get_untracked())?;
+        ensure!(
+            opened_healthy_sheet == Some(MobileSheet::NetworkSync),
+            "Issue 5 Mobile: pressing healthy ambient status button must open MobileSheet::NetworkSync, got {opened_healthy_sheet:?}"
+        );
+        ensure!(
+            ms.mounted.text("Connected") && ms.mounted.find_button("Sync Now").is_some(),
+            "Issue 5 Mobile: healthy MobileSheet::NetworkSync must show 'Connected' and 'Sync Now'"
+        );
+        ms.press_enabled_button("Sync Now")?;
+        ms.act(|_, st| st.close_sheet())?;
 
         // 5d. REAL Mobile remote chat sub-phase (`MobileRoute::Chat` on remote `"devpc"` thread):
         //     exercises real RPC flushing (`flush_queued_rpcs_to_world`) + `BackendEvent::ChatDelta`!
         // (i) Cold remote thread hydrates from `ReadCache` at `t=0ms` without `"Loading…"`,
-        //     and pushed routes hide the reconnect indicator when healthy.
+        //     and pushed routes keep the always-visible fixed 44x44 ambient status button when healthy.
         world.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(1_500));
         let t_mob_cold_open = world.now_ms();
         {
@@ -3513,22 +3580,12 @@ pub fn run(seed: u64) -> Result<u64> {
             ms.mounted.text("ThreadA-Cached-Msg-1") && !ms.mounted.text("Loading…"),
             "Issue 5d Mobile: cold remote thread must hydrate immediately from ReadCache at t=0ms without 'Loading…'"
         );
-        ensure!(
-            ms.mounted
-                .node(MOBILE_HEADER_RECONNECT_A11Y_LABEL)
-                .is_none(),
-            "Issue 5d Mobile (P1 #4): pushed MobileRoute::Chat must hide reconnect indicator when all hosts are healthy"
-        );
+        let _ = assert_ambient_44x44(&ms.mounted, "chat-healthy", 2)?;
         {
             let cid = devpc_card_id.clone();
             ms.act(move |_, st| st.push_card(cid, CardSegment::Conversation))?;
         }
-        ensure!(
-            ms.mounted
-                .node(MOBILE_HEADER_RECONNECT_A11Y_LABEL)
-                .is_none(),
-            "Issue 5d Mobile (P1 #4): pushed MobileRoute::Card must hide reconnect indicator when all hosts are healthy"
-        );
+        let _ = assert_ambient_44x44(&ms.mounted, "card-healthy", 3)?;
         ms.act(|_, st| st.pop())?;
 
         // Drain initial `chat.messages.list` RPC from pushing `MobileRoute::Chat` on fast link.
@@ -4255,6 +4312,191 @@ pub fn run(seed: u64) -> Result<u64> {
             "Phase 6b WebUI: offline mutations (card.move, thread.create, action.resolve) did not land cleanly after reconnect"
         );
         world.hit("multihost_ui.webui_mounted_sync_engine_and_wan_bounds");
+
+        // Phase 6c (R1 Hotfix P0 DST Oracle): E2E Mobile WebUI over slow 4s–10s WAN RTT.
+        // Verifies:
+        //   1. Online `optimistic_online` `chat.send` keeps `pending_turns` ("Thinking…") & Stop
+        //      active across slow WAN RTT and NEVER flashes the offline `"Queued"` pill.
+        //   2. `presenter::refresh()` AND `optimistic_online` `card.create` preserve live
+        //      `WebNetworkHealth` (`rtt_ms >= 2_500`, `"Slow · …"`, non-`"Never"` `Last synced`,
+        //      `pending_mutations`, and `Offline` state) in `ui.hosts` & `MobileSheet::NetworkSync`.
+        {
+            let slow_one_way_ms = 2_500 + (seed % 3) * 1_000; // 5.0s..=9.0s RTT
+            web.set_wan_latency(world, slow_one_way_ms, slow_one_way_ms);
+            if let Some(acp) = world.acp("local-server") {
+                acp.enqueue_turn(SimAcpScriptedTurn {
+                    updates: vec![
+                        json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": "SlowWanChunk-" }
+                        }),
+                        json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": "SlowWanDone" }
+                        }),
+                    ],
+                    inter_chunk_delay_ms: 120,
+                    ..SimAcpScriptedTurn::default()
+                });
+            }
+
+            web.type_composer("Slow WAN optimistic online message")?;
+            web.press("Send")?;
+            // Step once so `optimistic_online: true` receipt settles in `mobile/chats.rs` while
+            // the real outbox HTTP `chat.send` RPC is still flying over slow 7s–10s WAN!
+            web.step_world(world, true)?;
+            let (slow_pending_live, slow_marked_offline, slow_has_stop, slow_has_queued_pill) = {
+                let tid = web_tid.clone();
+                let (pending, off_queued) = web.read(move |ui, _| {
+                    (
+                        ui.chats
+                            .pending_turns
+                            .with_untracked(|m| m.contains_key(&tid)),
+                        ui.chats
+                            .offline_queued_messages
+                            .with_untracked(|m| m.get(&tid).is_some_and(|s| !s.is_empty())),
+                    )
+                })?;
+                (
+                    pending,
+                    off_queued,
+                    web.mounted.node(composer_ui::STOP_TOOLTIP).is_some(),
+                    web.mounted.text("Queued"),
+                )
+            };
+            ensure!(
+                slow_pending_live && !slow_marked_offline && slow_has_stop && !slow_has_queued_pill,
+                "Phase 6c WebUI slow-WAN optimistic_online chat.send VIOLATION: \
+                 pending_turns={slow_pending_live}, offline_queued_messages={slow_marked_offline}, \
+                 stop_btn={slow_has_stop}, queued_pill={slow_has_queued_pill}"
+            );
+
+            // Wait for slow WAN turn completion so `WebNetworkHealth` records real slow RTT.
+            web.pump_until(world, 60_000, true, |sess, _| {
+                let tid = web_tid.clone();
+                let pending_cleared = sess.read(move |ui, _| {
+                    ui.chats
+                        .pending_turns
+                        .with_untracked(|m| !m.contains_key(&tid))
+                })?;
+                Ok(sess.mounted.text("SlowWanDone")
+                    && pending_cleared
+                    && !sess.has_in_flight_or_pending())
+            })?;
+
+            // Trigger a full WAN `app.state` refresh so EWMA RTT crosses `>= 2_500ms` (Degraded).
+            web.trigger_presenter_refresh()?;
+            web.pump_until(world, 30_000, true, |sess, _| {
+                Ok(!sess.has_in_flight_or_pending())
+            })?;
+
+            // Dispatch an `optimistic_online` `card.create` AND invoke real `presenter::refresh()`
+            // while the slow WAN mutation is in flight!
+            let slow_card_title = format!("Slow WAN Optimistic Card {seed}");
+            {
+                let title = slow_card_title.clone();
+                web.act(move |ui, _| {
+                    canban_ui::presenter::dispatch(
+                        ui,
+                        "card.create",
+                        json!({
+                            "project_id": canban_types::GLOBAL_PROJECT_ID,
+                            "title": title,
+                            "body": "Created over slow WAN",
+                        }),
+                    );
+                })?;
+            }
+            web.step_world(world, true)?;
+            web.trigger_presenter_refresh()?;
+
+            // Open `MobileSheet::NetworkSync` and inspect BOTH `ui.hosts` and rendered sheet text.
+            web.act(|_, st| {
+                st.open_sheet(canban_ui::mobile::MobileSheet::NetworkSync);
+            })?;
+            web.pump()?;
+
+            let (host_rtt, host_synced, host_pending) = web.read(|ui, _| {
+                let hosts = ui.hosts.get_untracked();
+                let h = hosts.first().cloned();
+                let rtt = h.as_ref().and_then(|s| match s.connection {
+                    HostConnectionState::Connected { rtt_ms, .. } => Some(rtt_ms),
+                    _ => None,
+                });
+                let synced = h.as_ref().and_then(|s| s.last_synced_at);
+                let pending = h.as_ref().map_or(0, |s| s.pending_mutations);
+                (rtt, synced, pending)
+            })?;
+            let sheet_shows_slow = web.mounted.text("Slow ·");
+            let sheet_shows_never = web.mounted.text("Never");
+            let sheet_shows_zero_ms = web.mounted.text("0ms");
+            let sheet_shows_latency = host_rtt.is_some_and(|r| web.mounted.text(&format!("{r}ms")));
+            ensure!(
+                host_rtt.is_some_and(|r| r >= 2_500)
+                    && host_synced.is_some()
+                    && host_pending >= 1
+                    && sheet_shows_slow
+                    && !sheet_shows_never
+                    && !sheet_shows_zero_ms
+                    && sheet_shows_latency,
+                "Phase 6c WebUI slow-WAN NetworkSync health clobber VIOLATION after \
+                 optimistic_online card.create + presenter::refresh(): \
+                 rtt={host_rtt:?}, last_synced_at={host_synced:?}, pending={host_pending}, \
+                 sheet_slow={sheet_shows_slow}, sheet_never={sheet_shows_never}, \
+                 sheet_0ms={sheet_shows_zero_ms}, sheet_latency={sheet_shows_latency}"
+            );
+
+            // Let the slow WAN `card.create` + refresh settle, then verify `presenter::refresh()`
+            // STILL preserves real `rtt_ms >= 2_500` & `last_synced_at` and card landed on server.
+            web.pump_until(world, 60_000, true, |sess, _| {
+                Ok(!sess.has_in_flight_or_pending())
+            })?;
+            web.trigger_presenter_refresh()?;
+            let (settled_rtt, settled_synced) = web.read(|ui, _| {
+                let hosts = ui.hosts.get_untracked();
+                let h = hosts.first().cloned();
+                let rtt = h.as_ref().and_then(|s| match s.connection {
+                    HostConnectionState::Connected { rtt_ms, .. } => Some(rtt_ms),
+                    _ => None,
+                });
+                (rtt, h.as_ref().and_then(|s| s.last_synced_at))
+            })?;
+            ensure!(
+                settled_rtt.is_some_and(|r| r >= 2_500) && settled_synced.is_some(),
+                "Phase 6c WebUI settled presenter::refresh() clobbered health: \
+                 rtt={settled_rtt:?}, last_synced_at={settled_synced:?}"
+            );
+            let srv_after_slow = world.server("local-server").unwrap().snapshot()?;
+            ensure!(
+                srv_after_slow
+                    .cards
+                    .iter()
+                    .any(|c| c.title == slow_card_title),
+                "Phase 6c WebUI optimistic_online card.create did not land on local-server"
+            );
+
+            // Verify `Offline` state also survives `presenter::refresh()` without clobbering to Connected.
+            web.set_offline(world, true)?;
+            web.trigger_presenter_refresh()?;
+            let offline_preserved = web.read(|ui, _| {
+                ui.hosts
+                    .get_untracked()
+                    .iter()
+                    .any(|h| matches!(h.connection, HostConnectionState::Offline { .. }))
+            })?;
+            ensure!(
+                offline_preserved,
+                "Phase 6c WebUI Offline connection state was clobbered by presenter::refresh()"
+            );
+
+            web.act(|_, st| st.close_sheet())?;
+            web.set_wan_latency(world, 20, 20);
+            web.set_offline(world, false)?;
+            web.pump_until(world, 5_000, true, |sess, _| {
+                Ok(!sess.has_in_flight_or_pending())
+            })?;
+            world.hit("multihost_ui.webui_slow_wan_health_and_optimistic_online_chat");
+        }
 
         // =====================================================================
         // PHASE 7 (Items #4 & #8): Strict Zero-Extra-Delay Virtual-Clock Bounds

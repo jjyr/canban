@@ -1443,6 +1443,7 @@ fn load_asset(
 }
 
 fn serve_rendered_asset(
+    headers: &HeaderMap,
     assets_dir: Option<&PathBuf>,
     filename: &str,
     embedded: &'static [u8],
@@ -1452,13 +1453,40 @@ fn serve_rendered_asset(
 ) -> Response {
     let raw = load_asset_bytes(assets_dir, filename, embedded);
     let bytes = render_asset_template(&raw, asset_hash);
-    let mut resp = (StatusCode::OK, bytes).into_response();
+    let etag = compute_asset_etag(&bytes);
+    if if_none_match_matches(headers, &etag) {
+        let mut resp = StatusCode::NOT_MODIFIED.into_response();
+        resp.headers_mut().insert(header::ETAG, etag);
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(cache_control),
+        );
+        resp.headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        return resp;
+    }
+    let (body, compressed) = if accepts_gzip(headers) {
+        match gzip_compress(&bytes) {
+            Some(gz) if gz.len() < bytes.len() => (gz, true),
+            _ => (bytes, false),
+        }
+    } else {
+        (bytes, false)
+    };
+    let mut resp = (StatusCode::OK, body).into_response();
     resp.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static(cache_control),
     );
+    resp.headers_mut().insert(header::ETAG, etag);
+    resp.headers_mut()
+        .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    if compressed {
+        resp.headers_mut()
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
     resp
 }
 
@@ -1609,6 +1637,7 @@ async fn serve_versioned_asset(
         "nsh.js" => serve_nsh_js_with_cache(&state, &headers, CACHE_CONTROL_IMMUTABLE),
         "canban_web.wasm" => serve_wasm_with_cache(state, &headers, CACHE_CONTROL_IMMUTABLE).await,
         "manifest.webmanifest" => serve_rendered_asset(
+            &headers,
             state.assets_dir.as_ref(),
             "manifest.webmanifest",
             EMBEDDED_MANIFEST,
@@ -1648,9 +1677,10 @@ async fn serve_versioned_asset(
     }
 }
 
-async fn serve_index(State(state): State<Arc<GatewayState>>) -> Response {
+async fn serve_index(State(state): State<Arc<GatewayState>>, headers: HeaderMap) -> Response {
     let active_hash = active_asset_hash(&state);
     serve_rendered_asset(
+        &headers,
         state.assets_dir.as_ref(),
         "index.html",
         EMBEDDED_INDEX_HTML,
@@ -1788,9 +1818,10 @@ async fn serve_wasm(State(state): State<Arc<GatewayState>>, headers: HeaderMap) 
     serve_wasm_with_cache(state, &headers, CACHE_CONTROL_NO_CACHE).await
 }
 
-async fn serve_manifest(State(state): State<Arc<GatewayState>>) -> Response {
+async fn serve_manifest(State(state): State<Arc<GatewayState>>, headers: HeaderMap) -> Response {
     let active_hash = active_asset_hash(&state);
     serve_rendered_asset(
+        &headers,
         state.assets_dir.as_ref(),
         "manifest.webmanifest",
         EMBEDDED_MANIFEST,
@@ -1800,9 +1831,10 @@ async fn serve_manifest(State(state): State<Arc<GatewayState>>) -> Response {
     )
 }
 
-async fn serve_sw_js(State(state): State<Arc<GatewayState>>) -> Response {
+async fn serve_sw_js(State(state): State<Arc<GatewayState>>, headers: HeaderMap) -> Response {
     let active_hash = active_asset_hash(&state);
     serve_rendered_asset(
+        &headers,
         state.assets_dir.as_ref(),
         "sw.js",
         EMBEDDED_SW_JS,

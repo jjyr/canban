@@ -4,9 +4,8 @@ use super::{
     CardSegment, MobileState,
     chrome::{
         empty_state, hairline_divider, hairline_list_inset, ios_header_reconnect_item, is_ios,
-        mobile_button, mobile_field, mobile_footnote, mobile_header_reconnect_indicator,
-        mobile_inline_button, mobile_sheet, mobile_switch, mobile_title, section_header,
-        trigger_haptic,
+        mobile_button, mobile_field, mobile_footnote, mobile_inline_button, mobile_pushed_header,
+        mobile_sheet, mobile_switch, mobile_title, section_header, trigger_haptic,
     },
 };
 use crate::chats::state::{self as chat_state, strip_host_prefix};
@@ -559,117 +558,73 @@ pub fn pushed_page(ui: Ui, state: MobileState) -> impl IntoElement {
             items
         });
     } else {
-        page = page.header(
-            view()
-                .w_full()
-                .h(px(52.))
-                .px_3()
-                .relative()
-                .border_b_1()
-                .border_color(BORDER)
-                .bg(BACKGROUND)
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    press_target()
-                        .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
-                        .min_h(px(44.))
-                        .min_w(px(44.))
-                        .px_2()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .active(|s| s.opacity(0.65).scale(0.96))
-                        .child(icon_tinted(Icon::Back, ACCENT).w(px(18.)).h(px(18.)))
-                        .child(
-                            text("Settings")
-                                .text_size(px(15.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ACCENT),
-                        )
-                        .on_press(move |_: &()| state.pop()),
-                )
-                .child(
-                    view()
-                        .absolute()
-                        .inset_0()
-                        .px(px(110.))
-                        .items_center()
-                        .justify_center()
-                        .pointer_events(PointerEvents::None)
-                        .child(mobile_title("Schedules").truncate()),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .flex_shrink_0()
-                        .child(mobile_header_reconnect_indicator(ui, state, None))
-                        .child(
-                            press_target()
-                                .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
-                                .w(px(44.))
-                                .h(px(44.))
-                                .rounded_full()
-                                .items_center()
-                                .justify_center()
-                                .active(|s| s.opacity(0.65).scale(0.94))
-                                .accessibility_label(Some(SharedString::from("New Schedule")))
-                                .child(
-                                    view()
-                                        .w(px(34.))
-                                        .h(px(34.))
-                                        .rounded_full()
-                                        .bg(ACCENT_FILL)
-                                        .items_center()
-                                        .justify_center()
-                                        .pointer_events(PointerEvents::None)
-                                        .child(
-                                            icon_tinted(Icon::Plus, ON_ACCENT)
-                                                .w(px(16.))
-                                                .h(px(16.)),
-                                        ),
-                                )
-                                .on_press(move |_: &()| {
-                                    trigger_haptic(Haptic::Selection);
-                                    create_open.set(true);
-                                }),
-                        )
-                        .child(
-                            press_target()
-                                .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
-                                .w(px(44.))
-                                .h(px(44.))
-                                .rounded_full()
-                                .items_center()
-                                .justify_center()
-                                .active(|s| s.opacity(0.65).scale(0.94))
-                                .accessibility_label(Some(SharedString::from("Refresh Schedules")))
-                                .child(
-                                    view()
-                                        .w(px(34.))
-                                        .h(px(34.))
-                                        .rounded_full()
-                                        .bg(INSET)
-                                        .items_center()
-                                        .justify_center()
-                                        .pointer_events(PointerEvents::None)
-                                        .child(
-                                            icon_tinted(Icon::Refresh, ACCENT)
-                                                .w(px(16.))
-                                                .h(px(16.)),
-                                        ),
-                                )
-                                .on_press(move |_: &()| {
-                                    trigger_haptic(Haptic::Selection);
-                                    crate::presenter::refresh(ui);
-                                }),
-                        ),
-                ),
-        );
+        let trailing = view()
+            .flex_row()
+            .items_center()
+            .gap_0p5()
+            .flex_shrink_0()
+            .child(
+                press_target()
+                    .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                    .w(px(44.))
+                    .h(px(44.))
+                    .rounded_full()
+                    .items_center()
+                    .justify_center()
+                    .active(|s| s.opacity(0.65).scale(0.94))
+                    .accessibility_label(Some(SharedString::from("New Schedule")))
+                    .child(
+                        view()
+                            .w(px(34.))
+                            .h(px(34.))
+                            .rounded_full()
+                            .bg(ACCENT_FILL)
+                            .items_center()
+                            .justify_center()
+                            .pointer_events(PointerEvents::None)
+                            .child(icon_tinted(Icon::Plus, ON_ACCENT).w(px(16.)).h(px(16.))),
+                    )
+                    .on_press(move |_: &()| {
+                        trigger_haptic(Haptic::Selection);
+                        create_open.set(true);
+                    }),
+            )
+            .child(
+                press_target()
+                    .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                    .w(px(44.))
+                    .h(px(44.))
+                    .rounded_full()
+                    .items_center()
+                    .justify_center()
+                    .active(|s| s.opacity(0.65).scale(0.94))
+                    .accessibility_label(Some(SharedString::from("Refresh Schedules")))
+                    .child(
+                        view()
+                            .w(px(34.))
+                            .h(px(34.))
+                            .rounded_full()
+                            .bg(INSET)
+                            .items_center()
+                            .justify_center()
+                            .pointer_events(PointerEvents::None)
+                            .child(icon_tinted(Icon::Refresh, ACCENT).w(px(16.)).h(px(16.))),
+                    )
+                    .on_press(move |_: &()| {
+                        trigger_haptic(Haptic::Selection);
+                        crate::presenter::refresh(ui);
+                    }),
+            )
+            .into_element();
+        page = page.header(mobile_pushed_header(
+            ui,
+            state,
+            None,
+            "Settings",
+            move || state.pop(),
+            mobile_title("Schedules").truncate().min_w(px(0.)),
+            Some(trailing),
+        ));
     }
 
     page.child(screen_with_create(ui, state, create_open))

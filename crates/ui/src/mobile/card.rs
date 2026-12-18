@@ -9,9 +9,9 @@ use super::{
     CardSegment, MobileSheet, MobileState,
     chrome::{
         MOBILE_BODY, hairline_divider, ios_header_reconnect_item, is_ios, mobile_body,
-        mobile_button, mobile_field, mobile_footnote, mobile_header_reconnect_indicator,
-        mobile_inline_button, mobile_segmented_control, mobile_subhead, mobile_title,
-        section_header, surface_block, trigger_haptic,
+        mobile_button, mobile_field, mobile_footnote, mobile_inline_button, mobile_pushed_header,
+        mobile_segmented_control, mobile_subhead, mobile_title, section_header, surface_block,
+        trigger_haptic,
     },
     diff,
 };
@@ -875,72 +875,32 @@ pub(crate) fn pushed_page(
     };
 
     let move_cid_gallery = cid_actions.clone();
-    let desktop_header = view()
-        .w_full()
-        .h(px(52.))
-        .px_3()
-        .border_b_1()
-        .border_color(BORDER)
-        .bg(BACKGROUND)
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .child(
+    let desktop_header = mobile_pushed_header(
+        ui,
+        state,
+        None,
+        move || SharedString::from(state.back_label()),
+        move || state.pop(),
+        mobile_title(title_fn).truncate().min_w(px(0.)),
+        Some(
             press_target()
                 .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
-                .min_h(px(44.))
-                .min_w(px(44.))
-                .px_2()
-                .flex_row()
-                .items_center()
-                .gap_1()
+                .w(px(44.))
+                .h(px(44.))
                 .flex_shrink_0()
-                .active(|s| s.opacity(0.65).scale(0.96))
-                .child(icon_tinted(Icon::Back, ACCENT).w(px(18.)).h(px(18.)))
-                .child(
-                    text("Back")
-                        .text_size(px(15.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ACCENT),
-                )
+                .rounded(px(10.))
+                .items_center()
+                .justify_center()
+                .active(|s| s.opacity(0.65).scale(0.94))
+                .accessibility_label(Some(SharedString::from("Card actions")))
+                .child(icon_tinted(Icon::More, MUTED).w(px(18.)).h(px(18.)))
                 .on_press(move |_: &()| {
                     trigger_haptic(Haptic::Selection);
-                    state.pop();
-                }),
-        )
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .child(mobile_title(title_fn).truncate().min_w(px(0.))),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .flex_shrink_0()
-                .child(mobile_header_reconnect_indicator(ui, state, None))
-                .child(
-                    press_target()
-                        .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
-                        .w(px(44.))
-                        .h(px(44.))
-                        .flex_shrink_0()
-                        .rounded(px(10.))
-                        .items_center()
-                        .justify_center()
-                        .active(|s| s.opacity(0.65).scale(0.94))
-                        .accessibility_label(Some(SharedString::from("Card actions")))
-                        .child(icon_tinted(Icon::More, MUTED).w(px(18.)).h(px(18.)))
-                        .on_press(move |_: &()| {
-                            trigger_haptic(Haptic::Selection);
-                            state.open_sheet(MobileSheet::MoveCard(move_cid_gallery.clone()));
-                        }),
-                ),
-        );
+                    state.open_sheet(MobileSheet::MoveCard(move_cid_gallery.clone()));
+                })
+                .into_element(),
+        ),
+    );
 
     let mut page = nav_page()
         .key(format!("mobile-card:{card_id}"))

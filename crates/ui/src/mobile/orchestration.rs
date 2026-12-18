@@ -9,8 +9,9 @@
 use super::{
     MobileSheet, MobileState,
     chrome::{
-        hairline_divider, is_ios, mobile_footnote, mobile_inline_button, mobile_live_dot,
-        mobile_segmented_control, trigger_haptic,
+        MOBILE_BODY, hairline_divider, ios_header_reconnect_item, is_ios, mobile_footnote,
+        mobile_inline_button, mobile_live_dot, mobile_pushed_header, mobile_segmented_control,
+        mobile_title, trigger_haptic,
     },
 };
 use crate::chats::{
@@ -39,7 +40,6 @@ use canban_ui_kit::{tokens::*, *};
 use nsh_base::nav_page;
 use nsh_core::{Haptic, prelude::*};
 use std::collections::BTreeSet;
-use std::time::Duration;
 
 fn mobile_status_indicator(state: AgentRunVisualState) -> AnyElement {
     match state {
@@ -71,22 +71,17 @@ fn mobile_elapsed_el(
                 .flex_shrink_0()
                 .into_element(),
         ),
-        (Some(start), None) if start > 0 && is_running => {
-            let elapsed_sig = signal(chat_state::format_elapsed_streaming(start, ui.now_ms()));
-            let timer = set_interval(Duration::from_millis(500), move || {
-                let _ =
-                    elapsed_sig.try_set(chat_state::format_elapsed_streaming(start, ui.now_ms()));
-            });
-            cleanup(move || drop(timer));
-            Some(
-                text(move || elapsed_sig.get())
-                    .text_size(px(11.5))
-                    .text_color(MUTED)
-                    .tabular_nums()
-                    .flex_shrink_0()
-                    .into_element(),
-            )
-        }
+        (Some(start), None) if start > 0 && is_running => Some(
+            text(move || {
+                let now = ui.runtime_clock.get().max(ui.now_ms());
+                chat_state::format_elapsed_streaming(start, now)
+            })
+            .text_size(px(11.5))
+            .text_color(MUTED)
+            .tabular_nums()
+            .flex_shrink_0()
+            .into_element(),
+        ),
         (Some(start), None) if start > 0 => Some(
             mobile_footnote(chat_state::format_elapsed_streaming(start, ui.now_ms()))
                 .tabular_nums()
@@ -1004,45 +999,25 @@ pub fn swarm_pushed_page(
             state.pop();
         });
 
-    if !is_ios() {
-        page = page.header(
-            view()
-                .w_full()
-                .h(px(52.))
-                .px_3()
-                .border_b_1()
-                .border_color(BORDER)
-                .bg(BACKGROUND)
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(
-                    press_target()
-                        .min_h(px(44.))
-                        .min_w(px(44.))
-                        .px_2()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .active(|s| s.opacity(0.65))
-                        .accessibility_label(Some(SharedString::from("Back")))
-                        .child(icon_tinted(Icon::Back, ACCENT).w(px(16.)).h(px(16.)))
-                        .on_press(move |_: &()| {
-                            trigger_haptic(Haptic::Selection);
-                            orchestration::close_inspector(ui);
-                            state.pop();
-                        }),
-                )
-                .child(
-                    text(page_title)
-                        .text_size(px(16.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(TEXT)
-                        .truncate()
-                        .flex_1()
-                        .min_w(px(0.)),
-                ),
-        );
+    if is_ios() {
+        page = page.header_right_items(move || {
+            ios_header_reconnect_item(ui, state, None)
+                .into_iter()
+                .collect::<Vec<_>>()
+        });
+    } else {
+        page = page.header(mobile_pushed_header(
+            ui,
+            state,
+            None,
+            move || SharedString::from(state.back_label()),
+            move || {
+                orchestration::close_inspector(ui);
+                state.pop();
+            },
+            mobile_title(page_title).truncate().min_w(px(0.)),
+            None,
+        ));
     }
 
     let board_unread = computed(move || {
@@ -1613,90 +1588,100 @@ fn render_mobile_transcript_view(
             col.into_element()
         }));
 
-    let body = scroll()
-        .flex_1()
-        .min_h(px(0.))
-        .w_full()
-        .child(dynamic(move || {
-            let data = orch.transcript_data.get();
-            let mut col = view().w_full().min_w(px(0.)).px_4().py_3().gap_2();
-            if data.loading && data.items.is_empty() {
-                return col.child(mobile_footnote("Loading…")).into_element();
-            }
-            if !data.error.is_empty() {
+    let body_content = dynamic(move || {
+        let data = orch.transcript_data.get();
+        let mut col = view().w_full().min_w(px(0.)).px_4().py_3().gap_2();
+        if data.loading && data.items.is_empty() {
+            return col.child(mobile_footnote("Loading…")).into_element();
+        }
+        if !data.error.is_empty() {
+            col = col.child(
+                text(data.error.clone())
+                    .text_size(px(13.))
+                    .text_color(ATTENTION),
+            );
+        }
+        if let Some(ref target_tid) = data.target_thread_id {
+            let open_tid = qualify_thread_id_for_parent(ui, &tid_body, target_tid);
+            col = col.child(mobile_inline_button(
+                "Open Bot Thread →",
+                Variant::Secondary,
+                move |_| {
+                    orchestration::close_inspector(ui);
+                    state.close_sheet();
+                    state.push_chat(open_tid.clone());
+                },
+            ));
+        }
+        if data.has_more {
+            let label_text = if data.loading_older {
+                "Loading…"
+            } else {
+                "↑ Load older"
+            };
+            col = col
+                .child(
+                    mobile_inline_button(label_text, Variant::Quiet, move |_| {
+                        load_older_transcript_items(ui);
+                    })
+                    .disabled(data.loading_older),
+                )
+                .child(hairline_divider());
+        }
+        for item in &data.items {
+            col = col.child(render_mobile_transcript_item(item));
+        }
+        if is_swarm {
+            let children: Vec<&AgentRunRecord> = data
+                .nested_runs
+                .iter()
+                .filter(|r| r.parent_run_id.as_deref() == Some(data.selected_run_id.as_str()))
+                .collect();
+            for ch in children {
+                let cid = ch.id.clone();
+                let (glyph, color) = agent_run_glyph(classify_agent_run_enum(ch.status));
                 col = col.child(
-                    text(data.error.clone())
-                        .text_size(px(13.))
-                        .text_color(ATTENTION),
+                    press_target()
+                        .self_start()
+                        .min_h(px(44.))
+                        .px_2p5()
+                        .rounded(px(6.))
+                        .bg(INSET)
+                        .active(|s| s.opacity(0.72))
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            select_transcript_worker(ui, cid.clone());
+                        })
+                        .child(mobile_footnote("└─"))
+                        .child(text(glyph).text_size(px(11.)).text_color(color))
+                        .child(
+                            text(format!("Nested · {}", run_display_label(ch)))
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(TEXT),
+                        ),
                 );
             }
-            if let Some(ref target_tid) = data.target_thread_id {
-                let open_tid = qualify_thread_id_for_parent(ui, &tid_body, target_tid);
-                col = col.child(mobile_inline_button(
-                    "Open Bot Thread →",
-                    Variant::Secondary,
-                    move |_| {
-                        orchestration::close_inspector(ui);
-                        state.close_sheet();
-                        state.push_chat(open_tid.clone());
-                    },
-                ));
-            }
-            if data.has_more {
-                let label_text = if data.loading_older {
-                    "Loading…"
-                } else {
-                    "↑ Load older"
-                };
-                col = col
-                    .child(
-                        mobile_inline_button(label_text, Variant::Quiet, move |_| {
-                            load_older_transcript_items(ui);
-                        })
-                        .disabled(data.loading_older),
-                    )
-                    .child(hairline_divider());
-            }
-            for item in &data.items {
-                col = col.child(render_mobile_transcript_item(item));
-            }
-            if is_swarm {
-                let children: Vec<&AgentRunRecord> = data
-                    .nested_runs
-                    .iter()
-                    .filter(|r| r.parent_run_id.as_deref() == Some(data.selected_run_id.as_str()))
-                    .collect();
-                for ch in children {
-                    let cid = ch.id.clone();
-                    let (glyph, color) = agent_run_glyph(classify_agent_run_enum(ch.status));
-                    col = col.child(
-                        press_target()
-                            .self_start()
-                            .min_h(px(44.))
-                            .px_2p5()
-                            .rounded(px(6.))
-                            .bg(INSET)
-                            .active(|s| s.opacity(0.72))
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .on_press(move |_: &()| {
-                                trigger_haptic(Haptic::Selection);
-                                select_transcript_worker(ui, cid.clone());
-                            })
-                            .child(mobile_footnote("└─"))
-                            .child(text(glyph).text_size(px(11.)).text_color(color))
-                            .child(
-                                text(format!("Nested · {}", run_display_label(ch)))
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(TEXT),
-                            ),
-                    );
-                }
-            }
-            col.into_element()
-        }));
+        }
+        col.into_element()
+    });
+    let body: AnyElement = if is_swarm {
+        scroll()
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .child(body_content)
+            .into_element()
+    } else {
+        view()
+            .w_full()
+            .min_w(px(0.))
+            .child(body_content)
+            .into_element()
+    };
 
     let footer_key: Memo<Option<(String, AgentRunStatus, bool)>> = computed(move || {
         orch.transcript_data.with(|td| {
@@ -1759,7 +1744,7 @@ fn render_mobile_transcript_view(
                             .px_3()
                             .rounded(px(8.))
                             .bg(INSET)
-                            .text_size(px(14.))
+                            .text_size(px(MOBILE_BODY))
                             .text_color(TEXT),
                     )
                     .child(
@@ -1829,14 +1814,11 @@ fn render_mobile_transcript_view(
         bar.child(ctrl_row).into_element()
     });
 
-    view()
-        .flex_1()
-        .min_h(px(0.))
-        .min_w(px(0.))
-        .flex_col()
-        .child(selector)
-        .child(body)
-        .child(footer)
+    let mut root = view().w_full().min_w(px(0.)).flex_col();
+    if is_swarm {
+        root = root.flex_1().min_h(px(0.));
+    }
+    root.child(selector).child(body).child(footer)
 }
 
 fn render_mobile_transcript_item(item: &ChildTranscriptItem) -> View {
@@ -1945,7 +1927,6 @@ pub fn agent_run_sheet_body(
 
     view()
         .w_full()
-        .h(px(520.))
         .min_w(px(0.))
         .flex_col()
         .child(render_mobile_transcript_view(ui, state, &thread_id, false))

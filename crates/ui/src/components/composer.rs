@@ -443,8 +443,10 @@ pub fn mobile_queue_bar(
                 .child(
                     press_target()
                         .app_class(motion::CONTROL_TRANSITION)
-                        .w(px(36.))
-                        .h(px(36.))
+                        .w(px(44.))
+                        .h(px(44.))
+                        .min_w(px(44.))
+                        .min_h(px(44.))
                         .rounded(px(8.))
                         .bg(ACCENT_FILL)
                         .items_center()
@@ -459,8 +461,10 @@ pub fn mobile_queue_bar(
                 .child(
                     press_target()
                         .app_class(motion::CONTROL_TRANSITION)
-                        .w(px(36.))
-                        .h(px(36.))
+                        .w(px(44.))
+                        .h(px(44.))
+                        .min_w(px(44.))
+                        .min_h(px(44.))
                         .rounded(px(8.))
                         .bg(CLEAR)
                         .items_center()
@@ -1285,12 +1289,12 @@ mod tests {
                     "mobile preview must remain single-line (<=24px), got {preview_rect:?}"
                 );
                 assert!(
-                    (steer_rect.2 - 36.0).abs() < 0.5 && (steer_rect.3 - 36.0).abs() < 0.5,
-                    "mobile Steer button must be 36x36, got {steer_rect:?}"
+                    (steer_rect.2 - 44.0).abs() < 0.5 && (steer_rect.3 - 44.0).abs() < 0.5,
+                    "mobile Steer button must be 44x44, got {steer_rect:?}"
                 );
                 assert!(
-                    (remove_rect.2 - 36.0).abs() < 0.5 && (remove_rect.3 - 36.0).abs() < 0.5,
-                    "mobile Remove button must be 36x36, got {remove_rect:?}"
+                    (remove_rect.2 - 44.0).abs() < 0.5 && (remove_rect.3 - 44.0).abs() < 0.5,
+                    "mobile Remove button must be 44x44, got {remove_rect:?}"
                 );
                 assert!(
                     (queue_rect.2 - 44.0).abs() < 0.5 && (queue_rect.3 - 44.0).abs() < 0.5,

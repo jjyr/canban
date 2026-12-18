@@ -15,8 +15,8 @@ use canban_sync::{
     },
 };
 use canban_types::{
-    AppEvent, ChatDeltaPatch, ChatMessage, ChatThread, ReconnectCoalescer, Snapshot, SyncAction,
-    SyncItemState, SyncItemView,
+    AppEvent, ChatDeltaPatch, ChatMessage, ChatThread, HostConnectionState, HostSummary,
+    ReconnectCoalescer, Snapshot, SyncAction, SyncItemState, SyncItemView,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -29,6 +29,20 @@ pub const DEFAULT_WEB_READ_CACHE_BUDGET_BYTES: u64 = 2 * 1024 * 1024;
 pub const INITIAL_RETRY_BACKOFF_MS: u64 = 1_000;
 /// Maximum exponential retry delay for transient outbox replay errors.
 pub const MAX_RETRY_BACKOFF_MS: u64 = 30_000;
+/// Maximum number of concurrent in-flight outbox replay RPCs across distinct entity `block_key`s.
+pub const MAX_CONCURRENT_OUTBOX_IN_FLIGHT: usize = 4;
+/// Storage key for the persisted compact server snapshot used for instant offline cold boot.
+pub const WEB_SNAPSHOT_STORAGE_KEY: &str = "canban_web_snapshot_v1";
+/// EWMA RTT threshold (`ms`) above which WAN health is considered degraded.
+pub const DEGRADED_EWMA_RTT_MS: u64 = 2_500;
+/// Single in-flight RPC elapsed duration (`ms`) above which WAN health immediately reports degraded.
+pub const DEGRADED_IN_FLIGHT_MS: u64 = 3_000;
+/// Idle silence window (`ms`) on a connected foreground WebSocket before issuing a ping probe.
+pub const WS_SILENCE_PROBE_MS: u64 = 35_000;
+/// Minimum adaptive WebSocket ping probe timeout (`ms`).
+pub const MIN_ADAPTIVE_PING_TIMEOUT_MS: u64 = 4_000;
+/// Maximum adaptive WebSocket ping probe timeout (`ms`).
+pub const MAX_ADAPTIVE_PING_TIMEOUT_MS: u64 = 15_000;
 
 const PERSISTED_STORAGE_VERSION: u32 = 1;
 
@@ -46,6 +60,149 @@ struct PersistedWebReadCache {
     #[serde(default)]
     session_id: Option<String>,
     cache: Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedWebSnapshot {
+    version: u32,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    cached_at_ms: Option<u64>,
+    snapshot: Snapshot,
+}
+
+/// Deterministic quota-pressure eviction step returned by [`WebSyncEngine::evict_for_quota`].
+/// Eviction priority is strictly: oldest read-cache entries -> clear read-cache -> drop
+/// persisted snapshot -> exhausted (the mutation outbox is NEVER dropped).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuotaEvictionStep {
+    EvictedReadCacheEntries { evicted: usize, remaining: usize },
+    ClearedReadCache,
+    DroppedPersistedSnapshot,
+    Exhausted,
+}
+
+/// Portable, deterministic WebUI network health tracker shared between browser WASM
+/// (`backend_web`) and native DST (`crates/sim`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WebNetworkHealth {
+    pub ewma_rtt_ms: Option<u64>,
+    in_flight: BTreeMap<u64, u64>,
+    pub last_ws_frame_ms: Option<u64>,
+    pub snapshot_cached_at_ms: Option<u64>,
+    pub last_synced_at_ms: Option<u64>,
+    pub consecutive_http_timeouts: u32,
+}
+
+impl WebNetworkHealth {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.ewma_rtt_ms = None;
+        self.in_flight.clear();
+        self.last_ws_frame_ms = None;
+        self.snapshot_cached_at_ms = None;
+        self.last_synced_at_ms = None;
+        self.consecutive_http_timeouts = 0;
+    }
+
+    /// Records the start timestamp of an in-flight HTTP RPC (`id`).
+    pub fn record_rpc_start(&mut self, id: u64, now_ms: u64) {
+        self.in_flight.insert(id, now_ms);
+    }
+
+    /// Records a completed HTTP RPC (`id`), updating EWMA RTT and resetting consecutive timeouts.
+    pub fn record_rpc_ok(&mut self, id: u64, now_ms: u64) {
+        if let Some(started_at) = self.in_flight.remove(&id) {
+            let sample = now_ms.saturating_sub(started_at);
+            self.ewma_rtt_ms = Some(match self.ewma_rtt_ms {
+                Some(prev) => prev.saturating_mul(3).saturating_add(sample) / 4,
+                None => sample,
+            });
+        }
+        self.consecutive_http_timeouts = 0;
+    }
+
+    /// Records a transport/timeout error for HTTP RPC (`id`).
+    pub fn record_rpc_transport_error(&mut self, id: u64, now_ms: u64) {
+        if let Some(started_at) = self.in_flight.remove(&id) {
+            let elapsed = now_ms.saturating_sub(started_at);
+            if elapsed >= DEGRADED_IN_FLIGHT_MS {
+                self.ewma_rtt_ms = Some(match self.ewma_rtt_ms {
+                    Some(prev) => prev.max(elapsed),
+                    None => elapsed,
+                });
+            }
+        }
+        self.consecutive_http_timeouts = self.consecutive_http_timeouts.saturating_add(1);
+    }
+
+    /// Cancels tracking of an aborted/dropped RPC (`id`) without altering RTT or timeout counters.
+    pub fn record_rpc_cancel(&mut self, id: u64) {
+        self.in_flight.remove(&id);
+    }
+
+    /// Records receipt of any valid WebSocket frame (or WS open) at `now_ms`.
+    pub fn record_ws_frame(&mut self, now_ms: u64) {
+        self.last_ws_frame_ms = Some(now_ms);
+    }
+
+    /// Records a successful authoritative snapshot sync at `now_ms`.
+    pub fn record_snapshot_synced(&mut self, now_ms: u64) {
+        self.snapshot_cached_at_ms = Some(now_ms);
+        self.last_synced_at_ms = Some(now_ms);
+    }
+
+    /// Number of currently tracked in-flight HTTP RPCs.
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    /// Elapsed duration (`ms`) of the oldest currently in-flight HTTP RPC, or `0` if none.
+    pub fn slowest_in_flight_ms(&self, now_ms: u64) -> u64 {
+        self.in_flight
+            .values()
+            .map(|&start| now_ms.saturating_sub(start))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Effective RTT (`ms`) exposed to UI connection telemetry.
+    /// Immediately reflects `slowest_in_flight_ms` once any in-flight RPC reaches `>= 3_000ms`
+    /// so slow/blackholed WANs surface degraded status before the full HTTP timeout elapses.
+    pub fn effective_rtt_ms(&self, now_ms: u64) -> u64 {
+        let ewma = self.ewma_rtt_ms.unwrap_or(0);
+        let slowest = self.slowest_in_flight_ms(now_ms);
+        if slowest >= DEGRADED_IN_FLIGHT_MS {
+            ewma.max(slowest)
+        } else {
+            ewma
+        }
+    }
+
+    /// Adaptive WebSocket ping probe timeout (`clamp(3 * ewma, 4_000, 15_000)`).
+    pub fn adaptive_ping_timeout_ms(&self) -> u64 {
+        self.ewma_rtt_ms
+            .unwrap_or(0)
+            .saturating_mul(3)
+            .clamp(MIN_ADAPTIVE_PING_TIMEOUT_MS, MAX_ADAPTIVE_PING_TIMEOUT_MS)
+    }
+
+    /// Returns `true` when at least `35_000ms` have elapsed since the last WebSocket frame.
+    pub fn needs_ws_silence_probe(&self, now_ms: u64) -> bool {
+        self.last_ws_frame_ms
+            .is_some_and(|last| now_ms.saturating_sub(last) >= WS_SILENCE_PROBE_MS)
+    }
+
+    /// Returns `true` when WAN latency or timeouts indicate degraded connectivity.
+    pub fn is_degraded(&self, now_ms: u64) -> bool {
+        self.ewma_rtt_ms.is_some_and(|e| e >= DEGRADED_EWMA_RTT_MS)
+            || self.slowest_in_flight_ms(now_ms) >= DEGRADED_IN_FLIGHT_MS
+            || self.consecutive_http_timeouts > 0
+    }
 }
 
 /// Next prepared outbox mutation ready for async HTTP RPC replay.
@@ -108,6 +265,9 @@ pub struct WebSyncEngine {
     pub seq_at_disconnect: Option<u64>,
     pub awaiting_post_reconnect_frame: bool,
     pub last_server_snapshot: Option<Snapshot>,
+    pub snapshot_cached_at_ms: Option<u64>,
+    pub health: WebNetworkHealth,
+    snapshot_persist_enabled: bool,
     expect_possible_seq_reset: bool,
     cache_budget_bytes: u64,
     next_mutation_seq: u64,
@@ -140,6 +300,9 @@ impl WebSyncEngine {
             seq_at_disconnect: None,
             awaiting_post_reconnect_frame: false,
             last_server_snapshot: None,
+            snapshot_cached_at_ms: None,
+            health: WebNetworkHealth::new(),
+            snapshot_persist_enabled: true,
             expect_possible_seq_reset: false,
             cache_budget_bytes: budget_bytes,
             next_mutation_seq: 0,
@@ -160,15 +323,55 @@ impl WebSyncEngine {
         self.seq_at_disconnect = None;
         self.awaiting_post_reconnect_frame = false;
         self.last_server_snapshot = None;
+        self.snapshot_cached_at_ms = None;
+        self.health.reset();
+        self.snapshot_persist_enabled = true;
         self.expect_possible_seq_reset = false;
         self.retry_after_ms.clear();
         self.in_flight_meta.clear();
         self.rebuild_counts.clear();
     }
 
+    /// Storage key used for persisting the compact server snapshot.
+    pub fn snapshot_storage_key(&self) -> &'static str {
+        WEB_SNAPSHOT_STORAGE_KEY
+    }
+
     /// Stores the latest authoritative server snapshot (before local outbox projection).
     pub fn update_server_snapshot(&mut self, snapshot: Snapshot) {
         self.last_server_snapshot = Some(snapshot);
+        self.snapshot_persist_enabled = true;
+    }
+
+    /// Stores the latest authoritative server snapshot along with its sync timestamp (`now_ms`).
+    pub fn update_server_snapshot_at(&mut self, snapshot: Snapshot, now_ms: u64) {
+        self.last_server_snapshot = Some(snapshot);
+        self.snapshot_cached_at_ms = Some(now_ms);
+        self.snapshot_persist_enabled = true;
+        self.health.record_snapshot_synced(now_ms);
+    }
+
+    /// Hydrates `last_server_snapshot` while preserving `snapshot_cached_at_ms` and projecting
+    /// any pending outbox mutations cleanly on top (e.g. during cold offline boot).
+    pub fn hydrate_from_snapshot(
+        &mut self,
+        snapshot: Snapshot,
+        cached_at_ms: Option<u64>,
+    ) -> Snapshot {
+        if let Some(ts) = cached_at_ms {
+            self.snapshot_cached_at_ms = Some(ts);
+        }
+        self.health.snapshot_cached_at_ms = self.snapshot_cached_at_ms;
+        self.last_server_snapshot = Some(snapshot.clone());
+        self.snapshot_persist_enabled = true;
+        self.project_snapshot(&snapshot)
+    }
+
+    /// Returns the current server snapshot with local outbox mutations projected on top.
+    pub fn projected_snapshot(&self) -> Option<Snapshot> {
+        self.last_server_snapshot
+            .as_ref()
+            .map(|snap| self.project_snapshot(snap))
     }
 
     /// Extracts the monotonic WebSocket sequence number (`id` or `seq`) from a gateway frame.
@@ -565,24 +768,36 @@ impl WebSyncEngine {
         canban_sync::offline_resolve_preview(&projected, card_id, &self.host_name)
     }
 
-    /// Prepares and marks the next non-blocked FIFO outbox operation as `InFlight`.
-    ///
-    /// Returns `None` if an op is already `InFlight` (strict sequential FIFO replay) or if all
-    /// remaining ops are blocked by conflicts, failures, or active retry backoff timers.
-    pub fn next_ready_replay(&mut self, now_ms: u64) -> Option<PendingReplay> {
-        if self
-            .outbox
+    /// Number of outbox operations currently marked `InFlight`.
+    pub fn in_flight_count(&self) -> usize {
+        self.outbox
             .ops
             .iter()
-            .any(|op| matches!(op.state, MutationState::InFlight))
-        {
-            return None;
+            .filter(|op| matches!(op.state, MutationState::InFlight))
+            .count()
+    }
+
+    /// Prepares and marks up to `max_batch` non-blocked outbox operations as `InFlight` across
+    /// distinct entity `block_key()`s (capped at [`MAX_CONCURRENT_OUTBOX_IN_FLIGHT`]).
+    ///
+    /// Strictly preserves per-entity FIFO ordering: any entity with an `InFlight`, `Conflict`,
+    /// `Failed`, or actively backed-off operation blocks only subsequent operations sharing the
+    /// same `block_key()`, never unrelated entities.
+    pub fn next_ready_replays(&mut self, now_ms: u64, max_batch: usize) -> Vec<PendingReplay> {
+        let in_flight = self.in_flight_count();
+        let slots = MAX_CONCURRENT_OUTBOX_IN_FLIGHT
+            .saturating_sub(in_flight)
+            .min(max_batch);
+        if slots == 0 {
+            return Vec::new();
         }
         let mut blocked = BTreeSet::new();
         for op in &self.outbox.ops {
             let is_blocked = matches!(
                 op.state,
-                MutationState::Conflict { .. } | MutationState::Failed { .. }
+                MutationState::InFlight
+                    | MutationState::Conflict { .. }
+                    | MutationState::Failed { .. }
             ) || self
                 .retry_after_ms
                 .get(&op.id)
@@ -594,32 +809,48 @@ impl WebSyncEngine {
         let empty_snap = Snapshot::default();
         let snap = self.last_server_snapshot.as_ref().unwrap_or(&empty_snap);
         let mut report = DrainReport::default();
-        match prepare_next_step(&mut self.outbox, snap, &mut blocked, &mut report) {
-            StepAction::Idle => None,
-            StepAction::Send {
-                mutation_id,
-                method,
-                sent_params,
-                was_retry_same_params,
-            } => {
-                let kind = self
-                    .outbox
-                    .ops
-                    .iter()
-                    .find(|m| m.id == mutation_id)
-                    .map(|m| m.kind)
-                    .unwrap_or(MutationKind::CreateCard);
-                self.in_flight_meta
-                    .insert(mutation_id.clone(), (kind, was_retry_same_params));
-                Some(PendingReplay {
+        let mut ready = Vec::with_capacity(slots);
+        for _ in 0..slots {
+            match prepare_next_step(&mut self.outbox, snap, &mut blocked, &mut report) {
+                StepAction::Idle => break,
+                StepAction::Send {
                     mutation_id,
-                    kind,
                     method,
-                    params: sent_params,
+                    sent_params,
                     was_retry_same_params,
-                })
+                } => {
+                    let (kind, block_key) = self
+                        .outbox
+                        .ops
+                        .iter()
+                        .find(|m| m.id == mutation_id)
+                        .map(|m| (m.kind, Some(m.block_key())))
+                        .unwrap_or((MutationKind::CreateCard, None));
+                    if let Some(key) = block_key {
+                        blocked.insert(key);
+                    }
+                    self.in_flight_meta
+                        .insert(mutation_id.clone(), (kind, was_retry_same_params));
+                    ready.push(PendingReplay {
+                        mutation_id,
+                        kind,
+                        method,
+                        params: sent_params,
+                        was_retry_same_params,
+                    });
+                }
             }
         }
+        ready
+    }
+
+    /// Prepares and marks the next non-blocked outbox operation as `InFlight`.
+    ///
+    /// Compatible single-op wrapper around [`Self::next_ready_replays`]: allows concurrent
+    /// dispatch across distinct entity `block_key()`s up to [`MAX_CONCURRENT_OUTBOX_IN_FLIGHT`]
+    /// while strictly preserving per-entity FIFO ordering.
+    pub fn next_ready_replay(&mut self, now_ms: u64) -> Option<PendingReplay> {
+        self.next_ready_replays(now_ms, 1).into_iter().next()
     }
 
     /// Returns the earliest retry-backoff wakeup timestamp (`ms`) among queued outbox ops.
@@ -1050,7 +1281,46 @@ impl WebSyncEngine {
         self.rebuild_counts.clear();
     }
 
-    /// Projects local pending outbox mutations onto `server_snapshot` cleanly.
+    /// Overlays live web connection/health telemetry (`rtt_ms`, `last_synced_at`, `cached_at`,
+    /// `next_retry_at`, and offline/reconnecting connection state) onto a single `HostSummary`.
+    /// When `add_outbox_counts` is `true`, adds `self.pending_count()` and `self.conflict_count()`
+    /// (for raw server summaries); pass `false` when already applied by `project_snapshot`.
+    pub fn overlay_host_health(
+        &self,
+        host: &mut HostSummary,
+        ws_connected: bool,
+        ws_conn: &HostConnectionState,
+        ws_retry_at: Option<u64>,
+        now_ms: u64,
+        add_outbox_counts: bool,
+    ) {
+        let effective_rtt = self.health.effective_rtt_ms(now_ms);
+        let cached_at = self
+            .snapshot_cached_at_ms
+            .or(self.health.snapshot_cached_at_ms);
+        let last_synced_at = self.health.last_synced_at_ms.or(cached_at);
+        if !ws_connected {
+            host.connection = ws_conn.clone();
+            host.next_retry_at = ws_retry_at;
+        } else {
+            if let HostConnectionState::Connected { ref mut rtt_ms, .. } = host.connection {
+                *rtt_ms = effective_rtt;
+            } else {
+                host.connection = ws_conn.clone();
+            }
+            host.next_retry_at = ws_retry_at;
+        }
+        if let Some(synced) = last_synced_at {
+            host.last_synced_at = Some(synced);
+        }
+        if add_outbox_counts {
+            host.pending_mutations = host.pending_mutations.saturating_add(self.pending_count());
+            host.sync_conflicts = host.sync_conflicts.saturating_add(self.conflict_count());
+        }
+    }
+
+    /// Projects local pending outbox mutations onto `server_snapshot` cleanly, preserving known
+    /// `WebNetworkHealth` EWMA RTT and `last_synced_at` metadata.
     pub fn project_snapshot(&self, server_snapshot: &Snapshot) -> Snapshot {
         let mut projected = server_snapshot.clone();
         if !self.outbox.is_empty() {
@@ -1058,12 +1328,48 @@ impl WebSyncEngine {
         }
         let pending = self.pending_count();
         let conflicts = self.conflict_count();
-        if pending > 0 || conflicts > 0 {
-            for host in projected.host_summaries.values_mut() {
-                if host.is_local || host.id == self.host_id {
+        let ewma_rtt = self.health.ewma_rtt_ms;
+        let last_synced_at = self
+            .health
+            .last_synced_at_ms
+            .or(self.snapshot_cached_at_ms)
+            .or(self.health.snapshot_cached_at_ms);
+        for host in projected.host_summaries.values_mut() {
+            if host.is_local || host.id == self.host_id {
+                if pending > 0 {
                     host.pending_mutations = host.pending_mutations.saturating_add(pending);
+                }
+                if conflicts > 0 {
                     host.sync_conflicts = host.sync_conflicts.saturating_add(conflicts);
                 }
+                if let Some(rtt) = ewma_rtt
+                    && let HostConnectionState::Connected { ref mut rtt_ms, .. } = host.connection
+                {
+                    *rtt_ms = rtt;
+                }
+                if let Some(synced) = last_synced_at {
+                    host.last_synced_at = Some(synced);
+                }
+            }
+        }
+        projected
+    }
+
+    /// Projects `server_snapshot` with pending outbox mutations AND overlays live web network
+    /// health (`effective_rtt_ms`, `last_synced_at`, `cached_at`, `next_retry_at`, and
+    /// `Offline`/`Connecting` WebSocket state) onto `projected.host_summaries`.
+    pub fn project_snapshot_with_health(
+        &self,
+        server_snapshot: &Snapshot,
+        ws_connected: bool,
+        ws_conn: &HostConnectionState,
+        ws_retry_at: Option<u64>,
+        now_ms: u64,
+    ) -> Snapshot {
+        let mut projected = self.project_snapshot(server_snapshot);
+        for host in projected.host_summaries.values_mut() {
+            if host.is_local || host.id == self.host_id {
+                self.overlay_host_health(host, ws_connected, ws_conn, ws_retry_at, now_ms, false);
             }
         }
         projected
@@ -1315,6 +1621,123 @@ impl WebSyncEngine {
         };
         self.reads = restored;
         true
+    }
+
+    /// Exports session-scoped compact server snapshot JSON for IndexedDB / `localStorage`,
+    /// returning `None` if no snapshot is present or snapshot persistence was dropped under quota.
+    pub fn export_snapshot_json(&self) -> Option<String> {
+        if !self.snapshot_persist_enabled {
+            return None;
+        }
+        let snap = self.last_server_snapshot.as_ref()?;
+        let wrapped = PersistedWebSnapshot {
+            version: PERSISTED_STORAGE_VERSION,
+            session_id: self.session_id.clone(),
+            cached_at_ms: self.snapshot_cached_at_ms,
+            snapshot: snap.clone(),
+        };
+        serde_json::to_string(&wrapped).ok()
+    }
+
+    /// Imports session-scoped persisted server snapshot JSON, verifying `session_id` match and
+    /// avoiding overwriting a live snapshot already loaded in memory.
+    pub fn import_snapshot_json(&mut self, raw: &str, now_ms: u64) -> bool {
+        let Ok(persisted) = serde_json::from_str::<PersistedWebSnapshot>(raw) else {
+            return false;
+        };
+        if persisted.version != PERSISTED_STORAGE_VERSION || persisted.session_id != self.session_id
+        {
+            return false;
+        }
+        if self.last_server_snapshot.is_some() {
+            return false;
+        }
+        let cached_at = persisted.cached_at_ms.or(Some(now_ms));
+        let _ = self.hydrate_from_snapshot(persisted.snapshot, cached_at);
+        true
+    }
+
+    /// Deterministically evicts lower-priority cached data when browser storage reports
+    /// `QuotaExceededError`.
+    ///
+    /// Eviction order:
+    /// 1. Oldest half of read-cache entries (`(last_accessed_ms, seq, key)` ascending).
+    /// 2. Clear remaining read-cache entries.
+    /// 3. Drop persisted server snapshot (keeping in-memory snapshot intact for active UI).
+    /// 4. Exhausted — the mutation outbox is NEVER dropped.
+    pub fn evict_for_quota(&mut self) -> QuotaEvictionStep {
+        if !self.reads.is_empty() {
+            if self.reads.len() <= 1 {
+                self.reads.clear();
+                return QuotaEvictionStep::ClearedReadCache;
+            }
+            if let Some((evicted, remaining)) = self.evict_oldest_read_cache_half() {
+                if remaining == 0 {
+                    return QuotaEvictionStep::ClearedReadCache;
+                }
+                return QuotaEvictionStep::EvictedReadCacheEntries { evicted, remaining };
+            }
+            self.reads.clear();
+            return QuotaEvictionStep::ClearedReadCache;
+        }
+        if self.last_server_snapshot.is_some() && self.snapshot_persist_enabled {
+            self.snapshot_persist_enabled = false;
+            return QuotaEvictionStep::DroppedPersistedSnapshot;
+        }
+        QuotaEvictionStep::Exhausted
+    }
+
+    fn evict_oldest_read_cache_half(&mut self) -> Option<(usize, usize)> {
+        let snap_bytes = self.reads.to_json_snapshot().ok()?;
+        let mut snap_val: Value = serde_json::from_slice(&snap_bytes).ok()?;
+        let mut order: Vec<(u64, u64, String)> = {
+            let meta = snap_val.get("entries_meta")?.as_object()?;
+            meta.iter()
+                .map(|(k, v)| {
+                    let ts = v
+                        .get("last_accessed_ms")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let seq = v.get("seq").and_then(Value::as_u64).unwrap_or(0);
+                    (ts, seq, k.clone())
+                })
+                .collect()
+        };
+        if order.len() <= 1 {
+            return None;
+        }
+        order.sort();
+        let remove_n = (order.len() / 2).max(1);
+        let keys_to_remove: Vec<String> = order
+            .into_iter()
+            .take(remove_n)
+            .map(|(_, _, key)| key)
+            .collect();
+        let mut evicted = 0usize;
+        if let Some(meta_obj) = snap_val
+            .get_mut("entries_meta")
+            .and_then(Value::as_object_mut)
+        {
+            for key in &keys_to_remove {
+                if meta_obj.remove(key).is_some() {
+                    evicted += 1;
+                }
+            }
+        }
+        if let Some(payload_obj) = snap_val.get_mut("payloads").and_then(Value::as_object_mut) {
+            for key in &keys_to_remove {
+                payload_obj.remove(key);
+            }
+        }
+        if evicted == 0 {
+            return None;
+        }
+        let updated_bytes = serde_json::to_vec(&snap_val).ok()?;
+        let rebuilt =
+            ReadCache::from_json_snapshot(&updated_bytes, self.cache_budget_bytes).ok()?;
+        let remaining = rebuilt.len();
+        self.reads = rebuilt;
+        Some((evicted, remaining))
     }
 }
 

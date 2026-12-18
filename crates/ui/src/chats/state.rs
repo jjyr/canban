@@ -3845,7 +3845,7 @@ pub fn create_conversation(ui: Ui, project_id: String) {
         finish_creating_conversation(ui, &scope_key);
         match res {
             Ok(val) => {
-                let offline_queued = val["offline_queued"] == true;
+                let offline_queued = crate::presenter::is_true_offline_queued(&val);
                 let created = serde_json::from_value::<ChatThread>(val["thread"].clone()).ok();
                 let target_tid = created
                     .as_ref()
@@ -6490,7 +6490,8 @@ fn send_payload_with_queue_restore(
         .unwrap_or_else(|| MAIN_BOT_ID.to_owned());
     dispatch_complete_concurrent(ui, method, params, move |res| match res {
         Ok(val) => {
-            let offline_queued = val["offline_queued"] == true;
+            let optimistic_online = val["optimistic_online"] == true;
+            let offline_queued = crate::presenter::is_true_offline_queued(&val);
             if offline_queued {
                 // Offline-queued send: do not show fake streaming and never delete the user bubble.
                 let _ = ui.chats.suppress_next_drain.try_with(|s| {
@@ -6528,6 +6529,12 @@ fn send_payload_with_queue_restore(
                     touch_thread_lru(ui, &tid_cb);
                     evict_chat_thread_cache_lru(ui);
                 }
+                return;
+            }
+            if optimistic_online {
+                // Online optimistic-first enqueue: keep `pending_turns` ("Thinking…") active
+                // across slow WAN RTT until real WS deltas/completion arrive, and never mark as
+                // offline-queued or suppress auto-drain.
                 return;
             }
 
@@ -6883,7 +6890,7 @@ pub fn cancel_streaming(ui: Ui, thread_id: String) {
     let tid_cb = thread_id.clone();
     dispatch_complete_concurrent(ui, "chat.cancel", params, move |res| match res {
         Ok(val) => {
-            let offline_queued = val["offline_queued"] == true;
+            let offline_queued = crate::presenter::is_true_offline_queued(&val);
             if ui.chats.epoch.try_get().is_some() {
                 ui.chats.stopping_threads.update(|s| {
                     s.remove(&tid_cb);

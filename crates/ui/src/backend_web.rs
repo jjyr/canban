@@ -13,10 +13,12 @@ use crate::{
     backend::BackendEvent,
     web_engine::{
         AUTH_HTTP_TIMEOUT_MS, DEFAULT_HTTP_TIMEOUT_MS, WEB_DEVICE_PREFS_STORAGE_KEY,
-        WEB_SESSION_PREFS_STORAGE_KEY, WS_PING_PROBE_TIMEOUT_MS, WebPreferences,
-        into_anyhow_rpc_error,
+        WEB_SESSION_PREFS_STORAGE_KEY, WebPreferences, into_anyhow_rpc_error,
     },
-    web_sync::{ReplayOutcome, WebSyncEngine, WsReconnectPlan},
+    web_sync::{
+        DEGRADED_IN_FLIGHT_MS, MAX_CONCURRENT_OUTBOX_IN_FLIGHT, PendingReplay, QuotaEvictionStep,
+        ReplayOutcome, WEB_SNAPSHOT_STORAGE_KEY, WebSyncEngine, WsReconnectPlan,
+    },
 };
 use anyhow::{Context, Result, anyhow};
 use canban_sync::QueueDecision;
@@ -43,10 +45,34 @@ use tokio::sync::{
 const DEFAULT_ORIGIN: &str = "http://127.0.0.1:7421";
 const INITIAL_RECONNECT_MS: u64 = 500;
 const MAX_RECONNECT_MS: u64 = 15_000;
+const LOGOUT_HTTP_TIMEOUT_MS: u64 = 2_000;
 const WEB_OUTBOX_STORAGE_KEY: &str = "canban_web_outbox_v2";
 const WEB_READ_CACHE_STORAGE_KEY: &str = "canban_web_read_cache_v2";
+const WEB_CACHED_SESSION_STORAGE_KEY: &str = "canban_web_cached_session_v1";
+const WEB_LOGGED_OUT_STORAGE_KEY: &str = "canban_web_logged_out_v1";
 const LEGACY_CHAT_OUTBOX_STORAGE_KEY: &str = "canban_chat_outbox_v1";
 const LEGACY_CHAT_CACHE_STORAGE_KEY: &str = "canban_chat_cache_v1";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedWebSession {
+    pub session_id: String,
+    #[serde(default)]
+    pub host_name: Option<String>,
+    #[serde(default)]
+    pub verified_at_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StorageWriteResult {
+    Ok,
+    QuotaExceeded,
+    Failed,
+}
+
+enum FlushSignal {
+    Done(PendingReplay, std::result::Result<Value, RpcCallError>),
+    Wake,
+}
 
 pub fn now_ms() -> u64 {
     nsh_core::time::unix_ms().max(0.0) as u64
@@ -109,8 +135,68 @@ impl Drop for OutboxFlushGuard {
                 && st.flush_gen == self.flush_gen
             {
                 st.flush_running = false;
+                st.flush_wake_tx = None;
             }
         });
+    }
+}
+
+struct PersistWorkerGuard {
+    session_gen: u64,
+}
+
+impl Drop for PersistWorkerGuard {
+    fn drop(&mut self) {
+        let _ = STATE.try_with(|s| {
+            if let Ok(mut st) = s.try_borrow_mut()
+                && st.session_gen == self.session_gen
+            {
+                st.persist_worker_running = false;
+            }
+        });
+    }
+}
+
+struct SnapshotLoadGuard {
+    session_gen: u64,
+}
+
+impl Drop for SnapshotLoadGuard {
+    fn drop(&mut self) {
+        let _ = STATE.try_with(|s| {
+            if let Ok(mut st) = s.try_borrow_mut()
+                && st.session_gen == self.session_gen
+            {
+                st.snapshot_loading = false;
+            }
+        });
+    }
+}
+
+struct RpcHealthGuard {
+    id: u64,
+    settled: bool,
+}
+
+impl RpcHealthGuard {
+    fn new(id: u64) -> Self {
+        Self { id, settled: false }
+    }
+
+    fn settle(&mut self) {
+        self.settled = true;
+    }
+}
+
+impl Drop for RpcHealthGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            let _ = STATE.try_with(|s| {
+                if let Ok(mut st) = s.try_borrow_mut() {
+                    st.sync.health.record_rpc_cancel(self.id);
+                }
+            });
+        }
     }
 }
 
@@ -173,6 +259,8 @@ struct WebState {
     ws_banner_visible_value: bool,
     reconnect_epoch: Option<Signal<u64>>,
     reconnect_epoch_value: u64,
+    cache_hydrated_epoch: Option<Signal<u64>>,
+    cache_hydrated_epoch_value: u64,
     ws_banner_timer_gen: u64,
     ws_deferred_resync_timer_gen: u64,
     consecutive_ws_failures: u32,
@@ -186,12 +274,20 @@ struct WebState {
     root_owner: Option<Owner>,
     session_gen: u64,
     flush_gen: u64,
+    next_rpc_id: u64,
     outbox_loaded: bool,
     outbox_loading: bool,
     outbox_load_waiters: Vec<oneshot::Sender<()>>,
     cache_loaded: bool,
     cache_loading: bool,
+    snapshot_loaded: bool,
+    snapshot_loading: bool,
+    outbox_persist_dirty: bool,
+    cache_persist_dirty: bool,
+    snapshot_persist_dirty: bool,
+    persist_worker_running: bool,
     flush_running: bool,
+    flush_wake_tx: Option<UnboundedSender<FlushSignal>>,
     outbox_retry_timer_gen: u64,
     auth_checking: bool,
     auth_listener: Option<Rc<dyn Fn()>>,
@@ -233,6 +329,8 @@ impl Default for WebState {
             ws_banner_visible_value: false,
             reconnect_epoch: None,
             reconnect_epoch_value: 0,
+            cache_hydrated_epoch: None,
+            cache_hydrated_epoch_value: 0,
             ws_banner_timer_gen: 0,
             ws_deferred_resync_timer_gen: 0,
             consecutive_ws_failures: 0,
@@ -246,12 +344,20 @@ impl Default for WebState {
             root_owner: None,
             session_gen: 0,
             flush_gen: 0,
+            next_rpc_id: 0,
             outbox_loaded: false,
             outbox_loading: false,
             outbox_load_waiters: Vec::new(),
             cache_loaded: false,
             cache_loading: false,
+            snapshot_loaded: false,
+            snapshot_loading: false,
+            outbox_persist_dirty: false,
+            cache_persist_dirty: false,
+            snapshot_persist_dirty: false,
+            persist_worker_running: false,
             flush_running: false,
+            flush_wake_tx: None,
             outbox_retry_timer_gen: 0,
             auth_checking: false,
             auth_listener: None,
@@ -315,45 +421,405 @@ pub fn set_on_unauthorized(cb: impl Fn() + 'static) {
     });
 }
 
-fn clear_storage_key(key: &str) {
+fn parse_storage_write_result(val: &Value) -> StorageWriteResult {
+    if val.get("ok").and_then(Value::as_bool) == Some(true) {
+        return StorageWriteResult::Ok;
+    }
+    if val.get("quota_exceeded").and_then(Value::as_bool) == Some(true) {
+        return StorageWriteResult::QuotaExceeded;
+    }
+    if val
+        .get("error")
+        .and_then(Value::as_str)
+        .is_some_and(|e| e.to_ascii_lowercase().contains("quota"))
+    {
+        return StorageWriteResult::QuotaExceeded;
+    }
+    StorageWriteResult::Failed
+}
+
+async fn load_storage_string(key: &str) -> Option<String> {
+    host_call("canban:storage:get", json!({ "key": key }))
+        .await
+        .ok()
+        .and_then(|v| v.get("value").and_then(Value::as_str).map(str::to_owned))
+}
+
+async fn idb_get_string(key: &str) -> Option<String> {
+    if let Ok(val) = host_call("canban:idb:get", json!({ "key": key })).await
+        && val.get("ok").and_then(Value::as_bool) != Some(false)
+        && let Some(raw) = val.get("value").and_then(Value::as_str)
+    {
+        return Some(raw.to_owned());
+    }
+    load_storage_string(key).await
+}
+
+fn is_session_gen_current(expected_session_gen: u64) -> bool {
+    STATE.with(|s| {
+        let st = s.borrow();
+        st.session_gen == expected_session_gen && st.authenticated
+    })
+}
+
+async fn idb_set_string(key: &str, value: &str, expected_session_gen: u64) -> StorageWriteResult {
+    if !is_session_gen_current(expected_session_gen) {
+        return StorageWriteResult::Failed;
+    }
+    if let Ok(val) = host_call("canban:idb:set", json!({ "key": key, "value": value })).await {
+        if !is_session_gen_current(expected_session_gen) {
+            clear_storage_key(key);
+            return StorageWriteResult::Failed;
+        }
+        match parse_storage_write_result(&val) {
+            StorageWriteResult::Ok => return StorageWriteResult::Ok,
+            StorageWriteResult::QuotaExceeded => return StorageWriteResult::QuotaExceeded,
+            StorageWriteResult::Failed => {}
+        }
+    }
+    if !is_session_gen_current(expected_session_gen) {
+        return StorageWriteResult::Failed;
+    }
+    match host_call("canban:storage:set", json!({ "key": key, "value": value })).await {
+        Ok(val) => {
+            if !is_session_gen_current(expected_session_gen) {
+                clear_storage_key(key);
+                return StorageWriteResult::Failed;
+            }
+            parse_storage_write_result(&val)
+        }
+        Err(_) => StorageWriteResult::Failed,
+    }
+}
+
+async fn idb_remove_key_for_session(key: &str, expected_session_gen: u64) {
+    if !is_session_gen_current(expected_session_gen) {
+        return;
+    }
+    let _ = host_call("canban:idb:remove", json!({ "key": key })).await;
+    if !is_session_gen_current(expected_session_gen) {
+        return;
+    }
     host_post(
         "canban:storage:set",
         json!({ "key": key, "value": Value::Null }),
     );
 }
 
-fn persist_outbox_storage(sync: &WebSyncEngine) {
-    match sync.export_outbox_json() {
-        Some(raw) => host_post(
-            "canban:storage:set",
-            json!({ "key": WEB_OUTBOX_STORAGE_KEY, "value": raw }),
-        ),
-        None => clear_storage_key(WEB_OUTBOX_STORAGE_KEY),
-    }
+fn clear_storage_key(key: &str) {
+    host_post(
+        "canban:storage:set",
+        json!({ "key": key, "value": Value::Null }),
+    );
+    let owned_key = key.to_owned();
+    spawn_root(async move {
+        let _ = host_call("canban:idb:remove", json!({ "key": owned_key })).await;
+    });
 }
 
-fn persist_cache_storage(sync: &WebSyncEngine) {
-    match sync.export_cache_json() {
-        Some(raw) => host_post(
-            "canban:storage:set",
-            json!({ "key": WEB_READ_CACHE_STORAGE_KEY, "value": raw }),
-        ),
-        None => clear_storage_key(WEB_READ_CACHE_STORAGE_KEY),
-    }
-}
-
-fn persist_outbox_storage_if_ready(st: &WebState) {
+fn mark_outbox_persist_dirty_if_ready(st: &mut WebState) -> bool {
     if !st.authenticated || !st.outbox_loaded {
-        return;
+        return false;
     }
-    persist_outbox_storage(&st.sync);
+    st.outbox_persist_dirty = true;
+    true
 }
 
-fn persist_cache_storage_if_ready(st: &WebState) {
+fn mark_cache_persist_dirty_if_ready(st: &mut WebState) -> bool {
     if !st.authenticated || !st.cache_loaded {
+        return false;
+    }
+    st.cache_persist_dirty = true;
+    true
+}
+
+fn mark_snapshot_persist_dirty_if_ready(st: &mut WebState) -> bool {
+    if !st.authenticated {
+        return false;
+    }
+    st.snapshot_persist_dirty = true;
+    true
+}
+
+fn kick_storage_persist() {
+    let start_gen = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if !st.authenticated
+            || st.persist_worker_running
+            || !(st.outbox_persist_dirty || st.snapshot_persist_dirty || st.cache_persist_dirty)
+        {
+            return None;
+        }
+        st.persist_worker_running = true;
+        Some(st.session_gen)
+    });
+    let Some(captured_session_gen) = start_gen else {
+        return;
+    };
+
+    spawn_root(async move {
+        let _guard = PersistWorkerGuard {
+            session_gen: captured_session_gen,
+        };
+        loop {
+            enum PersistTask {
+                Outbox(Option<String>),
+                Snapshot(Option<String>),
+                Cache(Option<String>),
+                Done,
+            }
+            let next = STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                if st.session_gen != captured_session_gen || !st.authenticated {
+                    st.persist_worker_running = false;
+                    return PersistTask::Done;
+                }
+                if st.outbox_persist_dirty && st.outbox_loaded {
+                    st.outbox_persist_dirty = false;
+                    return PersistTask::Outbox(st.sync.export_outbox_json());
+                }
+                if st.snapshot_persist_dirty {
+                    st.snapshot_persist_dirty = false;
+                    return PersistTask::Snapshot(st.sync.export_snapshot_json());
+                }
+                if st.cache_persist_dirty && st.cache_loaded {
+                    st.cache_persist_dirty = false;
+                    return PersistTask::Cache(st.sync.export_cache_json());
+                }
+                st.persist_worker_running = false;
+                PersistTask::Done
+            });
+
+            match next {
+                PersistTask::Done => break,
+                PersistTask::Outbox(None) => {
+                    idb_remove_key_for_session(WEB_OUTBOX_STORAGE_KEY, captured_session_gen).await;
+                }
+                PersistTask::Outbox(Some(raw)) => {
+                    // Outbox has highest priority: on QuotaExceeded, evict read-cache entries,
+                    // then clear read-cache, then drop persisted snapshot — NEVER drop outbox!
+                    loop {
+                        if !is_session_gen_current(captured_session_gen) {
+                            break;
+                        }
+                        match idb_set_string(WEB_OUTBOX_STORAGE_KEY, &raw, captured_session_gen)
+                            .await
+                        {
+                            StorageWriteResult::Ok | StorageWriteResult::Failed => break,
+                            StorageWriteResult::QuotaExceeded => {
+                                let step = STATE.with(|s| {
+                                    let mut st = s.borrow_mut();
+                                    if st.session_gen != captured_session_gen || !st.authenticated {
+                                        return (QuotaEvictionStep::Exhausted, None);
+                                    }
+                                    let step = st.sync.evict_for_quota();
+                                    let next_cache = match step {
+                                        QuotaEvictionStep::EvictedReadCacheEntries { .. } => {
+                                            st.sync.export_cache_json()
+                                        }
+                                        _ => None,
+                                    };
+                                    (step, next_cache)
+                                });
+                                match step {
+                                    (
+                                        QuotaEvictionStep::EvictedReadCacheEntries { .. },
+                                        Some(c),
+                                    ) => {
+                                        let _ = idb_set_string(
+                                            WEB_READ_CACHE_STORAGE_KEY,
+                                            &c,
+                                            captured_session_gen,
+                                        )
+                                        .await;
+                                    }
+                                    (QuotaEvictionStep::EvictedReadCacheEntries { .. }, None)
+                                    | (QuotaEvictionStep::ClearedReadCache, _) => {
+                                        idb_remove_key_for_session(
+                                            WEB_READ_CACHE_STORAGE_KEY,
+                                            captured_session_gen,
+                                        )
+                                        .await;
+                                    }
+                                    (QuotaEvictionStep::DroppedPersistedSnapshot, _) => {
+                                        idb_remove_key_for_session(
+                                            WEB_SNAPSHOT_STORAGE_KEY,
+                                            captured_session_gen,
+                                        )
+                                        .await;
+                                    }
+                                    (QuotaEvictionStep::Exhausted, _) => break,
+                                }
+                            }
+                        }
+                    }
+                }
+                PersistTask::Snapshot(None) => {
+                    idb_remove_key_for_session(WEB_SNAPSHOT_STORAGE_KEY, captured_session_gen)
+                        .await;
+                }
+                PersistTask::Snapshot(Some(raw)) => loop {
+                    if !is_session_gen_current(captured_session_gen) {
+                        break;
+                    }
+                    match idb_set_string(WEB_SNAPSHOT_STORAGE_KEY, &raw, captured_session_gen).await
+                    {
+                        StorageWriteResult::Ok | StorageWriteResult::Failed => break,
+                        StorageWriteResult::QuotaExceeded => {
+                            let step = STATE.with(|s| {
+                                let mut st = s.borrow_mut();
+                                if st.session_gen != captured_session_gen || !st.authenticated {
+                                    return (QuotaEvictionStep::Exhausted, None);
+                                }
+                                let step = st.sync.evict_for_quota();
+                                let next_cache = match step {
+                                    QuotaEvictionStep::EvictedReadCacheEntries { .. } => {
+                                        st.sync.export_cache_json()
+                                    }
+                                    _ => None,
+                                };
+                                (step, next_cache)
+                            });
+                            match step {
+                                (QuotaEvictionStep::EvictedReadCacheEntries { .. }, Some(c)) => {
+                                    let _ = idb_set_string(
+                                        WEB_READ_CACHE_STORAGE_KEY,
+                                        &c,
+                                        captured_session_gen,
+                                    )
+                                    .await;
+                                }
+                                (QuotaEvictionStep::EvictedReadCacheEntries { .. }, None)
+                                | (QuotaEvictionStep::ClearedReadCache, _) => {
+                                    idb_remove_key_for_session(
+                                        WEB_READ_CACHE_STORAGE_KEY,
+                                        captured_session_gen,
+                                    )
+                                    .await;
+                                }
+                                (QuotaEvictionStep::DroppedPersistedSnapshot, _) => {
+                                    idb_remove_key_for_session(
+                                        WEB_SNAPSHOT_STORAGE_KEY,
+                                        captured_session_gen,
+                                    )
+                                    .await;
+                                    break;
+                                }
+                                (QuotaEvictionStep::Exhausted, _) => break,
+                            }
+                        }
+                    }
+                },
+                PersistTask::Cache(None) => {
+                    idb_remove_key_for_session(WEB_READ_CACHE_STORAGE_KEY, captured_session_gen)
+                        .await;
+                }
+                PersistTask::Cache(Some(mut raw)) => {
+                    // Read cache only evicts older read-cache entries on QuotaExceeded —
+                    // never drops persisted snapshot or outbox.
+                    loop {
+                        if !is_session_gen_current(captured_session_gen) {
+                            break;
+                        }
+                        match idb_set_string(WEB_READ_CACHE_STORAGE_KEY, &raw, captured_session_gen)
+                            .await
+                        {
+                            StorageWriteResult::Ok | StorageWriteResult::Failed => break,
+                            StorageWriteResult::QuotaExceeded => {
+                                let next_cache = STATE.with(|s| {
+                                    let mut st = s.borrow_mut();
+                                    if st.session_gen != captured_session_gen
+                                        || !st.authenticated
+                                        || st.sync.reads.is_empty()
+                                    {
+                                        return None;
+                                    }
+                                    match st.sync.evict_for_quota() {
+                                        QuotaEvictionStep::EvictedReadCacheEntries { .. } => {
+                                            st.sync.export_cache_json()
+                                        }
+                                        _ => None,
+                                    }
+                                });
+                                match next_cache {
+                                    Some(smaller) => raw = smaller,
+                                    None => {
+                                        idb_remove_key_for_session(
+                                            WEB_READ_CACHE_STORAGE_KEY,
+                                            captured_session_gen,
+                                        )
+                                        .await;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn persist_outbox_storage_if_ready(st: &mut WebState) -> bool {
+    mark_outbox_persist_dirty_if_ready(st)
+}
+
+fn persist_cache_storage_if_ready(st: &mut WebState) -> bool {
+    mark_cache_persist_dirty_if_ready(st)
+}
+
+fn persist_snapshot_storage_if_ready(st: &mut WebState) -> bool {
+    mark_snapshot_persist_dirty_if_ready(st)
+}
+
+pub fn save_cached_session(session_id: &str, host_name: Option<&str>, verified_at_ms: u64) {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() {
         return;
     }
-    persist_cache_storage(&st.sync);
+    let meta = CachedWebSession {
+        session_id: trimmed.to_owned(),
+        host_name: host_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        verified_at_ms,
+    };
+    let Ok(raw) = serde_json::to_string(&meta) else {
+        return;
+    };
+    let captured_session_gen = STATE.with(|s| {
+        let st = s.borrow();
+        st.authenticated.then_some(st.session_gen)
+    });
+    let Some(captured_session_gen) = captured_session_gen else {
+        return;
+    };
+    host_post(
+        "canban:storage:set",
+        json!({ "key": WEB_CACHED_SESSION_STORAGE_KEY, "value": raw }),
+    );
+    spawn_root(async move {
+        let _ = idb_set_string(WEB_CACHED_SESSION_STORAGE_KEY, &raw, captured_session_gen).await;
+    });
+}
+
+pub fn clear_cached_session() {
+    clear_storage_key(WEB_CACHED_SESSION_STORAGE_KEY);
+}
+
+pub async fn load_cached_session() -> Option<CachedWebSession> {
+    let raw = idb_get_string(WEB_CACHED_SESSION_STORAGE_KEY).await?;
+    let parsed: CachedWebSession = serde_json::from_str(&raw).ok()?;
+    if parsed.session_id.trim().is_empty() {
+        return None;
+    }
+    Some(parsed)
+}
+
+pub async fn has_cached_session() -> bool {
+    load_cached_session().await.is_some()
 }
 
 fn clear_cached_state(st: &mut WebState) {
@@ -366,6 +832,8 @@ fn clear_cached_state(st: &mut WebState) {
     st.sync.seq_at_disconnect = None;
     st.sync.awaiting_post_reconnect_frame = false;
     st.sync.last_server_snapshot = None;
+    st.sync.snapshot_cached_at_ms = None;
+    st.sync.health.snapshot_cached_at_ms = None;
     st.vapid_public_key = None;
     st.vapid_prefetching = false;
 }
@@ -385,7 +853,14 @@ fn reset_sync_for_session(st: &mut WebState, next_session: Option<String>) -> Op
     }
     st.cache_loaded = false;
     st.cache_loading = false;
+    st.snapshot_loaded = false;
+    st.snapshot_loading = false;
+    st.outbox_persist_dirty = false;
+    st.cache_persist_dirty = false;
+    st.snapshot_persist_dirty = false;
+    st.persist_worker_running = false;
     st.flush_running = false;
+    st.flush_wake_tx = None;
     st.projection_dirty = false;
     st.outbox_retry_timer_gen = st.outbox_retry_timer_gen.wrapping_add(1);
     st.prefs.session.session_id = st.sync.session_id.clone();
@@ -393,9 +868,15 @@ fn reset_sync_for_session(st: &mut WebState, next_session: Option<String>) -> Op
     clear_storage_key(WEB_SESSION_PREFS_STORAGE_KEY);
     clear_storage_key(WEB_OUTBOX_STORAGE_KEY);
     clear_storage_key(WEB_READ_CACHE_STORAGE_KEY);
+    clear_storage_key(WEB_SNAPSHOT_STORAGE_KEY);
+    clear_storage_key(WEB_CACHED_SESSION_STORAGE_KEY);
     clear_storage_key(LEGACY_CHAT_OUTBOX_STORAGE_KEY);
     clear_storage_key(LEGACY_CHAT_CACHE_STORAGE_KEY);
     old_ping_timer
+}
+
+pub fn revoke_local_session() {
+    notify_unauthorized();
 }
 
 fn notify_unauthorized() {
@@ -440,6 +921,7 @@ pub fn set_authenticated(status: &WebSessionStatus) {
             st.prefs_loaded = false;
             st.outbox_loading = false;
             st.cache_loading = false;
+            st.snapshot_loading = false;
             for waiter in st.outbox_load_waiters.drain(..) {
                 let _ = waiter.send(());
             }
@@ -451,8 +933,158 @@ pub fn set_authenticated(status: &WebSessionStatus) {
     });
     drop(old_timer);
     if status.authenticated {
+        if let Some(sid) = status.session_id.as_deref() {
+            save_cached_session(sid, status.host_name.as_deref(), now_ms());
+        }
         init_sync_storage();
     }
+}
+
+/// Immediately hydrates a previously paired session, outbox, persisted snapshot, and read cache
+/// from IndexedDB / `localStorage` for instant `t=0ms` offline cold boot.
+pub async fn bootstrap_cached_session() -> Option<(CachedWebSession, Option<Snapshot>)> {
+    if load_storage_string(WEB_LOGGED_OUT_STORAGE_KEY)
+        .await
+        .is_some()
+    {
+        return None;
+    }
+    let cached = load_cached_session().await?;
+    let expected_session = Some(cached.session_id.clone());
+    let captured_session_gen = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.authenticated = true;
+        st.sync.session_id = expected_session.clone();
+        if let Some(name) = cached.host_name.clone().filter(|n| !n.trim().is_empty()) {
+            st.sync.host_name = name;
+        }
+        st.outbox_loading = true;
+        st.cache_loading = true;
+        st.snapshot_loading = true;
+        st.session_gen
+    });
+
+    let _outbox_guard = OutboxLoadGuard {
+        session_gen: captured_session_gen,
+    };
+    let _cache_guard = CacheLoadGuard {
+        session_gen: captured_session_gen,
+    };
+    let _snap_guard = SnapshotLoadGuard {
+        session_gen: captured_session_gen,
+    };
+
+    // Load outbox, persisted snapshot, and read cache concurrently from IDB/storage.
+    let (outbox_tx, outbox_rx) = oneshot::channel();
+    let (snap_tx, snap_rx) = oneshot::channel();
+    let (cache_tx, cache_rx) = oneshot::channel();
+    spawn_root(async move {
+        let _ = outbox_tx.send(idb_get_string(WEB_OUTBOX_STORAGE_KEY).await);
+    });
+    spawn_root(async move {
+        let _ = snap_tx.send(idb_get_string(WEB_SNAPSHOT_STORAGE_KEY).await);
+    });
+    spawn_root(async move {
+        let _ = cache_tx.send(idb_get_string(WEB_READ_CACHE_STORAGE_KEY).await);
+    });
+
+    let outbox_raw = outbox_rx.await.ok().flatten();
+    let snap_raw = snap_rx.await.ok().flatten();
+    let cache_raw = cache_rx.await.ok().flatten();
+    let now = now_ms();
+
+    let (projected, needs_persist, hydrated_any) = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if st.session_gen != captured_session_gen
+            || !st.authenticated
+            || st.sync.session_id != expected_session
+        {
+            return (None, false, false);
+        }
+        st.outbox_loading = false;
+        st.outbox_loaded = true;
+        st.cache_loading = false;
+        st.cache_loaded = true;
+        st.snapshot_loading = false;
+        st.snapshot_loaded = true;
+
+        let mut needs_persist = false;
+        let mut hydrated_any = false;
+
+        if let Some(raw) = outbox_raw {
+            if st.sync.import_outbox_json(&raw) {
+                if !st.sync.outbox.is_empty() {
+                    st.projection_dirty = true;
+                    hydrated_any = true;
+                }
+            } else {
+                needs_persist |= persist_outbox_storage_if_ready(&mut st);
+            }
+        }
+        if let Some(raw) = snap_raw {
+            if st.sync.import_snapshot_json(&raw, now) {
+                hydrated_any = true;
+            } else {
+                needs_persist |= persist_snapshot_storage_if_ready(&mut st);
+            }
+        }
+        if let Some(raw) = cache_raw {
+            if st.sync.import_cache_json(&raw) {
+                if !st.sync.reads.is_empty() {
+                    hydrated_any = true;
+                }
+            } else {
+                needs_persist |= persist_cache_storage_if_ready(&mut st);
+            }
+        }
+
+        for waiter in st.outbox_load_waiters.drain(..) {
+            let _ = waiter.send(());
+        }
+
+        if st.cached_hosts.is_empty()
+            && let Some(ref raw_snap) = st.sync.last_server_snapshot
+            && !raw_snap.host_summaries.is_empty()
+        {
+            let mut hosts: Vec<HostSummary> = raw_snap.host_summaries.values().cloned().collect();
+            hosts.sort_by(|a, b| {
+                b.is_local
+                    .cmp(&a.is_local)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+            st.cached_hosts = hosts;
+        }
+        let projected = st
+            .sync
+            .last_server_snapshot
+            .as_ref()
+            .map(|snap| project_snapshot_with_health(&st, snap, now));
+        (projected, needs_persist, hydrated_any)
+    });
+
+    if needs_persist {
+        kick_storage_persist();
+    }
+    if hydrated_any {
+        bump_cache_hydrated_epoch();
+        broadcast_event(BackendEvent::HostStatusChanged);
+    }
+    Some((cached, projected))
+}
+
+pub fn projected_snapshot() -> Option<Snapshot> {
+    let now = now_ms();
+    STATE.with(|s| {
+        let st = s.borrow();
+        st.sync
+            .last_server_snapshot
+            .as_ref()
+            .map(|snap| project_snapshot_with_health(&st, snap, now))
+    })
+}
+
+pub fn is_online() -> bool {
+    STATE.with(|s| !is_offline(&s.borrow()))
 }
 
 pub fn commit_snapshot_hash(hash: Option<String>) {
@@ -473,63 +1105,86 @@ pub fn is_connected() -> bool {
     STATE.with(|s| s.borrow().authenticated)
 }
 
-fn local_ws_connection_state(st: &WebState) -> (HostConnectionState, Option<u64>) {
+fn local_ws_connection_state(st: &WebState, now: u64) -> (HostConnectionState, Option<u64>) {
+    let cached_at = st
+        .sync
+        .snapshot_cached_at_ms
+        .or(st.sync.health.snapshot_cached_at_ms);
+    let outbox_retry_at = st.sync.next_retry_wakeup_ms();
     if !ONLINE.with(Cell::get) {
         (
             HostConnectionState::Offline {
                 error: "Offline".into(),
-                cached_at: None,
+                cached_at,
             },
-            None,
+            outbox_retry_at,
         )
     } else if st.ws_connected {
         (
             HostConnectionState::Connected {
-                rtt_ms: 0,
+                rtt_ms: st.sync.health.effective_rtt_ms(now),
                 api_version: 0,
                 version: String::new(),
                 platform: "web".into(),
             },
-            None,
+            outbox_retry_at,
         )
     } else if let Some(retry_at) = st.next_retry_at {
         (
             HostConnectionState::Offline {
                 error: "Disconnected from gateway".into(),
-                cached_at: None,
+                cached_at,
             },
             Some(retry_at),
         )
     } else if st.ws_wanted && st.authenticated {
-        (HostConnectionState::Connecting, None)
+        (HostConnectionState::Connecting, outbox_retry_at)
     } else {
         (
             HostConnectionState::Offline {
                 error: "Disconnected".into(),
-                cached_at: None,
+                cached_at,
             },
-            None,
+            outbox_retry_at,
         )
     }
 }
 
+fn project_snapshot_with_health(st: &WebState, server_snapshot: &Snapshot, now: u64) -> Snapshot {
+    let (ws_conn, ws_retry_at) = local_ws_connection_state(st, now);
+    st.sync.project_snapshot_with_health(
+        server_snapshot,
+        st.ws_connected,
+        &ws_conn,
+        ws_retry_at,
+        now,
+    )
+}
+
 pub fn host_summaries() -> Vec<HostSummary> {
+    let now = now_ms();
     STATE.with(|s| {
         let st = s.borrow();
-        let (ws_conn, ws_retry_at) = local_ws_connection_state(&st);
+        let (ws_conn, ws_retry_at) = local_ws_connection_state(&st, now);
+        let cached_at = st
+            .sync
+            .snapshot_cached_at_ms
+            .or(st.sync.health.snapshot_cached_at_ms);
+        let last_synced_at = st.sync.health.last_synced_at_ms.or(cached_at);
         let pending_mutations = st.sync.pending_count();
         let sync_conflicts = st.sync.conflict_count();
         if !st.cached_hosts.is_empty() {
             let mut hosts = st.cached_hosts.clone();
             for host in &mut hosts {
                 if host.is_local || host.id == st.sync.host_id {
-                    if !st.ws_connected {
-                        host.connection = ws_conn.clone();
-                        host.next_retry_at = ws_retry_at;
-                    }
-                    host.pending_mutations =
-                        host.pending_mutations.saturating_add(pending_mutations);
-                    host.sync_conflicts = host.sync_conflicts.saturating_add(sync_conflicts);
+                    st.sync.overlay_host_health(
+                        host,
+                        st.ws_connected,
+                        &ws_conn,
+                        ws_retry_at,
+                        now,
+                        true,
+                    );
                 }
             }
             return hosts;
@@ -551,7 +1206,7 @@ pub fn host_summaries() -> Vec<HostSummary> {
             max_agents: 0,
             project_count: 0,
             reconnect_count: 0,
-            last_synced_at: None,
+            last_synced_at,
             pending_mutations,
             sync_conflicts,
             next_retry_at: ws_retry_at,
@@ -607,14 +1262,20 @@ pub fn sync_items() -> Vec<SyncItemView> {
 
 pub fn sync_action(_host_id: &str, mutation_id: &str, action: SyncAction) -> Result<()> {
     let now = now_ms();
-    let should_flush = STATE.with(|s| -> Result<bool> {
+    let (should_flush, needs_persist) = STATE.with(|s| -> Result<(bool, bool)> {
         let mut st = s.borrow_mut();
         st.sync.sync_action(mutation_id, action, now)?;
         st.projection_dirty = true;
-        persist_outbox_storage_if_ready(&st);
-        persist_cache_storage_if_ready(&st);
-        Ok(st.authenticated && st.sync.has_queued_ops() && !is_offline(&st))
+        let dirty =
+            persist_outbox_storage_if_ready(&mut st) | persist_cache_storage_if_ready(&mut st);
+        Ok((
+            st.authenticated && st.sync.has_queued_ops() && !is_offline(&st),
+            dirty,
+        ))
     })?;
+    if needs_persist {
+        kick_storage_persist();
+    }
     broadcast_event(BackendEvent::local(AppEvent::Changed {
         topic: "application",
         card_id: None,
@@ -757,7 +1418,31 @@ fn extract_error_message(val: &Value, status: u16) -> String {
 }
 
 async fn raw_rpc_call(method: &str, params: &Value) -> std::result::Result<Value, RpcCallError> {
-    let (status, val) = fetch_json(
+    let start_now = now_ms();
+    let rpc_id = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.next_rpc_id = st.next_rpc_id.wrapping_add(1).max(1);
+        let id = st.next_rpc_id;
+        st.sync.health.record_rpc_start(id, start_now);
+        id
+    });
+    let mut health_guard = RpcHealthGuard::new(rpc_id);
+    // If this RPC stays in-flight past `DEGRADED_IN_FLIGHT_MS` (3s), immediately notify UI
+    // host status subscribers so slow/degraded WAN telemetry surfaces without waiting for 15s timeout.
+    let _slow_notify = CancelOnDrop(Some(set_timeout_root(
+        Duration::from_millis(DEGRADED_IN_FLIGHT_MS),
+        move || {
+            let degraded_now = STATE.with(|s| {
+                let st = s.borrow();
+                st.sync.health.slowest_in_flight_ms(now_ms()) >= DEGRADED_IN_FLIGHT_MS
+            });
+            if degraded_now {
+                broadcast_event(BackendEvent::HostStatusChanged);
+            }
+        },
+    )));
+
+    let fetch_res = fetch_json(
         "POST",
         "/api/rpc",
         Some(json!({
@@ -766,26 +1451,85 @@ async fn raw_rpc_call(method: &str, params: &Value) -> std::result::Result<Value
         })),
         DEFAULT_HTTP_TIMEOUT_MS,
     )
-    .await
-    .map_err(|err| match err {
-        WebRpcError::RpcDomain(msg) => RpcCallError::Server(msg),
-        other => RpcCallError::Transport(other.to_string()),
-    })?;
+    .await;
 
+    let (status, val) = match fetch_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            let err_now = now_ms();
+            health_guard.settle();
+            let trigger_ws_probe = STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                match err {
+                    WebRpcError::RpcDomain(_) => {
+                        st.sync.health.record_rpc_cancel(rpc_id);
+                        false
+                    }
+                    _ => {
+                        st.sync.health.record_rpc_transport_error(rpc_id, err_now);
+                        st.authenticated
+                            && st.ws_wanted
+                            && st.ws_connected
+                            && !st.ws_ping_probe_pending
+                            && ONLINE.with(Cell::get)
+                    }
+                }
+            });
+            match err {
+                WebRpcError::RpcDomain(msg) => return Err(RpcCallError::Server(msg)),
+                other => {
+                    broadcast_event(BackendEvent::HostStatusChanged);
+                    if trigger_ws_probe {
+                        start_ping_probe();
+                    }
+                    return Err(RpcCallError::Transport(other.to_string()));
+                }
+            }
+        }
+    };
+
+    let done_now = now_ms();
     if status == 401 {
+        health_guard.settle();
+        STATE.with(|s| s.borrow_mut().sync.health.record_rpc_ok(rpc_id, done_now));
         notify_unauthorized();
         return Err(RpcCallError::Unauthorized);
     }
     if !(200..300).contains(&status) {
         let msg = extract_error_message(&val, status);
         if matches!(status, 502..=504) {
+            health_guard.settle();
+            let trigger_ws_probe = STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                st.sync.health.record_rpc_transport_error(rpc_id, done_now);
+                st.authenticated
+                    && st.ws_wanted
+                    && st.ws_connected
+                    && !st.ws_ping_probe_pending
+                    && ONLINE.with(Cell::get)
+            });
+            broadcast_event(BackendEvent::HostStatusChanged);
+            if trigger_ws_probe {
+                start_ping_probe();
+            }
             return Err(RpcCallError::Transport(format!("HTTP {status}: {msg}")));
         }
-        if (400..500).contains(&status) && !matches!(status, 408 | 429) {
-            return Err(RpcCallError::Server(format!("HTTP {status}: {msg}")));
-        }
+        health_guard.settle();
+        STATE.with(|s| s.borrow_mut().sync.health.record_rpc_ok(rpc_id, done_now));
         return Err(RpcCallError::Server(format!("HTTP {status}: {msg}")));
     }
+
+    health_guard.settle();
+    let health_changed = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let was_degraded = st.sync.health.is_degraded(done_now);
+        st.sync.health.record_rpc_ok(rpc_id, done_now);
+        was_degraded != st.sync.health.is_degraded(done_now)
+    });
+    if health_changed {
+        broadcast_event(BackendEvent::HostStatusChanged);
+    }
+
     if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
         let msg = err
             .get("message")
@@ -796,13 +1540,6 @@ async fn raw_rpc_call(method: &str, params: &Value) -> std::result::Result<Value
         return Err(RpcCallError::Server(msg));
     }
     Ok(val.get("result").cloned().unwrap_or(Value::Null))
-}
-
-async fn load_storage_string(key: &str) -> Option<String> {
-    host_call("canban:storage:get", json!({ "key": key }))
-        .await
-        .ok()
-        .and_then(|v| v.get("value").and_then(Value::as_str).map(str::to_owned))
 }
 
 async fn ensure_preferences_loaded() {
@@ -843,6 +1580,41 @@ pub async fn preload_preferences() -> Value {
     STATE.with(|s| s.borrow().prefs.utilities_state_json())
 }
 
+/// Consumes the early prefetched `/api/auth/session` response from `index.html`, if available.
+pub async fn consume_prefetched_auth_session()
+-> Option<std::result::Result<WebSessionStatus, WebRpcError>> {
+    let val = host_call("canban:auth:prefetched", json!({})).await.ok()?;
+    if val.get("missing").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    if val.get("ok").and_then(Value::as_bool) != Some(true) {
+        if let Some(err_msg) = val
+            .get("transport_error")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(Err(WebRpcError::NetworkTimeout(err_msg.to_owned())));
+        }
+        return None;
+    }
+    let status = val.get("status").and_then(Value::as_u64).unwrap_or(0) as u16;
+    if status == 0 {
+        return None;
+    }
+    let body = val.get("body").cloned().unwrap_or(Value::Null);
+    if status == 401 {
+        return Some(Ok(WebSessionStatus::default()));
+    }
+    if !(200..300).contains(&status) {
+        let msg = extract_error_message(&body, status);
+        return Some(Err(WebRpcError::from_http_status(status, msg)));
+    }
+    Some(serde_json::from_value(body).map_err(|err| {
+        WebRpcError::RpcDomain(format!("decode prefetched /api/auth/session: {err}"))
+    }))
+}
+
 async fn probe_auth_session_typed() -> std::result::Result<WebSessionStatus, WebRpcError> {
     let (status, val) = fetch_json("GET", "/api/auth/session", None, AUTH_HTTP_TIMEOUT_MS).await?;
     if !(200..300).contains(&status) {
@@ -863,8 +1635,38 @@ async fn probe_auth_session() -> Result<WebSessionStatus> {
 }
 
 pub async fn auth_session_typed() -> std::result::Result<WebSessionStatus, WebRpcError> {
-    let session = probe_auth_session_typed().await?;
+    if load_storage_string(WEB_LOGGED_OUT_STORAGE_KEY)
+        .await
+        .is_some()
+    {
+        // User explicitly signed out; retry keepalive server logout in the background so a
+        // slow-WAN reload cannot resurrect the previous HttpOnly cookie session.
+        let _ = consume_prefetched_auth_session().await;
+        host_post("canban:auth:logout", json!({}));
+        let empty = WebSessionStatus::default();
+        set_authenticated(&empty);
+        return Ok(empty);
+    }
+    let session = match consume_prefetched_auth_session().await {
+        Some(res) => res?,
+        None => probe_auth_session_typed().await?,
+    };
     set_authenticated(&session);
+    Ok(session)
+}
+
+/// Verifies the active session in the background after an instant cached cold boot.
+/// Only updates `authenticated` state on a confirmed `authenticated: true` response so transient
+/// network failures keep the user working seamlessly offline on cached data.
+pub async fn verify_auth_session_background_typed()
+-> std::result::Result<WebSessionStatus, WebRpcError> {
+    let session = match consume_prefetched_auth_session().await {
+        Some(res) => res?,
+        None => probe_auth_session_typed().await?,
+    };
+    if session.authenticated {
+        set_authenticated(&session);
+    }
     Ok(session)
 }
 
@@ -892,18 +1694,34 @@ pub async fn auth_pair(code: &str, device_label: &str) -> Result<WebSessionStatu
         anyhow::bail!("{msg}");
     }
     let session: WebSessionStatus = serde_json::from_value(val).context("decode /api/auth/pair")?;
+    if session.authenticated {
+        host_post(
+            "canban:storage:set",
+            json!({ "key": WEB_LOGGED_OUT_STORAGE_KEY, "value": Value::Null }),
+        );
+    }
     set_authenticated(&session);
     Ok(session)
 }
 
+/// Non-blocking sign-out: persists a local logged-out guard synchronously, fires a `keepalive`
+/// `POST /api/auth/logout` in the browser host (plus a short-timeout fallback), and immediately
+/// clears local session/storage + transitions to the Pairing screen.
 pub async fn auth_logout() -> Result<()> {
-    let _ = fetch_json(
-        "POST",
-        "/api/auth/logout",
-        Some(json!({})),
-        AUTH_HTTP_TIMEOUT_MS,
-    )
-    .await;
+    host_post(
+        "canban:storage:set",
+        json!({ "key": WEB_LOGGED_OUT_STORAGE_KEY, "value": "1" }),
+    );
+    host_post("canban:auth:logout", json!({}));
+    spawn_root(async move {
+        let _ = fetch_json(
+            "POST",
+            "/api/auth/logout",
+            Some(json!({})),
+            LOGOUT_HTTP_TIMEOUT_MS,
+        )
+        .await;
+    });
     notify_unauthorized();
     Ok(())
 }
@@ -977,10 +1795,8 @@ pub async fn call_routed(
         return Ok(result.state);
     }
     let params = crate::with_ui_projection(method, params);
-    let is_queueable = !matches!(
-        canban_sync::classify_remote_mutation(method, &params),
-        QueueDecision::NotQueueable
-    );
+    let decision = canban_sync::classify_remote_mutation(method, &params);
+    let is_queueable = matches!(decision, QueueDecision::Queue(_));
     if is_queueable {
         ensure_outbox_loaded().await;
     }
@@ -990,7 +1806,9 @@ pub async fn call_routed(
         Return(Result<Value>),
         Enqueued {
             res: Result<Value>,
+            offline: bool,
             kick_flush: bool,
+            needs_persist: bool,
         },
         SendOnline {
             wire_params: Value,
@@ -1005,20 +1823,28 @@ pub async fn call_routed(
             let cid = params["card_id"].as_str().unwrap_or("");
             return PreCallAction::Return(st.sync.offline_resolve_preview(cid));
         }
-        let has_pending_entity = st.sync.has_pending_ops_for_entity(method, &params);
-        if (offline || has_pending_entity)
-            && is_queueable
-            && let Some(res) = st.sync.try_enqueue_offline(method, &params, now)
-        {
-            if res.is_ok() {
+        // Zero-blocking optimistic-first routing for ALL queueable mutations:
+        // enqueue directly into `WebSyncEngine` outbox, apply optimistic projection,
+        // return synthetic receipt at t=0ms, and flush asynchronously in the background.
+        if is_queueable && let Some(mut res) = st.sync.try_enqueue_offline(method, &params, now) {
+            let mut needs_persist = false;
+            if let Ok(ref mut receipt) = res {
+                if !offline && let Some(obj) = receipt.as_object_mut() {
+                    obj.insert("optimistic_online".into(), json!(true));
+                }
                 st.projection_dirty = true;
-                persist_outbox_storage_if_ready(&st);
-                persist_cache_storage_if_ready(&st);
+                needs_persist = persist_outbox_storage_if_ready(&mut st)
+                    | persist_cache_storage_if_ready(&mut st);
             }
             return PreCallAction::Enqueued {
                 res,
+                offline,
                 kick_flush: !offline && st.authenticated,
+                needs_persist,
             };
+        }
+        if offline && let QueueDecision::RejectOffline(msg) = decision {
+            return PreCallAction::Return(Err(anyhow!("{msg}")));
         }
         if offline
             && canban_sync::is_read_cacheable_method(method)
@@ -1036,12 +1862,22 @@ pub async fn call_routed(
 
     let (wire_params, captured_session_gen) = match pre {
         PreCallAction::Return(res) => return res,
-        PreCallAction::Enqueued { res, kick_flush } => {
+        PreCallAction::Enqueued {
+            res,
+            offline,
+            kick_flush,
+            needs_persist,
+        } => {
+            if needs_persist {
+                kick_storage_persist();
+            }
             if res.is_ok() {
-                broadcast_event(BackendEvent::local(AppEvent::Changed {
-                    topic: "application",
-                    card_id: None,
-                }));
+                if offline {
+                    broadcast_event(BackendEvent::local(AppEvent::Changed {
+                        topic: "application",
+                        card_id: None,
+                    }));
+                }
                 broadcast_event(BackendEvent::HostStatusChanged);
                 if kick_flush {
                     flush_outbox();
@@ -1060,17 +1896,18 @@ pub async fn call_routed(
     match raw_rpc_call(method, &wire_params).await {
         Ok(mut result) => {
             let done_now = now_ms();
-            let stale_session = STATE.with(|s| {
+            let (stale_session, needs_persist) = STATE.with(|s| {
                 let mut st = s.borrow_mut();
                 if st.session_gen != captured_session_gen || !st.authenticated {
-                    return true;
+                    return (true, false);
                 }
+                let mut dirty = false;
                 if canban_sync::is_read_cacheable_method(method) {
                     if st
                         .sync
                         .record_online_read(method, &wire_params, &result, done_now)
                     {
-                        persist_cache_storage_if_ready(&st);
+                        dirty |= persist_cache_storage_if_ready(&mut st);
                     }
                     st.sync
                         .augment_online_read_response(method, &wire_params, &mut result);
@@ -1078,10 +1915,13 @@ pub async fn call_routed(
                     .sync
                     .record_online_mutation(method, &wire_params, &result, done_now)
                 {
-                    persist_cache_storage_if_ready(&st);
+                    dirty |= persist_cache_storage_if_ready(&mut st);
                 }
-                false
+                (false, dirty)
             });
+            if needs_persist {
+                kick_storage_persist();
+            }
             if stale_session {
                 anyhow::bail!("Session changed");
             }
@@ -1100,25 +1940,29 @@ pub async fn call_routed(
                     .sync
                     .enqueue_on_transport_error(method, &wire_params, err_now)
                 {
+                    let mut dirty = false;
                     if res.is_ok() {
                         st.projection_dirty = true;
-                        persist_outbox_storage_if_ready(&st);
-                        persist_cache_storage_if_ready(&st);
+                        dirty = persist_outbox_storage_if_ready(&mut st)
+                            | persist_cache_storage_if_ready(&mut st);
                     }
-                    return Some((res, true));
+                    return Some((res, true, dirty));
                 }
                 if canban_sync::is_read_cacheable_method(method)
                     && let Some(cached) = st.sync.cached_read(method, &wire_params, err_now)
                 {
-                    return Some((Ok(cached), false));
+                    return Some((Ok(cached), false, false));
                 }
                 if method == "card.resolve.preview" {
                     let cid = wire_params["card_id"].as_str().unwrap_or("");
-                    return Some((st.sync.offline_resolve_preview(cid), false));
+                    return Some((st.sync.offline_resolve_preview(cid), false, false));
                 }
                 None
             });
-            if let Some((res, enqueued)) = fallback {
+            if let Some((res, enqueued, needs_persist)) = fallback {
+                if needs_persist {
+                    kick_storage_persist();
+                }
                 if enqueued && res.is_ok() {
                     broadcast_event(BackendEvent::local(AppEvent::Changed {
                         topic: "application",
@@ -1160,6 +2004,7 @@ fn decode_snapshot_envelope(val: Value) -> Result<(Option<Config>, Snapshot)> {
 }
 
 pub async fn merged_snapshot_if_changed() -> Result<Option<Snapshot>> {
+    let now_start = now_ms();
     let (offline_projected, last_hash, captured_session_gen) = STATE.with(|s| {
         let mut st = s.borrow_mut();
         let session_gen = st.session_gen;
@@ -1168,7 +2013,7 @@ pub async fn merged_snapshot_if_changed() -> Result<Option<Snapshot>> {
                 .sync
                 .last_server_snapshot
                 .as_ref()
-                .map(|snap| st.sync.project_snapshot(snap))
+                .map(|snap| project_snapshot_with_health(&st, snap, now_start))
         {
             st.projection_dirty = false;
             return (Some(projected), None, session_gen);
@@ -1188,6 +2033,7 @@ pub async fn merged_snapshot_if_changed() -> Result<Option<Snapshot>> {
         Err(RpcCallError::Unauthorized) => anyhow::bail!("Session expired"),
         Err(RpcCallError::Server(msg)) => anyhow::bail!("{msg}"),
         Err(RpcCallError::Transport(msg)) => {
+            let err_now = now_ms();
             if let Some(projected) = STATE.with(|s| {
                 let mut st = s.borrow_mut();
                 if st.session_gen != captured_session_gen || !st.authenticated {
@@ -1197,7 +2043,7 @@ pub async fn merged_snapshot_if_changed() -> Result<Option<Snapshot>> {
                 st.sync
                     .last_server_snapshot
                     .as_ref()
-                    .map(|snap| st.sync.project_snapshot(snap))
+                    .map(|snap| project_snapshot_with_health(&st, snap, err_now))
             }) {
                 return Ok(Some(projected));
             }
@@ -1205,6 +2051,7 @@ pub async fn merged_snapshot_if_changed() -> Result<Option<Snapshot>> {
         }
     };
     if val.get("unchanged").and_then(Value::as_bool) == Some(true) {
+        let sync_now = now_ms();
         let projected_if_dirty = STATE.with(|s| {
             let mut st = s.borrow_mut();
             if st.session_gen != captured_session_gen || !st.authenticated {
@@ -1214,13 +2061,18 @@ pub async fn merged_snapshot_if_changed() -> Result<Option<Snapshot>> {
                 st.last_state_hash = Some(hash.to_owned());
             }
             st.ws_deferred_resync_timer_gen = st.ws_deferred_resync_timer_gen.wrapping_add(1);
-            st.sync.mark_resynced(now_ms());
+            st.sync.mark_resynced(sync_now);
+            st.sync.health.last_synced_at_ms = Some(sync_now);
+            if st.sync.snapshot_cached_at_ms.is_none() && st.sync.last_server_snapshot.is_some() {
+                st.sync.snapshot_cached_at_ms = Some(sync_now);
+                st.sync.health.snapshot_cached_at_ms = Some(sync_now);
+            }
             if st.projection_dirty
                 && let Some(projected) = st
                     .sync
                     .last_server_snapshot
                     .as_ref()
-                    .map(|snap| st.sync.project_snapshot(snap))
+                    .map(|snap| project_snapshot_with_health(&st, snap, sync_now))
             {
                 st.projection_dirty = false;
                 return Some(projected);
@@ -1230,20 +2082,23 @@ pub async fn merged_snapshot_if_changed() -> Result<Option<Snapshot>> {
         return Ok(projected_if_dirty);
     }
     let (config, snapshot) = decode_snapshot_envelope(val)?;
-    let projected = STATE.with(|s| {
+    let sync_now = now_ms();
+    let (projected, needs_persist) = STATE.with(|s| {
         let mut st = s.borrow_mut();
         if st.session_gen != captured_session_gen || !st.authenticated {
-            return None;
+            return (None, false);
         }
         if let Some(cfg) = config {
             st.cached_config = cfg;
         }
         // Do NOT commit `last_state_hash` here: `presenter` commits it only after
         // verifying `snapshot_epoch` so stale-epoch discards never poison `if_none_match`.
-        st.sync.update_server_snapshot(snapshot.clone());
+        st.sync
+            .update_server_snapshot_at(snapshot.clone(), sync_now);
         st.projection_dirty = false;
         st.ws_deferred_resync_timer_gen = st.ws_deferred_resync_timer_gen.wrapping_add(1);
-        st.sync.mark_resynced(now_ms());
+        st.sync.mark_resynced(sync_now);
+        let dirty = persist_snapshot_storage_if_ready(&mut st);
         if !snapshot.host_summaries.is_empty() {
             let mut hosts: Vec<HostSummary> = snapshot.host_summaries.values().cloned().collect();
             hosts.sort_by(|a, b| {
@@ -1253,8 +2108,14 @@ pub async fn merged_snapshot_if_changed() -> Result<Option<Snapshot>> {
             });
             st.cached_hosts = hosts;
         }
-        Some(st.sync.project_snapshot(&snapshot))
+        (
+            Some(project_snapshot_with_health(&st, &snapshot, sync_now)),
+            dirty,
+        )
     });
+    if needs_persist {
+        kick_storage_persist();
+    }
     let Some(projected) = projected else {
         anyhow::bail!("Session changed");
     };
@@ -1266,12 +2127,13 @@ pub async fn merged_snapshot() -> Result<Snapshot> {
         commit_snapshot_hash(snapshot.state_hash.clone());
         return Ok(snapshot);
     }
+    let now = now_ms();
     if let Some(cached) = STATE.with(|s| {
         let st = s.borrow();
         st.sync
             .last_server_snapshot
             .as_ref()
-            .map(|snap| st.sync.project_snapshot(snap))
+            .map(|snap| project_snapshot_with_health(&st, snap, now))
     }) {
         return Ok(cached);
     }
@@ -1374,12 +2236,53 @@ fn ensure_reconnect_epoch_signal() -> Signal<u64> {
     }
 }
 
+fn ensure_cache_hydrated_epoch_signal() -> Signal<u64> {
+    let existing = STATE.with(|s| {
+        let st = s.borrow();
+        if let Some(sig) = st.cache_hydrated_epoch
+            && untracked(|| sig.try_get()).is_some()
+        {
+            Ok(sig)
+        } else {
+            Err(st.cache_hydrated_epoch_value)
+        }
+    });
+    match existing {
+        Ok(sig) => sig,
+        Err(initial) => {
+            let sig = run_in_root_owner(|| signal(initial));
+            STATE.with(|s| {
+                s.borrow_mut().cache_hydrated_epoch = Some(sig);
+            });
+            sig
+        }
+    }
+}
+
 /// Eagerly initializes WebSocket status signals in the root reactive scope so child `dynamic`
 /// view switches can never dispose the cached signals.
 pub fn init_ws_signals() {
     let _ = ensure_ws_state_signal();
     let _ = ensure_ws_banner_signal();
     let _ = ensure_reconnect_epoch_signal();
+    let _ = ensure_cache_hydrated_epoch_signal();
+}
+
+fn bump_cache_hydrated_epoch() {
+    let (sig, next) = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.cache_hydrated_epoch_value = st.cache_hydrated_epoch_value.wrapping_add(1);
+        (st.cache_hydrated_epoch, st.cache_hydrated_epoch_value)
+    });
+    if let Some(sig) = sig {
+        let _ = sig.try_set(next);
+    }
+}
+
+/// Monotonic counter incremented whenever async IndexedDB / storage hydration populates
+/// `read_cache` or `last_server_snapshot` so mounted views hydrate immediately.
+pub fn cache_hydrated_epoch() -> u64 {
+    ensure_cache_hydrated_epoch_signal().get()
 }
 
 fn bump_reconnect_epoch() {
@@ -1454,21 +2357,27 @@ fn start_ping_probe() {
         }
         st.ws_ping_probe_gen = st.ws_ping_probe_gen.wrapping_add(1).max(1);
         st.ws_ping_probe_pending = true;
+        let ping_timeout_ms = st.sync.health.adaptive_ping_timeout_ms();
         let prev = st.ws_ping_probe_timer.take();
         (
-            Some((st.ws_ping_probe_gen, st.ws_socket_gen, st.session_gen)),
+            Some((
+                st.ws_ping_probe_gen,
+                st.ws_socket_gen,
+                st.session_gen,
+                ping_timeout_ms,
+            )),
             prev,
         )
     });
     drop(old_timer);
-    let Some((probe_gen, sock_gen, captured_session_gen)) = probe else {
+    let Some((probe_gen, sock_gen, captured_session_gen, ping_timeout_ms)) = probe else {
         return;
     };
     host_post(
         "canban:ws:send",
         json!({ "gen": sock_gen, "payload": { "type": "ping" } }),
     );
-    let timer = set_timeout_root(Duration::from_millis(WS_PING_PROBE_TIMEOUT_MS), move || {
+    let timer = set_timeout_root(Duration::from_millis(ping_timeout_ms), move || {
         let (zombie, old_timer) = STATE.with(|s| {
             let mut st = s.borrow_mut();
             if st.session_gen != captured_session_gen
@@ -1725,38 +2634,45 @@ pub fn install_ws_bridge() {
         let now = now_ms();
         let ev_gen = payload.get("gen").and_then(Value::as_u64);
         let kind = payload.get("type").and_then(Value::as_str).unwrap_or("");
-        let (event, gap_resync, ping_probe_confirmed, ping_resync, old_timer) = STATE.with(|s| {
-            let mut st = s.borrow_mut();
-            if let Some(g) = ev_gen
-                && st.ws_socket_gen != 0
-                && g != st.ws_socket_gen
-            {
-                return (None, false, false, false, None);
-            }
-            let (was_ping_probe, old_timer) = cancel_ping_probe(&mut st);
-            let ping_resync =
-                was_ping_probe && st.sync.coalescer.should_resync_on_reconnect(now, false);
-            if kind == "pong" {
-                return (None, false, was_ping_probe, ping_resync, old_timer);
-            }
-            let frame_seq = WebSyncEngine::extract_ws_frame_seq(payload);
-            let gap = st.sync.check_post_reconnect_frame_gap(frame_seq, now);
-            if gap {
-                st.ws_deferred_resync_timer_gen = st.ws_deferred_resync_timer_gen.wrapping_add(1);
-            }
-            let ev = st.sync.parse_ws_event_frame(payload, now);
-            if let Some(BackendEvent::ChatDelta { ref patch, .. }) = ev {
-                let should_persist = patch.as_ref().is_none_or(|p| {
-                    serde_json::from_value::<ChatDeltaPatch>(p.clone())
-                        .is_ok_and(|dp| matches!(dp, ChatDeltaPatch::FullMessage { .. }))
-                });
-                if should_persist {
-                    persist_cache_storage_if_ready(&st);
+        let (event, gap_resync, ping_probe_confirmed, ping_resync, needs_persist, old_timer) =
+            STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                if let Some(g) = ev_gen
+                    && st.ws_socket_gen != 0
+                    && g != st.ws_socket_gen
+                {
+                    return (None, false, false, false, false, None);
                 }
-            }
-            (ev, gap, was_ping_probe, ping_resync, old_timer)
-        });
+                st.sync.health.record_ws_frame(now);
+                let (was_ping_probe, old_timer) = cancel_ping_probe(&mut st);
+                let ping_resync =
+                    was_ping_probe && st.sync.coalescer.should_resync_on_reconnect(now, false);
+                if kind == "pong" {
+                    return (None, false, was_ping_probe, ping_resync, false, old_timer);
+                }
+                let frame_seq = WebSyncEngine::extract_ws_frame_seq(payload);
+                let gap = st.sync.check_post_reconnect_frame_gap(frame_seq, now);
+                if gap {
+                    st.ws_deferred_resync_timer_gen =
+                        st.ws_deferred_resync_timer_gen.wrapping_add(1);
+                }
+                let ev = st.sync.parse_ws_event_frame(payload, now);
+                let mut dirty = false;
+                if let Some(BackendEvent::ChatDelta { ref patch, .. }) = ev {
+                    let should_persist = patch.as_ref().is_none_or(|p| {
+                        serde_json::from_value::<ChatDeltaPatch>(p.clone())
+                            .is_ok_and(|dp| matches!(dp, ChatDeltaPatch::FullMessage { .. }))
+                    });
+                    if should_persist {
+                        dirty |= persist_cache_storage_if_ready(&mut st);
+                    }
+                }
+                (ev, gap, was_ping_probe, ping_resync, dirty, old_timer)
+            });
         drop(old_timer);
+        if needs_persist {
+            kick_storage_persist();
+        }
         if ping_probe_confirmed {
             outbox_on_reconnect(now);
         }
@@ -1798,6 +2714,7 @@ pub fn install_ws_bridge() {
                     st.ws_connected = true;
                     st.ws_attempt_failed = false;
                     st.consecutive_ws_failures = 0;
+                    st.sync.health.record_ws_frame(now);
                     st.reconnect_ms = INITIAL_RECONNECT_MS;
                     st.reconnect_scheduled = false;
                     st.reconnect_timer_gen = st.reconnect_timer_gen.wrapping_add(1);
@@ -2063,6 +2980,36 @@ pub fn install_ws_bridge() {
             handle_network_state_change(online, was_online);
         }
     });
+
+    // Foreground WebSocket silence watchdog (35s idle -> adaptive ping probe) + live slow-RPC
+    // telemetry refresh so blackholed sockets and degraded WANs are detected proactively.
+    run_in_root_owner(|| {
+        let watchdog = set_interval(Duration::from_secs(10), move || {
+            let now = now_ms();
+            let (should_probe, notify_degraded) = STATE.with(|s| {
+                let st = s.borrow();
+                if !st.authenticated {
+                    return (false, false);
+                }
+                let probe = st.ws_wanted
+                    && st.ws_connected
+                    && !st.ws_ping_probe_pending
+                    && FOREGROUND.with(Cell::get)
+                    && ONLINE.with(Cell::get)
+                    && st.sync.health.needs_ws_silence_probe(now);
+                let degraded_in_flight =
+                    st.sync.health.slowest_in_flight_ms(now) >= DEGRADED_IN_FLIGHT_MS;
+                (probe, degraded_in_flight)
+            });
+            if should_probe {
+                start_ping_probe();
+            }
+            if notify_degraded {
+                broadcast_event(BackendEvent::HostStatusChanged);
+            }
+        });
+        cleanup(move || drop(watchdog));
+    });
 }
 
 pub fn connect_events() {
@@ -2195,10 +3142,10 @@ pub fn on_foreground() {
 }
 
 fn init_sync_storage() {
-    let (load_outbox, load_cache) = STATE.with(|s| {
+    let (load_outbox, load_cache, load_snapshot) = STATE.with(|s| {
         let mut st = s.borrow_mut();
         if !st.authenticated {
-            return (None, None);
+            return (None, None, None);
         }
         let session_gen = st.session_gen;
         let outbox_session = if !st.outbox_loaded && !st.outbox_loading {
@@ -2213,7 +3160,13 @@ fn init_sync_storage() {
         } else {
             None
         };
-        (outbox_session, cache_session)
+        let snapshot_session = if !st.snapshot_loaded && !st.snapshot_loading {
+            st.snapshot_loading = true;
+            Some((st.sync.session_id.clone(), session_gen))
+        } else {
+            None
+        };
+        (outbox_session, cache_session, snapshot_session)
     });
 
     if let Some((expected_session, captured_session_gen)) = load_outbox {
@@ -2221,46 +3174,44 @@ fn init_sync_storage() {
             let load_guard = OutboxLoadGuard {
                 session_gen: captured_session_gen,
             };
-            let raw_opt = host_call(
-                "canban:storage:get",
-                json!({ "key": WEB_OUTBOX_STORAGE_KEY }),
-            )
-            .await
-            .ok()
-            .and_then(|val| val.get("value").and_then(Value::as_str).map(str::to_owned));
+            let raw_opt = idb_get_string(WEB_OUTBOX_STORAGE_KEY).await;
 
-            let (imported, should_flush) = STATE.with(|s| {
+            let (imported, should_flush, needs_persist) = STATE.with(|s| {
                 let mut st = s.borrow_mut();
                 if st.session_gen != captured_session_gen {
-                    return (false, false);
+                    return (false, false, false);
                 }
                 st.outbox_loading = false;
                 if !st.authenticated || st.sync.session_id != expected_session {
                     for waiter in st.outbox_load_waiters.drain(..) {
                         let _ = waiter.send(());
                     }
-                    return (false, false);
+                    return (false, false, false);
                 }
                 st.outbox_loaded = true;
                 let mut changed = false;
+                let mut dirty = false;
                 if let Some(raw) = raw_opt {
                     if st.sync.import_outbox_json(&raw) {
                         changed = !st.sync.outbox.is_empty();
                     } else {
                         // Drop corrupt or mismatched-session persisted outbox cleanly.
-                        persist_outbox_storage(&st.sync);
+                        dirty |= persist_outbox_storage_if_ready(&mut st);
                     }
                 }
                 if !st.sync.outbox.is_empty() {
                     st.projection_dirty = true;
-                    persist_outbox_storage(&st.sync);
+                    dirty |= persist_outbox_storage_if_ready(&mut st);
                 }
                 for waiter in st.outbox_load_waiters.drain(..) {
                     let _ = waiter.send(());
                 }
-                (changed, true)
+                (changed, true, dirty)
             });
             drop(load_guard);
+            if needs_persist {
+                kick_storage_persist();
+            }
             if imported {
                 broadcast_event(BackendEvent::local(AppEvent::Changed {
                     topic: "application",
@@ -2279,33 +3230,100 @@ fn init_sync_storage() {
             let _cache_guard = CacheLoadGuard {
                 session_gen: captured_session_gen,
             };
-            let raw_opt = host_call(
-                "canban:storage:get",
-                json!({ "key": WEB_READ_CACHE_STORAGE_KEY }),
-            )
-            .await
-            .ok()
-            .and_then(|val| val.get("value").and_then(Value::as_str).map(str::to_owned));
+            let raw_opt = idb_get_string(WEB_READ_CACHE_STORAGE_KEY).await;
 
-            STATE.with(|s| {
+            let (hydrated, needs_persist) = STATE.with(|s| {
                 let mut st = s.borrow_mut();
                 if st.session_gen != captured_session_gen {
-                    return;
+                    return (false, false);
                 }
                 st.cache_loading = false;
                 if !st.authenticated || st.sync.session_id != expected_session {
-                    return;
+                    return (false, false);
                 }
                 st.cache_loaded = true;
-                if let Some(raw) = raw_opt
-                    && !st.sync.import_cache_json(&raw)
-                {
-                    persist_cache_storage(&st.sync);
+                let mut hydrated = false;
+                let mut dirty = false;
+                if let Some(raw) = raw_opt {
+                    if st.sync.import_cache_json(&raw) {
+                        hydrated = !st.sync.reads.is_empty();
+                    } else {
+                        dirty |= persist_cache_storage_if_ready(&mut st);
+                    }
                 }
                 if !st.sync.reads.is_empty() {
-                    persist_cache_storage(&st.sync);
+                    dirty |= persist_cache_storage_if_ready(&mut st);
                 }
+                (hydrated, dirty)
             });
+            if needs_persist {
+                kick_storage_persist();
+            }
+            if hydrated {
+                bump_cache_hydrated_epoch();
+                broadcast_event(BackendEvent::local(AppEvent::Changed {
+                    topic: "chat",
+                    card_id: None,
+                }));
+                broadcast_event(BackendEvent::HostStatusChanged);
+            }
+        });
+    }
+
+    if let Some((expected_session, captured_session_gen)) = load_snapshot {
+        spawn_root(async move {
+            let _snap_guard = SnapshotLoadGuard {
+                session_gen: captured_session_gen,
+            };
+            let raw_opt = idb_get_string(WEB_SNAPSHOT_STORAGE_KEY).await;
+            let now = now_ms();
+
+            let (hydrated, needs_persist) = STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                if st.session_gen != captured_session_gen {
+                    return (false, false);
+                }
+                st.snapshot_loading = false;
+                if !st.authenticated || st.sync.session_id != expected_session {
+                    return (false, false);
+                }
+                st.snapshot_loaded = true;
+                let mut hydrated = false;
+                let mut dirty = false;
+                if let Some(raw) = raw_opt {
+                    if st.sync.import_snapshot_json(&raw, now) {
+                        hydrated = true;
+                        st.projection_dirty = true;
+                        if st.cached_hosts.is_empty()
+                            && let Some(ref snap) = st.sync.last_server_snapshot
+                            && !snap.host_summaries.is_empty()
+                        {
+                            let mut hosts: Vec<HostSummary> =
+                                snap.host_summaries.values().cloned().collect();
+                            hosts.sort_by(|a, b| {
+                                b.is_local
+                                    .cmp(&a.is_local)
+                                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                            });
+                            st.cached_hosts = hosts;
+                        }
+                    } else if st.sync.last_server_snapshot.is_none() {
+                        dirty |= persist_snapshot_storage_if_ready(&mut st);
+                    }
+                }
+                (hydrated, dirty)
+            });
+            if needs_persist {
+                kick_storage_persist();
+            }
+            if hydrated {
+                bump_cache_hydrated_epoch();
+                broadcast_event(BackendEvent::local(AppEvent::Changed {
+                    topic: "application",
+                    card_id: None,
+                }));
+                broadcast_event(BackendEvent::HostStatusChanged);
+            }
         });
     }
 }
@@ -2347,13 +3365,19 @@ fn outbox_on_reconnect(now: u64) {
 
 pub fn flush_outbox() {
     enum FlushStart {
-        Run { session_gen: u64, flush_gen: u64 },
+        Run {
+            session_gen: u64,
+            flush_gen: u64,
+            sig_tx: UnboundedSender<FlushSignal>,
+            sig_rx: UnboundedReceiver<FlushSignal>,
+        },
+        WakeRunning(UnboundedSender<FlushSignal>),
         NeedLoad,
         Skip,
     }
     let start = STATE.with(|s| {
         let mut st = s.borrow_mut();
-        if !st.authenticated || st.flush_running || is_offline(&st) {
+        if !st.authenticated || is_offline(&st) {
             return FlushStart::Skip;
         }
         if !st.outbox_loaded {
@@ -2362,18 +3386,34 @@ pub fn flush_outbox() {
         if st.sync.outbox.is_empty() {
             return FlushStart::Skip;
         }
+        if st.flush_running {
+            if let Some(tx) = st.flush_wake_tx.clone() {
+                return FlushStart::WakeRunning(tx);
+            }
+            return FlushStart::Skip;
+        }
+        let (sig_tx, sig_rx) = unbounded_channel::<FlushSignal>();
         st.flush_running = true;
         st.flush_gen = st.flush_gen.wrapping_add(1);
+        st.flush_wake_tx = Some(sig_tx.clone());
         FlushStart::Run {
             session_gen: st.session_gen,
             flush_gen: st.flush_gen,
+            sig_tx,
+            sig_rx,
         }
     });
-    let (captured_session_gen, captured_flush_gen) = match start {
+    let (captured_session_gen, captured_flush_gen, sig_tx, mut sig_rx) = match start {
         FlushStart::Run {
             session_gen,
             flush_gen,
-        } => (session_gen, flush_gen),
+            sig_tx,
+            sig_rx,
+        } => (session_gen, flush_gen, sig_tx, sig_rx),
+        FlushStart::WakeRunning(tx) => {
+            let _ = tx.send(FlushSignal::Wake);
+            return;
+        }
         FlushStart::NeedLoad => {
             init_sync_storage();
             return;
@@ -2389,23 +3429,83 @@ pub fn flush_outbox() {
             flush_gen: captured_flush_gen,
         };
         let mut any_changed = false;
+        let mut auth_revoked = false;
+        let mut active_tasks: usize = 0;
+
         loop {
-            let step = STATE.with(|s| {
-                let mut st = s.borrow_mut();
-                if st.session_gen != captured_session_gen
-                    || st.flush_gen != captured_flush_gen
-                    || !st.authenticated
-                    || !st.outbox_loaded
-                    || is_offline(&st)
-                {
-                    return None;
+            if !auth_revoked {
+                let batch = STATE.with(|s| {
+                    let mut st = s.borrow_mut();
+                    if st.session_gen != captured_session_gen
+                        || st.flush_gen != captured_flush_gen
+                        || !st.authenticated
+                        || !st.outbox_loaded
+                        || is_offline(&st)
+                    {
+                        return Vec::new();
+                    }
+                    st.sync
+                        .next_ready_replays(now_ms(), MAX_CONCURRENT_OUTBOX_IN_FLIGHT)
+                });
+                for step in batch {
+                    active_tasks += 1;
+                    let tx = sig_tx.clone();
+                    spawn_root(async move {
+                        let res = raw_rpc_call(step.method, &step.params).await;
+                        let _ = tx.send(FlushSignal::Done(step, res));
+                    });
                 }
-                st.sync.next_ready_replay(now_ms())
-            });
-            let Some(step) = step else {
+            }
+
+            if active_tasks == 0 {
+                // Atomically release `flush_running` only if no new ready ops arrived.
+                let finished = STATE.with(|s| {
+                    let mut st = s.borrow_mut();
+                    if st.session_gen != captured_session_gen || st.flush_gen != captured_flush_gen
+                    {
+                        return true;
+                    }
+                    if !auth_revoked
+                        && st.authenticated
+                        && st.outbox_loaded
+                        && !is_offline(&st)
+                        && !st.sync.outbox.is_empty()
+                        && st.sync.has_queued_ops()
+                    {
+                        let next_ready = st.sync.next_ready_replays(now_ms(), 1);
+                        if !next_ready.is_empty() {
+                            for step in next_ready {
+                                active_tasks += 1;
+                                let tx = sig_tx.clone();
+                                spawn_root(async move {
+                                    let res = raw_rpc_call(step.method, &step.params).await;
+                                    let _ = tx.send(FlushSignal::Done(step, res));
+                                });
+                            }
+                            return false;
+                        }
+                    }
+                    st.flush_running = false;
+                    st.flush_wake_tx = None;
+                    true
+                });
+                if finished {
+                    break;
+                }
+            }
+
+            let Some(signal_msg) = sig_rx.recv().await else {
                 break;
             };
-            match raw_rpc_call(step.method, &step.params).await {
+            let (step, rpc_res) = match signal_msg {
+                FlushSignal::Wake => continue,
+                FlushSignal::Done(step, res) => {
+                    active_tasks = active_tasks.saturating_sub(1);
+                    (step, res)
+                }
+            };
+
+            match rpc_res {
                 Ok(reply) => {
                     let now = now_ms();
                     let applied = STATE.with(|s| {
@@ -2418,13 +3518,17 @@ pub fn flush_outbox() {
                         }
                         let outcome = st.sync.record_replay_ok(&step.mutation_id, &reply, now);
                         st.projection_dirty = true;
-                        persist_outbox_storage_if_ready(&st);
-                        persist_cache_storage_if_ready(&st);
-                        Some((outcome, st.sync.host_id.clone()))
+                        let dirty = persist_outbox_storage_if_ready(&mut st)
+                            | persist_cache_storage_if_ready(&mut st);
+                        Some((outcome, st.sync.host_id.clone(), dirty))
                     });
-                    let Some((outcome, host_id)) = applied else {
-                        break;
+                    let Some((outcome, host_id, needs_persist)) = applied else {
+                        auth_revoked = true;
+                        continue;
                     };
+                    if needs_persist {
+                        kick_storage_persist();
+                    }
                     any_changed = true;
                     if let ReplayOutcome::Applied {
                         method,
@@ -2452,31 +3556,37 @@ pub fn flush_outbox() {
                             }));
                         }
                     }
+                    broadcast_event(BackendEvent::HostStatusChanged);
                 }
                 Err(RpcCallError::Unauthorized) => {
-                    break;
+                    auth_revoked = true;
                 }
                 Err(RpcCallError::Transport(err_msg)) => {
                     let now = now_ms();
-                    let still_current = STATE.with(|s| {
+                    let (still_current, needs_persist) = STATE.with(|s| {
                         let mut st = s.borrow_mut();
                         if st.session_gen != captured_session_gen
                             || st.flush_gen != captured_flush_gen
                             || !st.authenticated
                         {
-                            return false;
+                            return (false, false);
                         }
                         let _ = st
                             .sync
                             .record_replay_err(&step.mutation_id, &err_msg, true, now);
                         st.projection_dirty = true;
-                        persist_outbox_storage_if_ready(&st);
-                        true
+                        let dirty = persist_outbox_storage_if_ready(&mut st);
+                        (true, dirty)
                     });
+                    if needs_persist {
+                        kick_storage_persist();
+                    }
                     if still_current {
                         any_changed = true;
+                        broadcast_event(BackendEvent::HostStatusChanged);
                     }
-                    break;
+                    // Do NOT break on a single op's Transport error: other concurrent in-flight
+                    // ops and unrelated entities continue making progress without HoL blocking.
                 }
                 Err(RpcCallError::Server(err_msg)) => {
                     let mut refreshed_snap: Option<Snapshot> = None;
@@ -2499,12 +3609,16 @@ pub fn flush_outbox() {
                                         true
                                     });
                                     if !still_current {
-                                        break;
+                                        auth_revoked = true;
+                                        continue;
                                     }
                                     refreshed_snap = Some(snap);
                                 }
                             }
-                            Err(RpcCallError::Unauthorized) => break,
+                            Err(RpcCallError::Unauthorized) => {
+                                auth_revoked = true;
+                                continue;
+                            }
                             Err(RpcCallError::Transport(_)) => {
                                 refresh_transport_err = true;
                             }
@@ -2520,6 +3634,7 @@ pub fn flush_outbox() {
                         {
                             return None;
                         }
+                        let has_refreshed = refreshed_snap.is_some();
                         let outcome = st.sync.record_replay_err_with_snapshot(
                             &step.mutation_id,
                             &err_msg,
@@ -2528,16 +3643,23 @@ pub fn flush_outbox() {
                             now,
                         );
                         st.projection_dirty = true;
-                        persist_outbox_storage_if_ready(&st);
-                        Some(outcome)
+                        let mut dirty = persist_outbox_storage_if_ready(&mut st);
+                        if has_refreshed {
+                            st.sync.snapshot_cached_at_ms = Some(now);
+                            st.sync.health.record_snapshot_synced(now);
+                            dirty |= persist_snapshot_storage_if_ready(&mut st);
+                        }
+                        Some((outcome, dirty))
                     });
-                    let Some(outcome) = recorded else {
-                        break;
+                    let Some((_outcome, needs_persist)) = recorded else {
+                        auth_revoked = true;
+                        continue;
                     };
-                    any_changed = true;
-                    if matches!(outcome, ReplayOutcome::StoppedConnection) {
-                        break;
+                    if needs_persist {
+                        kick_storage_persist();
                     }
+                    any_changed = true;
+                    broadcast_event(BackendEvent::HostStatusChanged);
                 }
             }
         }

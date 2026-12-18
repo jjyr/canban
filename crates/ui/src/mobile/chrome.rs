@@ -121,12 +121,12 @@ pub(crate) fn effective_keyboard_height() -> f32 {
 }
 
 /// Total height of the Mobile Web bottom tab bar (`1px` top border + `50px` tab row +
-/// bottom safe-area spacer when the keyboard is closed).
+/// full bottom safe-area spacer when the keyboard is closed).
 pub fn web_tab_bar_height(safe_bottom: f32, kb_height: f32) -> f32 {
     51.0 + if kb_height > 0.0 {
         0.0
     } else {
-        (safe_bottom - 14.0).max(0.0)
+        safe_bottom.max(0.0)
     }
 }
 
@@ -157,17 +157,19 @@ pub(crate) fn composer_bottom_pad() -> f32 {
     }
 }
 
-/// Shared non-iOS pushed-page navigation header with balanced left/right geometry so
-/// centered titles stay aligned across Mobile Web and Desktop Gallery phone frames.
+/// Shared non-iOS pushed-page navigation header with collision-free flex layout
+/// (`left` back button + `flex-1 min-w-0` truncated title + `shrink-0` right actions
+/// including the fixed `44×44` ambient network & sync button and optional `2px` progress hairline).
 pub(crate) fn mobile_pushed_header(
+    ui: Ui,
+    state: MobileState,
+    scope_host_id: Option<String>,
     back_label: impl IntoReactive<SharedString>,
     on_back: impl Fn() + 'static,
     center: impl IntoElement,
     trailing: Option<AnyElement>,
 ) -> View {
-    const SIDE_SLOT_W: f32 = 84.0;
     let left_slot = view()
-        .w(px(SIDE_SLOT_W))
         .flex_shrink_0()
         .flex_row()
         .items_center()
@@ -176,7 +178,7 @@ pub(crate) fn mobile_pushed_header(
             press_target()
                 .min_h(px(44.))
                 .min_w(px(44.))
-                .max_w(px(SIDE_SLOT_W))
+                .max_w(px(108.))
                 .px_1p5()
                 .rounded(px(8.))
                 .flex_row()
@@ -206,14 +208,20 @@ pub(crate) fn mobile_pushed_header(
         );
 
     let right_slot = view()
-        .w(px(SIDE_SLOT_W))
         .flex_shrink_0()
         .flex_row()
         .items_center()
         .justify_end()
+        .gap_0p5()
+        .child(mobile_header_reconnect_indicator(
+            ui,
+            state,
+            scope_host_id.clone(),
+        ))
         .children(trailing);
 
     view()
+        .relative()
         .w_full()
         .h(px(52.))
         .px_2()
@@ -223,7 +231,7 @@ pub(crate) fn mobile_pushed_header(
         .flex_row()
         .items_center()
         .justify_between()
-        .gap_1()
+        .gap_1p5()
         .child(left_slot)
         .child(
             view()
@@ -234,12 +242,27 @@ pub(crate) fn mobile_pushed_header(
                 .child(center),
         )
         .child(right_slot)
+        .child(mobile_header_progress_hairline(ui, scope_host_id))
 }
 
-/// Triggers a native mobile haptic pulse when running on iOS.
+/// Triggers a native mobile haptic pulse on iOS, or posts a `canban:haptic` bridge message on Web.
 pub(crate) fn trigger_haptic(kind: Haptic) {
     if is_mobile_os() {
         haptic(kind);
+    } else {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let style = match kind {
+                Haptic::Selection => "selection",
+                Haptic::Impact(HapticImpact::Light) => "light",
+                Haptic::Impact(HapticImpact::Medium) => "medium",
+                Haptic::Impact(HapticImpact::Heavy) => "heavy",
+                _ => "selection",
+            };
+            host_post("canban:haptic", serde_json::json!({ "kind": style }));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = kind;
     }
 }
 
@@ -736,6 +759,7 @@ pub fn compute_mobile_header_reconnect_status(
     hosts: &[HostSummary],
     now_ms: u64,
 ) -> Option<MobileHeaderReconnectStatus> {
+    let pending_total: usize = hosts.iter().map(|h| h.pending_mutations).sum();
     if let Some(ws_label) = ws_status_label.map(str::trim).filter(|s| !s.is_empty()) {
         let tone = if ws_label.starts_with("Reconnecting") {
             Tone::Info
@@ -747,7 +771,7 @@ pub fn compute_mobile_header_reconnect_status(
             tone,
             action: MobileReconnectAction::RetryWebSocket,
             live_offline: None,
-            pending_total: 0,
+            pending_total,
         });
     }
 
@@ -761,12 +785,11 @@ pub fn compute_mobile_header_reconnect_status(
             tone: Tone::Attention,
             action: MobileReconnectAction::OpenSyncConflicts,
             live_offline: None,
-            pending_total: 0,
+            pending_total,
         });
     }
 
     let offline_hosts = offline_banner_hosts(hosts, cfg!(target_arch = "wasm32"));
-    let pending_total: usize = hosts.iter().map(|h| h.pending_mutations).sum();
     if !offline_hosts.is_empty() {
         let primary = offline_hosts
             .iter()
@@ -838,6 +861,240 @@ pub fn compute_mobile_header_reconnect_status(
     None
 }
 
+/// RTT threshold (milliseconds) above which a connected link is considered degraded.
+pub const MOBILE_AMBIENT_DEGRADED_RTT_MS: u64 = 2_500;
+
+/// Six-state ambient network & sync classification for the zero-jump `44×44` header indicator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MobileAmbientKind {
+    Connected,
+    Syncing,
+    Degraded,
+    Reconnecting,
+    Offline,
+    Conflict,
+}
+
+/// Pure, DST-observable state for the fixed `44×44` mobile ambient network & sync status control
+/// and `MobileSheet::NetworkSync`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MobileAmbientStatus {
+    pub kind: MobileAmbientKind,
+    pub badge_count: usize,
+    pub pending_total: usize,
+    pub conflict_total: usize,
+    pub rtt_ms: Option<u64>,
+    pub last_synced_at: Option<u64>,
+    pub label: String,
+    pub show_progress_hairline: bool,
+    pub reconnect_action: Option<MobileReconnectAction>,
+}
+
+fn format_ambient_badge(count: usize) -> String {
+    if count > 99 {
+        "99+".to_owned()
+    } else {
+        count.to_string()
+    }
+}
+
+/// Pure projection computing the unified 6-state ambient network & sync status.
+pub fn compute_mobile_ambient_status_for_target(
+    ws_status_label: Option<&str>,
+    hosts: &[HostSummary],
+    _now_ms: u64,
+    is_web: bool,
+) -> MobileAmbientStatus {
+    let pending_total: usize = hosts.iter().map(|h| h.pending_mutations).sum();
+    let conflict_total: usize = hosts.iter().map(|h| h.sync_conflicts).sum();
+    let last_synced_at = hosts.iter().filter_map(|h| h.last_synced_at).max();
+    let max_rtt_ms = hosts
+        .iter()
+        .filter_map(|h| match h.connection {
+            HostConnectionState::Connected { rtt_ms, .. } => Some(rtt_ms),
+            _ => None,
+        })
+        .max();
+
+    let auth_or_compat_host = hosts.iter().find(|h| {
+        matches!(
+            h.connection,
+            HostConnectionState::AuthFailed { .. }
+                | HostConnectionState::KeyMismatch { .. }
+                | HostConnectionState::ApiMismatch { .. }
+        )
+    });
+
+    if conflict_total > 0 || auth_or_compat_host.is_some() {
+        let error_hosts = hosts
+            .iter()
+            .filter(|h| {
+                matches!(
+                    h.connection,
+                    HostConnectionState::AuthFailed { .. }
+                        | HostConnectionState::KeyMismatch { .. }
+                        | HostConnectionState::ApiMismatch { .. }
+                )
+            })
+            .count();
+        let badge_count = if conflict_total > 0 {
+            conflict_total
+        } else {
+            error_hosts.max(1)
+        };
+        let label = if conflict_total > 0 {
+            format!(
+                "{conflict_total} sync issue{}",
+                if conflict_total == 1 { "" } else { "s" }
+            )
+        } else if let Some(h) = auth_or_compat_host {
+            match h.connection {
+                HostConnectionState::KeyMismatch { .. } => "Key mismatch".to_owned(),
+                HostConnectionState::AuthFailed { .. } => "Auth failed".to_owned(),
+                HostConnectionState::ApiMismatch { .. } => "Update required".to_owned(),
+                _ => "Sync issue".to_owned(),
+            }
+        } else {
+            "Sync issue".to_owned()
+        };
+        let reconnect_action = if conflict_total > 0 {
+            Some(MobileReconnectAction::OpenSyncConflicts)
+        } else if let Some(h) = auth_or_compat_host {
+            if matches!(h.connection, HostConnectionState::ApiMismatch { .. }) {
+                Some(MobileReconnectAction::OpenHostDetail(h.id.clone()))
+            } else {
+                Some(MobileReconnectAction::ReconnectHost(Some(h.id.clone())))
+            }
+        } else {
+            None
+        };
+        return MobileAmbientStatus {
+            kind: MobileAmbientKind::Conflict,
+            badge_count,
+            pending_total,
+            conflict_total,
+            rtt_ms: max_rtt_ms,
+            last_synced_at,
+            label,
+            show_progress_hairline: false,
+            reconnect_action,
+        };
+    }
+
+    let ws_trimmed = ws_status_label.map(str::trim).filter(|s| !s.is_empty());
+    let offline_hosts = offline_banner_hosts(hosts, is_web);
+    let has_ws_reconnecting = ws_trimmed.is_some_and(|s| s.starts_with("Reconnecting"));
+    let has_ws_offline = ws_trimmed.is_some() && !has_ws_reconnecting;
+    let has_host_offline = offline_hosts
+        .iter()
+        .any(|h| matches!(h.connection, HostConnectionState::Offline { .. }));
+    let has_host_reconnecting = offline_hosts.iter().any(|h| {
+        matches!(
+            h.connection,
+            HostConnectionState::Connecting
+                | HostConnectionState::Reconnecting { .. }
+                | HostConnectionState::Updating { .. }
+        )
+    });
+
+    if has_ws_offline || has_host_offline {
+        let host_action = if has_ws_offline {
+            MobileReconnectAction::RetryWebSocket
+        } else {
+            let host_id = (offline_hosts.len() == 1).then(|| offline_hosts[0].id.clone());
+            MobileReconnectAction::ReconnectHost(host_id)
+        };
+        return MobileAmbientStatus {
+            kind: MobileAmbientKind::Offline,
+            badge_count: pending_total,
+            pending_total,
+            conflict_total: 0,
+            rtt_ms: None,
+            last_synced_at,
+            label: "Offline · Cached".to_owned(),
+            show_progress_hairline: false,
+            reconnect_action: Some(host_action),
+        };
+    }
+
+    if has_ws_reconnecting || has_host_reconnecting {
+        let host_action = if has_ws_reconnecting {
+            MobileReconnectAction::RetryWebSocket
+        } else {
+            let host_id = (offline_hosts.len() == 1).then(|| offline_hosts[0].id.clone());
+            MobileReconnectAction::ReconnectHost(host_id)
+        };
+        return MobileAmbientStatus {
+            kind: MobileAmbientKind::Reconnecting,
+            badge_count: pending_total,
+            pending_total,
+            conflict_total: 0,
+            rtt_ms: None,
+            last_synced_at,
+            label: "Reconnecting".to_owned(),
+            show_progress_hairline: true,
+            reconnect_action: Some(host_action),
+        };
+    }
+
+    if let Some(rtt) = max_rtt_ms
+        && rtt >= MOBILE_AMBIENT_DEGRADED_RTT_MS
+    {
+        return MobileAmbientStatus {
+            kind: MobileAmbientKind::Degraded,
+            badge_count: pending_total,
+            pending_total,
+            conflict_total: 0,
+            rtt_ms: Some(rtt),
+            last_synced_at,
+            label: format!("Slow · {rtt}ms"),
+            show_progress_hairline: pending_total > 0,
+            reconnect_action: None,
+        };
+    }
+
+    if pending_total > 0 {
+        return MobileAmbientStatus {
+            kind: MobileAmbientKind::Syncing,
+            badge_count: pending_total,
+            pending_total,
+            conflict_total: 0,
+            rtt_ms: max_rtt_ms,
+            last_synced_at,
+            label: format!("Syncing · {pending_total}"),
+            show_progress_hairline: true,
+            reconnect_action: None,
+        };
+    }
+
+    MobileAmbientStatus {
+        kind: MobileAmbientKind::Connected,
+        badge_count: 0,
+        pending_total: 0,
+        conflict_total: 0,
+        rtt_ms: max_rtt_ms,
+        last_synced_at,
+        label: "Connected".to_owned(),
+        show_progress_hairline: false,
+        reconnect_action: None,
+    }
+}
+
+/// Pure projection computing the unified 6-state ambient network & sync status for the active target.
+pub fn compute_mobile_ambient_status(
+    ws_status_label: Option<&str>,
+    hosts: &[HostSummary],
+    now_ms: u64,
+) -> MobileAmbientStatus {
+    compute_mobile_ambient_status_for_target(
+        ws_status_label,
+        hosts,
+        now_ms,
+        cfg!(target_arch = "wasm32"),
+    )
+}
+
+#[allow(dead_code)]
 pub(crate) fn active_mobile_header_reconnect_status(
     ui: Ui,
     scope_host_id: Option<&str>,
@@ -863,6 +1120,32 @@ pub(crate) fn active_mobile_header_reconnect_status(
     compute_mobile_header_reconnect_status(ws_label, &scoped, ui.now_ms())
 }
 
+pub(crate) fn active_mobile_ambient_status(
+    ui: Ui,
+    scope_host_id: Option<&str>,
+) -> MobileAmbientStatus {
+    #[cfg(target_arch = "wasm32")]
+    let ws_label = if crate::backend_web::ws_banner_visible() {
+        match crate::backend_web::ws_connection_state() {
+            crate::backend_web::WsConnectionState::Disconnected => Some("Offline"),
+            crate::backend_web::WsConnectionState::Reconnecting => Some("Reconnecting…"),
+            crate::backend_web::WsConnectionState::Connected => None,
+        }
+    } else {
+        None
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let ws_label: Option<&str> = None;
+
+    let hosts = mobile_hosts(ui);
+    let scoped: Vec<HostSummary> = match scope_host_id {
+        Some(hid) => hosts.into_iter().filter(|h| h.id == hid).collect(),
+        None => hosts,
+    };
+    compute_mobile_ambient_status(ws_label, &scoped, ui.now_ms())
+}
+
+#[allow(dead_code)]
 pub(crate) fn trigger_mobile_reconnect_action(
     ui: Ui,
     state: MobileState,
@@ -894,104 +1177,162 @@ pub(crate) fn trigger_mobile_reconnect_action(
     }
 }
 
-/// Optional iOS native navigation-bar `HeaderItem` for the compact mobile reconnect indicator.
-/// Returns `None` when all connections and queues are healthy.
+/// Native iOS navigation-bar `HeaderItem` for the ambient network & sync indicator.
+/// Tapping opens `MobileSheet::NetworkSync` on any screen.
 pub(crate) fn ios_header_reconnect_item(
     ui: Ui,
     state: MobileState,
     scope_host_id: Option<&str>,
 ) -> Option<HeaderItem> {
-    let st = active_mobile_header_reconnect_status(ui, scope_host_id)?;
-    let symbol = match st.action {
-        MobileReconnectAction::OpenSyncConflicts => "exclamationmark.triangle",
-        MobileReconnectAction::OpenHostDetail(_) => "arrow.down.circle",
-        _ => "arrow.clockwise",
+    let st = active_mobile_ambient_status(ui, scope_host_id);
+    let symbol = match st.kind {
+        MobileAmbientKind::Conflict => "exclamationmark.triangle",
+        MobileAmbientKind::Offline => "wifi.slash",
+        MobileAmbientKind::Reconnecting | MobileAmbientKind::Syncing => {
+            "arrow.triangle.2.circlepath"
+        }
+        MobileAmbientKind::Degraded => "exclamationmark.circle",
+        MobileAmbientKind::Connected => "circle.fill",
     };
-    let action = st.action;
     Some(
         HeaderItem::symbol(symbol)
             .key("mobile-reconnect-status")
             .label(st.label)
-            .on_press(move || trigger_mobile_reconnect_action(ui, state, &action)),
+            .on_press(move || {
+                trigger_haptic(Haptic::Selection);
+                state.open_sheet(MobileSheet::NetworkSync);
+            }),
     )
 }
 
-/// Compact, borderless reconnect status indicator placed inside Mobile nav headers.
-/// Renders `view().hidden()` (zero layout footprint) when all hosts/WebSocket are connected.
+/// Subtle `2px` non-shifting progress hairline overlaid on the header bottom border while
+/// `Syncing` or `Reconnecting`.
+pub(crate) fn mobile_header_progress_hairline(ui: Ui, scope_host_id: Option<String>) -> View {
+    let hairline_state = computed(move || {
+        let st = active_mobile_ambient_status(ui, scope_host_id.as_deref());
+        (st.show_progress_hairline, st.kind)
+    });
+    view()
+        .absolute()
+        .bottom_0()
+        .left_0()
+        .right_0()
+        .h(px(2.))
+        .pointer_events(PointerEvents::None)
+        .child(dynamic(move || {
+            let (show, kind) = hairline_state.get();
+            if !show {
+                return view().hidden();
+            }
+            let color = match kind {
+                MobileAmbientKind::Reconnecting | MobileAmbientKind::Degraded => ATTENTION,
+                _ => ACCENT,
+            };
+            view()
+                .w_full()
+                .h(px(2.))
+                .bg(color)
+                .opacity(0.85)
+                .pointer_events(PointerEvents::None)
+        }))
+}
+
+/// Always-glanceable, 0px-layout-jump, fixed `44×44` ambient network & sync status button.
+/// Tapping opens `MobileSheet::NetworkSync` without clearing drafts or blocking background UI.
 pub(crate) fn mobile_header_reconnect_indicator(
     ui: Ui,
     state: MobileState,
     scope_host_id: Option<String>,
 ) -> impl IntoElement {
-    let status_memo =
-        computed(move || active_mobile_header_reconnect_status(ui, scope_host_id.as_deref()));
+    let status_memo = computed(move || active_mobile_ambient_status(ui, scope_host_id.as_deref()));
 
-    dynamic(move || {
-        let Some(st) = status_memo.get() else {
-            return view().hidden();
-        };
-        let dot_color = match st.tone {
-            Tone::Attention | Tone::Danger => ATTENTION,
-            _ => ACCENT,
-        };
-        let fg = match st.tone {
-            Tone::Attention | Tone::Danger => ATTENTION,
-            _ => ACCENT,
-        };
-        let action = st.action.clone();
-        let pending_total = st.pending_total;
-        let label_el: AnyElement = if let Some((conn, next_retry_at)) = st.live_offline {
-            let live_status = crate::hosts::live_offline_status_text(ui, conn, next_retry_at);
-            text(move || {
-                let base = live_status();
-                if pending_total > 0 {
-                    SharedString::from(format!("{base} · {pending_total} queued"))
-                } else {
-                    base
-                }
-            })
-            .text_size(px(12.5))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(fg)
-            .tabular_nums()
-            .truncate()
-            .into_element()
-        } else {
-            text(st.label)
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(fg)
-                .tabular_nums()
-                .truncate()
-                .into_element()
-        };
+    press_target()
+        .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+        .w(px(44.))
+        .h(px(44.))
+        .min_w(px(44.))
+        .min_h(px(44.))
+        .flex_shrink_0()
+        .relative()
+        .rounded_full()
+        .bg(CLEAR)
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .active(|s| s.opacity(0.65).scale(0.94))
+        .accessibility_label(Some(SharedString::from(MOBILE_HEADER_RECONNECT_A11Y_LABEL)))
+        .child(dynamic(move || {
+            let st = status_memo.get();
+            let center_mark: AnyElement = match st.kind {
+                MobileAmbientKind::Conflict => view()
+                    .w(px(9.))
+                    .h(px(9.))
+                    .rounded_full()
+                    .bg(DANGER)
+                    .pointer_events(PointerEvents::None)
+                    .into_element(),
+                MobileAmbientKind::Offline | MobileAmbientKind::Degraded => view()
+                    .w(px(8.))
+                    .h(px(8.))
+                    .rounded_full()
+                    .bg(ATTENTION)
+                    .pointer_events(PointerEvents::None)
+                    .into_element(),
+                MobileAmbientKind::Reconnecting => mobile_live_dot(ATTENTION).into_element(),
+                MobileAmbientKind::Syncing => mobile_live_dot(ACCENT).into_element(),
+                MobileAmbientKind::Connected => view()
+                    .w(px(7.))
+                    .h(px(7.))
+                    .rounded_full()
+                    .bg(SUCCESS)
+                    .opacity(0.8)
+                    .pointer_events(PointerEvents::None)
+                    .into_element(),
+            };
+            let badge_bg = match st.kind {
+                MobileAmbientKind::Conflict => DANGER,
+                MobileAmbientKind::Offline
+                | MobileAmbientKind::Reconnecting
+                | MobileAmbientKind::Degraded => ATTENTION,
+                MobileAmbientKind::Syncing | MobileAmbientKind::Connected => ACCENT,
+            };
+            let badge_el = (st.badge_count > 0).then(|| {
+                view()
+                    .absolute()
+                    .top(px(5.))
+                    .right(px(3.))
+                    .min_w(px(16.))
+                    .h(px(16.))
+                    .px_1()
+                    .rounded_full()
+                    .bg(badge_bg)
+                    .items_center()
+                    .justify_center()
+                    .pointer_events(PointerEvents::None)
+                    .child(
+                        text(format_ambient_badge(st.badge_count))
+                            .text_size(px(10.))
+                            .line_height(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ON_ACCENT)
+                            .tabular_nums(),
+                    )
+            });
 
-        view().flex_shrink_0().child(
-            press_target()
-                .min_h(px(44.))
-                .px_2p5()
-                .rounded_full()
-                .bg(CLEAR)
-                .flex_row()
+            view()
+                .w(px(44.))
+                .h(px(44.))
+                .relative()
                 .items_center()
-                .gap_1p5()
-                .cursor_pointer()
-                .active(|s| s.opacity(0.65))
-                .accessibility_label(Some(SharedString::from(MOBILE_HEADER_RECONNECT_A11Y_LABEL)))
-                .child(
-                    view()
-                        .w(px(6.))
-                        .h(px(6.))
-                        .rounded_full()
-                        .bg(dot_color)
-                        .flex_shrink_0(),
-                )
-                .child(label_el)
-                .on_press(move |_: &()| {
-                    trigger_mobile_reconnect_action(ui, state, &action);
-                }),
-        )
-    })
+                .justify_center()
+                .pointer_events(PointerEvents::None)
+                .child(center_mark)
+                .children(badge_el)
+        }))
+        .on_press(move |_: &()| {
+            trigger_haptic(Haptic::Selection);
+            state.open_sheet(MobileSheet::NetworkSync);
+        })
 }
 
 /// Platform-adaptive 3-tab bottom bar:
@@ -1387,44 +1728,106 @@ pub(crate) fn mobile_sheet(
         );
     }
 
-    let ty = animated_value(0.0_f32);
-    let ty_end = ty;
-    let on_pan_dismiss = on_close.clone();
-    let drag_activation = PanActivation::default()
-        .active_offset_y(px(8.0))
-        .fail_offset_x(px(16.0))
-        .direction(PanDirection::Down);
-    let drag_header = view()
-        .w_full()
-        .flex_col()
-        .flex_shrink_0()
-        .app_class("canban-mobile-sheet-header")
-        .label("Mobile sheet header")
-        .pan_activation(drag_activation)
-        .pan_values(None, Some(&ty))
-        .on_pan_end(move |e: &PanEvent| {
-            let dy = e.translation.y.0;
-            let vy = e.velocity_y;
-            if !e.cancelled && (dy >= 72.0 || (dy >= 28.0 && vy >= 320.0)) {
-                trigger_haptic(Haptic::Selection);
-                on_pan_dismiss();
-            } else {
-                let _ = ty_end.spring(0.0, Spring::default());
-            }
-        })
-        .child(
-            view().w_full().py_2().items_center().flex_shrink_0().child(
-                view()
-                    .w(px(36.))
-                    .h(px(5.))
-                    .rounded_full()
-                    .bg(MUTED)
-                    .opacity(0.45),
-            ),
-        )
-        .child(header_bar);
+    let grabber_bar = view().w_full().py_2().items_center().flex_shrink_0().child(
+        view()
+            .w(px(36.))
+            .h(px(5.))
+            .rounded_full()
+            .bg(MUTED)
+            .opacity(0.45),
+    );
 
     let on_backdrop = on_close.clone();
+    let sheet_card = if cfg!(target_arch = "wasm32") {
+        // On Mobile Web (`wasm32`), `nsh.js::bindModalSwipeDismiss` is the single owner
+        // of modal swipe-down dismissal; do not attach a competing Rust pan gesture here.
+        let header_wrap = view()
+            .w_full()
+            .flex_col()
+            .flex_shrink_0()
+            .app_class("canban-mobile-sheet-header")
+            .label("Mobile sheet header")
+            .child(grabber_bar)
+            .child(header_bar);
+        view()
+            .w_full()
+            .flex_col()
+            .app_class("canban-mobile-sheet")
+            .label("Mobile sheet")
+            .h(Percentage(if medium_default { 0.62 } else { 0.88 }))
+            .max_h(Percentage(0.92))
+            .min_h(px(0.))
+            .flex_shrink(1.)
+            .rounded_t(px(18.))
+            .border_t_1()
+            .border_color(BORDER)
+            .bg(SURFACE)
+            .overflow_hidden()
+            .on_press(|_: &PressEvent| {})
+            .child(header_wrap)
+            .child(
+                view()
+                    .w_full()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .bg(BACKGROUND)
+                    .child(body_scroll),
+            )
+    } else {
+        let ty = animated_value(0.0_f32);
+        let ty_end = ty;
+        let on_pan_dismiss = on_close.clone();
+        let drag_activation = PanActivation::default()
+            .active_offset_y(px(8.0))
+            .fail_offset_x(px(16.0))
+            .direction(PanDirection::Down);
+        let drag_header = view()
+            .w_full()
+            .flex_col()
+            .flex_shrink_0()
+            .app_class("canban-mobile-sheet-header")
+            .label("Mobile sheet header")
+            .pan_activation(drag_activation)
+            .pan_values(None, Some(&ty))
+            .on_pan_end(move |e: &PanEvent| {
+                let dy = e.translation.y.0;
+                let vy = e.velocity_y;
+                if !e.cancelled && (dy >= 72.0 || (dy >= 28.0 && vy >= 320.0)) {
+                    trigger_haptic(Haptic::Selection);
+                    on_pan_dismiss();
+                } else {
+                    let _ = ty_end.spring(0.0, Spring::default());
+                }
+            })
+            .child(grabber_bar)
+            .child(header_bar);
+        view()
+            .w_full()
+            .flex_col()
+            .app_class("canban-mobile-sheet")
+            .label("Mobile sheet")
+            .h(Percentage(if medium_default { 0.62 } else { 0.88 }))
+            .max_h(Percentage(0.92))
+            .min_h(px(0.))
+            .flex_shrink(1.)
+            .rounded_t(px(18.))
+            .border_t_1()
+            .border_color(BORDER)
+            .bg(SURFACE)
+            .overflow_hidden()
+            .bind_translate_y(&ty)
+            .on_press(|_: &PressEvent| {})
+            .child(drag_header)
+            .child(
+                view()
+                    .w_full()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .bg(BACKGROUND)
+                    .child(body_scroll),
+            )
+    };
+
     let sheet_overlay = view()
         .size_full()
         .flex_col()
@@ -1433,33 +1836,7 @@ pub(crate) fn mobile_sheet(
         .label("Mobile sheet backdrop")
         .bg(modal_scrim())
         .on_press(move |_: &PressEvent| on_backdrop())
-        .child(
-            view()
-                .w_full()
-                .flex_col()
-                .app_class("canban-mobile-sheet")
-                .label("Mobile sheet")
-                .h(Percentage(if medium_default { 0.62 } else { 0.88 }))
-                .max_h(Percentage(0.92))
-                .min_h(px(0.))
-                .flex_shrink(1.)
-                .rounded_t(px(18.))
-                .border_t_1()
-                .border_color(BORDER)
-                .bg(SURFACE)
-                .overflow_hidden()
-                .bind_translate_y(&ty)
-                .on_press(|_: &PressEvent| {})
-                .child(drag_header)
-                .child(
-                    view()
-                        .w_full()
-                        .flex_1()
-                        .min_h(px(0.))
-                        .bg(BACKGROUND)
-                        .child(body_scroll),
-                ),
-        );
+        .child(sheet_card);
 
     if cfg!(target_arch = "wasm32") {
         let on_cancel_cb = on_close.clone();

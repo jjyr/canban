@@ -652,7 +652,7 @@ impl Ui {
             return false;
         };
         let next = self.commit_base_and_overlay(next_base);
-        let summaries = snapshot_summaries(&next);
+        let summaries = self.resolved_host_summaries(&next);
         let different = self.snapshot.with_untracked(|old| old != &next);
         let hosts_changed =
             !summaries.is_empty() && self.hosts.with_untracked(|old| *old != summaries);
@@ -1992,10 +1992,62 @@ impl Ui {
             .index
             .with_untracked(|idx| idx.cards.get(&card_id).map(|c| c.project_id.clone()));
         if !existing.initialized {
-            self.card_timelines.update(|m| {
-                m.entry(card_id.clone()).or_default().loading = true;
-                self.touch_and_evict_card_timelines(m, &card_id);
-            });
+            let raw_params = json!({"card_id": card_id, "tail": true, "limit": 200});
+            let projected_params = crate::with_ui_projection("timeline.list", raw_params.clone());
+            let cached_val = self
+                .cached_read("timeline.list", &projected_params)
+                .or_else(|| self.cached_read("timeline.list", &raw_params));
+            let hydrated_from_cache = if let Some(val) = cached_val {
+                let parsed = parse_timeline_page(&val);
+                self.committed_writes.with(|writes| {
+                    self.card_timelines.update(|m| {
+                        let state = m.entry(card_id.clone()).or_default();
+                        apply_tail_page(
+                            state,
+                            parsed.events,
+                            parsed.highwater,
+                            parsed.has_more_before,
+                            parsed.oldest_sequence,
+                            writes,
+                            &card_id,
+                        );
+                        self.touch_and_evict_card_timelines(m, &card_id);
+                    });
+                });
+                if let Some(target_seq) = self.card_event.get_untracked() {
+                    let needs_around = self.card_timelines.with_untracked(|m| {
+                        m.get(&card_id).is_some_and(|st| {
+                            st.oldest_seq.is_some_and(|oldest| target_seq < oldest)
+                                && !st.loading_older
+                        })
+                    });
+                    if needs_around {
+                        self.load_card_timeline_around(card_id.clone(), target_seq);
+                    }
+                }
+                true
+            } else {
+                false
+            };
+
+            if hydrated_from_cache {
+                let host_offline = self
+                    .snapshot
+                    .with_untracked(|s| s.is_host_offline(s.card_host(&card_id)));
+                #[cfg(target_arch = "wasm32")]
+                let is_online = crate::backend_web::is_online() && !host_offline;
+                #[cfg(not(target_arch = "wasm32"))]
+                let is_online = !host_offline;
+                if !is_online {
+                    return;
+                }
+            } else {
+                self.card_timelines.update(|m| {
+                    m.entry(card_id.clone()).or_default().loading = true;
+                    self.touch_and_evict_card_timelines(m, &card_id);
+                });
+            }
+
             let cid = card_id.clone();
             self.spawn(async move {
                 let cid_call = cid.clone();
@@ -2479,7 +2531,7 @@ pub fn refresh(ui: Ui) {
             let Some(snapshot) = ui.fetch_merged_snapshot_if_changed().await? else {
                 return Ok::<_, anyhow::Error>(None);
             };
-            let summaries = snapshot_summaries(&snapshot);
+            let summaries = ui.resolved_host_summaries(&snapshot);
             let saved_project = if restore_project && ui.is_backend_connected() {
                 ui.call_local_async("utilities.state", json!({}))
                     .await
@@ -2683,6 +2735,24 @@ pub fn refresh_runtime(ui: Ui) {
     });
 }
 
+/// Returns `true` when an RPC receipt represents a true offline-queued mutation rather than an
+/// online optimistic-first (`optimistic_online: true`) enqueue that is flushing immediately.
+pub fn is_true_offline_queued(val: &Value) -> bool {
+    val.get("offline_queued").and_then(Value::as_bool) == Some(true)
+        && val.get("optimistic_online").and_then(Value::as_bool) != Some(true)
+}
+
+impl Ui {
+    fn resolved_host_summaries(self, snapshot: &Snapshot) -> Vec<HostSummary> {
+        let live = self.host_summaries();
+        if !live.is_empty() {
+            live
+        } else {
+            snapshot_summaries(snapshot)
+        }
+    }
+}
+
 fn snapshot_summaries(snapshot: &Snapshot) -> Vec<HostSummary> {
     let mut summaries: Vec<_> = snapshot.host_summaries.values().cloned().collect();
     summaries.sort_by_key(|s| !s.is_local);
@@ -2828,8 +2898,16 @@ fn dispatch_complete_inner(
                 let value = ui
                     .call_routed_async(method, params, Some(active_project.as_str()))
                     .await?;
+                let optimistic_online = value["optimistic_online"] == true;
                 let (refreshed, refresh_failed, refresh_transient) = if skip_snapshot {
                     (None, false, false)
+                } else if optimistic_online {
+                    #[cfg(target_arch = "wasm32")]
+                    let projected = crate::backend_web::projected_snapshot()
+                        .map(|snapshot| (snapshot, ui.config_for_host(&cfg_host)));
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let projected = None;
+                    (projected, false, false)
                 } else {
                     match ui.fetch_merged_snapshot_if_changed().await {
                         Ok(Some(snapshot)) => (
@@ -2927,13 +3005,13 @@ fn dispatch_complete_inner(
                         ui.committed_writes
                             .with(|writes| writes.reconcile(&mut snapshot));
                         let snapshot = ui.commit_base_and_overlay(snapshot);
-                        let summaries = snapshot_summaries(&snapshot);
+                        let summaries = ui.resolved_host_summaries(&snapshot);
                         if !summaries.is_empty() {
                             ui.apply_hosts(summaries);
                         }
                         ui.apply_config(&config);
                         ui.snapshot.set(snapshot);
-                    } else if immediate || refresh_failed {
+                    } else if immediate || refresh_failed || value["optimistic_online"] == true {
                         let has_base = ui
                             .base_snapshot
                             .try_with(|b| b.is_some())
@@ -2978,7 +3056,7 @@ fn dispatch_complete_inner(
                     let msg = format_incomplete_outcome(method, &value);
                     ui.status.set(msg.clone());
                     ui.set_operation_error(msg);
-                } else if value["offline_queued"] == true {
+                } else if is_true_offline_queued(&value) {
                     let host_name = crate::hosts::host_name(ui, &target_host);
                     ui.notify(format!("Saved offline · will sync when {host_name} reconnects"));
                 } else {

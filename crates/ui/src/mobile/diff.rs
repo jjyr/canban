@@ -174,12 +174,25 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
             loaded_data.set(Some(ui.review_state.compare_data.get()));
             return;
         }
-        if !has_workspace || offline {
+        if !has_workspace {
+            return;
+        }
+        let mut hydrated_from_cache = false;
+        if let Some(cached) = ui.cached_read("git.compare", &params) {
+            loaded_data.set(Some(cached));
+            error.set(String::new());
+            loading.set(false);
+            hydrated_from_cache = true;
+        }
+        if offline {
+            loading.set(false);
             return;
         }
         let ticket = fetch_epoch.get().wrapping_add(1);
         fetch_epoch.replace(ticket);
-        loading.set(true);
+        if !hydrated_from_cache {
+            loading.set(true);
+        }
         error.set(String::new());
         ui.spawn(async move {
             let res = crate::review::cached_read(ui, "git.compare", params, pid).await;
@@ -511,10 +524,9 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                                         .child(view().flex_shrink_0().child(badge(file.status))),
                                 );
                                 if hunks.is_empty() {
-                                    diff_card =
-                                        diff_card.child(view().p_4().child(mobile_subhead(
-                                            "Binary or summary-only diff (no patch lines).",
-                                        )));
+                                    diff_card = diff_card.child(
+                                        view().p_4().child(mobile_subhead("No patch lines")),
+                                    );
                                 } else {
                                     let mut hunks_col = if wrap {
                                         view().w_full()

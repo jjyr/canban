@@ -56,6 +56,53 @@ pub fn CanbanWeb() -> impl IntoElement {
         }
     });
 
+    let hydrate_cached_snapshot = move |snapshot: canban_types::Snapshot| {
+        let saved_project = ui
+            .utility
+            .with_untracked(|u| u["preferences"]["last_project"].as_str().map(str::to_owned));
+        let summaries = ui.host_summaries();
+        batch(move || {
+            if ui.project.get_untracked().is_empty()
+                && let Some(id) = crate::projects::selection::restore(
+                    &snapshot.projects,
+                    saved_project.as_deref(),
+                )
+            {
+                ui.project.set(id);
+            }
+            if !summaries.is_empty() {
+                ui.apply_hosts(summaries);
+            }
+            ui.accept_snapshot(snapshot);
+            ui.runtime_clock.set(ui.now_ms());
+            ui.snapshot_ready.set(true);
+        });
+    };
+
+    // Hydrate already-mounted Chat/Card/Diff views immediately when async IndexedDB / storage
+    // finishes loading `read_cache` or `last_server_snapshot`.
+    let last_cache_hydrated_epoch = stored(untracked(backend_web::cache_hydrated_epoch));
+    effect(move || {
+        let cur = backend_web::cache_hydrated_epoch();
+        if cur == last_cache_hydrated_epoch.replace(cur) || cur == 0 {
+            return;
+        }
+        if phase.get_untracked() != AuthPhase::Authenticated {
+            return;
+        }
+        if !ui.snapshot_ready.get_untracked()
+            && let Some(snap) = backend_web::projected_snapshot()
+        {
+            hydrate_cached_snapshot(snap);
+        }
+        ui.chats.epoch.update(|v| *v = v.wrapping_add(1));
+        ui.review_request.update(|v| *v = v.wrapping_add(1));
+        let open_card = ui.card.get_untracked();
+        if !open_card.is_empty() {
+            ui.ensure_card_timeline(open_card);
+        }
+    });
+
     // Pre-load device-local web preferences immediately on mount so even the Pairing
     // screen renders with the user's saved theme.
     ui.spawn(async move {
@@ -120,16 +167,15 @@ pub fn CanbanWeb() -> impl IntoElement {
         if phase.try_get() != Some(AuthPhase::Authenticated) {
             return;
         }
-        let Some(snap) = ui.snapshot.try_get() else {
-            return;
-        };
-        let has_active_runtime = snap.workflow_runs.iter().any(|r| {
-            r.active()
-                && matches!(
-                    r.state.as_str(),
-                    "waiting_agent" | "running" | "waiting_script"
-                )
-        }) || snap.acp_sessions.iter().any(|a| a.state.is_active());
+        let has_active_runtime = ui.snapshot.with_untracked(|snap| {
+            snap.workflow_runs.iter().any(|r| {
+                r.active()
+                    && matches!(
+                        r.state.as_str(),
+                        "waiting_agent" | "running" | "waiting_script"
+                    )
+            }) || snap.acp_sessions.iter().any(|a| a.state.is_active())
+        });
         if has_active_runtime {
             let _ = ui.runtime_clock.try_set(ui.now_ms());
         }
@@ -193,55 +239,112 @@ pub fn CanbanWeb() -> impl IntoElement {
             }
         }
 
-        let mut machine = StartupAuthMachine::new(backend_web::now_ms());
-        let hint_timer = CancelTimerOnDrop(Some(set_timeout(
-            Duration::from_millis(STARTUP_AUTH_RECONNECT_HINT_MS),
-            move || {
-                if phase.try_get() == Some(AuthPhase::Checking) {
-                    let _ = startup_reconnecting.try_set(true);
-                }
-            },
-        )));
+        // Instant cache-first offline cold boot: if a cached session exists locally, immediately
+        // enter `AuthPhase::Authenticated` and hydrate `ui.snapshot` from persisted IDB snapshot
+        // at t=0ms, then verify `/api/auth/session` (using prefetched auth) asynchronously in the
+        // background without blocking the user on a full-screen "Connecting…" trap.
+        if let Some((_cached_session, cached_snapshot)) =
+            backend_web::bootstrap_cached_session().await
+        {
+            if let Some(snap) = cached_snapshot {
+                hydrate_cached_snapshot(snap);
+            }
+            enter_authenticated();
 
-        loop {
-            let res = backend_web::auth_session_typed().await;
-            match machine.on_result(&res, backend_web::now_ms()) {
-                StartupAuthDecision::Authenticated(_) => {
-                    drop(hint_timer);
-                    if pair_code.is_some() {
-                        backend_web::clear_pair_query_param();
-                    }
-                    enter_authenticated();
+            let mut machine = StartupAuthMachine::new(backend_web::now_ms());
+            loop {
+                if phase.try_get() != Some(AuthPhase::Authenticated) {
                     return;
                 }
-                StartupAuthDecision::Unauthenticated => {
-                    drop(hint_timer);
-                    break;
+                let res = backend_web::verify_auth_session_background_typed().await;
+                if phase.try_get() != Some(AuthPhase::Authenticated) {
+                    return;
                 }
-                StartupAuthDecision::UnauthenticatedWithError(msg) => {
-                    drop(hint_timer);
-                    let _ = error.try_set(msg);
-                    break;
+                match machine.on_result(&res, backend_web::now_ms()) {
+                    StartupAuthDecision::Authenticated(_) => {
+                        if pair_code.is_some() {
+                            backend_web::clear_pair_query_param();
+                        }
+                        backend_web::flush_outbox();
+                        crate::presenter::refresh(ui);
+                        return;
+                    }
+                    StartupAuthDecision::Unauthenticated => {
+                        backend_web::revoke_local_session();
+                        break;
+                    }
+                    StartupAuthDecision::UnauthenticatedWithError(msg) => {
+                        let _ = error.try_set(msg);
+                        backend_web::revoke_local_session();
+                        break;
+                    }
+                    StartupAuthDecision::RetryAfter { delay_ms, .. } => {
+                        // Stay in `AuthPhase::Authenticated` working offline on cached data
+                        // while retrying session verification silently in the background.
+                        let tx_wake = retry_tx_hint.clone();
+                        let wait_timer = CancelTimerOnDrop(Some(set_timeout(
+                            Duration::from_millis(delay_ms),
+                            move || {
+                                let _ = tx_wake.send(());
+                            },
+                        )));
+                        let _ = retry_rx.recv().await;
+                        while retry_rx.try_recv().is_ok() {}
+                        drop(wait_timer);
+                    }
                 }
-                StartupAuthDecision::RetryAfter {
-                    delay_ms,
-                    show_hint,
-                } => {
-                    if show_hint {
+            }
+        } else {
+            let mut machine = StartupAuthMachine::new(backend_web::now_ms());
+            let hint_timer = CancelTimerOnDrop(Some(set_timeout(
+                Duration::from_millis(STARTUP_AUTH_RECONNECT_HINT_MS),
+                move || {
+                    if phase.try_get() == Some(AuthPhase::Checking) {
                         let _ = startup_reconnecting.try_set(true);
                     }
-                    let tx_wake = retry_tx_hint.clone();
-                    let wait_timer = CancelTimerOnDrop(Some(set_timeout(
-                        Duration::from_millis(delay_ms),
-                        move || {
-                            let _ = tx_wake.send(());
-                        },
-                    )));
-                    // Wait for either backoff timer or manual "Retry" button press; dropping
-                    // `wait_timer` cancels the underlying `Spawned` task via `.cancel()`.
-                    let _ = retry_rx.recv().await;
-                    while retry_rx.try_recv().is_ok() {}
-                    drop(wait_timer);
+                },
+            )));
+
+            loop {
+                let res = backend_web::auth_session_typed().await;
+                match machine.on_result(&res, backend_web::now_ms()) {
+                    StartupAuthDecision::Authenticated(_) => {
+                        drop(hint_timer);
+                        if pair_code.is_some() {
+                            backend_web::clear_pair_query_param();
+                        }
+                        enter_authenticated();
+                        return;
+                    }
+                    StartupAuthDecision::Unauthenticated => {
+                        drop(hint_timer);
+                        break;
+                    }
+                    StartupAuthDecision::UnauthenticatedWithError(msg) => {
+                        drop(hint_timer);
+                        let _ = error.try_set(msg);
+                        break;
+                    }
+                    StartupAuthDecision::RetryAfter {
+                        delay_ms,
+                        show_hint,
+                    } => {
+                        if show_hint {
+                            let _ = startup_reconnecting.try_set(true);
+                        }
+                        let tx_wake = retry_tx_hint.clone();
+                        let wait_timer = CancelTimerOnDrop(Some(set_timeout(
+                            Duration::from_millis(delay_ms),
+                            move || {
+                                let _ = tx_wake.send(());
+                            },
+                        )));
+                        // Wait for either backoff timer or manual "Retry" button press; dropping
+                        // `wait_timer` cancels the underlying `Spawned` task via `.cancel()`.
+                        let _ = retry_rx.recv().await;
+                        while retry_rx.try_recv().is_ok() {}
+                        drop(wait_timer);
+                    }
                 }
             }
         }

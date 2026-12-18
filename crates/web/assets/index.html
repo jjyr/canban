@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#101318">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -13,6 +13,8 @@
 <link rel="apple-touch-icon" sizes="180x180" href="{{ASSET_BASE}}/apple-touch-icon.png">
 <link rel="apple-touch-icon" href="{{ASSET_BASE}}/apple-touch-icon.png">
 <link rel="manifest" href="/manifest.webmanifest">
+<link rel="modulepreload" href="{{ASSET_BASE}}/nsh.js">
+<link rel="preload" href="{{ASSET_BASE}}/canban_web.wasm" as="fetch" crossorigin>
 <title>Canban</title>
 <style>
   :root {
@@ -42,9 +44,6 @@
     left: var(--sal);
     overflow: hidden;
   }
-  #app.kb-transition {
-    transition: bottom 180ms cubic-bezier(.2, .8, .2, 1);
-  }
   #app .nsh-scroll {
     contain: layout style;
   }
@@ -68,15 +67,10 @@
     overflow-wrap: anywhere;
     word-break: break-word;
   }
-  @media (prefers-reduced-motion: reduce) {
-    #app.kb-transition {
-      transition: none;
-    }
-  }
   #status {
     position: fixed;
     inset: 0;
-    display: flex;
+    display: none;
     flex-direction: column;
     align-items: center;
     justify-content: center;
@@ -86,6 +80,9 @@
     font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     color: #9ba1a6;
     text-align: center;
+  }
+  #status.visible {
+    display: flex;
   }
   #status-stage { color: #e4e7ec; font-weight: 500; }
   #status-detail { font-size: 12px; color: #8a8a8e; font-variant-numeric: tabular-nums; }
@@ -164,14 +161,26 @@
   let wsHandshakeTimer = 0;
   let pendingNavigateUrl = null;
   const THEME_BG_CACHE_KEY = "canban_web_theme_bg_v1";
-  const WS_HANDSHAKE_TIMEOUT_MS = 10000;
+  const WEB_LOGGED_OUT_STORAGE_KEY = "canban_web_logged_out_v1";
+  const WS_HANDSHAKE_TIMEOUT_MS = 20000;
+  const AUTH_PREFETCH_TIMEOUT_MS = 10000;
   const BOOT_MAX_RETRIES = 4;
-  const BOOT_STALL_TIMEOUT_MS = 20000;
+  const BOOT_STALL_TIMEOUT_MS = 45000;
+  const STATUS_REVEAL_DELAY_MS = 150;
+  const FAST_WASM_HEADER_MS = 150;
   const STALE_HASH_RELOAD_KEY = "canban_stale_hash_reload";
   const ASSET_HASH = "{{ASSET_HASH}}";
+  const IDB_NAME = "canban_web_cache_v1";
+  const IDB_STORE = "kv";
+  const IDB_VERSION = 1;
+  const IDB_FALLBACK_PREFIX = "canban_idb_fb:";
   const bootStartMs = performance.now();
   const bootLogs = [];
   let currentStage = "init";
+  let bootFinished = false;
+  let statusRevealTimer = 0;
+  let swRegistered = false;
+  let prefetchedAuthPromise = null;
 
   const appEl = document.getElementById("app");
   const status = document.getElementById("status");
@@ -210,10 +219,35 @@
     }
   }
 
+  function scheduleStatusReveal() {
+    if (bootFinished || statusRevealTimer) return;
+    statusRevealTimer = setTimeout(() => {
+      statusRevealTimer = 0;
+      if (!bootFinished) {
+        status.classList.add("visible");
+      }
+    }, STATUS_REVEAL_DELAY_MS);
+  }
+
+  function hideStatusOverlay() {
+    bootFinished = true;
+    if (statusRevealTimer) {
+      clearTimeout(statusRevealTimer);
+      statusRevealTimer = 0;
+    }
+    status.classList.remove("visible");
+    status.style.display = "none";
+  }
+
   function showBootError(stage, err) {
     const msg = String(err?.message ?? err);
     logBoot(`ERROR (${stage}): ${msg}`);
+    if (statusRevealTimer) {
+      clearTimeout(statusRevealTimer);
+      statusRevealTimer = 0;
+    }
     status.style.display = "";
+    status.classList.add("visible");
     statusStage.textContent = `${stage} failed`;
     statusDetail.textContent = msg;
     statusBarWrap.style.display = "none";
@@ -234,15 +268,24 @@
     logBoot(`unhandledrejection: ${e.reason?.message ?? e.reason}`);
   });
 
-  if ("serviceWorker" in navigator) {
+  function registerServiceWorker() {
+    if (swRegistered || !("serviceWorker" in navigator)) return;
+    swRegistered = true;
     navigator.serviceWorker
       .register("/sw.js")
       .then(() => {
         if (activePlayer) queryPushStatus();
       })
       .catch((err) => {
+        swRegistered = false;
         logBoot(`sw register skipped: ${err?.message ?? err}`);
       });
+  }
+
+  if ("serviceWorker" in navigator) {
+    if (navigator.serviceWorker.controller) {
+      registerServiceWorker();
+    }
     navigator.serviceWorker.addEventListener("message", (event) => {
       const msg = event.data;
       if (msg && msg.type === "canban:navigate") {
@@ -258,7 +301,14 @@
 
   let lastKbOpen = false;
   let lastKbHeight = 0;
-  let kbTransitionTimer = 0;
+  let viewportBaselineHeight = window.innerHeight || 0;
+  let lastViewportOrientation = window.innerWidth > window.innerHeight ? "landscape" : "portrait";
+  function isEditableFocused() {
+    const el = document.activeElement;
+    if (!el) return false;
+    const tag = el.tagName;
+    return tag === "INPUT" || tag === "TEXTAREA" || Boolean(el.isContentEditable);
+  }
   function notifyKeyboardState(open, height) {
     if (activePlayer) {
       activePlayer.hostEvent("canban:viewport:keyboard", {
@@ -271,30 +321,37 @@
     const vv = window.visualViewport;
     if (!vv || !appEl) return;
     const notZoomed = vv.scale <= 1.01;
-    const kbHeight = Math.max(0, Math.round(window.innerHeight - (vv.offsetTop + vv.height)));
-    const kbOpen = kbHeight > 60 && notZoomed;
-    const effectiveKbHeight = kbOpen ? kbHeight : 0;
+    const orientation = window.innerWidth > window.innerHeight ? "landscape" : "portrait";
+    const visibleHeight = Math.round(vv.height);
+    if (orientation !== lastViewportOrientation) {
+      lastViewportOrientation = orientation;
+      viewportBaselineHeight = Math.max(window.innerHeight, visibleHeight);
+    } else if (notZoomed) {
+      viewportBaselineHeight = Math.max(viewportBaselineHeight, window.innerHeight, visibleHeight);
+    }
+    const vvDelta = Math.max(0, Math.round(window.innerHeight - (vv.offsetTop + vv.height)));
+    const layoutDelta = Math.max(0, Math.round(viewportBaselineHeight - (vv.offsetTop + vv.height)));
+    const vvKbOpen = vvDelta > 60 && notZoomed;
+    const layoutKbOpen = !vvKbOpen && notZoomed && layoutDelta > 150 && isEditableFocused();
+    const kbOpen = vvKbOpen || layoutKbOpen;
+    const effectiveKbHeight = vvKbOpen ? vvDelta : (layoutKbOpen ? layoutDelta : 0);
     if (kbOpen !== lastKbOpen) {
       lastKbOpen = kbOpen;
       document.body.classList.toggle("kb-open", kbOpen);
-      appEl.classList.add("kb-transition");
-      if (kbTransitionTimer) clearTimeout(kbTransitionTimer);
-      kbTransitionTimer = setTimeout(() => {
-        appEl.classList.remove("kb-transition");
-        kbTransitionTimer = 0;
-      }, 220);
     }
     if (effectiveKbHeight !== lastKbHeight) {
       lastKbHeight = effectiveKbHeight;
       notifyKeyboardState(kbOpen, effectiveKbHeight);
     }
+    const topOffset = notZoomed ? Math.max(0, Math.round(vv.offsetTop)) : 0;
+    const leftOffset = notZoomed ? Math.max(0, Math.round(vv.offsetLeft)) : 0;
     const rightOffset = notZoomed
       ? Math.max(0, Math.round(window.innerWidth - (vv.offsetLeft + vv.width)))
       : 0;
-    appEl.style.top = notZoomed && vv.offsetTop > 0 ? `${Math.round(vv.offsetTop)}px` : "var(--sat)";
-    appEl.style.bottom = kbOpen ? `${kbHeight}px` : "0px";
-    appEl.style.left = notZoomed && vv.offsetLeft > 0 ? `${Math.round(vv.offsetLeft)}px` : "var(--sal)";
-    appEl.style.right = rightOffset > 0 ? `${rightOffset}px` : "var(--sar)";
+    appEl.style.top = topOffset > 0 ? `max(var(--sat), ${topOffset}px)` : "var(--sat)";
+    appEl.style.bottom = vvKbOpen ? `${vvDelta}px` : "0px";
+    appEl.style.left = leftOffset > 0 ? `max(var(--sal), ${leftOffset}px)` : "var(--sal)";
+    appEl.style.right = rightOffset > 0 ? `max(var(--sar), ${rightOffset}px)` : "var(--sar)";
     if (window.scrollY !== 0 || window.scrollX !== 0) {
       window.scrollTo(0, 0);
     }
@@ -621,6 +678,251 @@
     }
   }
 
+  function isQuotaError(err) {
+    if (!err) return false;
+    const name = String(err.name || "");
+    const msg = String(err.message || "");
+    return (
+      name === "QuotaExceededError" ||
+      name === "NS_ERROR_DOM_QUOTA_REACHED" ||
+      err.code === 22 ||
+      err.code === 1014 ||
+      /quota/i.test(msg)
+    );
+  }
+
+  let idbPromise = null;
+  let idbUnavailable = false;
+
+  function openIdb() {
+    if (idbUnavailable || typeof indexedDB === "undefined" || !indexedDB) {
+      return Promise.resolve(null);
+    }
+    if (idbPromise) return idbPromise;
+    idbPromise = new Promise((resolve) => {
+      let settled = false;
+      const finish = (db, unavailable) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (!db) {
+          idbPromise = null;
+          if (unavailable) idbUnavailable = true;
+        }
+        resolve(db);
+      };
+      const timer = setTimeout(() => finish(null, true), 3000);
+      try {
+        const req = indexedDB.open(IDB_NAME, IDB_VERSION);
+        req.onupgradeneeded = () => {
+          try {
+            const db = req.result;
+            if (!db.objectStoreNames.contains(IDB_STORE)) {
+              db.createObjectStore(IDB_STORE);
+            }
+          } catch {}
+        };
+        req.onsuccess = () => {
+          const db = req.result;
+          db.onversionchange = () => {
+            try { db.close(); } catch {}
+            idbPromise = null;
+          };
+          db.onclose = () => {
+            idbPromise = null;
+          };
+          finish(db, false);
+        };
+        req.onerror = () => finish(null, true);
+        req.onblocked = () => finish(null, true);
+      } catch {
+        finish(null, true);
+      }
+    });
+    return idbPromise;
+  }
+
+  async function withIdb(run) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const db = await openIdb();
+      if (!db) return { fallback: true };
+      try {
+        return { fallback: false, result: await run(db) };
+      } catch (err) {
+        if (isQuotaError(err)) {
+          return {
+            fallback: false,
+            result: {
+              ok: false,
+              quota_exceeded: true,
+              error: String(err?.message ?? err?.name ?? "QuotaExceededError"),
+            },
+          };
+        }
+        idbPromise = null;
+        if (attempt === 1) {
+          return { fallback: true };
+        }
+      }
+    }
+    return { fallback: true };
+  }
+
+  async function idbGet(key) {
+    if (typeof key !== "string" || !key) return { ok: true, value: null };
+    const res = await withIdb(
+      (db) =>
+        new Promise((resolve, reject) => {
+          const tx = db.transaction(IDB_STORE, "readonly");
+          const req = tx.objectStore(IDB_STORE).get(key);
+          req.onsuccess = () => {
+            const v = req.result;
+            resolve({
+              ok: true,
+              value: v === undefined || v === null ? null : String(v),
+            });
+          };
+          req.onerror = () => reject(req.error || new Error("IndexedDB get failed"));
+          tx.onabort = () => reject(tx.error || new Error("IndexedDB get aborted"));
+        }),
+    );
+    if (!res.fallback) return res.result;
+    try {
+      return { ok: true, value: window.localStorage.getItem(IDB_FALLBACK_PREFIX + key) };
+    } catch {
+      return { ok: true, value: null };
+    }
+  }
+
+  async function idbSet(key, value) {
+    if (typeof key !== "string" || !key) {
+      return { ok: false, quota_exceeded: false, error: "missing key" };
+    }
+    if (value === null || value === undefined) {
+      return await idbRemove(key);
+    }
+    const strVal = String(value);
+    const res = await withIdb(
+      (db) =>
+        new Promise((resolve, reject) => {
+          const tx = db.transaction(IDB_STORE, "readwrite");
+          let reqErr = null;
+          const req = tx.objectStore(IDB_STORE).put(strVal, key);
+          req.onerror = () => {
+            reqErr = req.error;
+          };
+          tx.oncomplete = () => resolve({ ok: true });
+          tx.onerror = () => reject(tx.error || reqErr || new Error("IndexedDB set failed"));
+          tx.onabort = () => reject(tx.error || reqErr || new Error("IndexedDB set aborted"));
+        }),
+    );
+    if (!res.fallback) return res.result;
+    try {
+      window.localStorage.setItem(IDB_FALLBACK_PREFIX + key, strVal);
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        quota_exceeded: isQuotaError(err),
+        error: String(err?.message ?? err),
+      };
+    }
+  }
+
+  async function idbRemove(key) {
+    if (typeof key !== "string" || !key) return { ok: true };
+    try {
+      window.localStorage.removeItem(IDB_FALLBACK_PREFIX + key);
+    } catch {}
+    const res = await withIdb(
+      (db) =>
+        new Promise((resolve, reject) => {
+          const tx = db.transaction(IDB_STORE, "readwrite");
+          tx.objectStore(IDB_STORE).delete(key);
+          tx.oncomplete = () => resolve({ ok: true });
+          tx.onerror = () => reject(tx.error || new Error("IndexedDB remove failed"));
+          tx.onabort = () => reject(tx.error || new Error("IndexedDB remove aborted"));
+        }),
+    );
+    return !res.fallback ? res.result : { ok: true };
+  }
+
+  async function idbClear() {
+    try {
+      const toRemove = [];
+      for (let i = 0; i < window.localStorage.length; i++) {
+        const k = window.localStorage.key(i);
+        if (k && k.startsWith(IDB_FALLBACK_PREFIX)) toRemove.push(k);
+      }
+      for (const k of toRemove) {
+        window.localStorage.removeItem(k);
+      }
+    } catch {}
+    const res = await withIdb(
+      (db) =>
+        new Promise((resolve, reject) => {
+          const tx = db.transaction(IDB_STORE, "readwrite");
+          tx.objectStore(IDB_STORE).clear();
+          tx.oncomplete = () => resolve({ ok: true });
+          tx.onerror = () => reject(tx.error || new Error("IndexedDB clear failed"));
+          tx.onabort = () => reject(tx.error || new Error("IndexedDB clear aborted"));
+        }),
+    );
+    return !res.fallback ? res.result : { ok: true };
+  }
+
+  function startAuthPrefetch() {
+    if (prefetchedAuthPromise) return;
+    try {
+      if (window.localStorage.getItem(WEB_LOGGED_OUT_STORAGE_KEY)) return;
+    } catch {}
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      if (ctrl) ctrl.abort();
+    }, AUTH_PREFETCH_TIMEOUT_MS);
+    prefetchedAuthPromise = fetch("/api/auth/session", {
+      method: "GET",
+      credentials: "same-origin",
+      headers: { Accept: "application/json" },
+      signal: ctrl ? ctrl.signal : undefined,
+    })
+      .then(async (resp) => {
+        clearTimeout(timer);
+        try {
+          const body = await resp.json();
+          if (body && typeof body === "object") {
+            return { ok: true, status: resp.status, body };
+          }
+        } catch {}
+        if (resp.status < 200 || resp.status >= 300) {
+          return { ok: true, status: resp.status, body: {} };
+        }
+        return { ok: false, transport_error: "invalid auth session response" };
+      })
+      .catch((err) => {
+        clearTimeout(timer);
+        const msg = timedOut
+          ? `auth prefetch timed out after ${AUTH_PREFETCH_TIMEOUT_MS}ms`
+          : String(err?.message ?? err ?? "network error");
+        return { ok: false, transport_error: msg };
+      });
+  }
+
+  async function consumeAuthPrefetch() {
+    const pending = prefetchedAuthPromise;
+    if (!pending) return { ok: false, missing: true };
+    prefetchedAuthPromise = null;
+    try {
+      const res = await pending;
+      if (res && (res.ok || res.transport_error)) return res;
+      return { ok: false, transport_error: "auth prefetch failed" };
+    } catch (err) {
+      return { ok: false, transport_error: String(err?.message ?? err ?? "auth prefetch error") };
+    }
+  }
+
   function post(name, args) {
     if (name === "canban:ws:connect") {
       detachActiveSocket();
@@ -709,6 +1011,18 @@
       closeSocket();
       return { ok: true };
     }
+    if (name === "canban:auth:logout") {
+      try {
+        fetch("/api/auth/logout", {
+          method: "POST",
+          credentials: "same-origin",
+          keepalive: true,
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        }).catch(() => {});
+      } catch {}
+      return { ok: true };
+    }
     if (name === "canban:theme:sync") {
       if (args && typeof args.bg === "string") {
         applyThemeBg(args.bg, typeof args.dark === "boolean" ? args.dark : true);
@@ -733,6 +1047,17 @@
       unsubscribePush();
       return { ok: true };
     }
+    if (name === "canban:haptic") {
+      try {
+        const reduced =
+          typeof window.matchMedia === "function" &&
+          window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        if (!reduced && typeof navigator.vibrate === "function") {
+          navigator.vibrate(8);
+        }
+      } catch {}
+      return { ok: true };
+    }
     if (name === "canban:storage:get") {
       const key = args && typeof args.key === "string" ? args.key : "";
       if (!key) return { value: null };
@@ -753,23 +1078,43 @@
         }
         return { ok: true, quota_exceeded: false };
       } catch (err) {
-        const isQuota = Boolean(
-          err && (
-            err.name === "QuotaExceededError" ||
-            err.name === "NS_ERROR_DOM_QUOTA_REACHED" ||
-            err.code === 22 ||
-            err.code === 1014
-          )
-        );
-        return { ok: false, quota_exceeded: isQuota };
+        return { ok: false, quota_exceeded: isQuotaError(err) };
       }
+    }
+    if (name === "canban:idb:set") {
+      return idbSet(args && args.key, args && args.value);
+    }
+    if (name === "canban:idb:remove") {
+      return idbRemove(args && args.key);
+    }
+    if (name === "canban:idb:clear") {
+      return idbClear();
     }
     return null;
   }
 
+  function call(name, args) {
+    if (name === "canban:auth:prefetched") {
+      return consumeAuthPrefetch();
+    }
+    if (name === "canban:idb:get") {
+      return idbGet(args && args.key);
+    }
+    if (name === "canban:idb:set") {
+      return idbSet(args && args.key, args && args.value);
+    }
+    if (name === "canban:idb:remove") {
+      return idbRemove(args && args.key);
+    }
+    if (name === "canban:idb:clear") {
+      return idbClear();
+    }
+    return post(name, args);
+  }
+
   const options = {
     dialogs: "container",
-    host: { post, call: post },
+    host: { post, call },
   };
   try {
     const savedBg = window.localStorage.getItem(THEME_BG_CACHE_KEY);
@@ -812,12 +1157,12 @@
     setProgress("Downloading app…", "Connecting…", 5);
     const abortCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
     let stallTimer = 0;
-    const armStallTimer = () => {
+    const armStallTimer = (ms = BOOT_STALL_TIMEOUT_MS) => {
       if (stallTimer) clearTimeout(stallTimer);
       stallTimer = setTimeout(() => {
-        logBoot(`download stalled for ${BOOT_STALL_TIMEOUT_MS / 1000}s; aborting`);
+        logBoot(`download stalled for ${ms / 1000}s; aborting`);
         if (abortCtrl) abortCtrl.abort();
-      }, BOOT_STALL_TIMEOUT_MS);
+      }, ms);
     };
     const clearStallTimer = () => {
       if (stallTimer) {
@@ -833,11 +1178,13 @@
       clearStallTimer();
       throw err;
     }
+    const headerMs = performance.now() - t0;
     logBoot(
       `response ${resp.status} ${resp.headers.get("content-type") || ""} ` +
       `enc=${resp.headers.get("content-encoding") || "none"} ` +
       `len=${resp.headers.get("content-length") || "?"} ` +
-      `raw=${resp.headers.get("x-canban-raw-size") || "?"}`
+      `raw=${resp.headers.get("x-canban-raw-size") || "?"} ` +
+      `ttfb=${Math.round(headerMs)}ms`
     );
     if (!resp.ok) {
       clearStallTimer();
@@ -845,14 +1192,16 @@
       err.httpStatus = resp.status;
       throw err;
     }
+    // Preserve the untouched Response for fast/cached fetches so WebAssembly.compileStreaming
+    // hits the browser's zero-copy bytecode cache without a JS ReadableStream copy loop.
+    if (headerMs < FAST_WASM_HEADER_MS || !resp.body || typeof ReadableStream === "undefined") {
+      armStallTimer(BOOT_STALL_TIMEOUT_MS * 2);
+      setProgress("Compiling WebAssembly…", "", 90);
+      return { response: resp, cleanup: clearStallTimer };
+    }
     const rawTotal = Number(resp.headers.get("x-canban-raw-size") || 0);
     const wireTotal = Number(resp.headers.get("content-length") || 0);
     const total = rawTotal > 0 ? rawTotal : wireTotal;
-    if (!resp.body || typeof ReadableStream === "undefined") {
-      clearStallTimer();
-      setProgress("Compiling WebAssembly…", "", 90);
-      return resp;
-    }
     const reader = resp.body.getReader();
     let loaded = 0;
     let lastPaint = 0;
@@ -902,7 +1251,10 @@
     });
     const outHeaders = new Headers();
     outHeaders.set("Content-Type", resp.headers.get("Content-Type") || "application/wasm");
-    return new Response(stream, { status: resp.status, headers: outHeaders });
+    return {
+      response: new Response(stream, { status: resp.status, headers: outHeaders }),
+      cleanup: clearStallTimer,
+    };
   }
 
   async function importRuntimeWithRetry() {
@@ -924,13 +1276,27 @@
     }
   }
 
-  async function createPlayerWithRetry(createPlayer) {
+  async function createPlayerWithRetry(createPlayer, initialWasmPromise) {
     let delayMs = 500;
     for (let attempt = 0; attempt <= BOOT_MAX_RETRIES; attempt++) {
+      let wasmCleanup = null;
       try {
-        options.wasm = await fetchWasmWithProgress();
-        return await createPlayer(appEl, options);
+        let fetched;
+        if (attempt === 0 && initialWasmPromise) {
+          fetched = await initialWasmPromise;
+          if (fetched && fetched.__wasmError) {
+            throw fetched.__wasmError;
+          }
+        } else {
+          fetched = await fetchWasmWithProgress();
+        }
+        wasmCleanup = fetched.cleanup;
+        options.wasm = fetched.response;
+        const player = await createPlayer(appEl, options);
+        if (wasmCleanup) wasmCleanup();
+        return player;
       } catch (err) {
+        if (wasmCleanup) wasmCleanup();
         if (tryReloadOnStaleHash(err)) {
           await new Promise(() => {});
         }
@@ -945,16 +1311,29 @@
 
   async function boot() {
     logBoot(`boot ${location.origin}${location.pathname}`);
-    const { createPlayer } = await importRuntimeWithRetry();
+    scheduleStatusReveal();
+    startAuthPrefetch();
+    const runtimePromise = importRuntimeWithRetry();
+    const initialWasmPromise = fetchWasmWithProgress().catch((err) => ({ __wasmError: err }));
+    let createPlayer;
+    try {
+      ({ createPlayer } = await runtimePromise);
+    } catch (err) {
+      initialWasmPromise.then((res) => {
+        if (res && typeof res.cleanup === "function") res.cleanup();
+      });
+      throw err;
+    }
     logBoot("nsh.js loaded");
-    const player = await createPlayerWithRetry(createPlayer);
+    const player = await createPlayerWithRetry(createPlayer, initialWasmPromise);
     logBoot("wasm instantiated");
     try { window.sessionStorage.removeItem(STALE_HASH_RELOAD_KEY); } catch {}
     setProgress("Starting…", "", 100);
     activePlayer = player;
     window.player = player;
-    status.style.display = "none";
+    hideStatusOverlay();
     player.runRust();
+    registerServiceWorker();
     notifyKeyboardState(lastKbOpen, lastKbHeight);
     queryPushStatus();
     if (pendingNavigateUrl) {

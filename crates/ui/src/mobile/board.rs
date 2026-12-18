@@ -360,10 +360,55 @@ fn mobile_card_row(
             meta_left = meta_left.child(mobile_footnote(format!("+{}", tags.len() - 3)));
         }
 
-        if let Some(pr) = &pr_view
-            && let Some(pr_pill) = crate::components::pr_status::pill(ui, pr, true)
-        {
-            meta_left = meta_left.child(pr_pill);
+        if let Some(pr) = &pr_view {
+            if pr.show_pr_chip {
+                let pr_tone = if pr.merged {
+                    Tone::Highlight
+                } else {
+                    Tone::Neutral
+                };
+                let (bg, fg) = tone_colors(pr_tone);
+                meta_left = meta_left.child(
+                    view()
+                        .h(px(22.))
+                        .px_1p5()
+                        .rounded(px(5.))
+                        .bg(bg)
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .pointer_events(PointerEvents::None)
+                        .child(icon_tinted(Icon::GitHub, fg).w(px(12.)).h(px(12.)))
+                        .child(
+                            text(format!("PR #{}", pr.number))
+                                .text_size(px(MOBILE_CAPTION))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(fg)
+                                .tabular_nums(),
+                        ),
+                );
+            }
+            if let Some((ci_text, ci_tone, _, ci_icon)) = pr.ci_label(false) {
+                let (bg, fg) = tone_colors(ci_tone);
+                meta_left = meta_left.child(
+                    view()
+                        .h(px(22.))
+                        .px_1p5()
+                        .rounded(px(5.))
+                        .bg(bg)
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .pointer_events(PointerEvents::None)
+                        .children(ci_icon.map(|ic| icon_tinted(ic, fg).w(px(12.)).h(px(12.))))
+                        .child(
+                            text(ci_text)
+                                .text_size(px(MOBILE_CAPTION))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(fg),
+                        ),
+                );
+            }
         }
 
         if let Some(br) = branch {
@@ -822,15 +867,12 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     #[cfg(target_arch = "wasm32")]
                     let hydration_started = stored(false);
                     #[cfg(target_arch = "wasm32")]
-                    let restoring_scroll = stored(false);
-                    #[cfg(target_arch = "wasm32")]
                     stage_hooks.push((
                         stage_mounted,
                         scroll_ref,
                         saved_scroll_y,
                         visible_limit,
                         hydration_started,
-                        restoring_scroll,
                     ));
                     #[cfg(not(target_arch = "wasm32"))]
                     stage_hooks.push((stage_mounted, scroll_ref, saved_scroll_y));
@@ -876,10 +918,6 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         scroll()
                             .size_full()
                             .on_scroll(move |e: &ScrollEvent| {
-                                #[cfg(target_arch = "wasm32")]
-                                if restoring_scroll.get() && e.offset.y.0 <= 0.5 {
-                                    return;
-                                }
                                 if state.tab.get_untracked() == super::MobileTab::Board
                                     && state.stack.with_untracked(Vec::is_empty)
                                     && active_stage_idx.get_untracked() == stage_idx
@@ -958,23 +996,10 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             let last_visible_stage = stored(Option::<usize>::None);
             #[cfg(target_arch = "wasm32")]
             let hydration_timers = stored(Vec::new());
-            #[cfg(target_arch = "wasm32")]
-            let restore_timer = stored(None);
             effect(move || {
                 let visible = board_root_visible.get();
                 if !visible {
-                    let prev = last_visible_stage.replace(None);
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        restore_timer.replace(None);
-                        if let Some(prev_i) = prev
-                            && let Some(hook) = stage_hooks.get(prev_i)
-                        {
-                            hook.5.replace(false);
-                        }
-                    }
-                    #[cfg(not(target_arch = "wasm32"))]
-                    let _ = prev;
+                    last_visible_stage.replace(None);
                     return;
                 }
                 let cur_idx = active_stage_idx.get();
@@ -998,7 +1023,6 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         saved_scroll_y,
                         visible_limit,
                         hydration_started,
-                        restoring_scroll,
                     )) = stage_hooks.get(cur_idx)
                     {
                         let cur_stage_id =
@@ -1038,15 +1062,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         if prev_idx != Some(cur_idx) {
                             let y = saved_scroll_y.get();
                             if y > 0.5 {
-                                restoring_scroll.replace(true);
                                 scroll_ref.scroll_to(Point::new(px(0.), px(y)), false);
-                                restore_timer.replace(Some(set_timeout(
-                                    std::time::Duration::from_millis(16),
-                                    move || {
-                                        scroll_ref.scroll_to(Point::new(px(0.), px(y)), false);
-                                        restoring_scroll.replace(false);
-                                    },
-                                )));
                             }
                         }
                     }
@@ -1238,7 +1254,7 @@ fn archive_or_restore_card(ui: Ui, card: Card, archive: bool) {
     } else {
         "card.restore"
     };
-    if ui.is_entity_pending_untracked(&id) || ui.is_method_pending(method) {
+    if ui.is_entity_pending_untracked(&id) {
         return;
     }
     let kind = if archive {
@@ -1250,7 +1266,7 @@ fn archive_or_restore_card(ui: Ui, card: Card, archive: bool) {
     };
     let op_id = ui.begin_in_flight(id.clone(), kind);
     let verb = if archive { "archive" } else { "restore" };
-    dispatch_complete(
+    dispatch_complete_concurrent(
         ui,
         method,
         json!({ "card_id": id, "revision": card.revision }),
@@ -1659,7 +1675,6 @@ pub(crate) fn create_card_sheet_body(
     };
     let stage = signal(initial_stage);
     let assignee = signal(Option::<String>::None);
-    let busy = signal(false);
 
     view()
         .w_full()
@@ -1838,76 +1853,66 @@ pub(crate) fn create_card_sheet_body(
                 )
         }))
         .child(
-            mobile_button(
-                move || {
-                    if busy.get() {
-                        "Creating…"
-                    } else {
-                        "Create Card"
+            mobile_button("Create Card", Variant::Primary, move |_| {
+                let t = title.get_untracked().trim().to_owned();
+                if t.is_empty() {
+                    return;
+                }
+                let b = body.get_untracked();
+                let st = stage.get_untracked();
+                let next_stage = st.clone();
+                let asg = assignee.get_untracked();
+                let now_ms = ui.now_ms();
+                let temp_id = format!("optimistic-card-{}", canban_types::id());
+                let optimistic_card: Card = serde_json::from_value(json!({
+                    "id": temp_id,
+                    "project_id": project_id,
+                    "number": if ui.has_rpc_dispatcher() { 0 } else { 99 },
+                    "title": t,
+                    "body": b,
+                    "stage": st,
+                    "assignee": asg,
+                    "revision": 1,
+                    "created_at": now_ms,
+                }))
+                .unwrap();
+                ui.snapshot.update(|s| s.cards.push(optimistic_card));
+                batch(move || {
+                    state.board_stage.set(st.clone());
+                    state.recent_created_stage.set(Some(st.clone()));
+                    if matches!(
+                        state.sheet.get_untracked(),
+                        Some(MobileSheet::CreateCard(_))
+                    ) {
+                        state.close_sheet();
                     }
-                },
-                Variant::Primary,
-                move |_| {
-                    let t = title.get_untracked().trim().to_owned();
-                    if t.is_empty() || busy.get_untracked() {
-                        return;
-                    }
-                    let b = body.get_untracked();
-                    let st = stage.get_untracked();
-                    let asg = assignee.get_untracked();
-                    if !ui.has_rpc_dispatcher() {
-                        let new_id = format!("card-{}", canban_types::id());
-                        let new_card: Card = serde_json::from_value(json!({
-                            "id": new_id,
-                            "project_id": project_id,
-                            "number": 99,
-                            "title": t,
-                            "body": b,
-                            "stage": st,
-                            "assignee": asg,
-                            "revision": 1,
-                            "created_at": ui.now_ms(),
-                        }))
-                        .unwrap();
-                        ui.snapshot.update(|s| s.cards.push(new_card));
-                        state.board_stage.set(st.clone());
-                        state.recent_created_stage.set(Some(st));
-                        if matches!(
-                            state.sheet.get_untracked(),
-                            Some(MobileSheet::CreateCard(_))
-                        ) {
-                            state.close_sheet();
-                        }
-                        return;
-                    }
-                    busy.set(true);
-                    let pid = project_id.clone();
-                    let next_stage = st.clone();
-                    let mut params = json!({"project_id": pid, "title": t, "body": b, "stage": st});
-                    if let Some(a) = asg {
-                        params["assignee"] = json!(a);
-                    }
-                    dispatch_complete_concurrent(ui, "card.create", params, move |res| {
-                        let _ = busy.try_set(false);
-                        match res {
-                            Ok(_) => {
-                                let _ = state.board_stage.try_set(next_stage.clone());
-                                let _ = state.recent_created_stage.try_set(Some(next_stage));
-                                if matches!(
-                                    state.sheet.try_get().flatten(),
-                                    Some(MobileSheet::CreateCard(_))
-                                ) {
-                                    state.close_sheet();
-                                }
-                            }
-                            Err(err) => {
-                                ui.notify_error(format!("Failed to create Card: {err}"));
-                            }
+                });
+                if !ui.has_rpc_dispatcher() {
+                    return;
+                }
+                let pid = project_id.clone();
+                let mut params =
+                    json!({"project_id": pid, "title": t, "body": b, "stage": next_stage});
+                if let Some(a) = asg {
+                    params["assignee"] = json!(a);
+                }
+                let temp_id_cb = temp_id;
+                dispatch_complete_concurrent(ui, "card.create", params, move |res| {
+                    ui.snapshot.update(|s| {
+                        s.cards.retain(|c| c.id != temp_id_cb);
+                        if let Ok(val) = &res
+                            && let Ok(created) = serde_json::from_value::<Card>(val.clone())
+                            && !s.cards.iter().any(|c| c.id == created.id)
+                        {
+                            s.cards.push(created);
                         }
                     });
-                },
-            )
-            .disabled(move || busy.get() || title.get().trim().is_empty()),
+                    if let Err(err) = res {
+                        ui.notify_error(format!("Failed to create Card: {err}"));
+                    }
+                });
+            })
+            .disabled(move || title.get().trim().is_empty()),
         )
 }
 

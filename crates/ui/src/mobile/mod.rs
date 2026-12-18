@@ -7,7 +7,9 @@ pub(crate) mod channels;
 pub mod chats;
 pub mod chrome;
 pub use chrome::{
-    MOBILE_HEADER_RECONNECT_A11Y_LABEL, MobileHeaderReconnectStatus, MobileReconnectAction,
+    MOBILE_AMBIENT_DEGRADED_RTT_MS, MOBILE_HEADER_RECONNECT_A11Y_LABEL, MobileAmbientKind,
+    MobileAmbientStatus, MobileHeaderReconnectStatus, MobileReconnectAction,
+    compute_mobile_ambient_status, compute_mobile_ambient_status_for_target,
     compute_mobile_header_reconnect_status,
 };
 pub mod diff;
@@ -140,6 +142,7 @@ pub enum MobileSheet {
     EditCard(String),
     MoveCard(String),
     CreateTerminal,
+    NetworkSync,
     SyncConflicts,
     Diagnostics(String),
     ProjectPicker,
@@ -157,7 +160,10 @@ pub enum MobileSheet {
 
 impl MobileSheet {
     fn is_medium_default(&self) -> bool {
-        matches!(self, Self::ProjectPicker | Self::MoveCard(_))
+        matches!(
+            self,
+            Self::ProjectPicker | Self::MoveCard(_) | Self::NetworkSync
+        )
     }
 }
 
@@ -701,6 +707,10 @@ fn render_sheet_modal(ui: Ui, state: MobileState, active: MobileSheet) -> AnyEle
         ),
         #[cfg(target_arch = "wasm32")]
         MobileSheet::CreateTerminal => ("New Shell".into(), view().into_element()),
+        MobileSheet::NetworkSync => (
+            "Network & Sync".into(),
+            settings::network_sync_sheet_body(ui).into_element(),
+        ),
         MobileSheet::SyncConflicts => (
             "Offline Sync Queue".into(),
             settings::sync_conflicts_sheet_body(ui).into_element(),
@@ -883,6 +893,7 @@ fn gallery_root_header(
         .child(tab_action);
 
     view()
+        .relative()
         .w_full()
         .h(px(52.))
         .px_4()
@@ -895,6 +906,7 @@ fn gallery_root_header(
         .gap_3()
         .child(left)
         .child(right)
+        .child(chrome::mobile_header_progress_hairline(ui, None))
 }
 
 fn render_pushed_route(ui: Ui, state: MobileState, route: MobileRoute) -> AnyElement {
@@ -1070,7 +1082,10 @@ fn retained_web_tab_layer(ui: Ui, state: MobileState, tab: MobileTab) -> View {
         .bottom(move || px(chrome::web_tab_layer_bottom_inset()))
         .flex_col()
         .min_h(px(0.))
-        .style_when(move || state.tab.get() != tab, |s| s.hidden())
+        .style_when(
+            move || state.tab.get() != tab,
+            |s| s.invisible().pointer_events(PointerEvents::None),
+        )
         .child(when(
             move || mounted.get(),
             move || tab_root_content(ui, state, tab),

@@ -632,9 +632,7 @@ pub(super) fn verify_comment(
     let input = mounted
         .input_configs
         .iter()
-        .find_map(|(&id, cfg)| {
-            (cfg.placeholder == "Message #Task, #file, or /command…").then_some(id)
-        })
+        .find_map(|(&id, cfg)| (cfg.placeholder == "Message or /command…").then_some(id))
         .context("missing Card conversation composer input")?;
     if let Some(input_rect) = mounted.abs_rect(input) {
         ensure!(
@@ -1124,9 +1122,7 @@ fn verify_mobile_composer_queue_bar(now_ms: u64, base_snapshot: &Snapshot) -> Re
         let input_id = mounted
             .input_configs
             .iter()
-            .find_map(|(&id, cfg)| {
-                (cfg.placeholder == "Message #Task, #file, or /command…").then_some(id)
-            })
+            .find_map(|(&id, cfg)| (cfg.placeholder == "Message or /command…").then_some(id))
             .with_context(|| format!("[mobile width={viewport_w}] missing chat composer input"))?;
         mounted
             .input_values
@@ -1225,11 +1221,11 @@ fn verify_mobile_composer_queue_bar(now_ms: u64, base_snapshot: &Snapshot) -> Re
         let preview_rect = mounted
             .abs_rect(preview_id)
             .with_context(|| format!("[mobile width={viewport_w}] missing preview rect"))?;
-        let steer_rect = assert_mobile_btn(&mounted, "Steer now", 36.0)?;
+        let steer_rect = assert_mobile_btn(&mounted, "Steer now", 44.0)?;
         let remove_rect = assert_mobile_btn(
             &mounted,
             canban_ui::components::composer::REMOVE_QUEUE_A11Y,
-            36.0,
+            44.0,
         )?;
         assert_mobile_btn(
             &mounted,
@@ -3887,11 +3883,25 @@ fn verify_mobile_create_card_flow(now_ms: u64, base_snapshot: &Snapshot) -> Resu
     );
     mounted.pump(&mut core, &clock);
 
-    // 2. Submit -> dispatches `card.create` with `stage: "develop"`, button shows "Creating…".
+    // 2. Submit -> closes sheet immediately at t=0ms without blocking on "Creating…",
+    //    shows optimistic card immediately on Board, and dispatches `card.create` concurrently.
     press_text_ancestor(&mut core, &mut mounted, "Create Card")?;
     ensure!(
-        mounted.has_text("Creating…"),
-        "Create Card button must switch to 'Creating…' while RPC is in flight"
+        !mounted.has_text("Creating…"),
+        "Create Card must NOT block on 'Creating…'; sheet must close immediately with optimistic card"
+    );
+    let (_, sheet_t0, stack_t0, tab_t0, board_stage_t0, _, _, _) =
+        read_state(&mut core, &mut mounted)?;
+    ensure!(
+        sheet_t0.is_none()
+            && stack_t0.is_empty()
+            && tab_t0 == MobileTab::Board
+            && board_stage_t0 == "develop",
+        "CreateCard sheet must close immediately at t=0ms on Board: sheet={sheet_t0:?} stack={stack_t0:?} tab={tab_t0:?} stage={board_stage_t0:?}"
+    );
+    ensure!(
+        mounted.has_text("Ship Mobile Board Fix"),
+        "optimistic card 'Ship Mobile Board Fix' must be immediately visible on Board at t=0ms before RPC completes"
     );
     let create_req = {
         let mut q = driver.requests.lock().unwrap();
@@ -4155,18 +4165,28 @@ fn verify_mobile_web_layout_and_safe_areas(
     _base_card_id: &str,
     base_snapshot: &Snapshot,
 ) -> Result<()> {
-    use canban_types::WorkflowRun;
-    use canban_ui::mobile::{CardSegment, MobileSheet, chrome::web_tab_bar_height};
+    use canban_types::{SyncAction, SyncItemView, WorkflowRun};
+    use canban_ui::{
+        backend::{BackendEvent, UiBackend},
+        mobile::{
+            CardSegment, MOBILE_HEADER_RECONNECT_A11Y_LABEL, MobileAmbientKind, MobileSheet,
+            chrome::web_tab_bar_height, compute_mobile_ambient_status_for_target,
+        },
+        web_sync::WebSyncEngine,
+    };
     use nsh_core::{
         EdgeInsets,
         element::{JsHost, JsIn, JsOwned, JsValue, Local, PropError, TsTypes},
         platform::Idiom,
     };
+    use std::path::PathBuf;
+    use tokio::sync::mpsc;
 
     // 1. Pure tab bar height contract across Face ID iPhone, Android, and keyboard-open states.
+    //    Full bottom safe-area inset (34pt) must be preserved without 14px Home Indicator clip.
     ensure!(
-        (web_tab_bar_height(34.0, 0.0) - 71.0).abs() < 0.01,
-        "web_tab_bar_height(34., 0.) must be 71.0, got {}",
+        (web_tab_bar_height(34.0, 0.0) - 85.0).abs() < 0.01,
+        "web_tab_bar_height(34., 0.) must be 85.0 (51 + full 34 safe_bottom), got {}",
         web_tab_bar_height(34.0, 0.0)
     );
     ensure!(
@@ -4183,10 +4203,99 @@ fn verify_mobile_web_layout_and_safe_areas(
     type WebRpcReq = (&'static str, Value, String, oneshot::Sender<Result<Value>>);
     type WebAction = Box<dyn FnOnce(Ui, MobileState) + Send>;
 
+    struct MobileWebCacheBackend {
+        engine: Arc<Mutex<WebSyncEngine>>,
+        now_ms: u64,
+    }
+
+    impl UiBackend for MobileWebCacheBackend {
+        fn call_routed(&self, method: &str, params: Value, _proj: Option<&str>) -> Result<Value> {
+            self.engine
+                .lock()
+                .unwrap()
+                .cached_read(method, &params, self.now_ms)
+                .ok_or_else(|| anyhow::anyhow!("uncached {method}"))
+        }
+        fn call_local(&self, method: &str, params: Value) -> Result<Value> {
+            self.call_routed(method, params, None)
+        }
+        fn call_all_hosts(&self, _method: &str, _params: Value) -> Vec<(String, Result<Value>)> {
+            Vec::new()
+        }
+        fn merged_snapshot(&self) -> Result<Snapshot> {
+            Ok(Snapshot::default())
+        }
+        fn merged_runtime_state(&self) -> Result<Option<canban_types::RuntimeState>> {
+            Ok(None)
+        }
+        fn host_summaries(&self) -> Vec<HostSummary> {
+            Vec::new()
+        }
+        fn config_for_host(&self, _host_id: &str) -> canban_types::Config {
+            canban_types::Config::default()
+        }
+        fn resolve_target_host(
+            &self,
+            _method: &str,
+            _params: &Value,
+            _active_project_id: Option<&str>,
+        ) -> String {
+            "local".to_owned()
+        }
+        fn cached_read(
+            &self,
+            method: &str,
+            params: &Value,
+            _active_project_id: Option<&str>,
+        ) -> Option<Value> {
+            self.engine
+                .lock()
+                .unwrap()
+                .cached_read(method, params, self.now_ms)
+        }
+        fn server_notice(&self) -> Option<String> {
+            None
+        }
+        fn subscribe(&self) -> mpsc::UnboundedReceiver<BackendEvent> {
+            mpsc::unbounded_channel().1
+        }
+        fn home_for(&self, _host_id: &str) -> String {
+            String::new()
+        }
+        fn local_home(&self) -> Option<PathBuf> {
+            None
+        }
+        fn has_host_registry(&self) -> bool {
+            false
+        }
+        fn saved_hosts(&self) -> Vec<canban_types::SavedHost> {
+            Vec::new()
+        }
+        fn reconnect_host(&self, _host_id: Option<&str>) {}
+        fn poll_remotes_once(&self) {}
+        fn sync_items(&self) -> Vec<SyncItemView> {
+            self.engine.lock().unwrap().sync_items()
+        }
+        fn sync_action(&self, _host_id: &str, mutation_id: &str, action: SyncAction) -> Result<()> {
+            self.engine
+                .lock()
+                .unwrap()
+                .sync_action(mutation_id, action, self.now_ms)
+        }
+        fn capabilities(&self) -> canban_client::ClientCapabilities {
+            canban_client::ClientCapabilities::mobile()
+        }
+        fn on_foreground(&self) {}
+        fn remote_client(&self) -> Option<Arc<canban_client::RemoteClient>> {
+            None
+        }
+    }
+
     #[derive(Clone, Default)]
     struct MobileWebDriver {
         next: Arc<Mutex<Option<WebAction>>>,
         requests: Arc<Mutex<VecDeque<WebRpcReq>>>,
+        sync_engine: Arc<Mutex<WebSyncEngine>>,
     }
     impl PartialEq for MobileWebDriver {
         fn eq(&self, other: &Self) -> bool {
@@ -4226,6 +4335,10 @@ fn verify_mobile_web_layout_and_safe_areas(
         let ui = Ui::with_clock(move || now_ms);
         let state = MobileState::new();
         state.set_web_layout_preview(true);
+        ui.set_backend(Arc::new(MobileWebCacheBackend {
+            engine: driver.sync_engine.clone(),
+            now_ms,
+        }));
         let requests = driver.requests.clone();
         ui.set_rpc_dispatcher(
             canban_types::deterministic_id_gen(2026),
@@ -4470,13 +4583,26 @@ fn verify_mobile_web_layout_and_safe_areas(
 
     let drain_default_rpcs = |driver: &MobileWebDriver, diff_payload: &Value, msg: &ChatMessage| {
         let mut q = driver.requests.lock().unwrap();
-        while let Some((method, _, _, tx)) = q.pop_front() {
+        while let Some((method, params, _, tx)) = q.pop_front() {
             match method {
                 "git.compare" => {
+                    let _ = driver.sync_engine.lock().unwrap().record_online_read(
+                        "git.compare",
+                        &params,
+                        diff_payload,
+                        now_ms,
+                    );
                     let _ = tx.send(Ok(diff_payload.clone()));
                 }
                 "chat.messages.list" => {
-                    let _ = tx.send(Ok(json!({ "messages": [msg] })));
+                    let resp = json!({ "messages": [msg] });
+                    let _ = driver.sync_engine.lock().unwrap().record_online_read(
+                        "chat.messages.list",
+                        &params,
+                        &resp,
+                        now_ms,
+                    );
+                    let _ = tx.send(Ok(resp));
                 }
                 "acp.commands.list" => {
                     let _ = tx.send(Ok(json!({ "commands": [] })));
@@ -4495,6 +4621,19 @@ fn verify_mobile_web_layout_and_safe_areas(
                 "chat.mark_read" => {
                     let _ = tx.send(Ok(json!({ "ok": true })));
                 }
+                "swarm.get" => {
+                    let _ = tx.send(Ok(json!({
+                        "swarm": {
+                            "id": "swarm-mobile-hdr-1",
+                            "title": "Mobile Swarm Header Check",
+                            "status": "running",
+                            "workers": [],
+                        }
+                    })));
+                }
+                "swarm.board.list" => {
+                    let _ = tx.send(Ok(json!({ "messages": [], "has_more": false })));
+                }
                 _ => {
                     let _ = tx.send(Ok(json!({})));
                 }
@@ -4502,11 +4641,93 @@ fn verify_mobile_web_layout_and_safe_areas(
         }
     };
 
-    // 2. Multi-device geometry & safe-area verification across 3 phone viewports.
-    let devices: [(&str, f32, f32, f32, f32, f32); 3] = [
+    let assert_header_no_overlap = |mounted: &Mounted,
+                                    device: &str,
+                                    screen_name: &str,
+                                    safe_top: f32,
+                                    viewport_w: f32|
+     -> Result<()> {
+        let header_limit_y = safe_top + 60.0;
+        type HeaderBtn = (NodeId, String, (f32, f32, f32, f32));
+        let mut header_btns: Vec<HeaderBtn> = Vec::new();
+        for (&id, &mask) in &mounted.events {
+            if !mask.contains(EventKind::Press) {
+                continue;
+            }
+            if mounted.labels.get(&id).map(String::as_str) == Some("__web_act") {
+                continue;
+            }
+            if !is_visible_node(mounted, id) {
+                continue;
+            }
+            let Some(rect) = mounted.abs_rect(id) else {
+                continue;
+            };
+            if rect.1 < header_limit_y && rect.1 + rect.3 <= header_limit_y + 24.0 {
+                let lbl = mounted
+                    .labels
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("{id:?}"));
+                ensure!(
+                    rect.0 >= -0.5 && rect.0 + rect.2 <= viewport_w + 0.5,
+                    "[{device} · {screen_name}] header button {lbl:?} overflowed {viewport_w}px: {rect:?}"
+                );
+                header_btns.push((id, lbl, rect));
+            }
+        }
+        // Compare only controls belonging to the SAME header bar (lowest common ancestor height <= 80px),
+        // skipping ancestor/descendant pairs and occluded controls on lower NavStack pages.
+        let ancestors = |mut id: NodeId| -> Vec<NodeId> {
+            let mut out = Vec::new();
+            while let Some(p) = mounted.parent.get(&id).copied() {
+                out.push(p);
+                id = p;
+            }
+            out
+        };
+        let is_ancestor = |a: NodeId, b: NodeId| -> bool { ancestors(b).contains(&a) };
+        let same_header_bar = |a: NodeId, b: NodeId| -> bool {
+            let anc_a = ancestors(a);
+            let anc_b = ancestors(b);
+            for p in anc_a {
+                if anc_b.contains(&p) {
+                    return mounted
+                        .frames
+                        .get(&p)
+                        .is_some_and(|f| f.size.height.0 <= 80.0);
+                }
+            }
+            false
+        };
+        for i in 0..header_btns.len() {
+            for j in (i + 1)..header_btns.len() {
+                let (id_a, ref lbl_a, a) = header_btns[i];
+                let (id_b, ref lbl_b, b) = header_btns[j];
+                if is_ancestor(id_a, id_b) || is_ancestor(id_b, id_a) {
+                    continue;
+                }
+                if !same_header_bar(id_a, id_b) {
+                    continue;
+                }
+                let x_overlap = a.0.max(b.0) < (a.0 + a.2).min(b.0 + b.2) - 0.5;
+                let y_overlap = a.1.max(b.1) < (a.1 + a.3).min(b.1 + b.3) - 0.5;
+                ensure!(
+                    !(x_overlap && y_overlap),
+                    "[{device} · {screen_name}] header buttons overlapped: {lbl_a:?}={a:?} vs {lbl_b:?}={b:?}"
+                );
+            }
+        }
+        Ok(())
+    };
+
+    // 2. Multi-device geometry & safe-area verification across 4 phone viewports
+    //    (375x667 iPhone SE, 390x844 iPhone Face ID, 412x915 Android, 430x932 iPhone Pro Max).
+    let devices: [(&str, f32, f32, f32, f32, f32); 4] = [
         ("iPhone Face ID", 390.0, 844.0, 59.0, 34.0, 336.0),
         ("iPhone SE", 375.0, 667.0, 0.0, 0.0, 260.0),
         ("Android", 412.0, 915.0, 0.0, 0.0, 300.0),
+        ("iPhone Pro Max", 430.0, 932.0, 59.0, 34.0, 346.0),
     ];
 
     for (device, w, h, safe_top, safe_bottom, kb_h) in devices {
@@ -4584,6 +4805,187 @@ fn verify_mobile_web_layout_and_safe_areas(
             tab_bar_rect.1
         );
         assert_visible_targets_and_bounds(&mounted, device, "root-tabs", w)?;
+        assert_header_no_overlap(&mounted, device, "root-tabs", safe_top, w)?;
+
+        // 2a-ii. Zero layout shift (<= 1px) across ALL 6 ambient status transitions:
+        //        Connected <-> Syncing <-> Degraded <-> Reconnecting <-> Offline <-> Conflict.
+        let base_host_id = snap
+            .host_summaries
+            .keys()
+            .next()
+            .cloned()
+            .unwrap_or_else(|| "local".into());
+        let base_host_template = snap
+            .host_summaries
+            .get(&base_host_id)
+            .cloned()
+            .unwrap_or_else(|| HostSummary {
+                id: base_host_id.clone(),
+                name: "Primary".into(),
+                is_local: false,
+                transport_label: "web".into(),
+                endpoint_label: "http://127.0.0.1:4000".into(),
+                ssh_target: None,
+                server_id: None,
+                server_pubkey_fingerprint: None,
+                connection: HostConnectionState::Connected {
+                    rtt_ms: 42,
+                    api_version: 123,
+                    version: "sim".into(),
+                    platform: "wasm".into(),
+                },
+                active_agents: 0,
+                max_agents: 4,
+                project_count: 1,
+                reconnect_count: 0,
+                last_synced_at: Some(now_ms),
+                pending_mutations: 0,
+                sync_conflicts: 0,
+                next_retry_at: None,
+            });
+        let ambient_btn_id_0 = mounted
+            .node(MOBILE_HEADER_RECONNECT_A11Y_LABEL)
+            .with_context(|| format!("[{device}] missing ambient status button on root header"))?;
+        let ambient_rect_0 = mounted
+            .abs_rect(ambient_btn_id_0)
+            .with_context(|| format!("[{device}] missing ambient status button rect"))?;
+        ensure!(
+            (ambient_rect_0.2 - 44.0).abs() <= 0.5 && (ambient_rect_0.3 - 44.0).abs() <= 0.5,
+            "[{device}] ambient status button must be fixed 44x44, got {ambient_rect_0:?}"
+        );
+        let ambient_cases: [(MobileAmbientKind, HostConnectionState, usize, usize); 7] = [
+            (
+                MobileAmbientKind::Connected,
+                HostConnectionState::Connected {
+                    rtt_ms: 42,
+                    api_version: 123,
+                    version: "sim".into(),
+                    platform: "wasm".into(),
+                },
+                0,
+                0,
+            ),
+            (
+                MobileAmbientKind::Syncing,
+                HostConnectionState::Connected {
+                    rtt_ms: 42,
+                    api_version: 123,
+                    version: "sim".into(),
+                    platform: "wasm".into(),
+                },
+                3,
+                0,
+            ),
+            (
+                MobileAmbientKind::Degraded,
+                HostConnectionState::Connected {
+                    rtt_ms: 3_200,
+                    api_version: 123,
+                    version: "sim".into(),
+                    platform: "wasm".into(),
+                },
+                0,
+                0,
+            ),
+            (
+                MobileAmbientKind::Reconnecting,
+                HostConnectionState::Reconnecting {
+                    attempt: 2,
+                    error: "wan jitter".into(),
+                },
+                2,
+                0,
+            ),
+            (
+                MobileAmbientKind::Offline,
+                HostConnectionState::Offline {
+                    error: "network offline".into(),
+                    cached_at: Some(now_ms),
+                },
+                1,
+                0,
+            ),
+            (
+                MobileAmbientKind::Conflict,
+                HostConnectionState::Connected {
+                    rtt_ms: 42,
+                    api_version: 123,
+                    version: "sim".into(),
+                    platform: "wasm".into(),
+                },
+                0,
+                2,
+            ),
+            (
+                MobileAmbientKind::Connected,
+                HostConnectionState::Connected {
+                    rtt_ms: 42,
+                    api_version: 123,
+                    version: "sim".into(),
+                    platform: "wasm".into(),
+                },
+                0,
+                0,
+            ),
+        ];
+        for (expected_kind, conn, pending, conflicts) in ambient_cases {
+            let mut h_sum = base_host_template.clone();
+            h_sum.is_local = false;
+            h_sum.connection = conn;
+            h_sum.pending_mutations = pending;
+            h_sum.sync_conflicts = conflicts;
+            let computed_st = compute_mobile_ambient_status_for_target(
+                None,
+                std::slice::from_ref(&h_sum),
+                now_ms,
+                false,
+            );
+            ensure!(
+                computed_st.kind == expected_kind,
+                "[{device}] expected ambient kind {expected_kind:?}, got {:?}",
+                computed_st.kind
+            );
+            let h_id = base_host_id.clone();
+            let h_apply = h_sum.clone();
+            act(
+                &mut core,
+                &mut mounted,
+                Box::new(move |ui, _| {
+                    ui.apply_hosts(vec![h_apply.clone()]);
+                    ui.snapshot.update(|s| {
+                        s.host_summaries.insert(h_id, h_apply);
+                    });
+                }),
+            )?;
+            let btn_id = mounted
+                .node(MOBILE_HEADER_RECONNECT_A11Y_LABEL)
+                .with_context(|| {
+                    format!("[{device}] ambient button disappeared in state {expected_kind:?}")
+                })?;
+            let btn_rect = mounted.abs_rect(btn_id).with_context(|| {
+                format!("[{device}] ambient button rect missing in {expected_kind:?}")
+            })?;
+            let scroll_rect_now = mounted.abs_rect(chats_scroll_id).with_context(|| {
+                format!("[{device}] content scroll rect missing in {expected_kind:?}")
+            })?;
+            ensure!(
+                (btn_rect.2 - 44.0).abs() <= 0.5 && (btn_rect.3 - 44.0).abs() <= 0.5,
+                "[{device}] ambient button changed size in {expected_kind:?}: {btn_rect:?}"
+            );
+            ensure!(
+                (btn_rect.0 - ambient_rect_0.0).abs() <= 1.0
+                    && (btn_rect.1 - ambient_rect_0.1).abs() <= 1.0,
+                "[{device}] ambient button shifted > 1px in {expected_kind:?}: base={ambient_rect_0:?} now={btn_rect:?}"
+            );
+            ensure!(
+                (scroll_rect_now.0 - chats_scroll_rect.0).abs() <= 1.0
+                    && (scroll_rect_now.1 - chats_scroll_rect.1).abs() <= 1.0
+                    && (scroll_rect_now.2 - chats_scroll_rect.2).abs() <= 1.0
+                    && (scroll_rect_now.3 - chats_scroll_rect.3).abs() <= 1.0,
+                "[{device}] content scroll shifted > 1px in {expected_kind:?}: base={chats_scroll_rect:?} now={scroll_rect_now:?}"
+            );
+            assert_header_no_overlap(&mounted, device, "root-ambient", safe_top, w)?;
+        }
 
         // 2b. Keyboard opens: #app shrinks to (h - kb_h), tab bar hides cleanly, tab layer expands to full height.
         let app_kb_h = h - kb_h;
@@ -4656,9 +5058,7 @@ fn verify_mobile_web_layout_and_safe_areas(
         let composer_input = mounted
             .input_configs
             .iter()
-            .find_map(|(&id, cfg)| {
-                (cfg.placeholder == "Message #Task, #file, or /command…").then_some(id)
-            })
+            .find_map(|(&id, cfg)| (cfg.placeholder == "Message or /command…").then_some(id))
             .with_context(|| format!("[{device}] missing mobile chat composer input"))?;
         ensure!(
             mounted.input_configs[&composer_input].submit() == SubmitBehavior::Newline,
@@ -4688,6 +5088,132 @@ fn verify_mobile_web_layout_and_safe_areas(
             "[{device}] Chat composer ({composer_rect:?}) did not apply reactive bottom safe padding for Send ({send_rect:?})"
         );
         assert_visible_targets_and_bounds(&mounted, device, "chat-thread-kb-closed", w)?;
+        assert_header_no_overlap(&mounted, device, "chat-thread-kb-closed", safe_top, w)?;
+
+        // 2d-ii. Chat composer draft survives navigating Back and returning to the same thread.
+        let draft_text = format!("Mobile draft survives nav on {device}");
+        mounted
+            .input_values
+            .insert(composer_input, draft_text.clone());
+        ensure!(
+            core.component_event(
+                composer_input,
+                EventKind::ChangeText,
+                &EventPayload::Text {
+                    text: draft_text.clone(),
+                    count: 1,
+                },
+            ),
+            "[{device}] chat composer rejected draft text"
+        );
+        mounted.pump(&mut core, &clock);
+        act(&mut core, &mut mounted, Box::new(|_, st| st.pop()))?;
+        let tid_reopen = chat_tid.clone();
+        act(
+            &mut core,
+            &mut mounted,
+            Box::new(move |_, st| st.push_chat(tid_reopen)),
+        )?;
+        drain_default_rpcs(&driver, &diff_response, &chat_msg);
+        mounted.pump(&mut core, &clock);
+        let reopened_composer = mounted
+            .input_configs
+            .iter()
+            .find_map(|(&id, cfg)| (cfg.placeholder == "Message or /command…").then_some(id))
+            .with_context(|| format!("[{device}] missing reopened mobile chat composer input"))?;
+        ensure!(
+            mounted
+                .input_values
+                .get(&reopened_composer)
+                .map(String::as_str)
+                == Some(draft_text.as_str()),
+            "[{device}] chat composer draft lost across Back + re-open: got {:?}",
+            mounted.input_values.get(&reopened_composer)
+        );
+        // Clear draft so keyboard check runs cleanly on the same thread.
+        mounted
+            .input_values
+            .insert(reopened_composer, String::new());
+        let _ = core.component_event(
+            reopened_composer,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: String::new(),
+                count: 2,
+            },
+        );
+        mounted.pump(&mut core, &clock);
+        let send_id = mounted
+            .node("Send")
+            .with_context(|| format!("[{device}] missing Chat Send button after reopen"))?;
+
+        // 2d-iii. Pushed `MobileRoute::Swarm` renders its OWN fixed 44x44 ambient status button in its header.
+        let ambient_before_swarm: std::collections::BTreeSet<NodeId> = mounted
+            .labels
+            .iter()
+            .filter_map(|(&id, lbl)| {
+                (lbl == MOBILE_HEADER_RECONNECT_A11Y_LABEL && is_visible_node(&mounted, id))
+                    .then_some(id)
+            })
+            .collect();
+        let swarm_tid = chat_tid.clone();
+        act(
+            &mut core,
+            &mut mounted,
+            Box::new(move |_, st| {
+                st.push_swarm(
+                    swarm_tid,
+                    "swarm-mobile-hdr-1".into(),
+                    "Mobile Swarm Header Check".into(),
+                );
+            }),
+        )?;
+        drain_default_rpcs(&driver, &diff_response, &chat_msg);
+        mounted.pump(&mut core, &clock);
+        let swarm_ambient_id = mounted
+            .labels
+            .iter()
+            .find_map(|(&id, lbl)| {
+                (lbl == MOBILE_HEADER_RECONNECT_A11Y_LABEL
+                    && is_visible_node(&mounted, id)
+                    && !ambient_before_swarm.contains(&id))
+                .then_some(id)
+            })
+            .with_context(|| {
+                format!("[{device}] Swarm header did not mount its own ambient status button")
+            })?;
+        let swarm_ambient_rect = mounted
+            .abs_rect(swarm_ambient_id)
+            .with_context(|| format!("[{device}] Swarm header ambient status rect missing"))?;
+        ensure!(
+            (swarm_ambient_rect.2 - 44.0).abs() <= 0.5
+                && (swarm_ambient_rect.3 - 44.0).abs() <= 0.5
+                && swarm_ambient_rect.0 >= -0.5
+                && swarm_ambient_rect.0 + swarm_ambient_rect.2 <= w + 0.5,
+            "[{device}] Swarm header ambient status button must be 44x44 within viewport {w}px, got {swarm_ambient_rect:?}"
+        );
+        assert_header_no_overlap(&mounted, device, "swarm-header", safe_top, w)?;
+        ensure!(
+            core.component_event(swarm_ambient_id, EventKind::Press, &EventPayload::None),
+            "[{device}] Swarm header ambient status button rejected Press"
+        );
+        mounted.pump(&mut core, &clock);
+        let swarm_sheet_opened = Arc::new(Mutex::new(None));
+        let swarm_sheet_out = swarm_sheet_opened.clone();
+        act(
+            &mut core,
+            &mut mounted,
+            Box::new(move |_, st| {
+                *swarm_sheet_out.lock().unwrap() = st.sheet.get_untracked();
+                st.close_sheet();
+                st.pop();
+            }),
+        )?;
+        ensure!(
+            *swarm_sheet_opened.lock().unwrap() == Some(MobileSheet::NetworkSync),
+            "[{device}] tapping Swarm header ambient button must open MobileSheet::NetworkSync, got {:?}",
+            *swarm_sheet_opened.lock().unwrap()
+        );
 
         // Open keyboard on pushed Chat thread: Send clears keyboard cleanly (without extra safe_bottom gap).
         core.set_viewport(size(px(w), px(app_kb_h)));
@@ -4753,7 +5279,63 @@ fn verify_mobile_web_layout_and_safe_areas(
             "[{device}] Diff file-path copy button overflowed viewport width {w}: {copy_path_rect:?}"
         );
         assert_visible_targets_and_bounds(&mounted, device, "card-diff", w)?;
+        assert_header_no_overlap(&mounted, device, "card-diff", safe_top, w)?;
+
+        // 2f. Offline cached `git.compare` Diff renders cached file cleanly (never "Diff unavailable while offline")
+        //     with ZERO outbound `git.compare` RPCs while offline.
+        let offline_hid = base_host_id.clone();
+        let mut offline_host = base_host_template.clone();
+        offline_host.is_local = false;
+        offline_host.connection = HostConnectionState::Offline {
+            error: "offline diff check".into(),
+            cached_at: Some(now_ms),
+        };
+        let diff_cid_offline = diff_card_id.clone();
+        act(
+            &mut core,
+            &mut mounted,
+            Box::new(move |ui, st| {
+                st.pop();
+                ui.review_state.compare_data.set(Value::Null);
+                ui.apply_hosts(vec![offline_host.clone()]);
+                ui.snapshot.update(|s| {
+                    s.host_summaries.insert(offline_hid, offline_host);
+                });
+            }),
+        )?;
+        driver.requests.lock().unwrap().clear();
+        act(
+            &mut core,
+            &mut mounted,
+            Box::new(move |_, st| {
+                st.push_card(diff_cid_offline, CardSegment::Diff);
+            }),
+        )?;
+        let offline_diff_rpcs: Vec<&'static str> = driver
+            .requests
+            .lock()
+            .unwrap()
+            .drain(..)
+            .map(|r| r.0)
+            .collect();
+        ensure!(
+            !offline_diff_rpcs.contains(&"git.compare"),
+            "[{device}] offline cached Diff must NOT dispatch git.compare RPC: {offline_diff_rpcs:?}"
+        );
+        ensure!(
+            mounted.contains_text("src/mobile_layout_diff.rs"),
+            "[{device}] offline cached git.compare Diff must render cached file 'src/mobile_layout_diff.rs'"
+        );
+        ensure!(
+            !mounted.contains_text("Diff unavailable while offline"),
+            "[{device}] offline cached git.compare Diff must NOT show 'Diff unavailable while offline'"
+        );
     }
+
+    record_coverage_hit("mobile_ui.ambient_status_zero_layout_shift");
+    record_coverage_hit("mobile_ui.chat_draft_survives_nav");
+    record_coverage_hit("mobile_ui.swarm_header_ambient_status");
+    record_coverage_hit("mobile_ui.offline_cached_diff_renders");
 
     // 3. Chat thread transient `chat.messages.list` failure -> `ui.bump_reconnect_epoch()` auto-recovery
     //    with ZERO manual Retry clicks (both empty-thread error recovery and cached-messages suppression).

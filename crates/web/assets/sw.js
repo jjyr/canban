@@ -1,9 +1,14 @@
+const ASSET_HASH = "{{ASSET_HASH}}";
 const SHELL_CACHE = "canban-shell-{{ASSET_HASH}}";
-// Precache only tiny shell assets during install so first load never downloads
-// the large canban_web.wasm twice concurrently over slow links.
+const WASM_ASSET = "{{ASSET_BASE}}/canban_web.wasm";
+// Precache both shell assets and canban_web.wasm so even a single-visit offline
+// cold launch has the full runtime cached. First-visit registration in index.html
+// runs after WASM finishes loading so this hits the browser HTTP cache without
+// double-downloading over slow links.
 const PRECACHE_ASSETS = [
   "/",
   "{{ASSET_BASE}}/nsh.js",
+  WASM_ASSET,
   "/manifest.webmanifest",
   "{{ASSET_BASE}}/icon.svg",
   "{{ASSET_BASE}}/apple-touch-icon.png",
@@ -11,7 +16,7 @@ const PRECACHE_ASSETS = [
 ];
 const SHELL_ASSETS = [
   "{{ASSET_BASE}}/nsh.js",
-  "{{ASSET_BASE}}/canban_web.wasm",
+  WASM_ASSET,
   "/manifest.webmanifest",
   "{{ASSET_BASE}}/icon.svg",
   "{{ASSET_BASE}}/apple-touch-icon.png",
@@ -46,6 +51,20 @@ self.addEventListener("activate", (event) => {
         )
       )
       .then(() => self.clients.claim())
+      .then(() =>
+        caches.open(SHELL_CACHE).then((cache) =>
+          cache.match(WASM_ASSET).then((cached) => {
+            if (cached) return;
+            return fetch(WASM_ASSET)
+              .then((resp) => {
+                if (resp && resp.status === 200) {
+                  return cache.put(WASM_ASSET, resp);
+                }
+              })
+              .catch(() => {});
+          })
+        )
+      )
   );
 });
 
@@ -56,27 +75,65 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith("/api/")) return;
 
-  // Network-first fallback cache for the root app shell so PWA reloads recover across brief blips.
+  // Stale-while-revalidate for the root app shell so reloads under 3s-30s WAN or
+  // offline paint immediately from cache while refreshing in the background.
   if (req.mode === "navigate" || url.pathname === "/" || url.pathname === "/index.html") {
     event.respondWith(
       caches.open(SHELL_CACHE).then((cache) =>
-        fetch(req)
-          .then((resp) => {
-            if (resp && resp.status === 200) {
-              cache.put("/", resp.clone()).catch(() => {});
-            }
-            return resp;
-          })
-          .catch(() =>
-            cache.match("/").then(
-              (cached) =>
-                cached ||
+        cache.match("/").then((cached) => {
+          const revalidate = () => {
+            const etag = cached ? cached.headers.get("ETag") : null;
+            return fetch("/", {
+              headers: etag ? { "If-None-Match": etag } : undefined,
+              cache: "no-cache",
+            }).then((resp) => {
+              if (resp && resp.status === 200) {
+                return resp
+                  .clone()
+                  .text()
+                  .then((html) => {
+                    if (html.includes(`/assets/${ASSET_HASH}/`)) {
+                      return cache.put("/", resp.clone()).then(() => resp);
+                    }
+                    // Newer server bundle detected; let SW update atomically replace
+                    // shell + JS + WASM without poisoning the current cache.
+                    self.registration.update().catch(() => {});
+                    return resp;
+                  });
+              }
+              return resp;
+            });
+          };
+          if (cached) {
+            event.waitUntil(revalidate().catch(() => {}));
+            return cached;
+          }
+          return fetch(req)
+            .then((resp) => {
+              if (resp && resp.status === 200) {
+                return resp
+                  .clone()
+                  .text()
+                  .then((html) => {
+                    if (html.includes(`/assets/${ASSET_HASH}/`)) {
+                      cache.put("/", resp.clone()).catch(() => {});
+                    } else {
+                      self.registration.update().catch(() => {});
+                    }
+                    return resp;
+                  })
+                  .catch(() => resp);
+              }
+              return resp;
+            })
+            .catch(
+              () =>
                 new Response("Offline", {
                   status: 503,
                   headers: { "Content-Type": "text/plain; charset=utf-8" },
                 })
-            )
-          )
+            );
+        })
       )
     );
     return;
@@ -85,32 +142,35 @@ self.addEventListener("fetch", (event) => {
   if (SHELL_ASSETS.includes(url.pathname)) {
     event.respondWith(
       caches.open(SHELL_CACHE).then((cache) =>
-        cache.match(req).then((cached) => {
-          if (cached) {
-            if (url.pathname.startsWith("/assets/")) {
+        cache
+          .match(req)
+          .then((cached) => cached || cache.match(url.pathname))
+          .then((cached) => {
+            if (cached) {
+              if (url.pathname.startsWith("/assets/")) {
+                return cached;
+              }
+              const etag = cached.headers.get("ETag");
+              const revalidate = fetch(req.url, {
+                headers: etag ? { "If-None-Match": etag } : undefined,
+                cache: "no-cache",
+              })
+                .then((resp) => {
+                  if (resp && resp.status === 200) {
+                    return cache.put(req, resp.clone());
+                  }
+                })
+                .catch(() => {});
+              event.waitUntil(revalidate);
               return cached;
             }
-            const etag = cached.headers.get("ETag");
-            const revalidate = fetch(req.url, {
-              headers: etag ? { "If-None-Match": etag } : undefined,
-              cache: "no-cache",
-            })
-              .then((resp) => {
-                if (resp && resp.status === 200) {
-                  return cache.put(req, resp.clone());
-                }
-              })
-              .catch(() => {});
-            event.waitUntil(revalidate);
-            return cached;
-          }
-          return fetch(req).then((resp) => {
-            if (resp && resp.status === 200) {
-              cache.put(req, resp.clone()).catch(() => {});
-            }
-            return resp;
-          });
-        })
+            return fetch(req).then((resp) => {
+              if (resp && resp.status === 200) {
+                cache.put(req, resp.clone()).catch(() => {});
+              }
+              return resp;
+            });
+          })
       )
     );
   }
