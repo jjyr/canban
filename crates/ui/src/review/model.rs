@@ -497,7 +497,6 @@ pub struct State {
     /// Selected branch or ref in the left sidebar `Commits` explorer.
     pub log_branch: Signal<String>,
     pub log_query: Signal<String>,
-    pub card_query: Signal<String>,
     pub log_commits: Signal<Vec<Value>>,
     pub log_has_more: Signal<bool>,
     pub log_loading: Signal<bool>,
@@ -513,7 +512,6 @@ pub struct State {
     pub log_ticket: Signal<u64>,
     /// Saved `(mode, base_ref, compare_ref)` when drilling into a commit from `Commits in range`.
     pub range_backup: Signal<Option<(String, String, String)>>,
-    pub commit_parent_idx: Signal<usize>,
     pub commit_summary: Signal<String>,
     pub commit_description: Signal<String>,
     pub commit_amend: Signal<bool>,
@@ -601,7 +599,6 @@ impl State {
             repository_picker: signal(false),
             log_branch: signal(String::new()),
             log_query: signal(String::new()),
-            card_query: signal(String::new()),
             log_commits: signal(Vec::new()),
             log_has_more: signal(false),
             log_loading: signal(false),
@@ -616,7 +613,6 @@ impl State {
             diff_refresh_ticket: signal(0),
             log_ticket: signal(0),
             range_backup: signal(None),
-            commit_parent_idx: signal(0),
             commit_summary: signal(String::new()),
             commit_description: signal(String::new()),
             commit_amend: signal(false),

@@ -153,16 +153,6 @@ pub fn title(
     )
 }
 
-pub fn recipient_chips(
-    ui: Ui,
-    sources: Vec<Signal<String>>,
-    explicit: impl Fn() -> Vec<String> + 'static,
-    suppressed: impl Fn() -> Vec<String> + 'static,
-    on_dismiss: impl Fn(String, bool) + 'static,
-) -> impl IntoElement {
-    recipient_chips_with_assignee(ui, sources, explicit, || None, suppressed, on_dismiss)
-}
-
 pub fn recipient_chips_with_assignee(
     ui: Ui,
     sources: Vec<Signal<String>>,

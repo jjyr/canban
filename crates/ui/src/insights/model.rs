@@ -168,10 +168,6 @@ impl DayBucket {
         let resolved = self.completed_runs + self.blocked_runs + self.failed_runs;
         (resolved > 0).then(|| (self.completed_runs * 100 + resolved / 2) / resolved)
     }
-
-    pub fn total_activity(&self) -> usize {
-        self.merged_cards + self.total_runs()
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -201,18 +197,8 @@ impl TimeTotals {
         self.dwell_total_ms.saturating_add(self.agent_total_ms)
     }
 
-    pub fn prev_total_active_ms(&self) -> u64 {
-        self.prev_dwell_total_ms
-            .saturating_add(self.prev_agent_total_ms)
-    }
-
     pub fn leverage(&self) -> Option<f64> {
         (self.dwell_total_ms > 0).then(|| self.agent_total_ms as f64 / self.dwell_total_ms as f64)
-    }
-
-    pub fn prev_leverage(&self) -> Option<f64> {
-        (self.prev_dwell_total_ms > 0)
-            .then(|| self.prev_agent_total_ms as f64 / self.prev_dwell_total_ms as f64)
     }
 }
 
@@ -344,12 +330,6 @@ pub struct AutomationFunnel {
 impl AutomationFunnel {
     pub fn zero_human_pct(&self) -> Option<usize> {
         (self.merged > 0).then(|| (self.zero_human_resolved * 100 + self.merged / 2) / self.merged)
-    }
-
-    pub fn prev_zero_human_pct(&self) -> Option<usize> {
-        (self.prev_merged > 0).then(|| {
-            (self.prev_zero_human_resolved * 100 + self.prev_merged / 2) / self.prev_merged
-        })
     }
 
     pub fn human_asks_per_resolved(&self) -> Option<f64> {
@@ -1087,24 +1067,6 @@ pub fn format_delta_pct(current: usize, previous: usize) -> String {
     } else {
         let pct = ((previous - current) * 100 + previous / 2) / previous;
         format!("-{pct}% vs prev")
-    }
-}
-
-pub fn format_duration_delta(
-    current: Option<u64>,
-    previous: Option<u64>,
-) -> Option<(String, bool)> {
-    let (a, b) = (current?, previous?);
-    if a == b {
-        return Some(("0s vs prev".into(), true));
-    }
-    let diff = format_duration_compact(a.abs_diff(b));
-    if a < b {
-        let pct = ((b - a) * 100 + b / 2) / b.max(1);
-        Some((format!("−{diff} (−{pct}%)"), true))
-    } else {
-        let pct = ((a - b) * 100 + b / 2) / b.max(1);
-        Some((format!("+{diff} (+{pct}%)"), false))
     }
 }
 

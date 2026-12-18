@@ -376,12 +376,6 @@ pub fn pull_refresh(ui: Ui, target: super::PullRefreshTarget) {
     }
 }
 
-/// Pull-to-refresh action on the Commits sidebar: bypasses the UI read cache to query local Git
-/// for newly created commits and updated branch refs.
-pub fn refresh_commits_from_git(ui: Ui) {
-    pull_refresh(ui, super::PullRefreshTarget::Commits);
-}
-
 /// Inspects a single commit's diff against `parent_idx` (`0` = first parent, `1` = second merge parent).
 pub fn select_single_commit(ui: Ui, sha: String, parent_idx: usize, save_range: bool) {
     let st = ui.review_state;
@@ -402,7 +396,6 @@ pub fn select_single_commit(ui: Ui, sha: String, parent_idx: usize, save_range: 
         }
         ui.review.set(None);
         st.mode.set("git".into());
-        st.commit_parent_idx.set(parent_idx);
         st.base_ref.set(base_spec);
         st.compare_ref.set(sha);
         st.three_dot.set(false);

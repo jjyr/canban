@@ -2336,60 +2336,6 @@ fn agent_tile(
         .into_element()
 }
 
-/// First-run banner shown on empty Board before onboarding has been completed.
-pub fn onboarding_banner(ui: Ui) -> impl IntoElement {
-    panel()
-        .gap_2p5()
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .flex_wrap()
-                .gap_3()
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_3()
-                        .flex_1()
-                        .min_w(px(240.))
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_1p5()
-                                .px_2()
-                                .py_1p5()
-                                .rounded(px(RADIUS))
-                                .bg(INSET)
-                                .child(icon(Icon::Codex).w(px(15.)).h(px(15.)))
-                                .child(icon(Icon::Claude).w(px(15.)).h(px(15.)))
-                                .child(icon(Icon::Agy).w(px(15.)).h(px(15.)))
-                                .child(icon(Icon::Gemini).w(px(15.)).h(px(15.))),
-                        )
-                        .child(
-                            view()
-                                .gap_0p5()
-                                .min_w(px(0.))
-                                .flex_1()
-                                .child(
-                                    label("Choose your enabled Agents")
-                                        .font_weight(FontWeight::MEDIUM),
-                                )
-                                .child(muted(
-                                    "Pick which installed CLI Agents appear in @mentions and back @developer.",
-                                )),
-                        ),
-                )
-                .child(compact_action(
-                    "Set up Agents…",
-                    Variant::Primary,
-                    move |_| ui.navigate("agent-setup"),
-                )),
-        )
-}
-
 /// Dedicated Onboarding & Re-runnable Agent Setup screen (`page == "agent-setup"`).
 pub fn onboarding_screen(ui: Ui) -> impl IntoElement {
     if ui.agent_catalog.with_untracked(Value::is_null) || !ui.agent_catalog_loading.get_untracked()

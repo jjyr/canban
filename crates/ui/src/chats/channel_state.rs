@@ -14,9 +14,6 @@ use std::collections::BTreeSet;
 
 /// Overview documentation URL for external Bot Channels on canban.dev.
 pub const CHANNEL_DOCS_URL: &str = "https://canban.dev/docs/bots-and-channels/";
-/// Pairing and binding policy section anchor URL on canban.dev.
-pub const CHANNEL_PAIRING_DOCS_URL: &str =
-    "https://canban.dev/docs/bots-and-channels/#pairing-and-policies";
 
 /// Canonical external channel documentation URL, optionally anchored to a specific platform.
 pub fn channel_docs_url(platform: Option<ChannelPlatform>) -> &'static str {

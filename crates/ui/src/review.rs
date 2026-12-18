@@ -488,40 +488,6 @@ pub(crate) fn clear_card_draft(ui: Ui, card_id: &str) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn rail_pending_comment_count(ui: Ui) -> usize {
-    let st = ui.review_state;
-    let project_id = ui.project.get();
-    let host = ui.snapshot.with_untracked(|s| {
-        if project_id.is_empty() {
-            "local".to_owned()
-        } else {
-            s.project_host(&project_id).to_owned()
-        }
-    });
-    let _rev = st.draft_store_revision.get();
-    let active_scope = st.active_draft_scope.get();
-    let active_len = st.pending_comments.with(Vec::len);
-    let page = if matches!(
-        active_scope,
-        Some(model::ReviewDraftScope::StandalonePr { .. })
-    ) {
-        ui.page.get()
-    } else {
-        String::new()
-    };
-    st.draft_store.with(|store| {
-        model::rail_pending_count_pure(
-            active_scope.as_ref(),
-            active_len,
-            store,
-            &host,
-            &project_id,
-            &page,
-        )
-    })
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 pub fn open_standalone_pr(ui: Ui, repository: String, number: u64, url: String) {
     bind_repository(ui, None);
     let st = ui.review_state;

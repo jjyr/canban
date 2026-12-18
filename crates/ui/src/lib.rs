@@ -128,11 +128,6 @@ pub(crate) fn merged_snapshot() -> Result<canban_types::Snapshot> {
     backend::merged_snapshot()
 }
 
-#[allow(dead_code)]
-pub(crate) fn merged_runtime_state() -> Result<Option<canban_types::RuntimeState>> {
-    backend::merged_runtime_state()
-}
-
 pub(crate) fn host_summaries() -> Vec<canban_types::HostSummary> {
     backend::host_summaries()
 }

@@ -619,73 +619,6 @@ pub async fn call_routed_async_with(
     }
 }
 
-pub async fn agent_runs_list_async(
-    thread_id: &str,
-    message_id: Option<&str>,
-    swarm_id: Option<&str>,
-    include_nested: bool,
-) -> Result<AgentRunsListResponse> {
-    let val = call_routed_async(
-        "agent.runs.list",
-        agent_runs_list_params(thread_id, message_id, swarm_id, include_nested),
-        None,
-    )
-    .await?;
-    Ok(serde_json::from_value(val)?)
-}
-
-pub async fn agent_run_transcript_async(
-    thread_id: &str,
-    run_id: &str,
-    before_sequence: Option<u64>,
-    after_sequence: Option<u64>,
-    limit: Option<usize>,
-) -> Result<AgentRunTranscriptResponse> {
-    let val = call_routed_async(
-        "agent.run.transcript",
-        agent_run_transcript_params(thread_id, run_id, before_sequence, after_sequence, limit),
-        None,
-    )
-    .await?;
-    Ok(serde_json::from_value(val)?)
-}
-
-pub async fn swarm_get_async(thread_id: &str, swarm_id: &str) -> Result<SwarmGetResponse> {
-    let val = call_routed_async("swarm.get", swarm_get_params(thread_id, swarm_id), None).await?;
-    Ok(serde_json::from_value(val)?)
-}
-
-pub async fn swarm_board_list_async(
-    thread_id: &str,
-    swarm_id: &str,
-    before_seq: Option<u64>,
-    after_seq: Option<u64>,
-    limit: Option<usize>,
-) -> Result<SwarmBoardListResponse> {
-    let val = call_routed_async(
-        "swarm.board.list",
-        swarm_board_list_params(thread_id, swarm_id, before_seq, after_seq, limit),
-        None,
-    )
-    .await?;
-    Ok(serde_json::from_value(val)?)
-}
-
-pub async fn agent_run_control_async(
-    thread_id: &str,
-    run_id: &str,
-    action: &AgentRunControlAction,
-    client_request_key: Option<&str>,
-) -> Result<AgentRunControlResponse> {
-    let val = call_routed_async(
-        "agent.run.control",
-        agent_run_control_params(thread_id, run_id, action, client_request_key),
-        None,
-    )
-    .await?;
-    Ok(serde_json::from_value(val)?)
-}
-
 pub async fn call_local_async(method: &str, params: Value) -> Result<Value> {
     call_local_async_with(get(), method, params).await
 }
@@ -760,10 +693,6 @@ pub async fn call_all_hosts_async_with(
             Err(anyhow::anyhow!("Gallery preview: no AppServer connected")),
         )]
     }
-}
-
-pub async fn merged_snapshot_async() -> Result<Snapshot> {
-    merged_snapshot_async_with(get()).await
 }
 
 pub async fn merged_snapshot_async_with(backend: Option<Arc<dyn UiBackend>>) -> Result<Snapshot> {

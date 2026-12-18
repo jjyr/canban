@@ -485,10 +485,6 @@ pub(crate) fn format_host_offline_status_parts(
     }
 }
 
-pub fn format_host_offline_status(summary: &HostSummary, now_ms: u64) -> String {
-    format_host_offline_status_parts(&summary.connection, summary.next_retry_at, now_ms)
-}
-
 /// Returns a reactive status label closure that runs a lightweight 1s local interval
 /// ONLY while `next_retry_at` is set on an offline connection, cleaning up automatically
 /// when the host reconnects or the owning view unmounts.

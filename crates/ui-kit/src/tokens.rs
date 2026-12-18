@@ -160,7 +160,6 @@ pub const PROSE_SIZE: f32 = 14.0;
 pub const PROSE_LINE_HEIGHT: f32 = 22.0;
 pub const BODY_SIZE: f32 = 13.0;
 pub const CAPTION_SIZE: f32 = 12.0;
-pub const MICRO_SIZE: f32 = 10.5;
 /// Explicit Latin + CJK fixed-advance cascade for NSH rope editors.
 /// Avoids macOS `.AppleSystemUIFontMonospaced` synthetic CJK-Latin inter-script
 /// spacing so per-grapheme caret X measurement matches CoreText line rendering,

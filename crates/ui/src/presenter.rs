@@ -274,7 +274,6 @@ pub struct Ui {
     pub draft_status: Signal<u64>,
     pub card_target: Signal<String>,
     pub card_submit: Signal<u64>,
-    pub comment_submit: Signal<u64>,
     pub update: Signal<Value>,
     pub update_loading: Signal<bool>,
     pub update_busy: Signal<bool>,
@@ -291,12 +290,10 @@ pub struct Ui {
     pub utility_loading: Signal<bool>,
     pub utility_epoch: Signal<u64>,
     pub usage: Signal<Value>,
-    pub usage_host: Signal<String>,
     pub usage_loading: Signal<bool>,
     pub usage_epoch: Signal<u64>,
     pub terminal_selection: Signal<String>,
     pub terminal_tabs: Signal<Vec<String>>,
-    pub terminal_details: Signal<bool>,
     pub terminal_focus: Signal<u64>,
     pub terminal_rename: Signal<Option<String>>,
     pub terminal_close_confirm: Signal<Option<String>>,
@@ -312,7 +309,6 @@ pub struct Ui {
     pub card_tab: Signal<String>,
     pub terminal_card_context: Signal<String>,
     pub terminal_sidebar: Signal<bool>,
-    pub terminal_folds: Signal<BTreeSet<String>>,
     pub terminal_width: Signal<f32>,
     pub quick_open: Signal<bool>,
     pub project_picker: Signal<bool>,
@@ -416,7 +412,6 @@ pub struct Ui {
     pub expanded: Signal<bool>,
     pub focused_card: Signal<bool>,
     pub board_width: Signal<f32>,
-    pub focus_width: Signal<f32>,
     pub card_terminal_width: Signal<f32>,
     pub card_terminal_focused: Signal<bool>,
     pub worktree_modal: Signal<Option<String>>,
@@ -891,7 +886,6 @@ impl Ui {
             || !self.utility_popup.get_untracked().is_empty()
             || self.native_modal.get_untracked()
             || self.project_picker.get_untracked()
-            || self.chats.new_bot_open.get_untracked()
             || self.chats.acp_picker_open.get_untracked()
             || self.review_state.repository_picker.get_untracked()
             || self.open_popovers.get_untracked() > 0
@@ -924,7 +918,6 @@ impl Ui {
             || !self.utility_popup.get().is_empty()
             || self.native_modal.get()
             || self.project_picker.get()
-            || self.chats.new_bot_open.get()
             || self.chats.acp_picker_open.get()
             || self.review_state.repository_picker.get()
             || self.open_popovers.get() > 0
@@ -1400,7 +1393,6 @@ impl Ui {
             draft_status: signal(0),
             card_target: signal(String::new()),
             card_submit: signal(0),
-            comment_submit: signal(0),
             update: signal(json!({"build":crate::backend::build_info(),"state":{}})),
             update_loading: signal(false),
             update_busy: signal(false),
@@ -1417,12 +1409,10 @@ impl Ui {
             utility_loading: signal(false),
             utility_epoch: signal(0),
             usage: signal(json!({"readings":[]})),
-            usage_host: signal(String::new()),
             usage_loading: signal(false),
             usage_epoch: signal(0),
             terminal_selection: signal(String::new()),
             terminal_tabs: signal(Vec::new()),
-            terminal_details: signal(false),
             terminal_focus: signal(0),
             terminal_rename: signal(None),
             terminal_close_confirm: signal(None),
@@ -1438,7 +1428,6 @@ impl Ui {
             card_tab: signal(String::new()),
             terminal_card_context: signal(String::new()),
             terminal_sidebar: signal(true),
-            terminal_folds: signal(BTreeSet::new()),
             terminal_width: signal(260.),
             snapshot,
             snapshot_ready: signal(false),
@@ -1546,7 +1535,6 @@ impl Ui {
             expanded: signal(false),
             focused_card: signal(false),
             board_width: signal(700.0),
-            focus_width: signal(420.0),
             card_terminal_width: signal(520.0),
             card_terminal_focused: signal(false),
             worktree_modal: signal(None),
@@ -1614,17 +1602,14 @@ impl Ui {
             new_draft: signal(String::new()),
             card_target: signal(String::new()),
             card_submit: signal(0),
-            comment_submit: signal(0),
             task_submit: signal(0),
             editor_focus: signal(0),
             terminal_selection: signal(String::new()),
             terminal_tabs: signal(Vec::new()),
-            terminal_details: signal(false),
             terminal_focus: signal(0),
             terminal_rename: signal(None),
             terminal_close_confirm: signal(None),
             terminal_sidebar: signal(false),
-            terminal_folds: signal(BTreeSet::new()),
             terminal_width: signal(230.),
             terminal_card_context: signal(String::new()),
             card_standalone: signal(false),
@@ -1655,7 +1640,6 @@ impl Ui {
             expanded: signal(false),
             focused_card: signal(false),
             board_width: signal(700.),
-            focus_width: signal(420.),
             card_terminal_width: signal(520.),
             card_terminal_focused: signal(false),
             runtimes: signal(self.runtimes.get_untracked()),
@@ -2399,12 +2383,6 @@ impl Ui {
     }
     pub fn creating_conversation_scopes(self) -> BTreeSet<String> {
         crate::chats::state::creating_conversation_scopes(self)
-    }
-    pub fn is_card_merging(self, snapshot: &Snapshot, card: &Card) -> bool {
-        crate::components::activity::is_merging(snapshot, card)
-            || card.active()
-                && !card.resolved()
-                && self.merging_cards.with(|ids| ids.contains(&card.id))
     }
     pub fn notify(self, message: impl Into<String>) {
         let message = message.into();

@@ -2,8 +2,8 @@ use crate::InFlightMutationKind;
 use crate::presenter::{Ui, dispatch_complete, dispatch_complete_concurrent};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use canban_types::{
-    AcpSessionState, AppEvent, Bot, BotCommandInfo, BotMemory, BotScope, ChatContentPart,
-    ChatDeltaPatch, ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThread, ChatThreadSummary,
+    AcpSessionState, AppEvent, Bot, BotCommandInfo, BotScope, ChatContentPart, ChatDeltaPatch,
+    ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThread, ChatThreadSummary,
     GLOBAL_PROJECT_ID, HostConnectionState, HostSummary, MAIN_BOT_ID, MAIN_THREAD_ID,
     OrchestratorConfig, PendingAction, PendingActionStatus, PermissionPreset, Project, ResourceRef,
     RuntimeConfig, Snapshot, ThreadOwner, bot_thread_id, is_global_project_id,
@@ -206,14 +206,6 @@ impl AcpRuntimesState {
     pub fn installed_count(&self) -> usize {
         self.runtimes.iter().filter(|r| r.installed).count()
     }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ChiefFilter {
-    #[default]
-    All,
-    NeedsYou,
-    Briefings,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -434,33 +426,6 @@ pub struct BotSettingsDraft {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BotMemoryDraft {
-    pub bot_id: String,
-    pub content: String,
-    pub revision: u64,
-    pub loading: bool,
-    pub saving: bool,
-    pub dirty: bool,
-    pub error: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct NewBotDraft {
-    pub name: String,
-    pub slug: String,
-    pub host_id: Option<String>,
-    pub acp_agent: String,
-    pub model: Option<String>,
-    pub mode: Option<String>,
-    pub reasoning_effort: Option<String>,
-    pub orchestrator: Option<OrchestratorConfig>,
-    pub role_instruction: String,
-    pub permission_preset: PermissionPreset,
-    pub saving: bool,
-    pub error: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BotCommandsState {
     pub host_id: String,
     pub acp_agent: String,
@@ -474,7 +439,6 @@ pub struct BotCommandsState {
 pub struct State {
     pub selected_thread: Signal<String>,
     pub sidebar_collapsed: Signal<bool>,
-    pub chief_filter: Signal<ChiefFilter>,
     pub needs_you_collapsed: Signal<bool>,
     pub draft: Signal<String>,
     pub drafts_by_thread: Signal<BTreeMap<String, String>>,
@@ -510,16 +474,11 @@ pub struct State {
     pub drawer_open: Signal<bool>,
     pub drawer_tab: Signal<DrawerTab>,
     pub bot_settings: Signal<BotSettingsDraft>,
-    pub bot_memory: Signal<BotMemoryDraft>,
-    pub new_bot_open: Signal<bool>,
-    pub new_bot: Signal<NewBotDraft>,
     pub epoch: Signal<u64>,
     pub delta_seq: Signal<u64>,
     pub delta_log: Stored<VecDeque<(u64, String, ChatDeltaPatch)>>,
     pub composer_focus: Signal<u64>,
     pub bot_search: Signal<String>,
-    pub bot_search_focus: Signal<u64>,
-    pub bot_search_focus_handled: Stored<u64>,
     pub channel: super::channel_state::ChannelState,
     pub orchestration: super::orchestration::OrchestrationInspectorState,
     pending_thread_reloads: Stored<BTreeSet<String>>,
@@ -535,7 +494,6 @@ impl State {
         Self {
             selected_thread: signal(MAIN_THREAD_ID.to_owned()),
             sidebar_collapsed: signal(false),
-            chief_filter: signal(ChiefFilter::All),
             needs_you_collapsed: signal(false),
             draft: signal(String::new()),
             drafts_by_thread: signal(BTreeMap::new()),
@@ -571,16 +529,11 @@ impl State {
             drawer_open: signal(false),
             drawer_tab: signal(DrawerTab::General),
             bot_settings: signal(BotSettingsDraft::default()),
-            bot_memory: signal(BotMemoryDraft::default()),
-            new_bot_open: signal(false),
-            new_bot: signal(NewBotDraft::default()),
             epoch: signal(0),
             delta_seq: signal(0),
             delta_log: stored(VecDeque::new()),
             composer_focus: signal(0),
             bot_search: signal(String::new()),
-            bot_search_focus: signal(0),
-            bot_search_focus_handled: stored(0),
             channel: super::channel_state::ChannelState::new(),
             orchestration: super::orchestration::OrchestrationInspectorState::new(),
             pending_thread_reloads: stored(BTreeSet::new()),
@@ -596,7 +549,6 @@ impl State {
         Self {
             selected_thread: signal(self.selected_thread.get_untracked()),
             sidebar_collapsed: signal(false),
-            chief_filter: signal(ChiefFilter::All),
             needs_you_collapsed: signal(false),
             draft: signal(String::new()),
             pending_send_key: signal(None),
@@ -608,11 +560,8 @@ impl State {
             bot_commands: signal(BotCommandsState::default()),
             drawer_open: signal(false),
             drawer_tab: signal(DrawerTab::General),
-            new_bot_open: signal(false),
             composer_focus: signal(0),
             bot_search: signal(String::new()),
-            bot_search_focus: signal(0),
-            bot_search_focus_handled: stored(0),
             channel: self.channel.for_pane(),
             orchestration: self.orchestration.for_pane(),
             ..self
@@ -1062,10 +1011,6 @@ pub fn is_main_thread_id(thread_id: &str) -> bool {
     bare == MAIN_THREAD_ID || bare == LEGACY_CHIEF_THREAD_ID
 }
 
-pub fn is_chief_thread_id(thread_id: &str) -> bool {
-    is_main_thread_id(thread_id)
-}
-
 pub fn is_main_bot_id(bot_id: &str) -> bool {
     let bare = strip_host_prefix(bot_id);
     bare == MAIN_BOT_ID || bare == LEGACY_CHIEF_BOT_ID
@@ -1073,10 +1018,6 @@ pub fn is_main_bot_id(bot_id: &str) -> bool {
 
 pub fn is_main_bot(bot: &Bot) -> bool {
     is_main_bot_id(&bot.id)
-}
-
-pub fn is_chief_bot(bot: &Bot) -> bool {
-    is_main_bot(bot)
 }
 
 pub fn is_global_project(project_id: &str) -> bool {
@@ -1772,10 +1713,6 @@ pub fn main_display_name(snapshot: &Snapshot) -> String {
         .unwrap_or_else(|| "Bot".to_owned())
 }
 
-pub fn chief_display_name(snapshot: &Snapshot) -> String {
-    main_display_name(snapshot)
-}
-
 pub fn bot_effective_acp_agent(bot: &Bot, runtimes: &AcpRuntimesState) -> String {
     let agent = bot.acp_agent.trim();
     if !agent.is_empty() {
@@ -2316,10 +2253,6 @@ pub fn find_main_thread_id_for_host(snapshot: &Snapshot, host_id: &str) -> Strin
 pub fn find_main_thread_id(snapshot: &Snapshot) -> String {
     let op_host = operating_host_id_from_snapshot(snapshot);
     find_main_thread_id_for_host(snapshot, &op_host)
-}
-
-pub fn find_chief_thread_id(snapshot: &Snapshot) -> String {
-    find_main_thread_id(snapshot)
 }
 
 /// Finds the primary non-external `ChatThreadSummary` owned by `bot` strictly on `bot`'s host.
@@ -4316,13 +4249,6 @@ pub fn close_rename_conversation(ui: Ui) {
 
 pub fn toggle_sidebar(ui: Ui) {
     ui.chats.sidebar_collapsed.update(|c| *c = !*c);
-}
-
-pub fn focus_bot_search(ui: Ui) {
-    if ui.chats.sidebar_collapsed.get_untracked() {
-        ui.chats.sidebar_collapsed.set(false);
-    }
-    ui.chats.bot_search_focus.update(|n| *n += 1);
 }
 
 pub fn init(ui: Ui) {
@@ -7533,24 +7459,6 @@ pub fn qualify_created_bot_value(
     (qualified, resolved_bot_id, resolved_thread_id)
 }
 
-/// Optimistically hydrates a newly created `bot.create` response into `ui.snapshot` and returns
-/// `(resolved_bot_id, resolved_thread_id)` matching `MultiHostClient`'s host qualification rules.
-pub(crate) fn hydrate_created_bot_response(
-    ui: Ui,
-    val: &Value,
-    target_host: &str,
-) -> (String, String) {
-    let (qualified, resolved_bot_id, resolved_thread_id) =
-        qualify_created_bot_value(ui, val, target_host);
-    hydrate_qualified_bot_response(
-        ui,
-        &qualified,
-        target_host,
-        resolved_bot_id,
-        resolved_thread_id,
-    )
-}
-
 /// Qualifies any colliding IDs in a `bot.create` response, records the qualified payload into
 /// `CommittedWrites` (preventing cross-host clobber on overlay), and optimistically hydrates
 /// `ui.snapshot`, returning `(resolved_bot_id, resolved_thread_id)`.
@@ -7831,123 +7739,6 @@ fn open_drawer_for_bot(ui: Ui, bot: Bot, tab: DrawerTab) {
     });
 }
 
-pub fn open_new_bot_modal(ui: Ui, host_id: Option<String>) {
-    let target_host = default_create_bot_host(ui, host_id);
-    ensure_acp_runtimes_for_host(ui, &target_host);
-    let host_rt = acp_runtimes_for_host_untracked(ui, &target_host);
-    let default_agent = default_agent_from_runtimes(&host_rt);
-    batch(move || {
-        ui.chats.new_bot.set(NewBotDraft {
-            name: String::new(),
-            slug: String::new(),
-            host_id: Some(target_host),
-            acp_agent: default_agent,
-            model: None,
-            mode: None,
-            reasoning_effort: None,
-            orchestrator: None,
-            role_instruction: String::new(),
-            permission_preset: PermissionPreset::Auto,
-            saving: false,
-            error: String::new(),
-        });
-        ui.chats.new_bot_open.set(true);
-    });
-}
-
-pub fn close_new_bot_modal(ui: Ui) {
-    ui.chats.new_bot_open.set(false);
-}
-
-pub fn create_new_bot(ui: Ui) {
-    let draft = ui.chats.new_bot.get_untracked();
-    if draft.saving {
-        return;
-    }
-    let name = draft.name.trim().to_owned();
-    if name.is_empty() {
-        ui.chats.new_bot.update(|d| {
-            d.error = "Bot name is required".into();
-        });
-        return;
-    }
-    let target_host = draft
-        .host_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| default_create_bot_host(ui, None));
-    if let Some(offline_err) = offline_remote_host_error(ui, &target_host) {
-        ui.chats.new_bot.update(|d| {
-            d.error = offline_err;
-        });
-        return;
-    }
-    ui.chats.new_bot.update(|d| {
-        d.saving = true;
-        d.error.clear();
-    });
-    let mut params = json!({
-        "name": name,
-        "scope": "specialist",
-        "role_instruction": draft.role_instruction,
-        "permission_mode": draft.permission_preset.as_str(),
-    });
-    if !target_host.is_empty() {
-        params["host_id"] = json!(&target_host);
-    }
-    let acp_agent = draft.acp_agent.trim();
-    if !acp_agent.is_empty() {
-        params["acp_agent"] = json!(acp_agent);
-    }
-    if let Some(model) = draft
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        params["model"] = json!(model);
-    }
-    if let Some(effort) = draft
-        .reasoning_effort
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        params["reasoning_effort"] = json!(effort);
-    }
-    dispatch_complete(ui, "bot.create", params, move |res| match res {
-        Ok(val) => {
-            if let Some(mut d) = ui.chats.new_bot.try_get() {
-                d.saving = false;
-                d.error.clear();
-                let _ = ui.chats.new_bot.try_set(d);
-            }
-            let _ = ui.chats.new_bot_open.try_set(false);
-            let _ = ui
-                .chats
-                .last_created_bot_host
-                .try_set(Some(target_host.clone()));
-            let (_resolved_bot_id, target_tid) =
-                hydrate_created_bot_response(ui, &val, &target_host);
-            ui.notify("Bot created");
-            if !target_tid.is_empty() {
-                open_thread(ui, target_tid);
-            } else if let Some(e) = ui.chats.epoch.try_get() {
-                let _ = ui.chats.epoch.try_set(e.wrapping_add(1));
-            }
-        }
-        Err(err) => {
-            if let Some(mut d) = ui.chats.new_bot.try_get() {
-                d.saving = false;
-                d.error = err;
-                let _ = ui.chats.new_bot.try_set(d);
-            }
-        }
-    });
-}
-
 pub fn switch_drawer_tab(ui: Ui, tab: DrawerTab) {
     ui.chats.drawer_tab.set(tab);
 }
@@ -8021,67 +7812,6 @@ fn resolve_schedule_target_host(ui: Ui, schedule_id: &str) -> String {
     } else {
         op
     }
-}
-
-pub fn load_bot_memory(ui: Ui, bot_id: String) {
-    ui.chats.bot_memory.set(BotMemoryDraft {
-        bot_id: bot_id.clone(),
-        content: String::new(),
-        revision: 0,
-        loading: true,
-        saving: false,
-        dirty: false,
-        error: String::new(),
-    });
-    if !ui.has_rpc_dispatcher() {
-        ui.chats.bot_memory.update(|m| {
-            m.loading = false;
-            m.revision = 1;
-        });
-        return;
-    }
-    let draft_host = ui
-        .chats
-        .bot_settings
-        .with_untracked(|s| s.target_host_id.clone());
-    let target_host = resolve_bot_target_host(ui, &bot_id, &draft_host);
-    let mut params = json!({ "bot_id": bot_id });
-    if !target_host.is_empty() {
-        params["host_id"] = json!(&target_host);
-    }
-    let bid_cb = bot_id;
-    ui.spawn(async move {
-        let res = ui
-            .call_routed_async("bot.memory.get", params, Some(&target_host))
-            .await;
-        match res {
-            Ok(val) => {
-                let mem: BotMemory =
-                    serde_json::from_value(val["memory"].clone()).unwrap_or(BotMemory {
-                        bot_id: bid_cb.clone(),
-                        content: String::new(),
-                        revision: 1,
-                        updated_at: 0,
-                    });
-                let _ = ui.chats.bot_memory.try_set(BotMemoryDraft {
-                    bot_id: bid_cb,
-                    content: mem.content,
-                    revision: mem.revision,
-                    loading: false,
-                    saving: false,
-                    dirty: false,
-                    error: String::new(),
-                });
-            }
-            Err(err) => {
-                if let Some(mut m) = ui.chats.bot_memory.try_get() {
-                    m.loading = false;
-                    m.error = err.to_string();
-                    let _ = ui.chats.bot_memory.try_set(m);
-                }
-            }
-        }
-    });
 }
 
 fn create_bot_from_draft(ui: Ui, draft: BotSettingsDraft) {
@@ -8315,58 +8045,6 @@ pub fn enable_bot(ui: Ui, bot_id: String) {
     });
 }
 
-pub fn toggle_bot_enabled(ui: Ui) {
-    let draft = ui.chats.bot_settings.get_untracked();
-    if draft.bot_id.is_empty()
-        || draft.is_main
-        || draft.saving
-        || ui.is_entity_pending_untracked(&draft.bot_id)
-    {
-        return;
-    }
-    let target_host = resolve_bot_target_host(ui, &draft.bot_id, &draft.target_host_id);
-    let next_enabled = !draft.enabled;
-    let op_id = ui.begin_in_flight(
-        draft.bot_id.clone(),
-        InFlightMutationKind::BotToggle {
-            enabled: next_enabled,
-        },
-    );
-    ui.chats.bot_settings.update(|s| {
-        s.saving = true;
-        s.enabled = next_enabled;
-        s.error.clear();
-    });
-    let mut params = json!({ "bot_id": draft.bot_id, "enabled": next_enabled });
-    if !target_host.is_empty() {
-        params["host_id"] = json!(&target_host);
-    }
-    dispatch_complete_concurrent(ui, "bot.update", params, move |res| match res {
-        Ok(_) => {
-            ui.finish_in_flight(op_id, true, None);
-            if let Some(mut s) = ui.chats.bot_settings.try_get() {
-                s.saving = false;
-                s.enabled = next_enabled;
-                let _ = ui.chats.bot_settings.try_set(s);
-            }
-            ui.notify(if next_enabled {
-                "Bot enabled"
-            } else {
-                "Bot disabled"
-            });
-        }
-        Err(err) => {
-            ui.finish_in_flight(op_id, false, Some(format!("Failed to update Bot: {err}")));
-            if let Some(mut s) = ui.chats.bot_settings.try_get() {
-                s.saving = false;
-                s.enabled = !next_enabled;
-                s.error = err;
-                let _ = ui.chats.bot_settings.try_set(s);
-            }
-        }
-    });
-}
-
 pub fn delete_bot(ui: Ui) {
     let draft = ui.chats.bot_settings.get_untracked();
     if draft.bot_id.is_empty()
@@ -8530,72 +8208,6 @@ pub fn run_bot_schedule(ui: Ui, schedule_id: String) {
         Ok(_) => ui.notify("Schedule triggered"),
         Err(err) => ui.notify_error(format!("Failed to trigger schedule: {err}")),
     });
-}
-
-pub fn save_bot_memory(ui: Ui) {
-    let draft = ui.chats.bot_memory.get_untracked();
-    if draft.bot_id.is_empty() || draft.saving {
-        return;
-    }
-    let draft_host = ui
-        .chats
-        .bot_settings
-        .with_untracked(|s| s.target_host_id.clone());
-    let target_host = resolve_bot_target_host(ui, &draft.bot_id, &draft_host);
-    ui.chats.bot_memory.update(|m| {
-        m.saving = true;
-        m.error.clear();
-    });
-    let mut params = json!({
-        "bot_id": draft.bot_id,
-        "content": draft.content,
-    });
-    if !target_host.is_empty() {
-        params["host_id"] = json!(&target_host);
-    }
-    if draft.revision > 0 {
-        params["expected_revision"] = json!(draft.revision);
-    }
-    dispatch_complete(ui, "bot.memory.update", params, move |res| match res {
-        Ok(val) => {
-            let rev = val["memory"]["revision"]
-                .as_u64()
-                .unwrap_or(draft.revision + 1);
-            if let Some(mut m) = ui.chats.bot_memory.try_get() {
-                m.saving = false;
-                m.dirty = false;
-                m.revision = rev;
-                m.error.clear();
-                let _ = ui.chats.bot_memory.try_set(m);
-            }
-            ui.notify("Bot memory saved");
-        }
-        Err(err) => {
-            if let Some(mut m) = ui.chats.bot_memory.try_get() {
-                m.saving = false;
-                m.error = err.to_string();
-                let _ = ui.chats.bot_memory.try_set(m);
-            }
-        }
-    });
-}
-
-pub fn thread_is_briefing_message(msg: &ChatMessage) -> bool {
-    msg.parts.iter().any(|p| match p {
-        ChatContentPart::RichEmbed(e) => {
-            e.kind.contains("briefing") || e.kind.contains("digest") || e.kind.contains("summary")
-        }
-        ChatContentPart::Text { text } => {
-            text.starts_with("# Briefing") || text.starts_with("## Briefing")
-        }
-        _ => false,
-    })
-}
-
-pub fn message_has_action_card(msg: &ChatMessage) -> bool {
-    msg.parts
-        .iter()
-        .any(|p| matches!(p, ChatContentPart::ActionCard(_)))
 }
 
 pub fn open_resource_ref(ui: Ui, resource: &ResourceRef) {

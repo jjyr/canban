@@ -15,7 +15,6 @@ use nsh_core::element::desktop::popup_menu_at;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct SwarmTabBadge {
     pub(super) visible: bool,
-    pub(super) has_active: bool,
     pub(super) working: u16,
     pub(super) total: u16,
     pub(super) subagents: u16,
@@ -72,7 +71,6 @@ pub(super) fn swarm_tab_badge(ui: Ui) -> SwarmTabBadge {
     let visible = pinned || active_tab || has_target || has_active;
     SwarmTabBadge {
         visible,
-        has_active,
         working,
         total,
         subagents,

@@ -29,10 +29,6 @@ pub fn open(ui: Ui, name: &str) {
     ui.terminal_focus.update(|n| *n += 1);
 }
 pub fn host(ui: Ui) -> String {
-    let pinned = ui.usage_host.get();
-    if !pinned.is_empty() {
-        return pinned;
-    }
     ui.active_project_host_tracked()
 }
 pub fn init(ui: Ui) {
@@ -480,10 +476,6 @@ pub(crate) fn terminal_appearance_group(ui: Ui) -> impl IntoElement {
         }))
         .row(font_family_row)
         .row(font_size_row)
-}
-
-pub fn terminal_settings(ui: Ui) -> impl IntoElement {
-    settings_section("Terminal", "").child(terminal_appearance_group(ui))
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UsageTrigger {
@@ -1027,25 +1019,6 @@ pub fn terminal_theme() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn quota_countdown_tracks_its_window_and_handles_subday_and_invalid_resets() {
-        let mut window = json!({"used":22,"resets_at":"2026-11-16T00:00:00Z"});
-        let now = chrono::DateTime::parse_from_rfc3339("2026-11-09T00:00:00Z")
-            .unwrap()
-            .timestamp() as u64;
-        assert_eq!(window_summary(&window, now, false), "22% · 7d");
-        assert_eq!(window_summary(&window, now + 2 * 86400, false), "22% · 5d");
-        assert_eq!(
-            window_summary(&window, now + 7 * 86400 - 3600, false),
-            "22% · 1h"
-        );
-        assert_eq!(
-            window_summary(&window, now + 7 * 86400, true),
-            "22% · due · stale"
-        );
-        window["resets_at"] = json!("invalid");
-        assert_eq!(window_summary(&window, now, false), "22%");
-    }
 
     #[test]
     fn preferences_patch_updates_and_clears_keys_immediately() {

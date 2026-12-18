@@ -11,7 +11,7 @@ pub mod state;
 mod view;
 
 pub use state::{
-    ChatImageAttachment, ChiefFilter, DrawerTab, INPUT_HISTORY_CAP, InputHistory, MachineChatGroup,
+    ChatImageAttachment, DrawerTab, INPUT_HISTORY_CAP, InputHistory, MachineChatGroup,
     MachineProjectGroup, PendingTurnState, QueuedChatMessage, State, caret_on_first_line,
     caret_on_last_line, composer_history_down, composer_history_up, conversation_scope_host,
     create_conversation, creating_conversation_scopes, delete_conversation,

@@ -1706,20 +1706,6 @@ fn activity_panel(
     })
 }
 
-/// Production row reused by Gallery. Destination controls remain available without hover.
-pub fn agent_row(ui: Ui, row: OverviewRow, selected: bool) -> impl IntoElement {
-    let prepared = ui.snapshot.with_untracked(|s| {
-        ui.index.with_untracked(|idx| {
-            ui.reminder_counts.with_untracked(|counts| {
-                ui.runtimes.with_untracked(|profiles| {
-                    prepare_overview_row(ui, s, idx, counts, profiles, row, true)
-                })
-            })
-        })
-    });
-    render_prepared_overview_row(ui, prepared, Some(selected), stored(true))
-}
-
 pub fn describe_standalone_terminal(
     entry: &crate::terminals::Entry,
     is_config: bool,

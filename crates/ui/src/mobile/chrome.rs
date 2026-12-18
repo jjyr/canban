@@ -1403,32 +1403,6 @@ pub fn compute_mobile_ambient_status(
     )
 }
 
-#[allow(dead_code)]
-pub(crate) fn active_mobile_header_reconnect_status(
-    ui: Ui,
-    scope_host_id: Option<&str>,
-) -> Option<MobileHeaderReconnectStatus> {
-    #[cfg(target_arch = "wasm32")]
-    let ws_label = if crate::backend_web::ws_banner_visible() {
-        match crate::backend_web::ws_connection_state() {
-            crate::backend_web::WsConnectionState::Disconnected => Some("Offline"),
-            crate::backend_web::WsConnectionState::Reconnecting => Some("Reconnecting…"),
-            crate::backend_web::WsConnectionState::Connected => None,
-        }
-    } else {
-        None
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    let ws_label: Option<&str> = None;
-
-    let hosts = mobile_hosts(ui);
-    let scoped: Vec<HostSummary> = match scope_host_id {
-        Some(hid) => hosts.into_iter().filter(|h| h.id == hid).collect(),
-        None => hosts,
-    };
-    compute_mobile_header_reconnect_status(ws_label, &scoped, ui.now_ms())
-}
-
 pub(crate) fn active_mobile_ambient_status(
     ui: Ui,
     scope_host_id: Option<&str>,
@@ -1452,38 +1426,6 @@ pub(crate) fn active_mobile_ambient_status(
         None => hosts,
     };
     compute_mobile_ambient_status(ws_label, &scoped, ui.now_ms())
-}
-
-#[allow(dead_code)]
-pub(crate) fn trigger_mobile_reconnect_action(
-    ui: Ui,
-    state: MobileState,
-    action: &MobileReconnectAction,
-) {
-    trigger_haptic(Haptic::Selection);
-    match action {
-        MobileReconnectAction::RetryWebSocket => {
-            #[cfg(target_arch = "wasm32")]
-            crate::backend_web::retry_ws_connect();
-            #[cfg(not(target_arch = "wasm32"))]
-            crate::hosts::reconnect_host(ui, None);
-        }
-        MobileReconnectAction::ReconnectHost(host_id) => {
-            #[cfg(target_arch = "wasm32")]
-            {
-                let _ = (ui, host_id);
-                crate::backend_web::retry_ws_connect();
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            crate::hosts::reconnect_host(ui, host_id.clone());
-        }
-        MobileReconnectAction::OpenSyncConflicts => {
-            state.open_sheet(MobileSheet::SyncConflicts);
-        }
-        MobileReconnectAction::OpenHostDetail(host_id) => {
-            state.push_host_detail(host_id.clone());
-        }
-    }
 }
 
 /// Native iOS navigation-bar `HeaderItem` for the ambient network & sync indicator.

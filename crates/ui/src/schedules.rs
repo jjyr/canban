@@ -133,33 +133,6 @@ impl ScheduleItem {
             .map(|tz| tz.canonical_label())
             .unwrap_or_else(|_| self.rule.timezone.clone().unwrap_or_else(|| "Local".into()))
     }
-
-    pub fn mode_badge_text(&self, stages: &[(String, String)]) -> String {
-        if let Some(card_cfg) = &self.rule.card {
-            let col_id = card_cfg
-                .column
-                .as_deref()
-                .filter(|c| !c.trim().is_empty())
-                .or_else(|| stages.first().map(|(id, _)| id.as_str()))
-                .unwrap_or("backlog");
-            let col_name = stages
-                .iter()
-                .find(|(id, _)| id == col_id)
-                .map(|(_, name)| name.as_str())
-                .unwrap_or(col_id);
-            format!("Card → {col_name}")
-        } else if self.starts_with_script {
-            if let Some(prof) = &self.profile_id {
-                format!("Script → @{prof}")
-            } else {
-                "Script".into()
-            }
-        } else if let Some(prof) = &self.profile_id {
-            format!("Terminal Agent · @{prof}")
-        } else {
-            "Terminal Agent".into()
-        }
-    }
 }
 
 pub const GLOBAL_SCOPE_PREFIX: &str = "global:";

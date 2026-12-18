@@ -90,15 +90,6 @@ pub const CREATE_CARD: Command = Command {
     keywords: "submit",
 };
 
-pub const SEND_COMMENT: Command = Command {
-    id: "send-comment",
-    title: "Send comment",
-    key: shortcuts::SUBMIT_KEY,
-    display: platform_str!("Enter / ⌘Enter", "Enter / Ctrl+Enter"),
-    context: "Card comment",
-    keywords: "reply",
-};
-
 pub const CATALOG: &[Command] = &[
     Command {
         id: "toggle-sidebar",
@@ -1000,7 +991,6 @@ pub fn execute(ui: Ui, id: &str) {
             ui.card_submit.update(|n| *n += 1)
         }
         "save-card" => ui.task_submit.update(|n| *n += 1),
-        "send-comment" if ui.current_card().is_some() => ui.comment_submit.update(|n| *n += 1),
         "quick-open" => ui.show_search(false),
         "shortcuts" => {
             ui.utility_popup.set(String::new());

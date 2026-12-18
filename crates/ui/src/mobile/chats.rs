@@ -3669,16 +3669,6 @@ pub(super) fn thread_acp_label(ui: Ui, thread_id: &str) -> String {
 /// Reusable mobile Conversation body (ACP engine bar, Needs You strip, streaming feed,
 /// `/` slash command & skill picker, and unified Composer) shared by `pushed_page` and
 /// `mobile/card.rs` (`CardSegment::Conversation`).
-#[allow(dead_code)]
-pub(super) fn embedded_thread_view(
-    ui: Ui,
-    state: MobileState,
-    thread_id: String,
-    top_slot: Option<AnyElement>,
-) -> View {
-    embedded_thread_view_with_settings(ui, state, thread_id, top_slot, signal(false))
-}
-
 pub(super) fn embedded_thread_view_with_settings(
     ui: Ui,
     state: MobileState,

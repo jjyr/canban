@@ -43,9 +43,6 @@ pub const MAX_INLINE_SWARM_VISIBLE_WORKERS: usize = 6;
 /// Default page size for paginated `swarm.board.list` and `agent.run.transcript` RPCs.
 pub const ORCHESTRATION_PAGE_LIMIT: usize = 50;
 
-/// Default width (in points) for the Desktop Orchestration Inspector right pane (min 340pt).
-pub const DEFAULT_INSPECTOR_LEFT_WIDTH: f32 = 400.0;
-
 // ---------------------------------------------------------------------------
 // State Model
 // ---------------------------------------------------------------------------
@@ -160,7 +157,6 @@ struct SwarmListRpcResponse {
 pub struct OrchestrationInspectorState {
     pub target: Signal<Option<InspectorTarget>>,
     pub tab: Signal<InspectorTab>,
-    pub pane_width: Signal<f32>,
     pub swarm_list: Signal<SwarmListData>,
     pub swarm_data: Signal<SwarmInspectorData>,
     pub board_data: Signal<BoardInspectorData>,
@@ -194,7 +190,6 @@ impl OrchestrationInspectorState {
         Self {
             target: signal(None),
             tab: signal(InspectorTab::Board),
-            pane_width: signal(DEFAULT_INSPECTOR_LEFT_WIDTH),
             swarm_list: signal(SwarmListData::default()),
             swarm_data: signal(SwarmInspectorData::default()),
             board_data: signal(BoardInspectorData::default()),

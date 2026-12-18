@@ -914,13 +914,6 @@ fn render_code_block(language: String, code: String, on_copy: impl Fn() + 'stati
         }))
 }
 
-/// Rich read-only Markdown: renders prose (headings, inline code, lists, blockquotes, tables)
-/// via NSH's Markdown TextView and fenced code blocks with a language header, monospace font,
-/// horizontal scrolling, and a one-click Copy button.
-pub fn rich_reader(body: &str, on_copy: impl Fn() + Clone + 'static) -> View {
-    rich_reader_with_links(body, on_copy, |_| {})
-}
-
 /// Rich read-only Markdown with a link-press callback wired onto every rendered prose segment.
 pub fn rich_reader_with_links(
     body: &str,
@@ -1320,57 +1313,6 @@ impl MarkdownInput {
             .overflow_hidden()
             .justify_center()
             .child(source)
-    }
-    pub fn render_write_only(
-        self,
-        value: Signal<String>,
-        source: impl IntoElement,
-        compact: bool,
-        max_height: Signal<f32>,
-    ) -> View {
-        let root = element_ref();
-        root.on_focus_in(move || self.active.set(true));
-        root.on_focus_out(move || {
-            if !self.held.get_untracked() {
-                self.active.set(false);
-            }
-        });
-        let expanded = computed(move || {
-            !compact || self.active.get() || self.held.get() || value.with(|v| !v.is_empty())
-        });
-        let height = computed(move || {
-            if !expanded.get() {
-                return 44.;
-            }
-            if !compact {
-                return max_height.get().max(120.);
-            }
-            let lines = value.with(|v| v.lines().count());
-            (64. + lines.saturating_sub(2) as f32 * 20.).min(max_height.get().max(64.))
-        });
-        let previous_size = stored(None::<(bool, f32)>);
-        effect(move || {
-            let next = (expanded.get(), height.get());
-            if let Some(before) = previous_size.replace(Some(next))
-                && (before.0 != next.0 || (before.1 - next.1).abs() > 0.5)
-            {
-                super::motion::layout(root, super::motion::COMPOSER);
-            }
-        });
-        view()
-            .element_ref(&root)
-            .min_w(px(0.))
-            .rounded(px(RADIUS))
-            .border_1()
-            .border_color(move || if self.focused.get() { ACCENT } else { BORDER })
-            .bg(INSET)
-            .overflow_hidden()
-            .child(
-                view()
-                    .h(move || px(height.get()))
-                    .overflow_hidden()
-                    .child(source),
-            )
     }
     /// Borderless write-only editor for embedding inside a unified outer composer container.
     /// Relies on the editor's native `min_rows`/`max_rows` layout so newlines never race a

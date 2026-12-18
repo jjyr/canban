@@ -14,8 +14,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DISPLAY_INSTALL_COMMAND: &str = "curl -fsSL https://releases.herdr.dev/core/install.sh | sh";
-
 static QUIT: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 static UI_RECORD: OnceLock<std::path::PathBuf> = OnceLock::new();
 static ERROR: OnceLock<String> = OnceLock::new();
@@ -464,39 +462,6 @@ enum BootEvent {
         cards: Option<usize>,
         elapsed_ms: u64,
     },
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct HerdrSetupView {
-    pub home: String,
-    pub api_version: u32,
-    pub installed: bool,
-    pub default_hc: bool,
-    pub configured_hc: String,
-    pub resolved_hc: Option<String>,
-    pub install_command: String,
-    pub error: Option<String>,
-    pub installing: bool,
-    pub checking: bool,
-    pub logs: Vec<String>,
-}
-
-impl Default for HerdrSetupView {
-    fn default() -> Self {
-        Self {
-            home: "~/.canban".into(),
-            api_version: canban_app_server::API_VERSION,
-            installed: false,
-            default_hc: true,
-            configured_hc: "hc".into(),
-            resolved_hc: None,
-            install_command: DISPLAY_INSTALL_COMMAND.into(),
-            error: None,
-            installing: false,
-            checking: false,
-            logs: Vec::new(),
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -1370,211 +1335,6 @@ pub fn checking_screen(boot: Signal<BootProgress>, elapsed_ms: Signal<u64>) -> i
     )
 }
 
-/// Production Herdr Core startup setup surface, also exercised in the native Gallery.
-pub fn herdr_setup_screen(
-    state: HerdrSetupView,
-    copy_status: Signal<String>,
-    on_install: impl Fn() + 'static,
-    on_check: impl Fn() + 'static,
-    on_copy: impl Fn() + 'static,
-) -> impl IntoElement {
-    let busy = state.installing || state.checking;
-    let has_failed_logs = !state.installing && !state.logs.is_empty() && state.error.is_some();
-    let title = if state.installing {
-        "Installing Herdr Core…"
-    } else if state.installed {
-        "Herdr Core Unavailable"
-    } else {
-        "Install Herdr Core"
-    };
-    let subtitle = if state.installing {
-        "Downloading and installing the Herdr Core runtime (`hc`). Your workspace will open automatically once verified."
-    } else if state.installed {
-        "The Herdr Core binary was found on disk, but Canban could not connect to its daemon. Check its status or reinstall."
-    } else {
-        "Canban uses Herdr Core (`hc`) to supervise persistent Agent terminals and local shells across restarts."
-    };
-
-    let herdr_step_state = if state.installing || state.checking {
-        StepState::Active
-    } else if state.installed || has_failed_logs {
-        StepState::Error
-    } else {
-        StepState::Attention
-    };
-    let herdr_step_detail = if state.installing {
-        "Installing to ~/.local/bin/hc…".to_owned()
-    } else if state.checking {
-        "Checking hc runtime…".to_owned()
-    } else if let Some(resolved) = &state.resolved_hc {
-        format!("Unreachable ({resolved})")
-    } else if state.default_hc {
-        "Not installed (`hc` not found)".to_owned()
-    } else {
-        format!("Missing configured path (`{}`)", state.configured_hc)
-    };
-
-    let notice_tone = if state.installed || has_failed_logs {
-        Tone::Danger
-    } else {
-        Tone::Attention
-    };
-    let notice_message = state.error.clone().unwrap_or_else(|| {
-        "Herdr Core (`hc`) was not found on this machine. Click Install Herdr Core to install it automatically, or install it in your terminal and click Check.".into()
-    });
-
-    let install_label = if state.installing {
-        "Installing…"
-    } else if has_failed_logs {
-        "Retry Install"
-    } else if state.installed {
-        "Reinstall Herdr Core"
-    } else {
-        "Install Herdr Core"
-    };
-    let check_label = if state.checking {
-        "Checking…"
-    } else {
-        "Check"
-    };
-
-    let mut card = panel()
-        .w_full()
-        .max_w(px(720.))
-        .gap_4()
-        .child(heading(title))
-        .child(muted(subtitle))
-        .child(startup_checklist(
-            StepState::Ready,
-            format!("Running · API v{}", state.api_version),
-            herdr_step_state,
-            herdr_step_detail,
-        ));
-
-    if !state.installing {
-        card = card.child(notice(notice_message, notice_tone));
-    }
-
-    if !state.default_hc && !state.installed {
-        card = card.child(muted(format!(
-            "Note: `config/agents.json` configures a custom `hc` path (`{}`). Installing via the official script places `hc` in `~/.local/bin/hc`; restore `\"hc\"` or place the binary at the configured path before clicking Check.",
-            state.configured_hc
-        )));
-    }
-
-    if !state.logs.is_empty() {
-        let log_lines = state
-            .logs
-            .iter()
-            .rev()
-            .take(8)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .map(|line| format!("> {line}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        card = card.child(
-            view().gap_1p5().child(muted("Installer output")).child(
-                scroll()
-                    .max_h(px(140.))
-                    .bg(INSET)
-                    .border_1()
-                    .border_color(BORDER)
-                    .rounded(px(RADIUS))
-                    .px_3()
-                    .py_2()
-                    .child(
-                        read_text(log_lines)
-                            .font_family(MONO_FONT)
-                            .text_size(px(CAPTION_SIZE))
-                            .text_color(MUTED),
-                    ),
-            ),
-        );
-    }
-
-    let command_text = state.install_command.clone();
-    card = card.child(
-        view()
-            .gap_1p5()
-            .child(muted("Manual terminal install command"))
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .bg(INSET)
-                    .border_1()
-                    .border_color(BORDER)
-                    .rounded(px(RADIUS))
-                    .child(
-                        read_text(command_text)
-                            .flex_1()
-                            .min_w(px(0.))
-                            .font_family(MONO_FONT)
-                            .text_size(px(CAPTION_SIZE))
-                            .text_color(TEXT),
-                    )
-                    .child(compact_action(
-                        move || -> SharedString {
-                            let st = copy_status.get();
-                            if st.is_empty() {
-                                "Copy".into()
-                            } else {
-                                st.into()
-                            }
-                        },
-                        Variant::Secondary,
-                        move |_| on_copy(),
-                    )),
-            ),
-    );
-
-    card = card.child(muted(format!("Home: {}", state.home)));
-
-    let mut actions = view().flex_row().flex_wrap().items_center().gap_2();
-    if state.default_hc {
-        actions = actions.child(
-            action_with_icon(Icon::Update, install_label, Variant::Primary, move |_| {
-                on_install()
-            })
-            .disabled(busy),
-        );
-        actions = actions.child(
-            action_with_icon(Icon::Refresh, check_label, Variant::Secondary, move |_| {
-                on_check()
-            })
-            .disabled(busy),
-        );
-    } else {
-        actions = actions.child(
-            action_with_icon(Icon::Refresh, check_label, Variant::Primary, move |_| {
-                on_check()
-            })
-            .disabled(busy),
-        );
-        actions = actions.child(
-            action_with_icon(
-                Icon::Update,
-                "Install Default Herdr Core",
-                Variant::Secondary,
-                move |_| on_install(),
-            )
-            .disabled(busy),
-        );
-    }
-    actions = actions
-        .child(view().flex_1())
-        .child(action("Quit", Variant::Quiet, |_| {
-            nsh_core::element::desktop::quit()
-        }));
-
-    startup_frame(card.child(actions))
-}
-
 #[component]
 fn StartupError() -> impl IntoElement {
     canban_ui_kit::tokens::install_theme();
@@ -1611,14 +1371,6 @@ fn StartupError() -> impl IntoElement {
         .into_element();
     }
     error_screen(home, ERROR.get().cloned().unwrap_or_default()).into_element()
-}
-
-pub fn backend_update_screen<F, Fut>(home: String, detail: String, update: F) -> impl IntoElement
-where
-    F: Fn() -> Fut + 'static,
-    Fut: std::future::Future<Output = Result<()>> + 'static,
-{
-    backend_update_screen_auto(home, detail, false, update)
 }
 
 pub fn backend_update_screen_auto<F, Fut>(
