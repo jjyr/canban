@@ -1,0 +1,972 @@
+use crate::chats::state::{self, AcpRuntimesState};
+use crate::presenter::Ui;
+use canban_runtimes::{
+    InteractiveControlCaps, RuntimeOrchestrationCaps, SubagentSupport, SwarmSupport,
+};
+use canban_types::{
+    AgentRunRecord, AgentRunStatus, ChatContentPart, ChildTranscriptItem, PendingAction,
+    SubagentVisibilityTier, SwarmBoardMessageRecord, SwarmGroupRecord, SwarmPlanProgress,
+    SwarmPlanStep, SwarmStatus, SwarmWorkerSummary, ThreadOrchestrationBadge,
+};
+use canban_ui_kit::tokens::*;
+use nsh_core::prelude::*;
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Maximum inline roster rows shown inside `SwarmAnchor` before `+N more`.
+pub const MAX_INLINE_SWARM_VISIBLE_WORKERS: usize = 6;
+
+/// Default page size for paginated `swarm.board.list` and `agent.run.transcript` RPCs.
+pub const ORCHESTRATION_PAGE_LIMIT: usize = 50;
+
+// ---------------------------------------------------------------------------
+// State Model
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InspectorTab {
+    #[default]
+    Roster,
+    Board,
+    Transcript,
+}
+
+impl InspectorTab {
+    pub fn index(self) -> usize {
+        match self {
+            Self::Roster => 0,
+            Self::Board => 1,
+            Self::Transcript => 2,
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Board,
+            2 => Self::Transcript,
+            _ => Self::Roster,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InspectorTarget {
+    Swarm {
+        thread_id: String,
+        swarm_id: String,
+        title: String,
+    },
+    Subagent {
+        thread_id: String,
+        run_id: String,
+        role: String,
+        message_id: Option<String>,
+    },
+}
+
+impl InspectorTarget {
+    pub fn thread_id(&self) -> &str {
+        match self {
+            Self::Swarm { thread_id, .. } | Self::Subagent { thread_id, .. } => thread_id,
+        }
+    }
+
+    pub fn is_swarm(&self) -> bool {
+        matches!(self, Self::Swarm { .. })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SwarmInspectorData {
+    pub thread_id: String,
+    pub swarm_id: String,
+    pub loading: bool,
+    pub error: String,
+    pub swarm: Option<SwarmGroupRecord>,
+    pub roster: Vec<AgentRunRecord>,
+    pub plan_steps: Vec<SwarmPlanStep>,
+    pub board_head_seq: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BoardInspectorData {
+    pub swarm_id: String,
+    pub loading: bool,
+    pub loading_older: bool,
+    pub error: String,
+    pub messages: Vec<SwarmBoardMessageRecord>,
+    pub head_seq: u64,
+    pub has_more: bool,
+    pub last_seen_seq: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TranscriptInspectorData {
+    pub thread_id: String,
+    pub root_run_id: String,
+    pub selected_run_id: String,
+    pub loading: bool,
+    pub loading_older: bool,
+    pub error: String,
+    pub run: Option<AgentRunRecord>,
+    pub nested_runs: Vec<AgentRunRecord>,
+    pub items: Vec<ChildTranscriptItem>,
+    pub has_more: bool,
+    pub source: String,
+    pub target_thread_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SwarmListData {
+    pub loading: bool,
+    pub loaded_once: bool,
+    pub swarms: Vec<SwarmGroupRecord>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct SwarmListRpcResponse {
+    #[serde(default)]
+    pub(super) swarms: Vec<SwarmGroupRecord>,
+}
+
+#[derive(Clone, Copy)]
+pub struct OrchestrationInspectorState {
+    pub target: Signal<Option<InspectorTarget>>,
+    pub tab: Signal<InspectorTab>,
+    pub swarm_list: Signal<SwarmListData>,
+    pub swarm_data: Signal<SwarmInspectorData>,
+    pub board_data: Signal<BoardInspectorData>,
+    pub transcript_data: Signal<TranscriptInspectorData>,
+    pub board_worker_filter: Signal<Option<String>>,
+    pub swarm_steer_draft: Signal<String>,
+    pub expanded_trace_items: Signal<BTreeSet<String>>,
+    pub board_follow: Stored<bool>,
+    pub transcript_follow: Stored<bool>,
+    pub steer_draft: Signal<String>,
+    pub control_busy: Signal<BTreeSet<String>>,
+    pub control_error: Signal<String>,
+    pub inline_steer_open: Signal<Option<String>>,
+    pub inline_steer_draft: Signal<String>,
+    pub delta_epoch: Signal<u64>,
+    pub(super) swarm_list_gen: Stored<u64>,
+    pub(super) swarm_gen: Stored<u64>,
+    pub(super) board_gen: Stored<u64>,
+    pub(super) nested_gen: Stored<u64>,
+    pub(super) transcript_gen: Stored<u64>,
+}
+
+impl Default for OrchestrationInspectorState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OrchestrationInspectorState {
+    pub fn new() -> Self {
+        Self {
+            target: signal(None),
+            tab: signal(InspectorTab::Board),
+            swarm_list: signal(SwarmListData::default()),
+            swarm_data: signal(SwarmInspectorData::default()),
+            board_data: signal(BoardInspectorData::default()),
+            transcript_data: signal(TranscriptInspectorData::default()),
+            board_worker_filter: signal(None),
+            swarm_steer_draft: signal(String::new()),
+            expanded_trace_items: signal(BTreeSet::new()),
+            board_follow: stored(true),
+            transcript_follow: stored(true),
+            steer_draft: signal(String::new()),
+            control_busy: signal(BTreeSet::new()),
+            control_error: signal(String::new()),
+            inline_steer_open: signal(None),
+            inline_steer_draft: signal(String::new()),
+            delta_epoch: signal(0),
+            swarm_list_gen: stored(0),
+            swarm_gen: stored(0),
+            board_gen: stored(0),
+            nested_gen: stored(0),
+            transcript_gen: stored(0),
+        }
+    }
+
+    pub fn for_pane(self) -> Self {
+        Self::new()
+    }
+
+    pub fn is_open(self) -> bool {
+        self.target.with(Option::is_some)
+    }
+
+    pub fn is_open_untracked(self) -> bool {
+        self.target.with_untracked(Option::is_some)
+    }
+
+    pub fn close(self) {
+        self.bump_all_gens();
+        batch(move || {
+            let _ = self.target.try_set(None);
+            let _ = self.control_error.try_set(String::new());
+            let _ = self.inline_steer_open.try_set(None);
+            let _ = self.board_worker_filter.try_set(None);
+            let _ = self.swarm_steer_draft.try_set(String::new());
+            let _ = self.expanded_trace_items.try_set(BTreeSet::new());
+            let _ = self.swarm_data.try_set(SwarmInspectorData::default());
+            let _ = self.board_data.try_set(BoardInspectorData::default());
+            let _ = self
+                .transcript_data
+                .try_set(TranscriptInspectorData::default());
+        });
+        self.board_follow.replace(true);
+        self.transcript_follow.replace(true);
+    }
+
+    pub(super) fn bump_gen(slot: Stored<u64>) -> u64 {
+        let next = slot.with(|g| g.wrapping_add(1));
+        slot.replace(next);
+        next
+    }
+
+    pub(super) fn bump_all_gens(self) {
+        let _ = Self::bump_gen(self.swarm_gen);
+        let _ = Self::bump_gen(self.board_gen);
+        let _ = Self::bump_gen(self.nested_gen);
+        let _ = Self::bump_gen(self.transcript_gen);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure Visual Semantics & State-Transition Helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentRunVisualState {
+    Running,
+    Waiting,
+    WaitingPermission,
+    Completed,
+    Failed,
+    Stopped,
+    Delegated,
+    Cancelled,
+}
+
+pub fn classify_agent_run_status(status: &str) -> AgentRunVisualState {
+    classify_agent_run_enum(AgentRunStatus::from_str_lossy(status))
+}
+
+pub fn classify_agent_run_enum(status: AgentRunStatus) -> AgentRunVisualState {
+    match status {
+        AgentRunStatus::PendingInit | AgentRunStatus::Running => AgentRunVisualState::Running,
+        AgentRunStatus::Waiting => AgentRunVisualState::Waiting,
+        AgentRunStatus::WaitingPermission => AgentRunVisualState::WaitingPermission,
+        AgentRunStatus::Completed => AgentRunVisualState::Completed,
+        AgentRunStatus::Failed => AgentRunVisualState::Failed,
+        AgentRunStatus::Stopped => AgentRunVisualState::Stopped,
+        AgentRunStatus::Delegated => AgentRunVisualState::Delegated,
+        AgentRunStatus::Cancelled => AgentRunVisualState::Cancelled,
+    }
+}
+
+pub fn agent_run_rail_color(state: AgentRunVisualState) -> ThemeColor {
+    match state {
+        AgentRunVisualState::Running => ACCENT,
+        AgentRunVisualState::WaitingPermission => ATTENTION,
+        AgentRunVisualState::Failed => DANGER,
+        AgentRunVisualState::Completed
+        | AgentRunVisualState::Waiting
+        | AgentRunVisualState::Stopped
+        | AgentRunVisualState::Delegated
+        | AgentRunVisualState::Cancelled => BORDER,
+    }
+}
+
+pub fn agent_run_glyph(state: AgentRunVisualState) -> (&'static str, ThemeColor) {
+    match state {
+        AgentRunVisualState::Running => ("●", ACCENT),
+        AgentRunVisualState::Waiting => ("◌", MUTED),
+        AgentRunVisualState::WaitingPermission => ("◉", ATTENTION),
+        AgentRunVisualState::Completed => ("✓", SUCCESS),
+        AgentRunVisualState::Failed => ("×", DANGER),
+        AgentRunVisualState::Stopped => ("‖", MUTED),
+        AgentRunVisualState::Delegated => ("→", MUTED),
+        AgentRunVisualState::Cancelled => ("–", MUTED),
+    }
+}
+
+pub fn agent_run_status_label(state: AgentRunVisualState) -> &'static str {
+    match state {
+        AgentRunVisualState::Running => "Running",
+        AgentRunVisualState::Waiting => "Waiting",
+        AgentRunVisualState::WaitingPermission => "Approval",
+        AgentRunVisualState::Completed => "Done",
+        AgentRunVisualState::Failed => "Failed",
+        AgentRunVisualState::Stopped => "Stopped",
+        AgentRunVisualState::Delegated => "Delegated",
+        AgentRunVisualState::Cancelled => "Cancelled",
+    }
+}
+
+pub fn swarm_rail_color(status: SwarmStatus, attention_count: u16) -> ThemeColor {
+    if attention_count > 0 || status == SwarmStatus::Failed {
+        ATTENTION
+    } else {
+        match status {
+            SwarmStatus::Active => ACCENT,
+            SwarmStatus::Waiting => BORDER,
+            SwarmStatus::Completed => SUCCESS,
+            SwarmStatus::Failed => ATTENTION,
+            SwarmStatus::Cancelled => BORDER,
+        }
+    }
+}
+
+pub fn swarm_status_label(status: SwarmStatus) -> &'static str {
+    match status {
+        SwarmStatus::Active => "ACTIVE",
+        SwarmStatus::Waiting => "WAITING",
+        SwarmStatus::Completed => "COMPLETED",
+        SwarmStatus::Failed => "FAILED",
+        SwarmStatus::Cancelled => "CANCELLED",
+    }
+}
+
+pub fn truncate_inline(raw: &str, max_chars: usize) -> String {
+    let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.chars().count() <= max_chars {
+        compact
+    } else {
+        let prefix: String = compact.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{prefix}…")
+    }
+}
+
+/// Pure plan progress computation matching backend `compute_plan_progress`
+/// (counts `completed`, `done`, and `skipped` steps toward completion).
+pub fn compute_swarm_plan_progress(steps: &[SwarmPlanStep]) -> Option<SwarmPlanProgress> {
+    if steps.is_empty() {
+        return None;
+    }
+    let total = steps.len().min(u16::MAX as usize) as u16;
+    let done = steps
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.status.trim().to_ascii_lowercase().as_str(),
+                "completed" | "done" | "skipped"
+            )
+        })
+        .count()
+        .min(u16::MAX as usize) as u16;
+    Some(SwarmPlanProgress { done, total })
+}
+
+pub fn plan_step_glyph_and_color(status: &str) -> (&'static str, ThemeColor) {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "done" | "completed" => ("✓", SUCCESS),
+        "running" | "in_progress" => ("●", ACCENT),
+        "failed" | "error" => ("!", DANGER),
+        "skipped" => ("–", MUTED),
+        _ => ("○", MUTED),
+    }
+}
+
+pub fn normalize_handle(raw: &str) -> String {
+    raw.trim().trim_start_matches('@').to_ascii_lowercase()
+}
+
+pub fn board_message_is_done(msg: &SwarmBoardMessageRecord) -> bool {
+    let kind = msg.kind.trim().to_ascii_lowercase();
+    if matches!(kind.as_str(), "done" | "completed" | "result") {
+        return true;
+    }
+    let lower = msg.text.to_ascii_lowercase();
+    lower.starts_with("[done]") || lower.contains(" [done]") || lower.contains("\n[done]")
+}
+
+pub fn board_message_is_attention(msg: &SwarmBoardMessageRecord) -> bool {
+    let kind = msg.kind.trim().to_ascii_lowercase();
+    if matches!(
+        kind.as_str(),
+        "error" | "approval" | "alert" | "warning" | "blocked" | "failed"
+    ) {
+        return true;
+    }
+    let lower = msg.text.to_ascii_lowercase();
+    lower.contains("[error]") || lower.contains("[blocked]") || lower.contains("[approval]")
+}
+
+pub fn board_message_is_coordinator_or_all(msg: &SwarmBoardMessageRecord) -> bool {
+    if normalize_handle(&msg.sender) == "coordinator" {
+        return true;
+    }
+    msg.mentions
+        .iter()
+        .any(|m| matches!(normalize_handle(m).as_str(), "coordinator" | "all"))
+}
+
+pub fn board_message_rail_color(msg: &SwarmBoardMessageRecord) -> ThemeColor {
+    if board_message_is_attention(msg) {
+        ATTENTION
+    } else if board_message_is_done(msg) {
+        SUCCESS
+    } else if board_message_is_coordinator_or_all(msg) {
+        ACCENT
+    } else {
+        BORDER
+    }
+}
+
+pub fn board_message_matches_worker_filter(
+    msg: &SwarmBoardMessageRecord,
+    filter: Option<&str>,
+) -> bool {
+    let Some(f) = filter.map(normalize_handle).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    normalize_handle(&msg.sender) == f || msg.mentions.iter().any(|m| normalize_handle(m) == f)
+}
+
+// ---------------------------------------------------------------------------
+// Pin-Aware Expand / Collapse Defaults (#8 Section 3A)
+// ---------------------------------------------------------------------------
+
+pub fn pin_open_key(base_key: &str) -> String {
+    format!("{base_key}:pin-open")
+}
+
+pub fn pin_closed_key(base_key: &str) -> String {
+    format!("{base_key}:pin-closed")
+}
+
+/// Single subagent row expansion:
+/// - Manual pin in `expanded_keys` always wins (never overridden by auto-collapse).
+/// - Otherwise auto-expanded on `WaitingPermission` or `Failed`, collapsed on `Running`/`Waiting`/`Completed`/etc.
+pub fn is_subagent_row_expanded(
+    row_key: &str,
+    status: &str,
+    expanded_keys: &BTreeSet<String>,
+) -> bool {
+    if expanded_keys.contains(&pin_open_key(row_key)) || expanded_keys.contains(row_key) {
+        return true;
+    }
+    if expanded_keys.contains(&pin_closed_key(row_key)) {
+        return false;
+    }
+    matches!(
+        classify_agent_run_status(status),
+        AgentRunVisualState::WaitingPermission | AgentRunVisualState::Failed
+    )
+}
+
+pub fn toggle_pinned_expansion(ui: Ui, base_key: &str, currently_expanded: bool) {
+    state::set_tool_pin_expanded(
+        ui,
+        pin_open_key(base_key),
+        pin_closed_key(base_key),
+        base_key.to_owned(),
+        currently_expanded,
+    );
+}
+
+pub fn toggle_pinned_expansion_in_set(
+    keys: Signal<BTreeSet<String>>,
+    base_key: &str,
+    currently_expanded: bool,
+) {
+    let open_k = pin_open_key(base_key);
+    let closed_k = pin_closed_key(base_key);
+    let legacy_k = base_key.to_owned();
+    keys.update(|set| {
+        set.remove(&legacy_k);
+        if currently_expanded {
+            set.remove(&open_k);
+            set.insert(closed_k.clone());
+        } else {
+            set.remove(&closed_k);
+            set.insert(open_k.clone());
+        }
+        while set.len() > 256 {
+            if let Some(first) = set.iter().next().cloned() {
+                set.remove(&first);
+            } else {
+                break;
+            }
+        }
+    });
+}
+
+/// Parallel subagent group (`N >= 2`) expansion:
+/// - Manual group pin always wins.
+/// - If any child row in this group is explicitly pinned open (and the group was not pinned closed),
+///   keep the group expanded so the user's pinned child never vanishes on completion.
+/// - Active (`Running`/`Waiting`/`WaitingPermission`), `Failed`, or while parent message is still streaming -> expanded.
+/// - Clean completion after parent message finishes streaming -> auto-collapsed.
+pub fn is_subagent_group_expanded(
+    group_key: &str,
+    parts: &[ChatContentPart],
+    parent_msg_streaming: bool,
+    expanded_keys: &BTreeSet<String>,
+) -> bool {
+    if expanded_keys.contains(&pin_open_key(group_key)) {
+        return true;
+    }
+    if expanded_keys.contains(&pin_closed_key(group_key)) || expanded_keys.contains(group_key) {
+        return false;
+    }
+    if let Some((msg_prefix, start_str)) = group_key.rsplit_once(":subagent-group:")
+        && let Ok(start_idx) = start_str.parse::<usize>()
+    {
+        for (offset, part) in parts.iter().enumerate() {
+            if let ChatContentPart::Subagent { id, .. } = part {
+                let idx = start_idx + offset;
+                let row_key = if id.is_empty() {
+                    format!("{msg_prefix}:subagent:{idx}")
+                } else {
+                    format!("{msg_prefix}:subagent:{idx}:{id}")
+                };
+                if expanded_keys.contains(&pin_open_key(&row_key))
+                    || expanded_keys.contains(&row_key)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    if parent_msg_streaming {
+        return true;
+    }
+    parts.iter().any(|part| {
+        if let ChatContentPart::Subagent { status, .. } = part {
+            matches!(
+                classify_agent_run_status(status),
+                AgentRunVisualState::Running
+                    | AgentRunVisualState::Waiting
+                    | AgentRunVisualState::WaitingPermission
+                    | AgentRunVisualState::Failed
+            )
+        } else {
+            false
+        }
+    })
+}
+
+/// Inline `SwarmAnchor` expansion:
+/// - Manual pin always wins.
+/// - Active (`Active`/`Waiting`), `attention_count > 0`, or `Failed` -> expanded.
+/// - Clean `Completed` (or `Cancelled` with 0 attention) -> auto-collapsed to 1-line summary.
+pub fn is_swarm_anchor_expanded(
+    anchor_key: &str,
+    status: &str,
+    attention_count: u16,
+    expanded_keys: &BTreeSet<String>,
+) -> bool {
+    if expanded_keys.contains(&pin_open_key(anchor_key)) {
+        return true;
+    }
+    if expanded_keys.contains(&pin_closed_key(anchor_key)) {
+        return false;
+    }
+    let st = SwarmStatus::from_str_lossy(status);
+    st.is_active() || attention_count > 0 || st == SwarmStatus::Failed
+}
+
+// ---------------------------------------------------------------------------
+// Visibility Tier, Capability Gating & Formatting Helpers
+// ---------------------------------------------------------------------------
+
+/// Only render the inline tool steps drawer when the visibility tier supports streaming/transcripts
+/// AND there is at least one recorded step. Never renders an empty "0 tools" drawer on Coarse/Opaque.
+pub fn should_show_subagent_steps(
+    visibility_tier: SubagentVisibilityTier,
+    step_count: u32,
+    inline_steps_len: usize,
+) -> bool {
+    matches!(
+        visibility_tier,
+        SubagentVisibilityTier::StreamingSteps | SubagentVisibilityTier::FullTranscript
+    ) && (step_count > 0 || inline_steps_len > 0)
+}
+
+pub fn format_subagent_steps_label(step_count: u32, inline_steps_len: usize) -> String {
+    let total = (step_count as usize).max(inline_steps_len);
+    if total > inline_steps_len && inline_steps_len > 0 {
+        format!("{total} tools (showing last {inline_steps_len})")
+    } else if total == 1 {
+        "1 tool".to_owned()
+    } else {
+        format!("{total} tools")
+    }
+}
+
+/// Only render the `Transcript ↗` / `Transcript ›` drill-down when the backend reports an actual
+/// transcript is available (`has_transcript == true`) and visibility is not Coarse/Opaque without transcript.
+pub fn should_show_transcript_action(
+    visibility_tier: SubagentVisibilityTier,
+    has_transcript: bool,
+) -> bool {
+    has_transcript
+        && matches!(
+            visibility_tier,
+            SubagentVisibilityTier::StreamingSteps | SubagentVisibilityTier::FullTranscript
+        )
+}
+
+/// Resolve the effective `RuntimeOrchestrationCaps` for a thread using loaded `acp.runtimes.list`
+/// metadata with deterministic fallback to `RuntimeOrchestrationCaps::for_catalog_id`.
+pub fn runtime_orchestration_caps_for_thread(ui: Ui, thread_id: &str) -> RuntimeOrchestrationCaps {
+    let agent = ui.snapshot.with_untracked(|snap| {
+        ui.chats
+            .acp_runtimes
+            .with_untracked(|rt| state::effective_acp_agent_for_thread(snap, thread_id, rt))
+    });
+    ui.chats
+        .acp_runtimes
+        .with_untracked(|rt| runtime_orchestration_caps_for_agent(rt, &agent))
+}
+
+pub fn runtime_orchestration_caps_for_agent(
+    runtimes: &AcpRuntimesState,
+    agent_id: &str,
+) -> RuntimeOrchestrationCaps {
+    if let Some(entry) = runtimes.runtime(agent_id) {
+        entry.effective_orchestration_caps()
+    } else {
+        RuntimeOrchestrationCaps::for_catalog_id(agent_id)
+    }
+}
+
+/// Gate interactive control buttons (`Steer`, `Interrupt`, `Stop`, `Resume`) strictly on
+/// runtime capabilities + addressable child session + run status.
+pub fn control_caps_for_run(
+    runtime_caps: RuntimeOrchestrationCaps,
+    status: AgentRunStatus,
+    has_child_session: bool,
+) -> InteractiveControlCaps {
+    if !has_child_session || !runtime_caps.interactive_control.any() {
+        return InteractiveControlCaps::none();
+    }
+    let active = matches!(
+        status,
+        AgentRunStatus::PendingInit
+            | AgentRunStatus::Running
+            | AgentRunStatus::Waiting
+            | AgentRunStatus::WaitingPermission
+    );
+    let revivable = matches!(
+        status,
+        AgentRunStatus::Stopped
+            | AgentRunStatus::Cancelled
+            | AgentRunStatus::Completed
+            | AgentRunStatus::Failed
+    );
+    InteractiveControlCaps {
+        steer: active && runtime_caps.interactive_control.steer,
+        interrupt: active && runtime_caps.interactive_control.interrupt,
+        kill: active && runtime_caps.interactive_control.kill,
+        resume: revivable && runtime_caps.interactive_control.resume,
+    }
+}
+
+/// Graceful zero-chrome guard (e.g. `pi` where `subagent_support == None` and `swarm_support == None`).
+pub fn should_render_orchestration_chrome(
+    runtime_caps: RuntimeOrchestrationCaps,
+    has_orchestration_parts: bool,
+) -> bool {
+    has_orchestration_parts
+        || !matches!(runtime_caps.subagent_support, SubagentSupport::None)
+        || !matches!(runtime_caps.swarm_support, SwarmSupport::None)
+}
+
+/// Format compact sidebar / mobile list counter from `ChatThreadSummary.active_orchestration`.
+/// Priority: `waiting_permission_count > 0` is surfaced via `ATTENTION` permission indicator (returns `None` here);
+/// else returns compact swarm (`2/4`) or active subagent (`2`) count.
+pub fn format_thread_orchestration_counter(
+    badge: Option<&ThreadOrchestrationBadge>,
+) -> Option<String> {
+    let badge = badge?;
+    if badge.waiting_permission_count > 0 {
+        return None;
+    }
+    if badge.swarm_total > 0 && badge.swarm_working > 0 {
+        Some(format!("{}/{}", badge.swarm_working, badge.swarm_total))
+    } else if badge.active_subagents > 0 {
+        Some(badge.active_subagents.to_string())
+    } else {
+        None
+    }
+}
+
+/// Unread board counter shown on the `Board` tab while viewing `Roster` or `Transcript`.
+pub fn board_unread_count(tab: InspectorTab, board_head_seq: u64, last_seen_seq: u64) -> u64 {
+    if tab == InspectorTab::Board {
+        0
+    } else {
+        board_head_seq.saturating_sub(last_seen_seq)
+    }
+}
+
+pub fn format_subagent_group_header(parts: &[ChatContentPart]) -> (String, AgentRunVisualState) {
+    let mut running = 0usize;
+    let mut waiting = 0usize;
+    let mut approval = 0usize;
+    let mut done = 0usize;
+    let mut failed = 0usize;
+    let mut stopped = 0usize;
+    let mut delegated = 0usize;
+    let mut cancelled = 0usize;
+    for part in parts {
+        if let ChatContentPart::Subagent { status, .. } = part {
+            match classify_agent_run_status(status) {
+                AgentRunVisualState::Running => running += 1,
+                AgentRunVisualState::Waiting => waiting += 1,
+                AgentRunVisualState::WaitingPermission => approval += 1,
+                AgentRunVisualState::Completed => done += 1,
+                AgentRunVisualState::Failed => failed += 1,
+                AgentRunVisualState::Stopped => stopped += 1,
+                AgentRunVisualState::Delegated => delegated += 1,
+                AgentRunVisualState::Cancelled => cancelled += 1,
+            }
+        }
+    }
+    let mut segments = Vec::new();
+    if approval > 0 {
+        segments.push(format!("{approval} approval"));
+    }
+    if running > 0 {
+        segments.push(format!("{running} running"));
+    }
+    if waiting > 0 {
+        segments.push(format!("{waiting} waiting"));
+    }
+    if done > 0 {
+        segments.push(format!("{done} done"));
+    }
+    if failed > 0 {
+        segments.push(format!("{failed} failed"));
+    }
+    if stopped > 0 {
+        segments.push(format!("{stopped} stopped"));
+    }
+    if delegated > 0 {
+        segments.push(format!("{delegated} delegated"));
+    }
+    if cancelled > 0 {
+        segments.push(format!("{cancelled} cancelled"));
+    }
+    let summary = if segments.is_empty() {
+        format!("Subagents · {}", parts.len())
+    } else {
+        format!("Subagents · {}", segments.join(", "))
+    };
+    let group_state = if approval > 0 {
+        AgentRunVisualState::WaitingPermission
+    } else if running > 0 {
+        AgentRunVisualState::Running
+    } else if failed > 0 {
+        AgentRunVisualState::Failed
+    } else if waiting > 0 {
+        AgentRunVisualState::Waiting
+    } else if done > 0 {
+        AgentRunVisualState::Completed
+    } else if stopped > 0 {
+        AgentRunVisualState::Stopped
+    } else if delegated > 0 {
+        AgentRunVisualState::Delegated
+    } else {
+        AgentRunVisualState::Cancelled
+    };
+    (summary, group_state)
+}
+
+pub fn format_swarm_collapsed_summary(
+    roster: &[SwarmWorkerSummary],
+    board_message_count: u32,
+    plan_progress: Option<SwarmPlanProgress>,
+) -> String {
+    let mut parts = Vec::new();
+    if !roster.is_empty() {
+        let done = roster
+            .iter()
+            .filter(|w| classify_agent_run_status(&w.status) == AgentRunVisualState::Completed)
+            .count();
+        parts.push(format!("{done}/{} done", roster.len()));
+    } else if let Some(plan) = plan_progress
+        && plan.total > 0
+    {
+        parts.push(format!("{}/{} plan", plan.done, plan.total));
+    }
+    if board_message_count > 0 {
+        parts.push(format!("{board_message_count} board"));
+    }
+    parts.join(" · ")
+}
+
+/// Derive compact worker breakdown counters for mobile inline `SwarmAnchor`.
+pub fn format_mobile_swarm_counts(roster: &[SwarmWorkerSummary], attention_count: u16) -> String {
+    let mut running = 0usize;
+    let mut waiting = 0usize;
+    let mut done = 0usize;
+    let mut failed = 0usize;
+    let mut approval = 0usize;
+    for w in roster {
+        match classify_agent_run_status(&w.status) {
+            AgentRunVisualState::Running => running += 1,
+            AgentRunVisualState::Waiting => waiting += 1,
+            AgentRunVisualState::Completed => done += 1,
+            AgentRunVisualState::Failed => failed += 1,
+            AgentRunVisualState::WaitingPermission => approval += 1,
+            _ => {}
+        }
+    }
+    let mut segs = Vec::new();
+    if running > 0 {
+        segs.push(format!("● {running}"));
+    }
+    if waiting > 0 {
+        segs.push(format!("◌ {waiting}"));
+    }
+    if done > 0 {
+        segs.push(format!("✓ {done}"));
+    }
+    if failed > 0 {
+        segs.push(format!("! {failed}"));
+    }
+    let attn = approval.max(attention_count as usize);
+    if attn > 0 {
+        segs.push(format!("◉ {attn} approval"));
+    }
+    if segs.is_empty() {
+        format!("{} workers", roster.len())
+    } else {
+        segs.join("  ")
+    }
+}
+
+/// Extract an optional child subagent/worker source tag (e.g. `@dst-auditor`) for a `PendingAction`
+/// in the sticky `Needs You` strip.
+pub fn pending_action_source_tag(action: &PendingAction) -> Option<String> {
+    let payload = &action.payload;
+    if let Some(name) = payload
+        .get("roster_name")
+        .or_else(|| payload.get("worker_name"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(format!("@{}", name.trim_start_matches('@')));
+    }
+    if let Some(role) = payload
+        .get("agent_run_role")
+        .or_else(|| payload.get("subagent_role"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(role.to_owned());
+    }
+    None
+}
+
+/// Build an ordered ancestry trail from root to `selected_run_id` using `parent_run_id` links.
+pub fn build_nested_run_trail(
+    runs: &[AgentRunRecord],
+    selected_run_id: &str,
+) -> Vec<AgentRunRecord> {
+    let by_id: BTreeMap<&str, &AgentRunRecord> = runs.iter().map(|r| (r.id.as_str(), r)).collect();
+    let mut trail = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut cur = by_id.get(selected_run_id).copied();
+    while let Some(run) = cur {
+        if !seen.insert(run.id.as_str()) {
+            break;
+        }
+        trail.push(run.clone());
+        cur = run
+            .parent_run_id
+            .as_deref()
+            .and_then(|pid| by_id.get(pid).copied());
+    }
+    trail.reverse();
+    trail
+}
+
+pub fn run_display_label(run: &AgentRunRecord) -> String {
+    if let Some(roster) = run
+        .roster_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        format!("@{}", roster.trim_start_matches('@'))
+    } else if !run.role.trim().is_empty() {
+        run.role.trim().to_owned()
+    } else {
+        "Subagent".to_owned()
+    }
+}
+
+/// Qualifies a raw `target_thread_id` (from a delegated Bot or Subagent run) with the host prefix
+/// of `parent_thread_id` when running against a remote host.
+pub(crate) fn qualify_thread_id_for_parent(
+    ui: Ui,
+    parent_thread_id: &str,
+    raw_target_thread_id: &str,
+) -> String {
+    let raw_tid = raw_target_thread_id.trim();
+    if raw_tid.is_empty() {
+        return String::new();
+    }
+    if canban_types::split_qualified_host_id(raw_tid).is_some() {
+        return raw_tid.to_owned();
+    }
+    let parent_host = ui.snapshot.with_untracked(|s| {
+        canban_types::split_qualified_host_id(parent_thread_id)
+            .map(|(h, _)| h.to_owned())
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| s.host_of(parent_thread_id).to_owned())
+    });
+    if !parent_host.is_empty() && parent_host != "local" {
+        canban_types::qualify_host_id(&parent_host, raw_tid)
+    } else {
+        raw_tid.to_owned()
+    }
+}
+
+/// Exact host-aware thread matching for `PendingAction.thread_id` vs `InspectorTarget.thread_id()`.
+/// Both IDs carry their host prefix in multi-host snapshots; never matches across different hosts.
+pub(crate) fn pending_action_matches_thread(
+    action_thread_id: &str,
+    target_thread_id: &str,
+) -> bool {
+    let a = action_thread_id.trim();
+    let b = target_thread_id.trim();
+    if a == b {
+        return true;
+    }
+    let a_host = canban_types::split_qualified_host_id(a).map(|(h, _)| h);
+    let b_host = canban_types::split_qualified_host_id(b).map(|(h, _)| h);
+    match (a_host, b_host) {
+        (Some(ha), Some(hb)) => {
+            ha == hb && state::strip_host_prefix(a) == state::strip_host_prefix(b)
+        }
+        (None, None) => a == b,
+        // Never allow an unqualified local thread to collide with a remote host's thread.
+        _ => false,
+    }
+}
+
+/// Resolves whether an inline approval block should be displayed for `action_id`.
+/// - `Some(Some(pa))` -> action is present and Open in snapshot (render real options).
+/// - `Some(None)` -> action not yet hydrated in snapshot (render fallback Approve/Reject).
+/// - `None` -> action exists in snapshot with non-Open status (`Resolved` / `Dismissed` / `Expired`),
+///   so the inline approval block MUST hide immediately in sync with the `Needs You` strip.
+pub(crate) fn lookup_inline_pending_action(
+    snapshot_actions: &[PendingAction],
+    action_id: &str,
+) -> Option<Option<PendingAction>> {
+    match snapshot_actions.iter().find(|a| a.id == action_id) {
+        Some(a) if a.status.is_open() => Some(Some(a.clone())),
+        Some(_) => None,
+        None => Some(None),
+    }
+}
