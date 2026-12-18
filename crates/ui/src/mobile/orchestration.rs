@@ -299,6 +299,7 @@ fn render_mobile_inline_approval(
     ui: Ui,
     action_id: String,
     pending_action: Option<PendingAction>,
+    show_top_divider: bool,
 ) -> View {
     let title = pending_action
         .as_ref()
@@ -398,12 +399,11 @@ fn render_mobile_inline_approval(
                 Some(InlineApprovalOutcome::Expired) => ("—", "Expired", MUTED),
                 Some(InlineApprovalOutcome::Approved) | None => ("✓", "Approved", SUCCESS),
             };
-            return view()
-                .w_full()
-                .min_w(px(0.))
-                .pt_1()
-                .gap_1p5()
-                .child(hairline_divider())
+            let mut resolved = view().w_full().min_w(px(0.)).gap_1p5();
+            if show_top_divider {
+                resolved = resolved.pt_1().child(hairline_divider());
+            }
+            return resolved
                 .child(
                     view().flex_row().items_center().gap_1p5().child(
                         text(format!("{glyph} {label_text}"))
@@ -432,13 +432,11 @@ fn render_mobile_inline_approval(
         if host_offline {
             header = header.child(status("Offline", Tone::Neutral));
         }
-        let mut block = view()
-            .w_full()
-            .min_w(px(0.))
-            .pt_1()
-            .gap_1p5()
-            .child(hairline_divider())
-            .child(header);
+        let mut block = view().w_full().min_w(px(0.)).gap_1p5();
+        if show_top_divider {
+            block = block.pt_1().child(hairline_divider());
+        }
+        block = block.child(header);
         if let Some(ref b) = body {
             block = block.child(mobile_footnote(truncate_inline(b, 140)));
         } else if let Some(ref preview) = tool_preview {
@@ -889,7 +887,9 @@ pub(crate) fn render_mobile_single_subagent(
     if let Some(ref aid) = pending_action_id_owned {
         let aid_render = aid.clone();
         detail = detail.child(dynamic(move || match inline_approval_state.get() {
-            Some(pa) => render_mobile_inline_approval(ui, aid_render.clone(), pa).into_element(),
+            Some(pa) => {
+                render_mobile_inline_approval(ui, aid_render.clone(), pa, true).into_element()
+            }
             None => view().into_element(),
         }));
     }
@@ -1050,11 +1050,13 @@ fn format_mobile_swarm_anchor_summary(
     board_message_count: u32,
 ) -> String {
     let mut active = 0usize;
+    let mut waiting_workers = 0usize;
     let mut done_workers = 0usize;
     let mut failed_workers = 0usize;
     for w in roster {
         match classify_agent_run_status(&w.status) {
             AgentRunVisualState::Running | AgentRunVisualState::WaitingPermission => active += 1,
+            AgentRunVisualState::Waiting => waiting_workers += 1,
             AgentRunVisualState::Completed => done_workers += 1,
             AgentRunVisualState::Failed => failed_workers += 1,
             _ => {}
@@ -1077,14 +1079,16 @@ fn format_mobile_swarm_anchor_summary(
         SwarmStatus::Active | SwarmStatus::Waiting => {
             if active > 0 {
                 parts.push(format!("{active} active"));
-            } else if total_workers > 0 {
-                parts.push(format!("{total_workers} waiting"));
+            } else if waiting_workers > 0 {
+                parts.push(format!("{waiting_workers} waiting"));
+            } else if done_workers > 0 && total_workers > 0 {
+                parts.push(format!("{done_workers}/{total_workers} done"));
             }
             if let Some(plan) = plan_progress
                 && plan.total > 0
             {
                 parts.push(format!("{}/{}", plan.done, plan.total));
-            } else if total_workers > 0 && active > 0 {
+            } else if total_workers > 0 && (active > 0 || waiting_workers > 0) {
                 parts.push(format!("{done_workers}/{total_workers}"));
             }
             if parts.is_empty() {
@@ -1325,9 +1329,10 @@ pub fn swarm_pushed_page(
         !matches!(
             t,
             Some(orchestration::InspectorTarget::Swarm {
+                thread_id: cur_tid,
                 swarm_id: cur_sid,
                 ..
-            }) if cur_sid == &swarm_id
+            }) if cur_sid == &swarm_id && cur_tid == &thread_id
         )
     });
     if needs_open {
@@ -1595,6 +1600,9 @@ fn render_mobile_swarm_overview(ui: Ui, thread_id: &str) -> impl IntoElement {
                                 .text_color(DANGER),
                         ),
                 );
+                if data.swarm.is_none() && data.roster.is_empty() {
+                    return col.into_element();
+                }
             }
 
             // Collect pending approvals for conditional section & progress strip color.
@@ -1861,7 +1869,10 @@ fn render_mobile_swarm_overview(ui: Ui, thread_id: &str) -> impl IntoElement {
                             .text_color(ATTENTION)
                             .tabular_nums(),
                     );
-                for (worker_tag, aid, pa) in approvals {
+                for (idx, (worker_tag, aid, pa)) in approvals.into_iter().enumerate() {
+                    if idx > 0 {
+                        approvals_body = approvals_body.child(hairline_divider());
+                    }
                     let mut item = view().w_full().min_w(px(0.)).gap_1();
                     if let Some(tag) = worker_tag {
                         item = item.child(
@@ -1879,7 +1890,7 @@ fn render_mobile_swarm_overview(ui: Ui, thread_id: &str) -> impl IntoElement {
                                 ),
                         );
                     }
-                    item = item.child(render_mobile_inline_approval(ui, aid, pa));
+                    item = item.child(render_mobile_inline_approval(ui, aid, pa, false));
                     approvals_body = approvals_body.child(item);
                 }
                 col = col.child(
@@ -1962,11 +1973,13 @@ fn render_mobile_swarm_overview(ui: Ui, thread_id: &str) -> impl IntoElement {
                             );
                         let mut entry = view().w_full().min_w(px(0.)).gap_1().child(top_line);
                         if let Some((sender, msg_text)) = preview {
-                            entry = entry.child(
-                                mobile_footnote(format!("@{sender}: {msg_text}"))
-                                    .truncate()
-                                    .min_w(px(0.)),
-                            );
+                            let preview_line = if sender.is_empty() {
+                                msg_text
+                            } else {
+                                format!("@{sender}: {msg_text}")
+                            };
+                            entry =
+                                entry.child(mobile_footnote(preview_line).truncate().min_w(px(0.)));
                         }
                         entry.into_element()
                     })),
@@ -2491,6 +2504,9 @@ fn render_mobile_swarm_board(ui: Ui) -> impl IntoElement {
                                 .text_color(DANGER),
                         ),
                 );
+                if data.messages.is_empty() {
+                    return col.into_element();
+                }
             }
             if data.has_more {
                 let oldest = data.messages.first().map(|m| m.seq).unwrap_or(1);
@@ -2543,6 +2559,12 @@ fn render_mobile_swarm_board(ui: Ui) -> impl IntoElement {
                     String::new()
                 };
 
+                let sender_display = if sender_clean.is_empty() {
+                    "unknown".to_owned()
+                } else {
+                    format!("@{sender_clean}")
+                };
+
                 let mut sender_left = press_target()
                     .min_h(px(44.))
                     .flex_row()
@@ -2553,9 +2575,10 @@ fn render_mobile_swarm_board(ui: Ui) -> impl IntoElement {
                     .active(|s| s.opacity(0.72))
                     .on_press(move |_: &()| {
                         trigger_haptic(Haptic::Selection);
+                        filter_open.set(false);
                         if let Some(rid) = find_roster_run_id_by_handle(ui, &sender_handle) {
                             select_transcript_worker(ui, rid);
-                        } else {
+                        } else if !sender_handle.is_empty() {
                             orch.board_worker_filter.update(|cur| {
                                 if cur.as_deref() == Some(sender_handle.as_str()) {
                                     *cur = None;
@@ -2574,7 +2597,7 @@ fn render_mobile_swarm_board(ui: Ui) -> impl IntoElement {
                             .flex_shrink_0(),
                     )
                     .child(
-                        text(format!("@{sender_clean}"))
+                        text(sender_display)
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if sender_is_coord { ACCENT } else { TEXT })
