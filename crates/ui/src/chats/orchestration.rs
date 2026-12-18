@@ -4045,42 +4045,52 @@ fn render_roster_approval_row(
                 .select_text(),
         );
     }
-    block.child(
-        view()
-            .flex_row()
-            .items_center()
-            .gap_1p5()
+    let options: Vec<canban_types::ActionCardOption> = pa_approve
+        .as_ref()
+        .and_then(|pa| pa.payload.get("options"))
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let _ = &pa_reject;
+    let mut btn_row = view().flex_row().flex_wrap().items_center().gap_1p5();
+    if options.is_empty() {
+        btn_row = btn_row
             .child(
                 compact_action("Approve", Variant::Primary, move |_| {
-                    if let Some(ref pa) = pa_approve {
-                        resolve_inline_pending_action(ui, pa, true);
-                    } else {
-                        state::resolve_action(
-                            ui,
-                            aid_approve.clone(),
-                            "approve".to_owned(),
-                            "Approve".to_owned(),
-                        );
-                    }
+                    state::resolve_action(
+                        ui,
+                        aid_approve.clone(),
+                        "approve".to_owned(),
+                        "Approve".to_owned(),
+                    );
                 })
                 .disabled(move || busy.get()),
             )
             .child(
                 compact_action("Reject", Variant::Secondary, move |_| {
-                    if let Some(ref pa) = pa_reject {
-                        resolve_inline_pending_action(ui, pa, false);
-                    } else {
-                        state::resolve_action(
-                            ui,
-                            aid_reject.clone(),
-                            "reject".to_owned(),
-                            "Reject".to_owned(),
-                        );
-                    }
+                    state::resolve_action(
+                        ui,
+                        aid_reject.clone(),
+                        "reject".to_owned(),
+                        "Reject".to_owned(),
+                    );
                 })
                 .disabled(move || busy.get()),
-            ),
-    )
+            );
+    } else {
+        for opt in options {
+            let aid = aid_approve.clone();
+            let opt_id = opt.id.clone();
+            let opt_label = opt.label.clone();
+            let variant = super::view::action_option_variant(&opt);
+            btn_row = btn_row.child(
+                compact_action(opt.label, variant, move |_| {
+                    state::resolve_action(ui, aid.clone(), opt_id.clone(), opt_label.clone());
+                })
+                .disabled(move || busy.get()),
+            );
+        }
+    }
+    block.child(btn_row)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
