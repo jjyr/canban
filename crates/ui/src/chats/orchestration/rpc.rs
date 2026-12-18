@@ -759,7 +759,11 @@ pub fn fetch_swarm_board_page(
                     orch.swarm_data.update(|s| {
                         if s.swarm_id == swarm_id {
                             s.board_head_seq = s.board_head_seq.max(resp.head_seq);
-                            if let Some(prev) = latest_preview {
+                            if let Some(prev) = latest_preview
+                                && s.latest_board_preview
+                                    .as_ref()
+                                    .is_none_or(|cur| prev.seq >= cur.seq)
+                            {
                                 s.latest_board_preview = Some(prev);
                             }
                         }

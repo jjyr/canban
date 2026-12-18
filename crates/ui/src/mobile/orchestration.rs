@@ -26,10 +26,10 @@ use crate::chats::{
         load_older_transcript_items, lookup_inline_pending_action, normalize_handle,
         open_subagent_inspector, open_swarm_inspector, pending_action_matches_thread,
         pending_action_source_tag, plan_step_glyph_and_color, qualify_thread_id_for_parent,
-        run_display_label, runtime_orchestration_caps_for_thread, select_inspector_tab,
-        select_transcript_worker, send_run_control, should_show_subagent_steps,
-        should_show_transcript_action, swarm_rail_color, toggle_pinned_expansion_in_set,
-        truncate_inline,
+        run_display_label, runtime_orchestration_caps_for_thread, seed_swarm_board_preview,
+        select_inspector_tab, select_transcript_worker, send_run_control,
+        should_show_subagent_steps, should_show_transcript_action, swarm_rail_color,
+        toggle_pinned_expansion_in_set, truncate_inline,
     },
     state as chat_state,
 };
@@ -1132,7 +1132,7 @@ pub(crate) fn render_mobile_swarm_anchor(
     finished_at: Option<u64>,
     roster: &[SwarmWorkerSummary],
     board_message_count: u32,
-    _latest_board_preview: Option<&SwarmBoardPreview>,
+    latest_board_preview: Option<&SwarmBoardPreview>,
     attention_count: u16,
     plan_progress: Option<SwarmPlanProgress>,
     _expanded_tools: Signal<BTreeSet<String>>,
@@ -1235,6 +1235,7 @@ pub(crate) fn render_mobile_swarm_anchor(
     let tid_push = thread_id.to_owned();
     let sid_push = swarm_id.to_owned();
     let title_push = clean_title;
+    let preview_owned = latest_board_preview.cloned();
 
     let mut anchor_press = press_target()
         .app_class(canban_ui_kit::motion::COLOR_TRANSITION)
@@ -1255,6 +1256,7 @@ pub(crate) fn render_mobile_swarm_anchor(
                 InspectorTab::Roster,
                 None,
             );
+            seed_swarm_board_preview(ui, &sid_push, preview_owned.clone(), board_message_count);
             state.push_swarm(tid_push.clone(), sid_push.clone(), title_push.clone());
         })
         .child(main_row);
@@ -1530,11 +1532,16 @@ fn render_mobile_swarm_overview(ui: Ui, thread_id: &str) -> impl IntoElement {
         })
     });
 
-    // Narrow memo for Board Top Entry — reads only already-loaded `board_data`, never triggers RPC.
+    // Narrow memo for Board Top Entry — reads only already-loaded `board_data` and seeded
+    // `swarm_data.latest_board_preview` (by higher `seq`), never triggers RPC.
     let board_entry_state: Memo<BoardEntrySummary> = computed(move || {
-        let (swarm_id, head_seq) = orch
-            .swarm_data
-            .with(|s| (s.swarm_id.clone(), s.board_head_seq));
+        let (swarm_id, head_seq, sw_preview) = orch.swarm_data.with(|s| {
+            (
+                s.swarm_id.clone(),
+                s.board_head_seq,
+                s.latest_board_preview.clone(),
+            )
+        });
         let tab = orch.tab.get();
         orch.board_data.with(|b| {
             let same_swarm = !swarm_id.is_empty() && b.swarm_id == swarm_id;
@@ -1551,15 +1558,37 @@ fn render_mobile_swarm_overview(ui: Ui, thread_id: &str) -> impl IntoElement {
             let count = effective_head.max(loaded_len);
             let seen = if same_swarm { b.last_seen_seq } else { 0 };
             let unread = board_unread_count(tab, effective_head, seen);
-            let preview = if same_swarm {
-                b.messages.last().map(|m| {
-                    (
-                        m.sender.trim().trim_start_matches('@').to_owned(),
-                        truncate_inline(&m.text, 72),
-                    )
+            let b_last = same_swarm
+                .then(|| {
+                    b.messages
+                        .last()
+                        .map(|m| (m.seq, m.sender.as_str(), m.text.as_str()))
                 })
-            } else {
-                None
+                .flatten();
+            let sw_preview = (!swarm_id.is_empty()).then_some(sw_preview).flatten();
+            let preview = match (b_last, sw_preview.as_ref()) {
+                (Some((b_seq, b_sender, b_text)), Some(sw)) => {
+                    if sw.seq > b_seq {
+                        Some((
+                            sw.sender.trim().trim_start_matches('@').to_owned(),
+                            truncate_inline(&sw.text, 72),
+                        ))
+                    } else {
+                        Some((
+                            b_sender.trim().trim_start_matches('@').to_owned(),
+                            truncate_inline(b_text, 72),
+                        ))
+                    }
+                }
+                (Some((_, b_sender, b_text)), None) => Some((
+                    b_sender.trim().trim_start_matches('@').to_owned(),
+                    truncate_inline(b_text, 72),
+                )),
+                (None, Some(sw)) => Some((
+                    sw.sender.trim().trim_start_matches('@').to_owned(),
+                    truncate_inline(&sw.text, 72),
+                )),
+                (None, None) => None,
             };
             BoardEntrySummary {
                 count,

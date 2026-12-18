@@ -1,8 +1,11 @@
 //! Deterministic Simulation Testing scenario for Desktop Native + Mobile Subagent & Swarm UI:
 //! verifies all 5 runtime tiers (Full Swarm, Codex rich subagent + control, Claude nested +
-//! inline approval, Coarse zero-empty-chrome, `pi` zero-chrome), Desktop `reveal_split` Inspector
-//! (Roster | Board | Transcript, upward pagination, unread board counter, narrow `OrchestrationDelta`
-//! refresh without full `app.state` reload, mutual exclusivity with Bot Drawer & Workbench),
+//! inline approval, Coarse zero-empty-chrome, `pi` zero-chrome), 3-level progressive disclosure
+//! Swarm UX on Desktop & Mobile (Level 0 abstract `SwarmAnchor` → Level 1 Overview with collapsed
+//! Plan, pinned Approvals, Board Top Entry above 1-line Workers → Level 2A Worker Detail &
+//! Level 2B Board Detail with stack back navigation, upward pagination, unread board counter,
+//! seeded seq-ordered board preview parity, narrow `OrchestrationDelta` refresh without full
+//! `app.state` reload or eager `swarm.board.list`, mutual exclusivity with Bot Drawer & Workbench),
 //! Mobile pushed `MobileRoute::Swarm` + `MobileSheet::AgentRun` Large Sheet, auto-collapse/pin
 //! semantics, and Desktop/Mobile sidebar `active_orchestration` badge parity.
 
@@ -28,9 +31,9 @@ use canban_ui::{
             control_caps_for_run, format_subagent_group_header, format_subagent_steps_label,
             format_thread_orchestration_counter, is_subagent_group_expanded,
             is_subagent_row_expanded, is_swarm_anchor_expanded, open_subagent_inspector,
-            open_swarm_inspector, pin_closed_key, pin_open_key, select_transcript_worker,
-            should_render_orchestration_chrome, should_show_subagent_steps,
-            should_show_transcript_action, toggle_pinned_expansion,
+            open_swarm_inspector, pin_closed_key, pin_open_key, seed_swarm_board_preview,
+            select_transcript_worker, should_render_orchestration_chrome,
+            should_show_subagent_steps, should_show_transcript_action, toggle_pinned_expansion,
         },
         state::{AcpRuntimeEntry, AcpRuntimesState, ThreadMessagesState},
     },
@@ -342,12 +345,21 @@ fn swarm_anchor_message(status: &str, attention_count: u16) -> ChatMessage {
                         name: "dst-auditor".to_owned(),
                         status: if attention_count > 0 {
                             "waiting_permission"
+                        } else if status == "failed" {
+                            "failed"
                         } else {
                             "completed"
                         }
                         .to_owned(),
                         model: Some("gpt-5.4".to_owned()),
-                        latest_activity: Some("Write sim fixture".to_owned()),
+                        latest_activity: Some(
+                            if status == "failed" && attention_count == 0 {
+                                "Build error"
+                            } else {
+                                "Write sim fixture"
+                            }
+                            .to_owned(),
+                        ),
                         attention_count,
                         has_transcript: true,
                     },
@@ -571,6 +583,77 @@ fn pi_plain_tools_message() -> ChatMessage {
     }
 }
 
+fn mock_swarm_roster(thread_id: &str, swarm_id: &str) -> Vec<AgentRunRecord> {
+    vec![
+        AgentRunRecord {
+            id: "run-arch".to_owned(),
+            thread_id: thread_id.to_owned(),
+            message_id: "msg-swarm-1".to_owned(),
+            swarm_id: Some(swarm_id.to_owned()),
+            provider_run_key: "arch-designer".to_owned(),
+            provider_session_id: Some("conv-arch".to_owned()),
+            origin: AgentRunOrigin::SwarmWorker,
+            role: "Architect".to_owned(),
+            roster_name: Some("arch-designer".to_owned()),
+            model: Some("claude-opus-4".to_owned()),
+            status: AgentRunStatus::Running,
+            task: "Draft RPC contract".to_owned(),
+            latest_activity: Some("Writing SQLite schema".to_owned()),
+            depth: 1,
+            step_count: 6,
+            has_transcript: true,
+            workspace_mode: Some("share".to_owned()),
+            workspace_path: Some("/workspace/canban/.worktrees/arch-designer".to_owned()),
+            visibility_tier: SubagentVisibilityTier::FullTranscript,
+            started_at: NOW_MS - 125_000,
+            updated_at: NOW_MS - 1_000,
+            ..Default::default()
+        },
+        AgentRunRecord {
+            id: "run-dst".to_owned(),
+            thread_id: thread_id.to_owned(),
+            message_id: "msg-swarm-1".to_owned(),
+            swarm_id: Some(swarm_id.to_owned()),
+            provider_run_key: "dst-auditor".to_owned(),
+            provider_session_id: Some("conv-dst".to_owned()),
+            origin: AgentRunOrigin::SwarmWorker,
+            role: "Auditor".to_owned(),
+            roster_name: Some("dst-auditor".to_owned()),
+            model: Some("gpt-5.4".to_owned()),
+            status: AgentRunStatus::WaitingPermission,
+            task: "Write sim fixture".to_owned(),
+            latest_activity: Some("Write sim fixture".to_owned()),
+            depth: 1,
+            has_transcript: true,
+            pending_action_id: Some("act-swarm-1".to_owned()),
+            visibility_tier: SubagentVisibilityTier::FullTranscript,
+            started_at: NOW_MS - 42_000,
+            updated_at: NOW_MS - 1_000,
+            ..Default::default()
+        },
+        AgentRunRecord {
+            id: "run-nested-schema".to_owned(),
+            thread_id: thread_id.to_owned(),
+            message_id: "msg-swarm-1".to_owned(),
+            parent_run_id: Some("run-arch".to_owned()),
+            swarm_id: Some(swarm_id.to_owned()),
+            provider_run_key: "schema-helper".to_owned(),
+            provider_session_id: Some("conv-schema".to_owned()),
+            origin: AgentRunOrigin::SubagentTool,
+            role: "Schema Helper".to_owned(),
+            model: Some("claude-sonnet-4".to_owned()),
+            status: AgentRunStatus::Running,
+            task: "Check migration 34 -> 35".to_owned(),
+            depth: 2,
+            has_transcript: true,
+            visibility_tier: SubagentVisibilityTier::StreamingSteps,
+            started_at: NOW_MS - 20_000,
+            updated_at: NOW_MS - 1_000,
+            ..Default::default()
+        },
+    ]
+}
+
 fn mock_orchestration_rpc(
     log: RecordedRpcLog,
     method: &'static str,
@@ -582,6 +665,27 @@ fn mock_orchestration_rpc(
         "swarm.get" => {
             let swarm_id = params["swarm_id"].as_str().unwrap_or("swarm-1");
             let thread_id = params["thread_id"].as_str().unwrap_or(SWARM_THREAD_ID);
+            if swarm_id == "swarm-empty" {
+                let swarm = SwarmGroupRecord {
+                    id: swarm_id.to_owned(),
+                    thread_id: thread_id.to_owned(),
+                    message_id: "msg-swarm-empty".to_owned(),
+                    provider_swarm_ref: "agy-swarm-empty".to_owned(),
+                    title: "Empty Swarm".to_owned(),
+                    status: SwarmStatus::Active,
+                    plan_steps: vec![],
+                    board_head_seq: 0,
+                    started_at: NOW_MS - 5_000,
+                    finished_at: None,
+                    updated_at: NOW_MS - 1_000,
+                };
+                return Ok(json!({
+                    "swarm": swarm,
+                    "roster": [],
+                    "plan_steps": [],
+                    "board_head_seq": 0,
+                }));
+            }
             let plan_steps = vec![
                 SwarmPlanStep {
                     id: Some("p1".to_owned()),
@@ -615,71 +719,7 @@ fn mock_orchestration_rpc(
                 finished_at: None,
                 updated_at: NOW_MS - 1_000,
             };
-            let roster = vec![
-                AgentRunRecord {
-                    id: "run-arch".to_owned(),
-                    thread_id: thread_id.to_owned(),
-                    message_id: "msg-swarm-1".to_owned(),
-                    swarm_id: Some(swarm_id.to_owned()),
-                    provider_run_key: "arch-designer".to_owned(),
-                    provider_session_id: Some("conv-arch".to_owned()),
-                    origin: AgentRunOrigin::SwarmWorker,
-                    role: "Architect".to_owned(),
-                    roster_name: Some("arch-designer".to_owned()),
-                    model: Some("claude-opus-4".to_owned()),
-                    status: AgentRunStatus::Running,
-                    task: "Draft RPC contract".to_owned(),
-                    latest_activity: Some("Writing SQLite schema".to_owned()),
-                    depth: 1,
-                    has_transcript: true,
-                    visibility_tier: SubagentVisibilityTier::FullTranscript,
-                    started_at: NOW_MS - 125_000,
-                    updated_at: NOW_MS - 1_000,
-                    ..Default::default()
-                },
-                AgentRunRecord {
-                    id: "run-dst".to_owned(),
-                    thread_id: thread_id.to_owned(),
-                    message_id: "msg-swarm-1".to_owned(),
-                    swarm_id: Some(swarm_id.to_owned()),
-                    provider_run_key: "dst-auditor".to_owned(),
-                    provider_session_id: Some("conv-dst".to_owned()),
-                    origin: AgentRunOrigin::SwarmWorker,
-                    role: "Auditor".to_owned(),
-                    roster_name: Some("dst-auditor".to_owned()),
-                    model: Some("gpt-5.4".to_owned()),
-                    status: AgentRunStatus::WaitingPermission,
-                    task: "Write sim fixture".to_owned(),
-                    latest_activity: Some("Write sim fixture".to_owned()),
-                    depth: 1,
-                    has_transcript: true,
-                    pending_action_id: Some("act-swarm-1".to_owned()),
-                    visibility_tier: SubagentVisibilityTier::FullTranscript,
-                    started_at: NOW_MS - 42_000,
-                    updated_at: NOW_MS - 1_000,
-                    ..Default::default()
-                },
-                AgentRunRecord {
-                    id: "run-nested-schema".to_owned(),
-                    thread_id: thread_id.to_owned(),
-                    message_id: "msg-swarm-1".to_owned(),
-                    parent_run_id: Some("run-arch".to_owned()),
-                    swarm_id: Some(swarm_id.to_owned()),
-                    provider_run_key: "schema-helper".to_owned(),
-                    provider_session_id: Some("conv-schema".to_owned()),
-                    origin: AgentRunOrigin::SubagentTool,
-                    role: "Schema Helper".to_owned(),
-                    model: Some("claude-sonnet-4".to_owned()),
-                    status: AgentRunStatus::Running,
-                    task: "Check migration 34 -> 35".to_owned(),
-                    depth: 2,
-                    has_transcript: true,
-                    visibility_tier: SubagentVisibilityTier::StreamingSteps,
-                    started_at: NOW_MS - 20_000,
-                    updated_at: NOW_MS - 1_000,
-                    ..Default::default()
-                },
-            ];
+            let roster = mock_swarm_roster(thread_id, swarm_id);
             Ok(json!({
                 "swarm": swarm,
                 "roster": roster,
@@ -793,6 +833,14 @@ fn mock_orchestration_rpc(
         }
         "agent.runs.list" => {
             let thread_id = params["thread_id"].as_str().unwrap_or(CODEX_THREAD_ID);
+            if let Some(swarm_id) = params.get("swarm_id").and_then(Value::as_str) {
+                let runs = if swarm_id == "swarm-empty" {
+                    vec![]
+                } else {
+                    mock_swarm_roster(thread_id, swarm_id)
+                };
+                return Ok(json!({ "runs": runs }));
+            }
             let runs = vec![
                 AgentRunRecord {
                     id: "run-codex-1".to_owned(),
@@ -886,10 +934,18 @@ fn mock_orchestration_rpc(
                     "Architect".to_owned()
                 },
                 roster_name: (run_id == "run-arch").then(|| "arch-designer".to_owned()),
-                model: Some("gpt-5.4".to_owned()),
+                model: Some(if run_id == "run-arch" {
+                    "claude-opus-4".to_owned()
+                } else {
+                    "gpt-5.4".to_owned()
+                }),
                 status: AgentRunStatus::Running,
                 depth: 1,
+                step_count: if run_id == "run-arch" { 6 } else { 0 },
                 has_transcript: true,
+                workspace_mode: (run_id == "run-arch").then(|| "share".to_owned()),
+                workspace_path: (run_id == "run-arch")
+                    .then(|| "/workspace/canban/.worktrees/arch-designer".to_owned()),
                 visibility_tier: SubagentVisibilityTier::FullTranscript,
                 started_at: NOW_MS - 24_000,
                 updated_at: NOW_MS - 1_000,
@@ -1252,10 +1308,18 @@ fn DesktopOrchProbe(props: DesktopOrchProbeProps) -> impl IntoElement {
         async move { mock_orchestration_rpc(log, method, params) }
     });
 
-    let snap = build_snapshot();
-    let hosts = snap.host_summaries.values().cloned().collect();
+    let mut snap = build_snapshot();
     let tid = props.thread_id.get_untracked();
     let mode = props.mode.get_untracked();
+    if mode == "swarm_clean" || mode == "swarm_failed" {
+        snap.pending_actions
+            .retain(|a| a.thread_id != SWARM_THREAD_ID);
+    } else if mode == "swarm_controllable"
+        && let Some(bot) = snap.bots.iter_mut().find(|b| b.id == MAIN_BOT_ID)
+    {
+        bot.acp_agent = "codex".to_owned();
+    }
+    let hosts = snap.host_summaries.values().cloned().collect();
 
     batch(move || {
         ui.runtime_clock.set(NOW_MS);
@@ -1267,6 +1331,8 @@ fn DesktopOrchProbe(props: DesktopOrchProbeProps) -> impl IntoElement {
         ui.page.set("chats".to_owned());
 
         let msgs = match tid.as_str() {
+            SWARM_THREAD_ID if mode == "swarm_clean" => vec![swarm_anchor_message("active", 0)],
+            SWARM_THREAD_ID if mode == "swarm_failed" => vec![swarm_anchor_message("failed", 0)],
             SWARM_THREAD_ID => vec![swarm_anchor_message("active", 1)],
             CODEX_THREAD_ID => vec![codex_subagent_message()],
             CLAUDE_THREAD_ID => vec![claude_approval_message()],
@@ -1381,6 +1447,8 @@ fn DesktopOrchProbe(props: DesktopOrchProbeProps) -> impl IntoElement {
 struct MobileOrchProbeProps {
     #[prop(default)]
     push_chat_thread: Prop<String>,
+    #[prop(default)]
+    swarm_clean: Prop<bool>,
 }
 
 #[component]
@@ -1395,7 +1463,12 @@ fn MobileOrchProbe(props: MobileOrchProbeProps) -> impl IntoElement {
         async move { mock_orchestration_rpc(log, method, params) }
     });
 
-    let snap = build_snapshot();
+    let mut snap = build_snapshot();
+    let swarm_clean = props.swarm_clean.get_untracked();
+    if swarm_clean {
+        snap.pending_actions
+            .retain(|a| a.thread_id != SWARM_THREAD_ID);
+    }
     let hosts = snap.host_summaries.values().cloned().collect();
     let push_tid = props.push_chat_thread.get_untracked();
     batch(move || {
@@ -1408,7 +1481,10 @@ fn MobileOrchProbe(props: MobileOrchProbeProps) -> impl IntoElement {
             map.insert(
                 SWARM_THREAD_ID.to_owned(),
                 ThreadMessagesState {
-                    messages: vec![swarm_anchor_message("active", 1)],
+                    messages: vec![swarm_anchor_message(
+                        "active",
+                        if swarm_clean { 0 } else { 1 },
+                    )],
                     loading: false,
                     initialized: true,
                     highwater_sequence: 1,
@@ -1454,6 +1530,9 @@ fn MobileOrchProbe(props: MobileOrchProbeProps) -> impl IntoElement {
 
     let state_close_sheet = state;
     let ui_codex_delta = ui;
+    let ui_swarm_delta = ui;
+    let ui_seed_older = ui;
+    let ui_seed_newer = ui;
 
     view()
         .size_full()
@@ -1481,7 +1560,107 @@ fn MobileOrchProbe(props: MobileOrchProbeProps) -> impl IntoElement {
                     );
                 }),
         )
+        .child(
+            view()
+                .absolute()
+                .label("mprobe:emit-swarm-delta")
+                .on_press(move || {
+                    apply_orchestration_delta(
+                        ui_swarm_delta,
+                        "local",
+                        102,
+                        SWARM_THREAD_ID,
+                        Some("swarm-1"),
+                        Some("run-arch"),
+                        Some(9),
+                    );
+                }),
+        )
+        .child(
+            view()
+                .absolute()
+                .label("mprobe:seed-older-preview")
+                .on_press(move || {
+                    seed_swarm_board_preview(
+                        ui_seed_older,
+                        "swarm-1",
+                        Some(SwarmBoardPreview {
+                            seq: 5,
+                            sender: "stale-bot".to_owned(),
+                            text: "Stale old preview".to_owned(),
+                            at: NOW_MS - 50_000,
+                        }),
+                        5,
+                    );
+                }),
+        )
+        .child(
+            view()
+                .absolute()
+                .label("mprobe:seed-newer-preview")
+                .on_press(move || {
+                    seed_swarm_board_preview(
+                        ui_seed_newer,
+                        "swarm-1",
+                        Some(SwarmBoardPreview {
+                            seq: 11,
+                            sender: "dst-auditor".to_owned(),
+                            text: "Holdout chaos sweep green".to_owned(),
+                            at: NOW_MS - 500,
+                        }),
+                        11,
+                    );
+                }),
+        )
         .child(mobile::screen(ui, state))
+}
+
+fn visible_texts_after(mounted: &SimMountedTree, marker: &str) -> Result<Vec<String>> {
+    let texts = mounted.all_visible_texts();
+    let idx = texts
+        .iter()
+        .position(|t| t == marker)
+        .with_context(|| format!("missing marker '{marker}' in visible texts: {texts:?}"))?;
+    Ok(texts[idx + 1..].to_vec())
+}
+
+fn assert_above(
+    mounted: &SimMountedTree,
+    upper_needle: &str,
+    lower_needle: &str,
+    context: &str,
+) -> Result<()> {
+    let upper_id = mounted
+        .visible_text_node(upper_needle)
+        .with_context(|| format!("{context}: missing visible text '{upper_needle}'"))?;
+    let lower_id = mounted
+        .visible_text_node(lower_needle)
+        .with_context(|| format!("{context}: missing visible text '{lower_needle}'"))?;
+    let upper_pos = mounted
+        .order
+        .iter()
+        .position(|&id| id == upper_id)
+        .context("upper node missing from tree order")?;
+    let lower_pos = mounted
+        .order
+        .iter()
+        .position(|&id| id == lower_id)
+        .context("lower node missing from tree order")?;
+    ensure!(
+        upper_pos < lower_pos,
+        "{context}: expected '{upper_needle}' (tree pos {upper_pos}) before '{lower_needle}' (tree pos {lower_pos})"
+    );
+    let (_, upper_y, _, upper_h) = mounted
+        .abs_rect(upper_id)
+        .with_context(|| format!("{context}: missing layout frame for '{upper_needle}'"))?;
+    let (_, lower_y, _, _) = mounted
+        .abs_rect(lower_id)
+        .with_context(|| format!("{context}: missing layout frame for '{lower_needle}'"))?;
+    ensure!(
+        upper_y < lower_y && upper_y + upper_h <= lower_y + 1.0,
+        "{context}: expected '{upper_needle}' (y={upper_y}, h={upper_h}) strictly above '{lower_needle}' (y={lower_y})"
+    );
+    Ok(())
 }
 
 fn mount_desktop_probe(
@@ -1491,6 +1670,7 @@ fn mount_desktop_probe(
 ) -> (Core<ApproxTextEngine>, Clock, SimMountedTree) {
     PROBE_LOG.with(|cell| *cell.borrow_mut() = Some(log));
     let (mut core, clock) = new_headless_core(1360.0, 900.0, NOW_MS);
+    core.set_tree_order_tracking(true);
     let _enter = clock.enter();
     let tid = thread_id.to_owned();
     let mode_owned = mode.to_owned();
@@ -1509,13 +1689,23 @@ fn mount_mobile_probe(
     push_chat_thread: &str,
     log: RecordedRpcLog,
 ) -> (Core<ApproxTextEngine>, Clock, SimMountedTree) {
+    mount_mobile_probe_with(push_chat_thread, false, log)
+}
+
+fn mount_mobile_probe_with(
+    push_chat_thread: &str,
+    swarm_clean: bool,
+    log: RecordedRpcLog,
+) -> (Core<ApproxTextEngine>, Clock, SimMountedTree) {
     PROBE_LOG.with(|cell| *cell.borrow_mut() = Some(log));
     let (mut core, clock) = new_headless_core(390.0, 844.0, NOW_MS);
+    core.set_tree_order_tracking(true);
     let _enter = clock.enter();
     let tid = push_chat_thread.to_owned();
     core.mount_root(&Root::new::<MobileOrchProbe>(move || {
         MobileOrchProbeProps {
             push_chat_thread: tid.clone().into(),
+            swarm_clean: swarm_clean.into(),
         }
     }));
     let mut mounted = SimMountedTree::default();
@@ -1524,62 +1714,218 @@ fn mount_mobile_probe(
 }
 
 fn verify_desktop_full_swarm_and_inspector(trace: &mut EventTrace) -> Result<()> {
+    // 0a. Level 0 clean active SwarmAnchor (attention_count == 0): 1 compact line, NO sub-row, NO inline workers.
+    {
+        let clean_log = RecordedRpcLog::default();
+        let (_core, _clock, clean_mounted) =
+            mount_desktop_probe(SWARM_THREAD_ID, "swarm_clean", clean_log);
+        let clean_texts = clean_mounted.all_visible_texts();
+        ensure!(
+            clean_texts.iter().any(|t| t == "Subagent & Swarm Design")
+                && clean_texts.iter().any(|t| t == "4/7 steps · 1 active"),
+            "Level 0 clean active SwarmAnchor must render 1-line title + summary: {clean_texts:?}"
+        );
+        for forbidden in [
+            "Inspect ↗",
+            "@arch-designer",
+            "Drafting RPC contract",
+            "Board (7)",
+            "approval needed",
+            "Review ›",
+            "Failed ·",
+            "Swarm failed",
+        ] {
+            ensure!(
+                !clean_texts.iter().any(|t| t.contains(forbidden)),
+                "Level 0 clean active SwarmAnchor must NOT render '{forbidden}': {clean_texts:?}"
+            );
+        }
+    }
+
+    // 0b. Level 0 failed SwarmAnchor (attention_count == 0, status == "failed"): shows Failed sub-row, NO inline workers.
+    {
+        let fail_log = RecordedRpcLog::default();
+        let (_core, _clock, fail_mounted) =
+            mount_desktop_probe(SWARM_THREAD_ID, "swarm_failed", fail_log);
+        let fail_texts = fail_mounted.all_visible_texts();
+        ensure!(
+            fail_texts.iter().any(|t| t == "Subagent & Swarm Design")
+                && fail_texts
+                    .iter()
+                    .any(|t| t.contains("Failed · @dst-auditor · Build error"))
+                && fail_texts.iter().any(|t| t == "Review ›"),
+            "Level 0 failed SwarmAnchor must render failure sub-row + Review ›: {fail_texts:?}"
+        );
+        for forbidden in ["Inspect ↗", "@arch-designer", "Drafting RPC contract"] {
+            ensure!(
+                !fail_texts.iter().any(|t| t.contains(forbidden)),
+                "Level 0 failed SwarmAnchor must NOT inline-expand workers ('{forbidden}'): {fail_texts:?}"
+            );
+        }
+    }
+
+    // 1. Level 0 active SwarmAnchor with attention_count == 1 + sidebar badge parity.
     let log = RecordedRpcLog::default();
     let (mut core, clock, mut mounted) = mount_desktop_probe(SWARM_THREAD_ID, "", log.clone());
     let _clock = clock.enter();
 
-    let texts = mounted.all_texts();
+    let texts = mounted.all_visible_texts();
+    ensure!(
+        texts.iter().any(|t| t == "Subagent & Swarm Design"),
+        "Desktop Level 0 SwarmAnchor title missing: {texts:?}"
+    );
+    ensure!(
+        texts.iter().any(|t| t == "4/7 steps · 2 active"),
+        "Desktop Level 0 SwarmAnchor compact summary missing: {texts:?}"
+    );
     ensure!(
         texts
             .iter()
-            .any(|t| t.contains("Swarm · Subagent & Swarm Design")),
-        "inline SwarmAnchor title missing: {texts:?}"
+            .any(|t| t == "1 approval needed · @dst-auditor")
+            && texts.iter().any(|t| t == "Review ›"),
+        "Desktop Level 0 SwarmAnchor attention sub-row missing: {texts:?}"
     );
-    ensure!(
-        texts.iter().any(|t| t.contains("4/7 plan")),
-        "inline SwarmAnchor plan progress missing"
-    );
-    ensure!(
-        texts.iter().any(|t| t.contains("@arch-designer"))
-            && texts.iter().any(|t| t.contains("@dst-auditor")),
-        "inline SwarmAnchor roster preview missing"
-    );
-    ensure!(
-        texts.iter().any(|t| t.contains("Board (7)")),
-        "inline SwarmAnchor board preview missing"
-    );
-    ensure!(
-        texts.iter().any(|t| t.contains("1 approval pending")),
-        "inline SwarmAnchor attention banner missing"
-    );
-    ensure!(
-        texts.iter().any(|t| t.contains("Inspect ↗")),
-        "inline SwarmAnchor Inspect trigger missing"
-    );
+    for forbidden in [
+        "Inspect ↗",
+        "@arch-designer",
+        "Drafting RPC contract",
+        "Board (7)",
+    ] {
+        ensure!(
+            !texts.iter().any(|t| t.contains(forbidden)),
+            "Desktop Level 0 SwarmAnchor must NOT inline-expand workers or legacy chrome ('{forbidden}'): {texts:?}"
+        );
+    }
     // Sidebar badge parity on Desktop: Codex Bot ("2") & Gemini Bot ("2/4")
     ensure!(
         texts.iter().any(|t| t == "2") && texts.iter().any(|t| t == "2/4"),
         "Desktop sidebar active_orchestration mono counters missing: {texts:?}"
     );
 
-    // Open Swarm Inspector via REAL rendered "Inspect ↗" button on SwarmAnchor (defaults to Feed)
-    mounted.press_text_exact(&mut core, &clock, "Inspect ↗")?;
+    // 2. Click Level 0 SwarmAnchor -> opens Right Workbench directly to Level 1 Overview (InspectorTab::Roster)
+    //    and seeds latest_board_preview WITHOUT eagerly fetching swarm.board.list!
+    mounted.press_text_exact(&mut core, &clock, "Subagent & Swarm Design")?;
     ensure!(
-        log.count("swarm.get") >= 1 && log.count("swarm.board.list") >= 1,
-        "pressing Inspect ↗ must call swarm.get and swarm.board.list"
+        log.count("swarm.get") >= 1 && log.count("swarm.board.list") == 0,
+        "opening Level 1 Overview must fetch swarm.get and MUST NOT eagerly call swarm.board.list (board calls={})",
+        log.count("swarm.board.list")
     );
-    let board_texts = mounted.all_texts();
+    let overview_texts = mounted.all_visible_texts();
+    for forbidden_tab in ["Feed", "Roster", "Trace", "Pin", "Pinned"] {
+        ensure!(
+            !overview_texts.iter().any(|t| t == forbidden_tab),
+            "Desktop Level 1 Overview must omit legacy segmented tab / standalone pin '{forbidden_tab}': {overview_texts:?}"
+        );
+    }
+    // Seeded latest_board_preview renders immediately on Overview without swarm.board.list!
     ensure!(
-        board_texts
+        overview_texts.iter().any(|t| t == "BOARD · 7")
+            && overview_texts
+                .iter()
+                .any(|t| t.contains("@arch-designer: Posted unified AgentRun + Swarm DTOs")),
+        "Desktop Level 1 Overview must render BOARD · 7 + seeded latest_board_preview: {overview_texts:?}"
+    );
+    // Approvals pinned when >0, above Board; Board strictly above Workers (tree order + layout Y)!
+    ensure!(
+        overview_texts.iter().any(|t| t == "APPROVALS · 1")
+            && overview_texts.iter().any(|t| t == "WORKERS · 3"),
+        "Desktop Level 1 Overview must render APPROVALS · 1 and WORKERS · 3: {overview_texts:?}"
+    );
+    assert_above(
+        &mounted,
+        "APPROVALS · 1",
+        "BOARD · 7",
+        "Desktop Level 1 Overview",
+    )?;
+    assert_above(
+        &mounted,
+        "BOARD · 7",
+        "WORKERS · 3",
+        "Desktop Level 1 Overview",
+    )?;
+    // Strictly 1-line worker rows: NO Level-2 worktree or control buttons leaked into Level 1 Overview body!
+    let overview_body = visible_texts_after(&mounted, "···")?;
+    for leaked in ["Diff", "Files", ">_", "Steer…", "Interrupt", "Stop"] {
+        ensure!(
+            !overview_body.iter().any(|t| t == leaked),
+            "Desktop Level 1 Overview body must NOT leak Level-2 worker action '{leaked}': {overview_body:?}"
+        );
+    }
+    // Progress strip + collapsed-by-default Plan -> clicking toggle expands checklist!
+    ensure!(
+        overview_body
             .iter()
-            .any(|t| t.contains("Posted unified AgentRun")),
-        "Feed tab must render latest board message: {board_texts:?}"
+            .any(|t| t == "1/3 steps · 2 active · 1 approval")
+            && overview_body
+                .iter()
+                .any(|t| t.contains("Current: Design unified DTOs"))
+            && !overview_body
+                .iter()
+                .any(|t| t.contains("Verify ACP & runtimes"))
+            && !overview_body.iter().any(|t| t.contains("Build UI mockups")),
+        "Desktop Level 1 Progress strip + collapsed-by-default Plan mismatch: {overview_body:?}"
     );
+    mounted.press_text_contains(&mut core, &clock, "Current: Design unified DTOs")?;
+    let plan_open_texts = mounted.all_visible_texts();
     ensure!(
-        board_texts.iter().any(|t| t.contains("↑ Load older")),
-        "Feed tab with has_more=true must expose upward pagination"
+        plan_open_texts
+            .iter()
+            .any(|t| t.contains("Verify ACP & runtimes"))
+            && plan_open_texts
+                .iter()
+                .any(|t| t.contains("Build UI mockups")),
+        "clicking Desktop Level 1 Plan toggle must expand checklist: {plan_open_texts:?}"
+    );
+    // Collapse back to keep Overview compact
+    mounted.press_text_contains(&mut core, &clock, "Current: Design unified DTOs")?;
+    ensure!(
+        !mounted
+            .all_visible_texts()
+            .iter()
+            .any(|t| t.contains("Verify ACP & runtimes")),
+        "clicking Desktop Level 1 Plan toggle again must collapse checklist"
     );
 
+    // Narrow OrchestrationDelta while on Level 1 Overview refreshes ONLY swarm.get, NEVER swarm.board.list!
+    let swarm_get_before = log.count("swarm.get");
+    let board_calls_before = log.count("swarm.board.list");
+    mounted.press_label(&mut core, &clock, "probe:emit-delta")?;
+    ensure!(
+        log.count("swarm.board.list") == board_calls_before
+            && log.count("swarm.get") > swarm_get_before,
+        "OrchestrationDelta while on Level 1 Overview must refresh ONLY swarm.get, not swarm.board.list"
+    );
+    ensure!(
+        mounted.all_visible_texts().iter().any(|t| t == "BOARD · 9"),
+        "OrchestrationDelta board_head_seq=9 must update Overview BOARD · 9 lazily"
+    );
+    record_coverage_hit("subagent_swarm_ui.orchestration_delta_narrow_refresh");
+
+    // 3. Level 2B (Board Detail): clicking Overview BOARD entry calls swarm.board.list,
+    //    renders ‹ {Title} + / Board + Filter: All ▾ + upward pagination ↑ Load older, and ‹ returns to Overview!
+    mounted.press_text_exact(&mut core, &clock, "BOARD · 9")?;
+    ensure!(
+        log.count("swarm.board.list") >= 1,
+        "clicking Overview Board entry must fetch swarm.board.list"
+    );
+    let board_body = visible_texts_after(&mounted, "‹")?;
+    ensure!(
+        board_body.first().map(String::as_str) == Some("Subagent & Swarm Design")
+            && board_body.iter().any(|t| t == "/ Board")
+            && board_body.iter().any(|t| t == "Filter: All")
+            && board_body.iter().any(|t| t == "▾"),
+        "Desktop Level 2B Board header must render ‹ {{Title}} / Board + Filter: All ▾: {board_body:?}"
+    );
+    ensure!(
+        board_body
+            .iter()
+            .any(|t| t.contains("Posted unified AgentRun")),
+        "Desktop Level 2B Board must render latest board message: {board_body:?}"
+    );
+    ensure!(
+        board_body.iter().any(|t| t.contains("↑ Load older")),
+        "Desktop Level 2B Board with has_more=true must expose upward pagination"
+    );
     // Trigger upward pagination via REAL rendered "↑ Load older" button
     mounted.press_text_contains(&mut core, &clock, "↑ Load older")?;
     let board_calls = log.calls_for("swarm.board.list");
@@ -1591,86 +1937,149 @@ fn verify_desktop_full_swarm_and_inspector(trace: &mut EventTrace) -> Result<()>
     );
     ensure!(
         mounted
-            .all_texts()
+            .all_visible_texts()
             .iter()
             .any(|t| t.contains("Swarm initialized")),
         "older board messages must prepend into view"
     );
-
-    // Switch to Roster via REAL rendered "Roster" tab button -> verify WORKERS · 3 & PLAN · 1/3
-    mounted.press_text_exact(&mut core, &clock, "Roster")?;
-    let roster_texts = mounted.all_texts();
+    // Click ‹ back button -> returns cleanly to Level 1 Overview (InspectorTab::Roster)
+    mounted.press_text_exact(&mut core, &clock, "‹")?;
+    let back_from_board = mounted.all_visible_texts();
     ensure!(
-        roster_texts.iter().any(|t| t.contains("WORKERS · 3")),
-        "Inspector Roster tab must render WORKERS count: {roster_texts:?}"
+        back_from_board.iter().any(|t| t == "BOARD · 9")
+            && back_from_board.iter().any(|t| t == "WORKERS · 3")
+            && !back_from_board.iter().any(|t| t == "Filter: All")
+            && !back_from_board.iter().any(|t| t == "/ Board"),
+        "clicking ‹ in Level 2B Board must return cleanly to Level 1 Overview: {back_from_board:?}"
     );
-    ensure!(
-        roster_texts.iter().any(|t| t.contains("PLAN · 1/3")),
-        "Inspector Roster tab must render PLAN progress: {roster_texts:?}"
-    );
-    let board_calls_before = log.count("swarm.board.list");
-    mounted.press_label(&mut core, &clock, "probe:emit-delta")?;
-    ensure!(
-        log.count("swarm.board.list") == board_calls_before,
-        "OrchestrationDelta while on Roster tab must refresh ONLY Roster, not Feed"
-    );
-    record_coverage_hit("subagent_swarm_ui.orchestration_delta_narrow_refresh");
-
-    // Switching back to Feed via REAL rendered "Feed" tab button clears unread and fetches after_seq=7
-    mounted.press_text_exact(&mut core, &clock, "Feed")?;
+    // Re-entering Board when swarm board_head_seq (9) > loaded board head_seq (7) fetches incremental after_seq=7
+    mounted.press_text_exact(&mut core, &clock, "BOARD · 9")?;
     let after_calls = log.calls_for("swarm.board.list");
     ensure!(
         after_calls
             .iter()
             .any(|p| p.get("after_seq").and_then(Value::as_u64) == Some(7)),
-        "switching to Feed tab with unread delta must fetch after_seq=7: {after_calls:?}"
+        "re-entering Board with unread delta must fetch after_seq=7: {after_calls:?}"
     );
-
-    // Switch to Trace via REAL rendered "Trace" tab button -> renders nested child link
-    mounted.press_text_exact(&mut core, &clock, "Trace")?;
-    ensure!(
-        log.count("agent.run.transcript") >= 1,
-        "Trace tab must call agent.run.transcript"
-    );
-    let tx_texts = mounted.all_texts();
-    ensure!(
-        tx_texts
-            .iter()
-            .any(|t| t.contains("Nested · Schema Helper")),
-        "Swarm Trace tab must render nested depth>=2 child link: {tx_texts:?}"
-    );
-    // Drill into nested depth >= 2 run inside Swarm via REAL rendered button -> breadcrumb renders!
-    mounted.press_text_contains(&mut core, &clock, "Nested · Schema Helper")?;
-    let nested_swarm_texts = mounted.all_texts();
-    ensure!(
-        nested_swarm_texts.iter().any(|t| t == "›"),
-        "drilling into nested depth>=2 run inside Swarm must show ancestry breadcrumb: {nested_swarm_texts:?}"
-    );
-
-    // Mutual exclusivity: opening Bot Drawer closes Right Workbench Swarm Inspector
-    mounted.press_label(&mut core, &clock, "probe:open-drawer")?;
-    let after_drawer = mounted.all_texts();
-    ensure!(
-        !after_drawer
-            .iter()
-            .any(|t| t.contains("Nested · Schema Helper")),
-        "opening Bot Drawer must close Orchestration Inspector"
-    );
-
-    // Re-open via REAL rendered "Inspect ↗", then switch thread -> target clears cleanly!
-    mounted.press_text_exact(&mut core, &clock, "Inspect ↗")?;
-    mounted.press_text_exact(&mut core, &clock, "Roster")?;
+    mounted.press_text_exact(&mut core, &clock, "‹")?;
     ensure!(
         mounted
-            .all_texts()
+            .all_visible_texts()
             .iter()
-            .any(|t| t.contains("WORKERS · 3")),
-        "re-opening Swarm Inspector via Inspect ↗ must restore Roster"
+            .any(|t| t == "WORKERS · 3"),
+        "clicking ‹ after incremental Board refresh must return to Overview"
+    );
+
+    // 4. Level 2A (Worker Detail): clicking worker row in Overview opens Worker Detail (agent.run.transcript),
+    //    renders ‹ {Title} back button, worker metadata/worktree actions, nested depth>=2 link, and ‹ returns to Overview!
+    mounted.press_text_exact(&mut core, &clock, "@arch-designer")?;
+    ensure!(
+        log.count("agent.run.transcript") >= 1,
+        "clicking worker row in Overview must call agent.run.transcript"
+    );
+    let worker_body = visible_texts_after(&mounted, "‹")?;
+    ensure!(
+        worker_body.first().map(String::as_str) == Some("Subagent & Swarm Design")
+            && worker_body.iter().any(|t| t == "@arch-designer")
+            && worker_body.iter().any(|t| t == "claude-opus-4")
+            && worker_body.iter().any(|t| t == "share")
+            && worker_body.iter().any(|t| t == "6 tools"),
+        "Desktop Level 2A Worker Detail must render ‹ {{Title}} back + worker metadata: {worker_body:?}"
+    );
+    ensure!(
+        worker_body.iter().any(|t| t == "Diff")
+            && worker_body.iter().any(|t| t == "Files")
+            && worker_body.iter().any(|t| t == ">_"),
+        "Desktop Level 2A Worker Detail body must render worktree actions (Diff/Files/>_): {worker_body:?}"
+    );
+    ensure!(
+        worker_body
+            .iter()
+            .any(|t| t.contains("Nested · Schema Helper")),
+        "Desktop Level 2A Worker Detail must render nested depth>=2 child link: {worker_body:?}"
+    );
+    // Drill into nested depth >= 2 run inside Swarm via REAL rendered button -> ancestry breadcrumb renders in inspector pane!
+    mounted.press_text_contains(&mut core, &clock, "Nested · Schema Helper")?;
+    ensure!(
+        mounted.visible_text_node_in_x_range("›", 700.0).is_some()
+            && mounted
+                .visible_text_node_in_x_range("Schema Helper", 700.0)
+                .is_some(),
+        "drilling into nested depth>=2 run inside Worker Detail must show ancestry breadcrumb in right inspector"
+    );
+    // Click ‹ back button -> returns cleanly to Level 1 Overview (and worktree buttons disappear from Level 1 body!)
+    mounted.press_text_exact(&mut core, &clock, "‹")?;
+    let back_from_worker = visible_texts_after(&mounted, "···")?;
+    ensure!(
+        back_from_worker.iter().any(|t| t == "WORKERS · 3")
+            && !back_from_worker.iter().any(|t| t == "Diff")
+            && !back_from_worker.iter().any(|t| t == "Files")
+            && !back_from_worker.iter().any(|t| t == ">_"),
+        "clicking ‹ in Level 2A Worker Detail must return cleanly to Level 1 Overview: {back_from_worker:?}"
+    );
+
+    // 5. Controllable Swarm Worker Detail (runtime with interactive control caps):
+    //    verify Interrupt/Stop do NOT leak into Level 1 Overview, DO render in Level 2A Worker Detail, and dispatch agent.run.control!
+    {
+        let ctrl_log = RecordedRpcLog::default();
+        let (mut ccore, cclock, mut cmounted) =
+            mount_desktop_probe(SWARM_THREAD_ID, "swarm_controllable", ctrl_log.clone());
+        let _cguard = cclock.enter();
+        cmounted.press_text_exact(&mut ccore, &cclock, "Subagent & Swarm Design")?;
+        let l1_body = visible_texts_after(&cmounted, "···")?;
+        for leaked in ["Diff", "Files", ">_", "Steer…", "Interrupt", "Stop"] {
+            ensure!(
+                !l1_body.iter().any(|t| t == leaked),
+                "Controllable Swarm Level 1 Overview body must NOT leak '{leaked}': {l1_body:?}"
+            );
+        }
+        cmounted.press_text_exact(&mut ccore, &cclock, "@arch-designer")?;
+        let l2_body = visible_texts_after(&cmounted, "‹")?;
+        ensure!(
+            l2_body.iter().any(|t| t == "Interrupt")
+                && l2_body.iter().any(|t| t == "Stop")
+                && l2_body.iter().any(|t| t == "Diff")
+                && l2_body.iter().any(|t| t == "Files")
+                && l2_body.iter().any(|t| t == ">_"),
+            "Controllable Swarm Level 2A Worker Detail body must render Interrupt/Stop + worktree actions: {l2_body:?}"
+        );
+        cmounted.press_text_exact(&mut ccore, &cclock, "Stop")?;
+        let ctrl_calls = ctrl_log.calls_for("agent.run.control");
+        ensure!(
+            ctrl_calls.iter().any(|p| p["action"] == "cancel"),
+            "pressing Stop in Level 2A Worker Detail must dispatch agent.run.control(cancel): {ctrl_calls:?}"
+        );
+        cmounted.press_text_exact(&mut ccore, &cclock, "‹")?;
+        ensure!(
+            cmounted
+                .all_visible_texts()
+                .iter()
+                .any(|t| t == "WORKERS · 3"),
+            "clicking ‹ in controllable Worker Detail must return cleanly to Overview"
+        );
+    }
+
+    // 6. Mutual exclusivity: opening Bot Drawer closes Right Workbench Swarm Inspector
+    mounted.press_label(&mut core, &clock, "probe:open-drawer")?;
+    let after_drawer = mounted.all_visible_texts();
+    ensure!(
+        !after_drawer.iter().any(|t| t == "WORKERS · 3"),
+        "opening Bot Drawer must close Orchestration Inspector: {after_drawer:?}"
+    );
+
+    // Re-open via REAL rendered Level 0 anchor, then switch thread -> target clears cleanly!
+    mounted.press_text_exact(&mut core, &clock, "Subagent & Swarm Design")?;
+    ensure!(
+        mounted
+            .all_visible_texts()
+            .iter()
+            .any(|t| t == "WORKERS · 3"),
+        "re-opening Swarm Inspector via Level 0 anchor must restore Level 1 Overview"
     );
     mounted.press_label(&mut core, &clock, "probe:switch-thread")?;
-    let after_switch = mounted.all_texts();
+    let after_switch = mounted.all_visible_texts();
     ensure!(
-        !after_switch.iter().any(|t| t.contains("WORKERS · 3")),
+        !after_switch.iter().any(|t| t == "WORKERS · 3"),
         "switching threads must clear active Orchestration Inspector target cleanly"
     );
 
@@ -1826,6 +2235,9 @@ fn verify_desktop_codex_claude_coarse_and_pi(trace: &mut EventTrace) -> Result<(
         "Swarm",
         "Inspect ↗",
         "Transcript ↗",
+        "Review ›",
+        "BOARD ·",
+        "WORKERS ·",
         "Roster",
         "Steer…",
     ] {
@@ -1861,44 +2273,233 @@ fn verify_mobile_orchestration(trace: &mut EventTrace) -> Result<()> {
         "Mobile sticky Needs You strip must include child source tag: {claude_mob_texts:?}"
     );
 
-    // 3. Mobile Swarm chat stream -> press REAL rendered "Inspect ›" -> pushed MobileRoute::Swarm
+    // 3a. Mobile Level 0 clean active SwarmAnchor (attention_count == 0): 1 compact row, NO inline expand, NO attention sub-row.
+    {
+        let clean_mob_log = RecordedRpcLog::default();
+        let (_core, _clock, clean_mob) =
+            mount_mobile_probe_with(SWARM_THREAD_ID, true, clean_mob_log);
+        let clean_mob_texts = clean_mob.all_visible_texts();
+        ensure!(
+            clean_mob_texts
+                .iter()
+                .any(|t| t == "Subagent & Swarm Design")
+                && clean_mob_texts.iter().any(|t| t == "1 active · 4/7"),
+            "Mobile Level 0 clean active SwarmAnchor missing title/summary: {clean_mob_texts:?}"
+        );
+        for forbidden in [
+            "Inspect ›",
+            "@arch-designer",
+            "Drafting RPC contract",
+            "approval needed",
+            "Review ›",
+        ] {
+            ensure!(
+                !clean_mob_texts.iter().any(|t| t.contains(forbidden)),
+                "Mobile Level 0 clean SwarmAnchor must NOT render '{forbidden}': {clean_mob_texts:?}"
+            );
+        }
+    }
+
+    // 3b. Mobile Level 0 active SwarmAnchor with attention -> tap pushes MobileRoute::Swarm at Level 1 Overview!
     let mob_log = RecordedRpcLog::default();
     let (mut core, clock, mut mounted) = mount_mobile_probe(SWARM_THREAD_ID, mob_log.clone());
     let _clock = clock.enter();
-    let chat_texts = mounted.all_texts();
+    let chat_texts = mounted.all_visible_texts();
     ensure!(
-        chat_texts
-            .iter()
-            .any(|t| t.contains("Swarm · Subagent & Swarm Design")),
-        "Mobile inline SwarmAnchor title missing: {chat_texts:?}"
+        chat_texts.iter().any(|t| t == "Subagent & Swarm Design")
+            && chat_texts.iter().any(|t| t == "2 active · 4/7"),
+        "Mobile Level 0 SwarmAnchor title/summary missing: {chat_texts:?}"
     );
     ensure!(
-        chat_texts.iter().any(|t| t.contains("Inspect ›")),
-        "Mobile inline SwarmAnchor Inspect › missing"
+        chat_texts.iter().any(|t| t == "1 approval needed")
+            && chat_texts.iter().any(|t| t == "Review ›"),
+        "Mobile Level 0 SwarmAnchor attention sub-row missing: {chat_texts:?}"
+    );
+    for forbidden in ["Inspect ›", "@arch-designer", "Drafting RPC contract"] {
+        ensure!(
+            !chat_texts.iter().any(|t| t.contains(forbidden)),
+            "Mobile Level 0 SwarmAnchor must NOT inline-expand workers or legacy chrome ('{forbidden}'): {chat_texts:?}"
+        );
+    }
+
+    // Tap Level 0 anchor -> pushes MobileRoute::Swarm at Level 1 Overview, seeds latest_board_preview, NO swarm.board.list!
+    mounted.press_text_exact(&mut core, &clock, "Subagent & Swarm Design")?;
+    ensure!(
+        mob_log.count("swarm.get") >= 1 && mob_log.count("swarm.board.list") == 0,
+        "tapping Mobile Level 0 anchor must push MobileRoute::Swarm, fetch swarm.get, and NOT call swarm.board.list (board calls={})",
+        mob_log.count("swarm.board.list")
+    );
+    let overview_texts = mounted.all_visible_texts();
+    for forbidden_seg in ["Roster", "Board", "Transcript"] {
+        ensure!(
+            !overview_texts.iter().any(|t| t == forbidden_seg),
+            "Mobile Level 1 Overview must NOT render segmented control tab '{forbidden_seg}': {overview_texts:?}"
+        );
+    }
+    // Mobile preview parity: seeded latest_board_preview appears immediately on Overview without swarm.board.list!
+    ensure!(
+        overview_texts.iter().any(|t| t == "BOARD · 7")
+            && overview_texts
+                .iter()
+                .any(|t| t.contains("@arch-designer: Posted unified AgentRun + Swarm DTOs")),
+        "Mobile Level 1 Overview must render BOARD · 7 + seeded latest_board_preview: {overview_texts:?}"
+    );
+    ensure!(
+        overview_texts.iter().any(|t| t == "APPROVALS · 1")
+            && overview_texts.iter().any(|t| t == "WORKERS · 3"),
+        "Mobile Level 1 Overview must render APPROVALS · 1 and WORKERS · 3: {overview_texts:?}"
+    );
+    // Board entry strictly ABOVE Workers (both tree order & vertical layout Y)!
+    assert_above(
+        &mounted,
+        "APPROVALS · 1",
+        "BOARD · 7",
+        "Mobile Level 1 Overview",
+    )?;
+    assert_above(
+        &mounted,
+        "BOARD · 7",
+        "WORKERS · 3",
+        "Mobile Level 1 Overview",
+    )?;
+    // Strictly 1-line worker rows: NO Level-2 buttons leaked!
+    for leaked in ["Diff", "Files", ">_", "Interrupt", "Stop"] {
+        ensure!(
+            !overview_texts.iter().any(|t| t == leaked),
+            "Mobile Level 1 Overview must NOT leak Level-2 button '{leaked}': {overview_texts:?}"
+        );
+    }
+    // Collapsed-by-default Plan -> tapping toggle expands checklist!
+    ensure!(
+        overview_texts
+            .iter()
+            .any(|t| t.contains("Current: Design unified DTOs"))
+            && !overview_texts
+                .iter()
+                .any(|t| t.contains("Verify ACP & runtimes")),
+        "Mobile Level 1 Plan must be collapsed by default: {overview_texts:?}"
+    );
+    mounted.press_text_contains(&mut core, &clock, "Current: Design unified DTOs")?;
+    ensure!(
+        mounted
+            .all_visible_texts()
+            .iter()
+            .any(|t| t.contains("Verify ACP & runtimes")),
+        "tapping Mobile Level 1 Plan toggle must expand checklist"
+    );
+    // OrchestrationDelta while on Mobile Overview preserves lazy Board fetch (0 swarm.board.list)!
+    let mob_board_before = mob_log.count("swarm.board.list");
+    mounted.press_label(&mut core, &clock, "mprobe:emit-swarm-delta")?;
+    ensure!(
+        mob_log.count("swarm.board.list") == mob_board_before
+            && mounted.all_visible_texts().iter().any(|t| t == "BOARD · 9"),
+        "OrchestrationDelta while on Mobile Overview must update BOARD · 9 without calling swarm.board.list"
     );
 
-    mounted.press_text_exact(&mut core, &clock, "Inspect ›")?;
-    ensure!(
-        mob_log.count("swarm.get") >= 1,
-        "pressing Mobile Inspect › must push MobileRoute::Swarm and fetch swarm.get"
-    );
-    let swarm_page_texts = mounted.all_texts();
-    ensure!(
-        swarm_page_texts.iter().any(|t| t == "Roster")
-            && swarm_page_texts.iter().any(|t| t == "Board")
-            && swarm_page_texts.iter().any(|t| t == "Transcript"),
-        "MobileRoute::Swarm must render Roster | Board | Transcript segmented control"
-    );
-    // Switch segmented control to Board and Transcript via REAL rendered segment buttons
-    mounted.press_text_exact(&mut core, &clock, "Board")?;
+    // Mobile Level 2B (Board Detail): tap Board entry -> swarm.board.list, ‹ Overview back returns to Overview!
+    mounted.press_text_exact(&mut core, &clock, "BOARD · 9")?;
     ensure!(
         mob_log.count("swarm.board.list") >= 1,
-        "pressing Mobile Board segment must call swarm.board.list"
+        "tapping Mobile Board entry must call swarm.board.list"
     );
-    mounted.press_text_exact(&mut core, &clock, "Transcript")?;
+    let mob_board_texts = mounted.all_visible_texts();
+    ensure!(
+        mob_board_texts.iter().any(|t| t == "Overview")
+            && mob_board_texts.iter().any(|t| t == "Board")
+            && mob_board_texts.iter().any(|t| t == "All")
+            && mob_board_texts.iter().any(|t| t.contains("↑ Load older")),
+        "Mobile Level 2B Board must render Overview back, Board title, All filter, and Load older: {mob_board_texts:?}"
+    );
+    mounted.press_text_contains(&mut core, &clock, "↑ Load older")?;
+    ensure!(
+        mounted
+            .all_visible_texts()
+            .iter()
+            .any(|t| t.contains("Swarm initialized")),
+        "Mobile Level 2B Load older must prepend older board messages"
+    );
+    mounted.press_text_exact(&mut core, &clock, "Overview")?;
+    ensure!(
+        mounted
+            .all_visible_texts()
+            .iter()
+            .any(|t| t == "WORKERS · 3")
+            && !mounted
+                .all_visible_texts()
+                .iter()
+                .any(|t| t.contains("↑ Load older")),
+        "tapping ‹ Overview in Mobile Level 2B Board must return cleanly to Overview"
+    );
+
+    // Mobile seq-ordered preview parity check: older preview (seq=5) MUST NOT downgrade loaded seq=7,
+    // while newer preview (seq=11) MUST replace seq=7!
+    mounted.press_label(&mut core, &clock, "mprobe:seed-older-preview")?;
+    let after_older_preview = mounted.all_visible_texts();
+    ensure!(
+        !after_older_preview
+            .iter()
+            .any(|t| t.contains("Stale old preview"))
+            && after_older_preview
+                .iter()
+                .any(|t| t.contains("Posted unified AgentRun + Swarm DTOs")),
+        "older seeded preview (seq=5) must NOT overwrite newer board preview (seq=7): {after_older_preview:?}"
+    );
+    mounted.press_label(&mut core, &clock, "mprobe:seed-newer-preview")?;
+    let after_newer_preview = mounted.all_visible_texts();
+    ensure!(
+        after_newer_preview
+            .iter()
+            .any(|t| t.contains("@dst-auditor: Holdout chaos sweep green"))
+            && after_newer_preview.iter().any(|t| t == "BOARD · 11"),
+        "newer seeded preview (seq=11) must supersede older board message (seq=7) on Mobile Overview: {after_newer_preview:?}"
+    );
+
+    // Mobile Level 2A (Worker Detail): tap worker row -> agent.run.transcript, ‹ Overview back returns to Overview!
+    mounted.press_text_exact(&mut core, &clock, "@arch-designer")?;
     ensure!(
         mob_log.count("agent.run.transcript") >= 1,
-        "pressing Mobile Transcript segment must call agent.run.transcript"
+        "tapping worker row in Mobile Overview must call agent.run.transcript"
+    );
+    let mob_worker_texts = mounted.all_visible_texts();
+    ensure!(
+        mob_worker_texts.iter().any(|t| t == "Overview")
+            && mob_worker_texts.iter().any(|t| t == "@arch-designer")
+            && mob_worker_texts
+                .iter()
+                .any(|t| t.contains("claude-opus-4 · Running"))
+            && mob_worker_texts
+                .iter()
+                .any(|t| t.contains("Nested · Schema Helper")),
+        "Mobile Level 2A Worker Detail must render Overview back, metadata, and nested link: {mob_worker_texts:?}"
+    );
+    mounted.press_text_exact(&mut core, &clock, "Overview")?;
+    ensure!(
+        mounted
+            .all_visible_texts()
+            .iter()
+            .any(|t| t == "WORKERS · 3"),
+        "tapping ‹ Overview in Mobile Level 2A Worker Detail must return cleanly to Overview"
+    );
+
+    // Dismiss MobileRoute::Swarm via real pushed header back ("Chat") -> pops route AND closes inspector!
+    mounted.press_text_exact(&mut core, &clock, "Chat")?;
+    let after_pop = mounted.all_visible_texts();
+    ensure!(
+        after_pop
+            .iter()
+            .any(|t| t.contains("Starting a 4-agent swarm."))
+            && !after_pop.iter().any(|t| t == "WORKERS · 3"),
+        "dismissing MobileRoute::Swarm must pop back to chat stream: {after_pop:?}"
+    );
+    let sw_get_after_pop = mob_log.count("swarm.get");
+    let sw_board_after_pop = mob_log.count("swarm.board.list");
+    let tx_after_pop = mob_log.count("agent.run.transcript");
+    mounted.press_label(&mut core, &clock, "mprobe:emit-swarm-delta")?;
+    ensure!(
+        mob_log.count("swarm.get") == sw_get_after_pop
+            && mob_log.count("swarm.board.list") == sw_board_after_pop
+            && mob_log.count("agent.run.transcript") == tx_after_pop,
+        "dismissing MobileRoute::Swarm must close Inspector and ignore subsequent OrchestrationDelta"
     );
 
     // 4. Mobile Codex chat stream -> press REAL rendered "Transcript ›" -> Large Sheet + dismissal cleanup!
@@ -1998,6 +2599,8 @@ fn HardeningProbe(_props: HardeningProbeProps) -> impl IntoElement {
     let ui_ctrl = ui;
     let ui_mh = ui;
     let ui_lru = ui;
+    let ui_preview = ui;
+    let ui_preview_switch = ui;
     let ui_status = ui;
     let gate_swarm_rel = Arc::clone(&gate_swarm);
     let gate_worker_a_rel = Arc::clone(&gate_worker_a);
@@ -2145,6 +2748,60 @@ fn HardeningProbe(_props: HardeningProbeProps) -> impl IntoElement {
                     }
                 }),
         )
+        .child(
+            view()
+                .absolute()
+                .label("hprobe:preview-seed-order")
+                .on_press(move || {
+                    open_swarm_inspector(
+                        ui_preview,
+                        SWARM_THREAD_ID.to_owned(),
+                        "swarm-1".to_owned(),
+                        "Swarm 1".to_owned(),
+                        InspectorTab::Roster,
+                        None,
+                    );
+                    seed_swarm_board_preview(
+                        ui_preview,
+                        "swarm-1",
+                        Some(SwarmBoardPreview {
+                            seq: 7,
+                            sender: "arch-designer".to_owned(),
+                            text: "Newer preview".to_owned(),
+                            at: NOW_MS - 1_000,
+                        }),
+                        7,
+                    );
+                    // Attempt to downgrade with older seq=5 -> MUST be ignored!
+                    seed_swarm_board_preview(
+                        ui_preview,
+                        "swarm-1",
+                        Some(SwarmBoardPreview {
+                            seq: 5,
+                            sender: "stale-bot".to_owned(),
+                            text: "Older preview".to_owned(),
+                            at: NOW_MS - 10_000,
+                        }),
+                        5,
+                    );
+                }),
+        )
+        .child(
+            view()
+                .absolute()
+                .label("hprobe:preview-switch-empty")
+                .on_press(move || {
+                    open_swarm_inspector(
+                        ui_preview_switch,
+                        SWARM_THREAD_ID.to_owned(),
+                        "swarm-empty".to_owned(),
+                        "Empty Swarm".to_owned(),
+                        InspectorTab::Roster,
+                        None,
+                    );
+                    seed_swarm_board_preview(ui_preview_switch, "swarm-empty", None, 0);
+                }),
+        )
         .child(dynamic(move || {
             let orch = ui_status.chats.orchestration;
             let sw = orch.swarm_data.get();
@@ -2160,10 +2817,16 @@ fn HardeningProbe(_props: HardeningProbeProps) -> impl IntoElement {
                 .chats
                 .expanded_tools
                 .with(|s| s.contains(&pin_open_key("msg:sub:269")));
+            let preview_tag = sw
+                .latest_board_preview
+                .as_ref()
+                .map(|p| format!("{}:{}", p.seq, p.sender))
+                .unwrap_or_else(|| "none".to_owned());
             let summary = format!(
-                "STATE|swarm_id={}|swarm_head={}|tx_run={}|tx_nested={}|busy={}|delta={}|lru={}|old0={}|new269={}",
+                "STATE|swarm_id={}|swarm_head={}|preview={}|tx_run={}|tx_nested={}|busy={}|delta={}|lru={}|old0={}|new269={}",
                 sw.swarm_id,
                 sw.board_head_seq,
+                preview_tag,
                 td.run.as_ref().map(|r| r.id.as_str()).unwrap_or(""),
                 td.nested_runs
                     .iter()
@@ -2254,26 +2917,54 @@ fn verify_hardening_and_concurrency(trace: &mut EventTrace) -> Result<()> {
         "expanded_tools manual pins must enforce 256-entry LRU cap: {s5}"
     );
 
-    // 6. Narrow viewport full-width Inspector render (MAJOR #7)
+    // 6. Seeded board preview seq ordering & zero stale preview leak across swarm switches
+    mounted.press_label(&mut core, &clock, "hprobe:preview-seed-order")?;
+    let s6_same = read_state(&mounted);
+    ensure!(
+        s6_same.contains("swarm_id=swarm-1|")
+            && s6_same.contains("swarm_head=7|")
+            && s6_same.contains("preview=7:arch-designer|"),
+        "seed_swarm_board_preview must retain higher seq=7 over older seq=5: {s6_same}"
+    );
+    mounted.press_label(&mut core, &clock, "hprobe:preview-switch-empty")?;
+    let s6_switched = read_state(&mounted);
+    ensure!(
+        s6_switched.contains("swarm_id=swarm-empty|")
+            && s6_switched.contains("swarm_head=0|")
+            && s6_switched.contains("preview=none|"),
+        "switching swarms must clear previous latest_board_preview with zero stale leak: {s6_switched}"
+    );
+
+    // 7. Narrow viewport full-width Inspector render (MAJOR #7)
     let narrow_log = RecordedRpcLog::default();
     PROBE_LOG.with(|cell| *cell.borrow_mut() = Some(narrow_log));
     let mut ncore = Core::new(ApproxTextEngine, size(px(480.0), px(844.0)));
     ncore.set_components(nsh_base::registry());
+    ncore.set_tree_order_tracking(true);
     ncore.mount_root(&Root::new::<DesktopOrchProbe>(|| DesktopOrchProbeProps {
         thread_id: SWARM_THREAD_ID.to_owned().into(),
         mode: "narrow_swarm".to_owned().into(),
     }));
     let mut nmounted = SimMountedTree::default();
     nmounted.pump(&mut ncore, &clock);
-    nmounted.press_text_exact(&mut ncore, &clock, "Inspect ↗")?;
-    nmounted.press_text_exact(&mut ncore, &clock, "Roster")?;
+    nmounted.press_text_exact(&mut ncore, &clock, "Subagent & Swarm Design")?;
     ensure!(
         nmounted
-            .all_texts()
+            .all_visible_texts()
             .iter()
-            .any(|t| t.contains("WORKERS · 3")),
-        "narrow viewport Inspector must render cleanly"
+            .any(|t| t == "BOARD · 7")
+            && nmounted
+                .all_visible_texts()
+                .iter()
+                .any(|t| t == "WORKERS · 3"),
+        "narrow viewport Inspector must render Level 1 Overview cleanly"
     );
+    assert_above(
+        &nmounted,
+        "BOARD · 7",
+        "WORKERS · 3",
+        "Narrow viewport Level 1 Overview",
+    )?;
 
     record_coverage_hit("subagent_swarm_ui.hardening_races_lru_and_multihost");
     trace.mix_u64(0x5A01_0004);
