@@ -150,6 +150,10 @@ pub struct ObservedSwarmMember {
     pub task: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_mode: Option<String>,
     #[serde(default)]
     pub has_transcript: bool,
 }

@@ -109,6 +109,12 @@ pub struct AgyMemberRaw {
     #[serde(default)]
     pub workspace_mode: Option<String>,
     #[serde(default)]
+    pub workspace_path: Option<String>,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub workspace: Option<Value>,
+    #[serde(default)]
     pub phase: Option<String>,
     #[serde(default)]
     pub wake_mode: Option<String>,
@@ -333,6 +339,32 @@ pub fn parse_agy_members(raw: &str) -> Result<AgyMembersParseResult> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let workspace_mode = m
+            .workspace_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let workspace_path = m
+            .workspace_path
+            .as_deref()
+            .or(m.worktree_path.as_deref())
+            .or_else(|| {
+                m.workspace.as_ref().and_then(|v| {
+                    v.as_str().or_else(|| {
+                        v.as_object().and_then(|obj| {
+                            obj.get("path")
+                                .or_else(|| obj.get("root"))
+                                .or_else(|| obj.get("directory"))
+                                .or_else(|| obj.get("dir"))
+                                .and_then(Value::as_str)
+                        })
+                    })
+                })
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let has_transcript = child_session_id.is_some();
         members.push(ObservedSwarmMember {
             name: trimmed_name.to_owned(),
@@ -343,6 +375,8 @@ pub fn parse_agy_members(raw: &str) -> Result<AgyMembersParseResult> {
             latest_activity: format_member_activity(m),
             task: None,
             error: None,
+            workspace_path,
+            workspace_mode,
             has_transcript,
         });
     }
@@ -1526,7 +1560,7 @@ impl SwarmObservationSource for AgySwarmObservationSource {
         let plan_json =
             read_file_bounded_readonly(&brain_root, &dir.join("plan.json"), MAX_META_FILE_BYTES)?;
 
-        parse_agy_swarm_snapshot_from_files(
+        let mut snapshot = parse_agy_swarm_snapshot_from_files(
             provider_session_id,
             swarm_json.as_deref(),
             members_json.as_deref(),
@@ -1534,7 +1568,51 @@ impl SwarmObservationSource for AgySwarmObservationSource {
             plan_json.as_deref(),
             after_board_seq,
             now_ms,
-        )
+        )?;
+        if let Some(ref mut snap) = snapshot
+            && let Some(app_root) = self.app_data_root.as_deref()
+            && let Ok(safe_id) = validate_safe_session_id(provider_session_id)
+        {
+            let worktrees_root = app_root.join("worktrees");
+            let session_worktrees = worktrees_root.join(safe_id);
+            if verify_contained_dir(&worktrees_root, &session_worktrees).unwrap_or(false)
+                && let Ok(reader) = std::fs::read_dir(&session_worktrees)
+            {
+                let mut entries = BTreeSet::new();
+                for entry in reader.flatten() {
+                    if let Some(name) = entry.file_name().to_str()
+                        && entry.file_type().is_ok_and(|ft| ft.is_dir())
+                    {
+                        entries.insert(name.to_owned());
+                    }
+                }
+                for member in &mut snap.members {
+                    if member.workspace_path.is_some() {
+                        continue;
+                    }
+                    let isolated = member.workspace_mode.as_deref().is_some_and(|m| {
+                        m.eq_ignore_ascii_case("share") || m.eq_ignore_ascii_case("branch")
+                    });
+                    if !isolated {
+                        continue;
+                    }
+                    let exact = format!("swarm-{}", member.name);
+                    let prefix = format!("swarm-{}-", member.name);
+                    if let Some(dir_name) = entries
+                        .iter()
+                        .find(|n| **n == exact || n.starts_with(&prefix))
+                    {
+                        let candidate = session_worktrees.join(dir_name);
+                        if verify_contained_dir(&worktrees_root, &candidate).unwrap_or(false)
+                            && let Some(path_str) = candidate.to_str()
+                        {
+                            member.workspace_path = Some(path_str.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(snapshot)
     }
 
     fn read_worker_transcript(

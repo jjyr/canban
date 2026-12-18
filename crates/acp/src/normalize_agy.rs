@@ -407,6 +407,12 @@ pub fn normalize_agy_swarm_tool_call(
                         } else {
                             SubagentVisibilityTier::Coarse
                         };
+                        let workspace_mode =
+                            extract_str(arguments, &["workspace", "workspace_mode"])
+                                .map(str::to_owned);
+                        let workspace_path = parsed_output.as_ref().and_then(|o| {
+                            extract_str(o, &["workspace_path", "worktree_path"]).map(str::to_owned)
+                        });
                         events.push(AcpNormalizedEvent::AgentRunUpsert {
                             key: format!("{swarm_ref}:{worker_name}"),
                             parent_key: None,
@@ -422,6 +428,8 @@ pub fn normalize_agy_swarm_tool_call(
                             error: bound_opt(error.map(str::to_owned), MAX_ERROR_CHARS),
                             child_session_id: child_sid,
                             target_thread_id: None,
+                            workspace_path,
+                            workspace_mode,
                             depth: Some(1),
                             visibility_tier,
                         });
@@ -471,6 +479,8 @@ pub fn normalize_agy_swarm_tool_call(
                             error: None,
                             child_session_id: None,
                             target_thread_id: None,
+                            workspace_path: None,
+                            workspace_mode: None,
                             depth: Some(1),
                             visibility_tier: SubagentVisibilityTier::Coarse,
                         });
@@ -502,6 +512,8 @@ pub fn normalize_agy_swarm_tool_call(
                             error: None,
                             child_session_id: None,
                             target_thread_id: None,
+                            workspace_path: None,
+                            workspace_mode: None,
                             depth: Some(1),
                             visibility_tier: SubagentVisibilityTier::Coarse,
                         });
@@ -554,6 +566,13 @@ pub fn normalize_agy_swarm_tool_call(
                                 error: None,
                                 child_session_id: child_sid,
                                 target_thread_id: None,
+                                workspace_path: extract_str(
+                                    m,
+                                    &["workspace_path", "worktree_path"],
+                                )
+                                .map(str::to_owned),
+                                workspace_mode: extract_str(m, &["workspace_mode", "workspace"])
+                                    .map(str::to_owned),
                                 depth: Some(1),
                                 visibility_tier,
                             });
@@ -764,6 +783,18 @@ pub fn normalize_acp_v2_subagent_update(
         ),
         child_session_id,
         target_thread_id: extract_str(update, &["targetThreadId", "target_thread_id"])
+            .map(str::to_owned),
+        workspace_path: extract_str(
+            update,
+            &[
+                "workspacePath",
+                "workspace_path",
+                "worktreePath",
+                "worktree_path",
+            ],
+        )
+        .map(str::to_owned),
+        workspace_mode: extract_str(update, &["workspaceMode", "workspace_mode"])
             .map(str::to_owned),
         depth: update
             .get("depth")

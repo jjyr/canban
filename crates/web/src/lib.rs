@@ -348,6 +348,7 @@ pub fn is_rpc_allowed(method: &str) -> bool {
         "agent.runs.list",
         "agent.run.transcript",
         "agent.run.control",
+        "swarm.list",
         "swarm.get",
         "swarm.board.list",
     ];

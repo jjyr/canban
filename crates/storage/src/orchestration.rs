@@ -16,6 +16,7 @@ const AGENT_RUN_COLS: &str = "\
     id, thread_id, message_id, acp_session_id, parent_run_id, swarm_id, \
     provider_run_key, provider_session_id, origin, role, roster_name, model, \
     status, task, latest_activity, summary, error, target_thread_id, \
+    workspace_path, workspace_mode, \
     depth, generation, provisional, step_count, has_transcript, \
     pending_action_id, visibility_tier, started_at, finished_at, updated_at";
 
@@ -33,15 +34,15 @@ const SWARM_BOARD_COLS: &str = "\
 fn agent_run_from_row(row: &Row<'_>) -> rusqlite::Result<AgentRunRecord> {
     let origin_raw: String = row.get(8)?;
     let status_raw: String = row.get(12)?;
-    let depth_raw: i64 = row.get(18)?;
-    let generation_raw: i64 = row.get(19)?;
-    let provisional_raw: i64 = row.get(20)?;
-    let step_count_raw: i64 = row.get(21)?;
-    let has_transcript_raw: i64 = row.get(22)?;
-    let vis_raw: String = row.get(24)?;
-    let started_raw: i64 = row.get(25)?;
-    let finished_raw: Option<i64> = row.get(26)?;
-    let updated_raw: i64 = row.get(27)?;
+    let depth_raw: i64 = row.get(20)?;
+    let generation_raw: i64 = row.get(21)?;
+    let provisional_raw: i64 = row.get(22)?;
+    let step_count_raw: i64 = row.get(23)?;
+    let has_transcript_raw: i64 = row.get(24)?;
+    let vis_raw: String = row.get(26)?;
+    let started_raw: i64 = row.get(27)?;
+    let finished_raw: Option<i64> = row.get(28)?;
+    let updated_raw: i64 = row.get(29)?;
 
     Ok(AgentRunRecord {
         id: row.get(0)?,
@@ -62,12 +63,14 @@ fn agent_run_from_row(row: &Row<'_>) -> rusqlite::Result<AgentRunRecord> {
         summary: row.get(15)?,
         error: row.get(16)?,
         target_thread_id: row.get(17)?,
+        workspace_path: row.get(18)?,
+        workspace_mode: row.get(19)?,
         depth: depth_raw.clamp(0, u8::MAX as i64) as u8,
         generation: generation_raw.max(1) as u64,
         provisional: provisional_raw != 0,
         step_count: step_count_raw.max(0) as u32,
         has_transcript: has_transcript_raw != 0,
-        pending_action_id: row.get(23)?,
+        pending_action_id: row.get(25)?,
         visibility_tier: SubagentVisibilityTier::from_str_lossy(&vis_raw),
         started_at: started_raw.max(0) as u64,
         finished_at: finished_raw.map(|v| v.max(0) as u64),
@@ -224,14 +227,16 @@ impl Db<'_> {
                 id, thread_id, message_id, acp_session_id, parent_run_id, swarm_id,
                 provider_run_key, provider_session_id, origin, role, roster_name, model,
                 status, task, latest_activity, summary, error, target_thread_id,
+                workspace_path, workspace_mode,
                 depth, generation, provisional, step_count, has_transcript,
                 pending_action_id, visibility_tier, started_at, finished_at, updated_at
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9, ?10, ?11, ?12,
                 ?13, ?14, ?15, ?16, ?17, ?18,
-                ?19, ?20, ?21, ?22, ?23,
-                ?24, ?25, ?26, ?27, ?28
+                ?19, ?20,
+                ?21, ?22, ?23, ?24, ?25,
+                ?26, ?27, ?28, ?29, ?30
              )
              ON CONFLICT(id) DO UPDATE SET
                 message_id = excluded.message_id,
@@ -250,6 +255,8 @@ impl Db<'_> {
                 summary = excluded.summary,
                 error = excluded.error,
                 target_thread_id = excluded.target_thread_id,
+                workspace_path = excluded.workspace_path,
+                workspace_mode = excluded.workspace_mode,
                 depth = excluded.depth,
                 generation = excluded.generation,
                 provisional = excluded.provisional,
@@ -279,6 +286,8 @@ impl Db<'_> {
                 run.summary,
                 run.error,
                 run.target_thread_id,
+                run.workspace_path,
+                run.workspace_mode,
                 depth as i64,
                 generation as i64,
                 i64::from(run.provisional),
@@ -874,6 +883,32 @@ impl Db<'_> {
              WHERE thread_id = ?1 ORDER BY started_at ASC, id ASC"
         ))?;
         let rows = stmt.query_map([thread_id], swarm_group_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn list_swarm_groups(
+        &self,
+        include_completed: bool,
+        limit: usize,
+    ) -> Result<Vec<SwarmGroupRecord>> {
+        let capped = limit.clamp(1, 100) as i64;
+        let sql = if include_completed {
+            format!(
+                "SELECT {SWARM_GROUP_COLS} FROM swarm_groups \
+                 ORDER BY CASE WHEN status IN ('active', 'waiting') THEN 0 ELSE 1 END ASC, \
+                          updated_at DESC, id ASC \
+                 LIMIT ?1"
+            )
+        } else {
+            format!(
+                "SELECT {SWARM_GROUP_COLS} FROM swarm_groups \
+                 WHERE status IN ('active', 'waiting') \
+                 ORDER BY updated_at DESC, id ASC \
+                 LIMIT ?1"
+            )
+        };
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([capped], swarm_group_from_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 

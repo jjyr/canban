@@ -395,6 +395,8 @@ fn ensure_provisional_run_in_tx(
         summary: None,
         error: None,
         target_thread_id: None,
+        workspace_path: None,
+        workspace_mode: None,
         depth: 1,
         generation: 1,
         provisional: true,
@@ -496,6 +498,8 @@ pub(crate) fn apply_normalized_events_in_tx(
                 error,
                 child_session_id,
                 target_thread_id,
+                workspace_path,
+                workspace_mode,
                 depth: explicit_depth,
                 visibility_tier,
             } => {
@@ -714,6 +718,12 @@ pub(crate) fn apply_normalized_events_in_tx(
                     if target_thread_id.is_some() {
                         ex.target_thread_id = target_thread_id;
                     }
+                    if workspace_path.is_some() {
+                        ex.workspace_path = workspace_path;
+                    }
+                    if workspace_mode.is_some() {
+                        ex.workspace_mode = workspace_mode;
+                    }
                     if let Some(ref sw) = swarm {
                         ex.swarm_id = Some(sw.id.clone());
                     }
@@ -773,6 +783,8 @@ pub(crate) fn apply_normalized_events_in_tx(
                         summary,
                         error,
                         target_thread_id,
+                        workspace_path,
+                        workspace_mode,
                         depth: computed_depth,
                         generation: 1,
                         provisional: false,
@@ -1122,6 +1134,8 @@ impl AppServer {
                 error: member.error.clone(),
                 child_session_id: member.child_session_id.clone(),
                 target_thread_id: None,
+                workspace_path: member.workspace_path.clone(),
+                workspace_mode: member.workspace_mode.clone(),
                 depth: Some(1),
                 visibility_tier: if member.has_transcript || member.child_session_id.is_some() {
                     SubagentVisibilityTier::FullTranscript
@@ -1411,6 +1425,51 @@ impl AppServer {
             })),
             Err(err) => Err(err),
         }
+    }
+
+    pub(crate) fn swarm_list_rpc(&self, p: Value) -> Result<Value> {
+        let thread_id = p
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(bots::canonical_thread_id);
+        let include_completed = p
+            .get("include_completed")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let limit = p
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(50)
+            .clamp(1, 100);
+
+        if let Some(tid) = thread_id {
+            let _ = self.poll_swarm_observations(tid);
+        }
+
+        let swarms = {
+            let store = self.store.lock().unwrap();
+            let db = store.db();
+            if let Some(tid) = thread_id {
+                let mut list = db.list_swarm_groups_for_thread(tid)?;
+                if !include_completed {
+                    list.retain(|s| s.status.is_active());
+                }
+                list.sort_by(|a, b| {
+                    (!a.status.is_active())
+                        .cmp(&!b.status.is_active())
+                        .then_with(|| b.updated_at.cmp(&a.updated_at))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                list.truncate(limit);
+                list
+            } else {
+                db.list_swarm_groups(include_completed, limit)?
+            }
+        };
+        Ok(json!({ "swarms": swarms }))
     }
 
     pub(crate) fn swarm_get_rpc(&self, p: Value) -> Result<Value> {

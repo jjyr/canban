@@ -3503,6 +3503,7 @@ impl MultiHostClient {
                 | "bot.memory.get"
                 | "agent.runs.list"
                 | "agent.run.transcript"
+                | "swarm.list"
                 | "swarm.get"
                 | "swarm.board.list"
         );

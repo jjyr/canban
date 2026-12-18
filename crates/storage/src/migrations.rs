@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 pub const BASELINE: u32 = 8;
-pub const CURRENT: u32 = 35;
+pub const CURRENT: u32 = 36;
 pub struct Migration {
     pub version: u32,
     pub up: fn(&Transaction<'_>) -> Result<()>,
@@ -148,6 +148,11 @@ const STEPS: &[Migration] = &[
         version: 35,
         up: subagent_and_swarm_tables_up,
         down: subagent_and_swarm_tables_down,
+    },
+    Migration {
+        version: 36,
+        up: agent_runs_workspace_up,
+        down: agent_runs_workspace_down,
     },
 ];
 
@@ -1433,6 +1438,26 @@ fn subagent_and_swarm_tables_down(tx: &Transaction<'_>) -> Result<()> {
          DROP TABLE IF EXISTS agent_runs;
          DROP TABLE IF EXISTS swarm_groups;",
     )?;
+    Ok(())
+}
+
+fn agent_runs_workspace_up(tx: &Transaction<'_>) -> Result<()> {
+    if !has_column(tx, "agent_runs", "workspace_path")? {
+        tx.execute("ALTER TABLE agent_runs ADD COLUMN workspace_path TEXT", [])?;
+    }
+    if !has_column(tx, "agent_runs", "workspace_mode")? {
+        tx.execute("ALTER TABLE agent_runs ADD COLUMN workspace_mode TEXT", [])?;
+    }
+    Ok(())
+}
+
+fn agent_runs_workspace_down(tx: &Transaction<'_>) -> Result<()> {
+    if has_column(tx, "agent_runs", "workspace_mode")? {
+        tx.execute("ALTER TABLE agent_runs DROP COLUMN workspace_mode", [])?;
+    }
+    if has_column(tx, "agent_runs", "workspace_path")? {
+        tx.execute("ALTER TABLE agent_runs DROP COLUMN workspace_path", [])?;
+    }
     Ok(())
 }
 

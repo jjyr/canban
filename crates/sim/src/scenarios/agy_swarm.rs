@@ -24,7 +24,7 @@ use anyhow::{Context, Result, ensure};
 use canban_bots::{
     AgentRunOrigin, AgentRunRecord, AgentRunStatus, ChatContentPart, ChatMessage,
     ChatMessageStatus, ChildTranscriptItem, MAX_INLINE_SWARM_ROSTER, MAX_SWARM_PREVIEW_CHARS,
-    SubagentVisibilityTier, SwarmBoardMessageRecord, SwarmStatus,
+    SubagentVisibilityTier, SwarmBoardMessageRecord, SwarmGroupRecord, SwarmStatus,
 };
 use canban_runtimes::{
     AgySwarmObservationSource, SwarmObservationSource, parse_agy_board_jsonl, parse_agy_members,
@@ -86,6 +86,7 @@ fn build_members_json(title: &str, all_terminal: bool) -> String {
             "applied_model": "gemini-4-neon-high",
             "model": "gemini-4-neon-high",
             "workspace_mode": "share",
+            "workspace_path": "/sim/wt/worker-alpha",
             "phase": if all_terminal { "COMPLETED" } else { "RUNNING" },
             "wake_mode": "working",
             "last_read_seq": 5,
@@ -100,6 +101,7 @@ fn build_members_json(title: &str, all_terminal: bool) -> String {
             "desired_state": if all_terminal { "STOPPED" } else { "RUNNING" },
             "model": "gemini-4-hydrogen",
             "workspace_mode": "branch",
+            "workspace": { "path": "/sim/wt/worker-beta" },
             "phase": if all_terminal { "STOPPED" } else { "RUNNING" },
             "wake_mode": "mentions",
             "last_read_seq": 4,
@@ -305,7 +307,7 @@ fn verify_pure_agy_parsers_and_guards() -> Result<()> {
         std::fs::create_dir_all(&tx_symlink_logs)?;
         std::os::unix::fs::symlink(&outside, tx_symlink_logs.join("transcript.jsonl"))?;
 
-        let tmp_source = AgySwarmObservationSource::with_app_data_root(app_root);
+        let tmp_source = AgySwarmObservationSource::with_app_data_root(app_root.clone());
         ensure!(
             tmp_source
                 .observe_swarm("agy", "symlink-session", 0, 1_000)
@@ -331,6 +333,62 @@ fn verify_pure_agy_parsers_and_guards() -> Result<()> {
                 )
                 .is_err(),
             "AgySwarmObservationSource must reject symlinked transcript.jsonl"
+        );
+
+        // 2c. Read-only worktree fallback resolves `<appData>/worktrees/<session>/swarm-<name>-*`.
+        let wt_swarm_dir = brain
+            .join("worktree-session")
+            .join(".system_generated")
+            .join("swarm");
+        std::fs::create_dir_all(&wt_swarm_dir)?;
+        let expected_wt = app_root
+            .join("worktrees")
+            .join("worktree-session")
+            .join("swarm-worker-auto-9999");
+        std::fs::create_dir_all(&expected_wt)?;
+        std::fs::write(
+            wt_swarm_dir.join("members.json"),
+            json!({
+                "title": "Worktree Fallback Swarm",
+                "members": {
+                    "worker-auto": {
+                        "conversation_id": "conv-auto",
+                        "role": "worker",
+                        "workspace_mode": "share",
+                        "phase": "RUNNING",
+                        "wake_mode": "working"
+                    },
+                    "worker-inherit": {
+                        "conversation_id": "conv-inh",
+                        "role": "worker",
+                        "workspace_mode": "inherit",
+                        "phase": "RUNNING",
+                        "wake_mode": "working"
+                    }
+                }
+            })
+            .to_string(),
+        )?;
+        let observed_wt = tmp_source
+            .observe_swarm("agy", "worktree-session", 0, 2_000)?
+            .context("expected worktree-session observation")?;
+        let auto_member = observed_wt
+            .members
+            .iter()
+            .find(|m| m.name == "worker-auto")
+            .context("worker-auto missing")?;
+        let inh_member = observed_wt
+            .members
+            .iter()
+            .find(|m| m.name == "worker-inherit")
+            .context("worker-inherit missing")?;
+        ensure!(
+            auto_member.workspace_mode.as_deref() == Some("share")
+                && auto_member.workspace_path.as_deref()
+                    == Some(expected_wt.to_string_lossy().as_ref())
+                && inh_member.workspace_mode.as_deref() == Some("inherit")
+                && inh_member.workspace_path.is_none(),
+            "unexpected worktree fallback observation: auto={auto_member:?}, inherit={inh_member:?}"
         );
     }
 
@@ -693,6 +751,42 @@ pub fn run(seed: u64) -> Result<u64> {
         ensure!(status_by_name.get("worker-beta") == Some(&AgentRunStatus::Waiting));
         ensure!(status_by_name.get("worker-gamma") == Some(&AgentRunStatus::Stopped));
         ensure!(status_by_name.get("worker-delta") == Some(&AgentRunStatus::Cancelled));
+
+        let ws_by_name: BTreeMap<&str, (Option<&str>, Option<&str>)> = roster_1
+            .iter()
+            .filter_map(|r| {
+                r.roster_name.as_deref().map(|n| {
+                    (
+                        n,
+                        (r.workspace_mode.as_deref(), r.workspace_path.as_deref()),
+                    )
+                })
+            })
+            .collect();
+        ensure!(
+            ws_by_name.get("worker-alpha") == Some(&(Some("share"), Some("/sim/wt/worker-alpha")))
+                && ws_by_name.get("worker-beta")
+                    == Some(&(Some("branch"), Some("/sim/wt/worker-beta")))
+                && ws_by_name.get("worker-gamma") == Some(&(Some("inherit"), None)),
+            "expected workspace_mode/workspace_path propagation on AgentRunRecord, got: {:?}",
+            ws_by_name
+        );
+
+        // Verify thread-scoped and workspace-wide `swarm.list` while swarm 1 is active.
+        let list_active_thread: Vec<SwarmGroupRecord> = serde_json::from_value(
+            remote_call(
+                world,
+                "swarm.list",
+                json!({ "thread_id": thread_id, "include_completed": false }),
+            )?["swarms"]
+                .clone(),
+        )?;
+        ensure!(
+            list_active_thread.len() == 1
+                && unqualified_entity_id(&list_active_thread[0].id) == swarm_id
+                && list_active_thread[0].status == SwarmStatus::Active,
+            "expected active swarm in thread-scoped swarm.list, got: {list_active_thread:?}"
+        );
 
         let alpha_run_id = roster_1
             .iter()
@@ -1241,6 +1335,226 @@ pub fn run(seed: u64) -> Result<u64> {
             "expected exactly 1 pinned SwarmAnchor across multi-turn thread, got {total_anchors}"
         );
         world.hit("agy_swarm.acp_v2_forward_compat_verified");
+
+        // ------------------------------------------------------------------
+        // Phase 5: `swarm.list` RPC verification across active + completed/cancelled swarms
+        //          (thread-scoped, workspace-wide, active-first ordering, `include_completed`, `limit`).
+        // ------------------------------------------------------------------
+        let thread_2_id = remote_call(
+            world,
+            "chat.thread.create",
+            json!({
+                "title": "Second Swarm Thread",
+                "acp_agent": "agy",
+            }),
+        )?["thread"]["id"]
+            .as_str()
+            .context("chat.thread.create must return thread_2.id")?
+            .to_owned();
+        let raw_thread_2_id = unqualified_entity_id(&thread_2_id).to_owned();
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-swarm2-title",
+                    "title": "swarm",
+                    "status": "completed",
+                    "rawInput": {
+                        "action": "title",
+                        "title": "Second Active Swarm"
+                    }
+                }),
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Second swarm active." }
+                }),
+            ],
+            ..Default::default()
+        });
+        let send2 = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": thread_2_id,
+                "client_request_key": format!("agy-swarm-thread2-{seed}"),
+                "text": "Start second swarm",
+            }),
+        )?;
+        let aid2_t2 = send2["assistant_message_id"]
+            .as_str()
+            .context("assistant_message_id missing for thread 2")?
+            .to_owned();
+        let raw_aid2_t2 = unqualified_entity_id(&aid2_t2).to_owned();
+        world.wait_until(10_000, |w| {
+            let srv = w.server(REMOTE_HOST).unwrap();
+            let msgs = srv.call(
+                "chat.messages.list",
+                json!({ "thread_id": raw_thread_2_id, "limit": 10 }),
+            )?;
+            let list: Vec<ChatMessage> = serde_json::from_value(msgs["messages"].clone())?;
+            Ok(list
+                .iter()
+                .any(|m| m.id == raw_aid2_t2 && m.status == ChatMessageStatus::Completed))
+        })?;
+        let provider_sid_2 = {
+            let snap = world.server(REMOTE_HOST).unwrap().snapshot()?;
+            snap.acp_sessions
+                .iter()
+                .find(|s| s.thread_id == raw_thread_2_id)
+                .and_then(|s| s.provider_session_id.clone())
+                .context("expected ACP session id for thread 2")?
+        };
+        swarm_source.set_agy_raw_files(
+            &provider_sid_2,
+            Some(
+                json!({
+                    "version": 1,
+                    "backend": "local",
+                    "swarm_id": "swarm-two-ref",
+                })
+                .to_string(),
+            ),
+            Some(
+                json!({
+                    "title": "Second Active Swarm",
+                    "members": {
+                        "worker-live": {
+                            "conversation_id": "worker-conv-live",
+                            "role": "worker",
+                            "desired_state": "RUNNING",
+                            "workspace_mode": "share",
+                            "workspace_path": "/sim/wt/worker-live",
+                            "phase": "RUNNING",
+                            "wake_mode": "working"
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+            None,
+            None,
+        );
+
+        // Thread-scoped `swarm.list` on thread_2 triggers sidecar poll and returns active swarm_2.
+        let t2_swarms: Vec<SwarmGroupRecord> = serde_json::from_value(
+            remote_call(world, "swarm.list", json!({ "thread_id": thread_2_id }))?["swarms"]
+                .clone(),
+        )?;
+        ensure!(
+            t2_swarms.len() == 1 && t2_swarms[0].status == SwarmStatus::Active,
+            "expected 1 active swarm on thread_2, got: {t2_swarms:?}"
+        );
+        let swarm_2_id = unqualified_entity_id(&t2_swarms[0].id).to_owned();
+
+        // Thread-scoped `swarm.list` on thread_1 (Cancelled): included by default, hidden when include_completed=false.
+        let t1_all: Vec<SwarmGroupRecord> = serde_json::from_value(
+            remote_call(world, "swarm.list", json!({ "thread_id": thread_id }))?["swarms"].clone(),
+        )?;
+        let t1_active_only: Vec<SwarmGroupRecord> = serde_json::from_value(
+            remote_call(
+                world,
+                "swarm.list",
+                json!({ "thread_id": thread_id, "include_completed": false }),
+            )?["swarms"]
+                .clone(),
+        )?;
+        ensure!(
+            t1_all.len() == 1
+                && unqualified_entity_id(&t1_all[0].id) == swarm_id
+                && t1_all[0].status == SwarmStatus::Cancelled
+                && t1_active_only.is_empty(),
+            "thread_1 swarm.list filter mismatch: all={t1_all:?}, active={t1_active_only:?}"
+        );
+
+        // Workspace-wide `swarm.list` (omitted thread_id): active swarm_2 MUST sort before cancelled swarm_1,
+        // `include_completed: false` returns only active swarm_2, and `limit: 1` caps deterministically.
+        let ws_all: Vec<SwarmGroupRecord> =
+            serde_json::from_value(remote_call(world, "swarm.list", json!({}))?["swarms"].clone())?;
+        ensure!(
+            ws_all.len() == 2
+                && unqualified_entity_id(&ws_all[0].id) == swarm_2_id
+                && ws_all[0].status == SwarmStatus::Active
+                && unqualified_entity_id(&ws_all[1].id) == swarm_id
+                && ws_all[1].status == SwarmStatus::Cancelled,
+            "workspace-wide swarm.list must sort active before terminal: {ws_all:?}"
+        );
+        let ws_active_only: Vec<SwarmGroupRecord> = serde_json::from_value(
+            remote_call(world, "swarm.list", json!({ "include_completed": false }))?["swarms"]
+                .clone(),
+        )?;
+        ensure!(
+            ws_active_only.len() == 1 && unqualified_entity_id(&ws_active_only[0].id) == swarm_2_id,
+            "workspace-wide swarm.list include_completed=false mismatch: {ws_active_only:?}"
+        );
+        let ws_limited: Vec<SwarmGroupRecord> = serde_json::from_value(
+            remote_call(world, "swarm.list", json!({ "limit": 1 }))?["swarms"].clone(),
+        )?;
+        ensure!(
+            ws_limited.len() == 1 && unqualified_entity_id(&ws_limited[0].id) == swarm_2_id,
+            "workspace-wide swarm.list limit=1 mismatch: {ws_limited:?}"
+        );
+
+        // Verify `workspace_path` / `workspace_mode` on thread_2's live worker too.
+        let swarm_2_detail = remote_call(
+            world,
+            "swarm.get",
+            json!({ "thread_id": thread_2_id, "swarm_id": swarm_2_id }),
+        )?;
+        let roster_2: Vec<AgentRunRecord> =
+            serde_json::from_value(swarm_2_detail["roster"].clone())?;
+        ensure!(
+            roster_2.len() == 1
+                && roster_2[0].workspace_mode.as_deref() == Some("share")
+                && roster_2[0].workspace_path.as_deref() == Some("/sim/wt/worker-live"),
+            "expected thread_2 worker workspace fields, got: {roster_2:?}"
+        );
+
+        // Complete thread_2's swarm cleanly so `include_completed=false` becomes empty before quiescence.
+        swarm_source.set_agy_raw_files(
+            &provider_sid_2,
+            Some(
+                json!({
+                    "version": 1,
+                    "backend": "local",
+                    "swarm_id": "swarm-two-ref",
+                })
+                .to_string(),
+            ),
+            Some(
+                json!({
+                    "title": "Second Active Swarm",
+                    "members": {
+                        "worker-live": {
+                            "conversation_id": "worker-conv-live",
+                            "role": "worker",
+                            "desired_state": "COMPLETED",
+                            "workspace_mode": "share",
+                            "workspace_path": "/sim/wt/worker-live",
+                            "phase": "COMPLETED",
+                            "wake_mode": "working"
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+            None,
+            None,
+        );
+        let t2_done: Vec<SwarmGroupRecord> = serde_json::from_value(
+            remote_call(world, "swarm.list", json!({ "thread_id": thread_2_id }))?["swarms"]
+                .clone(),
+        )?;
+        let ws_none_active: Vec<SwarmGroupRecord> = serde_json::from_value(
+            remote_call(world, "swarm.list", json!({ "include_completed": false }))?["swarms"]
+                .clone(),
+        )?;
+        ensure!(
+            t2_done.len() == 1
+                && t2_done[0].status == SwarmStatus::Completed
+                && ws_none_active.is_empty(),
+            "completed thread_2 swarm must settle and exit include_completed=false: done={t2_done:?}, active={ws_none_active:?}"
+        );
+        world.hit("agy_swarm.swarm_list_and_workspace_verified");
 
         oracle.check_step_invariants(world)?;
         world.heal_and_quiesce(15_000)?;

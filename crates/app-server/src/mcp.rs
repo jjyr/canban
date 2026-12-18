@@ -2339,6 +2339,8 @@ impl AppServer {
                         summary: None,
                         error: None,
                         target_thread_id: Some(thread.id.clone()),
+                        workspace_path: None,
+                        workspace_mode: None,
                         depth: 1,
                         generation: 1,
                         provisional: false,

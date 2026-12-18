@@ -1492,6 +1492,7 @@ const AGY_SWARM_REQUIRED_COVERAGE: &[&str] = &[
     "agy_swarm.sidecar_torn_read_recovered",
     "agy_swarm.crash_mid_swarm_and_board_catchup_verified",
     "agy_swarm.acp_v2_forward_compat_verified",
+    "agy_swarm.swarm_list_and_workspace_verified",
     "oracle.orchestration_inline_checked",
     "oracle.orchestration_db_checked",
     "oracle.post_bounce_recovery_checked",

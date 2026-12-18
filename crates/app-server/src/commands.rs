@@ -1887,6 +1887,7 @@ impl AppServer {
             "agent.runs.list" => self.agent_runs_list_rpc(p),
             "agent.run.transcript" => self.agent_run_transcript_rpc(p),
             "agent.run.control" => self.agent_run_control_rpc(p),
+            "swarm.list" => self.swarm_list_rpc(p),
             "swarm.get" => self.swarm_get_rpc(p),
             "swarm.board.list" => self.swarm_board_list_rpc(p),
             "chief.export" => self.chief_export_rpc(p),

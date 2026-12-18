@@ -518,6 +518,8 @@ fn try_normalize_claude_teams_tool(
                             }),
                             child_session_id,
                             target_thread_id: None,
+                            workspace_path: None,
+                            workspace_mode: None,
                             depth: Some(1),
                             visibility_tier: SubagentVisibilityTier::StreamingSteps,
                         });
@@ -839,6 +841,8 @@ pub fn normalize_acp_v1_tool_update(
             error,
             child_session_id,
             target_thread_id,
+            workspace_path: None,
+            workspace_mode: None,
             depth: None,
             visibility_tier,
         }];

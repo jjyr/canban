@@ -82,6 +82,10 @@ pub enum AcpNormalizedEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_thread_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         depth: Option<u8>,
         #[serde(default)]
         visibility_tier: SubagentVisibilityTier,
@@ -475,6 +479,18 @@ pub fn normalize_session_update(
                     error: None,
                     child_session_id: Some(run_key.clone()),
                     target_thread_id: None,
+                    workspace_path: extract_str(
+                        update,
+                        &[
+                            "workspacePath",
+                            "workspace_path",
+                            "worktreePath",
+                            "worktree_path",
+                        ],
+                    )
+                    .map(str::to_owned),
+                    workspace_mode: extract_str(update, &["workspaceMode", "workspace_mode"])
+                        .map(str::to_owned),
                     depth: update
                         .get("depth")
                         .and_then(Value::as_u64)
