@@ -517,10 +517,21 @@ impl InFlightGuard {
     }
 }
 
+#[derive(Default)]
+struct ReactiveRuntimeProbe;
+
+/// Returns whether an NSH reactive runtime is currently entered on this thread.
+/// During whole-window / `Core` teardown, unfinished spawned futures are dropped
+/// while `Runtime` itself is being dropped (outside `Runtime::enter()`), so RAII
+/// `Drop` guards must skip signal cleanup when no runtime is entered.
+fn reactive_runtime_entered() -> bool {
+    try_global::<ReactiveRuntimeProbe>().is_some()
+}
+
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         let op_id = std::mem::take(&mut self.op_id);
-        if op_id != 0 {
+        if op_id != 0 && reactive_runtime_entered() {
             self.ui.finish_in_flight(op_id, false, None);
         }
     }
@@ -2944,7 +2955,9 @@ impl DispatchLockGuard {
 
 impl Drop for DispatchLockGuard {
     fn drop(&mut self) {
-        self.release();
+        if reactive_runtime_entered() {
+            self.release();
+        }
     }
 }
 
