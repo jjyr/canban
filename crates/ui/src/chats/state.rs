@@ -4637,6 +4637,11 @@ pub fn init(ui: Ui) {
             if !ready {
                 return;
             }
+            if ui.page.get_untracked() == "chats"
+                && ui.chats.selected_thread.get_untracked() == other_tid
+            {
+                return;
+            }
             let offline_and_initialized = ui
                 .snapshot
                 .with_untracked(|s| s.is_host_offline(s.host_of(&other_tid)))
@@ -4802,6 +4807,7 @@ pub(crate) fn incremental_fetch_cursor(messages: &[ChatMessage], highwater: u64)
 fn other_pane_selected_thread(ui: Ui) -> Option<(String, bool)> {
     #[cfg(not(target_arch = "wasm32"))]
     {
+        ui.chats.epoch.try_get()?;
         ui.other_visible_pane().map(|other| {
             let tid = other.chats.selected_thread.try_get().unwrap_or_default();
             let on_chats = other.page.try_get().as_deref() == Some("chats");
@@ -5600,18 +5606,30 @@ pub(crate) fn compute_settled_turn_sequence(
     messages: &[ChatMessage],
     settled_msg: &ChatMessage,
 ) -> u64 {
-    let post_settlement_user_seq = messages
+    let is_post_settlement_trigger = |m: &ChatMessage| -> bool {
+        let is_user_like = matches!(
+            m.sender_kind,
+            ChatSenderKind::User | ChatSenderKind::External
+        );
+        if is_user_like {
+            !(m.created_at > 0
+                && settled_msg.updated_at > 0
+                && m.created_at < settled_msg.updated_at)
+        } else if m.sender_id.starts_with("schedule:") {
+            true
+        } else {
+            !(m.created_at > 0
+                && settled_msg.updated_at > 0
+                && m.created_at <= settled_msg.updated_at)
+        }
+    };
+
+    let post_settlement_bound = messages
         .iter()
         .filter(|m| {
             !is_placeholder_message(m)
                 && m.sequence > settled_msg.sequence
-                && matches!(
-                    m.sender_kind,
-                    ChatSenderKind::User | ChatSenderKind::External
-                )
-                && !(m.created_at > 0
-                    && settled_msg.updated_at > 0
-                    && m.created_at < settled_msg.updated_at)
+                && is_post_settlement_trigger(m)
         })
         .map(|m| m.sequence)
         .min();
@@ -5621,22 +5639,14 @@ pub(crate) fn compute_settled_turn_sequence(
         if is_placeholder_message(msg) || msg.sequence <= seq {
             continue;
         }
-        if post_settlement_user_seq.is_some_and(|bound| msg.sequence >= bound) {
+        if post_settlement_bound.is_some_and(|bound| msg.sequence >= bound) {
             continue;
         }
-        let is_user_like = matches!(
-            msg.sender_kind,
-            ChatSenderKind::User | ChatSenderKind::External
-        );
-        if !is_user_like
-            || (msg.created_at > 0
-                && settled_msg.updated_at > 0
-                && msg.created_at < settled_msg.updated_at)
-        {
+        if !is_post_settlement_trigger(msg) {
             seq = seq.max(msg.sequence);
         }
     }
-    if post_settlement_user_seq.is_none()
+    if post_settlement_bound.is_none()
         && let Some(summary) = snapshot.chat_threads.iter().find(|t| t.id == thread_id)
         && summary.last_sequence > seq
         && summary.last_message_at > 0
@@ -5802,13 +5812,20 @@ fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, forc
     ui.chats.pending_thread_reloads.with(|set| {
         set.remove(&thread_id);
     });
+    const DESKTOP_MESSAGES_PAGE_LIMIT: u64 = 100;
     let (after_seq, was_initialized) = ui.chats.threads.with_untracked(|map| {
         let st = map.get(&thread_id);
         let init = st.is_some_and(|s| s.initialized);
         let after = if incremental {
             st.filter(|s| s.initialized && s.highwater_sequence > 0)
-                .map(|s| incremental_fetch_cursor(&s.messages, s.highwater_sequence))
-                .filter(|&cursor| cursor > 0)
+                .and_then(|s| {
+                    let cursor = incremental_fetch_cursor(&s.messages, s.highwater_sequence);
+                    (cursor > 0
+                        && s.highwater_sequence
+                            .saturating_sub(cursor.saturating_sub(1))
+                            < DESKTOP_MESSAGES_PAGE_LIMIT)
+                        .then_some(cursor)
+                })
         } else {
             None
         };
@@ -5978,8 +5995,7 @@ fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, forc
                 } else {
                     false
                 };
-                let still_viewing = is_thread_viewed_on_chats(ui, &tid_cb);
-                if latest_seq > 0 && still_viewing {
+                if alive && latest_seq > 0 && is_thread_viewed_on_chats(ui, &tid_cb) {
                     mark_thread_read(ui, tid_cb.clone(), latest_seq);
                 }
                 alive

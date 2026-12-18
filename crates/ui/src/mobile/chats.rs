@@ -4482,15 +4482,24 @@ fn thread_view_inner(
                 .map(|m| m.sequence)
                 .min()
         });
+        const MOBILE_MESSAGES_PAGE_LIMIT: u64 = 200;
         let after_seq = ui.chats.threads.with_untracked(|map| {
             map.get(&tid)
                 .filter(|st| st.initialized && st.highwater_sequence > 0)
-                .map(|st| {
+                .and_then(|st| {
                     let cursor =
                         chat_state::incremental_fetch_cursor(&st.messages, st.highwater_sequence);
-                    local_min_streaming.map_or(cursor, |s| s.min(cursor))
+                    let cursor = local_min_streaming.map_or(cursor, |s| s.min(cursor));
+                    let known_high = if seq != u64::MAX {
+                        st.highwater_sequence.max(seq)
+                    } else {
+                        st.highwater_sequence
+                    };
+                    (cursor > 0
+                        && known_high.saturating_sub(cursor.saturating_sub(1))
+                            < MOBILE_MESSAGES_PAGE_LIMIT)
+                        .then_some(cursor)
                 })
-                .filter(|&cursor| cursor > 0)
         });
         if messages.with_untracked(Vec::is_empty) {
             loading.set(true);
