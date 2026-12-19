@@ -531,98 +531,131 @@ impl AcpSessionPhase {
                 Self::Dead { .. } => unreachable!(),
             },
 
-            AcpMachineEvent::PrepareCancelled => match state {
-                Self::PreparingTurn {
-                    live_process_id,
-                    acp_session_id,
-                    active_msg_id,
-                    invalidated,
-                }
-                | Self::CancellingPrompt {
-                    live_process_id,
-                    acp_session_id,
-                    active_msg_id,
-                    invalidated,
-                    ..
-                } => {
-                    if invalidated {
-                        (
-                            Self::Dead {
-                                live_process_id: live_process_id.clone(),
-                                acp_session_id: acp_session_id.clone(),
-                                exit_kind: AcpExitKind::NormalClose,
-                            },
-                            vec![
-                                AcpMachineEffect::SignalProcessEvicted,
-                                AcpMachineEffect::RevokeMcpToken { live_process_id },
-                                AcpMachineEffect::CancelPendingPermissions {
-                                    acp_session_id: acp_session_id.clone(),
-                                },
-                                AcpMachineEffect::UpdateSessionState {
-                                    acp_session_id,
-                                    state: AcpSessionState::Closed,
-                                    error: None,
-                                    clear_provider_session_id: true,
-                                },
-                                AcpMachineEffect::NotifyCancelSettled,
-                            ],
-                        )
-                    } else {
-                        // Keep the warm process alive and parked for immediate steer reuse!
-                        (
-                            Self::Idle {
-                                live_process_id,
-                                acp_session_id: acp_session_id.clone(),
-                                async_msg_id: None,
-                                invalidated: false,
-                            },
-                            vec![
-                                AcpMachineEffect::FinalizeActiveTurn {
-                                    msg_id: active_msg_id,
-                                    acp_session_id,
-                                    msg_status: ChatMessageStatus::Interrupted,
-                                    session_state: AcpSessionState::Interrupted,
-                                    error: None,
-                                    unexpected_exit: false,
-                                    preserve_merge_batch_running: false,
-                                },
-                                AcpMachineEffect::KeepPumpParkedForSteer,
-                                AcpMachineEffect::NotifyCancelSettled,
-                            ],
-                        )
-                    }
-                }
-                Self::Connecting {
-                    live_process_id,
-                    acp_session_id,
-                    active_msg_id,
-                    ..
-                } => (
-                    Self::Dead {
-                        live_process_id: live_process_id.clone(),
-                        acp_session_id: acp_session_id.clone(),
-                        exit_kind: AcpExitKind::NormalClose,
-                    },
-                    vec![
-                        AcpMachineEffect::SignalProcessEvicted,
-                        AcpMachineEffect::RevokeMcpToken { live_process_id },
-                        AcpMachineEffect::CancelPendingPermissions {
-                            acp_session_id: acp_session_id.clone(),
-                        },
-                        AcpMachineEffect::FinalizeActiveTurn {
-                            msg_id: active_msg_id,
+            AcpMachineEvent::PrepareCancelled => {
+                let (live_process_id, acp_session_id, active_msg_id, steer_pending, invalidated) =
+                    match state {
+                        Self::PreparingTurn {
+                            live_process_id,
                             acp_session_id,
-                            msg_status: ChatMessageStatus::Interrupted,
-                            session_state: AcpSessionState::Interrupted,
-                            error: None,
-                            unexpected_exit: false,
-                            preserve_merge_batch_running: false,
+                            active_msg_id,
+                            invalidated,
+                        } => (
+                            live_process_id,
+                            acp_session_id,
+                            active_msg_id,
+                            false,
+                            invalidated,
+                        ),
+                        Self::CancellingPrompt {
+                            live_process_id,
+                            acp_session_id,
+                            active_msg_id,
+                            steer_pending,
+                            invalidated,
+                            ..
+                        } => (
+                            live_process_id,
+                            acp_session_id,
+                            active_msg_id,
+                            steer_pending,
+                            invalidated,
+                        ),
+                        Self::Connecting {
+                            live_process_id,
+                            acp_session_id,
+                            active_msg_id,
+                            ..
+                        } => {
+                            return (
+                                Self::Dead {
+                                    live_process_id: live_process_id.clone(),
+                                    acp_session_id: acp_session_id.clone(),
+                                    exit_kind: AcpExitKind::NormalClose,
+                                },
+                                vec![
+                                    AcpMachineEffect::SignalProcessEvicted,
+                                    AcpMachineEffect::RevokeMcpToken { live_process_id },
+                                    AcpMachineEffect::CancelPendingPermissions {
+                                        acp_session_id: acp_session_id.clone(),
+                                    },
+                                    AcpMachineEffect::FinalizeActiveTurn {
+                                        msg_id: active_msg_id,
+                                        acp_session_id,
+                                        msg_status: ChatMessageStatus::Interrupted,
+                                        session_state: AcpSessionState::Interrupted,
+                                        error: None,
+                                        unexpected_exit: false,
+                                        preserve_merge_batch_running: false,
+                                    },
+                                    AcpMachineEffect::NotifyCancelSettled,
+                                ],
+                            );
+                        }
+                        other => return (other, Vec::new()),
+                    };
+
+                if invalidated {
+                    (
+                        Self::Dead {
+                            live_process_id: live_process_id.clone(),
+                            acp_session_id: acp_session_id.clone(),
+                            exit_kind: AcpExitKind::NormalClose,
                         },
-                        AcpMachineEffect::NotifyCancelSettled,
-                    ],
-                ),
-                other => (other, Vec::new()),
-            },
+                        vec![
+                            AcpMachineEffect::FinalizeActiveTurn {
+                                msg_id: active_msg_id,
+                                acp_session_id: acp_session_id.clone(),
+                                msg_status: ChatMessageStatus::Interrupted,
+                                session_state: AcpSessionState::Interrupted,
+                                error: None,
+                                unexpected_exit: false,
+                                preserve_merge_batch_running: false,
+                            },
+                            AcpMachineEffect::SignalProcessEvicted,
+                            AcpMachineEffect::RevokeMcpToken { live_process_id },
+                            AcpMachineEffect::CancelPendingPermissions {
+                                acp_session_id: acp_session_id.clone(),
+                            },
+                            AcpMachineEffect::UpdateSessionState {
+                                acp_session_id,
+                                state: AcpSessionState::Closed,
+                                error: None,
+                                clear_provider_session_id: true,
+                            },
+                            AcpMachineEffect::NotifyCancelSettled,
+                        ],
+                    )
+                } else {
+                    // Keep warm process alive! Park pump only when a steer is pending;
+                    // on plain `chat.cancel` resume `PumpMode::Idle` so idle EOFs are detected.
+                    let pump_effect = if steer_pending {
+                        AcpMachineEffect::KeepPumpParkedForSteer
+                    } else {
+                        AcpMachineEffect::ResumePumpIdle
+                    };
+                    (
+                        Self::Idle {
+                            live_process_id,
+                            acp_session_id: acp_session_id.clone(),
+                            async_msg_id: None,
+                            invalidated: false,
+                        },
+                        vec![
+                            AcpMachineEffect::FinalizeActiveTurn {
+                                msg_id: active_msg_id,
+                                acp_session_id,
+                                msg_status: ChatMessageStatus::Interrupted,
+                                session_state: AcpSessionState::Interrupted,
+                                error: None,
+                                unexpected_exit: false,
+                                preserve_merge_batch_running: false,
+                            },
+                            pump_effect,
+                            AcpMachineEffect::NotifyCancelSettled,
+                        ],
+                    )
+                }
+            }
 
             AcpMachineEvent::PromptSettled {
                 cancelled,

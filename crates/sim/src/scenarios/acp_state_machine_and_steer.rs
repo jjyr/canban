@@ -33,7 +33,8 @@ use crate::{
     acp_fake::{
         FP_ACP_CANCEL_RETURNS_JSONRPC_ERROR, FP_ACP_EOF_ON_CONNECT, FP_ACP_EOF_ON_INITIALIZE,
         FP_ACP_EOF_ON_SESSION_LOAD, FP_ACP_EOF_ON_SET_MODEL, FP_ACP_EOF_WAITING_PERMISSION,
-        FP_ACP_MID_STREAM_EOF, SimAcpPermissionSpec, SimAcpScriptedTurn, SimAcpUnsolicitedAction,
+        FP_ACP_MID_STREAM_EOF, FP_ACP_NATIVE_STEER_REJECT, SimAcpPermissionSpec,
+        SimAcpScriptedTurn, SimAcpUnsolicitedAction,
     },
     exec::{SimGitRepo, SimShellOutcome},
     oracle::InvariantOracle,
@@ -45,9 +46,11 @@ const HOST: &str = "remote-a";
 
 pub const ACP_STATE_MACHINE_REQUIRED_COVERAGE: &[&str] = &[
     "acp_sm.native_steer_zero_respawn",
+    "acp_sm.native_steer_reject_fallback_warm_reuse",
     "acp_sm.cancel_ok_steer_zero_respawn",
     "acp_sm.cancel_jsonrpc_err_steer_zero_respawn",
     "acp_sm.pre_prompt_steer_zero_respawn",
+    "acp_sm.pre_prompt_cancel_resumes_idle_pump_eof",
     "acp_sm.triple_rapid_steer_zero_respawn",
     "acp_sm.cancel_timeout_reap_and_respawn",
     "acp_sm.workflow_hook_inherited_on_steer",
@@ -323,6 +326,69 @@ pub fn run(seed: u64) -> Result<u64> {
             "codex warm process MCP token must remain valid after native steer"
         );
         world.hit("acp_sm.native_steer_zero_respawn");
+        oracle.check_step_invariants(world)?;
+
+        // PHASE 1A-2: Codex `FP_ACP_NATIVE_STEER_REJECT` -> automatic fallback to cancel-then-prompt
+        // with warm process reuse (zero respawn, MCP token preserved).
+        acp.failpoints().arm(
+            FP_ACP_NATIVE_STEER_REJECT,
+            FailpointAction::FailOnce("reject native turn/steer".into()),
+        );
+        acp.enqueue_turn(slow_turn("Codex reject base ", "never", 800));
+        acp.enqueue_turn(fast_turn("Codex fallback steered reply."));
+        let send_codex_fb = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": codex_thread_id,
+                "text": "Start codex turn before reject",
+                "client_request_key": format!("sm-codex-fb-start-{seed}"),
+            }),
+        )?;
+        let codex_fb_asst =
+            unqualified_entity_id(send_codex_fb["assistant_message_id"].as_str().unwrap())
+                .to_owned();
+        world.wait_until(5_000, |w| {
+            let phase_ok = w
+                .server(HOST)
+                .unwrap()
+                .live_acp_session_phase(&codex_raw_tid)
+                .is_some_and(|p| p.can_native_steer());
+            let msgs = list_messages(w, &codex_thread_id)?;
+            let got_chunk = msgs
+                .iter()
+                .any(|m| m.id == codex_fb_asst && combined_text(m).contains("Codex reject base"));
+            Ok(phase_ok && got_chunk)
+        })?;
+        let _fb_steer = remote_call(
+            world,
+            "chat.steer",
+            json!({
+                "thread_id": codex_thread_id,
+                "text": "Steer rejected on wire, must fall back",
+                "client_request_key": format!("sm-codex-fb-steer-{seed}"),
+            }),
+        )?;
+        world.wait_until(5_000, |w| {
+            let msgs = list_messages(w, &codex_thread_id)?;
+            Ok(msgs.iter().any(|m| {
+                m.status == ChatMessageStatus::Completed
+                    && combined_text(m).contains("Codex fallback steered reply.")
+            }))
+        })?;
+        ensure!(
+            acp.process_spawn_count() == spawns_before_native,
+            "Codex native-steer reject fallback must reuse warm process (zero respawn): before={spawns_before_native}, after={}",
+            acp.process_spawn_count()
+        );
+        ensure!(
+            world
+                .server(HOST)
+                .unwrap()
+                .verify_mcp_token(&codex_mcp_token),
+            "codex warm process MCP token must remain valid after native-steer reject fallback"
+        );
+        world.hit("acp_sm.native_steer_reject_fallback_warm_reuse");
         oracle.check_step_invariants(world)?;
 
         // =========================================================================
@@ -1126,6 +1192,65 @@ pub fn run(seed: u64) -> Result<u64> {
             "idle_async EOF must mark session Failed with last_error: {idle_eof_sess:?}"
         );
         world.hit("acp_sm.eof_idle_async_failed");
+
+        // 3.6b: Plain `chat.cancel` during `PreparingTurn` MUST resume `PumpMode::Idle`
+        // (never leave the pump deaf/parked), so a subsequent idle EOF is detected and converges
+        // `AcpSessionRecord` to `Failed` with `last_error`.
+        acp.state().lock().unwrap().scripted_turns.clear();
+        acp.enqueue_turn(fast_turn("Warm before pre-prompt plain cancel."));
+        let s_warm_pc = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": eof_tid,
+                "text": "Warm for pre-prompt plain cancel",
+                "client_request_key": format!("sm-pc-warm-{seed}"),
+            }),
+        )?;
+        let warm_pc_asst =
+            unqualified_entity_id(s_warm_pc["assistant_message_id"].as_str().unwrap()).to_owned();
+        world.wait_until(5_000, |w| {
+            let msgs = list_messages(w, &eof_tid)?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == warm_pc_asst && m.status == ChatMessageStatus::Completed))
+        })?;
+        let pc_provider_sid = latest_session_for_thread(world, &eof_tid)?
+            .and_then(|s| s.provider_session_id)
+            .context("pre-prompt plain cancel provider_session_id missing")?;
+        let spawns_before_pc = acp.process_spawn_count();
+        acp.enqueue_turn(slow_turn("Should be cancelled pre-prompt ", "never", 800));
+        let _s_pc = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": eof_tid,
+                "text": "Start then plain cancel in PreparingTurn",
+                "client_request_key": format!("sm-pc-send-{seed}"),
+            }),
+        )?;
+        let _c_pc = remote_call(world, "chat.cancel", json!({ "thread_id": eof_tid }))?;
+        world.wait_until(5_000, |w| {
+            Ok(w.server(HOST)
+                .unwrap()
+                .live_acp_session_phase(&eof_tid)
+                .is_some_and(|p| p.can_reuse_warm()))
+        })?;
+        ensure!(
+            acp.process_spawn_count() == spawns_before_pc,
+            "plain pre-prompt cancel must keep warm process alive"
+        );
+        // Inject idle EOF -> pump MUST be in `PumpMode::Idle` (not stuck `Parked`) and detect EOF!
+        acp.inject_unsolicited_action(&pc_provider_sid, SimAcpUnsolicitedAction::CloseStream)?;
+        world.wait_until(5_000, |w| {
+            Ok(!w.server(HOST).unwrap().has_live_acp_session(&eof_tid))
+        })?;
+        let pc_eof_sess = latest_session_for_thread(world, &eof_tid)?.context("sess missing")?;
+        ensure!(
+            pc_eof_sess.state == AcpSessionState::Failed && pc_eof_sess.last_error.is_some(),
+            "idle EOF after plain pre-prompt cancel must converge session to Failed with last_error: {pc_eof_sess:?}"
+        );
+        world.hit("acp_sm.pre_prompt_cancel_resumes_idle_pump_eof");
 
         // 3.7: EOF during `prompt` on WorkflowRun -> WorkflowRun `failed` + Card `attention`
         let wf_crash_card = remote_call(

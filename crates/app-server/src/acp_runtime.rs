@@ -333,6 +333,9 @@ enum AcpPumpCmd {
         flushed_tx: tokio::sync::oneshot::Sender<bool>,
         resume_rx: tokio::sync::oneshot::Receiver<bool>,
     },
+    /// Return a `Parked` (or pre-prompt cancelled) persistent pump back to `PumpMode::Idle` so
+    /// unsolicited idle updates and unexpected idle EOFs continue to be observed.
+    ResumeIdle,
 }
 
 enum PumpMode {
@@ -3635,30 +3638,41 @@ impl AppServer {
                                  pump_attached_to_this_turn: Option<
             &tokio::sync::mpsc::UnboundedSender<AcpPumpCmd>,
         >| {
-            let (effects, dead_session, maybe_backend, cancel_settle_tx) = {
+            let (effects, dead_session, maybe_backend, cancel_settle_tx, live_pump_tx) = {
                 let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
                 if let Some(live) = live_map.get_mut(&thread.id)
                     && live.phase.active_msg_id() == Some(assistant_msg_id.as_str())
                 {
                     let bk = live.backend_kind;
+                    let ptx = live.pump_cmd_tx.clone();
                     let effs = live.phase.transition(AcpMachineEvent::PrepareCancelled);
                     let settle_tx = live.cancelling.take();
                     if live.phase.is_dead() {
                         let old = live_map.remove(&thread.id);
-                        (effs, old, Some(bk), settle_tx)
+                        (effs, old, Some(bk), settle_tx, None)
                     } else {
-                        (effs, None, Some(bk), settle_tx)
+                        (effs, None, Some(bk), settle_tx, Some(ptx))
                     }
                 } else {
-                    (Vec::new(), None, None, None)
+                    (Vec::new(), None, None, None, None)
                 }
             };
-            if let Some(tx) = pump_attached_to_this_turn
-                && dead_session.is_none()
-            {
-                // Return pump to `PumpMode::Parked` so no idle async message can slip in.
-                let (flush_tx, _flush_rx) = tokio::sync::oneshot::channel();
-                let _ = tx.send(AcpPumpCmd::FlushAndPark(flush_tx));
+            let resume_idle = effects
+                .iter()
+                .any(|e| matches!(e, AcpMachineEffect::ResumePumpIdle));
+            let keep_parked = effects
+                .iter()
+                .any(|e| matches!(e, AcpMachineEffect::KeepPumpParkedForSteer));
+            if dead_session.is_none() {
+                if resume_idle {
+                    if let Some(tx) = live_pump_tx.as_ref().or(pump_attached_to_this_turn) {
+                        let _ = tx.send(AcpPumpCmd::ResumeIdle);
+                    }
+                } else if keep_parked && let Some(tx) = pump_attached_to_this_turn {
+                    // Return pump to `PumpMode::Parked` so no idle async message can slip in.
+                    let (flush_tx, _flush_rx) = tokio::sync::oneshot::channel();
+                    let _ = tx.send(AcpPumpCmd::FlushAndPark(flush_tx));
+                }
             }
             if let Some(mut old) = dead_session {
                 self.execute_acp_machine_effects(
@@ -4526,8 +4540,8 @@ impl AppServer {
             &cancel,
         )?;
         if !transitioned {
-            cleanup_on_cancel(None, Some(&pump_cmd_tx));
             if cancel.is_cancelled() {
+                cleanup_on_cancel(None, Some(&pump_cmd_tx));
                 self.finalize_acp_turn(
                     &assistant_msg_id,
                     &thread.id,
@@ -4539,11 +4553,32 @@ impl AppServer {
                     false,
                 );
             } else {
-                self.mark_acp_turn_failed(
-                    &assistant_msg_id,
-                    &acp_session_id,
-                    "ACP session state changed unexpectedly before turn started",
-                );
+                let reason =
+                    "ACP session state changed unexpectedly before turn started".to_owned();
+                let removed = {
+                    let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
+                    if live_map
+                        .get(&thread.id)
+                        .is_some_and(|e| e.phase.active_msg_id() == Some(assistant_msg_id.as_str()))
+                    {
+                        live_map.remove(&thread.id)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(mut old) = removed {
+                    let effects = old
+                        .phase
+                        .transition(AcpMachineEvent::PromptFailed { reason });
+                    self.execute_acp_machine_effects(
+                        &thread.id,
+                        old.backend_kind,
+                        Some(&mut old),
+                        effects,
+                    );
+                } else {
+                    self.mark_acp_turn_failed(&assistant_msg_id, &acp_session_id, &reason);
+                }
             }
             return Ok(());
         }
@@ -5071,6 +5106,9 @@ impl AppServer {
                                 if resume_to_idle {
                                     mode = PumpMode::Idle;
                                 }
+                            }
+                            AcpPumpCmd::ResumeIdle => {
+                                mode = PumpMode::Idle;
                             }
                         }
                     }
@@ -6903,6 +6941,7 @@ impl AppServer {
         self: &Arc<Self>,
         handle: tokio::runtime::Handle,
         thread_id: String,
+        claimed_msg_id: String,
         session: Arc<dyn StructuredSession>,
         steer_params: AcpSessionSteerParams,
         fallback_turn_req: AcpTurnRequest,
@@ -6920,14 +6959,39 @@ impl AppServer {
                 Err(_) => {
                     {
                         let mut live_map = server.acp_runtime.live_sessions.lock().unwrap();
-                        if let Some(live) = live_map.get_mut(&thread_id) {
+                        if let Some(live) = live_map.get_mut(&thread_id)
+                            && live.phase.active_msg_id() == Some(claimed_msg_id.as_str())
+                        {
                             let _ = live.phase.transition(AcpMachineEvent::NativeSteerFailed);
                         }
                     }
                     // Fallback to cancel-then-prompt (or immediate warm prompt if turn just ended),
                     // inheriting any active workflow/delegation/merge-batch hooks.
+                    // Guard against stale-claim race: if a newer turn has already superseded
+                    // `claimed_msg_id` on this thread, abort the stale fallback without clobbering it.
                     let thread_lock = server.acp_runtime.thread_lock(&thread_id);
                     let _thread_guard = thread_lock.lock().unwrap();
+                    let superseded_by_newer = {
+                        let active_diff = server
+                            .acp_runtime
+                            .active_turns
+                            .lock()
+                            .unwrap()
+                            .get(&thread_id)
+                            .is_some_and(|c| c.assistant_msg_id != claimed_msg_id);
+                        let live_diff = server
+                            .acp_runtime
+                            .live_sessions
+                            .lock()
+                            .unwrap()
+                            .get(&thread_id)
+                            .and_then(|l| l.phase.active_msg_id().map(str::to_owned))
+                            .is_some_and(|mid| mid != claimed_msg_id);
+                        active_diff || live_diff
+                    };
+                    if superseded_by_newer {
+                        return;
+                    }
                     let inherited =
                         match server.cancel_acp_turn_inner_mode(&thread_id, CancelMode::Steer) {
                             Ok((_, hooks)) => hooks,

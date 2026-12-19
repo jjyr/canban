@@ -750,6 +750,7 @@ impl AppServer {
                         server_arc.spawn_native_steer_or_fallback(
                             handle.clone(),
                             thread_id.clone(),
+                            active_msg_id.clone(),
                             live_session,
                             steer_params,
                             fallback_turn_req,
