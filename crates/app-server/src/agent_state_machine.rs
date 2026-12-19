@@ -1,17 +1,17 @@
-//! Pure, I/O-free abstract state machine governing the ACP live session & turn lifecycle.
+//! Pure, I/O-free abstract state machine governing the Agent live session & turn lifecycle (ACP, PTY, and future backends).
 //!
 //! This module is strictly decoupled from Tokio I/O, child processes, SQLite, and `AppServer`.
 //! Every lifecycle transition — warm reuse, native steer (`turn/steer`), cancel-then-prompt
 //! warm reuse, pre-prompt cancellation, rapid consecutive steers, cancel-settle timeout,
 //! normal eviction, graceful server stop, and unexpected process exit — is modeled as a pure
-//! `(AcpSessionPhase, AcpMachineEvent) -> (AcpSessionPhase, Vec<AcpMachineEffect>)` transition
+//! `(AgentSessionPhase, AgentEvent) -> (AgentSessionPhase, Vec<AgentEffect>)` transition
 //! so all runtime cleanup paths execute a single source of truth.
 
 use canban_bots::{AcpSessionState, ChatMessageStatus};
 
-/// Why a live ACP child process transitioned to [`AcpSessionPhase::Dead`].
+/// Why a live ACP child process transitioned to [`AgentSessionPhase::Dead`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AcpExitKind {
+pub enum AgentExitKind {
     /// Explicit eviction, context reset, model/mode rotation, or invalidation cleanup.
     NormalClose,
     /// Graceful `AppServer` shutdown (preserves `MergeBatch` `running` for startup resume).
@@ -24,12 +24,15 @@ pub enum AcpExitKind {
 ///
 /// `live_process_id` is minted uniquely per spawned process and NEVER reused across respawns,
 /// binding MCP token lifetime strictly to the owning process instance.
+/// Type alias emphasizing the backend-agnostic agent lifecycle state machine.
+pub type AgentStateMachine = AgentSessionPhase;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AcpSessionPhase {
+pub enum AgentSessionPhase {
     /// Cold-spawning a new child process (`connect` / `initialize` / `session/load` / `session/new`).
     Connecting {
         live_process_id: String,
-        acp_session_id: String,
+        session_id: String,
         active_msg_id: String,
         invalidated: bool,
     },
@@ -37,14 +40,14 @@ pub enum AcpSessionPhase {
     /// `set_reasoning_effort`, `AttachTurn`). Cancelling here keeps the warm process alive.
     PreparingTurn {
         live_process_id: String,
-        acp_session_id: String,
+        session_id: String,
         active_msg_id: String,
         invalidated: bool,
     },
     /// Warm process is actively running `session/prompt` (or Codex `turn/start`).
     RunningPrompt {
         live_process_id: String,
-        acp_session_id: String,
+        session_id: String,
         active_msg_id: String,
         supports_native_steer: bool,
         invalidated: bool,
@@ -53,7 +56,7 @@ pub enum AcpSessionPhase {
     /// The same `active_msg_id` and all turn hooks stay attached.
     SteeringNative {
         live_process_id: String,
-        acp_session_id: String,
+        session_id: String,
         active_msg_id: String,
         invalidated: bool,
     },
@@ -62,7 +65,7 @@ pub enum AcpSessionPhase {
     /// than entering `PumpMode::Idle` so zero ghost `async_msg_id` can be created between steers.
     CancellingPrompt {
         live_process_id: String,
-        acp_session_id: String,
+        session_id: String,
         active_msg_id: String,
         /// Whether `session/cancel` must be dispatched on the wire (true when prompt was running).
         prompt_in_flight: bool,
@@ -72,24 +75,24 @@ pub enum AcpSessionPhase {
     /// Warm process is alive and idle between turns; may be streaming an unsolicited `async_msg_id`.
     Idle {
         live_process_id: String,
-        acp_session_id: String,
+        session_id: String,
         async_msg_id: Option<String>,
         invalidated: bool,
     },
     /// Terminal state: process is dead or evicted and its MCP token has been revoked.
     Dead {
         live_process_id: String,
-        acp_session_id: String,
-        exit_kind: AcpExitKind,
+        session_id: String,
+        exit_kind: AgentExitKind,
     },
 }
 
-/// Inputs that drive [`AcpSessionPhase::transition`].
+/// Inputs that drive [`AgentSessionPhase::transition`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AcpMachineEvent {
+pub enum AgentEvent {
     /// Warm reuse begins preparing a new turn on an `Idle` session.
     BeginPrepareTurn {
-        acp_session_id: String,
+        session_id: String,
         active_msg_id: String,
     },
     /// Preparation / cold handshake finished and `session/prompt` is about to run.
@@ -130,29 +133,29 @@ pub enum AcpMachineEvent {
     TurnGuardDropped { graceful_stop: bool, reason: String },
 }
 
-/// Side effects emitted by [`AcpSessionPhase::transition`] for the runtime executor to perform.
+/// Side effects emitted by [`AgentSessionPhase::transition`] for the runtime executor to perform.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AcpMachineEffect {
+pub enum AgentEffect {
     /// Send `session/cancel` (or Codex `turn/interrupt`) on the wire.
-    SendSessionCancel,
+    SendCancel,
     /// Create/arm the cancel-settlement broadcast signal so a waiting steer/send serializes.
     ArmCancelSettleSignal,
     /// Notify any waiting steer/send that cancellation settled (or process was evicted).
     NotifyCancelSettled,
     /// Keep the persistent event pump in `PumpMode::Parked` across steer handoff (no Idle gap).
-    KeepPumpParkedForSteer,
+    PauseIdleOutputForSteer,
     /// Resume the persistent event pump in `PumpMode::Idle`.
-    ResumePumpIdle,
+    ResumeIdleOutput,
     /// Signal `session_cancel` + `abort_turn` so the pump and any hung prompt terminate.
     SignalProcessEvicted,
     /// Revoke the MCP token bound strictly to `live_process_id`.
-    RevokeMcpToken { live_process_id: String },
+    RevokeSessionAuth { live_process_id: String },
     /// Cancel in-memory permission responders and supersede open permission actions.
-    CancelPendingPermissions { acp_session_id: String },
+    CancelPendingPermissions { session_id: String },
     /// Finalize the active turn's `ChatMessage`, `AcpSessionRecord`, orchestration, and hooks.
     FinalizeActiveTurn {
         msg_id: String,
-        acp_session_id: String,
+        session_id: String,
         msg_status: ChatMessageStatus,
         session_state: AcpSessionState,
         error: Option<String>,
@@ -162,21 +165,21 @@ pub enum AcpMachineEffect {
     /// Finalize an idle unsolicited `async_msg_id`.
     FinalizeAsyncMessage {
         msg_id: String,
-        acp_session_id: String,
+        session_id: String,
         msg_status: ChatMessageStatus,
         session_state: Option<AcpSessionState>,
         error: Option<String>,
     },
     /// Update `AcpSessionRecord` state without finalizing a message (e.g., idle close/crash).
     UpdateSessionState {
-        acp_session_id: String,
+        session_id: String,
         state: AcpSessionState,
         error: Option<String>,
         clear_provider_session_id: bool,
     },
 }
 
-impl AcpSessionPhase {
+impl AgentSessionPhase {
     pub fn live_process_id(&self) -> &str {
         match self {
             Self::Connecting {
@@ -203,15 +206,15 @@ impl AcpSessionPhase {
         }
     }
 
-    pub fn acp_session_id(&self) -> &str {
+    pub fn session_id(&self) -> &str {
         match self {
-            Self::Connecting { acp_session_id, .. }
-            | Self::PreparingTurn { acp_session_id, .. }
-            | Self::RunningPrompt { acp_session_id, .. }
-            | Self::SteeringNative { acp_session_id, .. }
-            | Self::CancellingPrompt { acp_session_id, .. }
-            | Self::Idle { acp_session_id, .. }
-            | Self::Dead { acp_session_id, .. } => acp_session_id,
+            Self::Connecting { session_id, .. }
+            | Self::PreparingTurn { session_id, .. }
+            | Self::RunningPrompt { session_id, .. }
+            | Self::SteeringNative { session_id, .. }
+            | Self::CancellingPrompt { session_id, .. }
+            | Self::Idle { session_id, .. }
+            | Self::Dead { session_id, .. } => session_id,
         }
     }
 
@@ -306,17 +309,17 @@ impl AcpSessionPhase {
         )
     }
 
-    /// Pure state transition function: `(self, event) -> (new_self, Vec<AcpMachineEffect>)`.
+    /// Pure state transition function: `(self, event) -> (new_self, Vec<AgentEffect>)`.
     ///
     /// Mutates `self` in place to the next phase and returns the exact ordered list of effects
     /// the runtime must execute.
-    pub fn transition(&mut self, event: AcpMachineEvent) -> Vec<AcpMachineEffect> {
+    pub fn transition(&mut self, event: AgentEvent) -> Vec<AgentEffect> {
         let current = std::mem::replace(
             self,
             Self::Dead {
                 live_process_id: String::new(),
-                acp_session_id: String::new(),
-                exit_kind: AcpExitKind::NormalClose,
+                session_id: String::new(),
+                exit_kind: AgentExitKind::NormalClose,
             },
         );
         let (next, effects) = Self::step(current, event);
@@ -325,15 +328,15 @@ impl AcpSessionPhase {
     }
 
     /// Pure functional step `(state, event) -> (next_state, effects)`.
-    pub fn step(state: Self, event: AcpMachineEvent) -> (Self, Vec<AcpMachineEffect>) {
+    pub fn step(state: Self, event: AgentEvent) -> (Self, Vec<AgentEffect>) {
         // Dead is strictly absorbing: no further effects or transitions.
         if let Self::Dead { .. } = &state {
             return (state, Vec::new());
         }
 
         match event {
-            AcpMachineEvent::BeginPrepareTurn {
-                acp_session_id,
+            AgentEvent::BeginPrepareTurn {
+                session_id,
                 active_msg_id,
             } => match state {
                 Self::Idle {
@@ -343,7 +346,7 @@ impl AcpSessionPhase {
                 } => (
                     Self::PreparingTurn {
                         live_process_id,
-                        acp_session_id,
+                        session_id,
                         active_msg_id,
                         invalidated: false,
                     },
@@ -352,24 +355,24 @@ impl AcpSessionPhase {
                 other => (other, Vec::new()),
             },
 
-            AcpMachineEvent::PromptStarted {
+            AgentEvent::PromptStarted {
                 supports_native_steer,
             } => match state {
                 Self::Connecting {
                     live_process_id,
-                    acp_session_id,
+                    session_id,
                     active_msg_id,
                     invalidated,
                 }
                 | Self::PreparingTurn {
                     live_process_id,
-                    acp_session_id,
+                    session_id,
                     active_msg_id,
                     invalidated,
                 } => (
                     Self::RunningPrompt {
                         live_process_id,
-                        acp_session_id,
+                        session_id,
                         active_msg_id,
                         supports_native_steer,
                         invalidated,
@@ -379,17 +382,17 @@ impl AcpSessionPhase {
                 other => (other, Vec::new()),
             },
 
-            AcpMachineEvent::RequestNativeSteer => match state {
+            AgentEvent::RequestNativeSteer => match state {
                 Self::RunningPrompt {
                     live_process_id,
-                    acp_session_id,
+                    session_id,
                     active_msg_id,
                     supports_native_steer: true,
                     invalidated: false,
                 } => (
                     Self::SteeringNative {
                         live_process_id,
-                        acp_session_id,
+                        session_id,
                         active_msg_id,
                         invalidated: false,
                     },
@@ -398,37 +401,35 @@ impl AcpSessionPhase {
                 other => (other, Vec::new()),
             },
 
-            AcpMachineEvent::NativeSteerSucceeded | AcpMachineEvent::NativeSteerFailed => {
-                match state {
-                    Self::SteeringNative {
+            AgentEvent::NativeSteerSucceeded | AgentEvent::NativeSteerFailed => match state {
+                Self::SteeringNative {
+                    live_process_id,
+                    session_id,
+                    active_msg_id,
+                    invalidated,
+                } => (
+                    Self::RunningPrompt {
                         live_process_id,
-                        acp_session_id,
+                        session_id,
                         active_msg_id,
+                        supports_native_steer: true,
                         invalidated,
-                    } => (
-                        Self::RunningPrompt {
-                            live_process_id,
-                            acp_session_id,
-                            active_msg_id,
-                            supports_native_steer: true,
-                            invalidated,
-                        },
-                        Vec::new(),
-                    ),
-                    other => (other, Vec::new()),
-                }
-            }
+                    },
+                    Vec::new(),
+                ),
+                other => (other, Vec::new()),
+            },
 
-            AcpMachineEvent::RequestCancel { for_steer } => match state {
+            AgentEvent::RequestCancel { for_steer } => match state {
                 Self::Connecting {
                     live_process_id,
-                    acp_session_id,
+                    session_id,
                     active_msg_id,
                     invalidated,
                 }
                 | Self::PreparingTurn {
                     live_process_id,
-                    acp_session_id,
+                    session_id,
                     active_msg_id,
                     invalidated,
                 } => {
@@ -437,48 +438,48 @@ impl AcpSessionPhase {
                     (
                         Self::CancellingPrompt {
                             live_process_id,
-                            acp_session_id: acp_session_id.clone(),
+                            session_id: session_id.clone(),
                             active_msg_id,
                             prompt_in_flight: false,
                             steer_pending: for_steer,
                             invalidated,
                         },
                         vec![
-                            AcpMachineEffect::ArmCancelSettleSignal,
-                            AcpMachineEffect::CancelPendingPermissions { acp_session_id },
+                            AgentEffect::ArmCancelSettleSignal,
+                            AgentEffect::CancelPendingPermissions { session_id },
                         ],
                     )
                 }
                 Self::RunningPrompt {
                     live_process_id,
-                    acp_session_id,
+                    session_id,
                     active_msg_id,
                     invalidated,
                     ..
                 }
                 | Self::SteeringNative {
                     live_process_id,
-                    acp_session_id,
+                    session_id,
                     active_msg_id,
                     invalidated,
                 } => (
                     Self::CancellingPrompt {
                         live_process_id,
-                        acp_session_id: acp_session_id.clone(),
+                        session_id: session_id.clone(),
                         active_msg_id,
                         prompt_in_flight: true,
                         steer_pending: for_steer,
                         invalidated,
                     },
                     vec![
-                        AcpMachineEffect::ArmCancelSettleSignal,
-                        AcpMachineEffect::SendSessionCancel,
-                        AcpMachineEffect::CancelPendingPermissions { acp_session_id },
+                        AgentEffect::ArmCancelSettleSignal,
+                        AgentEffect::SendCancel,
+                        AgentEffect::CancelPendingPermissions { session_id },
                     ],
                 ),
                 Self::CancellingPrompt {
                     live_process_id,
-                    acp_session_id,
+                    session_id,
                     active_msg_id,
                     prompt_in_flight,
                     steer_pending,
@@ -489,30 +490,30 @@ impl AcpSessionPhase {
                     (
                         Self::CancellingPrompt {
                             live_process_id,
-                            acp_session_id: acp_session_id.clone(),
+                            session_id: session_id.clone(),
                             active_msg_id,
                             prompt_in_flight,
                             steer_pending: steer_pending || for_steer,
                             invalidated,
                         },
-                        vec![AcpMachineEffect::CancelPendingPermissions { acp_session_id }],
+                        vec![AgentEffect::CancelPendingPermissions { session_id }],
                     )
                 }
                 Self::Idle {
                     live_process_id,
-                    acp_session_id,
+                    session_id,
                     async_msg_id,
                     invalidated,
                 } => {
                     let mut effects = Vec::new();
                     if let Some(mid) = async_msg_id {
-                        effects.push(AcpMachineEffect::SendSessionCancel);
-                        effects.push(AcpMachineEffect::CancelPendingPermissions {
-                            acp_session_id: acp_session_id.clone(),
+                        effects.push(AgentEffect::SendCancel);
+                        effects.push(AgentEffect::CancelPendingPermissions {
+                            session_id: session_id.clone(),
                         });
-                        effects.push(AcpMachineEffect::FinalizeAsyncMessage {
+                        effects.push(AgentEffect::FinalizeAsyncMessage {
                             msg_id: mid,
-                            acp_session_id: acp_session_id.clone(),
+                            session_id: session_id.clone(),
                             msg_status: ChatMessageStatus::Interrupted,
                             session_state: Some(AcpSessionState::Interrupted),
                             error: None,
@@ -521,7 +522,7 @@ impl AcpSessionPhase {
                     (
                         Self::Idle {
                             live_process_id,
-                            acp_session_id,
+                            session_id,
                             async_msg_id: None,
                             invalidated,
                         },
@@ -531,63 +532,63 @@ impl AcpSessionPhase {
                 Self::Dead { .. } => unreachable!(),
             },
 
-            AcpMachineEvent::PrepareCancelled => {
-                let (live_process_id, acp_session_id, active_msg_id, steer_pending, invalidated) =
+            AgentEvent::PrepareCancelled => {
+                let (live_process_id, session_id, active_msg_id, steer_pending, invalidated) =
                     match state {
                         Self::PreparingTurn {
                             live_process_id,
-                            acp_session_id,
+                            session_id,
                             active_msg_id,
                             invalidated,
                         } => (
                             live_process_id,
-                            acp_session_id,
+                            session_id,
                             active_msg_id,
                             false,
                             invalidated,
                         ),
                         Self::CancellingPrompt {
                             live_process_id,
-                            acp_session_id,
+                            session_id,
                             active_msg_id,
                             steer_pending,
                             invalidated,
                             ..
                         } => (
                             live_process_id,
-                            acp_session_id,
+                            session_id,
                             active_msg_id,
                             steer_pending,
                             invalidated,
                         ),
                         Self::Connecting {
                             live_process_id,
-                            acp_session_id,
+                            session_id,
                             active_msg_id,
                             ..
                         } => {
                             return (
                                 Self::Dead {
                                     live_process_id: live_process_id.clone(),
-                                    acp_session_id: acp_session_id.clone(),
-                                    exit_kind: AcpExitKind::NormalClose,
+                                    session_id: session_id.clone(),
+                                    exit_kind: AgentExitKind::NormalClose,
                                 },
                                 vec![
-                                    AcpMachineEffect::SignalProcessEvicted,
-                                    AcpMachineEffect::RevokeMcpToken { live_process_id },
-                                    AcpMachineEffect::CancelPendingPermissions {
-                                        acp_session_id: acp_session_id.clone(),
+                                    AgentEffect::SignalProcessEvicted,
+                                    AgentEffect::RevokeSessionAuth { live_process_id },
+                                    AgentEffect::CancelPendingPermissions {
+                                        session_id: session_id.clone(),
                                     },
-                                    AcpMachineEffect::FinalizeActiveTurn {
+                                    AgentEffect::FinalizeActiveTurn {
                                         msg_id: active_msg_id,
-                                        acp_session_id,
+                                        session_id,
                                         msg_status: ChatMessageStatus::Interrupted,
                                         session_state: AcpSessionState::Interrupted,
                                         error: None,
                                         unexpected_exit: false,
                                         preserve_merge_batch_running: false,
                                     },
-                                    AcpMachineEffect::NotifyCancelSettled,
+                                    AgentEffect::NotifyCancelSettled,
                                 ],
                             );
                         }
@@ -598,52 +599,52 @@ impl AcpSessionPhase {
                     (
                         Self::Dead {
                             live_process_id: live_process_id.clone(),
-                            acp_session_id: acp_session_id.clone(),
-                            exit_kind: AcpExitKind::NormalClose,
+                            session_id: session_id.clone(),
+                            exit_kind: AgentExitKind::NormalClose,
                         },
                         vec![
-                            AcpMachineEffect::FinalizeActiveTurn {
+                            AgentEffect::FinalizeActiveTurn {
                                 msg_id: active_msg_id,
-                                acp_session_id: acp_session_id.clone(),
+                                session_id: session_id.clone(),
                                 msg_status: ChatMessageStatus::Interrupted,
                                 session_state: AcpSessionState::Interrupted,
                                 error: None,
                                 unexpected_exit: false,
                                 preserve_merge_batch_running: false,
                             },
-                            AcpMachineEffect::SignalProcessEvicted,
-                            AcpMachineEffect::RevokeMcpToken { live_process_id },
-                            AcpMachineEffect::CancelPendingPermissions {
-                                acp_session_id: acp_session_id.clone(),
+                            AgentEffect::SignalProcessEvicted,
+                            AgentEffect::RevokeSessionAuth { live_process_id },
+                            AgentEffect::CancelPendingPermissions {
+                                session_id: session_id.clone(),
                             },
-                            AcpMachineEffect::UpdateSessionState {
-                                acp_session_id,
+                            AgentEffect::UpdateSessionState {
+                                session_id,
                                 state: AcpSessionState::Closed,
                                 error: None,
                                 clear_provider_session_id: true,
                             },
-                            AcpMachineEffect::NotifyCancelSettled,
+                            AgentEffect::NotifyCancelSettled,
                         ],
                     )
                 } else {
                     // Keep warm process alive! Park pump only when a steer is pending;
                     // on plain `chat.cancel` resume `PumpMode::Idle` so idle EOFs are detected.
                     let pump_effect = if steer_pending {
-                        AcpMachineEffect::KeepPumpParkedForSteer
+                        AgentEffect::PauseIdleOutputForSteer
                     } else {
-                        AcpMachineEffect::ResumePumpIdle
+                        AgentEffect::ResumeIdleOutput
                     };
                     (
                         Self::Idle {
                             live_process_id,
-                            acp_session_id: acp_session_id.clone(),
+                            session_id: session_id.clone(),
                             async_msg_id: None,
                             invalidated: false,
                         },
                         vec![
-                            AcpMachineEffect::FinalizeActiveTurn {
+                            AgentEffect::FinalizeActiveTurn {
                                 msg_id: active_msg_id,
-                                acp_session_id,
+                                session_id,
                                 msg_status: ChatMessageStatus::Interrupted,
                                 session_state: AcpSessionState::Interrupted,
                                 error: None,
@@ -651,48 +652,48 @@ impl AcpSessionPhase {
                                 preserve_merge_batch_running: false,
                             },
                             pump_effect,
-                            AcpMachineEffect::NotifyCancelSettled,
+                            AgentEffect::NotifyCancelSettled,
                         ],
                     )
                 }
             }
 
-            AcpMachineEvent::PromptSettled {
+            AgentEvent::PromptSettled {
                 cancelled,
                 pump_alive,
                 close_reason,
             } => {
-                let (live_process_id, acp_session_id, active_msg_id, steer_pending, invalidated) =
+                let (live_process_id, session_id, active_msg_id, steer_pending, invalidated) =
                     match state {
                         Self::RunningPrompt {
                             live_process_id,
-                            acp_session_id,
+                            session_id,
                             active_msg_id,
                             invalidated,
                             ..
                         }
                         | Self::SteeringNative {
                             live_process_id,
-                            acp_session_id,
+                            session_id,
                             active_msg_id,
                             invalidated,
                         } => (
                             live_process_id,
-                            acp_session_id,
+                            session_id,
                             active_msg_id,
                             false,
                             invalidated,
                         ),
                         Self::CancellingPrompt {
                             live_process_id,
-                            acp_session_id,
+                            session_id,
                             active_msg_id,
                             steer_pending,
                             invalidated,
                             ..
                         } => (
                             live_process_id,
-                            acp_session_id,
+                            session_id,
                             active_msg_id,
                             steer_pending,
                             invalidated,
@@ -706,9 +707,9 @@ impl AcpSessionPhase {
                     (ChatMessageStatus::Completed, AcpSessionState::Idle)
                 };
 
-                let mut effects = vec![AcpMachineEffect::FinalizeActiveTurn {
+                let mut effects = vec![AgentEffect::FinalizeActiveTurn {
                     msg_id: active_msg_id,
-                    acp_session_id: acp_session_id.clone(),
+                    session_id: session_id.clone(),
                     msg_status,
                     session_state: sess_state,
                     error: None,
@@ -717,64 +718,64 @@ impl AcpSessionPhase {
                 }];
 
                 if invalidated {
-                    effects.push(AcpMachineEffect::SignalProcessEvicted);
-                    effects.push(AcpMachineEffect::RevokeMcpToken {
+                    effects.push(AgentEffect::SignalProcessEvicted);
+                    effects.push(AgentEffect::RevokeSessionAuth {
                         live_process_id: live_process_id.clone(),
                     });
-                    effects.push(AcpMachineEffect::CancelPendingPermissions {
-                        acp_session_id: acp_session_id.clone(),
+                    effects.push(AgentEffect::CancelPendingPermissions {
+                        session_id: session_id.clone(),
                     });
-                    effects.push(AcpMachineEffect::UpdateSessionState {
-                        acp_session_id: acp_session_id.clone(),
+                    effects.push(AgentEffect::UpdateSessionState {
+                        session_id: session_id.clone(),
                         state: AcpSessionState::Closed,
                         error: None,
                         clear_provider_session_id: true,
                     });
-                    effects.push(AcpMachineEffect::NotifyCancelSettled);
+                    effects.push(AgentEffect::NotifyCancelSettled);
                     (
                         Self::Dead {
                             live_process_id,
-                            acp_session_id,
-                            exit_kind: AcpExitKind::NormalClose,
+                            session_id,
+                            exit_kind: AgentExitKind::NormalClose,
                         },
                         effects,
                     )
                 } else if !pump_alive || close_reason.is_some() {
                     let reason =
                         close_reason.unwrap_or_else(|| "ACP session closed after turn".to_owned());
-                    effects.push(AcpMachineEffect::SignalProcessEvicted);
-                    effects.push(AcpMachineEffect::RevokeMcpToken {
+                    effects.push(AgentEffect::SignalProcessEvicted);
+                    effects.push(AgentEffect::RevokeSessionAuth {
                         live_process_id: live_process_id.clone(),
                     });
-                    effects.push(AcpMachineEffect::CancelPendingPermissions {
-                        acp_session_id: acp_session_id.clone(),
+                    effects.push(AgentEffect::CancelPendingPermissions {
+                        session_id: session_id.clone(),
                     });
-                    effects.push(AcpMachineEffect::UpdateSessionState {
-                        acp_session_id: acp_session_id.clone(),
+                    effects.push(AgentEffect::UpdateSessionState {
+                        session_id: session_id.clone(),
                         state: AcpSessionState::Closed,
                         error: None,
                         clear_provider_session_id: false,
                     });
-                    effects.push(AcpMachineEffect::NotifyCancelSettled);
+                    effects.push(AgentEffect::NotifyCancelSettled);
                     (
                         Self::Dead {
                             live_process_id,
-                            acp_session_id,
-                            exit_kind: AcpExitKind::UnexpectedExit { reason },
+                            session_id,
+                            exit_kind: AgentExitKind::UnexpectedExit { reason },
                         },
                         effects,
                     )
                 } else {
                     if steer_pending {
-                        effects.push(AcpMachineEffect::KeepPumpParkedForSteer);
+                        effects.push(AgentEffect::PauseIdleOutputForSteer);
                     } else {
-                        effects.push(AcpMachineEffect::ResumePumpIdle);
+                        effects.push(AgentEffect::ResumeIdleOutput);
                     }
-                    effects.push(AcpMachineEffect::NotifyCancelSettled);
+                    effects.push(AgentEffect::NotifyCancelSettled);
                     (
                         Self::Idle {
                             live_process_id,
-                            acp_session_id,
+                            session_id,
                             async_msg_id: None,
                             invalidated: false,
                         },
@@ -783,91 +784,91 @@ impl AcpSessionPhase {
                 }
             }
 
-            AcpMachineEvent::PromptFailed { reason } => {
-                let (live_process_id, acp_session_id, active_msg_id) = match state {
+            AgentEvent::PromptFailed { reason } => {
+                let (live_process_id, session_id, active_msg_id) = match state {
                     Self::Connecting {
                         live_process_id,
-                        acp_session_id,
+                        session_id,
                         active_msg_id,
                         ..
                     }
                     | Self::PreparingTurn {
                         live_process_id,
-                        acp_session_id,
+                        session_id,
                         active_msg_id,
                         ..
                     }
                     | Self::RunningPrompt {
                         live_process_id,
-                        acp_session_id,
+                        session_id,
                         active_msg_id,
                         ..
                     }
                     | Self::SteeringNative {
                         live_process_id,
-                        acp_session_id,
+                        session_id,
                         active_msg_id,
                         ..
                     }
                     | Self::CancellingPrompt {
                         live_process_id,
-                        acp_session_id,
+                        session_id,
                         active_msg_id,
                         ..
-                    } => (live_process_id, acp_session_id, active_msg_id),
+                    } => (live_process_id, session_id, active_msg_id),
                     other => return (other, Vec::new()),
                 };
                 let effects = vec![
-                    AcpMachineEffect::SignalProcessEvicted,
-                    AcpMachineEffect::RevokeMcpToken {
+                    AgentEffect::SignalProcessEvicted,
+                    AgentEffect::RevokeSessionAuth {
                         live_process_id: live_process_id.clone(),
                     },
-                    AcpMachineEffect::CancelPendingPermissions {
-                        acp_session_id: acp_session_id.clone(),
+                    AgentEffect::CancelPendingPermissions {
+                        session_id: session_id.clone(),
                     },
-                    AcpMachineEffect::FinalizeActiveTurn {
+                    AgentEffect::FinalizeActiveTurn {
                         msg_id: active_msg_id,
-                        acp_session_id: acp_session_id.clone(),
+                        session_id: session_id.clone(),
                         msg_status: ChatMessageStatus::Failed,
                         session_state: AcpSessionState::Failed,
                         error: Some(reason.clone()),
                         unexpected_exit: true,
                         preserve_merge_batch_running: false,
                     },
-                    AcpMachineEffect::NotifyCancelSettled,
+                    AgentEffect::NotifyCancelSettled,
                 ];
                 (
                     Self::Dead {
                         live_process_id,
-                        acp_session_id,
-                        exit_kind: AcpExitKind::UnexpectedExit { reason },
+                        session_id,
+                        exit_kind: AgentExitKind::UnexpectedExit { reason },
                     },
                     effects,
                 )
             }
 
-            AcpMachineEvent::CancelSettleTimeout => match state {
+            AgentEvent::CancelSettleTimeout => match state {
                 Self::CancellingPrompt {
                     live_process_id,
-                    acp_session_id,
+                    session_id,
                     ..
                 } => {
                     let reason = "ACP turn aborted after cancel settle timeout".to_owned();
                     let effects = vec![
-                        AcpMachineEffect::SignalProcessEvicted,
-                        AcpMachineEffect::RevokeMcpToken {
+                        AgentEffect::SignalProcessEvicted,
+                        AgentEffect::RevokeSessionAuth {
                             live_process_id: live_process_id.clone(),
                         },
-                        AcpMachineEffect::CancelPendingPermissions {
-                            acp_session_id: acp_session_id.clone(),
+                        AgentEffect::CancelPendingPermissions {
+                            session_id: session_id.clone(),
                         },
-                        AcpMachineEffect::NotifyCancelSettled,
+                        AgentEffect::NotifyCancelSettled,
                     ];
                     (
                         Self::Dead {
                             live_process_id,
-                            acp_session_id,
-                            exit_kind: AcpExitKind::UnexpectedExit { reason },
+                            session_id,
+                            exit_kind: AgentExitKind::UnexpectedExit { reason },
                         },
                         effects,
                     )
@@ -875,94 +876,94 @@ impl AcpSessionPhase {
                 other => (other, Vec::new()),
             },
 
-            AcpMachineEvent::StreamClosed { reason } => match state {
+            AgentEvent::StreamClosed { reason } => match state {
                 Self::Connecting {
                     live_process_id,
-                    acp_session_id,
+                    session_id,
                     active_msg_id,
                     ..
                 }
                 | Self::PreparingTurn {
                     live_process_id,
-                    acp_session_id,
+                    session_id,
                     active_msg_id,
                     ..
                 }
                 | Self::RunningPrompt {
                     live_process_id,
-                    acp_session_id,
+                    session_id,
                     active_msg_id,
                     ..
                 }
                 | Self::SteeringNative {
                     live_process_id,
-                    acp_session_id,
+                    session_id,
                     active_msg_id,
                     ..
                 }
                 | Self::CancellingPrompt {
                     live_process_id,
-                    acp_session_id,
+                    session_id,
                     active_msg_id,
                     ..
                 } => {
                     let effects = vec![
-                        AcpMachineEffect::SignalProcessEvicted,
-                        AcpMachineEffect::RevokeMcpToken {
+                        AgentEffect::SignalProcessEvicted,
+                        AgentEffect::RevokeSessionAuth {
                             live_process_id: live_process_id.clone(),
                         },
-                        AcpMachineEffect::CancelPendingPermissions {
-                            acp_session_id: acp_session_id.clone(),
+                        AgentEffect::CancelPendingPermissions {
+                            session_id: session_id.clone(),
                         },
-                        AcpMachineEffect::FinalizeActiveTurn {
+                        AgentEffect::FinalizeActiveTurn {
                             msg_id: active_msg_id,
-                            acp_session_id: acp_session_id.clone(),
+                            session_id: session_id.clone(),
                             msg_status: ChatMessageStatus::Failed,
                             session_state: AcpSessionState::Failed,
                             error: Some(reason.clone()),
                             unexpected_exit: true,
                             preserve_merge_batch_running: false,
                         },
-                        AcpMachineEffect::NotifyCancelSettled,
+                        AgentEffect::NotifyCancelSettled,
                     ];
                     (
                         Self::Dead {
                             live_process_id,
-                            acp_session_id,
-                            exit_kind: AcpExitKind::UnexpectedExit { reason },
+                            session_id,
+                            exit_kind: AgentExitKind::UnexpectedExit { reason },
                         },
                         effects,
                     )
                 }
                 Self::Idle {
                     live_process_id,
-                    acp_session_id,
+                    session_id,
                     async_msg_id,
                     ..
                 } => {
                     let mut effects = vec![
-                        AcpMachineEffect::SignalProcessEvicted,
-                        AcpMachineEffect::RevokeMcpToken {
+                        AgentEffect::SignalProcessEvicted,
+                        AgentEffect::RevokeSessionAuth {
                             live_process_id: live_process_id.clone(),
                         },
-                        AcpMachineEffect::CancelPendingPermissions {
-                            acp_session_id: acp_session_id.clone(),
+                        AgentEffect::CancelPendingPermissions {
+                            session_id: session_id.clone(),
                         },
                     ];
                     if let Some(mid) = async_msg_id {
                         // Unexpected exit while streaming an async wakeup message MUST mark
                         // the message `Failed` (NEVER `Completed`) and the session `Failed`
                         // with `last_error` preserved.
-                        effects.push(AcpMachineEffect::FinalizeAsyncMessage {
+                        effects.push(AgentEffect::FinalizeAsyncMessage {
                             msg_id: mid,
-                            acp_session_id: acp_session_id.clone(),
+                            session_id: session_id.clone(),
                             msg_status: ChatMessageStatus::Failed,
                             session_state: Some(AcpSessionState::Failed),
                             error: Some(reason.clone()),
                         });
                     } else {
-                        effects.push(AcpMachineEffect::UpdateSessionState {
-                            acp_session_id: acp_session_id.clone(),
+                        effects.push(AgentEffect::UpdateSessionState {
+                            session_id: session_id.clone(),
                             state: AcpSessionState::Failed,
                             error: Some(reason.clone()),
                             clear_provider_session_id: false,
@@ -971,8 +972,8 @@ impl AcpSessionPhase {
                     (
                         Self::Dead {
                             live_process_id,
-                            acp_session_id,
-                            exit_kind: AcpExitKind::UnexpectedExit { reason },
+                            session_id,
+                            exit_kind: AgentExitKind::UnexpectedExit { reason },
                         },
                         effects,
                     )
@@ -980,16 +981,16 @@ impl AcpSessionPhase {
                 Self::Dead { .. } => unreachable!(),
             },
 
-            AcpMachineEvent::AsyncMessageOpened { msg_id } => match state {
+            AgentEvent::AsyncMessageOpened { msg_id } => match state {
                 Self::Idle {
                     live_process_id,
-                    acp_session_id,
+                    session_id,
                     invalidated,
                     ..
                 } => (
                     Self::Idle {
                         live_process_id,
-                        acp_session_id,
+                        session_id,
                         async_msg_id: Some(msg_id),
                         invalidated,
                     },
@@ -998,16 +999,16 @@ impl AcpSessionPhase {
                 other => (other, Vec::new()),
             },
 
-            AcpMachineEvent::AsyncMessageSettled => match state {
+            AgentEvent::AsyncMessageSettled => match state {
                 Self::Idle {
                     live_process_id,
-                    acp_session_id,
+                    session_id,
                     invalidated,
                     ..
                 } => (
                     Self::Idle {
                         live_process_id,
-                        acp_session_id,
+                        session_id,
                         async_msg_id: None,
                         invalidated,
                     },
@@ -1016,16 +1017,16 @@ impl AcpSessionPhase {
                 other => (other, Vec::new()),
             },
 
-            AcpMachineEvent::Invalidate => match state {
+            AgentEvent::Invalidate => match state {
                 Self::Connecting {
                     live_process_id,
-                    acp_session_id,
+                    session_id,
                     active_msg_id,
                     ..
                 } => (
                     Self::Connecting {
                         live_process_id,
-                        acp_session_id,
+                        session_id,
                         active_msg_id,
                         invalidated: true,
                     },
@@ -1033,13 +1034,13 @@ impl AcpSessionPhase {
                 ),
                 Self::PreparingTurn {
                     live_process_id,
-                    acp_session_id,
+                    session_id,
                     active_msg_id,
                     ..
                 } => (
                     Self::PreparingTurn {
                         live_process_id,
-                        acp_session_id,
+                        session_id,
                         active_msg_id,
                         invalidated: true,
                     },
@@ -1047,14 +1048,14 @@ impl AcpSessionPhase {
                 ),
                 Self::RunningPrompt {
                     live_process_id,
-                    acp_session_id,
+                    session_id,
                     active_msg_id,
                     supports_native_steer,
                     ..
                 } => (
                     Self::RunningPrompt {
                         live_process_id,
-                        acp_session_id,
+                        session_id,
                         active_msg_id,
                         supports_native_steer,
                         invalidated: true,
@@ -1063,13 +1064,13 @@ impl AcpSessionPhase {
                 ),
                 Self::SteeringNative {
                     live_process_id,
-                    acp_session_id,
+                    session_id,
                     active_msg_id,
                     ..
                 } => (
                     Self::SteeringNative {
                         live_process_id,
-                        acp_session_id,
+                        session_id,
                         active_msg_id,
                         invalidated: true,
                     },
@@ -1077,7 +1078,7 @@ impl AcpSessionPhase {
                 ),
                 Self::CancellingPrompt {
                     live_process_id,
-                    acp_session_id,
+                    session_id,
                     active_msg_id,
                     prompt_in_flight,
                     steer_pending,
@@ -1085,7 +1086,7 @@ impl AcpSessionPhase {
                 } => (
                     Self::CancellingPrompt {
                         live_process_id,
-                        acp_session_id,
+                        session_id,
                         active_msg_id,
                         prompt_in_flight,
                         steer_pending,
@@ -1095,13 +1096,13 @@ impl AcpSessionPhase {
                 ),
                 Self::Idle {
                     live_process_id,
-                    acp_session_id,
+                    session_id,
                     async_msg_id,
                     ..
                 } => (
                     Self::Idle {
                         live_process_id,
-                        acp_session_id,
+                        session_id,
                         async_msg_id,
                         invalidated: true,
                     },
@@ -1110,67 +1111,67 @@ impl AcpSessionPhase {
                 Self::Dead { .. } => unreachable!(),
             },
 
-            AcpMachineEvent::EvictNormal {
+            AgentEvent::EvictNormal {
                 mark_session_closed,
             } => {
                 let live_process_id = state.live_process_id().to_owned();
-                let acp_session_id = state.acp_session_id().to_owned();
+                let session_id = state.session_id().to_owned();
                 let async_msg_id = state.async_msg_id().map(str::to_owned);
                 let mut effects = vec![
-                    AcpMachineEffect::SignalProcessEvicted,
-                    AcpMachineEffect::RevokeMcpToken {
+                    AgentEffect::SignalProcessEvicted,
+                    AgentEffect::RevokeSessionAuth {
                         live_process_id: live_process_id.clone(),
                     },
-                    AcpMachineEffect::CancelPendingPermissions {
-                        acp_session_id: acp_session_id.clone(),
+                    AgentEffect::CancelPendingPermissions {
+                        session_id: session_id.clone(),
                     },
                 ];
                 let target_state = mark_session_closed.then_some(AcpSessionState::Closed);
                 if let Some(mid) = async_msg_id {
-                    effects.push(AcpMachineEffect::FinalizeAsyncMessage {
+                    effects.push(AgentEffect::FinalizeAsyncMessage {
                         msg_id: mid,
-                        acp_session_id: acp_session_id.clone(),
+                        session_id: session_id.clone(),
                         msg_status: ChatMessageStatus::Completed,
                         session_state: target_state,
                         error: None,
                     });
                 } else if let Some(st) = target_state {
-                    effects.push(AcpMachineEffect::UpdateSessionState {
-                        acp_session_id: acp_session_id.clone(),
+                    effects.push(AgentEffect::UpdateSessionState {
+                        session_id: session_id.clone(),
                         state: st,
                         error: None,
                         clear_provider_session_id: false,
                     });
                 }
-                effects.push(AcpMachineEffect::NotifyCancelSettled);
+                effects.push(AgentEffect::NotifyCancelSettled);
                 (
                     Self::Dead {
                         live_process_id,
-                        acp_session_id,
-                        exit_kind: AcpExitKind::NormalClose,
+                        session_id,
+                        exit_kind: AgentExitKind::NormalClose,
                     },
                     effects,
                 )
             }
 
-            AcpMachineEvent::ServerStop => {
+            AgentEvent::ServerStop => {
                 let live_process_id = state.live_process_id().to_owned();
-                let acp_session_id = state.acp_session_id().to_owned();
+                let session_id = state.session_id().to_owned();
                 let active_msg_id = state.active_msg_id().map(str::to_owned);
                 let async_msg_id = state.async_msg_id().map(str::to_owned);
                 let mut effects = vec![
-                    AcpMachineEffect::SignalProcessEvicted,
-                    AcpMachineEffect::RevokeMcpToken {
+                    AgentEffect::SignalProcessEvicted,
+                    AgentEffect::RevokeSessionAuth {
                         live_process_id: live_process_id.clone(),
                     },
-                    AcpMachineEffect::CancelPendingPermissions {
-                        acp_session_id: acp_session_id.clone(),
+                    AgentEffect::CancelPendingPermissions {
+                        session_id: session_id.clone(),
                     },
                 ];
                 if let Some(mid) = active_msg_id {
-                    effects.push(AcpMachineEffect::FinalizeActiveTurn {
+                    effects.push(AgentEffect::FinalizeActiveTurn {
                         msg_id: mid,
-                        acp_session_id: acp_session_id.clone(),
+                        session_id: session_id.clone(),
                         msg_status: ChatMessageStatus::Interrupted,
                         session_state: AcpSessionState::Interrupted,
                         error: Some("ACP turn interrupted by server shutdown".to_owned()),
@@ -1178,67 +1179,67 @@ impl AcpSessionPhase {
                         preserve_merge_batch_running: true,
                     });
                 } else if let Some(mid) = async_msg_id {
-                    effects.push(AcpMachineEffect::FinalizeAsyncMessage {
+                    effects.push(AgentEffect::FinalizeAsyncMessage {
                         msg_id: mid,
-                        acp_session_id: acp_session_id.clone(),
+                        session_id: session_id.clone(),
                         msg_status: ChatMessageStatus::Interrupted,
                         session_state: Some(AcpSessionState::Interrupted),
                         error: None,
                     });
                 } else {
-                    effects.push(AcpMachineEffect::UpdateSessionState {
-                        acp_session_id: acp_session_id.clone(),
+                    effects.push(AgentEffect::UpdateSessionState {
+                        session_id: session_id.clone(),
                         state: AcpSessionState::Interrupted,
                         error: None,
                         clear_provider_session_id: false,
                     });
                 }
-                effects.push(AcpMachineEffect::NotifyCancelSettled);
+                effects.push(AgentEffect::NotifyCancelSettled);
                 (
                     Self::Dead {
                         live_process_id,
-                        acp_session_id,
-                        exit_kind: AcpExitKind::ServerStop,
+                        session_id,
+                        exit_kind: AgentExitKind::ServerStop,
                     },
                     effects,
                 )
             }
 
-            AcpMachineEvent::TurnGuardDropped {
+            AgentEvent::TurnGuardDropped {
                 graceful_stop,
                 reason,
             } => {
                 let live_process_id = state.live_process_id().to_owned();
-                let acp_session_id = state.acp_session_id().to_owned();
+                let session_id = state.session_id().to_owned();
                 let active_msg_id = state.active_msg_id().map(str::to_owned);
                 let mut effects = vec![
-                    AcpMachineEffect::SignalProcessEvicted,
-                    AcpMachineEffect::RevokeMcpToken {
+                    AgentEffect::SignalProcessEvicted,
+                    AgentEffect::RevokeSessionAuth {
                         live_process_id: live_process_id.clone(),
                     },
-                    AcpMachineEffect::CancelPendingPermissions {
-                        acp_session_id: acp_session_id.clone(),
+                    AgentEffect::CancelPendingPermissions {
+                        session_id: session_id.clone(),
                     },
                 ];
                 let (msg_status, session_state, exit_kind) = if graceful_stop {
                     (
                         ChatMessageStatus::Interrupted,
                         AcpSessionState::Interrupted,
-                        AcpExitKind::ServerStop,
+                        AgentExitKind::ServerStop,
                     )
                 } else {
                     (
                         ChatMessageStatus::Failed,
                         AcpSessionState::Failed,
-                        AcpExitKind::UnexpectedExit {
+                        AgentExitKind::UnexpectedExit {
                             reason: reason.clone(),
                         },
                     )
                 };
                 if let Some(mid) = active_msg_id {
-                    effects.push(AcpMachineEffect::FinalizeActiveTurn {
+                    effects.push(AgentEffect::FinalizeActiveTurn {
                         msg_id: mid,
-                        acp_session_id: acp_session_id.clone(),
+                        session_id: session_id.clone(),
                         msg_status,
                         session_state,
                         error: Some(reason),
@@ -1246,11 +1247,11 @@ impl AcpSessionPhase {
                         preserve_merge_batch_running: graceful_stop,
                     });
                 }
-                effects.push(AcpMachineEffect::NotifyCancelSettled);
+                effects.push(AgentEffect::NotifyCancelSettled);
                 (
                     Self::Dead {
                         live_process_id,
-                        acp_session_id,
+                        session_id,
                         exit_kind,
                     },
                     effects,

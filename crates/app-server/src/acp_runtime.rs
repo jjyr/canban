@@ -6,7 +6,7 @@
 //! gating, cancellation, and startup crash reconciliation logic.
 
 use super::*;
-use crate::acp_state_machine::{AcpMachineEffect, AcpMachineEvent, AcpSessionPhase};
+use crate::agent_state_machine::{AgentEffect, AgentEvent, AgentSessionPhase};
 use canban_acp::{
     AcpAgentCapabilities, AcpBackendKind, AcpContentBlock, AcpEvent, AcpExecutionMode,
     AcpInitializeParams, AcpLaunchConfig, AcpModeOption, AcpPermissionOption, AcpPermissionRequest,
@@ -386,7 +386,7 @@ struct LiveAcpSession {
     active_orchestrator: Option<canban_bots::OrchestratorConfig>,
     session: Arc<dyn StructuredSession>,
     /// Single-source-of-truth abstract lifecycle phase for this live session.
-    phase: AcpSessionPhase,
+    phase: AgentSessionPhase,
     /// Deterministic timestamp (`self.now_ms()`) of the last meaningful idle async activity.
     last_async_activity_ms: u64,
     /// Control channel to the single persistent per-session event pump task.
@@ -604,12 +604,12 @@ impl Drop for ActiveTurnGuard {
                 } else {
                     "ACP turn terminated unexpectedly".to_owned()
                 };
-                let effects = old.phase.transition(AcpMachineEvent::TurnGuardDropped {
+                let effects = old.phase.transition(AgentEvent::TurnGuardDropped {
                     graceful_stop,
                     reason,
                 });
                 if can_lock_store {
-                    self.server.execute_acp_machine_effects(
+                    self.server.execute_agent_effects(
                         &self.thread_id,
                         old.backend_kind,
                         Some(&mut old),
@@ -1170,7 +1170,7 @@ impl AcpRuntime {
     }
 
     /// Read-only inspection of a thread's current live session phase (for DST/oracle assertions).
-    pub fn live_session_phase(&self, thread_id: &str) -> Option<AcpSessionPhase> {
+    pub fn live_session_phase(&self, thread_id: &str) -> Option<AgentSessionPhase> {
         let canonical = bots::canonical_thread_id(thread_id);
         self.live_sessions
             .lock()
@@ -1181,7 +1181,7 @@ impl AcpRuntime {
 
     /// Read-only snapshot of all live sessions' `(thread_id, live_process_id, acp_session_id, phase)`
     /// for DST oracle live-DB parity checks.
-    pub fn live_session_snapshots(&self) -> Vec<(String, String, String, AcpSessionPhase)> {
+    pub fn live_session_snapshots(&self) -> Vec<(String, String, String, AgentSessionPhase)> {
         self.live_sessions
             .lock()
             .unwrap()
@@ -2757,7 +2757,7 @@ impl AppServer {
             for (tid, sess) in live.iter_mut() {
                 if sess.bot_id.as_deref() == Some(canonical) || tid.as_str() == primary_thread {
                     if sess.phase.has_active_turn() {
-                        let _ = sess.phase.transition(AcpMachineEvent::Invalidate);
+                        let _ = sess.phase.transition(AgentEvent::Invalidate);
                     } else {
                         invalidated_threads.insert(tid.clone());
                         keys_to_remove.push(tid.clone());
@@ -3645,7 +3645,7 @@ impl AppServer {
                 {
                     let bk = live.backend_kind;
                     let ptx = live.pump_cmd_tx.clone();
-                    let effs = live.phase.transition(AcpMachineEvent::PrepareCancelled);
+                    let effs = live.phase.transition(AgentEvent::PrepareCancelled);
                     let settle_tx = live.cancelling.take();
                     if live.phase.is_dead() {
                         let old = live_map.remove(&thread.id);
@@ -3659,10 +3659,10 @@ impl AppServer {
             };
             let resume_idle = effects
                 .iter()
-                .any(|e| matches!(e, AcpMachineEffect::ResumePumpIdle));
+                .any(|e| matches!(e, AgentEffect::ResumeIdleOutput));
             let keep_parked = effects
                 .iter()
-                .any(|e| matches!(e, AcpMachineEffect::KeepPumpParkedForSteer));
+                .any(|e| matches!(e, AgentEffect::PauseIdleOutputForSteer));
             if dead_session.is_none() {
                 if resume_idle {
                     if let Some(tx) = live_pump_tx.as_ref().or(pump_attached_to_this_turn) {
@@ -3675,14 +3675,9 @@ impl AppServer {
                 }
             }
             if let Some(mut old) = dead_session {
-                self.execute_acp_machine_effects(
-                    &thread.id,
-                    old.backend_kind,
-                    Some(&mut old),
-                    effects,
-                );
+                self.execute_agent_effects(&thread.id, old.backend_kind, Some(&mut old), effects);
             } else if let Some(bk) = maybe_backend {
-                self.execute_acp_machine_effects(&thread.id, bk, None, effects);
+                self.execute_agent_effects(&thread.id, bk, None, effects);
             } else if let Some(proc_id) = local_uninserted_proc_id {
                 self.mcp_registry.revoke_session(proc_id);
             }
@@ -3795,8 +3790,8 @@ impl AppServer {
                         }
                     };
                     if let Some(mut old) = evicted {
-                        let effects = old.phase.transition(AcpMachineEvent::CancelSettleTimeout);
-                        self.execute_acp_machine_effects(
+                        let effects = old.phase.transition(AgentEvent::CancelSettleTimeout);
+                        self.execute_agent_effects(
                             &thread.id,
                             old.backend_kind,
                             Some(&mut old),
@@ -3824,12 +3819,10 @@ impl AppServer {
             if can_reuse {
                 let existing = live.get_mut(&thread.id).unwrap();
                 let prev_async_msg = existing.phase.async_msg_id().map(str::to_owned);
-                let _ = existing
-                    .phase
-                    .transition(AcpMachineEvent::BeginPrepareTurn {
-                        acp_session_id: acp_session_id.clone(),
-                        active_msg_id: assistant_msg_id.clone(),
-                    });
+                let _ = existing.phase.transition(AgentEvent::BeginPrepareTurn {
+                    session_id: acp_session_id.clone(),
+                    active_msg_id: assistant_msg_id.clone(),
+                });
                 existing.acp_session_id = acp_session_id.clone();
                 existing.cancelling = None;
                 existing.aborted.store(false, Ordering::SeqCst);
@@ -4473,9 +4466,9 @@ impl AppServer {
                         active_reasoning_effort: resolved_effort,
                         active_orchestrator: effective_orchestrator,
                         session: Arc::clone(&sess),
-                        phase: AcpSessionPhase::Connecting {
+                        phase: AgentSessionPhase::Connecting {
                             live_process_id,
-                            acp_session_id: acp_session_id.clone(),
+                            session_id: acp_session_id.clone(),
                             active_msg_id: assistant_msg_id.clone(),
                             invalidated: false,
                         },
@@ -4567,10 +4560,8 @@ impl AppServer {
                     }
                 };
                 if let Some(mut old) = removed {
-                    let effects = old
-                        .phase
-                        .transition(AcpMachineEvent::PromptFailed { reason });
-                    self.execute_acp_machine_effects(
+                    let effects = old.phase.transition(AgentEvent::PromptFailed { reason });
+                    self.execute_agent_effects(
                         &thread.id,
                         old.backend_kind,
                         Some(&mut old),
@@ -4633,8 +4624,8 @@ impl AppServer {
                 if let Some(mut old) = removed {
                     let effects = old
                         .phase
-                        .transition(AcpMachineEvent::StreamClosed { reason: err_msg });
-                    self.execute_acp_machine_effects(
+                        .transition(AgentEvent::StreamClosed { reason: err_msg });
+                    self.execute_agent_effects(
                         &thread.id,
                         old.backend_kind,
                         Some(&mut old),
@@ -4659,10 +4650,10 @@ impl AppServer {
                     }
                 };
                 if let Some(mut old) = removed {
-                    let effects = old.phase.transition(AcpMachineEvent::StreamClosed {
+                    let effects = old.phase.transition(AgentEvent::StreamClosed {
                         reason: "ACP session closed before session/prompt".to_owned(),
                     });
-                    self.execute_acp_machine_effects(
+                    self.execute_agent_effects(
                         &thread.id,
                         old.backend_kind,
                         Some(&mut old),
@@ -4685,7 +4676,7 @@ impl AppServer {
             if let Some(live) = live_map.get_mut(&thread.id)
                 && live.phase.active_msg_id() == Some(assistant_msg_id.as_str())
             {
-                let _ = live.phase.transition(AcpMachineEvent::PromptStarted {
+                let _ = live.phase.transition(AgentEvent::PromptStarted {
                     supports_native_steer: session.supports_native_steer(),
                 });
             }
@@ -4790,7 +4781,7 @@ impl AppServer {
                     && live.phase.active_msg_id() == Some(assistant_msg_id.as_str())
                 {
                     let close_reason = live.closed_reason.clone();
-                    let effs = live.phase.transition(AcpMachineEvent::PromptSettled {
+                    let effs = live.phase.transition(AgentEvent::PromptSettled {
                         cancelled: was_cancelled,
                         pump_alive,
                         close_reason,
@@ -4808,20 +4799,15 @@ impl AppServer {
 
             let keep_parked = effects
                 .iter()
-                .any(|e| matches!(e, AcpMachineEffect::KeepPumpParkedForSteer));
+                .any(|e| matches!(e, AgentEffect::PauseIdleOutputForSteer));
             let has_finalize_effect = effects
                 .iter()
-                .any(|e| matches!(e, AcpMachineEffect::FinalizeActiveTurn { .. }));
+                .any(|e| matches!(e, AgentEffect::FinalizeActiveTurn { .. }));
 
             if let Some(mut old) = dead_session {
-                self.execute_acp_machine_effects(
-                    &thread.id,
-                    old.backend_kind,
-                    Some(&mut old),
-                    effects,
-                );
+                self.execute_agent_effects(&thread.id, old.backend_kind, Some(&mut old), effects);
             } else {
-                self.execute_acp_machine_effects(&thread.id, backend_kind, None, effects);
+                self.execute_agent_effects(&thread.id, backend_kind, None, effects);
             }
 
             if !has_finalize_effect {
@@ -4921,15 +4907,8 @@ impl AppServer {
             };
             if let Some(mut old) = removed {
                 let reason = err.to_string();
-                let effects = old
-                    .phase
-                    .transition(AcpMachineEvent::PromptFailed { reason });
-                self.execute_acp_machine_effects(
-                    &thread.id,
-                    old.backend_kind,
-                    Some(&mut old),
-                    effects,
-                );
+                let effects = old.phase.transition(AgentEvent::PromptFailed { reason });
+                self.execute_agent_effects(&thread.id, old.backend_kind, Some(&mut old), effects);
                 // If this was a cancelled turn whose transport died, we already finalized cleanly
                 // via the state machine (no double-call to `mark_acp_turn_failed`).
                 return Ok(());
@@ -5380,10 +5359,8 @@ impl AppServer {
                     // Route idle/parked unexpected EOF through the abstract state machine so
                     // any streaming `async_msg_id` is marked `Failed` (NEVER `Completed`) and
                     // `AcpSessionRecord` converges to `Failed` with `last_error`.
-                    let effects = old
-                        .phase
-                        .transition(AcpMachineEvent::StreamClosed { reason });
-                    self.execute_acp_machine_effects(
+                    let effects = old.phase.transition(AgentEvent::StreamClosed { reason });
+                    self.execute_agent_effects(
                         thread_id,
                         old.backend_kind,
                         Some(&mut old),
@@ -5407,8 +5384,8 @@ impl AppServer {
             }
         };
         if let Some(mut old) = removed {
-            let effects = old.phase.transition(AcpMachineEvent::ServerStop);
-            self.execute_acp_machine_effects(thread_id, old.backend_kind, Some(&mut old), effects);
+            let effects = old.phase.transition(AgentEvent::ServerStop);
+            self.execute_agent_effects(thread_id, old.backend_kind, Some(&mut old), effects);
         }
     }
 
@@ -5427,22 +5404,22 @@ impl AppServer {
         }
     }
 
-    /// Unified side-effect executor for [`AcpSessionPhase::transition`].
+    /// Unified side-effect executor for [`AgentSessionPhase::transition`].
     ///
     /// All lifecycle transitions (`drive_acp_turn`, `ActiveTurnGuard::drop`, `handle_pump_closed`,
     /// `handle_pump_server_stop`, `cleanup_evicted_live_session`, `cancel_acp_turn_inner_mode`)
     /// route through this single executor so process eviction, process-scoped MCP token
     /// revocation, permission cancellation, and DB/hook convergence never diverge.
-    fn execute_acp_machine_effects(
+    fn execute_agent_effects(
         &self,
         thread_id: &str,
         backend_kind: AcpBackendKind,
         mut live_opt: Option<&mut LiveAcpSession>,
-        effects: Vec<AcpMachineEffect>,
+        effects: Vec<AgentEffect>,
     ) {
         for effect in effects {
             match effect {
-                AcpMachineEffect::SendSessionCancel => {
+                AgentEffect::SendCancel => {
                     if let Some(live) = live_opt.as_deref() {
                         let drop_cancel_wire = self
                             .check_failpoint("acp.cancel.drop_wire_notification")
@@ -5471,20 +5448,20 @@ impl AppServer {
                         }
                     }
                 }
-                AcpMachineEffect::ArmCancelSettleSignal => {
+                AgentEffect::ArmCancelSettleSignal => {
                     if let Some(live) = live_opt.as_deref_mut() {
                         live.arm_cancel_settle_signal();
                     }
                 }
-                AcpMachineEffect::NotifyCancelSettled => {
+                AgentEffect::NotifyCancelSettled => {
                     if let Some(live) = live_opt.as_deref_mut() {
                         live.notify_cancel_settled();
                     }
                 }
-                AcpMachineEffect::KeepPumpParkedForSteer | AcpMachineEffect::ResumePumpIdle => {
+                AgentEffect::PauseIdleOutputForSteer | AgentEffect::ResumeIdleOutput => {
                     // Handled by `drive_acp_turn`'s `EndTurnAndPark` resume channel.
                 }
-                AcpMachineEffect::SignalProcessEvicted => {
+                AgentEffect::SignalProcessEvicted => {
                     if let Some(live) = live_opt.as_deref() {
                         live.signal_evicted();
                         if let Ok(mut folded) = self.acp_runtime.folded_swarm_tool_calls.lock() {
@@ -5492,10 +5469,12 @@ impl AppServer {
                         }
                     }
                 }
-                AcpMachineEffect::RevokeMcpToken { live_process_id } => {
+                AgentEffect::RevokeSessionAuth { live_process_id } => {
                     self.mcp_registry.revoke_session(&live_process_id);
                 }
-                AcpMachineEffect::CancelPendingPermissions { acp_session_id } => {
+                AgentEffect::CancelPendingPermissions {
+                    session_id: acp_session_id,
+                } => {
                     let cancelled_responders: Vec<Arc<PermissionResponder>> = {
                         let mut perms = self
                             .acp_runtime
@@ -5515,9 +5494,9 @@ impl AppServer {
                     };
                     self.cancel_permission_responders(cancelled_responders);
                 }
-                AcpMachineEffect::FinalizeActiveTurn {
+                AgentEffect::FinalizeActiveTurn {
                     msg_id,
-                    acp_session_id,
+                    session_id: acp_session_id,
                     msg_status,
                     session_state,
                     error,
@@ -5535,9 +5514,9 @@ impl AppServer {
                         preserve_merge_batch_running,
                     );
                 }
-                AcpMachineEffect::FinalizeAsyncMessage {
+                AgentEffect::FinalizeAsyncMessage {
                     msg_id,
-                    acp_session_id,
+                    session_id: acp_session_id,
                     msg_status,
                     session_state,
                     error,
@@ -5552,8 +5531,8 @@ impl AppServer {
                         error,
                     );
                 }
-                AcpMachineEffect::UpdateSessionState {
-                    acp_session_id,
+                AgentEffect::UpdateSessionState {
+                    session_id: acp_session_id,
                     state,
                     error,
                     clear_provider_session_id,
@@ -5603,10 +5582,10 @@ impl AppServer {
     fn cleanup_evicted_live_session(&self, mut old: LiveAcpSession, mark_session_closed: bool) {
         let thread_id = old.thread_id.clone();
         let backend_kind = old.backend_kind;
-        let effects = old.phase.transition(AcpMachineEvent::EvictNormal {
+        let effects = old.phase.transition(AgentEvent::EvictNormal {
             mark_session_closed,
         });
-        self.execute_acp_machine_effects(&thread_id, backend_kind, Some(&mut old), effects);
+        self.execute_agent_effects(&thread_id, backend_kind, Some(&mut old), effects);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5670,7 +5649,7 @@ impl AppServer {
                         && live.acp_session_id == acp_session_id
                         && live.phase.async_msg_id() == Some(existing_mid.as_str())
                     {
-                        let _ = live.phase.transition(AcpMachineEvent::AsyncMessageSettled);
+                        let _ = live.phase.transition(AgentEvent::AsyncMessageSettled);
                     }
                 }
             }
@@ -5924,7 +5903,7 @@ impl AppServer {
                         && live.acp_session_id == acp_session_id
                         && (allow_when_active_turn || !live.phase.has_active_turn())
                     {
-                        let _ = live.phase.transition(AcpMachineEvent::AsyncMessageOpened {
+                        let _ = live.phase.transition(AgentEvent::AsyncMessageOpened {
                             msg_id: msg.id.clone(),
                         });
                         live.last_async_activity_ms = now_ms;
@@ -6045,7 +6024,7 @@ impl AppServer {
                 && live.acp_session_id == acp_session_id
                 && (allow_when_active_turn || !live.phase.has_active_turn())
             {
-                let _ = live.phase.transition(AcpMachineEvent::AsyncMessageOpened {
+                let _ = live.phase.transition(AgentEvent::AsyncMessageOpened {
                     msg_id: inserted.id.clone(),
                 });
                 live.last_async_activity_ms = now_ms;
@@ -6384,7 +6363,7 @@ impl AppServer {
                         && live.acp_session_id == acp_session_id
                         && live.phase.async_msg_id() == Some(async_msg_id.as_str())
                     {
-                        let _ = live.phase.transition(AcpMachineEvent::AsyncMessageSettled);
+                        let _ = live.phase.transition(AgentEvent::AsyncMessageSettled);
                     }
                     continue;
                 }
@@ -6404,7 +6383,7 @@ impl AppServer {
                     && live.phase.async_msg_id() == Some(async_msg_id.as_str())
                     && now_ms.saturating_sub(live.last_async_activity_ms) >= required_settle_ms
                 {
-                    let _ = live.phase.transition(AcpMachineEvent::AsyncMessageSettled);
+                    let _ = live.phase.transition(AgentEvent::AsyncMessageSettled);
                     true
                 } else {
                     false
@@ -6825,7 +6804,7 @@ impl AppServer {
     pub fn live_acp_session_phase(
         &self,
         thread_id: &str,
-    ) -> Option<crate::acp_state_machine::AcpSessionPhase> {
+    ) -> Option<crate::agent_state_machine::AgentSessionPhase> {
         self.acp_runtime.live_session_phase(thread_id)
     }
 
@@ -6836,7 +6815,7 @@ impl AppServer {
         String,
         String,
         String,
-        crate::acp_state_machine::AcpSessionPhase,
+        crate::agent_state_machine::AgentSessionPhase,
     )> {
         self.acp_runtime.live_session_snapshots()
     }
@@ -6916,7 +6895,7 @@ impl AppServer {
             return None;
         }
         let active_msg_id = entry.phase.active_msg_id()?.to_owned();
-        let _ = entry.phase.transition(AcpMachineEvent::RequestNativeSteer);
+        let _ = entry.phase.transition(AgentEvent::RequestNativeSteer);
         Some((
             Arc::clone(&entry.session),
             entry.provider_session_id.clone(),
@@ -6930,7 +6909,7 @@ impl AppServer {
         let thread_id = bots::canonical_thread_id(thread_id);
         let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
         if let Some(entry) = live_map.get_mut(thread_id) {
-            let _ = entry.phase.transition(AcpMachineEvent::NativeSteerFailed);
+            let _ = entry.phase.transition(AgentEvent::NativeSteerFailed);
         }
     }
 
@@ -6953,7 +6932,7 @@ impl AppServer {
                 Ok(_) => {
                     let mut live_map = server.acp_runtime.live_sessions.lock().unwrap();
                     if let Some(live) = live_map.get_mut(&thread_id) {
-                        let _ = live.phase.transition(AcpMachineEvent::NativeSteerSucceeded);
+                        let _ = live.phase.transition(AgentEvent::NativeSteerSucceeded);
                     }
                 }
                 Err(_) => {
@@ -6962,7 +6941,7 @@ impl AppServer {
                         if let Some(live) = live_map.get_mut(&thread_id)
                             && live.phase.active_msg_id() == Some(claimed_msg_id.as_str())
                         {
-                            let _ = live.phase.transition(AcpMachineEvent::NativeSteerFailed);
+                            let _ = live.phase.transition(AgentEvent::NativeSteerFailed);
                         }
                     }
                     // Fallback to cancel-then-prompt (or immediate warm prompt if turn just ended),
@@ -7115,9 +7094,9 @@ impl AppServer {
                 }
                 let effs = entry
                     .phase
-                    .transition(AcpMachineEvent::RequestCancel { for_steer });
+                    .transition(AgentEvent::RequestCancel { for_steer });
                 for eff in &effs {
-                    if matches!(eff, AcpMachineEffect::ArmCancelSettleSignal) {
+                    if matches!(eff, AgentEffect::ArmCancelSettleSignal) {
                         entry.arm_cancel_settle_signal();
                     }
                 }
@@ -7131,11 +7110,11 @@ impl AppServer {
             }
         };
 
-        // Execute non-mutating effects (`SendSessionCancel`, `CancelPendingPermissions`,
+        // Execute non-mutating effects (`SendCancel`, `CancelPendingPermissions`,
         // `FinalizeAsyncMessage`) outside the `live_sessions` lock.
         if let Some((session, provider_id)) = cancel_session_info {
             for eff in &cancel_effects {
-                if matches!(eff, AcpMachineEffect::SendSessionCancel) {
+                if matches!(eff, AgentEffect::SendCancel) {
                     // Injectable DST fault seam: simulate an unresponsive ACP child that ignores
                     // `session/cancel`, exercising the bounded settle timeout + cold respawn fallback.
                     let drop_cancel_wire = self
@@ -7167,17 +7146,16 @@ impl AppServer {
             }
         }
         if let Some(bk) = cancel_backend {
-            let remaining: Vec<AcpMachineEffect> = cancel_effects
+            let remaining: Vec<AgentEffect> = cancel_effects
                 .into_iter()
                 .filter(|e| {
                     !matches!(
                         e,
-                        AcpMachineEffect::SendSessionCancel
-                            | AcpMachineEffect::ArmCancelSettleSignal
+                        AgentEffect::SendCancel | AgentEffect::ArmCancelSettleSignal
                     )
                 })
                 .collect();
-            self.execute_acp_machine_effects(thread_id, bk, None, remaining);
+            self.execute_agent_effects(thread_id, bk, None, remaining);
         }
 
         // Remove any in-memory permission responders bound to this thread and respond cancelled
