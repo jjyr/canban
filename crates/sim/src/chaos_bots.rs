@@ -23,8 +23,10 @@ use serde_json::{Value, json};
 
 use crate::{
     acp_fake::{
-        SimAcpPermissionSpec, SimAcpScriptedTurn, claude_nested_subagent_turn, claude_teams_turn,
-        gemini_coarse_subagent_turn, opencode_task_turn, pi_normal_task_tool_turn,
+        FP_ACP_CANCEL_RETURNS_JSONRPC_ERROR, FP_ACP_EOF_ON_CONNECT, FP_ACP_EOF_ON_INITIALIZE,
+        FP_ACP_EOF_WAITING_PERMISSION, SimAcpPermissionSpec, SimAcpScriptedTurn,
+        claude_nested_subagent_turn, claude_teams_turn, gemini_coarse_subagent_turn,
+        opencode_task_turn, pi_normal_task_tool_turn,
     },
     exec::SimGitRepo,
     oracle_bots,
@@ -118,6 +120,11 @@ pub enum BotChaosOp {
         fault_pick: u8,
         tag: u32,
     },
+    AcpFaultChaos {
+        thread_pick: usize,
+        fault_pick: u8,
+        tag: u32,
+    },
 }
 
 /// Samples a deterministic [`BotChaosOp`] from `rng`.
@@ -199,6 +206,11 @@ pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
         },
         4 | 7 | 19 | 20 => BotChaosOp::ChannelChaosOp {
             op_pick: rng.random_range(0..2),
+            tag,
+        },
+        18 => BotChaosOp::AcpFaultChaos {
+            thread_pick: rng.random_range(0..16),
+            fault_pick: rng.random_range(0..6),
             tag,
         },
         _ => BotChaosOp::ProjectBotGitObserve {
@@ -948,7 +960,8 @@ pub fn execute_bot_chaos_op(
         | BotChaosOp::WebGatewayOp { tag, .. }
         | BotChaosOp::WebMobilePayloadProbe { tag, .. }
         | BotChaosOp::ChannelChaosOp { tag, .. }
-        | BotChaosOp::SubagentProtocolChaos { tag, .. } => *tag as usize,
+        | BotChaosOp::SubagentProtocolChaos { tag, .. }
+        | BotChaosOp::AcpFaultChaos { tag, .. } => *tag as usize,
         BotChaosOp::UpdateBotConfig { bot_pick, .. } | BotChaosOp::ListBotCommands { bot_pick } => {
             *bot_pick
         }
@@ -2890,6 +2903,294 @@ pub fn execute_bot_chaos_op(
                     world.hit("chaos.bots.subagent_pi_negative_gated");
                 }
                 world.hit("chaos.bots.subagent_protocols");
+            }
+        }
+        BotChaosOp::AcpFaultChaos {
+            thread_pick,
+            fault_pick,
+            tag,
+        } => {
+            let Some(host) =
+                pick_chat_chaos_target(world, (*tag as usize).wrapping_add(*thread_pick))
+            else {
+                return Ok(());
+            };
+            let is_remote = host != "local";
+            let Ok(snap) = world.client_merged_snapshot() else {
+                return Ok(());
+            };
+            let host_threads: Vec<_> = snap
+                .chat_threads
+                .iter()
+                .filter(|t| snap.host_of(&t.id) == host && !t.archived)
+                .collect();
+            let thread_id = if host_threads.is_empty() {
+                MAIN_THREAD_ID.to_owned()
+            } else {
+                host_threads[*thread_pick % host_threads.len()].id.clone()
+            };
+            let Some(acp) = world.acp(&host) else {
+                return Ok(());
+            };
+            // Only run when the target server instance is UP; keep running under active network
+            // latency/slow-stream chaos so ACP faults are genuinely exercised alongside WAN delay.
+            if world.server(&host).is_none() {
+                return Ok(());
+            }
+            let raw_tid = canban_types::unqualified_entity_id(&thread_id).to_owned();
+            let host_for_wait = host.clone();
+            let fp = world.failpoints(&host);
+            let mut executed = false;
+            match fault_pick % 6 {
+                0 => {
+                    // Cancel returns JSON-RPC -32800 error under active chaos network delay.
+                    acp.enqueue_turn(SimAcpScriptedTurn {
+                        updates: vec![
+                            json!({
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": format!("Chaos cancel-err pre {tag}") }
+                            }),
+                            json!({
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": " tail" }
+                            }),
+                        ],
+                        inter_chunk_delay_ms: 4_000,
+                        ..SimAcpScriptedTurn::default()
+                    });
+                    if let Ok(send_res) = world.client_call(
+                        "chat.send",
+                        json!({
+                            "host_id": host,
+                            "thread_id": thread_id,
+                            "client_request_key": format!("chaos-acpf-send-{host}-{tag}"),
+                            "text": format!("Chaos acp fault send {tag}"),
+                        }),
+                        None,
+                    ) && send_res["offline_queued"] != true
+                        && send_res["assistant_message_id"].is_string()
+                    {
+                        // Wait until the prompt is actually in-flight (`RunningPrompt`) so
+                        // `chat.steer` dispatches `session/cancel` on the wire and fires the fault.
+                        let in_prompt = world
+                            .wait_until(1_500, |w| {
+                                Ok(w.server(&host_for_wait)
+                                    .and_then(|s| s.live_acp_session_phase(&raw_tid))
+                                    .is_some_and(|p| {
+                                        matches!(
+                                            p,
+                                            canban_app_server::agent_state_machine::AgentSessionPhase::RunningPrompt { .. }
+                                        )
+                                    }))
+                            })
+                            .is_ok();
+                        if in_prompt {
+                            acp.enqueue_turn(SimAcpScriptedTurn {
+                                updates: vec![json!({
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": format!("Chaos cancel-err steered {tag}") }
+                                })],
+                                ..SimAcpScriptedTurn::default()
+                            });
+                            fp.arm(
+                                FP_ACP_CANCEL_RETURNS_JSONRPC_ERROR,
+                                canban_types::FailpointAction::FailOnce(
+                                    "chaos cancel jsonrpc err".into(),
+                                ),
+                            );
+                            let steer_ok = matches!(
+                                world.client_call(
+                                    "chat.steer",
+                                    json!({
+                                        "host_id": host,
+                                        "thread_id": thread_id,
+                                        "client_request_key": format!("chaos-acpf-steer-{host}-{tag}"),
+                                        "text": format!("Chaos acp fault steer {tag}"),
+                                    }),
+                                    None,
+                                ),
+                                Ok(ref r) if r["offline_queued"] != true && r["cancelled_previous"] == true
+                            );
+                            if steer_ok {
+                                executed = true;
+                            } else {
+                                fp.disarm(FP_ACP_CANCEL_RETURNS_JSONRPC_ERROR);
+                            }
+                        }
+                    }
+                }
+                1 => {
+                    // Slow upstream cancellation latency (8s < 30s settle budget) under chaos.
+                    acp.enqueue_turn(SimAcpScriptedTurn {
+                        updates: vec![
+                            json!({
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": format!("Chaos slow-cancel pre {tag}") }
+                            }),
+                            json!({
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": " tail" }
+                            }),
+                        ],
+                        inter_chunk_delay_ms: 4_000,
+                        cancel_settle_delay_ms: 8_000,
+                        ..SimAcpScriptedTurn::default()
+                    });
+                    if let Ok(send_res) = world.client_call(
+                        "chat.send",
+                        json!({
+                            "host_id": host,
+                            "thread_id": thread_id,
+                            "client_request_key": format!("chaos-acpf-slow-send-{host}-{tag}"),
+                            "text": format!("Chaos slow cancel send {tag}"),
+                        }),
+                        None,
+                    ) && send_res["offline_queued"] != true
+                        && send_res["assistant_message_id"].is_string()
+                    {
+                        let in_prompt = world
+                            .wait_until(1_500, |w| {
+                                Ok(w.server(&host_for_wait)
+                                    .and_then(|s| s.live_acp_session_phase(&raw_tid))
+                                    .is_some_and(|p| {
+                                        matches!(
+                                            p,
+                                            canban_app_server::agent_state_machine::AgentSessionPhase::RunningPrompt { .. }
+                                        )
+                                    }))
+                            })
+                            .is_ok();
+                        if in_prompt {
+                            acp.enqueue_turn(SimAcpScriptedTurn {
+                                updates: vec![json!({
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": format!("Chaos slow-cancel steered {tag}") }
+                                })],
+                                ..SimAcpScriptedTurn::default()
+                            });
+                            if let Ok(r) = world.client_call(
+                                "chat.steer",
+                                json!({
+                                    "host_id": host,
+                                    "thread_id": thread_id,
+                                    "client_request_key": format!("chaos-acpf-slow-steer-{host}-{tag}"),
+                                    "text": format!("Chaos slow cancel steer {tag}"),
+                                }),
+                                None,
+                            ) && r["offline_queued"] != true
+                                && r["steered"] == true
+                            {
+                                executed = true;
+                            }
+                        }
+                    }
+                }
+                2 => {
+                    // Mid-stream EOF crash under chaos.
+                    acp.enqueue_turn(SimAcpScriptedTurn {
+                        updates: vec![json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": format!("Chaos mid-eof {tag}") }
+                        })],
+                        inject_mid_stream_eof: true,
+                        ..SimAcpScriptedTurn::default()
+                    });
+                    if let Ok(r) = world.client_call(
+                        "chat.send",
+                        json!({
+                            "host_id": host,
+                            "thread_id": thread_id,
+                            "client_request_key": format!("chaos-acpf-eof-{host}-{tag}"),
+                            "text": format!("Chaos mid-stream eof {tag}"),
+                        }),
+                        None,
+                    ) && r["offline_queued"] != true
+                        && r["assistant_message_id"].is_string()
+                    {
+                        executed = true;
+                    }
+                }
+                3 | 4 => {
+                    // Handshake EOF (`connect` or `initialize`) after context reset.
+                    let fp_name = if fault_pick % 6 == 3 {
+                        FP_ACP_EOF_ON_CONNECT
+                    } else {
+                        FP_ACP_EOF_ON_INITIALIZE
+                    };
+                    if let Ok(reset_res) = world.client_call(
+                        "chat.new_context",
+                        json!({
+                            "host_id": host,
+                            "thread_id": thread_id,
+                        }),
+                        None,
+                    ) && reset_res["offline_queued"] != true
+                    {
+                        fp.arm(
+                            fp_name,
+                            canban_types::FailpointAction::FailOnce("chaos handshake eof".into()),
+                        );
+                        let send_ok = matches!(
+                            world.client_call(
+                                "chat.send",
+                                json!({
+                                    "host_id": host,
+                                    "thread_id": thread_id,
+                                    "client_request_key": format!("chaos-acpf-hs-eof-{host}-{tag}"),
+                                    "text": format!("Chaos handshake eof {tag}"),
+                                }),
+                                None,
+                            ),
+                            Ok(ref r) if r["offline_queued"] != true && r["assistant_message_id"].is_string()
+                        );
+                        if send_ok {
+                            executed = true;
+                        } else {
+                            fp.disarm(fp_name);
+                        }
+                    }
+                }
+                _ => {
+                    // EOF while waiting for permission approval under chaos.
+                    // Arm BEFORE `chat.send` so fast local/remote turns never race past the check;
+                    // disarm immediately if `chat.send` fails or queues offline.
+                    acp.enqueue_turn(SimAcpScriptedTurn {
+                        updates: vec![json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": format!("Chaos perm-eof {tag}") }
+                        })],
+                        permission_request: Some(SimAcpPermissionSpec::default()),
+                        ..SimAcpScriptedTurn::default()
+                    });
+                    fp.arm(
+                        FP_ACP_EOF_WAITING_PERMISSION,
+                        canban_types::FailpointAction::FailOnce("chaos perm eof".into()),
+                    );
+                    let send_ok = matches!(
+                        world.client_call(
+                            "chat.send",
+                            json!({
+                                "host_id": host,
+                                "thread_id": thread_id,
+                                "client_request_key": format!("chaos-acpf-perm-eof-{host}-{tag}"),
+                                "text": format!("Chaos perm eof {tag}"),
+                            }),
+                            None,
+                        ),
+                        Ok(ref r) if r["offline_queued"] != true && r["assistant_message_id"].is_string()
+                    );
+                    if send_ok {
+                        executed = true;
+                    } else {
+                        fp.disarm(FP_ACP_EOF_WAITING_PERMISSION);
+                    }
+                }
+            }
+            if executed {
+                world.hit("chaos.bots.acp_fault_chaos");
+                if is_remote {
+                    world.hit("chaos.bots.remote_client_chat_op");
+                }
             }
         }
     }

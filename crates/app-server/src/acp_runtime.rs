@@ -290,7 +290,7 @@ fn build_agy_orchestrator_extra_args(
     args
 }
 
-const WARM_CANCEL_SETTLE_TIMEOUT_MS: u64 = 5_000;
+const WARM_CANCEL_SETTLE_TIMEOUT_MS: u64 = 30_000;
 /// Deterministic quiet window after the last idle async ACP update before finalizing an open
 /// async wakeup `ChatMessage` (when no open permission or running tool call remains).
 const IDLE_ASYNC_MSG_SETTLE_MS: u64 = 2_000;

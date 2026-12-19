@@ -20,13 +20,13 @@ pub enum AgentExitKind {
     UnexpectedExit { reason: String },
 }
 
-/// Explicit lifecycle phase of a single live ACP child process (`live_process_id`).
-///
-/// `live_process_id` is minted uniquely per spawned process and NEVER reused across respawns,
-/// binding MCP token lifetime strictly to the owning process instance.
 /// Type alias emphasizing the backend-agnostic agent lifecycle state machine.
 pub type AgentStateMachine = AgentSessionPhase;
 
+/// Explicit lifecycle phase of a single live agent child process (`live_process_id`).
+///
+/// `live_process_id` is minted uniquely per spawned process and NEVER reused across respawns,
+/// binding session auth token lifetime strictly to the owning process instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AgentSessionPhase {
     /// Cold-spawning a new child process (`connect` / `initialize` / `session/load` / `session/new`).

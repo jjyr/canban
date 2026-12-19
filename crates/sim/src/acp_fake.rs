@@ -138,6 +138,9 @@ pub struct SimAcpScriptedTurn {
     pub cancel_race_yields: usize,
     /// Optional deterministic virtual-clock delay between emitted update chunks.
     pub inter_chunk_delay_ms: u64,
+    /// Optional deterministic virtual-clock delay after receiving `session/cancel` before
+    /// replying with `cancelled` (simulates slow upstream LLM/network cancellation latency).
+    pub cancel_settle_delay_ms: u64,
 }
 
 impl Default for SimAcpScriptedTurn {
@@ -154,6 +157,7 @@ impl Default for SimAcpScriptedTurn {
             partial_chunk_bytes: None,
             cancel_race_yields: 0,
             inter_chunk_delay_ms: 0,
+            cancel_settle_delay_ms: 0,
         }
     }
 }
@@ -1464,6 +1468,13 @@ async fn run_sim_acp_agent(
                     }
                 }
 
+                if cancelled && turn.cancel_settle_delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        turn.cancel_settle_delay_ms,
+                    ))
+                    .await;
+                }
+
                 if let Some(tel) = state
                     .lock()
                     .unwrap()
@@ -2734,6 +2745,13 @@ async fn run_sim_codex_app_server_agent(
                             }
                         }
                     }
+                }
+
+                if cancelled && turn.cancel_settle_delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        turn.cancel_settle_delay_ms,
+                    ))
+                    .await;
                 }
 
                 if let Some(tel) = state

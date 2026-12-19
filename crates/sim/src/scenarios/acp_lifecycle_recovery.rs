@@ -2558,7 +2558,7 @@ pub fn run(seed: u64) -> Result<u64> {
             }
             world.hit("acp.warm_session_reused_on_cancel");
 
-            // (10c) Hung cancel past the 5s settle timeout falls back cleanly to evict + respawn + `session/load`.
+            // (10c) Hung cancel past the 30s settle timeout falls back cleanly to evict + respawn + `session/load`.
             let conns_before_hung = acp.state().lock().unwrap().connections;
             let loads_before_hung = acp
                 .session_record(&warm_provider_sid)
@@ -2581,7 +2581,7 @@ pub fn run(seed: u64) -> Result<u64> {
                         "content": { "type": "text", "text": " SHOULD_NEVER_ARRIVE" }
                     }),
                 ],
-                inter_chunk_delay_ms: 15_000,
+                inter_chunk_delay_ms: 60_000,
                 ..SimAcpScriptedTurn::default()
             });
             acp.enqueue_turn(SimAcpScriptedTurn {
@@ -2633,7 +2633,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 json!({
                     "thread_id": warm_tid,
                     "client_request_key": format!("warm-hung-steer-{seed}"),
-                    "text": "Steer past hung cancel via bounded 5s timeout fallback",
+                    "text": "Steer past hung cancel via bounded 30s timeout fallback",
                 }),
             )?;
             let raw_hung_steered_aid = unqualified_entity_id(
@@ -2642,8 +2642,8 @@ pub fn run(seed: u64) -> Result<u64> {
                     .context("hung steer missing assistant_message_id")?,
             )
             .to_owned();
-            // Must settle shortly after the 5_000ms virtual-clock settle timeout (well under 12s).
-            world.wait_until(12_000, |w| {
+            // Must settle shortly after the 30_000ms virtual-clock settle timeout (well under 40s).
+            world.wait_until(40_000, |w| {
                 // [B-ORACLE] poll remote-a DB for timeout-fallback steered turn completion
                 let srv = w.server(REMOTE_HOST).unwrap();
                 let list = srv.call(

@@ -52,6 +52,7 @@ pub const ACP_STATE_MACHINE_REQUIRED_COVERAGE: &[&str] = &[
     "acp_sm.pre_prompt_steer_zero_respawn",
     "acp_sm.pre_prompt_cancel_resumes_idle_pump_eof",
     "acp_sm.triple_rapid_steer_zero_respawn",
+    "acp_sm.slow_cancel_12s_zero_respawn",
     "acp_sm.cancel_timeout_reap_and_respawn",
     "acp_sm.workflow_hook_inherited_on_steer",
     "acp_sm.delegation_hook_inherited_on_steer",
@@ -652,6 +653,62 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         world.hit("acp_sm.triple_rapid_steer_zero_respawn");
 
+        // 1B-4b: Slow upstream LLM/network cancellation latency (12s < 30s settle budget)
+        // MUST keep the warm process alive without triggering an unnecessary restart.
+        let mut slow_cancel_turn = slow_turn("Slow cancel 12s ", "tail", 60_000);
+        slow_cancel_turn.cancel_settle_delay_ms = 12_000;
+        acp.enqueue_turn(slow_cancel_turn);
+        acp.enqueue_turn(fast_turn(
+            "Completed after 12s slow cancel with zero respawn.",
+        ));
+        let send_slow_cancel = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": agy_thread_id,
+                "text": "Run slow cancel turn",
+                "client_request_key": format!("sm-agy-slow-cancel-{seed}"),
+            }),
+        )?;
+        let slow_cancel_asst =
+            unqualified_entity_id(send_slow_cancel["assistant_message_id"].as_str().unwrap())
+                .to_owned();
+        world.wait_until(5_000, |w| {
+            let msgs = list_messages(w, &agy_thread_id)?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == slow_cancel_asst && combined_text(m).contains("Slow cancel 12s")))
+        })?;
+        let steer_slow_cancel = remote_call(
+            world,
+            "chat.steer",
+            json!({
+                "thread_id": agy_thread_id,
+                "text": "Steer during 12s slow upstream cancel",
+                "client_request_key": format!("sm-agy-slow-cancel-steer-{seed}"),
+            }),
+        )?;
+        let steer_slow_cancel_asst =
+            unqualified_entity_id(steer_slow_cancel["assistant_message_id"].as_str().unwrap())
+                .to_owned();
+        world.wait_until(20_000, |w| {
+            let msgs = list_messages(w, &agy_thread_id)?;
+            Ok(msgs.iter().any(|m| {
+                m.id == steer_slow_cancel_asst && m.status == ChatMessageStatus::Completed
+            }))
+        })?;
+        ensure!(
+            acp.process_spawn_count() == agy_spawns_base,
+            "12s slow cancel within 30s budget must NOT restart warm process: base={agy_spawns_base}, got={}",
+            acp.process_spawn_count()
+        );
+        ensure!(
+            world.server(HOST).unwrap().verify_mcp_token(&agy_mcp_token),
+            "MCP token must remain valid after 12s slow cancel warm reuse"
+        );
+        world.hit("acp_sm.slow_cancel_12s_zero_respawn");
+        oracle.check_step_invariants(world)?;
+
         // 1B-5: Cancel settle timeout fallback (`acp.cancel.drop_wire_notification`)
         world
             .server(HOST)
@@ -692,7 +749,7 @@ pub fn run(seed: u64) -> Result<u64> {
         )?;
         let steer_hung_asst =
             unqualified_entity_id(steer_hung["assistant_message_id"].as_str().unwrap()).to_owned();
-        world.wait_until(15_000, |w| {
+        world.wait_until(40_000, |w| {
             let msgs = list_messages(w, &agy_thread_id)?;
             Ok(msgs
                 .iter()
