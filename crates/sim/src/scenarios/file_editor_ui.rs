@@ -2850,9 +2850,14 @@ pub(super) fn verify_workspace_file_list(
 ) -> Result<()> {
     let remote_root = remote.join("list-fixture");
     let local_root = local.join("list-fixture");
+    std::fs::create_dir_all(remote_root.join("Alpha/nested_dir"))?;
+    // macOS APFS is typically case-insensitive, where `Alpha`/`alpha` and `Alpha.txt`/`alpha.txt`
+    // alias the same inode. Only create lowercase twin entries on case-sensitive filesystems.
+    let case_sensitive_fs = !remote_root.join("alpha").exists();
+    if case_sensitive_fs {
+        std::fs::create_dir_all(remote_root.join("alpha"))?;
+    }
     for dir in [
-        "Alpha/nested_dir",
-        "alpha",
         "beta",
         ".github",
         ".git",
@@ -2865,7 +2870,9 @@ pub(super) fn verify_workspace_file_list(
     }
     std::fs::write(remote_root.join("Alpha/lib.rs"), "pub fn hi() {}\n")?;
     std::fs::write(remote_root.join("Alpha.txt"), "AA")?;
-    std::fs::write(remote_root.join("alpha.txt"), "aaaa")?;
+    if case_sensitive_fs {
+        std::fs::write(remote_root.join("alpha.txt"), "aaaa")?;
+    }
     std::fs::write(remote_root.join("beta.txt"), "b")?;
     std::fs::write(remote_root.join(".env"), "K=1\n")?;
     std::fs::write(remote_root.join(".gitignore"), "target/\n")?;
@@ -2893,19 +2900,31 @@ pub(super) fn verify_workspace_file_list(
         .iter()
         .map(|e| (e.name.as_str(), e.is_dir, e.size))
         .collect();
+    let expected_names: Vec<(&str, bool, u64)> = if case_sensitive_fs {
+        vec![
+            (".github", true, 0),
+            ("Alpha", true, 0),
+            ("alpha", true, 0),
+            ("beta", true, 0),
+            (".env", false, 4),
+            (".gitignore", false, 8),
+            ("Alpha.txt", false, 2),
+            ("alpha.txt", false, 4),
+            ("beta.txt", false, 1),
+        ]
+    } else {
+        vec![
+            (".github", true, 0),
+            ("Alpha", true, 0),
+            ("beta", true, 0),
+            (".env", false, 4),
+            (".gitignore", false, 8),
+            ("Alpha.txt", false, 2),
+            ("beta.txt", false, 1),
+        ]
+    };
     ensure!(
-        names
-            == [
-                (".github", true, 0),
-                ("Alpha", true, 0),
-                ("alpha", true, 0),
-                ("beta", true, 0),
-                (".env", false, 4),
-                (".gitignore", false, 8),
-                ("Alpha.txt", false, 2),
-                ("alpha.txt", false, 4),
-                ("beta.txt", false, 1),
-            ],
+        names == expected_names,
         "workspace.file.list ordering/filtering mismatch: {:?}",
         names
     );

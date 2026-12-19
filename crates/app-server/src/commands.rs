@@ -772,14 +772,20 @@ impl AppServer {
                     "Deleting a Project requires a user action"
                 );
                 let raw_pid = strp(&p, "project_id")?;
-                let mut deleted_info: Option<(String, String, usize)> = None;
+                let mut deleted_info: Option<(String, String, usize, Vec<String>)> = None;
                 let result = self.mutate(method, &p, |db| {
                     let pid = super::resolve_project_id(db, raw_pid)?;
                     let project: Project = db.get(&pid)?;
-                    self.check_project_active_blockers(db, &pid, "delete", "deleting")?;
+                    let removed_thread_ids =
+                        self.check_project_active_blockers(db, &pid, "delete", "deleting")?;
 
                     let deleted_cards = db.delete_project(&pid)?;
-                    deleted_info = Some((pid.clone(), project.name.clone(), deleted_cards));
+                    deleted_info = Some((
+                        pid.clone(),
+                        project.name.clone(),
+                        deleted_cards,
+                        removed_thread_ids,
+                    ));
                     Ok(json!({
                         "deleted": true,
                         "project_id": pid,
@@ -787,8 +793,8 @@ impl AppServer {
                         "deleted_cards": deleted_cards,
                     }))
                 })?;
-                if let Some((pid, _, _)) = deleted_info {
-                    self.cleanup_project_after_removal(&pid);
+                if let Some((pid, _, _, removed_thread_ids)) = deleted_info {
+                    self.cleanup_project_after_removal(&pid, &removed_thread_ids);
                 }
                 Ok(result)
             }

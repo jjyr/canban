@@ -268,7 +268,7 @@ impl AppServer {
         pid: &str,
         verb: &str,
         gerund: &str,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         let card_ids: HashSet<String> = db
             .list::<Card>()?
             .into_iter()
@@ -404,10 +404,15 @@ impl AppServer {
             "Cannot {verb} Project while active runs are still in progress ({}). End them before {gerund}.",
             blockers.join(", ")
         );
-        Ok(())
+        let mut thread_ids: Vec<String> = project_thread_ids.into_iter().collect();
+        thread_ids.sort();
+        Ok(thread_ids)
     }
 
-    pub(super) fn cleanup_project_after_removal(&self, pid: &str) {
+    pub(super) fn cleanup_project_after_removal(&self, pid: &str, removed_thread_ids: &[String]) {
+        for thread_id in removed_thread_ids {
+            self.evict_live_session(thread_id);
+        }
         // Remove only Canban's own metadata/archive directories (`~/.canban/projects/<id>`,
         // `~/.canban/archives/<id>`). Never delete the user's source repository or Git worktrees.
         for dir in [
@@ -1648,9 +1653,11 @@ impl AppServer {
         let archive_path = self.archived_bundle_path(&pid);
         let exported = self.export_project_to_path(&pid, &archive_path, true, true, true)?;
 
+        let mut removed_thread_ids = Vec::new();
         let tx_res = self.mutate("project.archive", &p, |db| {
             let _project: Project = db.get(&pid)?;
-            self.check_project_active_blockers(db, &pid, "archive", "archiving")?;
+            removed_thread_ids =
+                self.check_project_active_blockers(db, &pid, "archive", "archiving")?;
             let deleted_cards = db.delete_project(&pid)?;
             Ok(json!({
                 "archived": true,
@@ -1664,7 +1671,7 @@ impl AppServer {
             return Err(err);
         }
 
-        self.cleanup_project_after_removal(&pid);
+        self.cleanup_project_after_removal(&pid, &removed_thread_ids);
 
         Ok(json!({
             "archived": true,
