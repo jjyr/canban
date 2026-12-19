@@ -10,7 +10,8 @@ use crate::{
         AcpEvent, AcpInitializeParams, AcpInitializeResult, AcpJsonRpcId, AcpPermissionResponse,
         AcpSessionCancelParams, AcpSessionLoadParams, AcpSessionLoadResult, AcpSessionNewParams,
         AcpSessionNewResult, AcpSessionPromptParams, AcpSessionPromptResult,
-        AcpSessionSetModeParams, AcpSessionSetModelParams,
+        AcpSessionSetModeParams, AcpSessionSetModelParams, AcpSessionSteerParams,
+        AcpSessionSteerResult,
     },
 };
 
@@ -41,6 +42,21 @@ pub trait StructuredSession: Send + Sync {
     ) -> BoxFuture<'_, Result<AcpSessionPromptResult>>;
 
     fn session_cancel(&self, params: AcpSessionCancelParams) -> BoxFuture<'_, Result<()>>;
+
+    /// Whether this session supports native in-turn steering (e.g. Codex `turn/steer`) without
+    /// cancelling and re-prompting.
+    fn supports_native_steer(&self) -> bool {
+        false
+    }
+
+    /// Injects a steering prompt into the currently active turn without cancelling or respawning
+    /// the session. Backends without native steer return [`UnsupportedCapabilityError`].
+    fn session_steer(
+        &self,
+        _params: AcpSessionSteerParams,
+    ) -> BoxFuture<'_, Result<AcpSessionSteerResult>> {
+        Box::pin(async { Err(UnsupportedCapabilityError::new("native session steer").into()) })
+    }
 
     fn session_set_model(&self, params: AcpSessionSetModelParams) -> BoxFuture<'_, Result<()>>;
 

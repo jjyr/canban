@@ -1,5 +1,6 @@
 pub mod acp_lifecycle_recovery;
 pub mod acp_persistent_pump;
+pub mod acp_state_machine_and_steer;
 pub mod acp_subagent_protocols;
 pub mod agy_swarm;
 pub mod bot_kanban_decoupling;
@@ -85,6 +86,7 @@ pub enum Scenario {
     UiPerfAsync,
     AcpLifecycleRecovery,
     AcpPersistentPump,
+    AcpStateMachineAndSteer,
     AcpSubagentProtocols,
     AgySwarm,
     McpPermissionAndSecurity,
@@ -130,6 +132,7 @@ impl Scenario {
         Scenario::UiPerfAsync,
         Scenario::AcpLifecycleRecovery,
         Scenario::AcpPersistentPump,
+        Scenario::AcpStateMachineAndSteer,
         Scenario::AcpSubagentProtocols,
         Scenario::AgySwarm,
         Scenario::McpPermissionAndSecurity,
@@ -175,6 +178,7 @@ impl Scenario {
             Scenario::UiPerfAsync => "ui_perf_async",
             Scenario::AcpLifecycleRecovery => "acp_lifecycle_recovery",
             Scenario::AcpPersistentPump => "acp_persistent_pump",
+            Scenario::AcpStateMachineAndSteer => "acp_state_machine_and_steer",
             Scenario::AcpSubagentProtocols => "acp_subagent_protocols",
             Scenario::AgySwarm => "agy_swarm",
             Scenario::McpPermissionAndSecurity => "mcp_permission_and_security",
@@ -228,6 +232,9 @@ impl Scenario {
                 Ok(Scenario::AcpLifecycleRecovery)
             }
             "acp_persistent_pump" | "acp_pump" => Ok(Scenario::AcpPersistentPump),
+            "acp_state_machine_and_steer" | "acp_state_machine" | "acp_steer" => {
+                Ok(Scenario::AcpStateMachineAndSteer)
+            }
             "acp_subagent_protocols" | "acp_subagents" | "subagent_protocols" => {
                 Ok(Scenario::AcpSubagentProtocols)
             }
@@ -303,6 +310,7 @@ pub fn run_scenario(scenario: Scenario, seed: u64, ops: usize) -> Result<u64> {
         Scenario::UiPerfAsync => ui_perf_async::run(seed),
         Scenario::AcpLifecycleRecovery => acp_lifecycle_recovery::run(seed),
         Scenario::AcpPersistentPump => acp_persistent_pump::run(seed),
+        Scenario::AcpStateMachineAndSteer => acp_state_machine_and_steer::run(seed),
         Scenario::AcpSubagentProtocols => acp_subagent_protocols::run(seed),
         Scenario::AgySwarm => agy_swarm::run(seed),
         Scenario::McpPermissionAndSecurity => mcp_permission_and_security::run(seed),

@@ -537,6 +537,7 @@ impl AppServer {
             error: None,
             queued_at: None,
             started_at: None,
+            crash_retry_count: 0,
             created_at: started_at,
             updated_at: started_at,
         };
@@ -1397,13 +1398,24 @@ impl AppServer {
         Ok(())
     }
 
-    /// Fails an active `MergeBatch` if its `@merger` ACP turn completes or fails while
-    /// `batch.state == "running"` without having called `batch.report`.
+    /// Maximum automatic re-queues for a `MergeBatch` whose `@merger` ACP child process
+    /// crashes unexpectedly before failing the batch permanently.
+    pub(crate) const MAX_MERGE_BATCH_CRASH_RETRIES: u32 = 3;
+
+    /// Handles an active `MergeBatch` when its `@merger` ACP turn completes, is interrupted,
+    /// or fails while `batch.state == "running"` without having called `batch.report`.
+    ///
+    /// When `unexpected_exit` is `true` (unexpected ACP child crash / EOF / transport failure,
+    /// NOT normal completion or explicit user cancellation), automatically re-queues the batch
+    /// (`state = "queued"`, `started_at = None`, `crash_retry_count += 1`) up to
+    /// [`Self::MAX_MERGE_BATCH_CRASH_RETRIES`] so transient crashes self-heal without infinite
+    /// retry loops.
     pub(crate) fn apply_merge_batch_turn_outcome(
         &self,
         hook: &crate::acp_runtime::MergeBatchTurnHook,
         msg_status: canban_bots::ChatMessageStatus,
         error: Option<String>,
+        unexpected_exit: bool,
     ) {
         let batch_opt = {
             let store = self.store.lock().unwrap();
@@ -1414,16 +1426,6 @@ impl AppServer {
         };
         if batch.state != "running" {
             return;
-        }
-        let ops = self.ops();
-        if let Ok(project) = self
-            .store
-            .lock()
-            .unwrap()
-            .db()
-            .get::<Project>(&batch.project_id)
-        {
-            ops.cleanup_batch_refs(&project, batch.short_id());
         }
         let reason = error
             .as_deref()
@@ -1443,10 +1445,53 @@ impl AppServer {
                     )
                 }
             });
+        if unexpected_exit
+            && msg_status == canban_bots::ChatMessageStatus::Failed
+            && batch.crash_retry_count < Self::MAX_MERGE_BATCH_CRASH_RETRIES
+        {
+            let now_ms = self.now_ms();
+            batch.crash_retry_count = batch.crash_retry_count.saturating_add(1);
+            batch.state = "queued".into();
+            batch.started_at = None;
+            batch.queued_at = Some(now_ms);
+            batch.error = Some(format!(
+                "Transient @{} ACP crash (retry {}/{}): {reason}",
+                batch.profile_id,
+                batch.crash_retry_count,
+                Self::MAX_MERGE_BATCH_CRASH_RETRIES
+            ));
+            batch.updated_at = now_ms;
+            let _ = self.store.lock().unwrap().write(|db| db.save(&batch));
+            self.request_deliveries();
+            self.emit("review", None);
+            self.wake_runtime();
+            return;
+        }
+        let ops = self.ops();
+        if let Ok(project) = self
+            .store
+            .lock()
+            .unwrap()
+            .db()
+            .get::<Project>(&batch.project_id)
+        {
+            ops.cleanup_batch_refs(&project, batch.short_id());
+        }
+        let final_reason =
+            if unexpected_exit && batch.crash_retry_count >= Self::MAX_MERGE_BATCH_CRASH_RETRIES {
+                format!(
+                    "Batch merger @{} exceeded crash retry limit ({}/{}): {reason}",
+                    batch.profile_id,
+                    batch.crash_retry_count,
+                    Self::MAX_MERGE_BATCH_CRASH_RETRIES
+                )
+            } else {
+                reason
+            };
         batch.state = "failed".into();
-        batch.error = Some(reason.clone());
+        batch.error = Some(final_reason.clone());
         batch.updated_at = self.now_ms();
-        let _ = self.fail_batch_runs(&mut batch, "system", "execution.failed", &reason);
+        let _ = self.fail_batch_runs(&mut batch, "system", "execution.failed", &final_reason);
         self.request_deliveries();
         self.emit("review", None);
     }

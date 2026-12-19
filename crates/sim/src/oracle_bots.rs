@@ -140,6 +140,61 @@ pub(crate) fn check_bots_invariants_cached(
             }
         }
 
+        // 2b. Live ACP state-machine parity, process-scoped MCP token ownership, Failed error
+        //     preservation, and bounded MergeBatch crash retry cap.
+        let live_snaps = server.live_acp_session_snapshots();
+        let mut seen_proc_ids = BTreeSet::new();
+        for (tid, proc_id, acp_sid, phase) in &live_snaps {
+            ensure!(
+                !phase.is_dead(),
+                "[{host_name}] ACP STATE MACHINE VIOLATION: thread '{tid}' holds Dead phase in live_sessions: {phase:?}"
+            );
+            ensure!(
+                seen_proc_ids.insert(proc_id.as_str()),
+                "[{host_name}] ACP PROCESS ID COLLISION: duplicate live_process_id '{proc_id}' on thread '{tid}'"
+            );
+            ensure!(
+                phase.live_process_id() == proc_id.as_str(),
+                "[{host_name}] ACP PROCESS ID MISMATCH: LiveAcpSession.live_process_id='{proc_id}' != phase.live_process_id()='{}'",
+                phase.live_process_id()
+            );
+            ensure!(
+                sessions_by_id.contains_key(acp_sid.as_str()),
+                "[{host_name}] ACP LIVE-DB PARITY VIOLATION: live session '{acp_sid}' on thread '{tid}' missing from DB"
+            );
+            world.hit("oracle.acp_live_db_parity_checked");
+        }
+        if !live_snaps.is_empty() {
+            let active_tokens = server.active_mcp_token_count();
+            ensure!(
+                active_tokens >= live_snaps.len(),
+                "[{host_name}] MCP TOKEN OWNERSHIP VIOLATION: {} live ACP processes but only {} active MCP tokens (cross-turn revocation leak!)",
+                live_snaps.len(),
+                active_tokens
+            );
+            world.hit("oracle.acp_mcp_token_ownership_checked");
+        }
+        for sess in &snap.acp_sessions {
+            if sess.state == canban_bots::AcpSessionState::Failed {
+                ensure!(
+                    sess.last_error
+                        .as_deref()
+                        .is_some_and(|e| !e.trim().is_empty()),
+                    "[{host_name}] ACP FAILED SESSION VIOLATION: session '{}' is Failed without non-empty last_error",
+                    sess.id
+                );
+                world.hit("oracle.acp_failed_error_preserved_checked");
+            }
+        }
+        for batch in &snap.merge_batches {
+            ensure!(
+                batch.crash_retry_count <= 3,
+                "[{host_name}] MERGE BATCH RETRY CAP VIOLATION: batch '{}' has crash_retry_count={} > 3",
+                batch.id,
+                batch.crash_retry_count
+            );
+        }
+
         // Fetch all persisted actions up front so we can cross-check `ChatContentPart::ActionCard`
         // status against `PendingAction.status` while scanning thread messages.
         let all_actions_val = server.call("action.list", json!({ "limit": 1000 }))?;

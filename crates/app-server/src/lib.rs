@@ -2083,6 +2083,7 @@ impl AppServer {
 }
 
 pub mod acp_runtime;
+pub mod acp_state_machine;
 mod bots;
 mod channels;
 mod chat;

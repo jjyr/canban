@@ -6,12 +6,14 @@
 //! gating, cancellation, and startup crash reconciliation logic.
 
 use super::*;
+use crate::acp_state_machine::{AcpMachineEffect, AcpMachineEvent, AcpSessionPhase};
 use canban_acp::{
     AcpAgentCapabilities, AcpBackendKind, AcpContentBlock, AcpEvent, AcpExecutionMode,
     AcpInitializeParams, AcpLaunchConfig, AcpModeOption, AcpPermissionOption, AcpPermissionRequest,
     AcpPermissionResponse, AcpSessionCancelParams, AcpSessionPromptParams, AcpSessionSetModeParams,
-    AcpSessionSetModelParams, AcpStopReason, AgentTransport, McpBridgeConfig, PermissionResponder,
-    StructuredSession, normalize_reasoning_effort, resolve_backend_mode_id,
+    AcpSessionSetModelParams, AcpSessionSteerParams, AcpStopReason, AgentTransport,
+    McpBridgeConfig, PermissionResponder, StructuredSession, is_acp_cancel_error,
+    is_acp_method_not_found, normalize_reasoning_effort, resolve_backend_mode_id,
 };
 use canban_bots::{
     AcpSessionRecord, AcpSessionState, ActionCard, ActionCardOption, Bot, BotCommandInfo,
@@ -323,13 +325,13 @@ enum AcpPumpCmd {
         state: Box<ActiveTurnPumpState>,
         ack_tx: tokio::sync::oneshot::Sender<()>,
     },
-    /// Drain all trailing buffered events belonging to the active turn, switch to Idle mode,
-    /// notify `flushed_tx` (`true` if session is still alive, `false` if `Closed` was observed),
-    /// and pause reading new Idle events until `resume_rx` resolves so `drive_acp_turn`
-    /// completes `finalize_acp_turn` with zero race window.
+    /// Drain all trailing buffered events belonging to the active turn, notify `flushed_tx`
+    /// (`true` if session is still alive, `false` if `Closed` was observed), and pause reading
+    /// new events until `resume_rx` resolves with `true` (enter `PumpMode::Idle`) or `false`
+    /// (stay in `PumpMode::Parked` for a pending steer handoff with zero `Idle` window).
     EndTurnAndPark {
         flushed_tx: tokio::sync::oneshot::Sender<bool>,
-        resume_rx: tokio::sync::oneshot::Receiver<()>,
+        resume_rx: tokio::sync::oneshot::Receiver<bool>,
     },
 }
 
@@ -364,6 +366,9 @@ fn message_has_open_action_card(msg: &ChatMessage) -> bool {
 
 struct LiveAcpSession {
     thread_id: String,
+    /// Unique per-spawned-process identifier used to scope MCP token lifetime strictly to this
+    /// live child process (never reused across respawns).
+    live_process_id: String,
     acp_session_id: String,
     provider_session_id: String,
     backend_kind: AcpBackendKind,
@@ -377,12 +382,8 @@ struct LiveAcpSession {
     active_reasoning_effort: Option<String>,
     active_orchestrator: Option<canban_bots::OrchestratorConfig>,
     session: Arc<dyn StructuredSession>,
-    active_turn: bool,
-    invalidated: bool,
-    active_msg_id: Option<String>,
-    /// Lazily-created streaming assistant `ChatMessage` for unsolicited post-`end_turn` events
-    /// (e.g. `agy` coordinator async swarm board / background task wakeups) while idle.
-    async_msg_id: Option<String>,
+    /// Single-source-of-truth abstract lifecycle phase for this live session.
+    phase: AcpSessionPhase,
     /// Deterministic timestamp (`self.now_ms()`) of the last meaningful idle async activity.
     last_async_activity_ms: u64,
     /// Control channel to the single persistent per-session event pump task.
@@ -392,9 +393,8 @@ struct LiveAcpSession {
     session_cancel: TurnCancelToken,
     /// Recorded close reason if the persistent event pump observed `AcpEvent::Closed` / `None`.
     closed_reason: Option<String>,
-    /// Broadcast settlement signal created when `cancel_acp_turn_inner` sends `session/cancel`
-    /// on this warm session. Signalled (`true`) when the cancelling turn settles cleanly or when
-    /// the session is evicted/aborted.
+    /// Broadcast settlement signal created when cancellation starts on this warm session.
+    /// Signalled (`true`) when the cancelling turn settles cleanly or when evicted/aborted.
     cancelling: Option<tokio::sync::watch::Sender<bool>>,
     /// Force-abort signal used when an evicted or cancel-timed-out warm session must tear down
     /// its in-flight `session_prompt` loop immediately so `kill_on_drop` reaps the hung child.
@@ -412,6 +412,46 @@ impl LiveAcpSession {
             let _ = tx.send(true);
         }
     }
+
+    fn arm_cancel_settle_signal(&mut self) {
+        if self.cancelling.is_none() {
+            let (tx, _rx) = tokio::sync::watch::channel(false);
+            self.cancelling = Some(tx);
+        }
+    }
+
+    fn notify_cancel_settled(&mut self) {
+        if let Some(tx) = self.cancelling.take() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+/// Hooks extracted from an interrupted turn during `chat.steer` so the replacement steered turn
+/// inherits workflow, delegation, and merge-batch continuity seamlessly.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct InheritedTurnHooks {
+    pub delegation: Option<DelegationWriteback>,
+    pub workflow: Option<WorkflowTurnHook>,
+    pub merge_batch: Option<MergeBatchTurnHook>,
+    pub delegation_chain: Vec<String>,
+}
+
+impl InheritedTurnHooks {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.delegation.is_none()
+            && self.workflow.is_none()
+            && self.merge_batch.is_none()
+            && self.delegation_chain.is_empty()
+    }
+}
+
+/// Controls whether cancelling an active turn terminates its attached hooks (`Cancel`) or
+/// extracts them for inheritance by an immediately following steered turn (`Steer`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CancelMode {
+    Cancel,
+    Steer,
 }
 
 struct PendingPermissionEntry {
@@ -544,19 +584,40 @@ impl Drop for ActiveTurnGuard {
         if !abrupt_crash {
             // If this turn still owns `live_sessions[thread_id]` on drop, `drive_acp_turn`
             // exited abnormally (panic, abort, or unhandled error) without settling cleanly.
-            // Evict the dead session, signal any waiting steer/send, and revoke its MCP token.
+            // Route through the state machine (`TurnGuardDropped`) to evict, signal waiting
+            // steer/send, revoke the process-scoped MCP token, and converge DB/hooks.
             let evicted_live = if let Ok(mut live_map) =
                 self.server.acp_runtime.live_sessions.lock()
                 && live_map.get(&self.thread_id).is_some_and(|e| {
-                    e.active_msg_id.as_deref() == Some(self.assistant_msg_id.as_str())
+                    e.phase.active_msg_id() == Some(self.assistant_msg_id.as_str())
                 }) {
                 live_map.remove(&self.thread_id)
             } else {
                 None
             };
-            if let Some(old) = evicted_live {
-                self.server
-                    .cleanup_evicted_live_session(old, ChatMessageStatus::Interrupted, None);
+            if let Some(mut old) = evicted_live {
+                let reason = if graceful_stop {
+                    "ACP turn interrupted by server shutdown".to_owned()
+                } else {
+                    "ACP turn terminated unexpectedly".to_owned()
+                };
+                let effects = old.phase.transition(AcpMachineEvent::TurnGuardDropped {
+                    graceful_stop,
+                    reason,
+                });
+                if can_lock_store {
+                    self.server.execute_acp_machine_effects(
+                        &self.thread_id,
+                        old.backend_kind,
+                        Some(&mut old),
+                        effects,
+                    );
+                } else {
+                    old.signal_evicted();
+                    self.server
+                        .mcp_registry
+                        .revoke_session(&old.live_process_id);
+                }
             }
             if let Ok(mut folded) = self.server.acp_runtime.folded_swarm_tool_calls.lock() {
                 folded.remove(&self.assistant_msg_id);
@@ -743,6 +804,7 @@ impl Drop for ActiveTurnGuard {
                 &mb_hook,
                 ChatMessageStatus::Failed,
                 Some("Merge batch turn terminated unexpectedly".to_owned()),
+                true,
             );
         }
     }
@@ -810,7 +872,7 @@ impl AcpRuntime {
             .lock()
             .unwrap()
             .get(canonical)
-            .is_some_and(|s| s.active_turn && s.cancelling.is_none());
+            .is_some_and(|s| s.phase.is_busy_uninterrupted());
         in_active || in_live
     }
 
@@ -878,7 +940,7 @@ impl AcpRuntime {
             .lock()
             .unwrap()
             .get(thread_id)
-            .is_some_and(|s| s.active_turn && s.cancelling.is_none());
+            .is_some_and(|s| s.phase.is_busy_uninterrupted());
         if active.contains_key(thread_id) || live_busy {
             anyhow::bail!("Thread '{thread_id}' is busy (already has an active ACP turn)");
         }
@@ -1077,11 +1139,10 @@ impl AcpRuntime {
             .unwrap()
             .get(thread_id)
             .and_then(|sess| {
-                if sess.active_turn
-                    && sess.cancelling.is_none()
-                    && let Some(msg_id) = sess.active_msg_id.as_ref()
+                if sess.phase.is_busy_uninterrupted()
+                    && let Some(msg_id) = sess.phase.active_msg_id()
                 {
-                    Some((thread_id.to_owned(), msg_id.clone()))
+                    Some((thread_id.to_owned(), msg_id.to_owned()))
                 } else {
                     None
                 }
@@ -1094,16 +1155,43 @@ impl AcpRuntime {
             .unwrap()
             .iter()
             .find_map(|(thread_id, sess)| {
-                if sess.active_turn
-                    && sess.cancelling.is_none()
+                if sess.phase.is_busy_uninterrupted()
                     && sess.bot_id.as_deref() == Some(bot_id)
-                    && let Some(msg_id) = sess.active_msg_id.as_ref()
+                    && let Some(msg_id) = sess.phase.active_msg_id()
                 {
-                    Some((thread_id.clone(), msg_id.clone()))
+                    Some((thread_id.clone(), msg_id.to_owned()))
                 } else {
                     None
                 }
             })
+    }
+
+    /// Read-only inspection of a thread's current live session phase (for DST/oracle assertions).
+    pub fn live_session_phase(&self, thread_id: &str) -> Option<AcpSessionPhase> {
+        let canonical = bots::canonical_thread_id(thread_id);
+        self.live_sessions
+            .lock()
+            .unwrap()
+            .get(canonical)
+            .map(|s| s.phase.clone())
+    }
+
+    /// Read-only snapshot of all live sessions' `(thread_id, live_process_id, acp_session_id, phase)`
+    /// for DST oracle live-DB parity checks.
+    pub fn live_session_snapshots(&self) -> Vec<(String, String, String, AcpSessionPhase)> {
+        self.live_sessions
+            .lock()
+            .unwrap()
+            .values()
+            .map(|s| {
+                (
+                    s.thread_id.clone(),
+                    s.live_process_id.clone(),
+                    s.acp_session_id.clone(),
+                    s.phase.clone(),
+                )
+            })
+            .collect()
     }
 }
 
@@ -2665,8 +2753,8 @@ impl AppServer {
             let mut keys_to_remove = Vec::new();
             for (tid, sess) in live.iter_mut() {
                 if sess.bot_id.as_deref() == Some(canonical) || tid.as_str() == primary_thread {
-                    if sess.active_turn {
-                        sess.invalidated = true;
+                    if sess.phase.has_active_turn() {
+                        let _ = sess.phase.transition(AcpMachineEvent::Invalidate);
                     } else {
                         invalidated_threads.insert(tid.clone());
                         keys_to_remove.push(tid.clone());
@@ -2679,11 +2767,7 @@ impl AppServer {
                 .collect()
         };
         for old in removed_sessions {
-            self.cleanup_evicted_live_session(
-                old,
-                ChatMessageStatus::Interrupted,
-                Some(AcpSessionState::Closed),
-            );
+            self.cleanup_evicted_live_session(old, true);
         }
         let now_ms = self.now_ms();
         let _ = self.store.lock().unwrap().write_topic("chat", |db| {
@@ -2905,6 +2989,28 @@ impl AppServer {
         delegation: Option<DelegationWriteback>,
         outbound_target: Option<crate::channels::OutboundReplyTarget>,
     ) -> String {
+        self.spawn_prepared_acp_turn_with_hooks(
+            handle,
+            req,
+            prepared,
+            cancel,
+            InheritedTurnHooks {
+                delegation,
+                ..Default::default()
+            },
+            outbound_target,
+        )
+    }
+
+    pub(crate) fn spawn_prepared_acp_turn_with_hooks(
+        self: &Arc<Self>,
+        handle: tokio::runtime::Handle,
+        req: AcpTurnRequest,
+        prepared: PreparedAcpTurn,
+        cancel: TurnCancelToken,
+        inherited_hooks: InheritedTurnHooks,
+        outbound_target: Option<crate::channels::OutboundReplyTarget>,
+    ) -> String {
         let canonical_tid = bots::canonical_thread_id(&req.thread_id).to_owned();
         let PreparedAcpTurn {
             assistant_msg,
@@ -2924,11 +3030,14 @@ impl AppServer {
             &assistant_msg_id,
             bot_opt.as_ref().map(|b| b.id.clone()),
         );
-        if let Some(hook) = delegation {
+        if let Some(hook) = inherited_hooks.delegation {
             self.acp_runtime
                 .register_delegation_writeback(assistant_msg_id.clone(), hook);
         }
-        if let (Some(wf_run_id), Some(wf_step_key)) =
+        if let Some(wf_hook) = inherited_hooks.workflow {
+            self.acp_runtime
+                .register_workflow_hook(assistant_msg_id.clone(), wf_hook);
+        } else if let (Some(wf_run_id), Some(wf_step_key)) =
             (req.workflow_run_id.clone(), req.workflow_step_key.clone())
         {
             self.acp_runtime.register_workflow_hook(
@@ -2946,7 +3055,10 @@ impl AppServer {
                 },
             );
         }
-        if let Some(batch_id) = req.merge_batch_id.clone() {
+        if let Some(mb_hook) = inherited_hooks.merge_batch {
+            self.acp_runtime
+                .register_merge_batch_hook(assistant_msg_id.clone(), mb_hook);
+        } else if let Some(batch_id) = req.merge_batch_id.clone() {
             self.acp_runtime.register_merge_batch_hook(
                 assistant_msg_id.clone(),
                 MergeBatchTurnHook { batch_id },
@@ -3379,9 +3491,10 @@ impl AppServer {
                     .get(&thread.id)
                     .map_or((false, false), |live| {
                         let same_live = live.acp_session_id == prev.id
-                            && !live.invalidated
+                            && !live.phase.is_invalidated()
+                            && !live.phase.is_dead()
                             && live.closed_reason.is_none();
-                        (same_live, same_live && !live.active_turn)
+                        (same_live, same_live && !live.phase.has_active_turn())
                     })
             });
         let acp_session_id = if can_resume_prev
@@ -3514,24 +3627,53 @@ impl AppServer {
         }
 
         // Cleans up a turn cancelled before reaching `session_prompt`.
-        // `local_uninserted_sid` is `Some(&acp_session_id)` ONLY while the newly issued cold-spawn
-        // token has not yet been handed off to `live_sessions`.
-        let cleanup_on_cancel = |local_uninserted_sid: Option<&str>| {
-            let removed = {
+        // - During warm reuse (`PreparingTurn`), transitions via `PrepareCancelled` so the warm
+        //   child process stays alive and parked for immediate steer reuse (zero respawn!).
+        // - During cold spawn (`Connecting` before `live_sessions` insertion), revokes ONLY the
+        //   uninserted `live_process_id` token without touching any other process.
+        let cleanup_on_cancel = |local_uninserted_proc_id: Option<&str>,
+                                 pump_attached_to_this_turn: Option<
+            &tokio::sync::mpsc::UnboundedSender<AcpPumpCmd>,
+        >| {
+            let (effects, dead_session, maybe_backend, cancel_settle_tx) = {
                 let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
-                if live_map
-                    .get(&thread.id)
-                    .is_some_and(|e| e.active_msg_id.as_deref() == Some(assistant_msg_id.as_str()))
+                if let Some(live) = live_map.get_mut(&thread.id)
+                    && live.phase.active_msg_id() == Some(assistant_msg_id.as_str())
                 {
-                    live_map.remove(&thread.id)
+                    let bk = live.backend_kind;
+                    let effs = live.phase.transition(AcpMachineEvent::PrepareCancelled);
+                    let settle_tx = live.cancelling.take();
+                    if live.phase.is_dead() {
+                        let old = live_map.remove(&thread.id);
+                        (effs, old, Some(bk), settle_tx)
+                    } else {
+                        (effs, None, Some(bk), settle_tx)
+                    }
                 } else {
-                    None
+                    (Vec::new(), None, None, None)
                 }
             };
-            if let Some(old) = removed {
-                self.cleanup_evicted_live_session(old, ChatMessageStatus::Interrupted, None);
-            } else if let Some(sid) = local_uninserted_sid {
-                self.mcp_registry.revoke_session(sid);
+            if let Some(tx) = pump_attached_to_this_turn
+                && dead_session.is_none()
+            {
+                // Return pump to `PumpMode::Parked` so no idle async message can slip in.
+                let (flush_tx, _flush_rx) = tokio::sync::oneshot::channel();
+                let _ = tx.send(AcpPumpCmd::FlushAndPark(flush_tx));
+            }
+            if let Some(mut old) = dead_session {
+                self.execute_acp_machine_effects(
+                    &thread.id,
+                    old.backend_kind,
+                    Some(&mut old),
+                    effects,
+                );
+            } else if let Some(bk) = maybe_backend {
+                self.execute_acp_machine_effects(&thread.id, bk, None, effects);
+            } else if let Some(proc_id) = local_uninserted_proc_id {
+                self.mcp_registry.revoke_session(proc_id);
+            }
+            if let Some(tx) = cancel_settle_tx {
+                let _ = tx.send(true);
             }
         };
 
@@ -3597,11 +3739,13 @@ impl AppServer {
             let pending_cancel_rx = {
                 let live = self.acp_runtime.live_sessions.lock().unwrap();
                 live.get(&thread.id).and_then(|existing| {
-                    if existing.active_turn && !existing.invalidated {
-                        existing
-                            .cancelling
-                            .as_ref()
-                            .map(|tx| (tx.subscribe(), existing.active_msg_id.clone()))
+                    if existing.phase.is_cancelling() && !existing.phase.is_invalidated() {
+                        existing.cancelling.as_ref().map(|tx| {
+                            (
+                                tx.subscribe(),
+                                existing.phase.active_msg_id().map(str::to_owned),
+                            )
+                        })
                     } else {
                         None
                     }
@@ -3622,24 +3766,28 @@ impl AppServer {
                     ) => res.is_ok(),
                 };
                 if !settled_in_time {
-                    // Hung cancel: evict the unresponsive warm session, force-abort its
-                    // in-flight prompt loop (so `kill_on_drop` reaps the child), revoke its
-                    // MCP token, and fall back to cold-spawn + `session/load`.
+                    // Hung cancel: transition via `CancelSettleTimeout`, evict the unresponsive
+                    // warm session, reap its child process, revoke its process-scoped MCP token,
+                    // and fall back to cold-spawn + `session/load`.
                     let evicted = {
                         let mut live = self.acp_runtime.live_sessions.lock().unwrap();
                         if live.get(&thread.id).is_some_and(|e| {
-                            e.active_turn
-                                && e.cancelling.is_some()
-                                && e.active_msg_id == cancelling_msg_id
+                            e.phase.is_cancelling()
+                                && e.phase.active_msg_id().map(str::to_owned) == cancelling_msg_id
                         }) {
                             live.remove(&thread.id)
                         } else {
                             None
                         }
                     };
-                    if let Some(old) = evicted {
-                        old.signal_evicted();
-                        self.mcp_registry.revoke_session(&old.acp_session_id);
+                    if let Some(mut old) = evicted {
+                        let effects = old.phase.transition(AcpMachineEvent::CancelSettleTimeout);
+                        self.execute_acp_machine_effects(
+                            &thread.id,
+                            old.backend_kind,
+                            Some(&mut old),
+                            effects,
+                        );
                     }
                 }
             }
@@ -3649,7 +3797,7 @@ impl AppServer {
                 return Ok(());
             }
             let can_reuse = live.get(&thread.id).is_some_and(|existing| {
-                !existing.invalidated
+                existing.phase.can_reuse_warm()
                     && existing.closed_reason.is_none()
                     && existing.backend_kind == backend_kind
                     && existing.profile_id == profile_id
@@ -3658,18 +3806,24 @@ impl AppServer {
                     && existing.source_trust == req.source_trust
                     && (backend_kind != AcpBackendKind::Agy
                         || existing.active_orchestrator == effective_orchestrator)
-                    && !existing.active_turn
             });
             if can_reuse {
                 let existing = live.get_mut(&thread.id).unwrap();
-                existing.active_turn = true;
-                existing.active_msg_id = Some(assistant_msg_id.clone());
+                let prev_async_msg = existing.phase.async_msg_id().map(str::to_owned);
+                let _ = existing
+                    .phase
+                    .transition(AcpMachineEvent::BeginPrepareTurn {
+                        acp_session_id: acp_session_id.clone(),
+                        active_msg_id: assistant_msg_id.clone(),
+                    });
+                existing.acp_session_id = acp_session_id.clone();
                 existing.cancelling = None;
                 existing.aborted.store(false, Ordering::SeqCst);
                 Some((
                     existing.session.clone(),
                     existing.provider_session_id.clone(),
                     existing.acp_session_id.clone(),
+                    existing.live_process_id.clone(),
                     existing.generation,
                     existing.active_model.clone(),
                     existing.active_mode.clone(),
@@ -3677,25 +3831,21 @@ impl AppServer {
                     Arc::clone(&existing.abort_turn),
                     Arc::clone(&existing.aborted),
                     existing.pump_cmd_tx.clone(),
+                    prev_async_msg,
                 ))
             } else {
-                let displaced = if live
-                    .get(&thread.id)
-                    .is_some_and(|e| !e.active_turn || (e.invalidated && e.cancelling.is_some()))
-                {
+                let displaced = if live.get(&thread.id).is_some_and(|e| {
+                    !e.phase.has_active_turn()
+                        || (e.phase.is_invalidated() && e.phase.is_cancelling())
+                }) {
                     live.remove(&thread.id)
                 } else {
                     None
                 };
                 drop(live);
                 if let Some(old) = displaced {
-                    let displaced_state =
-                        (old.acp_session_id != acp_session_id).then_some(AcpSessionState::Closed);
-                    self.cleanup_evicted_live_session(
-                        old,
-                        ChatMessageStatus::Completed,
-                        displaced_state,
-                    );
+                    let mark_closed = old.acp_session_id != acp_session_id;
+                    self.cleanup_evicted_live_session(old, mark_closed);
                 }
                 None
             }
@@ -3710,6 +3860,7 @@ impl AppServer {
             sess,
             provider_id,
             existing_id,
+            _existing_proc_id,
             session_gen,
             prev_model,
             prev_mode,
@@ -3717,6 +3868,7 @@ impl AppServer {
             abort_turn,
             aborted,
             pump_cmd_tx,
+            prev_async_msg,
         )) = warm_candidate
         {
             // Flush buffered Idle events into any open async wakeup message AND park the pump in
@@ -3727,7 +3879,7 @@ impl AppServer {
                 let res = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
-                        cleanup_on_cancel(None);
+                        cleanup_on_cancel(None, None);
                         return Ok(());
                     }
                     r = flush_rx => r,
@@ -3737,24 +3889,19 @@ impl AppServer {
                 false
             };
             if cancel.is_cancelled() {
-                cleanup_on_cancel(None);
+                cleanup_on_cancel(None, None);
                 return Ok(());
             }
 
             // Finalize any open async wakeup message BEFORE switching into the new turn.
-            let pending_async_msg = {
-                let mut live = self.acp_runtime.live_sessions.lock().unwrap();
-                live.get_mut(&thread.id)
-                    .filter(|e| e.acp_session_id == existing_id)
-                    .and_then(|e| e.async_msg_id.take())
-            };
-            if let Some(async_mid) = pending_async_msg {
+            if let Some(async_mid) = prev_async_msg {
                 self.finalize_async_acp_message(
                     &async_mid,
                     &thread.id,
                     &existing_id,
                     backend_kind,
                     ChatMessageStatus::Completed,
+                    None,
                     None,
                 );
             }
@@ -3772,13 +3919,8 @@ impl AppServer {
                     }
                 };
                 if let Some(old) = removed {
-                    let displaced_state =
-                        (old.acp_session_id != acp_session_id).then_some(AcpSessionState::Closed);
-                    self.cleanup_evicted_live_session(
-                        old,
-                        ChatMessageStatus::Completed,
-                        displaced_state,
-                    );
+                    let mark_closed = old.acp_session_id != acp_session_id;
+                    self.cleanup_evicted_live_session(old, mark_closed);
                 }
                 None
             } else {
@@ -3789,7 +3931,7 @@ impl AppServer {
                             let res = tokio::select! {
                                 biased;
                                 _ = cancel.cancelled() => {
-                                    cleanup_on_cancel(None);
+                                    cleanup_on_cancel(None, None);
                                     return Ok(());
                                 }
                                 r = sess.session_set_model(AcpSessionSetModelParams {
@@ -3798,7 +3940,7 @@ impl AppServer {
                                 }) => r,
                             };
                             if cancel.is_cancelled() {
-                                cleanup_on_cancel(None);
+                                cleanup_on_cancel(None, None);
                                 return Ok(());
                             }
                             if res.is_err() {
@@ -3817,7 +3959,7 @@ impl AppServer {
                             let res = tokio::select! {
                                 biased;
                                 _ = cancel.cancelled() => {
-                                    cleanup_on_cancel(None);
+                                    cleanup_on_cancel(None, None);
                                     return Ok(());
                                 }
                                 r = sess.session_set_mode(AcpSessionSetModeParams {
@@ -3826,7 +3968,7 @@ impl AppServer {
                                 }) => r,
                             };
                             if cancel.is_cancelled() {
-                                cleanup_on_cancel(None);
+                                cleanup_on_cancel(None, None);
                                 return Ok(());
                             }
                             if res.is_err() {
@@ -3843,13 +3985,13 @@ impl AppServer {
                     let res = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => {
-                            cleanup_on_cancel(None);
+                            cleanup_on_cancel(None, None);
                             return Ok(());
                         }
                         r = sess.set_reasoning_effort(desired_effort.clone()) => r,
                     };
                     if cancel.is_cancelled() {
-                        cleanup_on_cancel(None);
+                        cleanup_on_cancel(None, None);
                         return Ok(());
                     }
                     if res.is_err() {
@@ -3878,7 +4020,7 @@ impl AppServer {
                         let ack_res = tokio::select! {
                             biased;
                             _ = cancel.cancelled() => {
-                                cleanup_on_cancel(None);
+                                cleanup_on_cancel(None, Some(&pump_cmd_tx));
                                 return Ok(());
                             }
                             r = ack_rx => r,
@@ -3899,7 +4041,7 @@ impl AppServer {
                     let mut live = self.acp_runtime.live_sessions.lock().unwrap();
                     if cancel.is_cancelled() {
                         drop(live);
-                        cleanup_on_cancel(None);
+                        cleanup_on_cancel(None, Some(&pump_cmd_tx));
                         return Ok(());
                     }
                     if let Some(existing) = live.get_mut(&thread.id) {
@@ -3930,13 +4072,8 @@ impl AppServer {
                         }
                     };
                     if let Some(old) = removed {
-                        let displaced_state = (old.acp_session_id != acp_session_id)
-                            .then_some(AcpSessionState::Closed);
-                        self.cleanup_evicted_live_session(
-                            old,
-                            ChatMessageStatus::Completed,
-                            displaced_state,
-                        );
+                        let mark_closed = old.acp_session_id != acp_session_id;
+                        self.cleanup_evicted_live_session(old, mark_closed);
                     }
                     if !live_switch_ok {
                         force_fresh_session = true;
@@ -4011,10 +4148,28 @@ impl AppServer {
                 expires_at: (now_ms as i64).saturating_add(DEFAULT_MCP_TOKEN_TTL_MS),
             };
             if cancel.is_cancelled() {
-                cleanup_on_cancel(None);
+                cleanup_on_cancel(None, None);
                 return Ok(());
             }
-            let raw_token = self.mcp_registry.issue_token(&acp_session_id, claims)?;
+            // Bind MCP token lifetime strictly to this unique spawned process instance so an old
+            // turn's cleanup or failed cold-spawn can NEVER revoke a warm process's MCP token.
+            let live_process_id = format!("proc-{}", self.next_id());
+            let raw_token = self.mcp_registry.issue_token(&live_process_id, claims)?;
+            struct UninsertedProcTokenGuard<'a> {
+                server: &'a AppServer,
+                proc_id: Option<String>,
+            }
+            impl Drop for UninsertedProcTokenGuard<'_> {
+                fn drop(&mut self) {
+                    if let Some(pid) = self.proc_id.take() {
+                        self.server.mcp_registry.revoke_session(&pid);
+                    }
+                }
+            }
+            let mut proc_token_guard = UninsertedProcTokenGuard {
+                server: self,
+                proc_id: Some(live_process_id.clone()),
+            };
             let mcp_bridge = McpBridgeConfig::new(
                 self.cli.to_string_lossy().into_owned(),
                 raw_token,
@@ -4048,25 +4203,21 @@ impl AppServer {
             let sess = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    cleanup_on_cancel(Some(&acp_session_id));
                     return Ok(());
                 }
                 r = transport.connect(&launch_cfg) => r?,
             };
             if cancel.is_cancelled() {
-                cleanup_on_cancel(Some(&acp_session_id));
                 return Ok(());
             }
             let init = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    cleanup_on_cancel(Some(&acp_session_id));
                     return Ok(());
                 }
                 r = sess.initialize(AcpInitializeParams::default()) => r?,
             };
             if cancel.is_cancelled() {
-                cleanup_on_cancel(Some(&acp_session_id));
                 return Ok(());
             }
 
@@ -4084,7 +4235,6 @@ impl AppServer {
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => {
-                            cleanup_on_cancel(Some(&acp_session_id));
                             return Ok(());
                         }
                         res = &mut load_fut => break res,
@@ -4109,7 +4259,6 @@ impl AppServer {
                     }
                 };
                 if cancel.is_cancelled() {
-                    cleanup_on_cancel(Some(&acp_session_id));
                     return Ok(());
                 }
                 match load_res {
@@ -4152,17 +4301,21 @@ impl AppServer {
                         };
                         (resolved, false)
                     }
-                    Err(_) => {
+                    Err(load_err) => {
+                        // If the transport closed / EOF'd during `session/load`, fail cleanly
+                        // rather than attempting `session/new` on a dead pipe.
+                        let msg_lower = load_err.to_string().to_ascii_lowercase();
+                        if msg_lower.contains("closed") || msg_lower.contains("eof") {
+                            return Err(load_err);
+                        }
                         let created = tokio::select! {
                             biased;
                             _ = cancel.cancelled() => {
-                                cleanup_on_cancel(Some(&acp_session_id));
                                 return Ok(());
                             }
                             r = sess.session_new(launch_cfg.session_new_params()) => r?,
                         };
                         if cancel.is_cancelled() {
-                            cleanup_on_cancel(Some(&acp_session_id));
                             return Ok(());
                         }
                         let caps = AcpAgentCapabilities::from_handshake(&init, Some(&created));
@@ -4174,13 +4327,11 @@ impl AppServer {
                 let created = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
-                        cleanup_on_cancel(Some(&acp_session_id));
                         return Ok(());
                     }
                     r = sess.session_new(launch_cfg.session_new_params()) => r?,
                 };
                 if cancel.is_cancelled() {
-                    cleanup_on_cancel(Some(&acp_session_id));
                     return Ok(());
                 }
                 let caps = AcpAgentCapabilities::from_handshake(&init, Some(&created));
@@ -4207,20 +4358,23 @@ impl AppServer {
                 &available_models,
             );
             if let Some(ref model_id) = resolved_model_id {
-                tokio::select! {
+                let set_model_res = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
-                        cleanup_on_cancel(Some(&acp_session_id));
                         return Ok(());
                     }
-                    _ = sess.session_set_model(AcpSessionSetModelParams {
+                    r = sess.session_set_model(AcpSessionSetModelParams {
                         session_id: provider_id.clone(),
                         model_id: model_id.clone(),
-                    }) => {}
-                }
+                    }) => r,
+                };
                 if cancel.is_cancelled() {
-                    cleanup_on_cancel(Some(&acp_session_id));
                     return Ok(());
+                }
+                if let Err(err) = set_model_res
+                    && !is_acp_method_not_found(&err)
+                {
+                    return Err(err);
                 }
             }
             let resolved_mode_id = resolve_effective_mode_id(
@@ -4230,34 +4384,40 @@ impl AppServer {
                 &available_modes,
             );
             if let Some(ref mode_id) = resolved_mode_id {
-                tokio::select! {
+                let set_mode_res = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
-                        cleanup_on_cancel(Some(&acp_session_id));
                         return Ok(());
                     }
-                    _ = sess.session_set_mode(AcpSessionSetModeParams {
+                    r = sess.session_set_mode(AcpSessionSetModeParams {
                         session_id: provider_id.clone(),
                         mode_id: mode_id.clone(),
-                    }) => {}
-                }
+                    }) => r,
+                };
                 if cancel.is_cancelled() {
-                    cleanup_on_cancel(Some(&acp_session_id));
                     return Ok(());
+                }
+                if let Err(err) = set_mode_res
+                    && !is_acp_method_not_found(&err)
+                {
+                    return Err(err);
                 }
             }
             if resolved_effort.is_some() {
-                tokio::select! {
+                let set_effort_res = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
-                        cleanup_on_cancel(Some(&acp_session_id));
                         return Ok(());
                     }
-                    _ = sess.set_reasoning_effort(resolved_effort.clone()) => {}
-                }
+                    r = sess.set_reasoning_effort(resolved_effort.clone()) => r,
+                };
                 if cancel.is_cancelled() {
-                    cleanup_on_cancel(Some(&acp_session_id));
                     return Ok(());
+                }
+                if let Err(err) = set_effort_res
+                    && !is_acp_method_not_found(&err)
+                {
+                    return Err(err);
                 }
             }
 
@@ -4277,14 +4437,15 @@ impl AppServer {
             let displaced = {
                 let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
                 if cancel.is_cancelled() {
-                    drop(live_map);
-                    self.mcp_registry.revoke_session(&acp_session_id);
                     return Ok(());
                 }
+                // Ownership of `live_process_id`'s MCP token transfers to `LiveAcpSession`.
+                proc_token_guard.proc_id = None;
                 live_map.insert(
                     thread.id.clone(),
                     LiveAcpSession {
                         thread_id: thread.id.clone(),
+                        live_process_id: live_process_id.clone(),
                         acp_session_id: acp_session_id.clone(),
                         provider_session_id: provider_id.clone(),
                         backend_kind,
@@ -4298,10 +4459,12 @@ impl AppServer {
                         active_reasoning_effort: resolved_effort,
                         active_orchestrator: effective_orchestrator,
                         session: Arc::clone(&sess),
-                        active_turn: true,
-                        invalidated: false,
-                        active_msg_id: Some(assistant_msg_id.clone()),
-                        async_msg_id: None,
+                        phase: AcpSessionPhase::Connecting {
+                            live_process_id,
+                            acp_session_id: acp_session_id.clone(),
+                            active_msg_id: assistant_msg_id.clone(),
+                            invalidated: false,
+                        },
                         last_async_activity_ms: 0,
                         pump_cmd_tx: pump_cmd_tx.clone(),
                         session_cancel: session_cancel.clone(),
@@ -4313,13 +4476,8 @@ impl AppServer {
                 )
             };
             if let Some(old) = displaced {
-                let displaced_state =
-                    (old.acp_session_id != acp_session_id).then_some(AcpSessionState::Closed);
-                self.cleanup_evicted_live_session(
-                    old,
-                    ChatMessageStatus::Completed,
-                    displaced_state,
-                );
+                let mark_closed = old.acp_session_id != acp_session_id;
+                self.cleanup_evicted_live_session(old, mark_closed);
             }
             self.spawn_acp_session_pump(
                 thread.clone(),
@@ -4354,7 +4512,7 @@ impl AppServer {
         };
 
         if cancel.is_cancelled() {
-            cleanup_on_cancel(None);
+            cleanup_on_cancel(None, Some(&pump_cmd_tx));
             return Ok(());
         }
 
@@ -4368,7 +4526,7 @@ impl AppServer {
             &cancel,
         )?;
         if !transitioned {
-            cleanup_on_cancel(None);
+            cleanup_on_cancel(None, Some(&pump_cmd_tx));
             if cancel.is_cancelled() {
                 self.finalize_acp_turn(
                     &assistant_msg_id,
@@ -4377,6 +4535,8 @@ impl AppServer {
                     ChatMessageStatus::Interrupted,
                     AcpSessionState::Interrupted,
                     None,
+                    false,
+                    false,
                 );
             } else {
                 self.mark_acp_turn_failed(
@@ -4418,7 +4578,7 @@ impl AppServer {
         };
 
         // If the persistent pump already observed session close before `session/prompt`
-        // dispatch, evict cleanly and fail this turn (unless cancelling/stopping/crashing).
+        // dispatch, transition via `StreamClosed` and fail this turn (unless stopping/crashing).
         match turn_closed_rx.try_recv() {
             Ok(err_msg) => {
                 if self.stopped() || self.sim_abrupt_crash.load(Ordering::SeqCst) {
@@ -4426,21 +4586,27 @@ impl AppServer {
                 }
                 let removed = {
                     let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
-                    if live_map.get(&thread.id).is_some_and(|e| {
-                        e.active_msg_id.as_deref() == Some(assistant_msg_id.as_str())
-                    }) {
+                    if live_map
+                        .get(&thread.id)
+                        .is_some_and(|e| e.phase.active_msg_id() == Some(assistant_msg_id.as_str()))
+                    {
                         live_map.remove(&thread.id)
                     } else {
                         None
                     }
                 };
-                if let Some(old) = removed {
-                    self.cleanup_evicted_live_session(old, ChatMessageStatus::Completed, None);
+                if let Some(mut old) = removed {
+                    let effects = old
+                        .phase
+                        .transition(AcpMachineEvent::StreamClosed { reason: err_msg });
+                    self.execute_acp_machine_effects(
+                        &thread.id,
+                        old.backend_kind,
+                        Some(&mut old),
+                        effects,
+                    );
                 }
-                if cancel.is_cancelled() {
-                    return Ok(());
-                }
-                anyhow::bail!(err_msg);
+                return Ok(());
             }
             Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                 if self.stopped() || self.sim_abrupt_crash.load(Ordering::SeqCst) {
@@ -4448,28 +4614,46 @@ impl AppServer {
                 }
                 let removed = {
                     let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
-                    if live_map.get(&thread.id).is_some_and(|e| {
-                        e.active_msg_id.as_deref() == Some(assistant_msg_id.as_str())
-                    }) {
+                    if live_map
+                        .get(&thread.id)
+                        .is_some_and(|e| e.phase.active_msg_id() == Some(assistant_msg_id.as_str()))
+                    {
                         live_map.remove(&thread.id)
                     } else {
                         None
                     }
                 };
-                if let Some(old) = removed {
-                    self.cleanup_evicted_live_session(old, ChatMessageStatus::Completed, None);
+                if let Some(mut old) = removed {
+                    let effects = old.phase.transition(AcpMachineEvent::StreamClosed {
+                        reason: "ACP session closed before session/prompt".to_owned(),
+                    });
+                    self.execute_acp_machine_effects(
+                        &thread.id,
+                        old.backend_kind,
+                        Some(&mut old),
+                        effects,
+                    );
                 }
-                if cancel.is_cancelled() {
-                    return Ok(());
-                }
-                anyhow::bail!("ACP session closed before session/prompt");
+                return Ok(());
             }
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
         }
 
         if cancel.is_cancelled() {
-            cleanup_on_cancel(None);
+            cleanup_on_cancel(None, Some(&pump_cmd_tx));
             return Ok(());
+        }
+
+        // Transition state machine into `RunningPrompt` before dispatching `session/prompt`.
+        {
+            let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
+            if let Some(live) = live_map.get_mut(&thread.id)
+                && live.phase.active_msg_id() == Some(assistant_msg_id.as_str())
+            {
+                let _ = live.phase.transition(AcpMachineEvent::PromptStarted {
+                    supports_native_steer: session.supports_native_steer(),
+                });
+            }
         }
 
         // Capture pre-turn Git state concurrently off the prompt-dispatch critical path so
@@ -4520,36 +4704,97 @@ impl AppServer {
             }
         };
 
-        // Release active_turn flag on the warm session (or remove on error/cancel).
-        match final_res {
-            Ok(prompt_res) => {
-                // Flush all trailing buffered frames from the wire reader onto `assistant_msg_id`
-                // and hold Idle transitions until `finalize_acp_turn` + `active_turn = false` finish.
-                let (flushed_tx, flushed_rx) = tokio::sync::oneshot::channel();
-                let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
-                let pump_alive = if pump_cmd_tx
-                    .send(AcpPumpCmd::EndTurnAndPark {
-                        flushed_tx,
-                        resume_rx,
-                    })
-                    .is_ok()
-                {
-                    matches!(flushed_rx.await, Ok(true))
+        // Determine whether `final_res` represents a healthy settle (`Ok(stop_reason)` OR
+        // standard JSON-RPC cancellation error while cancelling) vs an unexpected failure/EOF.
+        let settled_cancelled = match &final_res {
+            Ok(prompt_res) => Some(prompt_res.parsed_stop_reason() == AcpStopReason::Cancelled),
+            Err(err) => {
+                let is_cancelling = cancel.is_cancelled()
+                    || self
+                        .acp_runtime
+                        .live_sessions
+                        .lock()
+                        .unwrap()
+                        .get(&thread.id)
+                        .is_some_and(|e| {
+                            e.phase.active_msg_id() == Some(assistant_msg_id.as_str())
+                                && e.phase.is_cancelling()
+                        });
+                if is_cancelling && is_acp_cancel_error(err) {
+                    Some(true)
                 } else {
-                    false
-                };
-
-                let stop = prompt_res.parsed_stop_reason();
-                let (msg_status, sess_state) = match stop {
-                    AcpStopReason::Cancelled => {
-                        (ChatMessageStatus::Interrupted, AcpSessionState::Interrupted)
-                    }
-                    _ => (ChatMessageStatus::Completed, AcpSessionState::Idle),
-                };
-                if msg_status == ChatMessageStatus::Completed && backend_kind == AcpBackendKind::Agy
-                {
-                    let _ = self.poll_swarm_observations(&thread.id);
+                    None
                 }
+            }
+        };
+
+        if let Some(was_cancelled) = settled_cancelled {
+            // Flush all trailing buffered frames from the wire reader onto `assistant_msg_id`
+            // and hold Idle transitions until `finalize_acp_turn` + state transition finish.
+            let (flushed_tx, flushed_rx) = tokio::sync::oneshot::channel();
+            let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+            let pump_alive = if pump_cmd_tx
+                .send(AcpPumpCmd::EndTurnAndPark {
+                    flushed_tx,
+                    resume_rx,
+                })
+                .is_ok()
+            {
+                matches!(flushed_rx.await, Ok(true))
+            } else {
+                false
+            };
+
+            if !was_cancelled && backend_kind == AcpBackendKind::Agy {
+                let _ = self.poll_swarm_observations(&thread.id);
+            }
+
+            let (effects, dead_session, cancel_settle_tx) = {
+                let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
+                if let Some(live) = live_map.get_mut(&thread.id)
+                    && live.phase.active_msg_id() == Some(assistant_msg_id.as_str())
+                {
+                    let close_reason = live.closed_reason.clone();
+                    let effs = live.phase.transition(AcpMachineEvent::PromptSettled {
+                        cancelled: was_cancelled,
+                        pump_alive,
+                        close_reason,
+                    });
+                    let settle_tx = live.cancelling.take();
+                    if live.phase.is_dead() {
+                        (effs, live_map.remove(&thread.id), settle_tx)
+                    } else {
+                        (effs, None, settle_tx)
+                    }
+                } else {
+                    (Vec::new(), None, None)
+                }
+            };
+
+            let keep_parked = effects
+                .iter()
+                .any(|e| matches!(e, AcpMachineEffect::KeepPumpParkedForSteer));
+            let has_finalize_effect = effects
+                .iter()
+                .any(|e| matches!(e, AcpMachineEffect::FinalizeActiveTurn { .. }));
+
+            if let Some(mut old) = dead_session {
+                self.execute_acp_machine_effects(
+                    &thread.id,
+                    old.backend_kind,
+                    Some(&mut old),
+                    effects,
+                );
+            } else {
+                self.execute_acp_machine_effects(&thread.id, backend_kind, None, effects);
+            }
+
+            if !has_finalize_effect {
+                let (msg_status, sess_state) = if was_cancelled {
+                    (ChatMessageStatus::Interrupted, AcpSessionState::Interrupted)
+                } else {
+                    (ChatMessageStatus::Completed, AcpSessionState::Idle)
+                };
                 self.finalize_acp_turn(
                     &assistant_msg_id,
                     &thread.id,
@@ -4557,132 +4802,107 @@ impl AppServer {
                     msg_status,
                     sess_state,
                     None,
+                    false,
+                    false,
                 );
-                let mut evicted_on_invalidation = None;
-                let mut evicted_on_close = None;
-                let mut cancel_settle_tx = None;
-                {
-                    let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
-                    if let Some(live) = live_map.get_mut(&thread.id)
-                        && live.active_msg_id.as_deref() == Some(assistant_msg_id.as_str())
+            }
+
+            // Resume pump in `PumpMode::Idle` (`true`) OR keep in `PumpMode::Parked` (`false`)
+            // when a steer is pending so zero `Idle` window / ghost `async_msg_id` can occur!
+            let _ = resume_tx.send(!keep_parked);
+            if let Some(tx) = cancel_settle_tx {
+                let _ = tx.send(true);
+            }
+
+            if !was_cancelled
+                && !cancel.is_cancelled()
+                && !self.sim_abrupt_crash.load(Ordering::SeqCst)
+                && let Some(before_handle) = git_before_task
+            {
+                let srv = Arc::clone(self);
+                let tid = thread.id.clone();
+                let mid = assistant_msg_id.clone();
+                let sid = acp_session_id.clone();
+                let cancel_git = cancel.clone();
+                tokio::spawn(async move {
+                    if srv.sim_abrupt_crash.load(Ordering::SeqCst)
+                        || cancel_git.is_cancelled()
+                        || !srv.can_attach_post_turn_git_changes(&tid, &mid, &sid)
                     {
-                        live.active_turn = false;
-                        live.active_msg_id = None;
-                        cancel_settle_tx = live.cancelling.take();
-                        if live.invalidated {
-                            evicted_on_invalidation = live_map.remove(&thread.id);
-                        } else if !pump_alive || live.closed_reason.is_some() {
-                            evicted_on_close = live_map.remove(&thread.id);
-                        }
+                        return;
                     }
-                }
-                // Resume the persistent event pump in Idle mode now that the turn is finalized.
-                let _ = resume_tx.send(());
-                if let Some(tx) = cancel_settle_tx {
-                    let _ = tx.send(true);
-                }
-                if let Some(old) = evicted_on_close {
-                    self.cleanup_evicted_live_session(
-                        old,
-                        ChatMessageStatus::Completed,
-                        Some(AcpSessionState::Closed),
-                    );
-                }
-                if let Some(old) = evicted_on_invalidation {
-                    old.signal_evicted();
-                    self.mcp_registry.revoke_session(&old.acp_session_id);
-                    let clear_now = self.now_ms();
-                    let _ = self.store.lock().unwrap().write_topic("chat", |db| {
-                        if let Some(mut sess) = db.latest_acp_session_for_thread(&thread.id)?
-                            && !sess.state.is_active()
-                        {
-                            sess.provider_session_id = None;
-                            sess.state = AcpSessionState::Closed;
-                            sess.generation = sess.generation.saturating_add(1);
-                            sess.updated_at = clear_now;
-                            db.save_acp_session(&sess)?;
-                        }
-                        Ok(())
-                    });
-                }
-                if msg_status == ChatMessageStatus::Completed
-                    && !cancel.is_cancelled()
-                    && !self.sim_abrupt_crash.load(Ordering::SeqCst)
-                    && let Some(before_handle) = git_before_task
-                {
-                    let srv = Arc::clone(self);
-                    let tid = thread.id.clone();
-                    let mid = assistant_msg_id.clone();
-                    let sid = acp_session_id.clone();
-                    let cancel_git = cancel.clone();
-                    tokio::spawn(async move {
+                    if let Ok(git_before) = before_handle.await
+                        && !git_before.is_empty()
+                    {
                         if srv.sim_abrupt_crash.load(Ordering::SeqCst)
                             || cancel_git.is_cancelled()
                             || !srv.can_attach_post_turn_git_changes(&tid, &mid, &sid)
                         {
                             return;
                         }
-                        if let Ok(git_before) = before_handle.await
-                            && !git_before.is_empty()
-                        {
-                            if srv.sim_abrupt_crash.load(Ordering::SeqCst)
-                                || cancel_git.is_cancelled()
-                                || !srv.can_attach_post_turn_git_changes(&tid, &mid, &sid)
-                            {
-                                return;
-                            }
-                            if srv.inline_workers {
-                                srv.attach_observed_git_changes_to_message(
+                        if srv.inline_workers {
+                            srv.attach_observed_git_changes_to_message(
+                                &tid,
+                                &mid,
+                                &sid,
+                                &cancel_git,
+                                &git_before,
+                            );
+                        } else {
+                            let srv_blocking = Arc::clone(&srv);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                srv_blocking.attach_observed_git_changes_to_message(
                                     &tid,
                                     &mid,
                                     &sid,
                                     &cancel_git,
                                     &git_before,
                                 );
-                            } else {
-                                let srv_blocking = Arc::clone(&srv);
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    srv_blocking.attach_observed_git_changes_to_message(
-                                        &tid,
-                                        &mid,
-                                        &sid,
-                                        &cancel_git,
-                                        &git_before,
-                                    );
-                                })
-                                .await;
-                            }
+                            })
+                            .await;
                         }
-                    });
-                }
-                Ok(())
-            }
-            Err(err) => {
-                // On graceful server stop or simulated abrupt crash, return `Ok(())` so
-                // `ActiveTurnGuard::drop` performs canonical shutdown (`Interrupted`, preserving
-                // channel reply notices and `MergeBatch` `running`) or crash no-op recovery.
-                if self.stopped() || self.sim_abrupt_crash.load(Ordering::SeqCst) {
-                    return Ok(());
-                }
-                let removed = {
-                    let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
-                    if live_map.get(&thread.id).is_some_and(|e| {
-                        e.active_msg_id.as_deref() == Some(assistant_msg_id.as_str())
-                    }) {
-                        live_map.remove(&thread.id)
-                    } else {
-                        None
                     }
-                };
-                if let Some(old) = removed {
-                    old.signal_evicted();
-                    self.mcp_registry.revoke_session(&old.acp_session_id);
-                }
-                if cancel.is_cancelled() {
-                    return Ok(());
-                }
-                Err(err)
+                });
             }
+            Ok(())
+        } else {
+            let err = final_res.unwrap_err();
+            // On graceful server stop or simulated abrupt crash, return `Ok(())` so
+            // `ActiveTurnGuard::drop` performs canonical shutdown (`Interrupted`, preserving
+            // channel reply notices and `MergeBatch` `running`) or crash no-op recovery.
+            if self.stopped() || self.sim_abrupt_crash.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let removed = {
+                let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
+                if live_map
+                    .get(&thread.id)
+                    .is_some_and(|e| e.phase.active_msg_id() == Some(assistant_msg_id.as_str()))
+                {
+                    live_map.remove(&thread.id)
+                } else {
+                    None
+                }
+            };
+            if let Some(mut old) = removed {
+                let reason = err.to_string();
+                let effects = old
+                    .phase
+                    .transition(AcpMachineEvent::PromptFailed { reason });
+                self.execute_acp_machine_effects(
+                    &thread.id,
+                    old.backend_kind,
+                    Some(&mut old),
+                    effects,
+                );
+                // If this was a cancelled turn whose transport died, we already finalized cleanly
+                // via the state machine (no double-call to `mark_acp_turn_failed`).
+                return Ok(());
+            }
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            Err(err)
         }
     }
 
@@ -4818,9 +5038,9 @@ impl AppServer {
                                         live.closed_reason = Some(reason.clone());
                                     }
                                 }
-                                mode = PumpMode::Idle;
+                                mode = PumpMode::Parked;
                                 let _ = flushed_tx.send(closed_err.is_none());
-                                tokio::select! {
+                                let resume_to_idle = tokio::select! {
                                     biased;
                                     _ = session_cancel.cancelled() => {
                                         break;
@@ -4835,9 +5055,10 @@ impl AppServer {
                                             }
                                             break;
                                         }
+                                        false
                                     }
-                                    _ = resume_rx => {}
-                                }
+                                    r = resume_rx => matches!(r, Ok(true)),
+                                };
                                 if let Some(reason) = closed_err {
                                     server.handle_pump_closed(
                                         &mut mode,
@@ -4846,6 +5067,9 @@ impl AppServer {
                                         reason,
                                     );
                                     break;
+                                }
+                                if resume_to_idle {
+                                    mode = PumpMode::Idle;
                                 }
                             }
                         }
@@ -5032,7 +5256,7 @@ impl AppServer {
                         let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
                         if let Some(live) = live_map.get_mut(&idle_thread.id)
                             && live.acp_session_id == idle_acp_session_id
-                            && live.async_msg_id.as_deref() == Some(async_msg_id.as_str())
+                            && live.phase.async_msg_id() == Some(async_msg_id.as_str())
                         {
                             live.last_async_activity_ms = now_ms;
                         }
@@ -5062,7 +5286,7 @@ impl AppServer {
                         let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
                         if let Some(live) = live_map.get_mut(&idle_thread.id)
                             && live.acp_session_id == idle_acp_session_id
-                            && live.async_msg_id.as_deref() == Some(async_msg_id.as_str())
+                            && live.phase.async_msg_id() == Some(async_msg_id.as_str())
                         {
                             live.last_async_activity_ms = now_ms;
                         }
@@ -5107,18 +5331,25 @@ impl AppServer {
                         .is_some_and(|e| e.acp_session_id == acp_session_id)
                     {
                         if let Some(live) = live_map.get_mut(thread_id) {
-                            live.closed_reason = Some(reason);
+                            live.closed_reason = Some(reason.clone());
                         }
                         live_map.remove(thread_id)
                     } else {
                         None
                     }
                 };
-                if let Some(old) = removed {
-                    self.cleanup_evicted_live_session(
-                        old,
-                        ChatMessageStatus::Completed,
-                        Some(AcpSessionState::Closed),
+                if let Some(mut old) = removed {
+                    // Route idle/parked unexpected EOF through the abstract state machine so
+                    // any streaming `async_msg_id` is marked `Failed` (NEVER `Completed`) and
+                    // `AcpSessionRecord` converges to `Failed` with `last_error`.
+                    let effects = old
+                        .phase
+                        .transition(AcpMachineEvent::StreamClosed { reason });
+                    self.execute_acp_machine_effects(
+                        thread_id,
+                        old.backend_kind,
+                        Some(&mut old),
+                        effects,
                     );
                 }
             }
@@ -5130,19 +5361,16 @@ impl AppServer {
             let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
             if live_map
                 .get(thread_id)
-                .is_some_and(|e| e.acp_session_id == acp_session_id && !e.active_turn)
+                .is_some_and(|e| e.acp_session_id == acp_session_id && !e.phase.has_active_turn())
             {
                 live_map.remove(thread_id)
             } else {
                 None
             }
         };
-        if let Some(old) = removed {
-            self.cleanup_evicted_live_session(
-                old,
-                ChatMessageStatus::Interrupted,
-                Some(AcpSessionState::Interrupted),
-            );
+        if let Some(mut old) = removed {
+            let effects = old.phase.transition(AcpMachineEvent::ServerStop);
+            self.execute_acp_machine_effects(thread_id, old.backend_kind, Some(&mut old), effects);
         }
     }
 
@@ -5161,75 +5389,186 @@ impl AppServer {
         }
     }
 
-    fn cleanup_evicted_live_session(
+    /// Unified side-effect executor for [`AcpSessionPhase::transition`].
+    ///
+    /// All lifecycle transitions (`drive_acp_turn`, `ActiveTurnGuard::drop`, `handle_pump_closed`,
+    /// `handle_pump_server_stop`, `cleanup_evicted_live_session`, `cancel_acp_turn_inner_mode`)
+    /// route through this single executor so process eviction, process-scoped MCP token
+    /// revocation, permission cancellation, and DB/hook convergence never diverge.
+    fn execute_acp_machine_effects(
         &self,
-        old: LiveAcpSession,
-        msg_status: ChatMessageStatus,
-        target_sess_state: Option<AcpSessionState>,
+        thread_id: &str,
+        backend_kind: AcpBackendKind,
+        mut live_opt: Option<&mut LiveAcpSession>,
+        effects: Vec<AcpMachineEffect>,
     ) {
-        old.signal_evicted();
-        self.mcp_registry.revoke_session(&old.acp_session_id);
-        if let Ok(mut folded) = self.acp_runtime.folded_swarm_tool_calls.lock() {
-            folded.remove(&format!("__idle_session__:{}", old.acp_session_id));
-        }
-        let thread_id = old.thread_id;
-        let acp_session_id = old.acp_session_id;
-        let backend_kind = old.backend_kind;
-        if let Some(async_mid) = old.async_msg_id {
-            self.finalize_async_acp_message(
-                &async_mid,
-                &thread_id,
-                &acp_session_id,
-                backend_kind,
-                msg_status,
-                target_sess_state,
-            );
-        } else {
-            let cancelled_responders: Vec<Arc<PermissionResponder>> = {
-                let mut perms = self
-                    .acp_runtime
-                    .pending_permissions
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let mut out = Vec::new();
-                perms.retain(|_, v| {
-                    if v.acp_session_id == acp_session_id {
-                        out.push(Arc::clone(&v.responder));
-                        false
-                    } else {
-                        true
-                    }
-                });
-                out
-            };
-            self.cancel_permission_responders(cancelled_responders);
-            if let Some(new_state) = target_sess_state {
-                let now_ms = self.now_ms();
-                let _ = self.store.lock().unwrap().write_topic("chat", |db| {
-                    if let Some(mut sess) = db.get_acp_session(&acp_session_id)? {
-                        let should_update = match new_state {
-                            AcpSessionState::Closed => {
-                                sess.state != AcpSessionState::Starting
-                                    && sess.state != AcpSessionState::Closed
+        for effect in effects {
+            match effect {
+                AcpMachineEffect::SendSessionCancel => {
+                    if let Some(live) = live_opt.as_deref() {
+                        let drop_cancel_wire = self
+                            .check_failpoint("acp.cancel.drop_wire_notification")
+                            .is_err();
+                        if !drop_cancel_wire {
+                            let session_bg = Arc::clone(&live.session);
+                            let provider_bg = live.provider_session_id.clone();
+                            let spawned = self.spawn_bg(async move {
+                                let _ = session_bg
+                                    .session_cancel(AcpSessionCancelParams {
+                                        session_id: provider_bg,
+                                    })
+                                    .await;
+                            });
+                            if !spawned && let Ok(handle) = tokio::runtime::Handle::try_current() {
+                                let session = Arc::clone(&live.session);
+                                let provider_id = live.provider_session_id.clone();
+                                handle.spawn(async move {
+                                    let _ = session
+                                        .session_cancel(AcpSessionCancelParams {
+                                            session_id: provider_id,
+                                        })
+                                        .await;
+                                });
                             }
-                            AcpSessionState::Interrupted => sess.state.is_active(),
-                            AcpSessionState::Idle => {
-                                sess.state != AcpSessionState::Starting
-                                    && sess.state != AcpSessionState::Closed
-                            }
-                            _ => false,
-                        };
-                        if should_update {
-                            sess.state = new_state;
-                            sess.updated_at = now_ms;
-                            db.save_acp_session(&sess)?;
                         }
                     }
-                    let _ = db.supersede_orphaned_permission_actions(now_ms)?;
-                    Ok(())
-                });
+                }
+                AcpMachineEffect::ArmCancelSettleSignal => {
+                    if let Some(live) = live_opt.as_deref_mut() {
+                        live.arm_cancel_settle_signal();
+                    }
+                }
+                AcpMachineEffect::NotifyCancelSettled => {
+                    if let Some(live) = live_opt.as_deref_mut() {
+                        live.notify_cancel_settled();
+                    }
+                }
+                AcpMachineEffect::KeepPumpParkedForSteer | AcpMachineEffect::ResumePumpIdle => {
+                    // Handled by `drive_acp_turn`'s `EndTurnAndPark` resume channel.
+                }
+                AcpMachineEffect::SignalProcessEvicted => {
+                    if let Some(live) = live_opt.as_deref() {
+                        live.signal_evicted();
+                        if let Ok(mut folded) = self.acp_runtime.folded_swarm_tool_calls.lock() {
+                            folded.remove(&format!("__idle_session__:{}", live.acp_session_id));
+                        }
+                    }
+                }
+                AcpMachineEffect::RevokeMcpToken { live_process_id } => {
+                    self.mcp_registry.revoke_session(&live_process_id);
+                }
+                AcpMachineEffect::CancelPendingPermissions { acp_session_id } => {
+                    let cancelled_responders: Vec<Arc<PermissionResponder>> = {
+                        let mut perms = self
+                            .acp_runtime
+                            .pending_permissions
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let mut out = Vec::new();
+                        perms.retain(|_, v| {
+                            if v.acp_session_id == acp_session_id || v.thread_id == thread_id {
+                                out.push(Arc::clone(&v.responder));
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        out
+                    };
+                    self.cancel_permission_responders(cancelled_responders);
+                }
+                AcpMachineEffect::FinalizeActiveTurn {
+                    msg_id,
+                    acp_session_id,
+                    msg_status,
+                    session_state,
+                    error,
+                    unexpected_exit,
+                    preserve_merge_batch_running,
+                } => {
+                    self.finalize_acp_turn(
+                        &msg_id,
+                        thread_id,
+                        &acp_session_id,
+                        msg_status,
+                        session_state,
+                        error,
+                        unexpected_exit,
+                        preserve_merge_batch_running,
+                    );
+                }
+                AcpMachineEffect::FinalizeAsyncMessage {
+                    msg_id,
+                    acp_session_id,
+                    msg_status,
+                    session_state,
+                    error,
+                } => {
+                    self.finalize_async_acp_message(
+                        &msg_id,
+                        thread_id,
+                        &acp_session_id,
+                        backend_kind,
+                        msg_status,
+                        session_state,
+                        error,
+                    );
+                }
+                AcpMachineEffect::UpdateSessionState {
+                    acp_session_id,
+                    state,
+                    error,
+                    clear_provider_session_id,
+                } => {
+                    let now_ms = self.now_ms();
+                    let _ = self.store.lock().unwrap().write_topic("chat", |db| {
+                        if let Some(mut sess) = db.get_acp_session(&acp_session_id)? {
+                            let should_update = match state {
+                                AcpSessionState::Closed => {
+                                    clear_provider_session_id
+                                        || (sess.state != AcpSessionState::Starting
+                                            && sess.state != AcpSessionState::Closed)
+                                }
+                                AcpSessionState::Interrupted => sess.state.is_active(),
+                                AcpSessionState::Failed => {
+                                    sess.state != AcpSessionState::Starting
+                                        && sess.state != AcpSessionState::Closed
+                                }
+                                AcpSessionState::Idle => {
+                                    sess.state != AcpSessionState::Starting
+                                        && sess.state != AcpSessionState::Closed
+                                }
+                                _ => false,
+                            };
+                            if should_update {
+                                sess.state = state;
+                                if let Some(ref err) = error {
+                                    sess.last_error = Some(err.clone());
+                                }
+                                if clear_provider_session_id {
+                                    sess.provider_session_id = None;
+                                    sess.generation = sess.generation.saturating_add(1);
+                                }
+                                sess.updated_at = now_ms;
+                                db.save_acp_session(&sess)?;
+                            }
+                        }
+                        let _ = db.supersede_orphaned_permission_actions(now_ms)?;
+                        Ok(())
+                    });
+                    self.wake_runtime();
+                }
             }
         }
+    }
+
+    fn cleanup_evicted_live_session(&self, mut old: LiveAcpSession, mark_session_closed: bool) {
+        let thread_id = old.thread_id.clone();
+        let backend_kind = old.backend_kind;
+        let effects = old.phase.transition(AcpMachineEvent::EvictNormal {
+            mark_session_closed,
+        });
+        self.execute_acp_machine_effects(&thread_id, backend_kind, Some(&mut old), effects);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5259,11 +5598,11 @@ impl AppServer {
                 return;
             };
             if live.acp_session_id != acp_session_id
-                || (!allow_when_active_turn && live.active_turn)
+                || (!allow_when_active_turn && live.phase.has_active_turn())
             {
                 return;
             }
-            live.async_msg_id.clone()
+            live.phase.async_msg_id().map(str::to_owned)
         };
 
         if let Some(ref existing_mid) = existing_async_msg {
@@ -5279,7 +5618,7 @@ impl AppServer {
                     let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
                     if let Some(live) = live_map.get_mut(thread_id)
                         && live.acp_session_id == acp_session_id
-                        && live.async_msg_id.as_deref() == Some(existing_mid.as_str())
+                        && live.phase.async_msg_id() == Some(existing_mid.as_str())
                     {
                         live.last_async_activity_ms = now_ms;
                     }
@@ -5291,9 +5630,9 @@ impl AppServer {
                     let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
                     if let Some(live) = live_map.get_mut(thread_id)
                         && live.acp_session_id == acp_session_id
-                        && live.async_msg_id.as_deref() == Some(existing_mid.as_str())
+                        && live.phase.async_msg_id() == Some(existing_mid.as_str())
                     {
-                        live.async_msg_id = None;
+                        let _ = live.phase.transition(AcpMachineEvent::AsyncMessageSettled);
                     }
                 }
             }
@@ -5545,9 +5884,11 @@ impl AppServer {
                     let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
                     if let Some(live) = live_map.get_mut(thread_id)
                         && live.acp_session_id == acp_session_id
-                        && (allow_when_active_turn || !live.active_turn)
+                        && (allow_when_active_turn || !live.phase.has_active_turn())
                     {
-                        live.async_msg_id = Some(msg.id.clone());
+                        let _ = live.phase.transition(AcpMachineEvent::AsyncMessageOpened {
+                            msg_id: msg.id.clone(),
+                        });
                         live.last_async_activity_ms = now_ms;
                         true
                     } else {
@@ -5582,6 +5923,7 @@ impl AppServer {
                         backend_kind,
                         ChatMessageStatus::Completed,
                         None,
+                        None,
                     );
                 } else {
                     self.wake_runtime();
@@ -5603,11 +5945,11 @@ impl AppServer {
             let live_map = self.acp_runtime.live_sessions.lock().unwrap();
             let live = live_map.get(thread_id)?;
             if live.acp_session_id != acp_session_id
-                || (!allow_when_active_turn && live.active_turn)
+                || (!allow_when_active_turn && live.phase.has_active_turn())
             {
                 return None;
             }
-            live.async_msg_id.clone()
+            live.phase.async_msg_id().map(str::to_owned)
         };
         if let Some(mid) = existing {
             let still_streaming = self
@@ -5663,9 +6005,11 @@ impl AppServer {
             let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
             if let Some(live) = live_map.get_mut(thread_id)
                 && live.acp_session_id == acp_session_id
-                && (allow_when_active_turn || !live.active_turn)
+                && (allow_when_active_turn || !live.phase.has_active_turn())
             {
-                live.async_msg_id = Some(inserted.id.clone());
+                let _ = live.phase.transition(AcpMachineEvent::AsyncMessageOpened {
+                    msg_id: inserted.id.clone(),
+                });
                 live.last_async_activity_ms = now_ms;
                 true
             } else {
@@ -5681,6 +6025,7 @@ impl AppServer {
                 backend_kind,
                 ChatMessageStatus::Completed,
                 None,
+                None,
             );
             return None;
         }
@@ -5688,6 +6033,7 @@ impl AppServer {
         Some(inserted.id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finalize_async_acp_message(
         &self,
         msg_id: &str,
@@ -5696,6 +6042,7 @@ impl AppServer {
         backend_kind: AcpBackendKind,
         msg_status: ChatMessageStatus,
         target_sess_state: Option<AcpSessionState>,
+        error: Option<String>,
     ) {
         if msg_status == ChatMessageStatus::Completed && backend_kind == AcpBackendKind::Agy {
             let _ = self.poll_swarm_observations(thread_id);
@@ -5714,8 +6061,10 @@ impl AppServer {
             let mut out = Vec::new();
             perms.retain(|_, v| {
                 if v.message_id == msg_id
-                    || (target_sess_state == Some(AcpSessionState::Closed)
-                        && v.acp_session_id == acp_session_id)
+                    || (matches!(
+                        target_sess_state,
+                        Some(AcpSessionState::Closed | AcpSessionState::Failed)
+                    ) && v.acp_session_id == acp_session_id)
                 {
                     out.push(Arc::clone(&v.responder));
                     false
@@ -5748,6 +6097,15 @@ impl AppServer {
                                 card.status = "superseded".to_owned();
                             }
                         }
+                        if msg_status == ChatMessageStatus::Failed
+                            && msg.parts.is_empty()
+                            && let Some(ref err_text) = error
+                            && !err_text.trim().is_empty()
+                        {
+                            msg.parts.push(ChatContentPart::Text {
+                                text: err_text.trim().to_owned(),
+                            });
+                        }
                         msg.status = msg_status;
                         msg.updated_at = now_ms;
                         db.update_chat_message(&msg)?;
@@ -5765,11 +6123,18 @@ impl AppServer {
                                 sess.state != AcpSessionState::Starting
                                     && sess.state != AcpSessionState::Closed
                             }
+                            AcpSessionState::Failed => {
+                                sess.state != AcpSessionState::Starting
+                                    && sess.state != AcpSessionState::Closed
+                            }
                             AcpSessionState::Interrupted => sess.state.is_active(),
                             _ => false,
                         };
                         if should_update {
                             sess.state = new_state;
+                            if new_state == AcpSessionState::Failed {
+                                sess.last_error = error.clone();
+                            }
                             sess.updated_at = now_ms;
                             db.save_acp_session(&sess)?;
                         }
@@ -5783,11 +6148,12 @@ impl AppServer {
                                 now_ms,
                             )?
                         } else if target_sess_state.is_some() {
+                            let reason = error.as_deref().unwrap_or("Async ACP wakeup interrupted");
                             db.reconcile_orchestration_for_thread(
                                 thread_id,
                                 Some(acp_session_id),
                                 now_ms,
-                                "Async ACP wakeup interrupted",
+                                reason,
                             )?
                         } else {
                             (0, Vec::new())
@@ -5840,12 +6206,12 @@ impl AppServer {
             live_map
                 .values()
                 .filter_map(|live| {
-                    if !live.active_turn
-                        && let Some(ref mid) = live.async_msg_id
+                    if !live.phase.has_active_turn()
+                        && let Some(mid) = live.phase.async_msg_id()
                     {
                         Some((
                             live.acp_session_id.clone(),
-                            mid.clone(),
+                            mid.to_owned(),
                             live.last_async_activity_ms,
                         ))
                     } else {
@@ -5900,14 +6266,14 @@ impl AppServer {
             live_map
                 .values()
                 .filter_map(|live| {
-                    if !live.active_turn
-                        && let Some(ref mid) = live.async_msg_id
+                    if !live.phase.has_active_turn()
+                        && let Some(mid) = live.phase.async_msg_id()
                     {
                         Some((
                             live.thread_id.clone(),
                             live.acp_session_id.clone(),
                             live.backend_kind,
-                            mid.clone(),
+                            mid.to_owned(),
                             live.last_async_activity_ms,
                         ))
                     } else {
@@ -5978,9 +6344,9 @@ impl AppServer {
                     let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
                     if let Some(live) = live_map.get_mut(&thread_id)
                         && live.acp_session_id == acp_session_id
-                        && live.async_msg_id.as_deref() == Some(async_msg_id.as_str())
+                        && live.phase.async_msg_id() == Some(async_msg_id.as_str())
                     {
-                        live.async_msg_id = None;
+                        let _ = live.phase.transition(AcpMachineEvent::AsyncMessageSettled);
                     }
                     continue;
                 }
@@ -5995,12 +6361,12 @@ impl AppServer {
             let claimed = {
                 let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
                 if let Some(live) = live_map.get_mut(&thread_id)
-                    && !live.active_turn
+                    && !live.phase.has_active_turn()
                     && live.acp_session_id == acp_session_id
-                    && live.async_msg_id.as_deref() == Some(async_msg_id.as_str())
+                    && live.phase.async_msg_id() == Some(async_msg_id.as_str())
                     && now_ms.saturating_sub(live.last_async_activity_ms) >= required_settle_ms
                 {
-                    live.async_msg_id = None;
+                    let _ = live.phase.transition(AcpMachineEvent::AsyncMessageSettled);
                     true
                 } else {
                     false
@@ -6017,6 +6383,7 @@ impl AppServer {
                 backend_kind,
                 ChatMessageStatus::Completed,
                 Some(AcpSessionState::Idle),
+                None,
             );
             settled += 1;
         }
@@ -6383,8 +6750,8 @@ impl AppServer {
             let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
             if let Some(live) = live_map.get_mut(&entry.thread_id)
                 && live.acp_session_id == entry.acp_session_id
-                && !live.active_turn
-                && live.async_msg_id.is_some()
+                && !live.phase.has_active_turn()
+                && live.phase.async_msg_id().is_some()
             {
                 live.last_async_activity_ms = now_ms;
                 true
@@ -6416,6 +6783,36 @@ impl AppServer {
         self.acp_runtime.has_live_session(thread_id)
     }
 
+    /// Read-only inspection of `thread_id`'s current live ACP session phase (for DST/oracle).
+    pub fn live_acp_session_phase(
+        &self,
+        thread_id: &str,
+    ) -> Option<crate::acp_state_machine::AcpSessionPhase> {
+        self.acp_runtime.live_session_phase(thread_id)
+    }
+
+    /// Read-only snapshot of all live ACP sessions for DST/oracle live-DB parity checks.
+    pub fn live_acp_session_snapshots(
+        &self,
+    ) -> Vec<(
+        String,
+        String,
+        String,
+        crate::acp_state_machine::AcpSessionPhase,
+    )> {
+        self.acp_runtime.live_session_snapshots()
+    }
+
+    /// Returns the number of active MCP bearer tokens in the server's token registry.
+    pub fn active_mcp_token_count(&self) -> usize {
+        self.mcp_registry.active_token_count()
+    }
+
+    /// Returns `true` if `raw_token` is currently valid in the server's MCP token registry.
+    pub fn verify_mcp_token(&self, raw_token: &str) -> bool {
+        self.mcp_registry.verify(raw_token).is_ok()
+    }
+
     /// Evicts any warm ACP session for `thread_id`, signals forced abort to any in-flight
     /// prompt loop, and revokes its MCP token. Used by `chat.new_context`, explicit rotation,
     /// and shutdown/error cleanup (NOT by normal `chat.cancel` / `chat.steer`).
@@ -6428,11 +6825,7 @@ impl AppServer {
             .unwrap()
             .remove(thread_id);
         if let Some(old) = removed {
-            self.cleanup_evicted_live_session(
-                old,
-                ChatMessageStatus::Interrupted,
-                Some(AcpSessionState::Closed),
-            );
+            self.cleanup_evicted_live_session(old, true);
         }
     }
 
@@ -6446,7 +6839,183 @@ impl AppServer {
     }
 
     pub(crate) fn cancel_acp_turn_inner(&self, thread_id: &str) -> Result<bool> {
+        let (cancelled, _) = self.cancel_acp_turn_inner_mode(thread_id, CancelMode::Cancel)?;
+        Ok(cancelled)
+    }
+
+    /// Attempts to claim a live `RunningPrompt` session for native in-turn steering (e.g. Codex
+    /// `turn/steer`) without cancelling or respawning the process.
+    ///
+    /// Returns `Some((session, provider_session_id, active_msg_id))` when the live session is in
+    /// `RunningPrompt { supports_native_steer: true, invalidated: false }` and matches any
+    /// caller overrides.
+    pub(crate) fn try_claim_native_steer(
+        &self,
+        thread_id: &str,
+        bot_override: Option<&str>,
+        profile_override: Option<&str>,
+        cwd_override: Option<&str>,
+    ) -> Option<(Arc<dyn StructuredSession>, String, String)> {
         let thread_id = bots::canonical_thread_id(thread_id);
+        let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
+        let entry = live_map.get_mut(thread_id)?;
+        if !entry.phase.can_native_steer() || entry.closed_reason.is_some() {
+            return None;
+        }
+        if let Some(bid) = bot_override
+            && entry.bot_id.as_deref() != Some(bots::canonical_bot_id(bid))
+        {
+            return None;
+        }
+        if let Some(pid) = profile_override
+            && entry.profile_id != pid
+        {
+            return None;
+        }
+        if let Some(cwd) = cwd_override
+            && entry.cwd != cwd
+        {
+            return None;
+        }
+        let active_msg_id = entry.phase.active_msg_id()?.to_owned();
+        let _ = entry.phase.transition(AcpMachineEvent::RequestNativeSteer);
+        Some((
+            Arc::clone(&entry.session),
+            entry.provider_session_id.clone(),
+            active_msg_id,
+        ))
+    }
+
+    /// Releases a claimed native steer transition back to `RunningPrompt` when DB persistence
+    /// failed or resolved idempotently without dispatching a steer RPC.
+    pub(crate) fn release_native_steer_claim(&self, thread_id: &str) {
+        let thread_id = bots::canonical_thread_id(thread_id);
+        let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
+        if let Some(entry) = live_map.get_mut(thread_id) {
+            let _ = entry.phase.transition(AcpMachineEvent::NativeSteerFailed);
+        }
+    }
+
+    /// Executes an already-claimed native steer RPC asynchronously, falling back seamlessly to
+    /// cancel-then-prompt (preserving all inherited hooks) if the backend rejects `turn/steer`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_native_steer_or_fallback(
+        self: &Arc<Self>,
+        handle: tokio::runtime::Handle,
+        thread_id: String,
+        session: Arc<dyn StructuredSession>,
+        steer_params: AcpSessionSteerParams,
+        fallback_turn_req: AcpTurnRequest,
+    ) {
+        let server = Arc::clone(self);
+        let handle_for_fallback = handle.clone();
+        handle.spawn(async move {
+            match session.session_steer(steer_params).await {
+                Ok(_) => {
+                    let mut live_map = server.acp_runtime.live_sessions.lock().unwrap();
+                    if let Some(live) = live_map.get_mut(&thread_id) {
+                        let _ = live.phase.transition(AcpMachineEvent::NativeSteerSucceeded);
+                    }
+                }
+                Err(_) => {
+                    {
+                        let mut live_map = server.acp_runtime.live_sessions.lock().unwrap();
+                        if let Some(live) = live_map.get_mut(&thread_id) {
+                            let _ = live.phase.transition(AcpMachineEvent::NativeSteerFailed);
+                        }
+                    }
+                    // Fallback to cancel-then-prompt (or immediate warm prompt if turn just ended),
+                    // inheriting any active workflow/delegation/merge-batch hooks.
+                    let thread_lock = server.acp_runtime.thread_lock(&thread_id);
+                    let _thread_guard = thread_lock.lock().unwrap();
+                    let inherited =
+                        match server.cancel_acp_turn_inner_mode(&thread_id, CancelMode::Steer) {
+                            Ok((_, hooks)) => hooks,
+                            Err(_) => InheritedTurnHooks::default(),
+                        };
+                    let mut req = fallback_turn_req;
+                    if let Some(ref wf) = inherited.workflow {
+                        req.workflow_run_id = Some(wf.workflow_run_id.clone());
+                        req.workflow_step_key = Some(wf.workflow_step_key.clone());
+                        req.workflow_visit = wf.visit;
+                        req.card_id = wf.card_id.clone();
+                    }
+                    if let Some(ref mb) = inherited.merge_batch {
+                        req.merge_batch_id = Some(mb.batch_id.clone());
+                    }
+                    let cancel = match server.acp_runtime.try_acquire_active_turn(
+                        &thread_id,
+                        req.bot_id
+                            .as_deref()
+                            .map(|b| bots::canonical_bot_id(b).to_owned()),
+                        inherited.delegation_chain.clone(),
+                        req.workflow_run_id.clone(),
+                        req.workflow_step_key.clone(),
+                        req.card_id.clone(),
+                    ) {
+                        Ok(c) => c,
+                        Err(_) => {
+                            server.fire_inherited_hooks_interrupted(inherited);
+                            return;
+                        }
+                    };
+                    match server.prepare_acp_turn(&req) {
+                        Ok(prepared) => {
+                            server.spawn_prepared_acp_turn_with_hooks(
+                                handle_for_fallback,
+                                req,
+                                prepared,
+                                cancel,
+                                inherited,
+                                None,
+                            );
+                        }
+                        Err(_) => {
+                            server.acp_runtime.release_active_turn(&thread_id, "");
+                            server.fire_inherited_hooks_interrupted(inherited);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Fires extracted [`InheritedTurnHooks`] as `Interrupted` if a steering replacement turn
+    /// fails to launch after extracting them.
+    pub(crate) fn fire_inherited_hooks_interrupted(&self, hooks: InheritedTurnHooks) {
+        if let Some(hook) = hooks.delegation {
+            self.apply_delegation_writeback(
+                &hook,
+                "interrupted",
+                None,
+                Some("Delegated turn cancelled".to_owned()),
+            );
+        }
+        if let Some(wf_hook) = hooks.workflow {
+            self.apply_workflow_turn_outcome(
+                &wf_hook,
+                ChatMessageStatus::Interrupted,
+                None,
+                Some("Workflow bot turn cancelled".to_owned()),
+            );
+        }
+        if let Some(mb_hook) = hooks.merge_batch {
+            self.apply_merge_batch_turn_outcome(
+                &mb_hook,
+                ChatMessageStatus::Interrupted,
+                Some("Merge batch turn cancelled".to_owned()),
+                false,
+            );
+        }
+    }
+
+    pub(crate) fn cancel_acp_turn_inner_mode(
+        &self,
+        thread_id: &str,
+        mode: CancelMode,
+    ) -> Result<(bool, InheritedTurnHooks)> {
+        let thread_id = bots::canonical_thread_id(thread_id);
+        let for_steer = mode == CancelMode::Steer;
         let now_ms = self.now_ms();
         let removed_active = self
             .acp_runtime
@@ -6454,68 +7023,97 @@ impl AppServer {
             .lock()
             .unwrap()
             .remove(thread_id);
+        let mut inherited = InheritedTurnHooks::default();
         if let Some(ref ctx) = removed_active {
             ctx.cancel.cancel();
+            if for_steer {
+                inherited.delegation_chain = ctx.delegation_chain.clone();
+            }
         }
-        let cancel_dispatch = {
+        let (had_active_live, cancel_effects, cancel_backend, cancel_session_info) = {
             let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
             if let Some(entry) = live_map.get_mut(thread_id)
-                && (entry.active_turn || entry.async_msg_id.is_some())
+                && (entry.phase.has_active_turn() || entry.phase.async_msg_id().is_some())
             {
-                if let Some(ref mid) = entry.active_msg_id {
+                if let Some(mid) = entry.phase.active_msg_id() {
                     self.acp_runtime
                         .folded_swarm_tool_calls
                         .lock()
                         .unwrap()
                         .remove(mid);
                 }
-                if let Some(async_mid) = entry.async_msg_id.take() {
+                if let Some(async_mid) = entry.phase.async_msg_id() {
                     self.acp_runtime
                         .folded_swarm_tool_calls
                         .lock()
                         .unwrap()
-                        .remove(&async_mid);
+                        .remove(async_mid);
                 }
-                if entry.active_turn && entry.cancelling.is_none() {
-                    let (tx, _rx) = tokio::sync::watch::channel(false);
-                    entry.cancelling = Some(tx);
+                let effs = entry
+                    .phase
+                    .transition(AcpMachineEvent::RequestCancel { for_steer });
+                for eff in &effs {
+                    if matches!(eff, AcpMachineEffect::ArmCancelSettleSignal) {
+                        entry.arm_cancel_settle_signal();
+                    }
                 }
-                Some((
+                let info = (
                     Arc::clone(&entry.session),
                     entry.provider_session_id.clone(),
-                ))
+                );
+                (true, effs, Some(entry.backend_kind), Some(info))
             } else {
-                None
+                (false, Vec::new(), None, None)
             }
         };
 
-        let had_active_live = cancel_dispatch.is_some();
-        if let Some((session, provider_id)) = cancel_dispatch {
-            // Injectable DST fault seam: simulate an unresponsive ACP child that ignores
-            // `session/cancel`, exercising the bounded settle timeout + cold respawn fallback.
-            let drop_cancel_wire = self
-                .check_failpoint("acp.cancel.drop_wire_notification")
-                .is_err();
-            if !drop_cancel_wire {
-                let session_bg = Arc::clone(&session);
-                let provider_bg = provider_id.clone();
-                let spawned = self.spawn_bg(async move {
-                    let _ = session_bg
-                        .session_cancel(AcpSessionCancelParams {
-                            session_id: provider_bg,
-                        })
-                        .await;
-                });
-                if !spawned && let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        let _ = session
-                            .session_cancel(AcpSessionCancelParams {
-                                session_id: provider_id,
-                            })
-                            .await;
-                    });
+        // Execute non-mutating effects (`SendSessionCancel`, `CancelPendingPermissions`,
+        // `FinalizeAsyncMessage`) outside the `live_sessions` lock.
+        if let Some((session, provider_id)) = cancel_session_info {
+            for eff in &cancel_effects {
+                if matches!(eff, AcpMachineEffect::SendSessionCancel) {
+                    // Injectable DST fault seam: simulate an unresponsive ACP child that ignores
+                    // `session/cancel`, exercising the bounded settle timeout + cold respawn fallback.
+                    let drop_cancel_wire = self
+                        .check_failpoint("acp.cancel.drop_wire_notification")
+                        .is_err();
+                    if !drop_cancel_wire {
+                        let session_bg = Arc::clone(&session);
+                        let provider_bg = provider_id.clone();
+                        let spawned = self.spawn_bg(async move {
+                            let _ = session_bg
+                                .session_cancel(AcpSessionCancelParams {
+                                    session_id: provider_bg,
+                                })
+                                .await;
+                        });
+                        if !spawned && let Ok(handle) = tokio::runtime::Handle::try_current() {
+                            let session = Arc::clone(&session);
+                            let provider_id = provider_id.clone();
+                            handle.spawn(async move {
+                                let _ = session
+                                    .session_cancel(AcpSessionCancelParams {
+                                        session_id: provider_id,
+                                    })
+                                    .await;
+                            });
+                        }
+                    }
                 }
             }
+        }
+        if let Some(bk) = cancel_backend {
+            let remaining: Vec<AcpMachineEffect> = cancel_effects
+                .into_iter()
+                .filter(|e| {
+                    !matches!(
+                        e,
+                        AcpMachineEffect::SendSessionCancel
+                            | AcpMachineEffect::ArmCancelSettleSignal
+                    )
+                })
+                .collect();
+            self.execute_acp_machine_effects(thread_id, bk, None, remaining);
         }
 
         // Remove any in-memory permission responders bound to this thread and respond cancelled
@@ -6580,27 +7178,60 @@ impl AppServer {
             self.clear_pending_channel_reply_target(&msg.id);
             self.emit_chat_delta(thread_id, msg);
             if let Some(hook) = self.acp_runtime.take_delegation_writeback(&msg.id) {
-                self.apply_delegation_writeback(
-                    &hook,
-                    "interrupted",
-                    msg.preview_text(400),
-                    Some("Delegated turn cancelled".to_owned()),
-                );
+                if for_steer {
+                    inherited.delegation = Some(hook);
+                } else {
+                    self.apply_delegation_writeback(
+                        &hook,
+                        "interrupted",
+                        msg.preview_text(400),
+                        Some("Delegated turn cancelled".to_owned()),
+                    );
+                }
             }
             if let Some(wf_hook) = self.acp_runtime.take_workflow_hook(&msg.id) {
-                self.apply_workflow_turn_outcome(
-                    &wf_hook,
-                    ChatMessageStatus::Interrupted,
-                    msg.preview_text(400),
-                    Some("Workflow bot turn cancelled".to_owned()),
-                );
+                if for_steer {
+                    inherited.workflow = Some(wf_hook);
+                } else {
+                    self.apply_workflow_turn_outcome(
+                        &wf_hook,
+                        ChatMessageStatus::Interrupted,
+                        msg.preview_text(400),
+                        Some("Workflow bot turn cancelled".to_owned()),
+                    );
+                }
             }
             if let Some(mb_hook) = self.acp_runtime.take_merge_batch_hook(&msg.id) {
-                self.apply_merge_batch_turn_outcome(
-                    &mb_hook,
-                    ChatMessageStatus::Interrupted,
-                    Some("Merge batch turn cancelled".to_owned()),
-                );
+                if for_steer {
+                    inherited.merge_batch = Some(mb_hook);
+                } else {
+                    self.apply_merge_batch_turn_outcome(
+                        &mb_hook,
+                        ChatMessageStatus::Interrupted,
+                        Some("Merge batch turn cancelled".to_owned()),
+                        false,
+                    );
+                }
+            }
+        }
+        // Also check `removed_active.assistant_msg_id` in case the previous turn's message was
+        // already finalized or not in `interrupted_msgs` yet while hooks were still registered.
+        if for_steer
+            && let Some(ref ctx) = removed_active
+            && !ctx.assistant_msg_id.is_empty()
+        {
+            if inherited.delegation.is_none() {
+                inherited.delegation = self
+                    .acp_runtime
+                    .take_delegation_writeback(&ctx.assistant_msg_id);
+            }
+            if inherited.workflow.is_none() {
+                inherited.workflow = self.acp_runtime.take_workflow_hook(&ctx.assistant_msg_id);
+            }
+            if inherited.merge_batch.is_none() {
+                inherited.merge_batch = self
+                    .acp_runtime
+                    .take_merge_batch_hook(&ctx.assistant_msg_id);
             }
         }
         for msg in &orch_updated_msgs {
@@ -6614,7 +7245,7 @@ impl AppServer {
         if cancelled {
             self.wake_runtime();
         }
-        Ok(cancelled)
+        Ok((cancelled, inherited))
     }
 
     /// Cancels any active ACP turn associated with `workflow_run_id`.
@@ -6715,7 +7346,10 @@ impl AppServer {
         }
         {
             let live = self.acp_runtime.live_sessions.lock().unwrap();
-            if live.get(thread_id).is_some_and(|e| e.active_turn) {
+            if live
+                .get(thread_id)
+                .is_some_and(|e| e.phase.has_active_turn())
+            {
                 return false;
             }
         }
@@ -6771,6 +7405,7 @@ impl AppServer {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finalize_acp_turn(
         &self,
         msg_id: &str,
@@ -6779,6 +7414,8 @@ impl AppServer {
         msg_status: ChatMessageStatus,
         sess_state: AcpSessionState,
         last_error: Option<String>,
+        unexpected_exit: bool,
+        preserve_merge_batch_running: bool,
     ) {
         let now_ms = self.now_ms();
         self.acp_runtime
@@ -6808,6 +7445,19 @@ impl AppServer {
                     if let Some(mut msg) = db.get_chat_message(msg_id)?
                         && msg.status == ChatMessageStatus::Streaming
                     {
+                        if msg_status == ChatMessageStatus::Failed
+                            && msg.parts.is_empty()
+                            && let Some(ref err_text) = last_error
+                        {
+                            let trimmed = err_text.trim();
+                            msg.parts.push(ChatContentPart::Text {
+                                text: if trimmed.is_empty() {
+                                    "Turn failed".to_owned()
+                                } else {
+                                    trimmed.to_owned()
+                                },
+                            });
+                        }
                         msg.status = msg_status;
                         msg.updated_at = now_ms;
                         db.update_chat_message(&msg)?;
@@ -6902,115 +7552,43 @@ impl AppServer {
                 last_error_for_hook.clone(),
             );
         }
-        if let Some(mb_hook) = self.acp_runtime.take_merge_batch_hook(msg_id) {
-            self.apply_merge_batch_turn_outcome(&mb_hook, msg_status, last_error_for_hook);
+        if let Some(mb_hook) = self.acp_runtime.take_merge_batch_hook(msg_id)
+            && !preserve_merge_batch_running
+        {
+            self.apply_merge_batch_turn_outcome(
+                &mb_hook,
+                msg_status,
+                last_error_for_hook,
+                unexpected_exit,
+            );
         }
         self.wake_runtime();
     }
 
     fn mark_acp_turn_failed(&self, msg_id: &str, acp_session_id: &str, err_text: &str) {
-        self.acp_runtime
-            .folded_swarm_tool_calls
+        let thread_id = self
+            .store
             .lock()
             .unwrap()
-            .remove(msg_id);
-        {
-            let active_turns = self
-                .acp_runtime
-                .active_turns
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            self.acp_runtime
-                .pending_permissions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|_, v| {
-                    v.acp_session_id != acp_session_id
-                        || active_turns
-                            .get(&v.thread_id)
-                            .is_some_and(|c| c.assistant_msg_id != msg_id)
-                });
-        }
-        self.clear_pending_channel_reply_target(msg_id);
-        let now_ms = self.now_ms();
-        let mut thread_id_opt = None;
-        let (final_msg, orch_reconciled, orch_updated_msgs) = {
-            let mut store = self.store.lock().unwrap();
-            store
-                .write_topic("chat", |db| {
-                    if let Some(mut msg) = db.get_chat_message(msg_id)? {
-                        if msg.status != ChatMessageStatus::Streaming {
-                            return Ok((None, 0, Vec::new()));
-                        }
-                        if msg.parts.is_empty() {
-                            let trimmed = err_text.trim();
-                            msg.parts.push(ChatContentPart::Text {
-                                text: if trimmed.is_empty() {
-                                    "Turn failed".to_owned()
-                                } else {
-                                    trimmed.to_owned()
-                                },
-                            });
-                        }
-                        msg.status = ChatMessageStatus::Failed;
-                        msg.updated_at = now_ms;
-                        db.update_chat_message(&msg)?;
-                        if let Some(mut sess) = db.get_acp_session(acp_session_id)? {
-                            thread_id_opt = Some(sess.thread_id.clone());
-                            sess.state = AcpSessionState::Failed;
-                            sess.last_error = Some(err_text.to_owned());
-                            sess.updated_at = now_ms;
-                            db.save_acp_session(&sess)?;
-                        }
-                        let (orch_count, orch_msgs) = if let Some(ref tid) = thread_id_opt {
-                            db.reconcile_orchestration_for_thread(
-                                tid,
-                                Some(acp_session_id),
-                                now_ms,
-                                "ACP turn failed",
-                            )?
-                        } else {
-                            (0, Vec::new())
-                        };
-                        let _ = db.supersede_orphaned_permission_actions(now_ms)?;
-                        let refreshed = db.get_chat_message(msg_id)?.unwrap_or(msg);
-                        return Ok((Some(refreshed), orch_count, orch_msgs));
-                    }
-                    Ok((None, 0, Vec::new()))
-                })
-                .unwrap_or((None, 0, Vec::new()))
-        };
-        self.mcp_registry.revoke_session(acp_session_id);
-        if let (Some(tid), Some(msg)) = (thread_id_opt, final_msg) {
-            self.emit_chat_delta(&tid, &msg);
-            for extra in &orch_updated_msgs {
-                if extra.id != msg.id {
-                    self.emit_chat_delta(&tid, extra);
-                }
-            }
-            if orch_reconciled > 0 || !orch_updated_msgs.is_empty() {
-                self.emit_orchestration_delta(&tid, None, None, None);
-            }
-        }
-        if let Some(hook) = self.acp_runtime.take_delegation_writeback(msg_id) {
-            self.apply_delegation_writeback(&hook, "failed", None, Some(err_text.to_owned()));
-        }
-        if let Some(wf_hook) = self.acp_runtime.take_workflow_hook(msg_id) {
-            self.apply_workflow_turn_outcome(
-                &wf_hook,
-                ChatMessageStatus::Failed,
-                None,
-                Some(err_text.to_owned()),
-            );
-        }
-        if let Some(mb_hook) = self.acp_runtime.take_merge_batch_hook(msg_id) {
-            self.apply_merge_batch_turn_outcome(
-                &mb_hook,
-                ChatMessageStatus::Failed,
-                Some(err_text.to_owned()),
-            );
-        }
-        self.wake_runtime();
+            .db()
+            .get_acp_session(acp_session_id)
+            .ok()
+            .flatten()
+            .map(|s| s.thread_id)
+            .unwrap_or_default();
+        // Route through unified `finalize_acp_turn` with `unexpected_exit = true`.
+        // MCP token revocation is strictly bound to `live_process_id` (via state machine or
+        // `UninsertedProcTokenGuard`), NEVER revoked by cross-turn `acp_session_id`.
+        self.finalize_acp_turn(
+            msg_id,
+            &thread_id,
+            acp_session_id,
+            ChatMessageStatus::Failed,
+            AcpSessionState::Failed,
+            Some(err_text.to_owned()),
+            true,
+            false,
+        );
     }
 
     /// Advances or fails a `WorkflowRun` `Agent` step when its bound Bot ACP turn finishes.

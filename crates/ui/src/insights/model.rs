@@ -4434,6 +4434,7 @@ mod tests {
             error: None,
             queued_at: Some(ts_utc8(2026, 11, 15, 11, 59)),
             started_at: Some(ts_utc8(2026, 11, 15, 12, 0)),
+            crash_retry_count: 0,
             created_at: ts_utc8(2026, 11, 15, 12, 0),
             updated_at: ts_utc8(2026, 11, 15, 12, 10),
         });
@@ -5065,6 +5066,7 @@ mod tests {
             error: None,
             queued_at: Some(c1_merged - 10 * min),
             started_at: Some(c1_merged - 9 * min),
+            crash_retry_count: 0,
             created_at: c1_merged - 10 * min,
             updated_at: c1_merged - 4 * min,
         });

@@ -531,6 +531,45 @@ where
         Ok(())
     }
 
+    pub async fn session_steer(
+        &self,
+        params: crate::protocol::AcpSessionSteerParams,
+    ) -> Result<crate::protocol::AcpSessionSteerResult> {
+        let (thread_id, expected_turn_id) = {
+            let active = self.active_turn.lock().await;
+            match active.as_ref() {
+                Some(current) => {
+                    let Some(turn_id) = current.turn_id.clone() else {
+                        bail!("codex active turn has no assigned turnId yet for native steer");
+                    };
+                    (current.thread_id.clone(), turn_id)
+                }
+                None => bail!("codex session has no active turn to steer"),
+            }
+        };
+        let inputs = build_codex_turn_inputs(&params.prompt);
+        if inputs.is_empty() {
+            bail!("steer input must not be empty");
+        }
+        let mut req = Map::new();
+        req.insert("threadId".to_owned(), Value::String(thread_id));
+        req.insert(
+            "expectedTurnId".to_owned(),
+            Value::String(expected_turn_id.clone()),
+        );
+        req.insert("input".to_owned(), Value::Array(inputs));
+        if let Some(meta_val) = params.meta {
+            req.insert("_meta".to_owned(), meta_val);
+        }
+        let resp = self.request("turn/steer", Value::Object(req)).await?;
+        let turn_id = resp
+            .get("turnId")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or(Some(expected_turn_id));
+        Ok(crate::protocol::AcpSessionSteerResult { turn_id })
+    }
+
     pub async fn session_set_model(&self, params: AcpSessionSetModelParams) -> Result<()> {
         let trimmed = params.model_id.trim();
         let mut guard = self.state.lock().await;
@@ -1034,6 +1073,17 @@ where
 
     fn session_cancel(&self, params: AcpSessionCancelParams) -> BoxFuture<'_, Result<()>> {
         Box::pin(CodexAppServerSession::session_cancel(self, params))
+    }
+
+    fn supports_native_steer(&self) -> bool {
+        true
+    }
+
+    fn session_steer(
+        &self,
+        params: crate::protocol::AcpSessionSteerParams,
+    ) -> BoxFuture<'_, Result<crate::protocol::AcpSessionSteerResult>> {
+        Box::pin(CodexAppServerSession::session_steer(self, params))
     }
 
     fn session_set_model(&self, params: AcpSessionSetModelParams) -> BoxFuture<'_, Result<()>> {

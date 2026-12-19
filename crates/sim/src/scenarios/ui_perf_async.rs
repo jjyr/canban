@@ -4926,6 +4926,7 @@ fn conversation_create_multihost_feedback_and_concurrency(
         error: None,
         queued_at: Some(now_ms),
         started_at: Some(now_ms),
+        crash_retry_count: 0,
         created_at: now_ms.saturating_sub(10_000),
         updated_at: now_ms,
     };

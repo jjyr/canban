@@ -1039,6 +1039,7 @@ mod tests {
             error: None,
             queued_at: None,
             started_at: None,
+            crash_retry_count: 0,
             created_at: t0,
             updated_at: t0,
         };

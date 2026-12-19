@@ -2230,7 +2230,7 @@ impl AppServer {
     /// Delivers a routed message to a target Bot's thread, propagating `source_trust`,
     /// emitting a `bot.message` event for workflow subscriptions, and automatically waking
     /// the target Bot's ACP turn with a `Subagent` completion writeback hook.
-    pub(crate) fn deliver_routed_bot_message(
+    pub fn deliver_routed_bot_message(
         &self,
         target_bot_id: &str,
         sender_id: &str,

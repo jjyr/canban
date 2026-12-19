@@ -389,6 +389,23 @@ impl StructuredSession for SpawnedAcpSession {
         }
     }
 
+    fn supports_native_steer(&self) -> bool {
+        match &self.client {
+            SpawnedClient::Acp(c) => c.supports_native_steer(),
+            SpawnedClient::CodexAppServer(c) => c.supports_native_steer(),
+        }
+    }
+
+    fn session_steer(
+        &self,
+        params: crate::protocol::AcpSessionSteerParams,
+    ) -> BoxFuture<'_, Result<crate::protocol::AcpSessionSteerResult>> {
+        match &self.client {
+            SpawnedClient::Acp(c) => Box::pin(c.session_steer(params)),
+            SpawnedClient::CodexAppServer(c) => Box::pin(c.session_steer(params)),
+        }
+    }
+
     fn session_set_model(&self, params: AcpSessionSetModelParams) -> BoxFuture<'_, Result<()>> {
         match &self.client {
             SpawnedClient::Acp(c) => Box::pin(c.session_set_model(params)),

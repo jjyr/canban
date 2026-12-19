@@ -3575,6 +3575,7 @@ steps:
                 error: None,
                 queued_at: None,
                 started_at: None,
+                crash_retry_count: 0,
                 created_at: 1,
                 updated_at: 1,
             });
@@ -3718,6 +3719,7 @@ steps:
                 error: None,
                 queued_at: None,
                 started_at: None,
+                crash_retry_count: 0,
                 created_at: 2,
                 updated_at: 2,
             });

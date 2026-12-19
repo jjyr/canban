@@ -723,24 +723,27 @@ pub fn run(seed: u64) -> Result<u64> {
             .find(|m| unqualified_entity_id(&m.id) == eof_async_id)
             .context("eof async message missing after close")?;
         ensure!(
-            eof_msg.status == ChatMessageStatus::Completed
+            eof_msg.status == ChatMessageStatus::Failed
                 && combined_text(&eof_msg) == "Final report before EOF.",
-            "idle EOF must finalize open async message cleanly: status={:?}, text={:?}",
+            "unexpected idle EOF must finalize open async message as Failed (never Completed): status={:?}, text={:?}",
             eof_msg.status,
             combined_text(&eof_msg)
         );
-        let closed_sess_state: Option<AcpSessionState> = {
+        let closed_sess: Option<(AcpSessionState, Option<String>)> = {
             let snap = world.server(REMOTE_HOST).unwrap().snapshot()?;
             let rec: Option<&AcpSessionRecord> = snap
                 .acp_sessions
                 .iter()
                 .filter(|s| s.thread_id == raw_thread_id)
                 .max_by_key(|s| (s.updated_at, s.generation));
-            rec.map(|s| s.state)
+            rec.map(|s| (s.state, s.last_error.clone()))
         };
         ensure!(
-            closed_sess_state == Some(AcpSessionState::Closed),
-            "expected AcpSessionState::Closed after idle EOF, got {closed_sess_state:?}"
+            matches!(
+                closed_sess,
+                Some((AcpSessionState::Failed, Some(ref err))) if !err.trim().is_empty()
+            ),
+            "expected AcpSessionState::Failed with non-empty last_error after unexpected idle EOF, got {closed_sess:?}"
         );
 
         // Next user prompt spawns a fresh ACP connection and completes cleanly.

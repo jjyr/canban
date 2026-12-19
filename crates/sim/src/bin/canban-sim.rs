@@ -1526,6 +1526,9 @@ fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
         Scenario::AcpPersistentPump => {
             canban_sim::scenarios::acp_persistent_pump::ACP_PERSISTENT_PUMP_REQUIRED_COVERAGE
         }
+        Scenario::AcpStateMachineAndSteer => {
+            canban_sim::scenarios::acp_state_machine_and_steer::ACP_STATE_MACHINE_REQUIRED_COVERAGE
+        }
         Scenario::AgySwarm => AGY_SWARM_REQUIRED_COVERAGE,
         Scenario::AcpSubagentProtocols => ACP_SUBAGENT_PROTOCOLS_REQUIRED_COVERAGE,
         Scenario::McpPermissionAndSecurity => MCP_SECURITY_REQUIRED_COVERAGE,

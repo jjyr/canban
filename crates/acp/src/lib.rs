@@ -35,8 +35,9 @@ pub use protocol::{
     AcpPermissionRequestParams, AcpPermissionResponse, AcpPromptBlock, AcpSessionCancelParams,
     AcpSessionLoadParams, AcpSessionLoadResult, AcpSessionNewParams, AcpSessionNewResult,
     AcpSessionPromptParams, AcpSessionPromptResult, AcpSessionSetModeParams,
-    AcpSessionSetModelParams, AcpSessionUpdateParams, AcpStopReason, JSONRPC_VERSION,
-    PermissionResponder, normalize_capabilities_for_backend, normalize_reasoning_effort,
+    AcpSessionSetModelParams, AcpSessionSteerParams, AcpSessionSteerResult, AcpSessionUpdateParams,
+    AcpStopReason, JSONRPC_VERSION, PermissionResponder, is_acp_cancel_error,
+    is_acp_method_not_found, normalize_capabilities_for_backend, normalize_reasoning_effort,
     parse_available_commands_update, resolve_backend_mode_id, resolve_backend_model_id,
     split_model_effort_suffix, supported_efforts_for_model,
 };

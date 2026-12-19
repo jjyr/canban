@@ -38,6 +38,42 @@ impl std::fmt::Display for AcpJsonRpcError {
 
 impl std::error::Error for AcpJsonRpcError {}
 
+/// Returns `true` when `err` represents a standard JSON-RPC cancellation error returned by an
+/// ACP backend in response to `session/cancel` (e.g., `-32800` Request Cancelled or `-32000..-32098`
+/// with a cancellation/abort/interruption message), rather than a stream-close (`-32099`) or
+/// transport/IO failure.
+pub fn is_acp_cancel_error(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(rpc_err) = cause.downcast_ref::<AcpJsonRpcError>() {
+            if rpc_err.code == -32800 {
+                return true;
+            }
+            if (-32098..=-32000).contains(&rpc_err.code) {
+                let lower = rpc_err.message.to_ascii_lowercase();
+                if lower.contains("cancel")
+                    || lower.contains("abort")
+                    || lower.contains("interrupt")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when `err` indicates a JSON-RPC method/feature is unsupported (`-32601`).
+pub fn is_acp_method_not_found(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(rpc_err) = cause.downcast_ref::<AcpJsonRpcError>()
+            && rpc_err.code == -32601
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Single environment variable entry passed to an ACP-hosted MCP server child process.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpMcpServerEnv {
@@ -212,6 +248,24 @@ pub struct AcpSessionPromptParams {
     pub prompt: Vec<AcpContentBlock>,
     #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Value>,
+}
+
+/// Parameters for native in-turn steering (e.g., Codex `turn/steer`) on a live session.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpSessionSteerParams {
+    pub session_id: String,
+    pub prompt: Vec<AcpContentBlock>,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
+}
+
+/// Result of a native in-turn steer request.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpSessionSteerResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
 }
 
 /// Normalized stop reason for an ACP prompt turn.

@@ -609,7 +609,182 @@ impl AppServer {
             }
         }
 
+        let spawn_ctx = if trigger_turn {
+            self.self_weak
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .and_then(|srv| {
+                    let handle = self.runtime_handle.lock().unwrap().clone()?;
+                    Some((srv, handle))
+                })
+        } else {
+            None
+        };
+
+        // Native in-turn steer fast path (e.g. Codex `turn/steer`): if a live `RunningPrompt`
+        // session supports native steer and matches overrides, persist the user steering message
+        // and inject it directly into the running turn without cancelling or respawning!
+        if steer
+            && trigger_turn
+            && let Some((ref server_arc, ref handle)) = spawn_ctx
+            && let Some((live_session, provider_session_id, active_msg_id)) = self
+                .try_claim_native_steer(
+                    &thread_id,
+                    bot_override.as_deref(),
+                    profile_override.as_deref(),
+                    cwd_override.as_deref(),
+                )
+        {
+            let now_ms = self.now_ms();
+            let config = self.config();
+            let persist_res = self.store.lock().unwrap().write_topic("chat", |db| {
+                let mut thread = match db.get_chat_thread(&thread_id)? {
+                    Some(th) => th,
+                    None => anyhow::bail!("Chat thread not found: {thread_id}"),
+                };
+                ensure!(
+                    !thread.archived,
+                    "409 Conflict: Chat thread '{}' is archived",
+                    thread.id
+                );
+                let msg = ChatMessage {
+                    id: format!("msg-{}", self.next_id()),
+                    thread_id: thread.id.clone(),
+                    sequence: 0,
+                    client_request_key: client_request_key.clone(),
+                    sender_kind,
+                    sender_id: sender_id.clone(),
+                    profile_id: profile_override.clone(),
+                    external_sender: None,
+                    parts: parts.clone(),
+                    status: ChatMessageStatus::Completed,
+                    created_at: now_ms,
+                    updated_at: now_ms,
+                };
+                let (inserted, created) = db.append_chat_message(&msg)?;
+                if created && sender_kind == ChatSenderKind::User {
+                    let _ = db.mark_chat_read(&thread.id, inserted.sequence, now_ms);
+                    if thread.owner.is_conversation()
+                        && (thread.title.trim().is_empty()
+                            || thread.title.trim() == "New conversation")
+                    {
+                        let title_source = if !text.trim().is_empty() {
+                            text.as_str()
+                        } else {
+                            ""
+                        };
+                        let derived = derive_conversation_title(title_source).or_else(|| {
+                            inserted
+                                .preview_text(120)
+                                .as_deref()
+                                .and_then(derive_conversation_title)
+                        });
+                        if let Some(new_title) = derived {
+                            thread.title = new_title;
+                            db.save_chat_thread(&thread)?;
+                        }
+                    }
+                }
+                let bot_id_for_turn = if bot_override.is_none() && profile_override.is_some() {
+                    None
+                } else {
+                    bot_override
+                        .clone()
+                        .or(thread.bot_id.clone())
+                        .or(match &thread.owner {
+                            ThreadOwner::Bot { bot_id } => Some(bot_id.clone()),
+                            ThreadOwner::Resource(_) => None,
+                        })
+                };
+                let _ = &config;
+                Ok((inserted, created, bot_id_for_turn))
+            });
+            match persist_res {
+                Ok((saved_msg, created, bot_id_for_turn)) => {
+                    if created {
+                        self.emit_chat_delta(&thread_id, &saved_msg);
+                        let steer_blocks = if !prompt_blocks.is_empty() {
+                            prompt_blocks.clone()
+                        } else {
+                            let prompt_text = if !text.trim().is_empty() {
+                                text.clone()
+                            } else {
+                                saved_msg.preview_text(4000).unwrap_or_default()
+                            };
+                            vec![canban_acp::AcpContentBlock::text(prompt_text)]
+                        };
+                        let mut canban_meta = serde_json::Map::new();
+                        canban_meta.insert("thread_id".to_owned(), json!(thread_id));
+                        canban_meta.insert("trigger_message_id".to_owned(), json!(saved_msg.id));
+                        if let Some(ref req_key) = saved_msg.client_request_key {
+                            canban_meta.insert("client_request_key".to_owned(), json!(req_key));
+                        }
+                        let steer_params = canban_acp::AcpSessionSteerParams {
+                            session_id: provider_session_id,
+                            prompt: steer_blocks,
+                            meta: Some(json!({ "canban": Value::Object(canban_meta) })),
+                        };
+                        let fallback_prompt_text = if !text.trim().is_empty() {
+                            text.clone()
+                        } else {
+                            saved_msg.preview_text(4000).unwrap_or_default()
+                        };
+                        let fallback_turn_req = AcpTurnRequest {
+                            thread_id: thread_id.clone(),
+                            prompt_text: fallback_prompt_text,
+                            prompt_blocks: prompt_blocks.clone(),
+                            bot_id: bot_id_for_turn,
+                            profile_id: profile_override.clone(),
+                            cwd: cwd_override.clone(),
+                            source_trust,
+                            force_new_context: false,
+                            extra_system_prompt: None,
+                            workflow_run_id: None,
+                            workflow_step_key: None,
+                            workflow_visit: None,
+                            card_id: None,
+                            merge_batch_id: None,
+                            trigger_message_id: Some(saved_msg.id.clone()),
+                            client_request_key: saved_msg.client_request_key.clone(),
+                        };
+                        server_arc.spawn_native_steer_or_fallback(
+                            handle.clone(),
+                            thread_id.clone(),
+                            live_session,
+                            steer_params,
+                            fallback_turn_req,
+                        );
+                        return Ok(json!({
+                            "message": saved_msg,
+                            "created": true,
+                            "idempotent": false,
+                            "steered": true,
+                            "native_steer": true,
+                            "cancelled_previous": false,
+                            "assistant_message_id": active_msg_id,
+                        }));
+                    } else {
+                        self.release_native_steer_claim(&thread_id);
+                        return Ok(json!({
+                            "message": saved_msg,
+                            "created": false,
+                            "idempotent": true,
+                            "steered": false,
+                            "native_steer": false,
+                            "cancelled_previous": false,
+                            "assistant_message_id": Value::Null,
+                        }));
+                    }
+                }
+                Err(err) => {
+                    self.release_native_steer_claim(&thread_id);
+                    return Err(err);
+                }
+            }
+        }
+
         let mut cancelled_previous = false;
+        let mut inherited_hooks = crate::acp_runtime::InheritedTurnHooks::default();
         if steer {
             if let Some(th) = self
                 .store
@@ -624,8 +799,34 @@ impl AppServer {
                     th.id
                 );
             }
-            cancelled_previous = self.cancel_acp_turn_inner(&thread_id)?;
+            let cancel_mode = if trigger_turn && spawn_ctx.is_some() {
+                crate::acp_runtime::CancelMode::Steer
+            } else {
+                crate::acp_runtime::CancelMode::Cancel
+            };
+            let (was_cancelled, hooks) =
+                self.cancel_acp_turn_inner_mode(&thread_id, cancel_mode)?;
+            cancelled_previous = was_cancelled;
+            inherited_hooks = hooks;
         }
+
+        struct InheritedHooksGuard<'a> {
+            server: &'a AppServer,
+            hooks: Option<crate::acp_runtime::InheritedTurnHooks>,
+        }
+        impl Drop for InheritedHooksGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(hooks) = self.hooks.take()
+                    && !hooks.is_empty()
+                {
+                    self.server.fire_inherited_hooks_interrupted(hooks);
+                }
+            }
+        }
+        let mut hooks_guard = InheritedHooksGuard {
+            server: self,
+            hooks: (!inherited_hooks.is_empty()).then_some(inherited_hooks),
+        };
 
         struct TurnSlotGuard<'a> {
             server: &'a AppServer,
@@ -642,17 +843,36 @@ impl AppServer {
             }
         }
 
-        let spawn_ctx = if trigger_turn {
-            self.self_weak
-                .get()
-                .and_then(std::sync::Weak::upgrade)
-                .and_then(|srv| {
-                    let handle = self.runtime_handle.lock().unwrap().clone()?;
-                    Some((srv, handle))
-                })
-        } else {
-            None
-        };
+        let inherited_wf_run = hooks_guard
+            .hooks
+            .as_ref()
+            .and_then(|h| h.workflow.as_ref())
+            .map(|w| w.workflow_run_id.clone());
+        let inherited_wf_step = hooks_guard
+            .hooks
+            .as_ref()
+            .and_then(|h| h.workflow.as_ref())
+            .map(|w| w.workflow_step_key.clone());
+        let inherited_wf_visit = hooks_guard
+            .hooks
+            .as_ref()
+            .and_then(|h| h.workflow.as_ref())
+            .and_then(|w| w.visit);
+        let inherited_card_id = hooks_guard
+            .hooks
+            .as_ref()
+            .and_then(|h| h.workflow.as_ref())
+            .and_then(|w| w.card_id.clone());
+        let inherited_batch_id = hooks_guard
+            .hooks
+            .as_ref()
+            .and_then(|h| h.merge_batch.as_ref())
+            .map(|m| m.batch_id.clone());
+        let inherited_delegation_chain = hooks_guard
+            .hooks
+            .as_ref()
+            .map(|h| h.delegation_chain.clone())
+            .unwrap_or_default();
 
         let mut slot_guard: Option<TurnSlotGuard<'_>> = None;
         let cancel_token = if spawn_ctx.is_some() {
@@ -662,10 +882,10 @@ impl AppServer {
                 bot_override
                     .as_deref()
                     .map(|b| crate::bots::canonical_bot_id(b).to_owned()),
-                Vec::new(),
-                None,
-                None,
-                None,
+                inherited_delegation_chain,
+                inherited_wf_run.clone(),
+                inherited_wf_step.clone(),
+                inherited_card_id.clone(),
             )?;
             slot_guard = Some(TurnSlotGuard {
                 server: self,
@@ -829,11 +1049,11 @@ impl AppServer {
                         source_trust,
                         force_new_context: false,
                         extra_system_prompt: None,
-                        workflow_run_id: None,
-                        workflow_step_key: None,
-                        workflow_visit: None,
-                        card_id: None,
-                        merge_batch_id: None,
+                        workflow_run_id: inherited_wf_run.clone(),
+                        workflow_step_key: inherited_wf_step.clone(),
+                        workflow_visit: inherited_wf_visit,
+                        card_id: inherited_card_id.clone(),
+                        merge_batch_id: inherited_batch_id.clone(),
                         trigger_message_id: Some(inserted.id.clone()),
                         client_request_key: inserted.client_request_key.clone(),
                     };
@@ -865,10 +1085,10 @@ impl AppServer {
                 if let Some(ref mut guard) = slot_guard {
                     guard.armed = false;
                 }
-                assistant_message_id = Some(
-                    server_arc
-                        .spawn_prepared_acp_turn(handle, turn_req, prepared, cancel, None, None),
-                );
+                let inherited = hooks_guard.hooks.take().unwrap_or_default();
+                assistant_message_id = Some(server_arc.spawn_prepared_acp_turn_with_hooks(
+                    handle, turn_req, prepared, cancel, inherited, None,
+                ));
             }
         }
 

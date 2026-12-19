@@ -55,6 +55,22 @@ pub const FP_ACP_SUBAGENT_DUPLICATE_AND_OUT_OF_ORDER: &str =
 /// Failpoint: inject a mid-child `session/request_permission` tagged with
 /// `_meta.claudeCode.parentToolUseId` referencing an active subagent run mid-turn.
 pub const FP_ACP_SUBAGENT_PERMISSION_MID_CHILD: &str = "acp.subagent.permission_mid_child";
+/// Failpoint: when `session/cancel` interrupts `session/prompt`, reply with a standard JSON-RPC
+/// `-32800` Request Cancelled error (keeping the warm process alive) instead of `Ok(stopReason: "cancelled")`.
+pub const FP_ACP_CANCEL_RETURNS_JSONRPC_ERROR: &str = "acp.cancel_returns_jsonrpc_error";
+/// Failpoint: reject native Codex `turn/steer` with JSON-RPC `-32002` (`ActiveTurnNotSteerable`)
+/// to exercise automatic fallback to cancel-then-prompt.
+pub const FP_ACP_NATIVE_STEER_REJECT: &str = "acp.native_steer_reject";
+/// Failpoint: fail `AgentTransport::connect` immediately with a simulated spawn crash error.
+pub const FP_ACP_EOF_ON_CONNECT: &str = "acp.eof.connect";
+/// Failpoint: drop duplex stream (EOF) during `initialize`.
+pub const FP_ACP_EOF_ON_INITIALIZE: &str = "acp.eof.initialize";
+/// Failpoint: drop duplex stream (EOF) during `session/load`.
+pub const FP_ACP_EOF_ON_SESSION_LOAD: &str = "acp.eof.session_load";
+/// Failpoint: drop duplex stream (EOF) during `session/set_model`.
+pub const FP_ACP_EOF_ON_SET_MODEL: &str = "acp.eof.set_model";
+/// Failpoint: emit `session/request_permission` and immediately drop duplex stream (EOF).
+pub const FP_ACP_EOF_WAITING_PERMISSION: &str = "acp.eof.waiting_permission";
 
 const DEFAULT_DUPLEX_CAPACITY: usize = 4096;
 const DEFAULT_PARTIAL_CHUNK_BYTES: usize = 11;
@@ -294,6 +310,9 @@ pub struct SimAcpState {
     pub active_prompts_by_thread: BTreeMap<String, usize>,
     pub max_concurrent_prompts_by_thread: BTreeMap<String, usize>,
     pub handshake_delay_ms: u64,
+    pub active_processes: usize,
+    pub max_concurrent_processes: usize,
+    pub native_steer_count: usize,
 }
 
 /// Wire-level deterministic [`AgentTransport`] driving real [`AcpStdioClient`] over
@@ -467,6 +486,26 @@ impl SimAcpTransport {
             .clone()
     }
 
+    /// Total number of ACP/Codex child processes spawned by this transport.
+    pub fn process_spawn_count(&self) -> usize {
+        self.state.lock().unwrap().connections
+    }
+
+    /// Number of currently live simulated ACP/Codex child processes.
+    pub fn active_processes(&self) -> usize {
+        self.state.lock().unwrap().active_processes
+    }
+
+    /// High-water mark of concurrently running simulated ACP/Codex child processes.
+    pub fn max_concurrent_processes(&self) -> usize {
+        self.state.lock().unwrap().max_concurrent_processes
+    }
+
+    /// Total number of successful native root-thread `turn/steer` RPCs handled.
+    pub fn native_steer_count(&self) -> usize {
+        self.state.lock().unwrap().native_steer_count
+    }
+
     /// Configures a virtual-clock delay during ACP `initialize` and `session/new` handshakes
     /// so deterministic tests can inject mid-handshake `chat.cancel` / `chat.steer` races.
     pub fn set_handshake_delay_ms(&self, delay_ms: u64) {
@@ -558,6 +597,9 @@ impl AgentTransport for SimAcpTransport {
         &self,
         config: &AcpLaunchConfig,
     ) -> BoxFuture<'_, Result<Arc<dyn StructuredSession>>> {
+        if self.failpoints.check(FP_ACP_EOF_ON_CONNECT).is_err() {
+            return Box::pin(async { anyhow::bail!("simulated ACP process crash during connect") });
+        }
         if config.uses_codex_app_server() {
             let session = self.connect_codex_duplex(config);
             Box::pin(async move { Ok(session as Arc<dyn StructuredSession>) })
@@ -607,6 +649,30 @@ fn active_chunk_bytes(failpoints: &Failpoints, scripted: Option<usize>) -> Optio
     }
 }
 
+struct ActiveProcessGuard {
+    state: Arc<Mutex<SimAcpState>>,
+}
+
+impl ActiveProcessGuard {
+    fn enter(state: Arc<Mutex<SimAcpState>>) -> Self {
+        {
+            let mut st = state.lock().unwrap();
+            st.active_processes += 1;
+            if st.active_processes > st.max_concurrent_processes {
+                st.max_concurrent_processes = st.active_processes;
+            }
+        }
+        Self { state }
+    }
+}
+
+impl Drop for ActiveProcessGuard {
+    fn drop(&mut self) {
+        let mut st = self.state.lock().unwrap();
+        st.active_processes = st.active_processes.saturating_sub(1);
+    }
+}
+
 async fn run_sim_acp_agent(
     agent_rx: DuplexStream,
     mut agent_tx: DuplexStream,
@@ -616,6 +682,7 @@ async fn run_sim_acp_agent(
     failpoints: Arc<Failpoints>,
     state: Arc<Mutex<SimAcpState>>,
 ) {
+    let _proc_guard = ActiveProcessGuard::enter(Arc::clone(&state));
     let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel::<Value>();
     let reader_task = tokio::spawn(async move {
         let mut reader = BufReader::new(agent_rx);
@@ -740,6 +807,9 @@ async fn run_sim_acp_agent(
 
         match method {
             "initialize" => {
+                if failpoints.check(FP_ACP_EOF_ON_INITIALIZE).is_err() {
+                    break;
+                }
                 if let Some(req_id) = id {
                     let hs_delay = state.lock().unwrap().handshake_delay_ms;
                     if hs_delay > 0 {
@@ -884,6 +954,9 @@ async fn run_sim_acp_agent(
                 }
             }
             "session/load" => {
+                if failpoints.check(FP_ACP_EOF_ON_SESSION_LOAD).is_err() {
+                    break;
+                }
                 if let Some(req_id) = id {
                     let chunk = active_chunk_bytes(&failpoints, None);
                     if failpoints.check(FP_ACP_LOAD_UNSUPPORTED).is_err()
@@ -982,6 +1055,9 @@ async fn run_sim_acp_agent(
                 }
             }
             "session/set_model" => {
+                if failpoints.check(FP_ACP_EOF_ON_SET_MODEL).is_err() {
+                    break;
+                }
                 if let Some(req_id) = id {
                     let chunk = active_chunk_bytes(&failpoints, None);
                     if failpoints.check(FP_ACP_SET_MODEL_UNSUPPORTED).is_err() {
@@ -1310,6 +1386,13 @@ async fn run_sim_acp_agent(
                         break;
                     }
 
+                    if failpoints.check(FP_ACP_EOF_WAITING_PERMISSION).is_err() {
+                        // Let the client receive the permission request before simulating EOF crash.
+                        tokio::task::yield_now().await;
+                        tokio::task::yield_now().await;
+                        break;
+                    }
+
                     // Await either the matching permission response or a racing `session/cancel`.
                     loop {
                         let Some(next_msg) = inbound_rx.recv().await else {
@@ -1389,19 +1472,34 @@ async fn run_sim_acp_agent(
                 {
                     tel.completed_at_ms = Some(clock.now_ms());
                 }
-                let stop_reason = if cancelled {
-                    "cancelled".to_owned()
+                let resp = if cancelled
+                    && failpoints
+                        .check(FP_ACP_CANCEL_RETURNS_JSONRPC_ERROR)
+                        .is_err()
+                {
+                    json!({
+                        "jsonrpc": JSONRPC_VERSION,
+                        "id": req_id,
+                        "error": {
+                            "code": -32800,
+                            "message": "Request cancelled",
+                        }
+                    })
                 } else {
-                    turn.stop_reason
+                    let stop_reason = if cancelled {
+                        "cancelled".to_owned()
+                    } else {
+                        turn.stop_reason
+                    };
+                    json!({
+                        "jsonrpc": JSONRPC_VERSION,
+                        "id": req_id,
+                        "result": {
+                            "stopReason": stop_reason,
+                            "usage": { "inputTokens": 42, "outputTokens": 18 },
+                        }
+                    })
                 };
-                let resp = json!({
-                    "jsonrpc": JSONRPC_VERSION,
-                    "id": req_id,
-                    "result": {
-                        "stopReason": stop_reason,
-                        "usage": { "inputTokens": 42, "outputTokens": 18 },
-                    }
-                });
                 if write_json_line(&mut agent_tx, &resp, chunk).await.is_err() {
                     break;
                 }
@@ -1519,6 +1617,7 @@ async fn run_sim_codex_app_server_agent(
     failpoints: Arc<Failpoints>,
     state: Arc<Mutex<SimAcpState>>,
 ) {
+    let _proc_guard = ActiveProcessGuard::enter(Arc::clone(&state));
     let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel::<Value>();
     let reader_task = tokio::spawn(async move {
         let mut reader = BufReader::new(agent_rx);
@@ -1557,6 +1656,9 @@ async fn run_sim_codex_app_server_agent(
 
         match method {
             "initialize" => {
+                if failpoints.check(FP_ACP_EOF_ON_INITIALIZE).is_err() {
+                    break;
+                }
                 if let Some(req_id) = id {
                     let hs_delay = state.lock().unwrap().handshake_delay_ms;
                     if hs_delay > 0 {
@@ -2536,6 +2638,73 @@ async fn run_sim_codex_app_server_agent(
                                                 .await;
                                             }
                                             break;
+                                        }
+                                        if next_msg.get("method").and_then(Value::as_str) == Some("turn/steer") {
+                                            let steer_params = next_msg.get("params").cloned().unwrap_or_else(|| json!({}));
+                                            let steer_tid = steer_params
+                                                .get("threadId")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or_default()
+                                                .to_owned();
+                                            let expected_tid = steer_params
+                                                .get("expectedTurnId")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or_default()
+                                                .to_owned();
+                                            let steer_text = extract_codex_prompt_blocks(&steer_params).join("\n");
+                                            let (_, _, meta_req_key) = extract_canban_meta(&steer_params);
+                                            let reject_steer = failpoints.check(FP_ACP_NATIVE_STEER_REJECT).is_err();
+                                            if !reject_steer && steer_tid == thread_id && expected_tid == turn_id {
+                                                {
+                                                    let mut st = state.lock().unwrap();
+                                                    st.native_steer_count += 1;
+                                                    st.steer_telemetry.push(SimAcpSteerTelemetry {
+                                                        child_session_id: steer_tid.clone(),
+                                                        expected_turn_id: expected_tid.clone(),
+                                                        client_request_key: meta_req_key,
+                                                        text: steer_text.clone(),
+                                                        received_at_ms: clock.now_ms(),
+                                                    });
+                                                }
+                                                if let Some(steer_id) = next_msg.get("id") {
+                                                    let _ = write_json_line(
+                                                        &mut agent_tx,
+                                                        &json!({
+                                                            "jsonrpc": JSONRPC_VERSION,
+                                                            "id": steer_id,
+                                                            "result": { "turnId": turn_id }
+                                                        }),
+                                                        chunk,
+                                                    )
+                                                    .await;
+                                                }
+                                                let steer_delta = json!({
+                                                    "jsonrpc": JSONRPC_VERSION,
+                                                    "method": "item/agentMessage/delta",
+                                                    "params": {
+                                                        "threadId": thread_id,
+                                                        "turnId": turn_id,
+                                                        "itemId": item_id,
+                                                        "delta": format!(" [steered: {steer_text}]"),
+                                                    }
+                                                });
+                                                let _ = write_json_line(&mut agent_tx, &steer_delta, chunk).await;
+                                            } else if let Some(steer_id) = next_msg.get("id") {
+                                                let _ = write_json_line(
+                                                    &mut agent_tx,
+                                                    &json!({
+                                                        "jsonrpc": JSONRPC_VERSION,
+                                                        "id": steer_id,
+                                                        "error": {
+                                                            "code": -32002,
+                                                            "message": "ActiveTurnNotSteerable"
+                                                        }
+                                                    }),
+                                                    chunk,
+                                                )
+                                                .await;
+                                            }
+                                            continue;
                                         }
                                         record_codex_approval_response(&next_msg, &state);
                                     }

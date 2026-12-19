@@ -932,6 +932,9 @@ pub struct MergeBatch {
     pub queued_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<u64>,
+    /// Number of automatic re-queues performed after unexpected `@merger` ACP child crashes.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub crash_retry_count: u32,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -951,6 +954,10 @@ impl MergeBatch {
 
 fn default_sync_upstream() -> bool {
     true
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 /// Default maximum Cards combined into one batch on a `deliver` step.
