@@ -6,7 +6,7 @@ use super::model::*;
 use super::rpc::*;
 use crate::chats::state;
 use crate::presenter::Ui;
-use canban_types::{PendingAction, SwarmStatus};
+use canban_types::{PendingAction, SwarmPlanProgress, SwarmPlanStep, SwarmStatus};
 use canban_ui_kit::tokens::*;
 use canban_ui_kit::*;
 use nsh_core::prelude::*;
@@ -86,6 +86,39 @@ struct BoardEntryMeta {
     latest_preview: Option<(String, String, u64)>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RosterBannerState {
+    LoadingOnly,
+    ErrorOnly(String),
+    ErrorBanner(String),
+    None,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProgressStripView {
+    summary_line: String,
+    progress_ratio: Option<(usize, usize)>,
+    any_failed: bool,
+    plan_steps: Vec<SwarmPlanStep>,
+    plan_progress: Option<SwarmPlanProgress>,
+    owner_to_run_id: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct RosterApprovalView {
+    worker_label: Option<String>,
+    action_id: String,
+    pending_action: Option<PendingAction>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorkerRowView {
+    state: AgentRunVisualState,
+    worker_label: String,
+    summary_text: String,
+    summary_is_error: bool,
+}
+
 pub(super) fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoElement {
     let orch = ui.chats.orchestration;
     let tid = thread_id.to_owned();
@@ -104,6 +137,114 @@ pub(super) fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoE
     let swarm_is_live: Memo<bool> = computed(move || {
         orch.swarm_data
             .with(|d| d.swarm.as_ref().is_some_and(|s| s.status.is_active()))
+    });
+
+    let banner_state: Memo<RosterBannerState> = computed(move || {
+        orch.swarm_data.with(|d| {
+            if d.loading && d.swarm.is_none() {
+                RosterBannerState::LoadingOnly
+            } else if !d.error.is_empty() && d.swarm.is_none() && d.roster.is_empty() {
+                RosterBannerState::ErrorOnly(d.error.clone())
+            } else if !d.error.is_empty() {
+                RosterBannerState::ErrorBanner(d.error.clone())
+            } else {
+                RosterBannerState::None
+            }
+        })
+    });
+
+    let show_body: Memo<bool> = computed(move || {
+        !matches!(
+            banner_state.get(),
+            RosterBannerState::LoadingOnly | RosterBannerState::ErrorOnly(_)
+        )
+    });
+
+    let progress_strip_state: Memo<ProgressStripView> = computed(move || {
+        orch.swarm_data.with(|d| {
+            let swarm_status = d
+                .swarm
+                .as_ref()
+                .map(|s| s.status)
+                .unwrap_or(SwarmStatus::Active);
+            let plan_progress = compute_swarm_plan_progress(&d.plan_steps);
+            let (summary_line, progress_ratio) =
+                format_swarm_overview_summary(plan_progress, &d.roster, swarm_status);
+            let any_failed = swarm_status == SwarmStatus::Failed
+                || d.roster
+                    .iter()
+                    .any(|w| classify_agent_run_enum(w.status) == AgentRunVisualState::Failed);
+            let mut owner_to_run_id: BTreeMap<String, String> = BTreeMap::new();
+            if !d.plan_steps.is_empty() {
+                for w in &d.roster {
+                    if let Some(ref rn) = w.roster_name {
+                        let key = normalize_handle(rn);
+                        if !key.is_empty() {
+                            owner_to_run_id.insert(key, w.id.clone());
+                        }
+                    }
+                    let role_key = normalize_handle(&w.role);
+                    if !role_key.is_empty() {
+                        owner_to_run_id
+                            .entry(role_key)
+                            .or_insert_with(|| w.id.clone());
+                    }
+                }
+            }
+            ProgressStripView {
+                summary_line,
+                progress_ratio,
+                any_failed,
+                plan_steps: d.plan_steps.clone(),
+                plan_progress,
+                owner_to_run_id,
+            }
+        })
+    });
+
+    let approvals_state: Memo<Vec<RosterApprovalView>> = computed(move || {
+        let pending_actions = thread_actions.get();
+        let worker_approvals: Vec<(String, String)> = orch.swarm_data.with(|d| {
+            d.roster
+                .iter()
+                .filter_map(|worker| {
+                    if classify_agent_run_enum(worker.status)
+                        == AgentRunVisualState::WaitingPermission
+                        && let Some(ref aid) = worker.pending_action_id
+                    {
+                        Some((run_display_label(worker), aid.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        });
+        let mut approvals = Vec::new();
+        let mut seen_action_ids: BTreeSet<String> = BTreeSet::new();
+        for (worker_label, aid) in worker_approvals {
+            if let Some(pa) = lookup_inline_pending_action(&pending_actions, &aid)
+                && seen_action_ids.insert(aid.clone())
+            {
+                approvals.push(RosterApprovalView {
+                    worker_label: Some(worker_label),
+                    action_id: aid,
+                    pending_action: pa,
+                });
+            }
+        }
+        for pa in &pending_actions {
+            if pa.status.is_open()
+                && seen_action_ids.insert(pa.id.clone())
+                && let Some(tag) = pending_action_source_tag(pa)
+            {
+                approvals.push(RosterApprovalView {
+                    worker_label: Some(tag),
+                    action_id: pa.id.clone(),
+                    pending_action: Some(pa.clone()),
+                });
+            }
+        }
+        approvals
     });
 
     let board_entry_meta: Memo<BoardEntryMeta> = computed(move || {
@@ -148,271 +289,253 @@ pub(super) fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoE
         }
     });
 
+    let board_preview_memo: Memo<Option<(String, String, u64)>> =
+        computed(move || board_entry_meta.with(|m| m.latest_preview.clone()));
+
+    let worker_ids: Memo<Vec<String>> = computed(move || {
+        orch.swarm_data
+            .with(|d| d.roster.iter().map(|w| w.id.clone()).collect())
+    });
+
+    let worker_count: Memo<usize> = computed(move || worker_ids.with(Vec::len));
+
     let body_scroll = scroll()
         .flex_1()
         .min_h(px(0.))
         .w_full()
         .bg(BACKGROUND)
         .child(dynamic(move || {
-            let data = orch.swarm_data.get();
-            let pending_actions = thread_actions.get();
-            let mut col = view().w_full().min_w(px(0.)).bg(BACKGROUND);
-
-            if data.loading && data.swarm.is_none() {
-                return col
-                    .px_3()
-                    .py_2p5()
-                    .child(muted("Loading…").text_size(px(12.)))
-                    .into_element();
+            if !show_body.get() {
+                return match banner_state.get() {
+                    RosterBannerState::LoadingOnly => view()
+                        .w_full()
+                        .min_w(px(0.))
+                        .bg(BACKGROUND)
+                        .px_3()
+                        .py_2p5()
+                        .child(muted("Loading…").text_size(px(12.)))
+                        .into_element(),
+                    RosterBannerState::ErrorOnly(err) => view()
+                        .w_full()
+                        .min_w(px(0.))
+                        .bg(BACKGROUND)
+                        .px_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(BORDER)
+                        .child(label(err).text_size(px(12.)).text_color(DANGER))
+                        .into_element(),
+                    _ => view().into_element(),
+                };
             }
-            if !data.error.is_empty() {
-                col = col.child(
+
+            // 0. Non-fatal error banner (narrow Memo).
+            let error_banner_section = dynamic(move || {
+                if let RosterBannerState::ErrorBanner(err) = banner_state.get() {
                     view()
                         .w_full()
                         .px_3()
                         .py_2()
                         .border_b_1()
                         .border_color(BORDER)
-                        .child(
-                            label(data.error.clone())
-                                .text_size(px(12.))
-                                .text_color(DANGER),
-                        ),
-                );
-                if data.swarm.is_none() && data.roster.is_empty() {
-                    return col.into_element();
-                }
-            }
-
-            // 1. Progress Strip (1-line abstract summary + thin 3px bar + collapsed-by-default Plan toggle).
-            let swarm_status = data
-                .swarm
-                .as_ref()
-                .map(|s| s.status)
-                .unwrap_or(SwarmStatus::Active);
-            let plan_progress = compute_swarm_plan_progress(&data.plan_steps);
-            let (summary_line, progress_ratio) =
-                format_swarm_overview_summary(plan_progress, &data.roster, swarm_status);
-            let any_failed = swarm_status == SwarmStatus::Failed
-                || data
-                    .roster
-                    .iter()
-                    .any(|w| classify_agent_run_enum(w.status) == AgentRunVisualState::Failed);
-
-            let mut progress_strip = view()
-                .w_full()
-                .min_w(px(0.))
-                .px_3()
-                .py_2()
-                .border_b_1()
-                .border_color(BORDER)
-                .gap_1p5()
-                .child(
-                    label(summary_line)
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(TEXT)
-                        .tabular_nums()
-                        .truncate()
-                        .min_w(px(0.)),
-                );
-
-            if let Some((done, total)) = progress_ratio
-                && total > 0
-            {
-                let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
-                let fill_color = if any_failed {
-                    DANGER
-                } else if done >= total {
-                    SUCCESS
+                        .child(label(err).text_size(px(12.)).text_color(DANGER))
+                        .into_element()
                 } else {
-                    ACCENT
-                };
-                progress_strip = progress_strip.child(
-                    view()
-                        .w_full()
-                        .h(px(3.))
-                        .rounded(px(1.5))
-                        .bg(INSET)
-                        .overflow_hidden()
-                        .child(
-                            view()
-                                .h_full()
-                                .w(Percentage(frac))
-                                .rounded(px(1.5))
-                                .bg(fill_color),
-                        ),
-                );
-            }
-
-            if !data.plan_steps.is_empty() {
-                let active_step_label = data
-                    .plan_steps
-                    .iter()
-                    .find(|s| {
-                        matches!(
-                            s.status.trim().to_ascii_lowercase().as_str(),
-                            "running" | "in_progress"
-                        )
-                    })
-                    .map(|s| format!("Current: {}", truncate_inline(&s.label, 80)));
-                let toggle_text = active_step_label.unwrap_or_else(|| {
-                    if let Some(p) = plan_progress {
-                        format!("Plan · {}/{} done", p.done, p.total)
-                    } else {
-                        format!("Plan · {} steps", data.plan_steps.len())
-                    }
-                });
-
-                let mut owner_to_run_id: BTreeMap<String, String> = BTreeMap::new();
-                for w in &data.roster {
-                    if let Some(ref rn) = w.roster_name {
-                        let key = normalize_handle(rn);
-                        if !key.is_empty() {
-                            owner_to_run_id.insert(key, w.id.clone());
-                        }
-                    }
-                    let role_key = normalize_handle(&w.role);
-                    if !role_key.is_empty() {
-                        owner_to_run_id
-                            .entry(role_key)
-                            .or_insert_with(|| w.id.clone());
-                    }
+                    view().into_element()
                 }
-                let plan_steps_owned = data.plan_steps.clone();
+            });
 
-                progress_strip = progress_strip
+            // 1. Progress Strip & Plan (narrow Memo — does NOT remount Workers when plan or board changes).
+            let progress_section = dynamic(move || {
+                let ps = progress_strip_state.get();
+                let mut progress_strip = view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(BORDER)
+                    .gap_1p5()
                     .child(
-                        press_target()
+                        label(ps.summary_line)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(TEXT)
+                            .tabular_nums()
+                            .truncate()
+                            .min_w(px(0.)),
+                    );
+
+                if let Some((done, total)) = ps.progress_ratio
+                    && total > 0
+                {
+                    let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
+                    let fill_color = if ps.any_failed {
+                        DANGER
+                    } else if done >= total {
+                        SUCCESS
+                    } else {
+                        ACCENT
+                    };
+                    progress_strip = progress_strip.child(
+                        view()
                             .w_full()
-                            .min_w(px(0.))
-                            .py_0p5()
-                            .px_1()
-                            .rounded(px(4.))
-                            .hover(|s| s.bg(INSET))
-                            .focus(|s| s.border_1().border_color(ACCENT))
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .on_press(move || orch.plan_expanded.update(|v| *v = !*v))
+                            .h(px(3.))
+                            .rounded(px(1.5))
+                            .bg(INSET)
+                            .overflow_hidden()
                             .child(
-                                muted(move || {
-                                    if orch.plan_expanded.get() {
-                                        "▾"
-                                    } else {
-                                        "▸"
-                                    }
-                                })
-                                .text_size(px(10.5))
-                                .flex_shrink_0(),
-                            )
-                            .child(
-                                muted(toggle_text)
-                                    .text_size(px(11.5))
-                                    .tabular_nums()
-                                    .truncate()
-                                    .min_w(px(0.))
-                                    .flex_1(),
+                                view()
+                                    .h_full()
+                                    .w(Percentage(frac))
+                                    .rounded(px(1.5))
+                                    .bg(fill_color),
                             ),
-                    )
-                    .child(when(
-                        move || orch.plan_expanded.get(),
-                        move || {
-                            let mut checklist =
-                                view().w_full().min_w(px(0.)).pl_2().pt_0p5().gap_1();
-                            for step in &plan_steps_owned {
-                                let (glyph, color) = plan_step_glyph_and_color(&step.status);
-                                let is_muted_step = matches!(
-                                    step.status.trim().to_ascii_lowercase().as_str(),
-                                    "done" | "completed" | "skipped"
-                                );
-                                let mut step_row = view()
-                                    .w_full()
-                                    .min_w(px(0.))
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        text(glyph)
-                                            .text_size(px(11.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(color)
-                                            .flex_shrink_0(),
-                                    )
-                                    .child(
-                                        label(step.label.clone())
-                                            .text_size(px(11.5))
-                                            .text_color(if is_muted_step { MUTED } else { TEXT })
-                                            .flex_1()
-                                            .min_w(px(0.)),
+                    );
+                }
+
+                if !ps.plan_steps.is_empty() {
+                    let active_step_label = ps
+                        .plan_steps
+                        .iter()
+                        .find(|s| {
+                            matches!(
+                                s.status.trim().to_ascii_lowercase().as_str(),
+                                "running" | "in_progress"
+                            )
+                        })
+                        .map(|s| format!("Current: {}", truncate_inline(&s.label, 80)));
+                    let toggle_text = active_step_label.unwrap_or_else(|| {
+                        if let Some(p) = ps.plan_progress {
+                            format!("Plan · {}/{} done", p.done, p.total)
+                        } else {
+                            format!("Plan · {} steps", ps.plan_steps.len())
+                        }
+                    });
+                    let plan_steps_owned = ps.plan_steps;
+                    let owner_to_run_id = ps.owner_to_run_id;
+
+                    progress_strip = progress_strip
+                        .child(
+                            press_target()
+                                .w_full()
+                                .min_w(px(0.))
+                                .py_0p5()
+                                .px_1()
+                                .rounded(px(4.))
+                                .hover(|s| s.bg(INSET))
+                                .focus(|s| s.border_1().border_color(ACCENT))
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .on_press(move || orch.plan_expanded.update(|v| *v = !*v))
+                                .child(
+                                    muted(move || {
+                                        if orch.plan_expanded.get() {
+                                            "▾"
+                                        } else {
+                                            "▸"
+                                        }
+                                    })
+                                    .text_size(px(10.5))
+                                    .flex_shrink_0(),
+                                )
+                                .child(
+                                    muted(toggle_text)
+                                        .text_size(px(11.5))
+                                        .tabular_nums()
+                                        .truncate()
+                                        .min_w(px(0.))
+                                        .flex_1(),
+                                ),
+                        )
+                        .child(when(
+                            move || orch.plan_expanded.get(),
+                            move || {
+                                let mut checklist =
+                                    view().w_full().min_w(px(0.)).pl_2().pt_0p5().gap_1();
+                                for step in &plan_steps_owned {
+                                    let (glyph, color) = plan_step_glyph_and_color(&step.status);
+                                    let is_muted_step = matches!(
+                                        step.status.trim().to_ascii_lowercase().as_str(),
+                                        "done" | "completed" | "skipped"
                                     );
-                                if let Some(owner) = step
-                                    .owner
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                {
-                                    let owner_display =
-                                        format!("@{}", owner.trim_start_matches('@'));
-                                    if let Some(run_id) =
-                                        owner_to_run_id.get(&normalize_handle(owner)).cloned()
-                                    {
-                                        step_row = step_row.child(
-                                            press_target()
-                                                .px_1()
-                                                .py(px(1.))
-                                                .rounded(px(4.))
-                                                .hover(|s| s.bg(INSET))
-                                                .focus(|s| s.border_1().border_color(ACCENT))
-                                                .flex_shrink_0()
-                                                .on_press(move || {
-                                                    select_transcript_worker(ui, run_id.clone())
-                                                })
-                                                .child(
-                                                    muted(owner_display)
-                                                        .font_family(MONO_FONT)
-                                                        .text_size(px(10.5)),
-                                                ),
-                                        );
-                                    } else {
-                                        step_row = step_row.child(
-                                            muted(owner_display)
-                                                .font_family(MONO_FONT)
-                                                .text_size(px(10.5))
+                                    let mut step_row = view()
+                                        .w_full()
+                                        .min_w(px(0.))
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            text(glyph)
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(color)
                                                 .flex_shrink_0(),
+                                        )
+                                        .child(
+                                            label(step.label.clone())
+                                                .text_size(px(11.5))
+                                                .text_color(if is_muted_step {
+                                                    MUTED
+                                                } else {
+                                                    TEXT
+                                                })
+                                                .flex_1()
+                                                .min_w(px(0.)),
                                         );
+                                    if let Some(owner) = step
+                                        .owner
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        let owner_display =
+                                            format!("@{}", owner.trim_start_matches('@'));
+                                        if let Some(run_id) =
+                                            owner_to_run_id.get(&normalize_handle(owner)).cloned()
+                                        {
+                                            step_row = step_row.child(
+                                                press_target()
+                                                    .px_1()
+                                                    .py(px(1.))
+                                                    .rounded(px(4.))
+                                                    .hover(|s| s.bg(INSET))
+                                                    .focus(|s| s.border_1().border_color(ACCENT))
+                                                    .flex_shrink_0()
+                                                    .on_press(move || {
+                                                        select_transcript_worker(ui, run_id.clone())
+                                                    })
+                                                    .child(
+                                                        muted(owner_display)
+                                                            .font_family(MONO_FONT)
+                                                            .text_size(px(10.5)),
+                                                    ),
+                                            );
+                                        } else {
+                                            step_row = step_row.child(
+                                                muted(owner_display)
+                                                    .font_family(MONO_FONT)
+                                                    .text_size(px(10.5))
+                                                    .flex_shrink_0(),
+                                            );
+                                        }
                                     }
+                                    checklist = checklist.child(step_row);
                                 }
-                                checklist = checklist.child(step_row);
-                            }
-                            checklist
-                        },
-                    ));
-            }
-            col = col.child(progress_strip);
-
-            // 2. Approvals Section (conditional — ONLY when approvals.len() > 0; 2px ATTENTION rail).
-            let mut approvals: Vec<(Option<String>, String, Option<PendingAction>)> = Vec::new();
-            let mut seen_action_ids: BTreeSet<String> = BTreeSet::new();
-            for worker in &data.roster {
-                if classify_agent_run_enum(worker.status) == AgentRunVisualState::WaitingPermission
-                    && let Some(ref aid) = worker.pending_action_id
-                    && let Some(pa) = lookup_inline_pending_action(&pending_actions, aid)
-                    && seen_action_ids.insert(aid.clone())
-                {
-                    approvals.push((Some(run_display_label(worker)), aid.clone(), pa));
+                                checklist
+                            },
+                        ));
                 }
-            }
-            for pa in &pending_actions {
-                if pa.status.is_open()
-                    && seen_action_ids.insert(pa.id.clone())
-                    && let Some(tag) = pending_action_source_tag(pa)
-                {
-                    approvals.push((Some(tag), pa.id.clone(), Some(pa.clone())));
-                }
-            }
+                progress_strip.into_element()
+            });
 
-            if !approvals.is_empty() {
+            // 2. Approvals Section (conditional — narrow Memo; 2px ATTENTION rail).
+            let approvals_section = dynamic(move || {
+                let approvals = approvals_state.get();
+                if approvals.is_empty() {
+                    return view().into_element();
+                }
                 let mut approvals_body = view()
                     .flex_1()
                     .min_w(px(0.))
@@ -426,216 +549,255 @@ pub(super) fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoE
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(ATTENTION),
                     );
-                for (idx, (worker_tag, aid, pa)) in approvals.into_iter().enumerate() {
+                for (idx, item) in approvals.into_iter().enumerate() {
                     if idx > 0 {
                         approvals_body = approvals_body.child(hairline_sep());
                     }
-                    approvals_body =
-                        approvals_body.child(render_roster_approval_row(ui, worker_tag, aid, pa));
+                    approvals_body = approvals_body.child(render_roster_approval_row(
+                        ui,
+                        item.worker_label,
+                        item.action_id,
+                        item.pending_action,
+                    ));
                 }
-                col = col.child(
-                    view()
-                        .w_full()
-                        .min_w(px(0.))
-                        .flex_row()
-                        .items_stretch()
-                        .border_b_1()
-                        .border_color(BORDER)
-                        .child(
-                            view()
-                                .w(px(2.))
-                                .flex_shrink_0()
-                                .self_stretch()
-                                .bg(ATTENTION),
-                        )
-                        .child(approvals_body),
-                );
-            }
-
-            // 3. Board Top Entry (MUST be ABOVE Workers!).
-            col = col.child(dynamic(move || {
-                let meta = board_entry_meta.get();
-                let mut header_left = view()
-                    .flex_row()
-                    .items_center()
-                    .gap_1p5()
-                    .min_w(px(0.))
-                    .child(
-                        muted(format!("BOARD · {}", meta.count))
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .tabular_nums(),
-                    );
-                if meta.unread > 0 {
-                    header_left = header_left.child(
-                        view()
-                            .w(px(5.))
-                            .h(px(5.))
-                            .rounded(px(2.5))
-                            .bg(ACCENT)
-                            .flex_shrink_0(),
-                    );
-                }
-
-                let mut board_block = press_target()
-                    .w_full()
-                    .min_w(px(0.))
-                    .px_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(BORDER)
-                    .hover(|s| s.bg(INSET))
-                    .focus(|s| s.border_1().border_color(ACCENT))
-                    .flex_col()
-                    .gap_1()
-                    .on_press(move || select_inspector_tab(ui, InspectorTab::Board))
-                    .child(
-                        view()
-                            .w_full()
-                            .min_w(px(0.))
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(header_left)
-                            .child(muted("›").text_size(px(12.)).flex_shrink_0()),
-                    );
-
-                if let Some((sender, body_text, at)) = meta.latest_preview {
-                    let sender_clean = sender.trim().trim_start_matches('@');
-                    let preview_line =
-                        format!("@{sender_clean}: {}", truncate_inline(&body_text, 100));
-                    board_block = board_block.child(
-                        view()
-                            .w_full()
-                            .min_w(px(0.))
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                muted(preview_line)
-                                    .text_size(px(11.5))
-                                    .truncate()
-                                    .min_w(px(0.))
-                                    .flex_1(),
-                            )
-                            .children(desktop_live_relative_time_el(ui, at)),
-                    );
-                }
-                board_block.into_element()
-            }));
-
-            // 4. Workers List (WORKERS · N) — strictly 1 line per worker.
-            col = col.child(
                 view()
-                    .w_full()
-                    .px_3()
-                    .py_1p5()
-                    .border_b_1()
-                    .border_color(BORDER)
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        muted(format!("WORKERS · {}", data.roster.len()))
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .tabular_nums(),
-                    ),
-            );
-
-            for worker in &data.roster {
-                let st = classify_agent_run_enum(worker.status);
-                let rail_color = agent_run_rail_color(st);
-                let worker_label = run_display_label(worker);
-                let wid_open = worker.id.clone();
-
-                let summary_el: AnyElement = if st == AgentRunVisualState::Failed
-                    && let Some(err) = worker
-                        .error
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                {
-                    label(truncate_inline(err, 120))
-                        .text_size(px(11.5))
-                        .text_color(DANGER)
-                        .truncate()
-                        .min_w(px(0.))
-                        .flex_1()
-                        .into_element()
-                } else if let Some(act) = worker
-                    .latest_activity
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    muted(truncate_inline(act, 120))
-                        .text_size(px(11.5))
-                        .truncate()
-                        .min_w(px(0.))
-                        .flex_1()
-                        .into_element()
-                } else if !worker.task.trim().is_empty() {
-                    muted(truncate_inline(&worker.task, 120))
-                        .text_size(px(11.5))
-                        .truncate()
-                        .min_w(px(0.))
-                        .flex_1()
-                        .into_element()
-                } else {
-                    muted(agent_run_status_label(st))
-                        .text_size(px(11.5))
-                        .truncate()
-                        .min_w(px(0.))
-                        .flex_1()
-                        .into_element()
-                };
-
-                let worker_row = press_target()
                     .w_full()
                     .min_w(px(0.))
                     .flex_row()
                     .items_stretch()
                     .border_b_1()
                     .border_color(BORDER)
-                    .hover(|s| s.bg(INSET))
-                    .focus(|s| s.border_1().border_color(ACCENT))
-                    .on_press(move || select_transcript_worker(ui, wid_open.clone()))
                     .child(
                         view()
                             .w(px(2.))
                             .flex_shrink_0()
                             .self_stretch()
-                            .bg(rail_color),
+                            .bg(ATTENTION),
                     )
-                    .child(
-                        view()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .pl_2p5()
-                            .pr_3()
-                            .py_2()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .child(desktop_status_indicator(st))
-                            .child(
-                                label(worker_label)
+                    .child(approvals_body)
+                    .into_element()
+            });
+
+            // 3. Board Top Entry (MUST be ABOVE Workers; stable press_target preserves hover).
+            let board_section = press_target()
+                .w_full()
+                .min_w(px(0.))
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_color(BORDER)
+                .hover(|s| s.bg(INSET))
+                .focus(|s| s.border_1().border_color(ACCENT))
+                .flex_col()
+                .gap_1()
+                .on_press(move || select_inspector_tab(ui, InspectorTab::Board))
+                .child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .min_w(px(0.))
+                                .child(
+                                    muted(move || {
+                                        format!("BOARD · {}", board_entry_meta.with(|m| m.count))
+                                    })
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .tabular_nums(),
+                                )
+                                .child(when(
+                                    move || board_entry_meta.with(|m| m.unread > 0),
+                                    || {
+                                        view()
+                                            .w(px(5.))
+                                            .h(px(5.))
+                                            .rounded(px(2.5))
+                                            .bg(ACCENT)
+                                            .flex_shrink_0()
+                                    },
+                                )),
+                        )
+                        .child(muted("›").text_size(px(12.)).flex_shrink_0()),
+                )
+                .child(dynamic(move || {
+                    let Some((sender, body_text, at)) = board_preview_memo.get() else {
+                        return view().into_element();
+                    };
+                    let sender_clean = sender.trim().trim_start_matches('@');
+                    let preview_line =
+                        format!("@{sender_clean}: {}", truncate_inline(&body_text, 100));
+                    view()
+                        .w_full()
+                        .min_w(px(0.))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            muted(preview_line)
+                                .text_size(px(11.5))
+                                .truncate()
+                                .min_w(px(0.))
+                                .flex_1(),
+                        )
+                        .children(desktop_live_relative_time_el(ui, at))
+                        .into_element()
+                }));
+
+            // 4. Workers List (WORKERS · N) — stable per-worker press_target rows keyed on ordered worker_ids.
+            let workers_header = view()
+                .w_full()
+                .px_3()
+                .py_1p5()
+                .border_b_1()
+                .border_color(BORDER)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    muted(move || format!("WORKERS · {}", worker_count.get()))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .tabular_nums(),
+                );
+
+            let workers_list = dynamic(move || {
+                let ids = worker_ids.get();
+                let mut rows = view().w_full().min_w(px(0.)).bg(BACKGROUND);
+                for wid in ids {
+                    let wid_lookup = wid.clone();
+                    let wid_open = wid;
+                    let row_memo: Memo<Option<WorkerRowView>> = computed(move || {
+                        orch.swarm_data.with(|d| {
+                            let worker = d.roster.iter().find(|w| w.id == wid_lookup)?;
+                            let st = classify_agent_run_enum(worker.status);
+                            let (summary_text, summary_is_error) = if st
+                                == AgentRunVisualState::Failed
+                                && let Some(err) = worker
+                                    .error
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            {
+                                (truncate_inline(err, 120), true)
+                            } else if let Some(act) = worker
+                                .latest_activity
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                (truncate_inline(act, 120), false)
+                            } else if !worker.task.trim().is_empty() {
+                                (truncate_inline(&worker.task, 120), false)
+                            } else {
+                                (agent_run_status_label(st).to_owned(), false)
+                            };
+                            Some(WorkerRowView {
+                                state: st,
+                                worker_label: run_display_label(worker),
+                                summary_text,
+                                summary_is_error,
+                            })
+                        })
+                    });
+                    let state_memo: Memo<AgentRunVisualState> = computed(move || {
+                        row_memo.with(|r| {
+                            r.as_ref()
+                                .map(|v| v.state)
+                                .unwrap_or(AgentRunVisualState::Waiting)
+                        })
+                    });
+
+                    let worker_row = press_target()
+                        .w_full()
+                        .min_w(px(0.))
+                        .flex_row()
+                        .items_stretch()
+                        .border_b_1()
+                        .border_color(BORDER)
+                        .hover(|s| s.bg(INSET))
+                        .focus(|s| s.border_1().border_color(ACCENT))
+                        .on_press(move || select_transcript_worker(ui, wid_open.clone()))
+                        .child(
+                            view()
+                                .w(px(2.))
+                                .flex_shrink_0()
+                                .self_stretch()
+                                .bg(move || agent_run_rail_color(state_memo.get())),
+                        )
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .pl_2p5()
+                                .pr_3()
+                                .py_2()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .child(dynamic(move || desktop_status_indicator(state_memo.get())))
+                                .child(
+                                    text(move || {
+                                        row_memo.with(|r| {
+                                            r.as_ref()
+                                                .map(|v| v.worker_label.clone())
+                                                .unwrap_or_default()
+                                        })
+                                    })
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(TEXT)
                                     .flex_shrink_0(),
-                            )
-                            .child(summary_el)
-                            .child(muted("›").text_size(px(12.)).flex_shrink_0()),
-                    );
+                                )
+                                .child(
+                                    text(move || {
+                                        row_memo.with(|r| {
+                                            r.as_ref()
+                                                .map(|v| v.summary_text.clone())
+                                                .unwrap_or_default()
+                                        })
+                                    })
+                                    .text_size(px(11.5))
+                                    .text_color(move || {
+                                        row_memo.with(|r| {
+                                            if r.as_ref().is_some_and(|v| v.summary_is_error) {
+                                                DANGER
+                                            } else {
+                                                MUTED
+                                            }
+                                        })
+                                    })
+                                    .truncate()
+                                    .min_w(px(0.))
+                                    .flex_1(),
+                                )
+                                .child(muted("›").text_size(px(12.)).flex_shrink_0()),
+                        );
 
-                col = col.child(worker_row);
-            }
+                    rows = rows.child(worker_row);
+                }
+                rows.into_element()
+            });
 
-            col.into_element()
+            view()
+                .w_full()
+                .min_w(px(0.))
+                .bg(BACKGROUND)
+                .child(error_banner_section)
+                .child(progress_section)
+                .child(approvals_section)
+                .child(board_section)
+                .child(workers_header)
+                .child(workers_list)
+                .into_element()
         }));
 
     // 5. Bottom Steer Bar (ONLY when swarm.status.is_active(); narrow Memo preserves input focus).

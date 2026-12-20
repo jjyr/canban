@@ -72,34 +72,54 @@ pub fn open_swarm_inspector(
             orch.inline_steer_open.set(None);
             orch.inline_steer_draft.set(String::new());
         }
-        orch.swarm_data.update(|d| {
-            if d.swarm_id != swarm_id || d.thread_id != thread_id {
-                *d = SwarmInspectorData {
-                    thread_id: thread_id.clone(),
-                    swarm_id: swarm_id.clone(),
-                    loading: true,
-                    ..Default::default()
-                };
-            } else {
-                d.loading = true;
-                d.error.clear();
-            }
+        let swarm_needs_update = orch.swarm_data.with_untracked(|d| {
+            d.swarm_id != swarm_id
+                || d.thread_id != thread_id
+                || (d.swarm.is_none() && !d.loading)
+                || !d.error.is_empty()
         });
-        orch.board_data.update(|b| {
-            if switching_swarm || b.swarm_id != swarm_id {
-                *b = BoardInspectorData {
-                    swarm_id: swarm_id.clone(),
-                    loading: initial_tab == InspectorTab::Board,
-                    ..Default::default()
-                };
-                orch.board_follow.replace(true);
-            } else if initial_tab == InspectorTab::Board {
-                b.last_seen_seq = b.head_seq.max(b.last_seen_seq);
-            }
+        if swarm_needs_update {
+            orch.swarm_data.update(|d| {
+                if d.swarm_id != swarm_id || d.thread_id != thread_id {
+                    *d = SwarmInspectorData {
+                        thread_id: thread_id.clone(),
+                        swarm_id: swarm_id.clone(),
+                        loading: true,
+                        ..Default::default()
+                    };
+                } else {
+                    if d.swarm.is_none() {
+                        d.loading = true;
+                    }
+                    d.error.clear();
+                }
+            });
+        }
+        let board_needs_update = orch.board_data.with_untracked(|b| {
+            switching_swarm
+                || b.swarm_id != swarm_id
+                || (initial_tab == InspectorTab::Board && b.last_seen_seq < b.head_seq)
         });
+        if board_needs_update {
+            orch.board_data.update(|b| {
+                if switching_swarm || b.swarm_id != swarm_id {
+                    *b = BoardInspectorData {
+                        swarm_id: swarm_id.clone(),
+                        loading: initial_tab == InspectorTab::Board,
+                        ..Default::default()
+                    };
+                    orch.board_follow.replace(true);
+                } else if initial_tab == InspectorTab::Board {
+                    b.last_seen_seq = b.head_seq.max(b.last_seen_seq);
+                }
+            });
+        }
         if let Some(ref wid) = initial_worker_for_batch {
-            orch.transcript_data.update(|t| {
-                if switching_swarm || t.selected_run_id != *wid || t.thread_id != thread_id {
+            let transcript_needs_update = orch.transcript_data.with_untracked(|t| {
+                switching_swarm || t.selected_run_id != *wid || t.thread_id != thread_id
+            });
+            if transcript_needs_update {
+                orch.transcript_data.update(|t| {
                     *t = TranscriptInspectorData {
                         thread_id: thread_id.clone(),
                         root_run_id: wid.clone(),
@@ -108,18 +128,21 @@ pub fn open_swarm_inspector(
                         ..Default::default()
                     };
                     orch.transcript_follow.replace(true);
-                }
-            });
+                });
+            }
         } else {
-            orch.transcript_data.update(|t| {
-                if switching_swarm || t.thread_id != thread_id {
+            let transcript_needs_update = orch
+                .transcript_data
+                .with_untracked(|t| switching_swarm || t.thread_id != thread_id);
+            if transcript_needs_update {
+                orch.transcript_data.update(|t| {
                     *t = TranscriptInspectorData {
                         thread_id: thread_id.clone(),
                         ..Default::default()
                     };
                     orch.transcript_follow.replace(true);
-                }
-            });
+                });
+            }
         }
     });
 
@@ -157,6 +180,25 @@ pub fn seed_swarm_board_preview(
         return;
     }
     let orch = ui.chats.orchestration;
+    let needs_update = orch.swarm_data.with_untracked(|d| {
+        if d.swarm_id != swarm_id {
+            return false;
+        }
+        let mut next_head = d.board_head_seq.max(u64::from(board_message_count));
+        let mut preview_changed = false;
+        if let Some(ref prev) = preview {
+            next_head = next_head.max(prev.seq);
+            let replace = d
+                .latest_board_preview
+                .as_ref()
+                .is_none_or(|cur| prev.seq >= cur.seq && cur != prev);
+            preview_changed = replace;
+        }
+        next_head != d.board_head_seq || preview_changed
+    });
+    if !needs_update {
+        return;
+    }
     orch.swarm_data.update(|d| {
         if d.swarm_id != swarm_id {
             return;
@@ -230,10 +272,7 @@ pub fn open_subagent_inspector(
     if !tid.is_empty() && !rid.is_empty() {
         fetch_run_transcript_page(ui, tid.clone(), rid, None, None);
         fetch_nested_runs(ui, tid.clone(), mid, None);
-        let already_loading = orch
-            .swarm_list
-            .with_untracked(|l| same_session_thread(&l.thread_id, &tid) && l.loading);
-        if !already_loading {
+        if !orch.is_swarm_list_loading_for(&tid) {
             fetch_swarm_list(ui, Some(tid), true);
         }
     }
@@ -264,9 +303,14 @@ pub fn select_inspector_tab(ui: Ui, tab: InspectorTab) {
                     None
                 }
             });
-            orch.board_data.update(|b| {
-                b.last_seen_seq = b.last_seen_seq.max(head).max(b.head_seq);
-            });
+            let needs_seen_update = orch
+                .board_data
+                .with_untracked(|b| b.last_seen_seq < head.max(b.head_seq));
+            if needs_seen_update {
+                orch.board_data.update(|b| {
+                    b.last_seen_seq = b.last_seen_seq.max(head).max(b.head_seq);
+                });
+            }
             match existing_head {
                 Some(after) if head > after => {
                     fetch_swarm_board_page(ui, thread_id, swarm_id, None, Some(after));
@@ -431,20 +475,22 @@ pub fn apply_orchestration_delta(
             ..
         } => {
             if swarm_id.is_some_and(|sid| sid != target_sid) {
-                let already_loading = orch.swarm_list.with_untracked(|l| {
-                    same_session_thread(&l.thread_id, &target_tid) && l.loading
-                });
-                if !already_loading {
+                if !orch.is_swarm_list_loading_for(&target_tid) {
                     fetch_swarm_list(ui, Some(target_tid), true);
                 }
                 return;
             }
             if let Some(head) = board_head_seq {
-                orch.swarm_data.update(|s| {
-                    if s.swarm_id == target_sid {
-                        s.board_head_seq = s.board_head_seq.max(head);
-                    }
-                });
+                let needs_head_update = orch
+                    .swarm_data
+                    .with_untracked(|s| s.swarm_id == target_sid && head > s.board_head_seq);
+                if needs_head_update {
+                    orch.swarm_data.update(|s| {
+                        if s.swarm_id == target_sid {
+                            s.board_head_seq = s.board_head_seq.max(head);
+                        }
+                    });
+                }
             }
             match orch.tab.get_untracked() {
                 InspectorTab::Roster => {
@@ -492,13 +538,8 @@ pub fn apply_orchestration_delta(
                     .with_untracked(|t| t.items.last().map(|i| i.sequence));
                 fetch_run_transcript_page(ui, target_tid.clone(), selected_run, None, after_seq);
                 fetch_nested_runs(ui, target_tid, message_id, None);
-            } else {
-                let already_loading = orch.swarm_list.with_untracked(|l| {
-                    same_session_thread(&l.thread_id, &target_tid) && l.loading
-                });
-                if !already_loading {
-                    fetch_swarm_list(ui, Some(target_tid), true);
-                }
+            } else if !orch.is_swarm_list_loading_for(&target_tid) {
+                fetch_swarm_list(ui, Some(target_tid), true);
             }
         }
     }
@@ -616,34 +657,50 @@ pub fn fetch_swarm_list(ui: Ui, thread_id: Option<String>, include_completed: bo
         .filter(|t| !t.is_empty())
     else {
         let _ = OrchestrationInspectorState::bump_gen(orch.swarm_list_gen);
-        orch.swarm_list.set(SwarmListData::default());
+        orch.swarm_list_in_flight.replace(None);
+        if orch
+            .swarm_list
+            .with_untracked(|d| *d != SwarmListData::default())
+        {
+            orch.swarm_list.set(SwarmListData::default());
+        }
         return;
     };
 
     if !ui.has_rpc_dispatcher() {
         let _ = OrchestrationInspectorState::bump_gen(orch.swarm_list_gen);
-        orch.swarm_list.update(|d| {
-            if !same_session_thread(&d.thread_id, &tid) {
+        orch.swarm_list_in_flight.replace(None);
+        let needs_update = orch
+            .swarm_list
+            .with_untracked(|d| !same_session_thread(&d.thread_id, &tid));
+        if needs_update {
+            orch.swarm_list.update(|d| {
                 *d = SwarmListData {
                     thread_id: tid,
                     ..Default::default()
                 };
-            }
-        });
+            });
+        }
         return;
     }
 
-    orch.swarm_list.update(|d| {
-        if !same_session_thread(&d.thread_id, &tid) {
-            *d = SwarmListData {
-                thread_id: tid.clone(),
-                loading: true,
-                ..Default::default()
-            };
-        } else {
-            d.loading = true;
-        }
+    orch.swarm_list_in_flight.replace(Some(tid.clone()));
+    let pre_needs_update = orch.swarm_list.with_untracked(|d| {
+        !same_session_thread(&d.thread_id, &tid) || (!d.loaded_once && !d.loading)
     });
+    if pre_needs_update {
+        orch.swarm_list.update(|d| {
+            if !same_session_thread(&d.thread_id, &tid) {
+                *d = SwarmListData {
+                    thread_id: tid.clone(),
+                    loading: true,
+                    ..Default::default()
+                };
+            } else if !d.loaded_once {
+                d.loading = true;
+            }
+        });
+    }
 
     let fetch_tid = tid.clone();
     let guard_tid = tid.clone();
@@ -724,11 +781,26 @@ pub fn fetch_swarm_list(ui: Ui, thread_id: Option<String>, include_completed: bo
             (swarms, subagent_runs)
         },
         move || {
+            orch.swarm_list_in_flight.replace(None);
             orch.swarm_list
                 .with_untracked(|d| same_session_thread(&d.thread_id, &guard_tid))
         },
         move |(swarms_opt, subagent_runs_opt)| {
             let both_ok = swarms_opt.is_some() && subagent_runs_opt.is_some();
+            let needs_update = orch.swarm_list.with_untracked(|d| {
+                d.thread_id != apply_tid
+                    || d.loading
+                    || (both_ok && !d.loaded_once)
+                    || swarms_opt
+                        .as_ref()
+                        .is_some_and(|next| !swarms_visible_eq(&d.swarms, next))
+                    || subagent_runs_opt
+                        .as_ref()
+                        .is_some_and(|next| !runs_visible_eq(&d.subagent_runs, next))
+            });
+            if !needs_update {
+                return;
+            }
             orch.swarm_list.update(|d| {
                 d.thread_id = apply_tid;
                 d.loading = false;
@@ -751,14 +823,22 @@ pub fn fetch_swarm_get(ui: Ui, thread_id: String, swarm_id: String) {
         return;
     }
     let orch = ui.chats.orchestration;
-    orch.swarm_data.update(|d| {
-        d.thread_id = thread_id.clone();
-        d.swarm_id = swarm_id.clone();
-        if d.swarm.is_none() {
-            d.loading = true;
-        }
-        d.error.clear();
+    let pre_needs_update = orch.swarm_data.with_untracked(|d| {
+        d.thread_id != thread_id
+            || d.swarm_id != swarm_id
+            || (d.swarm.is_none() && !d.loading)
+            || !d.error.is_empty()
     });
+    if pre_needs_update {
+        orch.swarm_data.update(|d| {
+            d.thread_id = thread_id.clone();
+            d.swarm_id = swarm_id.clone();
+            if d.swarm.is_none() {
+                d.loading = true;
+            }
+            d.error.clear();
+        });
+    }
     let params = swarm_get_params(&thread_id, &swarm_id);
     let guard_tid = thread_id.clone();
     let guard_sid = swarm_id;
@@ -773,31 +853,56 @@ pub fn fetch_swarm_get(ui: Ui, thread_id: String, swarm_id: String) {
                 let head = resp.board_head_seq;
                 let default_worker = resp.roster.first().map(|r| r.id.clone());
                 let nested_copy = resp.roster.clone();
+                let swarm_changed = orch.swarm_data.with_untracked(|d| {
+                    d.loading
+                        || !d.error.is_empty()
+                        || !opt_swarm_visible_eq(d.swarm.as_ref(), Some(&resp.swarm))
+                        || !runs_visible_eq(&d.roster, &resp.roster)
+                        || d.plan_steps != resp.plan_steps
+                        || head > d.board_head_seq
+                });
+                let transcript_changed = orch.transcript_data.with_untracked(|t| {
+                    t.thread_id != thread_id
+                        || !runs_visible_eq(&t.nested_runs, &nested_copy)
+                        || (t.selected_run_id.is_empty() && default_worker.is_some())
+                });
+                if !swarm_changed && !transcript_changed {
+                    return;
+                }
                 batch(move || {
-                    orch.swarm_data.update(|d| {
-                        d.loading = false;
-                        d.error.clear();
-                        d.swarm = Some(resp.swarm);
-                        d.roster = resp.roster;
-                        d.plan_steps = resp.plan_steps;
-                        d.board_head_seq = d.board_head_seq.max(head);
-                    });
-                    orch.transcript_data.update(|t| {
-                        t.thread_id = thread_id;
-                        t.nested_runs = nested_copy;
-                        if t.selected_run_id.is_empty()
-                            && let Some(wid) = default_worker
-                        {
-                            t.selected_run_id = wid;
-                        }
-                    });
+                    if swarm_changed {
+                        orch.swarm_data.update(|d| {
+                            d.loading = false;
+                            d.error.clear();
+                            d.swarm = Some(resp.swarm);
+                            d.roster = resp.roster;
+                            d.plan_steps = resp.plan_steps;
+                            d.board_head_seq = d.board_head_seq.max(head);
+                        });
+                    }
+                    if transcript_changed {
+                        orch.transcript_data.update(|t| {
+                            t.thread_id = thread_id;
+                            t.nested_runs = nested_copy;
+                            if t.selected_run_id.is_empty()
+                                && let Some(wid) = default_worker
+                            {
+                                t.selected_run_id = wid;
+                            }
+                        });
+                    }
                 });
             }
             Err(err) => {
-                orch.swarm_data.update(|d| {
-                    d.loading = false;
-                    d.error = err;
-                });
+                let err_changed = orch
+                    .swarm_data
+                    .with_untracked(|d| d.loading || d.error != err);
+                if err_changed {
+                    orch.swarm_data.update(|d| {
+                        d.loading = false;
+                        d.error = err;
+                    });
+                }
             }
         },
     );
@@ -814,15 +919,23 @@ pub fn fetch_swarm_board_page(
         return;
     }
     let orch = ui.chats.orchestration;
-    orch.board_data.update(|b| {
-        b.swarm_id = swarm_id.clone();
-        if before_seq.is_some() {
-            b.loading_older = true;
-        } else if b.messages.is_empty() {
-            b.loading = true;
-        }
-        b.error.clear();
+    let pre_needs_update = orch.board_data.with_untracked(|b| {
+        b.swarm_id != swarm_id
+            || (before_seq.is_some() && !b.loading_older)
+            || (before_seq.is_none() && b.messages.is_empty() && !b.loading)
+            || !b.error.is_empty()
     });
+    if pre_needs_update {
+        orch.board_data.update(|b| {
+            b.swarm_id = swarm_id.clone();
+            if before_seq.is_some() {
+                b.loading_older = true;
+            } else if b.messages.is_empty() {
+                b.loading = true;
+            }
+            b.error.clear();
+        });
+    }
     let params = swarm_board_list_params(
         &thread_id,
         &swarm_id,
@@ -841,47 +954,89 @@ pub fn fetch_swarm_board_page(
         move |res| match res {
             Ok(resp) => {
                 let on_board_tab = orch.tab.get_untracked() == InspectorTab::Board;
+                let (merged_messages, next_head, next_seen, next_has_more, board_changed) =
+                    orch.board_data.with_untracked(|b| {
+                        let merged = compute_merged_board_messages(&b.messages, &resp.messages);
+                        let next_head = b.head_seq.max(resp.head_seq);
+                        let next_seen = if on_board_tab {
+                            b.last_seen_seq.max(next_head)
+                        } else {
+                            b.last_seen_seq
+                        };
+                        let next_has_more = if before_seq.is_some() || after_seq.is_none() {
+                            resp.has_more
+                        } else {
+                            b.has_more
+                        };
+                        let changed = b.loading
+                            || b.loading_older
+                            || !b.error.is_empty()
+                            || merged != b.messages
+                            || next_head != b.head_seq
+                            || next_seen != b.last_seen_seq
+                            || next_has_more != b.has_more;
+                        (merged, next_head, next_seen, next_has_more, changed)
+                    });
+                let latest_preview = merged_messages.last().map(|m| SwarmBoardPreview {
+                    seq: m.seq,
+                    sender: m.sender.clone(),
+                    text: m.text.clone(),
+                    at: m.created_at,
+                });
+                let swarm_changed = orch.swarm_data.with_untracked(|s| {
+                    if s.swarm_id != swarm_id {
+                        return false;
+                    }
+                    let head_changed = resp.head_seq > s.board_head_seq;
+                    let preview_changed = latest_preview.as_ref().is_some_and(|prev| {
+                        s.latest_board_preview
+                            .as_ref()
+                            .is_none_or(|cur| prev.seq >= cur.seq && cur != prev)
+                    });
+                    head_changed || preview_changed
+                });
+                if !board_changed && !swarm_changed {
+                    return;
+                }
                 batch(move || {
-                    let mut latest_preview: Option<SwarmBoardPreview> = None;
-                    orch.board_data.update(|b| {
-                        b.loading = false;
-                        b.loading_older = false;
-                        b.error.clear();
-                        merge_board_messages(&mut b.messages, resp.messages);
-                        b.head_seq = b.head_seq.max(resp.head_seq);
-                        if on_board_tab {
-                            b.last_seen_seq = b.last_seen_seq.max(b.head_seq);
-                        }
-                        if before_seq.is_some() || after_seq.is_none() {
-                            b.has_more = resp.has_more;
-                        }
-                        latest_preview = b.messages.last().map(|m| SwarmBoardPreview {
-                            seq: m.seq,
-                            sender: m.sender.clone(),
-                            text: m.text.clone(),
-                            at: m.created_at,
+                    if board_changed {
+                        orch.board_data.update(|b| {
+                            b.loading = false;
+                            b.loading_older = false;
+                            b.error.clear();
+                            b.messages = merged_messages;
+                            b.head_seq = next_head;
+                            b.last_seen_seq = next_seen;
+                            b.has_more = next_has_more;
                         });
-                    });
-                    orch.swarm_data.update(|s| {
-                        if s.swarm_id == swarm_id {
-                            s.board_head_seq = s.board_head_seq.max(resp.head_seq);
-                            if let Some(prev) = latest_preview
-                                && s.latest_board_preview
-                                    .as_ref()
-                                    .is_none_or(|cur| prev.seq >= cur.seq)
-                            {
-                                s.latest_board_preview = Some(prev);
+                    }
+                    if swarm_changed {
+                        orch.swarm_data.update(|s| {
+                            if s.swarm_id == swarm_id {
+                                s.board_head_seq = s.board_head_seq.max(resp.head_seq);
+                                if let Some(prev) = latest_preview
+                                    && s.latest_board_preview
+                                        .as_ref()
+                                        .is_none_or(|cur| prev.seq >= cur.seq)
+                                {
+                                    s.latest_board_preview = Some(prev);
+                                }
                             }
-                        }
-                    });
+                        });
+                    }
                 });
             }
             Err(err) => {
-                orch.board_data.update(|b| {
-                    b.loading = false;
-                    b.loading_older = false;
-                    b.error = err;
-                });
+                let err_changed = orch
+                    .board_data
+                    .with_untracked(|b| b.loading || b.loading_older || b.error != err);
+                if err_changed {
+                    orch.board_data.update(|b| {
+                        b.loading = false;
+                        b.loading_older = false;
+                        b.error = err;
+                    });
+                }
             }
         },
     );
@@ -908,11 +1063,16 @@ pub fn fetch_nested_runs(
         move || orch.target.get_untracked() == expected_target && expected_target.is_some(),
         move |res| {
             if let Ok(resp) = res {
-                orch.transcript_data.update(|t| {
-                    if t.thread_id == thread_id {
-                        t.nested_runs = resp.runs;
-                    }
+                let changed = orch.transcript_data.with_untracked(|t| {
+                    t.thread_id == thread_id && !runs_visible_eq(&t.nested_runs, &resp.runs)
                 });
+                if changed {
+                    orch.transcript_data.update(|t| {
+                        if t.thread_id == thread_id {
+                            t.nested_runs = resp.runs;
+                        }
+                    });
+                }
             }
         },
     );
@@ -929,16 +1089,25 @@ pub fn fetch_run_transcript_page(
         return;
     }
     let orch = ui.chats.orchestration;
-    orch.transcript_data.update(|t| {
-        t.thread_id = thread_id.clone();
-        t.selected_run_id = run_id.clone();
-        if before_sequence.is_some() {
-            t.loading_older = true;
-        } else if t.items.is_empty() {
-            t.loading = true;
-        }
-        t.error.clear();
+    let pre_needs_update = orch.transcript_data.with_untracked(|t| {
+        t.thread_id != thread_id
+            || t.selected_run_id != run_id
+            || (before_sequence.is_some() && !t.loading_older)
+            || (before_sequence.is_none() && t.items.is_empty() && !t.loading)
+            || !t.error.is_empty()
     });
+    if pre_needs_update {
+        orch.transcript_data.update(|t| {
+            t.thread_id = thread_id.clone();
+            t.selected_run_id = run_id.clone();
+            if before_sequence.is_some() {
+                t.loading_older = true;
+            } else if t.items.is_empty() {
+                t.loading = true;
+            }
+            t.error.clear();
+        });
+    }
     let params = agent_run_transcript_params(
         &thread_id,
         &run_id,
@@ -962,25 +1131,50 @@ pub fn fetch_run_transcript_page(
         },
         move |res| match res {
             Ok(resp) => {
+                let (merged_items, next_has_more, changed) =
+                    orch.transcript_data.with_untracked(|t| {
+                        let merged = compute_merged_transcript_items(&t.items, &resp.items);
+                        let next_has_more = if before_sequence.is_some() || after_sequence.is_none()
+                        {
+                            resp.has_more
+                        } else {
+                            t.has_more
+                        };
+                        let changed = t.loading
+                            || t.loading_older
+                            || !t.error.is_empty()
+                            || !opt_run_visible_eq(t.run.as_ref(), Some(&resp.run))
+                            || merged != t.items
+                            || next_has_more != t.has_more
+                            || t.source != resp.source
+                            || t.target_thread_id != resp.target_thread_id;
+                        (merged, next_has_more, changed)
+                    });
+                if !changed {
+                    return;
+                }
                 orch.transcript_data.update(|t| {
                     t.loading = false;
                     t.loading_older = false;
                     t.error.clear();
                     t.run = Some(resp.run);
-                    merge_transcript_items(&mut t.items, resp.items);
-                    if before_sequence.is_some() || after_sequence.is_none() {
-                        t.has_more = resp.has_more;
-                    }
+                    t.items = merged_items;
+                    t.has_more = next_has_more;
                     t.source = resp.source;
                     t.target_thread_id = resp.target_thread_id;
                 });
             }
             Err(err) => {
-                orch.transcript_data.update(|t| {
-                    t.loading = false;
-                    t.loading_older = false;
-                    t.error = err;
-                });
+                let err_changed = orch
+                    .transcript_data
+                    .with_untracked(|t| t.loading || t.loading_older || t.error != err);
+                if err_changed {
+                    orch.transcript_data.update(|t| {
+                        t.loading = false;
+                        t.loading_older = false;
+                        t.error = err;
+                    });
+                }
             }
         },
     );
@@ -1013,21 +1207,45 @@ pub fn send_run_control(ui: Ui, thread_id: String, run_id: String, action: Agent
         match res.and_then(|v| Ok(serde_json::from_value::<AgentRunControlResponse>(v)?)) {
             Ok(resp) => {
                 let updated = resp.run;
+                let transcript_changed = orch.transcript_data.with_untracked(|t| {
+                    (t.selected_run_id == updated.id
+                        && !opt_run_visible_eq(t.run.as_ref(), Some(&updated)))
+                        || t.nested_runs
+                            .iter()
+                            .find(|r| r.id == updated.id)
+                            .is_some_and(|r| !agent_run_visible_eq(r, &updated))
+                });
+                let swarm_changed = orch.swarm_data.with_untracked(|s| {
+                    s.roster
+                        .iter()
+                        .find(|r| r.id == updated.id)
+                        .is_some_and(|r| !agent_run_visible_eq(r, &updated))
+                });
+                let is_steer = matches!(action, AgentRunControlAction::Steer { .. });
+                if !transcript_changed && !swarm_changed && !is_steer {
+                    return;
+                }
                 batch(move || {
-                    orch.transcript_data.update(|t| {
-                        if t.selected_run_id == updated.id {
-                            t.run = Some(updated.clone());
-                        }
-                        if let Some(entry) = t.nested_runs.iter_mut().find(|r| r.id == updated.id) {
-                            *entry = updated.clone();
-                        }
-                    });
-                    orch.swarm_data.update(|s| {
-                        if let Some(entry) = s.roster.iter_mut().find(|r| r.id == updated.id) {
-                            *entry = updated.clone();
-                        }
-                    });
-                    if matches!(action, AgentRunControlAction::Steer { .. }) {
+                    if transcript_changed {
+                        orch.transcript_data.update(|t| {
+                            if t.selected_run_id == updated.id {
+                                t.run = Some(updated.clone());
+                            }
+                            if let Some(entry) =
+                                t.nested_runs.iter_mut().find(|r| r.id == updated.id)
+                            {
+                                *entry = updated.clone();
+                            }
+                        });
+                    }
+                    if swarm_changed {
+                        orch.swarm_data.update(|s| {
+                            if let Some(entry) = s.roster.iter_mut().find(|r| r.id == updated.id) {
+                                *entry = updated.clone();
+                            }
+                        });
+                    }
+                    if is_steer {
                         orch.steer_draft.set(String::new());
                         orch.inline_steer_draft.set(String::new());
                         orch.inline_steer_open.set(None);
@@ -1041,28 +1259,28 @@ pub fn send_run_control(ui: Ui, thread_id: String, run_id: String, action: Agent
     });
 }
 
-fn merge_board_messages(
-    existing: &mut Vec<SwarmBoardMessageRecord>,
-    incoming: Vec<SwarmBoardMessageRecord>,
-) {
+fn compute_merged_board_messages(
+    existing: &[SwarmBoardMessageRecord],
+    incoming: &[SwarmBoardMessageRecord],
+) -> Vec<SwarmBoardMessageRecord> {
     let mut by_seq: BTreeMap<u64, SwarmBoardMessageRecord> =
-        existing.drain(..).map(|m| (m.seq, m)).collect();
+        existing.iter().map(|m| (m.seq, m.clone())).collect();
     for msg in incoming {
-        by_seq.insert(msg.seq, msg);
+        by_seq.insert(msg.seq, msg.clone());
     }
-    *existing = by_seq.into_values().collect();
+    by_seq.into_values().collect()
 }
 
-fn merge_transcript_items(
-    existing: &mut Vec<ChildTranscriptItem>,
-    incoming: Vec<ChildTranscriptItem>,
-) {
+fn compute_merged_transcript_items(
+    existing: &[ChildTranscriptItem],
+    incoming: &[ChildTranscriptItem],
+) -> Vec<ChildTranscriptItem> {
     let mut by_seq: BTreeMap<u64, ChildTranscriptItem> = existing
-        .drain(..)
-        .map(|item| (item.sequence, item))
+        .iter()
+        .map(|item| (item.sequence, item.clone()))
         .collect();
     for item in incoming {
-        by_seq.insert(item.sequence, item);
+        by_seq.insert(item.sequence, item.clone());
     }
-    *existing = by_seq.into_values().collect();
+    by_seq.into_values().collect()
 }

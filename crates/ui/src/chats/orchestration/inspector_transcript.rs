@@ -4,7 +4,7 @@ use super::rpc::*;
 use super::{render_worker_worktree_actions, resolve_worker_worktree};
 use crate::chats::state;
 use crate::presenter::Ui;
-use canban_types::{AgentRunControlAction, AgentRunRecord, ChildTranscriptItem};
+use canban_types::{AgentRunControlAction, AgentRunRecord, ChatMessage, ChatSenderKind};
 use canban_ui_kit::tokens::*;
 use canban_ui_kit::*;
 use nsh_core::element::desktop::{MenuItem, popup_menu_at};
@@ -20,74 +20,196 @@ struct TranscriptFooterKey {
     resume: bool,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeaderRunSummary {
+    id: String,
+    display_label: String,
+    visual_state: AgentRunVisualState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SelectedRunHeaderView {
+    id: String,
+    display_label: String,
+    visual_state: AgentRunVisualState,
+    started_at: Option<u64>,
+    finished_at: Option<u64>,
+    model: Option<String>,
+    workspace_mode: Option<String>,
+    worktree: Option<crate::files::WorkbenchWorkerWorktree>,
+    can_steer: bool,
+    can_interrupt: bool,
+    can_kill: bool,
+    can_resume: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct TranscriptHeaderState {
     selected_run_id: String,
-    run: Option<AgentRunRecord>,
-    nested_runs: Vec<AgentRunRecord>,
-    roster: Vec<AgentRunRecord>,
+    selected: Option<SelectedRunHeaderView>,
+    has_multiple_roster: bool,
+    trail: Vec<HeaderRunSummary>,
+    children: Vec<HeaderRunSummary>,
+    show_nested_bar: bool,
+}
+
+#[derive(Clone, PartialEq)]
+struct TranscriptBodyView {
+    selected_run_id: String,
+    loading_initial: bool,
+    error: String,
+    target_thread_id: Option<String>,
+    has_more: bool,
+    loading_older: bool,
+    messages: Vec<ChatMessage>,
+    nested_children: Vec<HeaderRunSummary>,
+}
+
+fn header_run_summary(r: &AgentRunRecord) -> HeaderRunSummary {
+    HeaderRunSummary {
+        id: r.id.clone(),
+        display_label: run_display_label(r),
+        visual_state: classify_agent_run_enum(r.status),
+    }
 }
 
 pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm: bool) -> View {
     let orch = ui.chats.orchestration;
     let tid = thread_id.to_owned();
+    let tid_body = thread_id.to_owned();
     let tid_footer = thread_id.to_owned();
     let scroll_ref = element_ref();
     let last_layout_height = stored(0.0_f32);
     let show_latest = signal(false);
 
     let tid_sel = thread_id.to_owned();
+    let tid_sel_hdr = tid_sel.clone();
     let header_state: Memo<TranscriptHeaderState> = computed(move || {
-        let (selected_run_id, run, nested_runs) = orch.transcript_data.with(|td| {
-            (
-                td.selected_run_id.clone(),
-                td.run.clone(),
-                td.nested_runs.clone(),
-            )
-        });
-        let roster = if is_swarm {
-            orch.swarm_data.with(|sw| sw.roster.clone())
+        let (selected_run_id, effective_run, nested_len, trail, children) =
+            orch.transcript_data.with(|td| {
+                let eff = td.run.clone().or_else(|| {
+                    td.nested_runs
+                        .iter()
+                        .find(|w| w.id == td.selected_run_id)
+                        .cloned()
+                });
+                let trail: Vec<HeaderRunSummary> =
+                    build_nested_run_trail(&td.nested_runs, &td.selected_run_id)
+                        .iter()
+                        .map(header_run_summary)
+                        .collect();
+                let children: Vec<HeaderRunSummary> = td
+                    .nested_runs
+                    .iter()
+                    .filter(|r| r.parent_run_id.as_deref() == Some(td.selected_run_id.as_str()))
+                    .map(header_run_summary)
+                    .collect();
+                (
+                    td.selected_run_id.clone(),
+                    eff,
+                    td.nested_runs.len(),
+                    trail,
+                    children,
+                )
+            });
+
+        let (has_multiple_roster, roster_fallback) = if is_swarm {
+            orch.swarm_data.with(|sw| {
+                let fallback = if effective_run.is_none() {
+                    sw.roster.iter().find(|w| w.id == selected_run_id).cloned()
+                } else {
+                    None
+                };
+                (sw.roster.len() > 1, fallback)
+            })
         } else {
-            Vec::new()
+            (false, None)
         };
+
+        let run_opt = effective_run.or(roster_fallback);
+        let selected = run_opt.map(|run| {
+            let runtime_caps = runtime_orchestration_caps_for_thread(ui, &tid_sel_hdr);
+            let has_child_session = run
+                .provider_session_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let caps = control_caps_for_run(runtime_caps, run.status, has_child_session);
+            let model = run
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let workspace_mode = run
+                .workspace_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("inherit"))
+                .map(str::to_owned);
+            let worktree = resolve_worker_worktree(ui, &tid_sel_hdr, &run);
+            SelectedRunHeaderView {
+                id: run.id.clone(),
+                display_label: run_display_label(&run),
+                visual_state: classify_agent_run_enum(run.status),
+                started_at: (run.started_at > 0).then_some(run.started_at),
+                finished_at: run.finished_at,
+                model,
+                workspace_mode,
+                worktree,
+                can_steer: caps.steer,
+                can_interrupt: caps.interrupt,
+                can_kill: caps.kill,
+                can_resume: caps.resume,
+            }
+        });
+        let show_nested_bar =
+            (!is_swarm && nested_len > 1) || trail.len() > 1 || !children.is_empty();
+
         TranscriptHeaderState {
             selected_run_id,
-            run,
-            nested_runs,
-            roster,
+            selected,
+            has_multiple_roster,
+            trail,
+            children,
+            show_nested_bar,
         }
+    });
+
+    let selected_step_count: Memo<u32> = computed(move || {
+        let (selected_id, td_steps) = orch.transcript_data.with(|td| {
+            let s = td.run.as_ref().map(|r| r.step_count).or_else(|| {
+                td.nested_runs
+                    .iter()
+                    .find(|w| w.id == td.selected_run_id)
+                    .map(|r| r.step_count)
+            });
+            (td.selected_run_id.clone(), s)
+        });
+        td_steps.unwrap_or_else(|| {
+            if is_swarm {
+                orch.swarm_data.with(|sw| {
+                    sw.roster
+                        .iter()
+                        .find(|w| w.id == selected_id)
+                        .map_or(0, |r| r.step_count)
+                })
+            } else {
+                0
+            }
+        })
     });
 
     let selector_bar = dynamic(move || {
         let TranscriptHeaderState {
             selected_run_id,
-            run: run_opt,
-            nested_runs,
-            roster,
+            selected,
+            has_multiple_roster,
+            trail,
+            children,
+            show_nested_bar,
         } = header_state.get();
 
-        let effective_run: Option<AgentRunRecord> = run_opt.or_else(|| {
-            nested_runs
-                .iter()
-                .find(|w| w.id == selected_run_id)
-                .cloned()
-                .or_else(|| {
-                    if is_swarm {
-                        roster.iter().find(|w| w.id == selected_run_id).cloned()
-                    } else {
-                        None
-                    }
-                })
-        });
-        let trail = build_nested_run_trail(&nested_runs, &selected_run_id);
-        let children: Vec<&AgentRunRecord> = nested_runs
-            .iter()
-            .filter(|r| r.parent_run_id.as_deref() == Some(selected_run_id.as_str()))
-            .collect();
-        let show_nested_bar =
-            (!is_swarm && nested_runs.len() > 1) || trail.len() > 1 || !children.is_empty();
-
-        if effective_run.is_none() && !show_nested_bar {
+        if selected.is_none() && !show_nested_bar {
             return view().into_element();
         }
 
@@ -102,20 +224,13 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
             .flex_shrink_0()
             .gap_1();
 
-        if is_swarm && let Some(ref run) = effective_run {
-            let st = classify_agent_run_enum(run.status);
-            let worker_label = run_display_label(run);
-            let runtime_caps = runtime_orchestration_caps_for_thread(ui, &tid_sel);
-            let has_child_session = run
-                .provider_session_id
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty());
-            let caps = control_caps_for_run(runtime_caps, run.status, has_child_session);
+        if is_swarm && let Some(ref run) = selected {
+            let st = run.visual_state;
+            let worker_label = run.display_label.clone();
 
             // Line 1: status_indicator + @worker (clickable popup_menu_at if >1 worker) + right-aligned elapsed · N tools
-            let worker_left: AnyElement = if roster.len() > 1 {
+            let worker_left: AnyElement = if has_multiple_roster {
                 let switcher_ref = element_ref();
-                let roster_for_menu = roster.clone();
                 let cur_run_id = selected_run_id.clone();
                 press_target()
                     .element_ref(&switcher_ref)
@@ -129,18 +244,21 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
                     .hover(|s| s.bg(INSET))
                     .focus(|s| s.border_1().border_color(ACCENT))
                     .on_press(move || {
-                        let items: Vec<MenuItem> = roster_for_menu
-                            .iter()
-                            .map(|w| {
-                                let wid = w.id.clone();
-                                let is_cur = w.id == cur_run_id;
-                                let (glyph, _) = agent_run_glyph(classify_agent_run_enum(w.status));
-                                let lbl = format!("{glyph} {}", run_display_label(w));
-                                MenuItem::new(lbl).checked(is_cur).on_select(move || {
-                                    select_transcript_worker(ui, wid.clone());
+                        let items: Vec<MenuItem> = orch.swarm_data.with_untracked(|sw| {
+                            sw.roster
+                                .iter()
+                                .map(|w| {
+                                    let wid = w.id.clone();
+                                    let is_cur = w.id == cur_run_id;
+                                    let (glyph, _) =
+                                        agent_run_glyph(classify_agent_run_enum(w.status));
+                                    let lbl = format!("{glyph} {}", run_display_label(w));
+                                    MenuItem::new(lbl).checked(is_cur).on_select(move || {
+                                        select_transcript_worker(ui, wid.clone());
+                                    })
                                 })
-                            })
-                            .collect();
+                                .collect()
+                        });
                         ui.spawn(async move {
                             if let Some(bounds) = switcher_ref.measure().await {
                                 popup_menu_at(
@@ -182,7 +300,7 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
 
             let elapsed_el = desktop_elapsed_el(
                 ui,
-                (run.started_at > 0).then_some(run.started_at),
+                run.started_at,
                 run.finished_at,
                 st == AgentRunVisualState::Running,
             );
@@ -191,23 +309,29 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
             if let Some(el) = elapsed_el {
                 line1_right = line1_right.child(el);
             }
-            if run.step_count > 0 {
-                if has_elapsed {
-                    line1_right = line1_right.child(muted("·").text_size(px(11.)).flex_shrink_0());
-                }
-                let steps_txt = if run.step_count == 1 {
-                    "1 tool".to_owned()
-                } else {
-                    format!("{} tools", run.step_count)
-                };
-                line1_right = line1_right.child(
-                    muted(steps_txt)
+            line1_right = line1_right.child(when(
+                move || selected_step_count.get() > 0,
+                move || {
+                    let mut seg = view().flex_row().items_center().gap_1().flex_shrink_0();
+                    if has_elapsed {
+                        seg = seg.child(muted("·").text_size(px(11.)).flex_shrink_0());
+                    }
+                    seg.child(
+                        muted(move || {
+                            let n = selected_step_count.get();
+                            if n == 1 {
+                                "1 tool".to_owned()
+                            } else {
+                                format!("{n} tools")
+                            }
+                        })
                         .font_family(MONO_FONT)
                         .text_size(px(10.5))
                         .tabular_nums()
                         .flex_shrink_0(),
-                );
-            }
+                    )
+                },
+            ));
 
             let line1 = view()
                 .w_full()
@@ -228,22 +352,13 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
             col = col.child(line1);
 
             // Line 2: model · workspace_mode + right-aligned [Diff] [Files] [>_] + capability-gated [Interrupt] / [Stop] / [Resume]
-            let model_val = run
-                .model
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let mode_val = run
-                .workspace_mode
-                .as_deref()
-                .map(str::trim)
-                .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("inherit"))
-                .map(str::to_owned);
-            let wt_opt = resolve_worker_worktree(ui, &tid_sel, run);
-            let has_ctrl_btns = caps.interrupt || caps.kill || caps.resume;
+            let has_ctrl_btns = run.can_interrupt || run.can_kill || run.can_resume;
 
-            if model_val.is_some() || mode_val.is_some() || wt_opt.is_some() || has_ctrl_btns {
+            if run.model.is_some()
+                || run.workspace_mode.is_some()
+                || run.worktree.is_some()
+                || has_ctrl_btns
+            {
                 let mut left_meta = view()
                     .flex_row()
                     .items_center()
@@ -251,11 +366,11 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
                     .gap_1()
                     .flex_1()
                     .min_w(px(0.));
-                if let Some(m) = model_val {
-                    left_meta = left_meta.child(inset_chip(m, MUTED));
+                if let Some(ref m) = run.model {
+                    left_meta = left_meta.child(inset_chip(m.clone(), MUTED));
                 }
-                if let Some(mode) = mode_val {
-                    left_meta = left_meta.child(inset_chip(mode, ACCENT));
+                if let Some(ref mode) = run.workspace_mode {
+                    left_meta = left_meta.child(inset_chip(mode.clone(), ACCENT));
                 }
 
                 let mut right_actions = view()
@@ -264,13 +379,14 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
                     .flex_wrap()
                     .gap_1()
                     .flex_shrink_0();
-                if let Some(wt) = wt_opt {
-                    right_actions = right_actions.child(render_worker_worktree_actions(ui, wt));
+                if let Some(ref wt) = run.worktree {
+                    right_actions =
+                        right_actions.child(render_worker_worktree_actions(ui, wt.clone()));
                 }
                 if has_ctrl_btns {
                     let rid_busy = run.id.clone();
                     let busy = computed(move || orch.control_busy.with(|s| s.contains(&rid_busy)));
-                    if caps.interrupt {
+                    if run.can_interrupt {
                         let tid_i = tid_sel.clone();
                         let rid_i = run.id.clone();
                         right_actions = right_actions.child(
@@ -300,7 +416,7 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
                                 ),
                         );
                     }
-                    if caps.kill {
+                    if run.can_kill {
                         let tid_k = tid_sel.clone();
                         let rid_k = run.id.clone();
                         right_actions = right_actions.child(
@@ -330,7 +446,7 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
                                 ),
                         );
                     }
-                    if caps.resume {
+                    if run.can_resume {
                         let tid_r = tid_sel.clone();
                         let rid_r = run.id.clone();
                         right_actions = right_actions.child(
@@ -376,7 +492,7 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
                 );
             }
 
-            if !caps.steer {
+            if !run.can_steer {
                 col = col.child(when(
                     move || !orch.control_error.with(String::is_empty),
                     move || {
@@ -412,7 +528,7 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
                         .focus(|s| s.border_1().border_color(ACCENT))
                         .on_press(move || select_transcript_worker(ui, rid.clone()))
                         .child(
-                            text(run_display_label(r))
+                            text(r.display_label.clone())
                                 .text_size(px(11.5))
                                 .font_weight(if active {
                                     FontWeight::SEMIBOLD
@@ -434,7 +550,7 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
                     .gap_1();
                 for ch in children {
                     let cid = ch.id.clone();
-                    let (glyph, color) = agent_run_glyph(classify_agent_run_enum(ch.status));
+                    let (glyph, color) = agent_run_glyph(ch.visual_state);
                     child_bar = child_bar.child(
                         press_target()
                             .px_1p5()
@@ -449,7 +565,7 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
                             .on_press(move || select_transcript_worker(ui, cid.clone()))
                             .child(text(glyph).text_size(px(10.5)).text_color(color))
                             .child(
-                                text(format!("Nested · {}", run_display_label(ch)))
+                                text(format!("Nested · {}", ch.display_label))
                                     .text_size(px(11.))
                                     .text_color(TEXT),
                             ),
@@ -459,9 +575,9 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
             }
         }
 
-        // Standalone Subagent Inspector meta row (unchanged).
-        if !is_swarm && let Some(ref run) = effective_run {
-            let st = classify_agent_run_enum(run.status);
+        // Standalone Subagent Inspector meta row.
+        if !is_swarm && let Some(ref run) = selected {
+            let st = run.visual_state;
             let mut left_meta = view()
                 .flex_row()
                 .items_center()
@@ -469,16 +585,11 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
                 .gap_1p5()
                 .flex_1()
                 .min_w(px(0.));
-            if let Some(ref m) = run.model
-                && !m.trim().is_empty()
-            {
-                left_meta = left_meta.child(inset_chip(m.trim().to_owned(), MUTED));
+            if let Some(ref m) = run.model {
+                left_meta = left_meta.child(inset_chip(m.clone(), MUTED));
             }
-            if let Some(ref mode) = run.workspace_mode
-                && !mode.trim().is_empty()
-                && !mode.eq_ignore_ascii_case("inherit")
-            {
-                left_meta = left_meta.child(inset_chip(mode.trim().to_owned(), ACCENT));
+            if let Some(ref mode) = run.workspace_mode {
+                left_meta = left_meta.child(inset_chip(mode.clone(), ACCENT));
             }
             left_meta = left_meta.child(
                 muted(agent_run_status_label(st))
@@ -487,26 +598,29 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
             );
             if let Some(el) = desktop_elapsed_el(
                 ui,
-                (run.started_at > 0).then_some(run.started_at),
+                run.started_at,
                 run.finished_at,
                 st == AgentRunVisualState::Running,
             ) {
                 left_meta = left_meta.child(el);
             }
-            if run.step_count > 0 {
-                let steps_txt = if run.step_count == 1 {
-                    "1 tool".to_owned()
-                } else {
-                    format!("{} tools", run.step_count)
-                };
-                left_meta = left_meta.child(
-                    muted(steps_txt)
-                        .font_family(MONO_FONT)
-                        .text_size(px(10.5))
-                        .tabular_nums()
-                        .flex_shrink_0(),
-                );
-            }
+            left_meta = left_meta.child(when(
+                move || selected_step_count.get() > 0,
+                move || {
+                    muted(move || {
+                        let n = selected_step_count.get();
+                        if n == 1 {
+                            "1 tool".to_owned()
+                        } else {
+                            format!("{n} tools")
+                        }
+                    })
+                    .font_family(MONO_FONT)
+                    .text_size(px(10.5))
+                    .tabular_nums()
+                    .flex_shrink_0()
+                },
+            ));
 
             let mut meta_row = view()
                 .w_full()
@@ -517,13 +631,54 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
                 .gap_1p5()
                 .child(left_meta);
 
-            if let Some(wt) = resolve_worker_worktree(ui, &tid_sel, run) {
-                meta_row = meta_row.child(render_worker_worktree_actions(ui, wt));
+            if let Some(ref wt) = run.worktree {
+                meta_row = meta_row.child(render_worker_worktree_actions(ui, wt.clone()));
             }
             col = col.child(meta_row);
         }
 
         col.into_element()
+    });
+
+    let body_view: Memo<TranscriptBodyView> = computed(move || {
+        orch.transcript_data.with(|data| {
+            let run_is_active = data
+                .run
+                .as_ref()
+                .map(|r| r.status.is_active())
+                .or_else(|| {
+                    data.nested_runs
+                        .iter()
+                        .find(|r| r.id == data.selected_run_id)
+                        .map(|r| r.status.is_active())
+                })
+                .unwrap_or(false);
+            let messages = project_transcript_to_messages(
+                &data.selected_run_id,
+                &tid_body,
+                &data.items,
+                run_is_active,
+            );
+            let nested_children = if is_swarm {
+                data.nested_runs
+                    .iter()
+                    .filter(|r| r.parent_run_id.as_deref() == Some(data.selected_run_id.as_str()))
+                    .map(header_run_summary)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            TranscriptBodyView {
+                selected_run_id: data.selected_run_id.clone(),
+                loading_initial: data.loading && data.items.is_empty(),
+                error: data.error.clone(),
+                target_thread_id: data.target_thread_id.clone(),
+                has_more: data.has_more,
+                loading_older: data.loading_older,
+                messages,
+                nested_children,
+            }
+        })
     });
 
     let items_scroll = scroll()
@@ -558,70 +713,82 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
                     }
                 })
                 .child(dynamic(move || {
-                    let data = orch.transcript_data.get();
-                    let mut col = view().w_full().min_w(px(0.)).px_3().py_2().gap_1p5();
+                    let body = body_view.get();
+                    let mut col = view().w_full().min_w(px(0.)).px_3().py_2().gap_0();
 
-                    if data.loading && data.items.is_empty() {
+                    if body.loading_initial {
                         return col
                             .child(muted("Loading…").text_size(px(12.)))
                             .into_element();
                     }
-                    if !data.error.is_empty() {
+                    if !body.error.is_empty() {
                         col = col.child(
-                            label(data.error.clone())
-                                .text_size(px(12.))
-                                .text_color(ATTENTION),
+                            view()
+                                .pb_2()
+                                .child(label(body.error).text_size(px(12.)).text_color(ATTENTION)),
                         );
                     }
-                    if let Some(ref target_tid) = data.target_thread_id {
+                    if let Some(ref target_tid) = body.target_thread_id {
                         let open_tid = qualify_thread_id_for_parent(ui, &tid, target_tid);
-                        col = col.child(compact_action(
+                        col = col.child(view().pb_2().child(compact_action(
                             "Open Bot Thread →",
                             Variant::Secondary,
                             move |_| {
                                 state::open_thread(ui, open_tid.clone());
                             },
-                        ));
+                        )));
                     }
-                    if data.has_more {
-                        let label_text = if data.loading_older {
+                    if body.has_more {
+                        let label_text = if body.loading_older {
                             "Loading…"
                         } else {
                             "↑ Load older"
                         };
-                        col = col
-                            .child(
-                                compact_action(label_text, Variant::Quiet, move |_| {
-                                    load_older_transcript_items(ui);
-                                })
-                                .disabled(data.loading_older),
-                            )
-                            .child(hairline_sep());
+                        col = col.child(
+                            view()
+                                .w_full()
+                                .pb_2()
+                                .gap_1p5()
+                                .child(
+                                    compact_action(label_text, Variant::Quiet, move |_| {
+                                        load_older_transcript_items(ui);
+                                    })
+                                    .disabled(body.loading_older),
+                                )
+                                .child(hairline_sep()),
+                        );
                     }
 
-                    for item in &data.items {
-                        col = col.child(render_transcript_item_row(
+                    let now_ms = ui.now_ms();
+                    let mut prev_rendered: Option<&ChatMessage> = None;
+                    for msg in &body.messages {
+                        let is_first = prev_rendered.is_none();
+                        let grouped = prev_rendered.is_some_and(|prev| {
+                            crate::chats::view::is_grouped_with_prev(prev, msg)
+                        });
+                        let is_new_turn = prev_rendered.is_some_and(|prev| {
+                            prev.sender_kind != ChatSenderKind::User
+                                && msg.sender_kind == ChatSenderKind::User
+                        });
+                        prev_rendered = Some(msg);
+                        col = col.child(crate::chats::view::render_transcript_message(
                             ui,
                             &tid,
-                            &data.selected_run_id,
-                            item,
+                            msg.clone(),
+                            now_ms,
+                            is_first,
+                            grouped,
+                            is_new_turn,
                         ));
                     }
 
                     // Show nested child run links inline inside Swarm Transcript tab too.
-                    if is_swarm {
-                        let children: Vec<&AgentRunRecord> = data
-                            .nested_runs
-                            .iter()
-                            .filter(|r| {
-                                r.parent_run_id.as_deref() == Some(data.selected_run_id.as_str())
-                            })
-                            .collect();
-                        for ch in children {
-                            let cid = ch.id.clone();
-                            let (glyph, color) =
-                                agent_run_glyph(classify_agent_run_enum(ch.status));
-                            col = col.child(
+                    if is_swarm && !body.nested_children.is_empty() {
+                        let mut nested_col = view().w_full().min_w(px(0.)).pt_2().gap_1();
+                        for ch in body.nested_children {
+                            let cid = ch.id;
+                            let (glyph, color) = agent_run_glyph(ch.visual_state);
+                            nested_col = nested_col.child(
                                 press_target()
                                     .self_start()
                                     .pl_3()
@@ -636,13 +803,14 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
                                     .child(muted("└─").text_size(px(11.)))
                                     .child(text(glyph).text_size(px(11.)).text_color(color))
                                     .child(
-                                        label(format!("Nested · {}", run_display_label(ch)))
+                                        label(format!("Nested · {}", ch.display_label))
                                             .text_size(px(11.5))
                                             .font_weight(FontWeight::MEDIUM),
                                     )
                                     .child(muted("▸").text_size(px(10.5))),
                             );
                         }
+                        col = col.child(nested_col);
                     }
 
                     col.into_element()
@@ -864,229 +1032,4 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
             },
         ))
         .child(control_footer)
-}
-
-fn render_transcript_item_row(
-    ui: Ui,
-    thread_id: &str,
-    run_id: &str,
-    item: &ChildTranscriptItem,
-) -> View {
-    let orch = ui.chats.orchestration;
-    let kind = item.kind.trim().to_ascii_lowercase();
-    if kind == "tool_call" || kind == "step" || item.name.is_some() {
-        let (glyph, color) = match item
-            .status
-            .as_deref()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "completed" | "done" | "ok" => ("✓", SUCCESS),
-            "failed" | "error" => ("!", DANGER),
-            "running" | "in_progress" | "pending" | "" => ("●", ACCENT),
-            _ => ("○", MUTED),
-        };
-        let tool_name = item
-            .name
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(item.kind.as_str())
-            .to_owned();
-        let detail_full = item
-            .detail
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let text_full = item
-            .text
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .filter(|t| detail_full.as_deref() != Some(*t))
-            .map(str::to_owned);
-        let payload_full = if !item.payload.is_null() {
-            serde_json::to_string_pretty(&item.payload)
-                .ok()
-                .filter(|s| !s.trim().is_empty() && s.trim() != "{}" && s.trim() != "null")
-        } else {
-            None
-        };
-
-        let preview_source = detail_full
-            .as_deref()
-            .or(text_full.as_deref())
-            .or(payload_full.as_deref());
-        let preview_inline = preview_source.map(|s| truncate_inline(s, 120));
-        let expandable = preview_source.is_some_and(|s| s.chars().count() > 80 || s.contains('\n'))
-            || (detail_full.is_some() && text_full.is_some())
-            || payload_full.is_some();
-
-        let item_key = format!("{run_id}:{}", item.sequence);
-        let key_check = item_key.clone();
-        let key_toggle = item_key;
-        let is_expanded = computed(move || {
-            orch.expanded_trace_items
-                .with(|set| set.contains(&key_check))
-        });
-
-        let mut header_row = view()
-            .w_full()
-            .min_w(px(0.))
-            .flex_row()
-            .items_center()
-            .gap_1p5()
-            .child(
-                text(glyph)
-                    .text_size(px(11.))
-                    .text_color(color)
-                    .flex_shrink_0(),
-            )
-            .child(
-                label(tool_name)
-                    .font_family(MONO_FONT)
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .flex_shrink_0(),
-            );
-        if let Some(preview) = preview_inline {
-            header_row = header_row.child(
-                muted(preview)
-                    .text_size(px(11.5))
-                    .truncate()
-                    .min_w(px(0.))
-                    .flex_1(),
-            );
-        } else {
-            header_row = header_row.child(view().flex_1().min_w(px(0.)));
-        }
-
-        if !expandable {
-            return header_row.px_1().py_0p5();
-        }
-
-        header_row = header_row.child(
-            muted(move || if is_expanded.get() { "▾" } else { "▸" })
-                .text_size(px(10.5))
-                .flex_shrink_0(),
-        );
-
-        let toggle_row = press_target()
-            .w_full()
-            .min_w(px(0.))
-            .px_1()
-            .py_0p5()
-            .rounded(px(4.))
-            .hover(|s| s.bg(INSET))
-            .focus(|s| s.border_1().border_color(ACCENT))
-            .on_press(move || {
-                orch.expanded_trace_items.update(|set| {
-                    if !set.remove(&key_toggle) {
-                        set.insert(key_toggle.clone());
-                        while set.len() > 256 {
-                            if let Some(first) = set.iter().next().cloned() {
-                                set.remove(&first);
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                });
-            })
-            .child(header_row);
-
-        return view()
-            .w_full()
-            .min_w(px(0.))
-            .gap_1()
-            .child(toggle_row)
-            .child(when(
-                move || is_expanded.get(),
-                move || {
-                    let mut body = view()
-                        .w_full()
-                        .min_w(px(0.))
-                        .ml_1p5()
-                        .pl_2p5()
-                        .py_1()
-                        .border_l(px(2.))
-                        .border_color(BORDER)
-                        .gap_1();
-                    if let Some(ref d) = detail_full {
-                        body = body.child(
-                            view()
-                                .w_full()
-                                .min_w(px(0.))
-                                .px_2()
-                                .py_1p5()
-                                .rounded(px(4.))
-                                .bg(INSET)
-                                .child(
-                                    label(d.clone())
-                                        .font_family(MONO_FONT)
-                                        .text_size(px(11.))
-                                        .text_color(TEXT)
-                                        .select_text(),
-                                ),
-                        );
-                    }
-                    if let Some(ref t) = text_full {
-                        body = body.child(
-                            view()
-                                .w_full()
-                                .min_w(px(0.))
-                                .px_2()
-                                .py_1p5()
-                                .rounded(px(4.))
-                                .bg(INSET)
-                                .child(
-                                    label(t.clone())
-                                        .font_family(MONO_FONT)
-                                        .text_size(px(11.))
-                                        .text_color(TEXT)
-                                        .select_text(),
-                                ),
-                        );
-                    }
-                    if let Some(ref p) = payload_full {
-                        body = body.child(
-                            view()
-                                .w_full()
-                                .min_w(px(0.))
-                                .px_2()
-                                .py_1p5()
-                                .rounded(px(4.))
-                                .bg(INSET)
-                                .child(
-                                    label(p.clone())
-                                        .font_family(MONO_FONT)
-                                        .text_size(px(10.5))
-                                        .text_color(MUTED)
-                                        .select_text(),
-                                ),
-                        );
-                    }
-                    body
-                },
-            ));
-    }
-
-    let body = item
-        .text
-        .as_deref()
-        .or(item.detail.as_deref())
-        .map(str::trim)
-        .unwrap_or("");
-    if body.is_empty() {
-        return view();
-    }
-    view()
-        .w_full()
-        .min_w(px(0.))
-        .py_0p5()
-        .child(crate::chats::view::chat_rich_reader_pub(
-            ui, thread_id, body,
-        ))
 }

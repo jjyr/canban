@@ -2811,7 +2811,7 @@ fn message_has_visible_content(msg: &ChatMessage) -> bool {
     })
 }
 
-fn is_grouped_with_prev(prev: &ChatMessage, curr: &ChatMessage) -> bool {
+pub(super) fn is_grouped_with_prev(prev: &ChatMessage, curr: &ChatMessage) -> bool {
     if prev.sender_kind != curr.sender_kind
         || prev.sender_id != curr.sender_id
         || prev.profile_id != curr.profile_id
@@ -2829,6 +2829,38 @@ fn is_grouped_with_prev(prev: &ChatMessage, curr: &ChatMessage) -> bool {
 
 pub(super) fn chat_rich_reader_pub(ui: Ui, thread_id: &str, body: &str) -> View {
     chat_rich_reader(ui, thread_id, body)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_transcript_message(
+    ui: Ui,
+    thread_id: &str,
+    msg: ChatMessage,
+    now_ms: u64,
+    is_first: bool,
+    grouped: bool,
+    is_new_turn: bool,
+) -> AnyElement {
+    let empty_bots = BTreeMap::new();
+    let bot_id = (msg.sender_kind == ChatSenderKind::Bot).then(|| msg.sender_id.clone());
+    render_message(
+        ui,
+        thread_id,
+        msg,
+        bot_id.as_deref(),
+        None,
+        &empty_bots,
+        "",
+        &[],
+        None,
+        false,
+        false,
+        now_ms,
+        is_first,
+        grouped,
+        is_new_turn,
+    )
+    .into_element()
 }
 
 fn chat_rich_reader(ui: Ui, thread_id: &str, body: &str) -> View {
@@ -3439,21 +3471,26 @@ fn render_collapsible_system_brief(ui: Ui, msg: &ChatMessage, timestamp: &str) -
         .as_deref()
         .map(str::trim)
         .unwrap_or("");
+    let is_worker_brief = req_key.starts_with("wf:worker:brief");
     let is_schedule = sender_bare.starts_with("schedule:")
         || req_key.starts_with("schedule:")
         || req_key.starts_with("sched:");
     let is_merge_batch =
         sender_bare.starts_with("merge_batch:") || req_key.starts_with("merge_batch:");
 
-    let step_name = extract_workflow_step_label(msg.client_request_key.as_deref()).or_else(|| {
-        embed_start.and_then(|e| {
-            e.payload["step"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
+    let step_name = if is_worker_brief {
+        None
+    } else {
+        extract_workflow_step_label(msg.client_request_key.as_deref()).or_else(|| {
+            embed_start.and_then(|e| {
+                e.payload["step"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
         })
-    });
+    };
     let agent_handle = msg
         .profile_id
         .as_deref()
@@ -3469,7 +3506,9 @@ fn render_collapsible_system_brief(ui: Ui, msg: &ChatMessage, timestamp: &str) -
         .map(|s| format!("@{s}"));
 
     let mut meta_parts: Vec<String> = Vec::new();
-    if is_schedule {
+    if is_worker_brief {
+        meta_parts.push("Brief".to_owned());
+    } else if is_schedule {
         let sched_label = sender_bare
             .strip_prefix("schedule:")
             .map(str::trim)
@@ -4162,6 +4201,7 @@ fn extract_tool_inline_summary(arguments: &serde_json::Value) -> Option<String> 
         "pattern",
         "query",
         "url",
+        "detail",
     ] {
         if let Some(val) = obj.get(key).and_then(serde_json::Value::as_str) {
             let norm = normalize_inline_text(val);

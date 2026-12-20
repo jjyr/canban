@@ -140,9 +140,10 @@ pub(super) fn sync_swarm_session_untracked(ui: Ui, active_tid: Option<&str>, for
         }
     } else if is_open
         && let Some(tid) = active_tid
+        && !orch.is_swarm_list_loading_for(tid)
         && orch
             .swarm_list
-            .with_untracked(|l| !l.loading && (force_refresh || !l.loaded_once))
+            .with_untracked(|l| force_refresh || !l.loaded_once)
     {
         fetch_swarm_list(pane, Some(tid.to_owned()), true);
     }
@@ -170,10 +171,7 @@ pub(super) fn ensure_active_swarm_target_untracked(ui: Ui) {
     {
         orch.close();
     }
-    let already_loading = orch
-        .swarm_list
-        .with_untracked(|l| same_session_thread(&l.thread_id, &active_tid) && l.loading);
-    if !already_loading {
+    if !orch.is_swarm_list_loading_for(&active_tid) {
         fetch_swarm_list(pane, Some(active_tid.clone()), true);
     }
     if orch.target.with_untracked(Option::is_none) {
@@ -270,7 +268,8 @@ pub(super) fn workbench_swarm(ui: Ui) -> impl IntoElement {
                     .is_none_or(|p| !same_session_thread(p, &tid));
                 let should_fetch = pane.chats.orchestration.swarm_list.with_untracked(|l| {
                     if same_session_thread(&l.thread_id, &tid) {
-                        !l.loading && (opened_or_changed || !l.loaded_once)
+                        !pane.chats.orchestration.is_swarm_list_loading_for(&tid)
+                            && (opened_or_changed || !l.loaded_once)
                     } else {
                         true
                     }
@@ -333,12 +332,16 @@ pub(super) fn workbench_swarm(ui: Ui) -> impl IntoElement {
     let session_entries: Memo<Vec<SessionOrchestrationEntry>> = computed(move || {
         let pane = ui.focused_pane();
         let cur_tid = active_tid.get();
-        ui.snapshot.with(|s| {
+        let mut entries = ui.snapshot.with(|s| {
             pane.chats
                 .orchestration
                 .swarm_list
                 .with(|l| collect_session_orchestration_entries(s, cur_tid.as_deref(), l))
-        })
+        });
+        for entry in &mut entries {
+            entry.updated_at = 0;
+        }
+        entries
     });
     let session_loading = computed(move || {
         let pane = ui.focused_pane();

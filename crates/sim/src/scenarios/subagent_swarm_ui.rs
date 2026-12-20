@@ -33,8 +33,8 @@ use canban_ui::{
             format_subagent_steps_label, format_thread_orchestration_counter,
             is_subagent_group_expanded, is_subagent_row_expanded, is_swarm_anchor_expanded,
             open_subagent_inspector, open_swarm_inspector, pin_closed_key, pin_open_key,
-            resolve_active_session_thread_id, same_session_thread, seed_swarm_board_preview,
-            select_default_session_target, select_transcript_worker,
+            project_transcript_to_messages, resolve_active_session_thread_id, same_session_thread,
+            seed_swarm_board_preview, select_default_session_target, select_transcript_worker,
             should_clear_target_for_session, should_render_orchestration_chrome,
             should_show_subagent_steps, should_show_transcript_action, toggle_pinned_expansion,
         },
@@ -3739,6 +3739,482 @@ fn verify_session_scoped_workbench_and_codex_subagents(trace: &mut EventTrace) -
     Ok(())
 }
 
+fn verify_transcript_chat_parity_projection_and_dom(trace: &mut EventTrace) -> Result<()> {
+    // 1. AGY rich payload: user_input wrapper stripping, short + long system_message,
+    //    planner_response (thinking + tool_call_details) + 1-to-1 generic pairing + failing exit_code,
+    //    and merged consecutive assistant turn with final prose.
+    let agy_items = vec![
+        ChildTranscriptItem {
+            sequence: 1,
+            kind: "user_input".to_owned(),
+            role: Some("user_explicit".to_owned()),
+            text: Some(
+                "<ADDITIONAL_METADATA>cwd=/sim</ADDITIONAL_METADATA>\n<USER_REQUEST>\nFix hover flicker\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>theme=dark</USER_SETTINGS_CHANGE>"
+                    .to_owned(),
+            ),
+            created_at: NOW_MS - 60_000,
+            ..Default::default()
+        },
+        ChildTranscriptItem {
+            sequence: 2,
+            kind: "system_message".to_owned(),
+            role: Some("system".to_owned()),
+            text: Some("Worker initialized".to_owned()),
+            created_at: NOW_MS - 59_000,
+            ..Default::default()
+        },
+        ChildTranscriptItem {
+            sequence: 3,
+            kind: "system_message".to_owned(),
+            role: Some("system".to_owned()),
+            text: Some(
+                "# Task\nEliminate hover background flicker across Swarm Roster and Worker Transcript.\n\n## Rules\nKeep flat hierarchy and zero nested borders."
+                    .to_owned(),
+            ),
+            created_at: NOW_MS - 58_000,
+            ..Default::default()
+        },
+        ChildTranscriptItem {
+            sequence: 4,
+            kind: "planner_response".to_owned(),
+            role: Some("model".to_owned()),
+            text: None,
+            payload: json!({
+                "model": "claude-opus-4",
+                "thinking": "Inspect inspector_roster.rs first to locate coarse dynamic.",
+                "tool_calls": ["read_file", "run_command"],
+                "tool_call_details": [
+                    {"name": "read_file", "args": {"path": "crates/ui/src/chats/orchestration/inspector_roster.rs"}},
+                    {"name": "run_command", "args": {"command": "cargo check -p canban-ui"}}
+                ]
+            }),
+            created_at: NOW_MS - 50_000,
+            ..Default::default()
+        },
+        ChildTranscriptItem {
+            sequence: 5,
+            kind: "generic".to_owned(),
+            role: Some("model".to_owned()),
+            text: Some("RAW_GENERIC_STDOUT_HIDDEN_UNTIL_EXPANDED".to_owned()),
+            payload: json!({"exit_code": 0}),
+            created_at: NOW_MS - 49_000,
+            ..Default::default()
+        },
+        ChildTranscriptItem {
+            sequence: 6,
+            kind: "generic".to_owned(),
+            role: Some("model".to_owned()),
+            text: Some("error[E0597]: borrowed value does not live long enough".to_owned()),
+            payload: json!({"exit_code": 1}),
+            created_at: NOW_MS - 48_000,
+            ..Default::default()
+        },
+        ChildTranscriptItem {
+            sequence: 7,
+            kind: "planner_response".to_owned(),
+            role: Some("model".to_owned()),
+            text: Some("Swarm hover flicker resolved.".to_owned()),
+            payload: json!({"model": "claude-opus-4"}),
+            created_at: NOW_MS - 40_000,
+            ..Default::default()
+        },
+    ];
+
+    let msgs = project_transcript_to_messages("run-agy-1", SWARM_THREAD_ID, &agy_items, false);
+    ensure!(
+        msgs.len() == 4,
+        "AGY transcript must project to 4 messages (user, short system, brief system, merged bot), got {}",
+        msgs.len()
+    );
+    ensure!(
+        msgs.iter().all(|m| m.id.starts_with("worker:run-agy-1:")),
+        "all projected transcript message IDs must use worker:{{run_id}}: prefix"
+    );
+    ensure!(
+        msgs[0].sender_kind == ChatSenderKind::User
+            && matches!(
+                msgs[0].parts.as_slice(),
+                [ChatContentPart::Text { text }] if text == "Fix hover flicker"
+            ),
+        "AGY user_input must strip XML metadata and USER_REQUEST wrappers cleanly: {:?}",
+        msgs[0].parts
+    );
+    ensure!(
+        msgs[1].sender_kind == ChatSenderKind::System && msgs[1].client_request_key.is_none(),
+        "short 1-line system_message must render as plain system notice"
+    );
+    ensure!(
+        msgs[2].sender_kind == ChatSenderKind::System
+            && msgs[2].client_request_key.as_deref() == Some("wf:worker:brief"),
+        "long system_message must carry wf:worker:brief collapsible marker"
+    );
+    ensure!(
+        msgs[3].sender_kind == ChatSenderKind::Bot
+            && msgs[3].status == ChatMessageStatus::Completed,
+        "inactive AGY assistant turn must be Completed Bot message"
+    );
+    ensure!(
+        msgs[3].parts.len() == 4,
+        "merged assistant turn must contain Thinking + 2 ToolCalls + final Text, got {:?}",
+        msgs[3].parts
+    );
+    ensure!(
+        matches!(&msgs[3].parts[0], ChatContentPart::Thinking { text } if text.contains("inspector_roster.rs")),
+        "payload.thinking must project to ChatContentPart::Thinking"
+    );
+    ensure!(
+        matches!(
+            &msgs[3].parts[1],
+            ChatContentPart::ToolCall { id, name, status, output: Some(Value::String(out)), error: None, .. }
+            if id == "run-agy-1:4:tc:0" && name == "read_file" && status == "completed" && out == "RAW_GENERIC_STDOUT_HIDDEN_UNTIL_EXPANDED"
+        ),
+        "first tool call must pair 1-to-1 with first generic step: {:?}",
+        msgs[3].parts[1]
+    );
+    ensure!(
+        matches!(
+            &msgs[3].parts[2],
+            ChatContentPart::ToolCall { id, name, status, output: Some(Value::String(out)), error: Some(err), .. }
+            if id == "run-agy-1:4:tc:1" && name == "run_command" && status == "failed" && out.contains("E0597") && err == "Exit code 1"
+        ),
+        "second tool call must pair 1-to-1 with failing generic step: {:?}",
+        msgs[3].parts[2]
+    );
+    ensure!(
+        matches!(&msgs[3].parts[3], ChatContentPart::Text { text } if text == "Swarm hover flicker resolved."),
+        "final planner_response prose must follow grouped tools: {:?}",
+        msgs[3].parts[3]
+    );
+
+    // 2. Legacy `tool_calls` string array fallback + active streaming unpaired trailing tool call
+    let legacy_active_items = vec![
+        ChildTranscriptItem {
+            sequence: 10,
+            kind: "planner_response".to_owned(),
+            role: Some("model".to_owned()),
+            payload: json!({
+                "tool_calls": ["grep", "edit_file"]
+            }),
+            created_at: NOW_MS - 10_000,
+            ..Default::default()
+        },
+        ChildTranscriptItem {
+            sequence: 11,
+            kind: "generic".to_owned(),
+            role: Some("model".to_owned()),
+            text: Some("crates/ui/src/chats/view.rs:2835".to_owned()),
+            created_at: NOW_MS - 9_000,
+            ..Default::default()
+        },
+    ];
+    let active_msgs =
+        project_transcript_to_messages("run-agy-2", SWARM_THREAD_ID, &legacy_active_items, true);
+    ensure!(
+        active_msgs.len() == 1
+            && active_msgs[0].status == ChatMessageStatus::Streaming
+            && matches!(
+                &active_msgs[0].parts[0],
+                ChatContentPart::ToolCall { name, status, output: Some(_), .. }
+                if name == "grep" && status == "completed"
+            )
+            && matches!(
+                &active_msgs[0].parts[1],
+                ChatContentPart::ToolCall { name, status, output: None, .. }
+                if name == "edit_file" && status == "running"
+            ),
+        "legacy tool_calls fallback + active unpaired trailing tool call must stream with status=running: {:?}",
+        active_msgs
+    );
+    let inactive_msgs =
+        project_transcript_to_messages("run-agy-2", SWARM_THREAD_ID, &legacy_active_items, false);
+    ensure!(
+        inactive_msgs[0].status == ChatMessageStatus::Completed
+            && matches!(
+                &inactive_msgs[0].parts[1],
+                ChatContentPart::ToolCall { status, .. } if status == "completed"
+            ),
+        "inactive run must not leave trailing unpaired tool call stuck in running state"
+    );
+
+    // 3. Orphan/unpaired `generic` item (e.g. pagination cut off preceding planner_response)
+    let orphan_items = vec![ChildTranscriptItem {
+        sequence: 20,
+        kind: "generic".to_owned(),
+        role: Some("model".to_owned()),
+        text: Some("ORPHAN_GENERIC_STDOUT_HIDDEN".to_owned()),
+        created_at: NOW_MS - 5_000,
+        ..Default::default()
+    }];
+    let orphan_msgs =
+        project_transcript_to_messages("run-agy-3", SWARM_THREAD_ID, &orphan_items, false);
+    ensure!(
+        orphan_msgs.len() == 1
+            && matches!(
+                orphan_msgs[0].parts.as_slice(),
+                [ChatContentPart::ToolCall { name, output: Some(Value::String(out)), .. }]
+                if name == "output" && out == "ORPHAN_GENERIC_STDOUT_HIDDEN"
+            ),
+        "orphan generic step must project to collapsible ToolCall, never raw Text prose: {:?}",
+        orphan_msgs
+    );
+
+    // 4. Codex transcript items
+    let codex_items = vec![
+        ChildTranscriptItem {
+            sequence: 1,
+            kind: "user_message".to_owned(),
+            role: Some("user".to_owned()),
+            text: Some("Audit ACP schema".to_owned()),
+            created_at: NOW_MS - 30_000,
+            ..Default::default()
+        },
+        ChildTranscriptItem {
+            sequence: 2,
+            kind: "reasoning".to_owned(),
+            role: Some("assistant".to_owned()),
+            text: Some("Check codex_app_server.rs normalization.".to_owned()),
+            created_at: NOW_MS - 29_000,
+            ..Default::default()
+        },
+        ChildTranscriptItem {
+            sequence: 3,
+            kind: "command_execution".to_owned(),
+            name: Some("rg -n ChildTranscriptItem crates/acp".to_owned()),
+            status: Some("completed".to_owned()),
+            text: Some("crates/acp/src/codex_app_server.rs:2702".to_owned()),
+            detail: Some("rg -n ChildTranscriptItem crates/acp".to_owned()),
+            payload: json!({"command": "rg -n ChildTranscriptItem crates/acp", "cwd": "/sim"}),
+            created_at: NOW_MS - 28_000,
+            ..Default::default()
+        },
+        ChildTranscriptItem {
+            sequence: 4,
+            kind: "file_change".to_owned(),
+            name: Some("fileChange".to_owned()),
+            status: Some("completed".to_owned()),
+            detail: Some("crates/ui/src/chats/orchestration/model.rs".to_owned()),
+            created_at: NOW_MS - 27_000,
+            ..Default::default()
+        },
+        ChildTranscriptItem {
+            sequence: 5,
+            kind: "plan".to_owned(),
+            role: Some("assistant".to_owned()),
+            payload: json!({
+                "steps": [
+                    {"label": "Normalize Codex items", "status": "completed"},
+                    {"label": "Verify DOM rendering", "status": "running"}
+                ]
+            }),
+            created_at: NOW_MS - 26_000,
+            ..Default::default()
+        },
+        ChildTranscriptItem {
+            sequence: 6,
+            kind: "agent_message".to_owned(),
+            role: Some("assistant".to_owned()),
+            text: Some("Audit complete.".to_owned()),
+            created_at: NOW_MS - 25_000,
+            ..Default::default()
+        },
+    ];
+    let codex_msgs =
+        project_transcript_to_messages("run-codex-9", CODEX_THREAD_ID, &codex_items, false);
+    ensure!(
+        codex_msgs.len() == 2
+            && codex_msgs[0].sender_kind == ChatSenderKind::User
+            && codex_msgs[1].sender_kind == ChatSenderKind::Bot
+            && codex_msgs[1].parts.len() == 5
+            && matches!(&codex_msgs[1].parts[0], ChatContentPart::Thinking { .. })
+            && matches!(
+                &codex_msgs[1].parts[1],
+                ChatContentPart::ToolCall { name, arguments, output: Some(_), .. }
+                if name == "command_execution" && arguments["command"] == "rg -n ChildTranscriptItem crates/acp"
+            )
+            && matches!(
+                &codex_msgs[1].parts[2],
+                ChatContentPart::ToolCall { name, arguments, .. }
+                if name == "file_change" && arguments["path"] == "crates/ui/src/chats/orchestration/model.rs"
+            )
+            && matches!(&codex_msgs[1].parts[3], ChatContentPart::Plan { steps } if steps.len() == 2)
+            && matches!(&codex_msgs[1].parts[4], ChatContentPart::Text { text } if text == "Audit complete."),
+        "Codex transcript items must project cleanly into Thinking/ToolCall/Plan/Text: {:?}",
+        codex_msgs
+    );
+
+    // 5. Rendered Desktop Worker Transcript DOM verification:
+    //    GENERIC stdout must NOT dump as raw top-level prose, and tool calls must group cleanly!
+    let mut dom_items = vec![ChildTranscriptItem {
+        sequence: 0,
+        kind: "generic".to_owned(),
+        role: Some("model".to_owned()),
+        text: Some("ORPHAN_GENERIC_STDOUT_HIDDEN".to_owned()),
+        created_at: NOW_MS - 65_000,
+        ..Default::default()
+    }];
+    dom_items.extend(agy_items);
+
+    #[derive(Clone, PartialEq, Props)]
+    struct TranscriptDomProbeProps {
+        #[prop(default)]
+        items: Prop<crate::ui_probe::SimPropHandle<Vec<ChildTranscriptItem>>>,
+    }
+
+    #[component]
+    fn TranscriptDomProbe(props: TranscriptDomProbeProps) -> impl IntoElement {
+        canban_ui_kit::tokens::install_theme();
+        let items_vec = props.items.get_untracked().lock().clone();
+        let ui = Ui::with_clock(|| NOW_MS);
+        ui.snapshot.set(build_snapshot());
+        ui.snapshot_ready.set(true);
+        ui.chats.acp_runtimes.set(build_runtimes_state());
+        ui.chats.selected_thread.set(SWARM_THREAD_ID.to_owned());
+        ui.set_rpc_dispatcher(
+            Arc::new(DeterministicIdGen::new(0x5A02)),
+            move |method, _params, _project| {
+                let resp = match method {
+                    "swarm.get" => Ok(json!({
+                        "swarm": SwarmGroupRecord {
+                            id: "swarm-tx-dom".to_owned(),
+                            thread_id: SWARM_THREAD_ID.to_owned(),
+                            message_id: "msg-1".to_owned(),
+                            provider_swarm_ref: "agy-tx-dom".to_owned(),
+                            title: "Transcript Parity Swarm".to_owned(),
+                            status: SwarmStatus::Completed,
+                            plan_steps: vec![],
+                            board_head_seq: 0,
+                            started_at: NOW_MS - 70_000,
+                            finished_at: Some(NOW_MS - 1_000),
+                            updated_at: NOW_MS - 1_000,
+                        },
+                        "roster": [AgentRunRecord {
+                            id: "run-tx-dom".to_owned(),
+                            thread_id: SWARM_THREAD_ID.to_owned(),
+                            message_id: "msg-1".to_owned(),
+                            swarm_id: Some("swarm-tx-dom".to_owned()),
+                            provider_run_key: "ui-worker".to_owned(),
+                            origin: AgentRunOrigin::SwarmWorker,
+                            role: "UI Worker".to_owned(),
+                            roster_name: Some("ui-worker".to_owned()),
+                            model: Some("claude-opus-4".to_owned()),
+                            status: AgentRunStatus::Completed,
+                            depth: 1,
+                            step_count: 3,
+                            has_transcript: true,
+                            visibility_tier: SubagentVisibilityTier::FullTranscript,
+                            started_at: NOW_MS - 70_000,
+                            finished_at: Some(NOW_MS - 1_000),
+                            updated_at: NOW_MS - 1_000,
+                            ..Default::default()
+                        }],
+                        "plan_steps": [],
+                        "board_head_seq": 0,
+                    })),
+                    "swarm.list" => Ok(json!({ "swarms": [] })),
+                    "agent.runs.list" => Ok(json!({ "runs": [] })),
+                    "agent.run.transcript" => Ok(json!({
+                        "run": AgentRunRecord {
+                            id: "run-tx-dom".to_owned(),
+                            thread_id: SWARM_THREAD_ID.to_owned(),
+                            message_id: "msg-1".to_owned(),
+                            swarm_id: Some("swarm-tx-dom".to_owned()),
+                            provider_run_key: "ui-worker".to_owned(),
+                            origin: AgentRunOrigin::SwarmWorker,
+                            role: "UI Worker".to_owned(),
+                            roster_name: Some("ui-worker".to_owned()),
+                            model: Some("claude-opus-4".to_owned()),
+                            status: AgentRunStatus::Completed,
+                            depth: 1,
+                            step_count: 3,
+                            has_transcript: true,
+                            visibility_tier: SubagentVisibilityTier::FullTranscript,
+                            started_at: NOW_MS - 70_000,
+                            finished_at: Some(NOW_MS - 1_000),
+                            updated_at: NOW_MS - 1_000,
+                            ..Default::default()
+                        },
+                        "items": items_vec.clone(),
+                        "has_more": false,
+                        "source": "agy_jsonl",
+                    })),
+                    other => Err(anyhow::anyhow!(
+                        "unexpected RPC in TranscriptDomProbe: {other}"
+                    )),
+                };
+                Box::pin(async move { resp })
+            },
+        );
+        open_swarm_inspector(
+            ui,
+            SWARM_THREAD_ID.to_owned(),
+            "swarm-tx-dom".to_owned(),
+            "Transcript Parity Swarm".to_owned(),
+            InspectorTab::Transcript,
+            Some("run-tx-dom".to_owned()),
+        );
+        view()
+            .w(px(460.))
+            .h(px(900.))
+            .child(orchestration::render_inspector_pane(ui))
+    }
+
+    let items_handle = crate::ui_probe::SimPropHandle::new(dom_items);
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(NOW_MS));
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(460.0), px(900.0)));
+    core.set_components(nsh_base::registry());
+    core.set_tree_order_tracking(true);
+    let handle_clone = items_handle.clone();
+    core.mount_root(&Root::new::<TranscriptDomProbe>(move || {
+        TranscriptDomProbeProps {
+            items: handle_clone.clone().into(),
+        }
+    }));
+    let mut mounted = SimMountedTree::default();
+    mounted.pump(&mut core, &clock);
+
+    let vis = mounted.all_visible_texts();
+    ensure!(
+        vis.iter().any(|t| t.contains("Fix hover flicker"))
+            && !vis.iter().any(|t| t.contains("ADDITIONAL_METADATA"))
+            && !vis.iter().any(|t| t.contains("USER_REQUEST")),
+        "rendered Worker Transcript must show clean user prompt without XML wrappers: {vis:?}"
+    );
+    ensure!(
+        vis.iter().any(|t| t.starts_with("Brief")) && vis.iter().any(|t| t == "Prompt ▸"),
+        "rendered Worker Transcript must collapse long system brief cleanly: {vis:?}"
+    );
+    ensure!(
+        !vis.iter()
+            .any(|t| t.contains("RAW_GENERIC_STDOUT_HIDDEN_UNTIL_EXPANDED"))
+            && !vis
+                .iter()
+                .any(|t| t.contains("ORPHAN_GENERIC_STDOUT_HIDDEN")),
+        "rendered Worker Transcript must NEVER dump GENERIC stdout as top-level prose: {vis:?}"
+    );
+    ensure!(
+        vis.iter().any(|t| t == "Ran 1 tool") && vis.iter().any(|t| t == "Ran 2 tools (1 failed)"),
+        "rendered Worker Transcript must group tool calls into collapsed chat tool groups: {vis:?}"
+    );
+    ensure!(
+        vis.iter()
+            .any(|t| t.contains("Swarm hover flicker resolved.")),
+        "rendered Worker Transcript must render final Markdown prose: {vis:?}"
+    );
+
+    // Expanding the collapsed tool group reveals individual tool names & inline path/command summaries!
+    mounted.press_text_exact(&mut core, &clock, "Ran 2 tools (1 failed)")?;
+    let expanded_vis = mounted.all_visible_texts();
+    ensure!(
+        expanded_vis.iter().any(|t| t == "read_file")
+            && expanded_vis.iter().any(|t| t == "run_command"),
+        "expanding Worker Transcript tool group must reveal grouped tool rows: {expanded_vis:?}"
+    );
+
+    trace.mix_u64(0x5A01_0006);
+    Ok(())
+}
+
 pub fn run(seed: u64) -> Result<u64> {
     let mut trace = EventTrace::new(seed, "subagent_swarm_ui");
     record_coverage_hit("sim.scenario.subagent_swarm_ui");
@@ -3748,6 +4224,7 @@ pub fn run(seed: u64) -> Result<u64> {
     verify_mobile_orchestration(&mut trace)?;
     verify_hardening_and_concurrency(&mut trace)?;
     verify_session_scoped_workbench_and_codex_subagents(&mut trace)?;
+    verify_transcript_chat_parity_projection_and_dom(&mut trace)?;
     trace.mix_u64(seed);
     Ok(trace.digest())
 }
