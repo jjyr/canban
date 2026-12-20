@@ -953,6 +953,7 @@ impl AcpAgentCapabilities {
 fn parse_supported_efforts_field(item: &Value) -> Vec<String> {
     let arr = item
         .get("supportedReasoningEfforts")
+        .or_else(|| item.get("supported_reasoning_levels"))
         .or_else(|| item.get("supported_efforts"))
         .or_else(|| item.get("supportedEfforts"))
         .and_then(Value::as_array);
@@ -966,6 +967,7 @@ fn parse_supported_efforts_field(item: &Value) -> Vec<String> {
                 .as_str()
                 .or_else(|| entry.get("reasoningEffort").and_then(Value::as_str))
                 .or_else(|| entry.get("reasoning_effort").and_then(Value::as_str))
+                .or_else(|| entry.get("effort").and_then(Value::as_str))
                 .or_else(|| entry.get("id").and_then(Value::as_str))
                 .map(str::trim)
                 .filter(|s| !s.is_empty())

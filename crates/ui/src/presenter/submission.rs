@@ -3,9 +3,9 @@
 use canban_types::{
     AcpSessionState, Bot, BotSchedule, Card, CardRead, CardResolution, ChannelAccountSummary,
     ChannelBinding, ChatMessage, ChatThreadSummary, ConfigurationSession, EnvEntryMeta, Event,
-    ManagedWorktree, OrchestratorConfig, PairingRequest, PairingStatus, PendingAction,
-    PendingActionStatus, Project, ReviewDraft, ScheduleState, Snapshot, TerminalContext,
-    TerminalEntry,
+    MAIN_BOT_ID, MAIN_THREAD_ID, ManagedWorktree, OrchestratorConfig, PairingRequest,
+    PairingStatus, PendingAction, PendingActionStatus, Project, ResourceRef, ReviewDraft,
+    ScheduleState, Snapshot, TerminalContext, TerminalEntry, ThreadOwner,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1626,6 +1626,153 @@ pub struct InFlightMutations {
     entries: Vec<InFlightMutation>,
 }
 
+fn ensure_thread_summary_mut<'a>(
+    snapshot: &'a mut Snapshot,
+    thread_id: &str,
+) -> Option<&'a mut ChatThreadSummary> {
+    if let Some(pos) = snapshot.chat_threads.iter().position(|t| t.id == thread_id) {
+        return snapshot.chat_threads.get_mut(pos);
+    }
+    let (host_opt, bare_id) = match canban_types::split_qualified_host_id(thread_id) {
+        Some((h, b)) => (Some(h), b),
+        None => (None, thread_id),
+    };
+    let expected_host = host_opt.unwrap_or("local");
+
+    // Match main-thread alias (`thread:main` vs `thread:bot:main`) on the same host if already present.
+    let is_main_alias = bare_id == MAIN_THREAD_ID || bare_id == "thread:main";
+    if is_main_alias
+        && let Some(pos) = snapshot.chat_threads.iter().position(|t| {
+            let t_bare = canban_types::split_qualified_host_id(&t.id)
+                .map(|(_, b)| b)
+                .unwrap_or(t.id.as_str());
+            (t_bare == MAIN_THREAD_ID || t_bare == "thread:main")
+                && snapshot.host_of(&t.id) == expected_host
+        })
+    {
+        return snapshot.chat_threads.get_mut(pos);
+    }
+
+    // Lazily materialize a Bot primary thread summary for optimistic projection.
+    if is_main_alias || bare_id.starts_with("thread:bot:") {
+        let wanted_bare_bot = if is_main_alias {
+            MAIN_BOT_ID
+        } else {
+            bare_id.strip_prefix("thread:bot:").unwrap_or("")
+        };
+        let bot = snapshot
+            .bots
+            .iter()
+            .find(|b| {
+                if snapshot.host_of(&b.id) != expected_host {
+                    return false;
+                }
+                let b_bare = canban_types::split_qualified_host_id(&b.id)
+                    .map(|(_, bare)| bare)
+                    .unwrap_or(b.id.as_str());
+                if is_main_alias {
+                    b.is_main() || b_bare == MAIN_BOT_ID || b_bare == "chief"
+                } else {
+                    b_bare == wanted_bare_bot
+                }
+            })
+            .cloned();
+        if let Some(bot) = bot {
+            let title = if bot.name.trim().is_empty() {
+                "Bot".to_owned()
+            } else {
+                bot.name.clone()
+            };
+            let host_to_record = snapshot.host_of(&bot.id).to_owned();
+            snapshot.chat_threads.push(ChatThreadSummary {
+                id: thread_id.to_owned(),
+                owner: ThreadOwner::Bot {
+                    bot_id: bot.id.clone(),
+                },
+                scope_id: None,
+                bot_id: Some(bot.id),
+                title,
+                acp_agent: None,
+                acp_model: None,
+                reasoning_effort: None,
+                orchestrator: None,
+                pinned: false,
+                last_message_at: bot.created_at,
+                last_sequence: 0,
+                last_read_sequence: 0,
+                unread_count: 0,
+                has_unread_error: false,
+                last_error: None,
+                last_preview: None,
+                archived: false,
+                active_acp_state: None,
+                active_orchestration: None,
+                external_channel: None,
+                created_at: bot.created_at,
+            });
+            if !host_to_record.is_empty() {
+                snapshot
+                    .entity_hosts
+                    .insert(thread_id.to_owned(), host_to_record);
+            }
+            return snapshot.chat_threads.last_mut();
+        }
+    }
+
+    // Lazily materialize a Task (`thread:card:*`) thread summary for optimistic projection.
+    if let Some(bare_card_id) = bare_id.strip_prefix("thread:card:") {
+        let card = snapshot
+            .cards
+            .iter()
+            .find(|c| {
+                let c_bare = canban_types::split_qualified_host_id(&c.id)
+                    .map(|(_, bare)| bare)
+                    .unwrap_or(c.id.as_str());
+                c_bare == bare_card_id && snapshot.card_host(&c.id) == expected_host
+            })
+            .cloned();
+        if let Some(card) = card {
+            let host_to_record = snapshot.card_host(&card.id).to_owned();
+            snapshot.chat_threads.push(ChatThreadSummary {
+                id: thread_id.to_owned(),
+                owner: ThreadOwner::Resource(ResourceRef::new(
+                    "card",
+                    card.id,
+                    Some(card.project_id.clone()),
+                )),
+                scope_id: Some(card.project_id),
+                bot_id: None,
+                title: card.title,
+                acp_agent: None,
+                acp_model: None,
+                reasoning_effort: None,
+                orchestrator: None,
+                pinned: false,
+                last_message_at: card.created_at,
+                last_sequence: 0,
+                last_read_sequence: 0,
+                unread_count: 0,
+                has_unread_error: false,
+                last_error: None,
+                last_preview: None,
+                archived: false,
+                active_acp_state: None,
+                active_orchestration: None,
+                external_channel: None,
+                created_at: card.created_at,
+            });
+            if !host_to_record.is_empty() {
+                snapshot
+                    .entity_hosts
+                    .insert(thread_id.to_owned(), host_to_record);
+            }
+            return snapshot.chat_threads.last_mut();
+        }
+    }
+
+    None
+}
+
 impl InFlightMutations {
     pub fn begin(&mut self, entity_id: impl Into<String>, kind: InFlightMutationKind) -> u64 {
         self.next_op_id = self.next_op_id.wrapping_add(1).max(1);
@@ -1780,20 +1927,12 @@ impl InFlightMutations {
                     }
                 }
                 InFlightMutationKind::ThreadOrchestrator { orchestrator } => {
-                    if let Some(thread) = snapshot
-                        .chat_threads
-                        .iter_mut()
-                        .find(|t| t.id == entry.entity_id)
-                    {
+                    if let Some(thread) = ensure_thread_summary_mut(snapshot, &entry.entity_id) {
                         thread.orchestrator = orchestrator.clone();
                     }
                 }
                 InFlightMutationKind::ThreadEffort { reasoning_effort } => {
-                    if let Some(thread) = snapshot
-                        .chat_threads
-                        .iter_mut()
-                        .find(|t| t.id == entry.entity_id)
-                    {
+                    if let Some(thread) = ensure_thread_summary_mut(snapshot, &entry.entity_id) {
                         thread.reasoning_effort = reasoning_effort.clone();
                     }
                 }
@@ -1804,11 +1943,7 @@ impl InFlightMutations {
                     reasoning_effort,
                     orchestrator,
                 } => {
-                    if let Some(thread) = snapshot
-                        .chat_threads
-                        .iter_mut()
-                        .find(|t| t.id == entry.entity_id)
-                    {
+                    if let Some(thread) = ensure_thread_summary_mut(snapshot, &entry.entity_id) {
                         if let Some(t) = title {
                             thread.title = t.clone();
                         }

@@ -101,8 +101,19 @@ pub fn format_acp_runtime_subtitle(
     parts.join(" · ")
 }
 
-fn section_action_button(label: &'static str, on_press: impl Fn(&()) + 'static) -> AnyElement {
-    press_target()
+/// Force-refreshes `acp.runtimes.list` (`force_refresh: true`) for `host_id`,
+/// updating `acp_runtimes_by_host` (and mirroring into `ui.chats.acp_runtimes`
+/// when `host_id` is the active operating host) with toast feedback.
+pub(crate) fn force_refresh_acp_runtimes_for_host(ui: Ui, host_id: &str) {
+    crate::chats::state::force_refresh_acp_runtimes_for_host(ui, host_id);
+}
+
+fn section_action_button(
+    label: &'static str,
+    disabled: bool,
+    on_press: impl Fn(&()) + 'static,
+) -> AnyElement {
+    let mut btn = press_target()
         .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
         .min_h(px(44.))
         .min_w(px(44.))
@@ -110,19 +121,23 @@ fn section_action_button(label: &'static str, on_press: impl Fn(&()) + 'static) 
         .flex_shrink_0()
         .items_center()
         .justify_center()
-        .cursor_pointer()
-        .active(|s| s.opacity(0.65).scale(0.96))
+        .disabled(disabled)
         .child(
             text(label)
                 .text_size(px(13.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(ACCENT),
-        )
-        .on_press(move |ev: &()| {
-            trigger_haptic(Haptic::Selection);
-            on_press(ev);
-        })
-        .into_element()
+                .text_color(if disabled { MUTED } else { ACCENT }),
+        );
+    if !disabled {
+        btn = btn
+            .cursor_pointer()
+            .active(|s| s.opacity(0.65).scale(0.96))
+            .on_press(move |ev: &()| {
+                trigger_haptic(Haptic::Selection);
+                on_press(ev);
+            });
+    }
+    btn.into_element()
 }
 
 fn sync_items_for_ui(ui: Ui) -> Vec<SyncItemView> {
@@ -404,6 +419,7 @@ fn usage_quota_section(ui: Ui) -> impl IntoElement {
         let (loading, items) = usage_model.get();
         let refresh_btn = section_action_button(
             if loading { "Refreshing…" } else { "Refresh" },
+            loading,
             move |_| {
                 crate::utilities::usage(ui, crate::utilities::host(ui), true);
             },
@@ -833,9 +849,29 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
 
     let acp_runtimes_section = move || {
         dynamic(move || {
-            let rt_state = ui.chats.acp_runtimes.get();
-            let refresh_btn = section_action_button("Refresh", move |_| {
-                crate::chats::state::refresh_acp_runtimes(ui);
+            let op_host = ui.hosts.with(|hosts| {
+                ui.snapshot
+                    .with(|s| crate::chats::state::operating_host_id(hosts, s))
+            });
+            let rt_state = crate::chats::state::acp_runtimes_for_host(ui, &op_host);
+            let is_loading = rt_state.loading;
+            let op_host_click = op_host.clone();
+            let refresh_btn = section_action_button(
+                if is_loading {
+                    "Refreshing…"
+                } else {
+                    "Refresh Models"
+                },
+                is_loading,
+                move |_| {
+                    force_refresh_acp_runtimes_for_host(ui, &op_host_click);
+                },
+            );
+            let err_notice = (!rt_state.error.trim().is_empty()).then(|| {
+                view()
+                    .px_4()
+                    .pb_2()
+                    .child(notice(rt_state.error.trim().to_owned(), Tone::Attention))
             });
             let entries = if rt_state.runtimes.is_empty() {
                 if !crate::backend::is_connected() {
@@ -866,6 +902,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                 .px_4()
                                 .child(section_header("ACP RUNTIMES", Some(refresh_btn))),
                         )
+                        .children(err_notice)
                         .child(hairline_list(vec![placeholder_row]));
                 }
             } else {
@@ -892,6 +929,12 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         mode_count,
                         supports_image,
                     );
+                    let probe_error = rt
+                        .probe_error
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
                     let can_select = rt.installed && !rt.is_default;
                     let mut row = press_target()
                         .w_full()
@@ -932,7 +975,14 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                             .truncate()
                                             .min_w(px(0.)),
                                     )
-                                    .child(mobile_footnote(subtitle).truncate().min_w(px(0.))),
+                                    .child(mobile_footnote(subtitle).truncate().min_w(px(0.)))
+                                    .children(probe_error.map(|err| {
+                                        text(err)
+                                            .text_size(px(11.5))
+                                            .text_color(ATTENTION)
+                                            .truncate()
+                                            .min_w(px(0.))
+                                    })),
                             ),
                     )
                     .children(rt.is_default.then(|| {
@@ -957,6 +1007,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         .px_4()
                         .child(section_header("ACP RUNTIMES", Some(refresh_btn))),
                 )
+                .children(err_notice)
                 .child(hairline_list_inset(rt_rows, ICON_ROW_DIVIDER_INSET))
         })
     };
@@ -1153,7 +1204,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             let is_enabled = display.is_enabled;
             let (_, status_fg) = tone_colors(display.tone);
 
-            let push_refresh_btn = section_action_button("Refresh", move |_| {
+            let push_refresh_btn = section_action_button("Refresh", push_busy, move |_| {
                 crate::backend_web::request_push_status();
             });
 
@@ -2481,7 +2532,7 @@ pub(crate) fn diagnostics_sheet_body(ui: Ui, host_id: String) -> impl IntoElemen
         let storage = &diag["storage"];
         let log_text = logs["text"].as_str().unwrap_or("No logs");
 
-        let refresh_btn = section_action_button("Refresh", move |_| {
+        let refresh_btn = section_action_button("Refresh", loading, move |_| {
             ui.settings_host.set(hid_refresh.clone());
             crate::diagnostics::refresh_diagnostics(ui);
         });

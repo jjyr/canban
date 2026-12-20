@@ -51,10 +51,11 @@ pub(crate) fn canonical_bot_id(raw: &str) -> &str {
     }
 }
 
-/// Canonicalizes legacy `"thread:bot:chief"` thread ID references to `"thread:bot:main"`.
+/// Canonicalizes legacy `"thread:bot:chief"` and shorthand `"thread:main"` thread ID references
+/// to `"thread:bot:main"`.
 pub(crate) fn canonical_thread_id(raw: &str) -> &str {
     let trimmed = raw.trim();
-    if trimmed == "thread:bot:chief" {
+    if trimmed == "thread:bot:chief" || trimmed == "thread:main" {
         MAIN_THREAD_ID
     } else {
         trimmed
@@ -988,11 +989,139 @@ impl AppServer {
         self.trigger_bot_schedule_now(&id)
     }
 
-    pub(super) fn acp_runtimes_list_rpc(&self, _p: Value) -> Result<Value> {
+    pub(super) fn acp_runtimes_list_rpc(&self, p: Value) -> Result<Value> {
+        let force_refresh = p
+            .get("force_refresh")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !force_refresh {
+            return Ok(
+                self.build_acp_runtimes_list_response(&std::collections::BTreeMap::new(), true)
+            );
+        }
+        self.block_on_acp(self.acp_runtimes_list_rpc_async(p))
+    }
+
+    pub(crate) async fn acp_runtimes_list_rpc_async(&self, p: Value) -> Result<Value> {
+        let force_refresh = p
+            .get("force_refresh")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !force_refresh {
+            return Ok(
+                self.build_acp_runtimes_list_response(&std::collections::BTreeMap::new(), true)
+            );
+        }
+
+        // Ensure any persisted disk capabilities are loaded BEFORE force-refresh probes run so
+        // failed probes retain prior cache and later reads do not clobber fresh probe results.
+        let _ = self.acp_agent_capabilities();
+        self.clear_runtime_probe_throttle();
+        self.clear_model_probe_caches();
+        if self.exec_runner.is_system() {
+            let _ = tokio::task::spawn_blocking(|| {
+                canban_pty::refresh_local_shell_path_if_stale(std::time::Duration::ZERO);
+            })
+            .await;
+        }
+
+        let allow_system_fs =
+            self.exec_runner.is_system() && !self.acp_runtime.is_custom_transport();
+        let probe_one = |kind: canban_runtimes::AcpBackendKind| async move {
+            let empty_env = std::collections::BTreeMap::new();
+            let bin = canban_runtimes::acp_binary_for_backend(kind);
+            let found_path = canban_runtimes::find_local_executable_with_runner(
+                bin,
+                &empty_env,
+                self.exec_runner.as_ref(),
+            )?;
+            let prog = found_path.to_string_lossy().into_owned();
+            let res = self.probe_acp_runtime_now(kind, Some(prog)).await;
+            Some((kind, kind.as_str().to_owned(), res))
+        };
+        let (r_agy, r_codex, r_pi) = tokio::join!(
+            probe_one(canban_runtimes::AcpBackendKind::Agy),
+            probe_one(canban_runtimes::AcpBackendKind::Codex),
+            probe_one(canban_runtimes::AcpBackendKind::Pi),
+        );
+
+        let catalog = canban_runtimes::builtin_catalog();
+        let mut probe_errors = std::collections::BTreeMap::new();
+        let mut any_emitted = false;
+        let mut any_succeeded = false;
+        for outcome in [r_agy, r_codex, r_pi].into_iter().flatten() {
+            let (kind, id, res) = outcome;
+            match res {
+                Ok((changed, had_models)) => {
+                    any_succeeded = true;
+                    if changed {
+                        any_emitted = true;
+                    }
+                    if kind == canban_runtimes::AcpBackendKind::Codex
+                        && !had_models
+                        && allow_system_fs
+                    {
+                        let existing_caps = self.acp_runtime.cached_capabilities("codex");
+                        if existing_caps.as_ref().is_none_or(|c| c.models.is_empty()) {
+                            let (disk_models, from_disk) =
+                                codex_models_from_disk_or_catalog(&catalog, true);
+                            if from_disk && !disk_models.is_empty() {
+                                let mut caps = existing_caps.unwrap_or_default();
+                                caps.models = disk_models;
+                                if caps.current_model_id.is_none() {
+                                    caps.current_model_id =
+                                        caps.models.first().map(|m| m.id.clone());
+                                }
+                                if self.record_acp_capabilities("codex", caps) {
+                                    any_emitted = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.mark_runtime_probed(&id);
+                    if kind == canban_runtimes::AcpBackendKind::Codex && allow_system_fs {
+                        let existing_caps = self.acp_runtime.cached_capabilities("codex");
+                        if existing_caps.as_ref().is_none_or(|c| c.models.is_empty()) {
+                            let (disk_models, from_disk) =
+                                codex_models_from_disk_or_catalog(&catalog, true);
+                            if from_disk && !disk_models.is_empty() {
+                                let mut caps = existing_caps.unwrap_or_default();
+                                caps.models = disk_models;
+                                if caps.current_model_id.is_none() {
+                                    caps.current_model_id =
+                                        caps.models.first().map(|m| m.id.clone());
+                                }
+                                if self.record_acp_capabilities("codex", caps) {
+                                    any_emitted = true;
+                                }
+                            }
+                        }
+                    }
+                    probe_errors.insert(id, err);
+                }
+            }
+        }
+
+        if any_succeeded && !any_emitted {
+            self.emit("acp_runtimes", None);
+        }
+
+        Ok(self.build_acp_runtimes_list_response(&probe_errors, false))
+    }
+
+    fn build_acp_runtimes_list_response(
+        &self,
+        probe_errors: &std::collections::BTreeMap<String, String>,
+        spawn_bg_if_empty: bool,
+    ) -> Value {
         let empty_env = std::collections::BTreeMap::new();
         let default_agent = self.default_acp_agent();
         let cached_caps = self.acp_agent_capabilities();
         let catalog = canban_runtimes::builtin_catalog();
+        let allow_system_fs =
+            self.exec_runner.is_system() && !self.acp_runtime.is_custom_transport();
         let specs = [
             (canban_runtimes::AcpBackendKind::Agy, "Antigravity (agy)"),
             (canban_runtimes::AcpBackendKind::Codex, "Codex (codex)"),
@@ -1010,39 +1139,24 @@ impl AppServer {
                 );
                 let installed = found_path.is_some();
                 let mut caps = cached_caps.get(id).cloned();
-                if installed
+                if spawn_bg_if_empty
+                    && installed
                     && caps.as_ref().is_none_or(|c| c.models.is_empty())
                     && !self.acp_runtime.is_custom_transport()
                 {
                     self.maybe_spawn_background_commands_probe(id);
                 }
-                // Populate catalog fallback models with per-model `supported_efforts` for Codex
-                // when `thread/start` does not return a dynamic model list.
+                // Populate Codex models from fresh `~/.codex/models_cache.json` (on real hosts)
+                // or catalog fallback with per-model `supported_efforts` when live handshake has
+                // not populated a dynamic model list.
                 if kind == canban_runtimes::AcpBackendKind::Codex
                     && installed
                     && caps.as_ref().is_none_or(|c| c.models.is_empty())
                 {
                     let mut fallback = caps.unwrap_or_default();
-                    if let Some(meta) = catalog.iter().find(|m| m.id == "codex") {
-                        fallback.models = meta
-                            .default_models
-                            .iter()
-                            .map(|m| {
-                                let supported_efforts = canban_runtimes::model_supported_efforts(
-                                    meta,
-                                    &meta.default_models,
-                                    Some(m.id.as_str()),
-                                )
-                                .unwrap_or_default();
-                                canban_acp::AcpModelOption {
-                                    id: m.id.clone(),
-                                    name: m.label.clone(),
-                                    description: None,
-                                    supported_efforts,
-                                    effort_labels: m.effort_labels.clone(),
-                                }
-                            })
-                            .collect();
+                    let (models, _) = codex_models_from_disk_or_catalog(&catalog, allow_system_fs);
+                    if !models.is_empty() {
+                        fallback.models = models;
                         if fallback.current_model_id.is_none() {
                             fallback.current_model_id =
                                 fallback.models.first().map(|m| m.id.clone());
@@ -1057,7 +1171,7 @@ impl AppServer {
                 };
                 let caps =
                     caps.map(|c| canban_acp::normalize_capabilities_for_backend(acp_backend, &c));
-                json!({
+                let mut entry = json!({
                     "id": id,
                     "name": label,
                     "binary": bin,
@@ -1067,13 +1181,17 @@ impl AppServer {
                     "supports_orchestrator": kind == canban_runtimes::AcpBackendKind::Agy,
                     "orchestration_caps": kind.orchestration_caps(),
                     "capabilities": caps,
-                })
+                });
+                if let Some(err) = probe_errors.get(id) {
+                    entry["probe_error"] = json!(err);
+                }
+                entry
             })
             .collect();
-        Ok(json!({
+        json!({
             "default_acp_agent": default_agent,
             "runtimes": runtimes,
-        }))
+        })
     }
 
     pub(super) fn acp_runtimes_set_default_rpc(&self, p: Value) -> Result<Value> {
@@ -1092,4 +1210,43 @@ impl AppServer {
         self.persist_default_acp_agent(agent.clone())?;
         Ok(json!({ "default_acp_agent": agent }))
     }
+}
+
+fn codex_models_from_disk_or_catalog(
+    catalog: &[canban_runtimes::CatalogEntry],
+    allow_system_fs: bool,
+) -> (Vec<canban_acp::AcpModelOption>, bool) {
+    let meta = catalog.iter().find(|m| m.id == "codex");
+    let (raw_models, from_disk) = if allow_system_fs
+        && let Some(disk_models) = crate::agents::probe_codex_cached_models_opt()
+    {
+        (disk_models, true)
+    } else if let Some(meta) = meta {
+        (meta.default_models.clone(), false)
+    } else {
+        (Vec::new(), false)
+    };
+    let models = raw_models
+        .iter()
+        .map(|m| {
+            let supported_efforts = if let Some(effs) = m.supported_efforts.as_ref()
+                && !effs.is_empty()
+            {
+                effs.clone()
+            } else if let Some(meta) = meta {
+                canban_runtimes::model_supported_efforts(meta, &raw_models, Some(m.id.as_str()))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            canban_acp::AcpModelOption {
+                id: m.id.clone(),
+                name: m.label.clone(),
+                description: None,
+                supported_efforts,
+                effort_labels: m.effort_labels.clone(),
+            }
+        })
+        .collect();
+    (models, from_disk)
 }

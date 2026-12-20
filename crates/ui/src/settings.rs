@@ -1153,22 +1153,46 @@ fn github_section(ui: Ui) -> impl IntoElement {
 }
 
 fn acp_runtimes_section(ui: Ui) -> impl IntoElement {
-    effect(move || {
-        let loaded = ui
-            .chats
-            .acp_runtimes
-            .with_untracked(|s| s.loaded || s.loading);
-        if !loaded {
-            crate::chats::state::refresh_acp_runtimes(ui);
+    let host_id = computed(move || {
+        let h = ui.settings_host.get();
+        if h.trim().is_empty() {
+            ui.effective_config_host()
+        } else {
+            h
         }
     });
 
-    let state = computed(move || ui.chats.acp_runtimes.get());
+    effect(move || {
+        let hid = host_id.get();
+        crate::chats::state::ensure_acp_runtimes_for_host(ui, &hid);
+    });
+
+    let state = computed(move || {
+        let hid = host_id.get();
+        crate::chats::state::acp_runtimes_for_host(ui, &hid)
+    });
+    let is_loading = computed(move || state.with(|s| s.loading) || ui.agent_catalog_loading.get());
 
     settings_section("ACP Runtimes", "")
-        .trailing(compact_action("Refresh", Variant::Quiet, move |_| {
-            crate::chats::state::refresh_acp_runtimes(ui);
-        }))
+        .trailing(
+            compact_action_with_icon(
+                Icon::Refresh,
+                move || {
+                    if is_loading.get() {
+                        "Refreshing…"
+                    } else {
+                        "Refresh Models"
+                    }
+                },
+                Variant::Quiet,
+                move |_| {
+                    let hid = host_id.get_untracked();
+                    crate::chats::state::force_refresh_acp_runtimes_for_host(ui, &hid);
+                    crate::runtimes_setup::force_refresh_catalog_for_host(ui, &hid);
+                },
+            )
+            .disabled(move || is_loading.get()),
+        )
         .child(dynamic(move || {
             let st = state.get();
             let mut col = view().min_w(px(0.)).gap_0();
@@ -1218,10 +1242,22 @@ fn acp_runtimes_section(ui: Ui) -> impl IntoElement {
                         "Set Default",
                         Variant::Secondary,
                         move |_| {
-                            crate::chats::state::set_default_acp_runtime(ui, rid.clone());
+                            let hid = ui.effective_config_host();
+                            crate::chats::state::set_default_acp_runtime_for_host(
+                                ui,
+                                &hid,
+                                rid.clone(),
+                            );
                         },
                     ));
                 }
+
+                let probe_error = rt
+                    .probe_error
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
 
                 col = col.child(
                     view()
@@ -1270,7 +1306,18 @@ fn acp_runtimes_section(ui: Ui) -> impl IntoElement {
                                             .font_family(MONO_FONT)
                                             .text_size(px(11.5))
                                             .truncate(),
-                                        ),
+                                        )
+                                        .children(probe_error.map(|err| {
+                                            view()
+                                                .min_w(px(0.))
+                                                .tooltip(hint_tooltip(err.clone()))
+                                                .child(
+                                                    text(err)
+                                                        .text_size(px(11.5))
+                                                        .text_color(ATTENTION)
+                                                        .truncate(),
+                                                )
+                                        })),
                                 ),
                         )
                         .child(actions),

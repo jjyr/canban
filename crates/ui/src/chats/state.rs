@@ -70,6 +70,8 @@ pub struct AcpRuntimeEntry {
     pub orchestration_caps: Option<canban_runtimes::RuntimeOrchestrationCaps>,
     #[serde(default)]
     pub capabilities: Option<AcpRuntimeCapabilities>,
+    #[serde(default)]
+    pub probe_error: Option<String>,
 }
 
 impl AcpRuntimeEntry {
@@ -145,6 +147,7 @@ impl AcpRuntimesState {
                         supports_image: true,
                         supports_load: true,
                     }),
+                    probe_error: None,
                 },
                 AcpRuntimeEntry {
                     id: "codex".to_owned(),
@@ -175,6 +178,7 @@ impl AcpRuntimesState {
                         supports_image: true,
                         supports_load: true,
                     }),
+                    probe_error: None,
                 },
                 AcpRuntimeEntry {
                     id: "pi".to_owned(),
@@ -188,6 +192,7 @@ impl AcpRuntimesState {
                         canban_runtimes::RuntimeOrchestrationCaps::for_catalog_id("pi"),
                     ),
                     capabilities: None,
+                    probe_error: None,
                 },
             ],
             loading: false,
@@ -435,6 +440,13 @@ pub struct BotCommandsState {
     pub generation: u64,
 }
 
+struct PendingThreadConfigRpc {
+    thread_id: String,
+    params: Value,
+    guard: crate::presenter::InFlightGuard,
+    on_complete: Box<dyn FnOnce(Result<Value, String>) + 'static>,
+}
+
 #[derive(Clone, Copy)]
 pub struct State {
     pub selected_thread: Signal<String>,
@@ -487,6 +499,10 @@ pub struct State {
     expanded_tools_lru: Stored<VecDeque<String>>,
     expanded_thinking_lru: Stored<VecDeque<String>>,
     request_seq: Stored<u64>,
+    acp_runtimes_epoch: Stored<BTreeMap<String, u64>>,
+    acp_runtimes_force_loading: Stored<BTreeSet<String>>,
+    active_thread_config_updates: Stored<BTreeSet<String>>,
+    pending_thread_config_updates: Stored<BTreeMap<String, VecDeque<PendingThreadConfigRpc>>>,
 }
 
 impl State {
@@ -542,6 +558,10 @@ impl State {
             expanded_tools_lru: stored(VecDeque::new()),
             expanded_thinking_lru: stored(VecDeque::new()),
             request_seq: stored(0),
+            acp_runtimes_epoch: stored(BTreeMap::new()),
+            acp_runtimes_force_loading: stored(BTreeSet::new()),
+            active_thread_config_updates: stored(BTreeSet::new()),
+            pending_thread_config_updates: stored(BTreeMap::new()),
         }
     }
 
@@ -2044,7 +2064,57 @@ pub fn thread_effective_acp_agent(
     "agy".to_owned()
 }
 
-pub fn thread_effective_acp_model(thread: &ChatThreadSummary, bot: Option<&Bot>) -> Option<String> {
+fn thread_overrides_bot_agent(
+    thread: &ChatThreadSummary,
+    bot: Option<&Bot>,
+    runtimes: &AcpRuntimesState,
+) -> bool {
+    let Some(thread_agent) = thread
+        .acp_agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let Some(b) = bot else {
+        return true;
+    };
+    let explicit_agent = b.acp_agent.trim();
+    let bot_agent = if !explicit_agent.is_empty() {
+        explicit_agent.to_owned()
+    } else if !b.profile_id.trim().is_empty() && runtimes.runtime(b.profile_id.trim()).is_some() {
+        b.profile_id.trim().to_owned()
+    } else {
+        bot_effective_acp_agent(b, runtimes)
+    };
+    !thread_agent.eq_ignore_ascii_case(bot_agent.trim())
+}
+
+fn thread_overrides_bot_model(thread: &ChatThreadSummary, bot: Option<&Bot>) -> bool {
+    let Some(thread_model) = thread
+        .acp_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let bot_model = bot
+        .and_then(|b| b.model.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match bot_model {
+        Some(bm) => !thread_model.eq_ignore_ascii_case(bm),
+        None => true,
+    }
+}
+
+pub fn thread_effective_acp_model(
+    thread: &ChatThreadSummary,
+    bot: Option<&Bot>,
+    runtimes: &AcpRuntimesState,
+) -> Option<String> {
     thread
         .acp_model
         .as_deref()
@@ -2052,12 +2122,7 @@ pub fn thread_effective_acp_model(thread: &ChatThreadSummary, bot: Option<&Bot>)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .or_else(|| {
-            if thread
-                .acp_agent
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty())
-            {
+            if thread_overrides_bot_agent(thread, bot, runtimes) {
                 None
             } else {
                 bot.and_then(|b| b.model.as_deref())
@@ -2071,6 +2136,7 @@ pub fn thread_effective_acp_model(thread: &ChatThreadSummary, bot: Option<&Bot>)
 pub fn thread_effective_reasoning_effort(
     thread: &ChatThreadSummary,
     bot: Option<&Bot>,
+    runtimes: &AcpRuntimesState,
 ) -> Option<String> {
     thread
         .reasoning_effort
@@ -2079,16 +2145,23 @@ pub fn thread_effective_reasoning_effort(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .or_else(|| {
-            bot.and_then(|b| b.reasoning_effort.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
+            if thread_overrides_bot_agent(thread, bot, runtimes)
+                || thread_overrides_bot_model(thread, bot)
+            {
+                None
+            } else {
+                bot.and_then(|b| b.reasoning_effort.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            }
         })
 }
 
 pub fn thread_effective_orchestrator(
     thread: &ChatThreadSummary,
     bot: Option<&Bot>,
+    runtimes: &AcpRuntimesState,
 ) -> Option<OrchestratorConfig> {
     let thread_orch = thread
         .orchestrator
@@ -2097,19 +2170,74 @@ pub fn thread_effective_orchestrator(
     let bot_orch = bot
         .and_then(|b| b.orchestrator.as_ref())
         .and_then(|o| o.clone().into_non_empty());
+    let switched_agent = thread_overrides_bot_agent(thread, bot, runtimes);
+    let non_orch_model_override = thread
+        .acp_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|m| !is_orchestrator_model_id(m));
     match (thread_orch, bot_orch) {
-        (Some(child), Some(base)) => child.merge_fallback(&base).into_non_empty(),
+        (Some(child), Some(base)) => {
+            if switched_agent || non_orch_model_override {
+                Some(child)
+            } else {
+                child.merge_fallback(&base).into_non_empty()
+            }
+        }
         (Some(child), None) => Some(child),
         (None, Some(base)) => {
-            let switched_agent = thread
-                .acp_agent
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty());
-            if switched_agent { None } else { Some(base) }
+            if switched_agent || non_orch_model_override {
+                None
+            } else {
+                Some(base)
+            }
         }
         (None, None) => None,
     }
+}
+
+/// Label for the `Default` model option in the per-thread quick model switcher:
+/// returns `"Default (Bot: <model>)"` when the Bot defines an explicit default model on
+/// the same engine, otherwise `"Default"`.
+pub fn thread_bot_default_model_label(
+    active_agent: &str,
+    bot: Option<&Bot>,
+    runtimes: &AcpRuntimesState,
+) -> String {
+    let Some(b) = bot else {
+        return "Default".to_owned();
+    };
+    let bot_agent = bot_effective_acp_agent(b, runtimes);
+    if !active_agent.trim().eq_ignore_ascii_case(bot_agent.trim()) {
+        return "Default".to_owned();
+    }
+    let Some(raw_model) = b.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return "Default".to_owned();
+    };
+    let short_name = if is_orchestrator_model_id(raw_model) {
+        "Orchestrator".to_owned()
+    } else if let Some(caps) = runtimes
+        .runtime(active_agent)
+        .and_then(|r| r.capabilities.as_ref())
+    {
+        let collapsed = collapse_acp_model_options(&caps.models);
+        let norm = normalize_selected_model_id(raw_model, &collapsed);
+        collapsed
+            .iter()
+            .find(|m| m.id.eq_ignore_ascii_case(norm))
+            .map(|m| {
+                if m.name.trim().is_empty() {
+                    m.id.clone()
+                } else {
+                    m.name.clone()
+                }
+            })
+            .unwrap_or_else(|| norm.to_owned())
+    } else {
+        raw_model.to_owned()
+    };
+    format!("Default (Bot: {short_name})")
 }
 
 pub fn format_acp_pill_label(
@@ -2183,9 +2311,9 @@ pub fn thread_acp_pill_label(
     runtimes: &AcpRuntimesState,
 ) -> String {
     let agent = thread_effective_acp_agent(thread, bot, runtimes);
-    let model = thread_effective_acp_model(thread, bot);
-    let effort = thread_effective_reasoning_effort(thread, bot);
-    let orchestrator = thread_effective_orchestrator(thread, bot);
+    let model = thread_effective_acp_model(thread, bot, runtimes);
+    let effort = thread_effective_reasoning_effort(thread, bot, runtimes);
+    let orchestrator = thread_effective_orchestrator(thread, bot, runtimes);
     format_acp_pill_label(agent, model, effort, orchestrator, runtimes)
 }
 
@@ -2740,10 +2868,82 @@ pub fn ensure_acp_runtimes_for_host(ui: Ui, host_id: &str) {
     }
 }
 
+fn format_models_refreshed_toast(runtimes: &[AcpRuntimeEntry]) -> (String, bool) {
+    let mut ok_counts = Vec::new();
+    let mut failed_entries: Vec<(&str, &str)> = Vec::new();
+    let mut installed_ok_count = 0usize;
+
+    for rt in runtimes.iter().filter(|r| r.installed) {
+        if let Some(err) = rt
+            .probe_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            failed_entries.push((rt.id.as_str(), err));
+        } else {
+            installed_ok_count += 1;
+            let count = rt
+                .capabilities
+                .as_ref()
+                .map(|c| collapse_acp_model_options(&c.models).len())
+                .unwrap_or(0);
+            if count > 0 {
+                ok_counts.push(format!("{} ({count})", rt.id));
+            }
+        }
+    }
+
+    if !failed_entries.is_empty() && installed_ok_count == 0 {
+        let msg = if failed_entries.len() == 1 {
+            let (id, err) = failed_entries[0];
+            format!("Failed to refresh {id} models: {err}")
+        } else {
+            let failed_list: Vec<String> = failed_entries
+                .iter()
+                .map(|(id, _)| format!("{id} failed"))
+                .collect();
+            format!("Failed to refresh models · {}", failed_list.join(", "))
+        };
+        return (msg, true);
+    }
+
+    let mut sections = Vec::new();
+    if !ok_counts.is_empty() {
+        sections.push(ok_counts.join(", "));
+    }
+    if !failed_entries.is_empty() {
+        let failed_list: Vec<String> = failed_entries
+            .iter()
+            .map(|(id, _)| format!("{id} failed"))
+            .collect();
+        sections.push(failed_list.join(", "));
+    }
+
+    if sections.is_empty() {
+        ("Models refreshed".to_owned(), false)
+    } else {
+        (
+            format!("Models refreshed · {}", sections.join(" · ")),
+            false,
+        )
+    }
+}
+
 /// Fetches `acp.runtimes.list` for a specific `host_id`, caching into `acp_runtimes_by_host`
 /// (and mirroring into `ui.chats.acp_runtimes` when `host_id` is the current operating host).
 /// Guards against duplicate in-flight requests and offline hosts gracefully.
 pub fn refresh_acp_runtimes_for_host(ui: Ui, host_id: &str) {
+    refresh_acp_runtimes_for_host_inner(ui, host_id, false);
+}
+
+/// Forces an immediate server-side re-probe of all installed ACP runtimes on `host_id`
+/// (`force_refresh: true`), bypassing cached TTLs and showing a summary toast on completion.
+pub fn force_refresh_acp_runtimes_for_host(ui: Ui, host_id: &str) {
+    refresh_acp_runtimes_for_host_inner(ui, host_id, true);
+}
+
+fn refresh_acp_runtimes_for_host_inner(ui: Ui, host_id: &str, force_refresh: bool) {
     let target_host = resolve_runtime_host_key(ui, host_id);
     let is_current_operating_host = |ui: Ui, host: &str| -> bool {
         let hosts = ui.hosts.get_untracked();
@@ -2757,8 +2957,9 @@ pub fn refresh_acp_runtimes_for_host(ui: Ui, host_id: &str) {
             .chats
             .acp_runtimes_by_host
             .with_untracked(|m| m.get(&target_host).is_some_and(|s| s.loaded));
-        if !already_loaded {
+        if force_refresh || !already_loaded {
             let preview = AcpRuntimesState::fallback_preview();
+            let (toast, is_err) = format_models_refreshed_toast(&preview.runtimes);
             let target_key = target_host.clone();
             ui.chats.acp_runtimes_by_host.update(|map| {
                 map.insert(target_key, preview.clone());
@@ -2767,11 +2968,25 @@ pub fn refresh_acp_runtimes_for_host(ui: Ui, host_id: &str) {
                 ui.chats.acp_runtimes_owner_host.set(Some(target_host));
                 ui.chats.acp_runtimes.set(preview);
             }
+            if force_refresh {
+                if is_err {
+                    ui.notify_error(toast);
+                } else {
+                    ui.notify(toast);
+                }
+            }
         }
         return;
     }
 
     if let Some(offline_err) = offline_remote_host_error(ui, &target_host) {
+        let _ = ui.chats.acp_runtimes_force_loading.try_with(|set| {
+            set.remove(&target_host);
+        });
+        let _ = ui.chats.acp_runtimes_epoch.try_with(|epochs| {
+            let entry = epochs.entry(target_host.clone()).or_insert(0);
+            *entry = entry.wrapping_add(1).max(1);
+        });
         let key = target_host.clone();
         ui.chats.acp_runtimes_by_host.update(|map| {
             let entry = map.entry(key).or_default();
@@ -2782,9 +2997,21 @@ pub fn refresh_acp_runtimes_for_host(ui: Ui, host_id: &str) {
             ui.chats.acp_runtimes_owner_host.set(Some(target_host));
             ui.chats.acp_runtimes.update(|s| {
                 s.loading = false;
-                s.error = offline_err;
+                s.error = offline_err.clone();
             });
         }
+        if force_refresh {
+            ui.notify_error(offline_err);
+        }
+        return;
+    }
+
+    let force_in_flight = ui
+        .chats
+        .acp_runtimes_force_loading
+        .try_with(|set| set.contains(&target_host))
+        .unwrap_or(false);
+    if force_in_flight {
         return;
     }
 
@@ -2792,9 +3019,24 @@ pub fn refresh_acp_runtimes_for_host(ui: Ui, host_id: &str) {
         .chats
         .acp_runtimes_by_host
         .with_untracked(|m| m.get(&target_host).is_some_and(|s| s.loading));
-    if loading {
+    if loading && !force_refresh {
         return;
     }
+
+    if force_refresh {
+        let _ = ui.chats.acp_runtimes_force_loading.try_with(|set| {
+            set.insert(target_host.clone());
+        });
+    }
+    let req_epoch = ui
+        .chats
+        .acp_runtimes_epoch
+        .try_with(|epochs| {
+            let entry = epochs.entry(target_host.clone()).or_insert(0);
+            *entry = entry.wrapping_add(1).max(1);
+            *entry
+        })
+        .unwrap_or(1);
 
     let key = target_host.clone();
     ui.chats.acp_runtimes_by_host.update(|map| {
@@ -2813,13 +3055,27 @@ pub fn refresh_acp_runtimes_for_host(ui: Ui, host_id: &str) {
     }
 
     ui.spawn(async move {
+        let params = if force_refresh {
+            json!({ "host_id": target_host, "force_refresh": true })
+        } else {
+            json!({ "host_id": target_host })
+        };
         let res = ui
-            .call_routed_async(
-                "acp.runtimes.list",
-                json!({ "host_id": target_host }),
-                Some(&target_host),
-            )
+            .call_routed_async("acp.runtimes.list", params, Some(&target_host))
             .await;
+        let current_epoch = ui
+            .chats
+            .acp_runtimes_epoch
+            .try_with(|epochs| epochs.get(&target_host).copied().unwrap_or(0))
+            .unwrap_or(0);
+        if current_epoch != req_epoch {
+            return;
+        }
+        if force_refresh {
+            let _ = ui.chats.acp_runtimes_force_loading.try_with(|set| {
+                set.remove(&target_host);
+            });
+        }
         let still_operating = ui
             .hosts
             .try_get()
@@ -2833,6 +3089,7 @@ pub fn refresh_acp_runtimes_for_host(ui: Ui, host_id: &str) {
                     .to_owned();
                 let runtimes: Vec<AcpRuntimeEntry> =
                     serde_json::from_value(val["runtimes"].clone()).unwrap_or_default();
+                let toast = force_refresh.then(|| format_models_refreshed_toast(&runtimes));
                 let next_state = AcpRuntimesState {
                     default_acp_agent,
                     runtimes,
@@ -2872,6 +3129,13 @@ pub fn refresh_acp_runtimes_for_host(ui: Ui, host_id: &str) {
                         let _ = ui.chats.bot_settings.try_set(draft);
                     }
                 }
+                if let Some((msg, is_err)) = toast {
+                    if is_err {
+                        ui.notify_error(msg);
+                    } else {
+                        ui.notify(msg);
+                    }
+                }
             }
             Err(err) => {
                 let msg = err.to_string();
@@ -2883,8 +3147,11 @@ pub fn refresh_acp_runtimes_for_host(ui: Ui, host_id: &str) {
                 }
                 if still_operating && let Some(mut st) = ui.chats.acp_runtimes.try_get() {
                     st.loading = false;
-                    st.error = msg;
+                    st.error = msg.clone();
                     let _ = ui.chats.acp_runtimes.try_set(st);
+                }
+                if force_refresh {
+                    ui.notify_error(format!("Failed to refresh models: {msg}"));
                 }
             }
         }
@@ -2897,29 +3164,64 @@ pub fn refresh_acp_runtimes(ui: Ui) {
     refresh_acp_runtimes_for_host(ui, &op_host);
 }
 
+pub fn force_refresh_acp_runtimes(ui: Ui) {
+    let hosts = ui.hosts.get_untracked();
+    let op_host = ui.snapshot.with_untracked(|s| operating_host_id(&hosts, s));
+    force_refresh_acp_runtimes_for_host(ui, &op_host);
+}
+
 pub fn set_default_acp_runtime(ui: Ui, agent: String) {
+    let hosts = ui.hosts.get_untracked();
+    let op_host = ui.snapshot.with_untracked(|s| operating_host_id(&hosts, s));
+    set_default_acp_runtime_for_host(ui, &op_host, agent);
+}
+
+pub fn set_default_acp_runtime_for_host(ui: Ui, host_id: &str, agent: String) {
     let agent = agent.trim().to_owned();
     if agent.is_empty() {
         return;
     }
+    let target_host = resolve_runtime_host_key(ui, host_id);
     if !ui.has_rpc_dispatcher() {
-        ui.chats.acp_runtimes.update(|st| {
-            st.default_acp_agent = agent.clone();
+        let is_operating = {
+            let hosts = ui.hosts.get_untracked();
+            ui.snapshot.with_untracked(|s| operating_host_id(&hosts, s)) == target_host
+        };
+        let target_key = target_host.clone();
+        let agent_for_map = agent.clone();
+        ui.chats.acp_runtimes_by_host.update(|map| {
+            let st = map
+                .entry(target_key)
+                .or_insert_with(AcpRuntimesState::fallback_preview);
+            st.default_acp_agent = agent_for_map.clone();
             for r in &mut st.runtimes {
-                r.is_default = r.id == agent;
+                r.is_default = r.id == agent_for_map;
             }
         });
+        if is_operating {
+            ui.chats.acp_runtimes.update(|st| {
+                st.default_acp_agent = agent.clone();
+                for r in &mut st.runtimes {
+                    r.is_default = r.id == agent;
+                }
+            });
+        }
         ui.notify("Default ACP runtime updated");
         return;
     }
+    let mut params = json!({ "agent": agent });
+    if !target_host.is_empty() {
+        params["host_id"] = json!(&target_host);
+    }
+    let refresh_host = target_host.clone();
     dispatch_complete(
         ui,
         "acp.runtimes.set_default",
-        json!({ "agent": agent }),
+        params,
         move |res| match res {
             Ok(_) => {
                 ui.notify("Default ACP runtime updated");
-                refresh_acp_runtimes(ui);
+                refresh_acp_runtimes_for_host(ui, &refresh_host);
             }
             Err(err) => {
                 let _ = ui.operation_error.try_set(err);
@@ -3219,15 +3521,174 @@ pub fn update_bot_orchestrator(ui: Ui, bot_id: String, orchestrator: Option<Orch
     });
 }
 
+fn ensure_local_thread_summary_mut<'a>(
+    snap: &'a mut Snapshot,
+    tid: &str,
+) -> Option<&'a mut ChatThreadSummary> {
+    if let Some(pos) = snap.chat_threads.iter().position(|t| t.id == tid) {
+        return snap.chat_threads.get_mut(pos);
+    }
+    if let Some(card) = card_for_thread(snap, tid).cloned() {
+        snap.chat_threads.push(ChatThreadSummary {
+            id: tid.to_owned(),
+            owner: ThreadOwner::Resource(ResourceRef::new(
+                "card",
+                card.id,
+                Some(card.project_id.clone()),
+            )),
+            scope_id: Some(card.project_id),
+            bot_id: None,
+            title: card.title,
+            acp_agent: None,
+            acp_model: None,
+            reasoning_effort: None,
+            orchestrator: None,
+            pinned: false,
+            last_message_at: card.created_at,
+            last_sequence: 0,
+            last_read_sequence: 0,
+            unread_count: 0,
+            has_unread_error: false,
+            last_error: None,
+            last_preview: None,
+            archived: false,
+            active_acp_state: None,
+            active_orchestration: None,
+            external_channel: None,
+            created_at: card.created_at,
+        });
+        return snap.chat_threads.last_mut();
+    }
+    if let Some(bot) = bot_for_thread(snap, tid) {
+        let title = bot_display_name(&bot);
+        snap.chat_threads.push(ChatThreadSummary {
+            id: tid.to_owned(),
+            owner: ThreadOwner::Bot {
+                bot_id: bot.id.clone(),
+            },
+            scope_id: None,
+            bot_id: Some(bot.id),
+            title,
+            acp_agent: None,
+            acp_model: None,
+            reasoning_effort: None,
+            orchestrator: None,
+            pinned: false,
+            last_message_at: bot.created_at,
+            last_sequence: 0,
+            last_read_sequence: 0,
+            unread_count: 0,
+            has_unread_error: false,
+            last_error: None,
+            last_preview: None,
+            archived: false,
+            active_acp_state: None,
+            active_orchestration: None,
+            external_channel: None,
+            created_at: bot.created_at,
+        });
+        return snap.chat_threads.last_mut();
+    }
+    None
+}
+
+/// Enqueues a per-thread `chat.thread.update` config mutation (`acp_agent`, `acp_model`,
+/// `reasoning_effort`, `orchestrator`) with immediate optimistic projection (`InFlightGuard`)
+/// and strict per-thread FIFO serialization so consecutive clicks never drop or reorder on WAN.
+pub fn dispatch_thread_config_update(
+    ui: Ui,
+    thread_id: String,
+    params: Value,
+    in_flight_kind: InFlightMutationKind,
+    on_complete: impl FnOnce(Result<Value, String>) + 'static,
+) {
+    if thread_id.is_empty() {
+        return;
+    }
+    let guard = ui.begin_in_flight_guard(thread_id.clone(), in_flight_kind);
+    let item = PendingThreadConfigRpc {
+        thread_id: thread_id.clone(),
+        params,
+        guard,
+        on_complete: Box::new(on_complete),
+    };
+    let should_dispatch_now = ui
+        .chats
+        .active_thread_config_updates
+        .try_with(|active| {
+            if active.contains(&thread_id) {
+                false
+            } else {
+                active.insert(thread_id.clone());
+                true
+            }
+        })
+        .unwrap_or(true);
+    if should_dispatch_now {
+        run_thread_config_rpc(ui, item);
+    } else {
+        let _ = ui.chats.pending_thread_config_updates.try_with(|map| {
+            map.entry(thread_id).or_default().push_back(item);
+        });
+    }
+}
+
+fn run_thread_config_rpc(ui: Ui, item: PendingThreadConfigRpc) {
+    let PendingThreadConfigRpc {
+        thread_id,
+        params,
+        guard,
+        on_complete,
+    } = item;
+    dispatch_complete_concurrent(ui, "chat.thread.update", params, move |res| {
+        guard.finish(res.is_ok(), None);
+        if res.is_err() {
+            let dropped: Vec<PendingThreadConfigRpc> = ui
+                .chats
+                .pending_thread_config_updates
+                .try_with(|map| {
+                    map.remove(&thread_id)
+                        .map(|q| q.into_iter().collect())
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
+            for pending in dropped {
+                pending.guard.finish(false, None);
+            }
+            let _ = ui.chats.active_thread_config_updates.try_with(|active| {
+                active.remove(&thread_id);
+            });
+            crate::presenter::refresh(ui);
+        } else {
+            let next = ui
+                .chats
+                .pending_thread_config_updates
+                .try_with(|map| {
+                    let popped = map.get_mut(&thread_id).and_then(VecDeque::pop_front);
+                    if map.get(&thread_id).is_some_and(VecDeque::is_empty) {
+                        map.remove(&thread_id);
+                    }
+                    popped
+                })
+                .flatten();
+            if let Some(next_item) = next {
+                run_thread_config_rpc(ui, next_item);
+            } else {
+                let _ = ui.chats.active_thread_config_updates.try_with(|active| {
+                    active.remove(&thread_id);
+                });
+            }
+        }
+        on_complete(res);
+    });
+}
+
 pub fn update_conversation_orchestrator(
     ui: Ui,
     thread_id: String,
     orchestrator: Option<OrchestratorConfig>,
 ) {
     if thread_id.is_empty() {
-        return;
-    }
-    if ui.has_rpc_dispatcher() && ui.is_entity_mutating_untracked(&thread_id) {
         return;
     }
     let normalized = orchestrator.and_then(OrchestratorConfig::into_non_empty);
@@ -3243,7 +3704,7 @@ pub fn update_conversation_orchestrator(
     }
     if !ui.has_rpc_dispatcher() {
         if let Some(mut snap) = ui.snapshot.try_get() {
-            if let Some(th) = snap.chat_threads.iter_mut().find(|t| t.id == thread_id) {
+            if let Some(th) = ensure_local_thread_summary_mut(&mut snap, &thread_id) {
                 th.orchestrator = normalized;
             }
             let _ = ui.snapshot.try_set(snap);
@@ -3251,28 +3712,26 @@ pub fn update_conversation_orchestrator(
         ui.notify("Orchestrator updated");
         return;
     }
-    let guard = ui.begin_in_flight_guard(
+    dispatch_thread_config_update(
+        ui,
         thread_id,
+        params,
         InFlightMutationKind::ThreadOrchestrator {
             orchestrator: normalized,
         },
+        move |res| match res {
+            Ok(_) => {
+                ui.notify("Orchestrator updated");
+            }
+            Err(err) => {
+                ui.notify_error(format!("Failed to update orchestrator: {err}"));
+            }
+        },
     );
-    dispatch_complete_concurrent(ui, "chat.thread.update", params, move |res| match res {
-        Ok(_) => {
-            guard.finish(true, None);
-            ui.notify("Orchestrator updated");
-        }
-        Err(err) => {
-            guard.finish(false, Some(format!("Failed to update orchestrator: {err}")));
-        }
-    });
 }
 
 pub fn update_conversation_effort(ui: Ui, thread_id: String, reasoning_effort: Option<String>) {
     if thread_id.is_empty() {
-        return;
-    }
-    if ui.has_rpc_dispatcher() && ui.is_entity_mutating_untracked(&thread_id) {
         return;
     }
     let normalized = reasoning_effort
@@ -3292,7 +3751,7 @@ pub fn update_conversation_effort(ui: Ui, thread_id: String, reasoning_effort: O
     }
     if !ui.has_rpc_dispatcher() {
         if let Some(mut snap) = ui.snapshot.try_get() {
-            if let Some(th) = snap.chat_threads.iter_mut().find(|t| t.id == thread_id) {
+            if let Some(th) = ensure_local_thread_summary_mut(&mut snap, &thread_id) {
                 th.reasoning_effort = normalized;
             }
             let _ = ui.snapshot.try_set(snap);
@@ -3300,24 +3759,25 @@ pub fn update_conversation_effort(ui: Ui, thread_id: String, reasoning_effort: O
         ui.notify("Effort updated");
         return;
     }
-    let guard = ui.begin_in_flight_guard(
+    dispatch_thread_config_update(
+        ui,
         thread_id,
+        params,
         InFlightMutationKind::ThreadEffort {
             reasoning_effort: normalized,
         },
+        move |res| match res {
+            Ok(_) => {
+                ui.notify("Effort updated");
+            }
+            Err(err) => {
+                ui.notify_error(format!("Failed to update effort: {err}"));
+            }
+        },
     );
-    dispatch_complete_concurrent(ui, "chat.thread.update", params, move |res| match res {
-        Ok(_) => {
-            guard.finish(true, None);
-            ui.notify("Effort updated");
-        }
-        Err(err) => {
-            guard.finish(false, Some(format!("Failed to update effort: {err}")));
-        }
-    });
 }
 
-fn remote_host_for_thread(ui: Ui, thread_id: &str) -> Option<String> {
+pub fn remote_host_for_thread(ui: Ui, thread_id: &str) -> Option<String> {
     if let Some((host, _)) = canban_types::split_qualified_host_id(thread_id)
         && !host.is_empty()
         && host != "local"
@@ -3328,6 +3788,12 @@ fn remote_host_for_thread(ui: Ui, thread_id: &str) -> Option<String> {
         let host = snap.host_of(thread_id);
         if !host.is_empty() && host != "local" {
             return Some(host.to_owned());
+        }
+        if let Some(b) = bot_for_thread(snap, thread_id) {
+            let bh = snap.host_of(&b.id);
+            if !bh.is_empty() && bh != "local" {
+                return Some(bh.to_owned());
+            }
         }
         card_for_thread(snap, thread_id)
             .map(|c| snap.card_host(&c.id))
@@ -3942,7 +4408,7 @@ pub fn update_conversation(
         } else {
             thread_snap
                 .as_ref()
-                .and_then(|th| thread_effective_acp_model(th, bot_snap.as_ref()))
+                .and_then(|th| thread_effective_acp_model(th, bot_snap.as_ref(), &rt_state))
         };
         let current_eff = thread_snap
             .as_ref()
@@ -3951,7 +4417,7 @@ pub fn update_conversation(
             .runtime(&next_agent)
             .map(|r| supported_efforts_for_acp_model(r, next_model.as_deref()))
             .unwrap_or_default();
-        let reset_eff = !is_effort_supported(&supported, current_eff);
+        let reset_eff = acp_agent.is_some() || !is_effort_supported(&supported, current_eff);
         let clear_orch = acp_agent.is_some()
             || (acp_model.is_some()
                 && !next_model.as_deref().is_some_and(is_orchestrator_model_id));
@@ -3973,7 +4439,7 @@ pub fn update_conversation(
         let acp_model = acp_model.clone();
         move || {
             if let Some(mut snap) = ui.snapshot.try_get() {
-                if let Some(th) = snap.chat_threads.iter_mut().find(|t| t.id == tid) {
+                if let Some(th) = ensure_local_thread_summary_mut(&mut snap, &tid) {
                     if let Some(ref t) = trimmed_title {
                         th.title = t.clone();
                     }
@@ -4003,56 +4469,6 @@ pub fn update_conversation(
                     if clear_orchestrator {
                         th.orchestrator = None;
                     }
-                } else if let Some(card) = card_for_thread(&snap, &tid).cloned() {
-                    let mut th = ChatThreadSummary {
-                        id: tid.clone(),
-                        owner: ThreadOwner::Resource(canban_types::ResourceRef::new(
-                            "card",
-                            card.id.clone(),
-                            Some(card.project_id.clone()),
-                        )),
-                        scope_id: Some(card.project_id.clone()),
-                        bot_id: None,
-                        title: trimmed_title.clone().unwrap_or(card.title),
-                        acp_agent: acp_agent.as_ref().and_then(|o| {
-                            o.as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned)
-                        }),
-                        acp_model: if acp_agent.is_some() && acp_model.is_none() {
-                            None
-                        } else {
-                            acp_model.as_ref().and_then(|o| {
-                                o.as_deref()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(str::to_owned)
-                            })
-                        },
-                        reasoning_effort: None,
-                        orchestrator: None,
-                        pinned: false,
-                        last_message_at: card.created_at,
-                        last_sequence: 0,
-                        last_read_sequence: 0,
-                        unread_count: 0,
-                        has_unread_error: false,
-                        last_error: None,
-                        last_preview: None,
-                        archived: archived.unwrap_or(false),
-                        active_acp_state: None,
-                        active_orchestration: None,
-                        external_channel: None,
-                        created_at: card.created_at,
-                    };
-                    if reset_effort {
-                        th.reasoning_effort = None;
-                    }
-                    if clear_orchestrator {
-                        th.orchestrator = None;
-                    }
-                    snap.chat_threads.push(th);
                 }
                 let _ = ui.snapshot.try_set(snap);
             }
@@ -4078,6 +4494,52 @@ pub fn update_conversation(
         apply_local();
         let _ = ui.chats.rename_conv_open.try_set(false);
         ui.notify(toast_msg);
+        return;
+    }
+
+    if archived.is_none() && (acp_agent.is_some() || acp_model.is_some()) {
+        let eff_agent = acp_agent.as_ref().and_then(|o| {
+            o.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+        let eff_model = if let Some(ref model_opt) = acp_model {
+            Some(
+                model_opt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            )
+        } else if acp_agent.is_some() {
+            Some(None)
+        } else {
+            None
+        };
+        let in_flight_kind = InFlightMutationKind::ThreadSettingsUpdate {
+            title: trimmed_title.clone(),
+            acp_agent: eff_agent,
+            acp_model: eff_model,
+            reasoning_effort: reset_effort.then_some(None),
+            orchestrator: clear_orchestrator.then_some(None),
+        };
+        let _ = ui.chats.rename_conv_open.try_set(false);
+        dispatch_thread_config_update(
+            ui,
+            thread_id,
+            params,
+            in_flight_kind,
+            move |res| match res {
+                Ok(_) => {
+                    ui.notify(toast_msg);
+                    refresh_acp_runtimes_for_host(ui, &thread_host);
+                }
+                Err(err) => {
+                    ui.notify_error(format!("Failed to update conversation: {err}"));
+                }
+            },
+        );
         return;
     }
 
@@ -4111,9 +4573,6 @@ pub fn update_conversation(
                 open_main(ui);
             }
             ui.notify(toast_msg);
-            if acp_agent.is_some() || acp_model.is_some() {
-                refresh_acp_runtimes_for_host(ui, &thread_host);
-            }
         }
         Err(err) => {
             let notice = Some(format!("Failed to update conversation: {err}"));
@@ -4130,6 +4589,12 @@ pub fn update_conversation(
 }
 
 fn clear_thread_local_state(ui: Ui, tid: &str) {
+    let _ = ui.chats.pending_thread_config_updates.try_with(|map| {
+        map.remove(tid);
+    });
+    let _ = ui.chats.active_thread_config_updates.try_with(|active| {
+        active.remove(tid);
+    });
     if let Some(mut map) = ui.chats.threads.try_get() {
         map.remove(tid);
         let _ = ui.chats.threads.try_set(map);

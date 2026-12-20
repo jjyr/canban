@@ -100,6 +100,32 @@ impl AppServer {
         Ok(value)
     }
 
+    pub fn is_async_rpc(method: &str) -> bool {
+        matches!(
+            method,
+            "agent.run.transcript" | "agent.run.control" | "acp.runtimes.list"
+        )
+    }
+
+    pub async fn call_async(&self, method: &str, p: Value) -> Result<Value> {
+        if Self::is_async_rpc(method) {
+            let (value, pending_stop) = self.call_inner_async(method, p, false).await?;
+            if pending_stop {
+                self.trigger_stop();
+            }
+            return Ok(value);
+        }
+        if !self.inline_workers
+            && let Some(srv) = self.self_weak.get().and_then(std::sync::Weak::upgrade)
+        {
+            let method = method.to_owned();
+            return tokio::task::spawn_blocking(move || srv.call(&method, p))
+                .await
+                .context("RPC worker panicked")?;
+        }
+        self.call(method, p)
+    }
+
     pub(crate) fn call_inner(
         &self,
         method: &str,
@@ -135,6 +161,7 @@ impl AppServer {
         let result = match method {
             "agent.run.transcript" => self.agent_run_transcript_rpc_async(business).await?,
             "agent.run.control" => self.agent_run_control_rpc_async(business).await?,
+            "acp.runtimes.list" => self.acp_runtimes_list_rpc_async(business).await?,
             other => bail!("call_inner_async does not handle method '{other}'"),
         };
         Ok((representation::render(method, &p, result), false))

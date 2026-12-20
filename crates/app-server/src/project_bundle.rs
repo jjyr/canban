@@ -435,6 +435,7 @@ impl AppServer {
             .lock()
             .unwrap()
             .retain(|ctx| ctx.project_id.as_deref() != Some(pid));
+        self.evict_orphaned_live_sessions();
     }
 
     fn export_project_to_path(

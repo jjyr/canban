@@ -118,18 +118,58 @@ fn resolve_effective_mode_id(
     resolve_backend_mode_id(backend_kind, exec_mode, available_modes)
 }
 
+fn thread_overrides_bot_backend(
+    thread: &ChatThread,
+    bot_opt: Option<&Bot>,
+    backend_kind: AcpBackendKind,
+    default_acp_agent: &str,
+    config: &Config,
+) -> bool {
+    let Some(bot) = bot_opt else {
+        return false;
+    };
+    let bot_raw = {
+        let a = bot.acp_agent.trim();
+        if !a.is_empty() {
+            a
+        } else {
+            bot.profile_id.trim()
+        }
+    };
+    let effective_bot_agent = if bot_raw.is_empty() {
+        default_acp_agent.to_owned()
+    } else {
+        crate::bots::normalize_acp_agent_from_input(bot_raw, config)
+            .unwrap_or_else(|| bot_raw.to_owned())
+    };
+    if let Some(bot_bk) = normalize_backend_kind(&effective_bot_agent) {
+        return bot_bk != backend_kind;
+    }
+    thread
+        .acp_agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|ta| !ta.eq_ignore_ascii_case(&effective_bot_agent))
+}
+
 fn resolve_effective_reasoning_effort(
     thread: &ChatThread,
     bot_opt: Option<&Bot>,
+    inherit_bot_model_settings: bool,
 ) -> Option<String> {
     thread
         .reasoning_effort
         .as_deref()
         .and_then(normalize_reasoning_effort)
         .or_else(|| {
-            bot_opt
-                .and_then(|b| b.reasoning_effort.as_deref())
-                .and_then(normalize_reasoning_effort)
+            if inherit_bot_model_settings {
+                bot_opt
+                    .and_then(|b| b.reasoning_effort.as_deref())
+                    .and_then(normalize_reasoning_effort)
+            } else {
+                None
+            }
         })
         .map(str::to_owned)
 }
@@ -138,12 +178,13 @@ fn resolve_effective_orchestrator(
     thread: &ChatThread,
     bot_opt: Option<&Bot>,
     raw_desired_model: Option<&str>,
+    inherit_bot_model_settings: bool,
 ) -> Option<canban_bots::OrchestratorConfig> {
     if !raw_desired_model.is_some_and(canban_bots::is_orchestrator_model_id) {
         return None;
     }
     let mut base = canban_bots::OrchestratorConfig::default();
-    if let Some(bot) = bot_opt {
+    if inherit_bot_model_settings && let Some(bot) = bot_opt {
         if let Some(ref bot_orch) = bot.orchestrator {
             base = bot_orch.merge_fallback(&base);
         } else if let Some(preset) = bot
@@ -819,6 +860,7 @@ pub struct AcpRuntime {
     live_sessions: Mutex<BTreeMap<String, LiveAcpSession>>,
     pending_permissions: Mutex<BTreeMap<String, Arc<PendingPermissionEntry>>>,
     capabilities: Mutex<BTreeMap<String, AcpAgentCapabilities>>,
+    capabilities_persist_lock: Mutex<()>,
     bot_commands: Mutex<BTreeMap<String, Vec<BotCommandInfo>>>,
     runtime_commands: Mutex<BTreeMap<String, Vec<BotCommandInfo>>>,
     workspace_commands: Mutex<BTreeMap<(String, String), Vec<BotCommandInfo>>>,
@@ -841,6 +883,7 @@ impl AcpRuntime {
             live_sessions: Mutex::new(BTreeMap::new()),
             pending_permissions: Mutex::new(BTreeMap::new()),
             capabilities: Mutex::new(BTreeMap::new()),
+            capabilities_persist_lock: Mutex::new(()),
             bot_commands: Mutex::new(BTreeMap::new()),
             runtime_commands: Mutex::new(BTreeMap::new()),
             workspace_commands: Mutex::new(BTreeMap::new()),
@@ -1061,7 +1104,7 @@ impl AcpRuntime {
         self.capabilities.lock().unwrap().clone()
     }
 
-    pub fn update_capabilities(&self, backend: &str, mut caps: AcpAgentCapabilities) {
+    pub fn update_capabilities(&self, backend: &str, mut caps: AcpAgentCapabilities) -> bool {
         let mut map = self.capabilities.lock().unwrap();
         // Preserve previously discovered models/modes if a `session/load` handshake omits them.
         if let Some(prev) = map.get(backend) {
@@ -1077,8 +1120,12 @@ impl AcpRuntime {
                     caps.current_mode_id = prev.current_mode_id.clone();
                 }
             }
+            if prev == &caps {
+                return false;
+            }
         }
         map.insert(backend.to_owned(), caps);
+        true
     }
 
     pub(crate) fn is_custom_transport(&self) -> bool {
@@ -2047,22 +2094,114 @@ impl AppServer {
         if self.acp_runtime.is_custom_transport() {
             return;
         }
+        let _persist_guard = self.acp_runtime.capabilities_persist_lock.lock().unwrap();
         let snapshot = self.acp_runtime.all_cached_capabilities();
         if snapshot.is_empty() {
             return;
         }
         let path = self.capabilities_cache_path();
         if let Ok(bytes) = serde_json::to_vec(&snapshot) {
-            let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
+            let _ = canban_context::atomic_with_durability(&path, &bytes, self.fs_durability);
         }
     }
 
-    pub(crate) fn record_acp_capabilities(&self, backend: &str, caps: AcpAgentCapabilities) {
-        self.acp_runtime.update_capabilities(backend, caps);
-        self.persist_capabilities_cache();
+    pub(crate) fn record_acp_capabilities(
+        &self,
+        backend: &str,
+        caps: AcpAgentCapabilities,
+    ) -> bool {
+        let changed = self.acp_runtime.update_capabilities(backend, caps);
+        if changed {
+            self.persist_capabilities_cache();
+            self.emit("acp_runtimes", None);
+        }
+        changed
+    }
+
+    pub(crate) fn clear_runtime_probe_throttle(&self) {
+        self.acp_runtime
+            .runtime_last_probed_ms
+            .lock()
+            .unwrap()
+            .clear();
+    }
+
+    pub(crate) fn mark_runtime_probed(&self, backend: &str) {
+        self.acp_runtime
+            .runtime_last_probed_ms
+            .lock()
+            .unwrap()
+            .insert(backend.to_owned(), self.now_ms());
+    }
+
+    /// Actively probes an installed ACP runtime (`initialize` + `session/new`) with bounded
+    /// per-phase and total timeouts, recording discovered capabilities and any immediately
+    /// buffered slash commands.
+    ///
+    /// Returns `Ok((capabilities_changed, discovered_models))` or `Err(reason)` so a failing
+    /// backend never aborts sibling probes.
+    pub(crate) async fn probe_acp_runtime_now(
+        &self,
+        profile_kind: canban_runtimes::AcpBackendKind,
+        program_override: Option<String>,
+    ) -> std::result::Result<(bool, bool), String> {
+        const PROBE_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+        const PROBE_INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+        const PROBE_SESSION_NEW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+        const PROBE_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+
+        let backend_kind = map_profile_backend(profile_kind);
+        let transport = self.acp_runtime.transport();
+        let mut launch_cfg = AcpLaunchConfig::new(backend_kind, self.home.clone());
+        if let Some(prog) = program_override.filter(|s| !s.trim().is_empty()) {
+            launch_cfg.program_override = Some(prog);
+        }
+
+        let probe_fut = async {
+            let sess = tokio::time::timeout(PROBE_CONNECT_TIMEOUT, transport.connect(&launch_cfg))
+                .await
+                .map_err(|_| format!("Timed out connecting to {}", backend_kind.as_str()))?
+                .map_err(|e| format!("{e:#}"))?;
+            let init = tokio::time::timeout(
+                PROBE_INIT_TIMEOUT,
+                sess.initialize(AcpInitializeParams::default()),
+            )
+            .await
+            .map_err(|_| format!("Timed out initializing {}", backend_kind.as_str()))?
+            .map_err(|e| format!("{e:#}"))?;
+            let created = tokio::time::timeout(
+                PROBE_SESSION_NEW_TIMEOUT,
+                sess.session_new(launch_cfg.session_new_params()),
+            )
+            .await
+            .map_err(|_| {
+                format!(
+                    "Timed out starting probe session for {}",
+                    backend_kind.as_str()
+                )
+            })?
+            .map_err(|e| format!("{e:#}"))?;
+            let caps = AcpAgentCapabilities::from_handshake(&init, Some(&created));
+            let had_models = !caps.models.is_empty();
+            let changed = self.record_acp_capabilities(backend_kind.as_str(), caps);
+            self.acp_runtime
+                .runtime_last_probed_ms
+                .lock()
+                .unwrap()
+                .insert(backend_kind.as_str().to_owned(), self.now_ms());
+            while let Some(ev) = sess.try_next_event() {
+                if let AcpEvent::SessionUpdate(upd) = ev
+                    && self.maybe_record_available_commands(None, backend_kind, None, &upd.update)
+                {
+                    break;
+                }
+            }
+            Ok((changed, had_models))
+        };
+
+        tokio::time::timeout(PROBE_TOTAL_TIMEOUT, probe_fut)
+            .await
+            .map_err(|_| format!("Timed out probing {}", backend_kind.as_str()))?
     }
 
     /// Returns cached slash commands & skills for an ACP runtime backend (`acp_agent`).
@@ -2732,6 +2871,29 @@ impl AppServer {
             self.evict_live_session(&tid);
         }
         self.invalidate_bot_sessions(canonical);
+    }
+
+    /// Evicts an idle live ACP session for `thread_id`, or transitions an active-turn live
+    /// session via `AgentEvent::Invalidate` so native steer is disabled and the stale session
+    /// is torn down when the active turn completes.
+    pub(crate) fn invalidate_thread_live_session(&self, thread_id: &str) {
+        let canonical = bots::canonical_thread_id(thread_id);
+        let removed = {
+            let mut live = self.acp_runtime.live_sessions.lock().unwrap();
+            if let Some(sess) = live.get_mut(canonical) {
+                if sess.phase.has_active_turn() {
+                    let _ = sess.phase.transition(AgentEvent::Invalidate);
+                    None
+                } else {
+                    live.remove(canonical)
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(old) = removed {
+            self.cleanup_evicted_live_session(old, true);
+        }
     }
 
     /// Invalidates all warm ACP sessions for `bot_id`, revokes their MCP tokens, and marks
@@ -3689,22 +3851,43 @@ impl AppServer {
         let now_ms = self.now_ms();
 
         let turn_bot_id = bot_opt.as_ref().map(|b| b.id.clone());
-        let raw_desired_model = thread
+        let cfg = self.config();
+        let default_agent = self.default_acp_agent();
+        let agent_overridden = thread_overrides_bot_backend(
+            &thread,
+            bot_opt.as_ref(),
+            backend_kind,
+            &default_agent,
+            &cfg,
+        );
+        let thread_model = thread
             .acp_model
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                bot_opt
-                    .as_ref()
-                    .and_then(|b| b.model.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
+            .filter(|s| !s.is_empty());
+        let bot_model = bot_opt
+            .as_ref()
+            .and_then(|b| b.model.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let raw_desired_model = thread_model
+            .or(if agent_overridden { None } else { bot_model })
             .map(str::to_owned);
-        let raw_desired_effort = resolve_effective_reasoning_effort(&thread, bot_opt.as_ref());
+        let thread_overrides_bot_model =
+            thread_model.is_some_and(|tm| !bot_model.is_some_and(|bm| bm.eq_ignore_ascii_case(tm)));
+        let inherit_bot_model_settings = !agent_overridden && !thread_overrides_bot_model;
+        let raw_desired_effort = resolve_effective_reasoning_effort(
+            &thread,
+            bot_opt.as_ref(),
+            inherit_bot_model_settings,
+        );
         let effective_orchestrator = if backend_kind == AcpBackendKind::Agy {
-            resolve_effective_orchestrator(&thread, bot_opt.as_ref(), raw_desired_model.as_deref())
+            resolve_effective_orchestrator(
+                &thread,
+                bot_opt.as_ref(),
+                raw_desired_model.as_deref(),
+                inherit_bot_model_settings,
+            )
         } else {
             None
         };
@@ -6843,6 +7026,32 @@ impl AppServer {
             .remove(thread_id);
         if let Some(old) = removed {
             self.cleanup_evicted_live_session(old, true);
+        }
+    }
+
+    /// Evicts any warm ACP sessions whose persisted `acp_sessions` row has been removed from DB
+    /// (for example after `project.archive` or `project.delete` cascades project bot/card rows).
+    pub(crate) fn evict_orphaned_live_sessions(&self) {
+        let candidates: Vec<(String, String)> = {
+            let live = self.acp_runtime.live_sessions.lock().unwrap();
+            live.iter()
+                .map(|(tid, sess)| (tid.clone(), sess.acp_session_id.clone()))
+                .collect()
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        let orphaned: Vec<String> = {
+            let store = self.store.lock().unwrap();
+            let db = store.db();
+            candidates
+                .into_iter()
+                .filter(|(_, sid)| db.get_acp_session(sid).ok().flatten().is_none())
+                .map(|(tid, _)| tid)
+                .collect()
+        };
+        for tid in orphaned {
+            self.evict_live_session(&tid);
         }
     }
 

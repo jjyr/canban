@@ -635,7 +635,7 @@ fn conversation_view(
     state: MobileState,
     card_id: String,
     model: Memo<Option<CardHeaderModel>>,
-    acp_settings_open: Signal<bool>,
+    quick_model_picker_open: Signal<bool>,
 ) -> impl IntoElement {
     let thread_id = ui
         .snapshot
@@ -1157,7 +1157,7 @@ fn conversation_view(
         state,
         thread_id,
         Some(task_context_slot),
-        acp_settings_open,
+        quick_model_picker_open,
     )
 }
 
@@ -1402,7 +1402,7 @@ pub(crate) fn pushed_page(
     let card_thread_id = ui
         .snapshot
         .with_untracked(|s| crate::chats::state::resolve_card_thread_id(s, &card_id));
-    let acp_settings_open = signal(false);
+    let quick_model_picker_open = signal(false);
     let acp_label = computed({
         let tid = card_thread_id.clone();
         move || super::chats::thread_acp_label(ui, &tid)
@@ -1411,17 +1411,18 @@ pub(crate) fn pushed_page(
         .with_untracked(|m| m.as_ref().map(|c| c.host_id.clone()))
         .filter(|s| !s.trim().is_empty());
     effect(move || {
-        if segment_sig.get() != CardSegment::Conversation && acp_settings_open.get_untracked() {
-            acp_settings_open.set(false);
+        if segment_sig.get() != CardSegment::Conversation && quick_model_picker_open.get_untracked()
+        {
+            quick_model_picker_open.set(false);
         }
     });
-    let open_acp_settings = move || {
+    let open_quick_model_picker = move || {
         let host_id = model
             .with_untracked(|m| m.as_ref().map(|c| c.host_id.clone()))
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "local".to_owned());
-        crate::chats::state::refresh_acp_runtimes_for_host(ui, &host_id);
-        acp_settings_open.set(true);
+        crate::chats::state::ensure_acp_runtimes_for_host(ui, &host_id);
+        quick_model_picker_open.set(true);
     };
 
     let title_fn = move || {
@@ -1466,7 +1467,7 @@ pub(crate) fn pushed_page(
                         .symbol("slider.horizontal.3")
                         .on_select(move || {
                             trigger_haptic(Haptic::Selection);
-                            open_acp_settings();
+                            open_quick_model_picker();
                         }),
                 );
             }
@@ -1586,7 +1587,7 @@ pub(crate) fn pushed_page(
                 )
                 .on_press(move |_: &()| {
                     trigger_haptic(Haptic::Selection);
-                    open_acp_settings();
+                    open_quick_model_picker();
                 })
                 .into_element()
         } else {
@@ -1666,7 +1667,7 @@ pub(crate) fn pushed_page(
             state,
             cid_conv,
             model,
-            acp_settings_open,
+            quick_model_picker_open,
         ));
 
     let diff_mounted = signal(initial_segment == CardSegment::Diff);

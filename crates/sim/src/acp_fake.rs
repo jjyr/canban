@@ -317,6 +317,8 @@ pub struct SimAcpState {
     pub active_processes: usize,
     pub max_concurrent_processes: usize,
     pub native_steer_count: usize,
+    pub available_models: Option<Vec<Value>>,
+    pub codex_model_list_page_size: Option<usize>,
 }
 
 /// Wire-level deterministic [`AgentTransport`] driving real [`AcpStdioClient`] over
@@ -516,6 +518,17 @@ impl SimAcpTransport {
         self.state.lock().unwrap().handshake_delay_ms = delay_ms;
     }
 
+    /// Overrides the dynamic model list advertised by `session/new` (ACP) and `model/list`
+    /// (Codex app-server). Pass `None` to restore the default simulated model catalog.
+    pub fn set_available_models(&self, models: Option<Vec<Value>>) {
+        self.state.lock().unwrap().available_models = models;
+    }
+
+    /// Configures page size for cursor-paginated Codex `model/list` responses (`nextCursor`).
+    pub fn set_codex_model_list_page_size(&self, page_size: Option<usize>) {
+        self.state.lock().unwrap().codex_model_list_page_size = page_size;
+    }
+
     /// Aggregates all recorded ACP wire prompt telemetry into a compact summary.
     pub fn prompt_telemetry_summary(&self) -> SimAcpPayloadSummary {
         let st = self.state.lock().unwrap();
@@ -601,7 +614,10 @@ impl AgentTransport for SimAcpTransport {
         &self,
         config: &AcpLaunchConfig,
     ) -> BoxFuture<'_, Result<Arc<dyn StructuredSession>>> {
-        if self.failpoints.check(FP_ACP_EOF_ON_CONNECT).is_err() {
+        let backend_fp = format!("{FP_ACP_EOF_ON_CONNECT}.{}", config.backend.as_str());
+        if self.failpoints.check(FP_ACP_EOF_ON_CONNECT).is_err()
+            || self.failpoints.check(&backend_fp).is_err()
+        {
             return Box::pin(async { anyhow::bail!("simulated ACP process crash during connect") });
         }
         if config.uses_codex_app_server() {
@@ -885,6 +901,26 @@ async fn run_sim_acp_agent(
                         st.last_live_session_id = Some(session_id.clone());
                     }
                     current_session_id = Some(session_id.clone());
+                    let available_models = state
+                        .lock()
+                        .unwrap()
+                        .available_models
+                        .clone()
+                        .unwrap_or_else(|| {
+                            vec![
+                                json!({ "modelId": "sim-default", "name": "Sim Default" }),
+                                json!({ "modelId": "sim-fast", "name": "Sim Fast" }),
+                            ]
+                        });
+                    let current_model_id = available_models
+                        .first()
+                        .and_then(|m| {
+                            m.get("modelId")
+                                .or_else(|| m.get("id"))
+                                .and_then(Value::as_str)
+                        })
+                        .unwrap_or("sim-default")
+                        .to_owned();
                     let chunk = active_chunk_bytes(&failpoints, None);
                     let resp = json!({
                         "jsonrpc": JSONRPC_VERSION,
@@ -892,11 +928,8 @@ async fn run_sim_acp_agent(
                         "result": {
                             "sessionId": session_id,
                             "models": {
-                                "currentModelId": "sim-default",
-                                "availableModels": [
-                                    { "modelId": "sim-default", "name": "Sim Default" },
-                                    { "modelId": "sim-fast", "name": "Sim Fast" }
-                                ]
+                                "currentModelId": current_model_id,
+                                "availableModels": available_models
                             },
                             "modes": {
                                 "currentModeId": "default",
@@ -2185,6 +2218,90 @@ async fn run_sim_codex_app_server_agent(
                         "id": req_id,
                         "result": {}
                     });
+                    if write_json_line(&mut agent_tx, &resp, chunk).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            "model/list" => {
+                if let Some(req_id) = id {
+                    let (configured, page_size_opt) = {
+                        let st = state.lock().unwrap();
+                        (st.available_models.clone(), st.codex_model_list_page_size)
+                    };
+                    let chunk = active_chunk_bytes(&failpoints, None);
+                    let resp = if let Some(models) = configured {
+                        let all_data: Vec<Value> = models
+                            .into_iter()
+                            .enumerate()
+                            .filter_map(|(idx, m)| {
+                                let mid = m
+                                    .get("modelId")
+                                    .or_else(|| m.get("model"))
+                                    .or_else(|| m.get("id"))
+                                    .and_then(Value::as_str)?
+                                    .to_owned();
+                                let name = m
+                                    .get("displayName")
+                                    .or_else(|| m.get("name"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(&mid)
+                                    .to_owned();
+                                let mut obj = json!({
+                                    "id": mid,
+                                    "model": mid,
+                                    "displayName": name,
+                                    "isDefault": idx == 0,
+                                });
+                                if let Some(effs) = m.get("supportedReasoningEfforts") {
+                                    obj["supportedReasoningEfforts"] = effs.clone();
+                                }
+                                if let Some(levels) = m.get("supported_reasoning_levels") {
+                                    obj["supported_reasoning_levels"] = levels.clone();
+                                }
+                                Some(obj)
+                            })
+                            .collect();
+                        let offset = params
+                            .get("cursor")
+                            .and_then(Value::as_str)
+                            .and_then(|c| c.strip_prefix("page:"))
+                            .and_then(|n| n.parse::<usize>().ok())
+                            .unwrap_or(0)
+                            .min(all_data.len());
+                        let req_limit = params
+                            .get("limit")
+                            .and_then(Value::as_u64)
+                            .map(|n| n as usize)
+                            .filter(|&n| n > 0);
+                        let effective_limit = match (page_size_opt.filter(|&n| n > 0), req_limit) {
+                            (Some(p), Some(r)) => Some(p.min(r)),
+                            (Some(p), None) => Some(p),
+                            (None, r) => r,
+                        };
+                        let end = effective_limit
+                            .map(|lim| offset.saturating_add(lim).min(all_data.len()))
+                            .unwrap_or(all_data.len());
+                        let page_data = all_data[offset..end].to_vec();
+                        let mut result_obj = json!({ "data": page_data });
+                        if end < all_data.len() {
+                            result_obj["nextCursor"] = Value::String(format!("page:{end}"));
+                        }
+                        json!({
+                            "jsonrpc": JSONRPC_VERSION,
+                            "id": req_id,
+                            "result": result_obj
+                        })
+                    } else {
+                        json!({
+                            "jsonrpc": JSONRPC_VERSION,
+                            "id": req_id,
+                            "error": {
+                                "code": -32601,
+                                "message": "method 'model/list' not found in SimAcpTransport (codex app-server)"
+                            }
+                        })
+                    };
                     if write_json_line(&mut agent_tx, &resp, chunk).await.is_err() {
                         break;
                     }

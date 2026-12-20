@@ -1999,10 +1999,9 @@ impl AppServer {
         Ok(response)
     }
 
-    fn block_on_acp<F, T>(&self, fut: F) -> Result<T>
+    pub(crate) fn block_on_acp<F, T>(&self, fut: F) -> Result<T>
     where
-        F: std::future::Future<Output = Result<T>> + Send + 'static,
-        T: Send + 'static,
+        F: std::future::Future<Output = Result<T>>,
     {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {

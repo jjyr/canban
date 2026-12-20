@@ -583,6 +583,7 @@ impl WebSyncEngine {
     pub fn static_topic(raw: &str) -> &'static str {
         match raw {
             "chat" | "chat.delta" | "chat.message" | "bot_commands" | "bot" | "bots" => "chat",
+            "acp_runtimes" => "acp_runtimes",
             "orchestration" | "orchestration.delta" => "orchestration",
             "application" => "application",
             "github" => "github",

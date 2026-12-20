@@ -2405,6 +2405,1108 @@ pub fn run(seed: u64) -> Result<u64> {
 
         world.hit("bot_redesign.project_skills_discovery_and_isolation");
 
+        // -------------------------------------------------------------------------
+        // Part 12: Per-thread model/agent/effort override isolation on Bot primary threads
+        //          (`thread:main` / `thread:bot:*`) & cross-agent no-leak check
+        // -------------------------------------------------------------------------
+        world
+            .acp(REMOTE_HOST)
+            .unwrap()
+            .set_available_models(Some(vec![
+                json!({
+                    "modelId": "sim-default",
+                    "name": "Sim Default",
+                    "supportedReasoningEfforts": ["low", "medium", "high"],
+                }),
+                json!({
+                    "modelId": "sim-fast",
+                    "name": "Sim Fast",
+                    "supportedReasoningEfforts": ["low", "medium", "high"],
+                }),
+            ]));
+        world
+            .server(REMOTE_HOST)
+            .unwrap()
+            .evict_live_session(MAIN_THREAD_ID);
+        let main_bot_before = remote_call(
+            world,
+            "bot.update",
+            json!({
+                "bot_id": MAIN_BOT_ID,
+                "acp_agent": "agy",
+                "model": "sim-default",
+                "reasoning_effort": "high",
+            }),
+        )?;
+        ensure!(
+            main_bot_before["bot"]["acp_agent"].as_str() == Some("agy")
+                && main_bot_before["bot"]["model"].as_str() == Some("sim-default")
+                && main_bot_before["bot"]["reasoning_effort"].as_str() == Some("high"),
+            "failed to configure Main bot defaults: {main_bot_before}"
+        );
+
+        // Baseline turn on `thread:main` (shorthand alias for `thread:bot:main`) uses bot defaults.
+        world
+            .acp(REMOTE_HOST)
+            .unwrap()
+            .enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Main thread baseline reply." }
+                })],
+                ..SimAcpScriptedTurn::default()
+            });
+        let base_send = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": "thread:main",
+                "client_request_key": format!("main-override-base-{seed}"),
+                "text": "Baseline main turn",
+                "trigger_turn": true,
+            }),
+        )?;
+        let base_asst = base_send["assistant_message_id"]
+            .as_str()
+            .context("base_asst")?
+            .to_owned();
+        let base_msg = wait_for_msg_terminal(world, MAIN_THREAD_ID, &base_asst)?;
+        ensure!(base_msg.status == ChatMessageStatus::Completed);
+
+        // Override ONLY `thread:main` model & effort via `chat.thread.update`.
+        let updated_main_th = remote_call(
+            world,
+            "chat.thread.update",
+            json!({
+                "thread_id": "thread:main",
+                "acp_model": "sim-fast",
+                "reasoning_effort": "low",
+            }),
+        )?;
+        ensure!(
+            updated_main_th["thread"]["id"]
+                .as_str()
+                .map(unqualified_entity_id)
+                == Some(MAIN_THREAD_ID)
+                && updated_main_th["thread"]["acp_model"].as_str() == Some("sim-fast")
+                && updated_main_th["thread"]["reasoning_effort"].as_str() == Some("low"),
+            "chat.thread.update on thread:main must update thread overrides: {updated_main_th}"
+        );
+        // Bot's default model/effort MUST remain completely unchanged!
+        let bot_after_override = remote_call(world, "bot.get", json!({ "bot_id": MAIN_BOT_ID }))?;
+        ensure!(
+            bot_after_override["bot"]["model"].as_str() == Some("sim-default")
+                && bot_after_override["bot"]["reasoning_effort"].as_str() == Some("high")
+                && bot_after_override["bot"]["acp_agent"].as_str() == Some("agy"),
+            "chat.thread.update must NEVER mutate bot defaults: {bot_after_override}"
+        );
+
+        let req_count_before_fast = world
+            .acp(REMOTE_HOST)
+            .unwrap()
+            .state()
+            .lock()
+            .unwrap()
+            .received_requests
+            .len();
+        world
+            .acp(REMOTE_HOST)
+            .unwrap()
+            .enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Main thread sim-fast reply." }
+                })],
+                ..SimAcpScriptedTurn::default()
+            });
+        let fast_send = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": MAIN_THREAD_ID,
+                "client_request_key": format!("main-override-fast-{seed}"),
+                "text": "Turn with thread override",
+                "trigger_turn": true,
+            }),
+        )?;
+        let fast_asst = fast_send["assistant_message_id"]
+            .as_str()
+            .context("fast_asst")?
+            .to_owned();
+        let fast_msg = wait_for_msg_terminal(world, MAIN_THREAD_ID, &fast_asst)?;
+        ensure!(fast_msg.status == ChatMessageStatus::Completed);
+        {
+            let acp_h = world.acp(REMOTE_HOST).unwrap();
+            let st = acp_h.state().lock().unwrap();
+            let set_fast = st.received_requests[req_count_before_fast..]
+                .iter()
+                .any(|(m, p)| {
+                    m == "session/set_model" && p["modelId"].as_str() == Some("sim-fast")
+                });
+            ensure!(
+                set_fast,
+                "expected session/set_model(sim-fast) on overridden MAIN_THREAD_ID"
+            );
+        }
+
+        // Clearing `acp_model: null` restores inheriting `bot.model` ("sim-default").
+        let cleared_main_th = remote_call(
+            world,
+            "chat.thread.update",
+            json!({
+                "thread_id": MAIN_THREAD_ID,
+                "acp_model": Value::Null,
+                "reasoning_effort": Value::Null,
+            }),
+        )?;
+        ensure!(
+            cleared_main_th["thread"]["acp_model"].is_null()
+                && cleared_main_th["thread"]["reasoning_effort"].is_null(),
+            "clearing acp_model/reasoning_effort must reset thread overrides: {cleared_main_th}"
+        );
+        let req_count_before_restore = world
+            .acp(REMOTE_HOST)
+            .unwrap()
+            .state()
+            .lock()
+            .unwrap()
+            .received_requests
+            .len();
+        world
+            .acp(REMOTE_HOST)
+            .unwrap()
+            .enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Main thread restored default reply." }
+                })],
+                ..SimAcpScriptedTurn::default()
+            });
+        let restore_send = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": MAIN_THREAD_ID,
+                "client_request_key": format!("main-override-restore-{seed}"),
+                "text": "Turn after clearing override",
+                "trigger_turn": true,
+            }),
+        )?;
+        let restore_asst = restore_send["assistant_message_id"]
+            .as_str()
+            .context("restore_asst")?
+            .to_owned();
+        let restore_msg = wait_for_msg_terminal(world, MAIN_THREAD_ID, &restore_asst)?;
+        ensure!(restore_msg.status == ChatMessageStatus::Completed);
+        {
+            let acp_h = world.acp(REMOTE_HOST).unwrap();
+            let st = acp_h.state().lock().unwrap();
+            let set_default =
+                st.received_requests[req_count_before_restore..]
+                    .iter()
+                    .any(|(m, p)| {
+                        m == "session/set_model" && p["modelId"].as_str() == Some("sim-default")
+                    });
+            ensure!(
+                set_default,
+                "clearing thread acp_model must restore bot.model (sim-default)"
+            );
+        }
+
+        // Cross-agent override: set thread model/effort on agy, then switch thread to `codex`
+        // WITHOUT specifying `acp_model` -> stale model/effort must clear AND bot's agy
+        // `model = "sim-default"` / `reasoning_effort = "high"` MUST NOT leak onto codex!
+        remote_call(
+            world,
+            "chat.thread.update",
+            json!({
+                "thread_id": MAIN_THREAD_ID,
+                "acp_model": "sim-fast",
+                "reasoning_effort": "low",
+            }),
+        )?;
+        let cross_agent_th = remote_call(
+            world,
+            "chat.thread.update",
+            json!({
+                "thread_id": MAIN_THREAD_ID,
+                "acp_agent": "codex",
+            }),
+        )?;
+        ensure!(
+            cross_agent_th["thread"]["acp_agent"].as_str() == Some("codex")
+                && cross_agent_th["thread"]["acp_model"].is_null()
+                && cross_agent_th["thread"]["reasoning_effort"].is_null(),
+            "switching acp_agent without acp_model must clear stale model & effort: {cross_agent_th}"
+        );
+        let launch_count_before_codex = world
+            .acp(REMOTE_HOST)
+            .unwrap()
+            .state()
+            .lock()
+            .unwrap()
+            .launched_configs
+            .len();
+        let req_count_before_codex = world
+            .acp(REMOTE_HOST)
+            .unwrap()
+            .state()
+            .lock()
+            .unwrap()
+            .received_requests
+            .len();
+        world.acp(REMOTE_HOST).unwrap().enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Codex cross-agent reply without agy model leak." }
+            })],
+            ..SimAcpScriptedTurn::default()
+        });
+        let codex_send = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": MAIN_THREAD_ID,
+                "client_request_key": format!("main-cross-agent-codex-{seed}"),
+                "text": "Turn on codex override",
+                "trigger_turn": true,
+            }),
+        )?;
+        let codex_asst = codex_send["assistant_message_id"]
+            .as_str()
+            .context("codex_asst")?
+            .to_owned();
+        let codex_msg = wait_for_msg_terminal(world, MAIN_THREAD_ID, &codex_asst)?;
+        ensure!(codex_msg.status == ChatMessageStatus::Completed);
+        {
+            let acp_h = world.acp(REMOTE_HOST).unwrap();
+            let st = acp_h.state().lock().unwrap();
+            let codex_launch = st.launched_configs[launch_count_before_codex..]
+                .iter()
+                .find(|c| c.backend == canban_acp::AcpBackendKind::Codex)
+                .context("expected Codex AcpLaunchConfig after cross-agent thread override")?;
+            ensure!(
+                codex_launch.model.is_none() && codex_launch.reasoning_effort.is_none(),
+                "cross-agent override to codex must NOT leak bot's agy model/effort: model={:?} effort={:?}",
+                codex_launch.model,
+                codex_launch.reasoning_effort
+            );
+            let codex_turn_start = st.received_requests[req_count_before_codex..]
+                .iter()
+                .find(|(m, _)| m == "turn/start")
+                .context("expected codex turn/start request")?;
+            ensure!(
+                codex_turn_start.1.get("model").is_none()
+                    && codex_turn_start.1.get("effort").is_none(),
+                "codex turn/start must not receive leaked agy model/effort: {}",
+                codex_turn_start.1
+            );
+        }
+        // Explicit `agy -> codex -> agy` (`acp_agent: "agy"`, not `null`) must clear stale codex
+        // state and re-inherit `bot.model` ("sim-default") & `bot.reasoning_effort` ("high").
+        let explicit_agy_th = remote_call(
+            world,
+            "chat.thread.update",
+            json!({
+                "thread_id": MAIN_THREAD_ID,
+                "acp_agent": "agy",
+            }),
+        )?;
+        ensure!(
+            explicit_agy_th["thread"]["acp_agent"].as_str() == Some("agy")
+                && explicit_agy_th["thread"]["acp_model"].is_null()
+                && explicit_agy_th["thread"]["reasoning_effort"].is_null(),
+            "explicit switch codex -> agy must clear stale model/effort: {explicit_agy_th}"
+        );
+        let launch_count_before_reinherit = world
+            .acp(REMOTE_HOST)
+            .unwrap()
+            .state()
+            .lock()
+            .unwrap()
+            .launched_configs
+            .len();
+        world
+            .acp(REMOTE_HOST)
+            .unwrap()
+            .enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Explicit agy re-inherit reply." }
+                })],
+                ..SimAcpScriptedTurn::default()
+            });
+        let reinherit_send = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": MAIN_THREAD_ID,
+                "client_request_key": format!("main-explicit-agy-reinherit-{seed}"),
+                "text": "Turn after explicit codex -> agy switch",
+                "trigger_turn": true,
+            }),
+        )?;
+        let reinherit_asst = reinherit_send["assistant_message_id"]
+            .as_str()
+            .context("reinherit_asst")?
+            .to_owned();
+        let reinherit_msg = wait_for_msg_terminal(world, MAIN_THREAD_ID, &reinherit_asst)?;
+        ensure!(reinherit_msg.status == ChatMessageStatus::Completed);
+        {
+            let acp_h = world.acp(REMOTE_HOST).unwrap();
+            let st = acp_h.state().lock().unwrap();
+            let agy_launch = st.launched_configs[launch_count_before_reinherit..]
+                .iter()
+                .find(|c| c.backend == canban_acp::AcpBackendKind::Agy)
+                .context("expected Agy AcpLaunchConfig after explicit codex -> agy")?;
+            ensure!(
+                agy_launch.model.as_deref() == Some("sim-default")
+                    && agy_launch.reasoning_effort.as_deref() == Some("high"),
+                "explicit codex -> agy must re-inherit bot.model & bot.reasoning_effort: model={:?} effort={:?}",
+                agy_launch.model,
+                agy_launch.reasoning_effort
+            );
+        }
+
+        // Same-effective-agent update (`acp_agent: "agy"` when already effective `"agy"`)
+        // must NOT spuriously set `agent_changed = true` or clear `acp_model`/`reasoning_effort`.
+        remote_call(
+            world,
+            "chat.thread.update",
+            json!({
+                "thread_id": MAIN_THREAD_ID,
+                "acp_agent": Value::Null,
+                "acp_model": "sim-fast",
+                "reasoning_effort": "low",
+            }),
+        )?;
+        let noop_agent_update = remote_call(
+            world,
+            "chat.thread.update",
+            json!({
+                "thread_id": MAIN_THREAD_ID,
+                "acp_agent": "agy",
+            }),
+        )?;
+        ensure!(
+            noop_agent_update["thread"]["acp_model"].as_str() == Some("sim-fast")
+                && noop_agent_update["thread"]["reasoning_effort"].as_str() == Some("low"),
+            "setting acp_agent to same effective engine must preserve acp_model & reasoning_effort: {noop_agent_update}"
+        );
+
+        // Active-turn `acp_agent` switch invalidation on native-steer backend (Codex):
+        // switching `acp_agent` during an active Codex turn must invalidate the live session so
+        // `chat.steer` does NOT native-steer into the old Codex turn and instead cancels/rotates
+        // onto `agy`.
+        remote_call(
+            world,
+            "chat.thread.update",
+            json!({
+                "thread_id": MAIN_THREAD_ID,
+                "acp_agent": "codex",
+            }),
+        )?;
+        let req_count_before_active_codex = world
+            .acp(REMOTE_HOST)
+            .unwrap()
+            .state()
+            .lock()
+            .unwrap()
+            .received_requests
+            .len();
+        world
+            .acp(REMOTE_HOST)
+            .unwrap()
+            .enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "Codex slow turn chunk 1..." }
+                    }),
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "Codex slow turn chunk 2." }
+                    }),
+                ],
+                inter_chunk_delay_ms: 4_000,
+                ..SimAcpScriptedTurn::default()
+            });
+        let active_codex_send = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": MAIN_THREAD_ID,
+                "client_request_key": format!("main-active-codex-switch-{seed}"),
+                "text": "Start active codex turn before agent switch",
+                "trigger_turn": true,
+            }),
+        )?;
+        let active_codex_asst = active_codex_send["assistant_message_id"]
+            .as_str()
+            .context("active_codex_asst")?
+            .to_owned();
+        // Wait until Codex `turn/start` is in flight so `live_sessions` is in `RunningPrompt`.
+        world.wait_until(10_000, |w| {
+            let acp_h = w.acp(REMOTE_HOST).unwrap();
+            let st = acp_h.state().lock().unwrap();
+            Ok(st.received_requests[req_count_before_active_codex..]
+                .iter()
+                .any(|(m, _)| m == "turn/start"))
+        })?;
+        // Switch `acp_agent` to `agy` while the Codex turn is still active.
+        let switched_active_th = remote_call(
+            world,
+            "chat.thread.update",
+            json!({
+                "thread_id": MAIN_THREAD_ID,
+                "acp_agent": "agy",
+            }),
+        )?;
+        ensure!(switched_active_th["thread"]["acp_agent"].as_str() == Some("agy"));
+
+        let launch_count_before_steer_agy = world
+            .acp(REMOTE_HOST)
+            .unwrap()
+            .state()
+            .lock()
+            .unwrap()
+            .launched_configs
+            .len();
+        let native_steers_before = world.acp(REMOTE_HOST).unwrap().native_steer_count();
+        world
+            .acp(REMOTE_HOST)
+            .unwrap()
+            .enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Steered onto Agy after active-turn switch." }
+                })],
+                ..SimAcpScriptedTurn::default()
+            });
+        let steer_after_switch = remote_call(
+            world,
+            "chat.steer",
+            json!({
+                "thread_id": MAIN_THREAD_ID,
+                "client_request_key": format!("main-steer-after-agent-switch-{seed}"),
+                "text": "Steer onto newly selected agy runtime",
+                "trigger_turn": true,
+            }),
+        )?;
+        ensure!(
+            steer_after_switch["native_steer"].as_bool() != Some(true)
+                && steer_after_switch["cancelled_previous"].as_bool() == Some(true),
+            "chat.steer after active-turn acp_agent switch must cancel/rotate instead of native-steering old Codex turn: {steer_after_switch}"
+        );
+        let steered_agy_asst = steer_after_switch["assistant_message_id"]
+            .as_str()
+            .context("steered_agy_asst")?
+            .to_owned();
+        let prev_codex_msg = wait_for_msg_terminal(world, MAIN_THREAD_ID, &active_codex_asst)?;
+        ensure!(
+            prev_codex_msg.status == ChatMessageStatus::Interrupted,
+            "previous Codex turn must be interrupted on steer after agent switch: {:?}",
+            prev_codex_msg.status
+        );
+        let steered_agy_msg = wait_for_msg_terminal(world, MAIN_THREAD_ID, &steered_agy_asst)?;
+        ensure!(steered_agy_msg.status == ChatMessageStatus::Completed);
+        {
+            let acp_h = world.acp(REMOTE_HOST).unwrap();
+            ensure!(
+                acp_h.native_steer_count() == native_steers_before,
+                "native turn/steer must not fire on invalidated Codex session"
+            );
+            let st = acp_h.state().lock().unwrap();
+            let rotated_to_agy = st.launched_configs[launch_count_before_steer_agy..]
+                .iter()
+                .any(|c| c.backend == canban_acp::AcpBackendKind::Agy);
+            ensure!(
+                rotated_to_agy,
+                "steered turn after active-turn acp_agent switch must launch Agy backend"
+            );
+        }
+
+        // Revert MAIN_THREAD_ID back to inheriting Main bot's default engine (`agy`).
+        let reverted_main = remote_call(
+            world,
+            "chat.thread.update",
+            json!({
+                "thread_id": MAIN_THREAD_ID,
+                "acp_agent": Value::Null,
+            }),
+        )?;
+        ensure!(reverted_main["thread"]["acp_agent"].is_null());
+
+        // Empty `bot.acp_agent` & `bot.profile_id` edge case + lazy `thread:bot:<id>`
+        // materialization in `chat.messages.list` & `chat.send` + clearing `acp_model: null`
+        // when `bot.model` is also `None` (session rotation).
+        let empty_agent_bot_resp = remote_call(
+            world,
+            "bot.create",
+            json!({
+                "name": "DefaultInheritBot",
+                "acp_agent": "agy",
+                "model": "sim-default",
+                "reasoning_effort": "high",
+            }),
+        )?;
+        let empty_bot_id = unqualified_entity_id(
+            empty_agent_bot_resp["bot"]["id"]
+                .as_str()
+                .context("empty_bot_id")?,
+        )
+        .to_owned();
+        let empty_bot_tid = canban_bots::bot_thread_id(&empty_bot_id);
+        // Simulate legacy bot row with empty `acp_agent` and `profile_id` AND missing primary thread row.
+        {
+            let db_path = world.servers[REMOTE_HOST].home.join("canban.sqlite");
+            let conn = Connection::open(&db_path)?;
+            conn.execute(
+                "UPDATE bots SET acp_agent = '', profile_id = '' WHERE id = ?1",
+                params![&empty_bot_id],
+            )?;
+            conn.execute(
+                "DELETE FROM chat_threads WHERE id = ?1",
+                params![&empty_bot_tid],
+            )?;
+        }
+        // `chat.messages.list` on missing `thread:bot:<id>` returns synthetic empty thread cleanly.
+        let synthetic_bot_msgs = remote_call(
+            world,
+            "chat.messages.list",
+            json!({ "thread_id": &empty_bot_tid, "limit": 20 }),
+        )?;
+        ensure!(
+            synthetic_bot_msgs["thread"]["id"]
+                .as_str()
+                .map(unqualified_entity_id)
+                == Some(empty_bot_tid.as_str())
+                && synthetic_bot_msgs["messages"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty),
+            "chat.messages.list must synthesize missing thread:bot:<id>: {synthetic_bot_msgs}"
+        );
+        // `chat.send` lazily materializes `thread:bot:<id>` without failing.
+        world
+            .acp(REMOTE_HOST)
+            .unwrap()
+            .enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Lazy materialized bot thread reply." }
+                })],
+                ..SimAcpScriptedTurn::default()
+            });
+        let lazy_send = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": &empty_bot_tid,
+                "client_request_key": format!("lazy-bot-thread-send-{seed}"),
+                "text": "Materialize bot primary thread",
+                "trigger_turn": true,
+            }),
+        )?;
+        let lazy_asst = lazy_send["assistant_message_id"]
+            .as_str()
+            .context("lazy_asst")?
+            .to_owned();
+        let lazy_msg = wait_for_msg_terminal(world, &empty_bot_tid, &lazy_asst)?;
+        ensure!(lazy_msg.status == ChatMessageStatus::Completed);
+
+        // Explicitly setting `thread.acp_agent = "agy"` on a bot with empty `bot.acp_agent` &
+        // `bot.profile_id` (inheriting server default `"agy"`) must STILL inherit `bot.model`
+        // ("sim-default") & `bot.reasoning_effort` ("high")!
+        remote_call(
+            world,
+            "chat.thread.update",
+            json!({
+                "thread_id": &empty_bot_tid,
+                "acp_agent": "codex",
+            }),
+        )?;
+        remote_call(
+            world,
+            "chat.thread.update",
+            json!({
+                "thread_id": &empty_bot_tid,
+                "acp_agent": "agy",
+            }),
+        )?;
+        let launch_before_empty_bot = world
+            .acp(REMOTE_HOST)
+            .unwrap()
+            .state()
+            .lock()
+            .unwrap()
+            .launched_configs
+            .len();
+        world
+            .acp(REMOTE_HOST)
+            .unwrap()
+            .enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Empty-agent bot explicit agy reply." }
+                })],
+                ..SimAcpScriptedTurn::default()
+            });
+        let empty_bot_send = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": &empty_bot_tid,
+                "client_request_key": format!("empty-agent-bot-reinherit-{seed}"),
+                "text": "Verify empty bot.acp_agent inherits bot.model on explicit agy",
+                "trigger_turn": true,
+            }),
+        )?;
+        let empty_bot_asst = empty_bot_send["assistant_message_id"]
+            .as_str()
+            .context("empty_bot_asst")?
+            .to_owned();
+        let empty_bot_msg = wait_for_msg_terminal(world, &empty_bot_tid, &empty_bot_asst)?;
+        ensure!(empty_bot_msg.status == ChatMessageStatus::Completed);
+        {
+            let acp_h = world.acp(REMOTE_HOST).unwrap();
+            let st = acp_h.state().lock().unwrap();
+            let launch = st.launched_configs[launch_before_empty_bot..]
+                .iter()
+                .find(|c| c.backend == canban_acp::AcpBackendKind::Agy)
+                .context("expected Agy launch for empty-agent bot")?;
+            ensure!(
+                launch.model.as_deref() == Some("sim-default")
+                    && launch.reasoning_effort.as_deref() == Some("high"),
+                "bot with empty acp_agent/profile_id must inherit bot.model/reasoning_effort when thread.acp_agent matches default_acp_agent: model={:?} effort={:?}",
+                launch.model,
+                launch.reasoning_effort
+            );
+        }
+
+        // Clearing `acp_model: null` when `bot.model` is ALSO `None` must rotate the warm session.
+        remote_call(
+            world,
+            "bot.update",
+            json!({
+                "bot_id": &empty_bot_id,
+                "acp_agent": "agy",
+                "model": Value::Null,
+                "reasoning_effort": Value::Null,
+            }),
+        )?;
+        remote_call(
+            world,
+            "chat.thread.update",
+            json!({
+                "thread_id": &empty_bot_tid,
+                "acp_model": "sim-fast",
+            }),
+        )?;
+        world
+            .acp(REMOTE_HOST)
+            .unwrap()
+            .enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Warm session with sim-fast." }
+                })],
+                ..SimAcpScriptedTurn::default()
+            });
+        let warm_fast_send = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": &empty_bot_tid,
+                "client_request_key": format!("bot-null-model-warm-fast-{seed}"),
+                "text": "Warm with sim-fast",
+                "trigger_turn": true,
+            }),
+        )?;
+        let warm_fast_asst = warm_fast_send["assistant_message_id"]
+            .as_str()
+            .context("warm_fast_asst")?
+            .to_owned();
+        let warm_fast_msg = wait_for_msg_terminal(world, &empty_bot_tid, &warm_fast_asst)?;
+        ensure!(warm_fast_msg.status == ChatMessageStatus::Completed);
+
+        let spawns_before_null_rotation = world.acp(REMOTE_HOST).unwrap().process_spawn_count();
+        let launches_before_null_rotation = world
+            .acp(REMOTE_HOST)
+            .unwrap()
+            .state()
+            .lock()
+            .unwrap()
+            .launched_configs
+            .len();
+        remote_call(
+            world,
+            "chat.thread.update",
+            json!({
+                "thread_id": &empty_bot_tid,
+                "acp_model": Value::Null,
+            }),
+        )?;
+        world.acp(REMOTE_HOST).unwrap().enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Rotated session back to provider default." }
+            })],
+            ..SimAcpScriptedTurn::default()
+        });
+        let rotated_null_send = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": &empty_bot_tid,
+                "client_request_key": format!("bot-null-model-rotated-{seed}"),
+                "text": "Rotate back to provider default when both thread and bot model are null",
+                "trigger_turn": true,
+            }),
+        )?;
+        let rotated_null_asst = rotated_null_send["assistant_message_id"]
+            .as_str()
+            .context("rotated_null_asst")?
+            .to_owned();
+        let rotated_null_msg = wait_for_msg_terminal(world, &empty_bot_tid, &rotated_null_asst)?;
+        ensure!(rotated_null_msg.status == ChatMessageStatus::Completed);
+        {
+            let acp_h = world.acp(REMOTE_HOST).unwrap();
+            ensure!(
+                acp_h.process_spawn_count() > spawns_before_null_rotation,
+                "clearing thread acp_model to null when bot.model is also null must rotate warm session"
+            );
+            let st = acp_h.state().lock().unwrap();
+            let rotated_cfg = st.launched_configs[launches_before_null_rotation..]
+                .last()
+                .context("expected rotated AcpLaunchConfig")?;
+            ensure!(
+                rotated_cfg.model.is_none(),
+                "rotated session after clearing acp_model with bot.model=None must launch with model=None: {:?}",
+                rotated_cfg.model
+            );
+        }
+
+        // Verify bot defaults remained untouched across the entire cross-agent test.
+        let bot_final_check = remote_call(world, "bot.get", json!({ "bot_id": MAIN_BOT_ID }))?;
+        ensure!(
+            bot_final_check["bot"]["acp_agent"].as_str() == Some("agy")
+                && bot_final_check["bot"]["model"].as_str() == Some("sim-default")
+                && bot_final_check["bot"]["reasoning_effort"].as_str() == Some("high"),
+            "bot defaults must remain untouched after thread overrides: {bot_final_check}"
+        );
+
+        world.hit("bot_redesign.thread_override_isolation_and_cross_agent_no_leak");
+
+        // -------------------------------------------------------------------------
+        // Part 13: Immediate `acp.runtimes.list` (`force_refresh: true`) + live
+        //          `"acp_runtimes"` event broadcast (through MultiHostClient) +
+        //          Codex `model/list` pagination & effort parsing + partial & full
+        //          probe error resilience + Web Gateway async dispatch +
+        //          `agent.catalog` (`force_refresh: true`)
+        // -------------------------------------------------------------------------
+        {
+            let exec = world.exec_runner(REMOTE_HOST).unwrap();
+            exec.register_executable("agy", "/sim/bin/agy");
+            exec.register_executable("codex", "/sim/bin/codex");
+        }
+        let acp_remote = world.acp(REMOTE_HOST).unwrap();
+        acp_remote.set_codex_model_list_page_size(Some(2));
+        acp_remote.set_available_models(Some(vec![
+            json!({ "modelId": "sim-default", "name": "Sim Default" }),
+            json!({ "modelId": "sim-fast", "name": "Sim Fast" }),
+        ]));
+
+        // Initial forced refresh populates live models for both `agy` (ACP) and `codex` (model/list).
+        let init_refresh =
+            remote_call(world, "acp.runtimes.list", json!({ "force_refresh": true }))?;
+        let find_model_ids = |resp: &Value, rt_id: &str| -> Vec<String> {
+            resp["runtimes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|r| r["id"].as_str() == Some(rt_id))
+                .and_then(|r| r["capabilities"]["models"].as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|m| m["id"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let agy_v1 = find_model_ids(&init_refresh, "agy");
+        let codex_v1 = find_model_ids(&init_refresh, "codex");
+        ensure!(
+            agy_v1.contains(&"sim-default".to_owned()) && agy_v1.contains(&"sim-fast".to_owned()),
+            "initial force_refresh must populate agy models: {init_refresh}"
+        );
+        ensure!(
+            codex_v1.contains(&"sim-default".to_owned())
+                && codex_v1.contains(&"sim-fast".to_owned()),
+            "initial force_refresh must populate codex models via model/list: {init_refresh}"
+        );
+
+        // Simulate a newly released 3rd model (pushed onto Codex page 2 via `nextCursor`!)
+        // using `supported_reasoning_levels[].effort` so both pagination and effort parsing
+        // are exercised end-to-end.
+        acp_remote.set_available_models(Some(vec![
+            json!({ "modelId": "sim-default", "name": "Sim Default" }),
+            json!({ "modelId": "sim-fast", "name": "Sim Fast" }),
+            json!({
+                "modelId": "sim-next-gen",
+                "name": "Sim Next Gen",
+                "supported_reasoning_levels": [
+                    { "effort": "medium" },
+                    { "effort": "high" }
+                ]
+            }),
+        ]));
+
+        // Non-forced `acp.runtimes.list` continues serving cached capabilities.
+        let cached_before = remote_call(world, "acp.runtimes.list", json!({}))?;
+        ensure!(
+            !find_model_ids(&cached_before, "agy").contains(&"sim-next-gen".to_owned())
+                && !find_model_ids(&cached_before, "codex").contains(&"sim-next-gen".to_owned()),
+            "non-forced acp.runtimes.list should serve cached models before force_refresh: {cached_before}"
+        );
+
+        // Subscribe to BOTH server events AND MultiHostClient push events before force_refresh.
+        let ev_rx = world.server(REMOTE_HOST).unwrap().subscribe();
+        let mut client_ev_rx = world.client().subscribe();
+        let forced_after =
+            remote_call(world, "acp.runtimes.list", json!({ "force_refresh": true }))?;
+        let agy_v2 = find_model_ids(&forced_after, "agy");
+        let codex_v2 = find_model_ids(&forced_after, "codex");
+        ensure!(
+            agy_v2.contains(&"sim-next-gen".to_owned())
+                && codex_v2.contains(&"sim-next-gen".to_owned()),
+            "force_refresh: true must discover newly released paginated sim-next-gen on agy & codex: {forced_after}"
+        );
+        // Assert `supported_efforts` on refreshed Codex model (`sim-next-gen`) parsed from
+        // `supported_reasoning_levels[].effort`.
+        let codex_next_gen = forced_after["runtimes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|r| r["id"].as_str() == Some("codex"))
+            .and_then(|r| r["capabilities"]["models"].as_array())
+            .into_iter()
+            .flatten()
+            .find(|m| m["id"].as_str() == Some("sim-next-gen"))
+            .context("sim-next-gen missing from codex capabilities")?;
+        let codex_next_gen_efforts: Vec<String> = codex_next_gen["supportedEfforts"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        ensure!(
+            codex_next_gen_efforts == vec!["medium".to_owned(), "high".to_owned()],
+            "expected sim-next-gen supportedEfforts=[\"medium\", \"high\"] on codex, got: {codex_next_gen}"
+        );
+
+        let mut saw_acp_runtimes_event = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if matches!(
+                ev,
+                canban_types::AppEvent::Changed {
+                    topic: "acp_runtimes",
+                    ..
+                }
+            ) {
+                saw_acp_runtimes_event = true;
+            }
+        }
+        ensure!(
+            saw_acp_runtimes_event,
+            "force_refresh: true must emit 'acp_runtimes' event for live client updates"
+        );
+
+        // Verify remote `MultiHostClient` push pipeline delivers `"acp_runtimes"` tagged with `REMOTE_HOST`.
+        let mut saw_multihost_acp_runtimes = false;
+        world.wait_until(5_000, |_| {
+            while let Ok(ev) = client_ev_rx.try_recv() {
+                if let canban_client::ClientEvent::Host {
+                    host_id,
+                    event:
+                        canban_types::AppEvent::Changed {
+                            topic: "acp_runtimes",
+                            ..
+                        },
+                } = ev
+                    && host_id == REMOTE_HOST
+                {
+                    saw_multihost_acp_runtimes = true;
+                }
+            }
+            Ok(saw_multihost_acp_runtimes)
+        })?;
+        ensure!(
+            saw_multihost_acp_runtimes,
+            "MultiHostClient must receive 'acp_runtimes' push event tagged with REMOTE_HOST"
+        );
+
+        // Subsequent non-forced call now serves the freshly cached `sim-next-gen` model.
+        let cached_after = remote_call(world, "acp.runtimes.list", json!({}))?;
+        ensure!(
+            find_model_ids(&cached_after, "agy").contains(&"sim-next-gen".to_owned())
+                && find_model_ids(&cached_after, "codex").contains(&"sim-next-gen".to_owned()),
+            "cached capabilities must persist newly discovered models after force_refresh: {cached_after}"
+        );
+
+        // Partial failure resilience: fail ONLY `agy` while sibling `codex` discovers a new model.
+        acp_remote.set_available_models(Some(vec![
+            json!({ "modelId": "sim-default", "name": "Sim Default" }),
+            json!({ "modelId": "sim-fast", "name": "Sim Fast" }),
+            json!({
+                "modelId": "sim-next-gen",
+                "name": "Sim Next Gen",
+                "supported_reasoning_levels": [
+                    { "effort": "medium" },
+                    { "effort": "high" }
+                ]
+            }),
+            json!({ "modelId": "sim-partial-fresh", "name": "Sim Partial Fresh" }),
+        ]));
+        let agy_connect_fp = format!("{}.agy", crate::acp_fake::FP_ACP_EOF_ON_CONNECT);
+        acp_remote.failpoints().arm(
+            &agy_connect_fp,
+            canban_types::FailpointAction::FailAlways(
+                "simulated agy-only connect failure".to_owned(),
+            ),
+        );
+        let partial_probe_resp =
+            remote_call(world, "acp.runtimes.list", json!({ "force_refresh": true }))?;
+        acp_remote.failpoints().disarm(&agy_connect_fp);
+        let agy_partial_entry = partial_probe_resp["runtimes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|r| r["id"].as_str() == Some("agy"))
+            .context("agy entry missing on partial probe error")?;
+        let codex_partial_entry = partial_probe_resp["runtimes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|r| r["id"].as_str() == Some("codex"))
+            .context("codex entry missing on partial probe error")?;
+        ensure!(
+            find_model_ids(&partial_probe_resp, "agy").contains(&"sim-next-gen".to_owned())
+                && !find_model_ids(&partial_probe_resp, "agy")
+                    .contains(&"sim-partial-fresh".to_owned())
+                && agy_partial_entry["probe_error"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty()),
+            "failing agy probe must preserve old cache and report probe_error: {partial_probe_resp}"
+        );
+        ensure!(
+            find_model_ids(&partial_probe_resp, "codex").contains(&"sim-partial-fresh".to_owned())
+                && codex_partial_entry.get("probe_error").is_none(),
+            "healthy sibling codex probe must succeed with fresh models and no probe_error: {partial_probe_resp}"
+        );
+
+        // Full failure resilience: fail ALL runtimes during `force_refresh: true`.
+        // Must preserve previous cached models, report `probe_error` on both `agy` & `codex`,
+        // AND must NOT emit a spurious `"acp_runtimes"` event when zero probes succeeded.
+        let ev_rx_all_fail = world.server(REMOTE_HOST).unwrap().subscribe();
+        acp_remote.failpoints().arm(
+            crate::acp_fake::FP_ACP_EOF_ON_CONNECT,
+            canban_types::FailpointAction::FailAlways("simulated connect failure".to_owned()),
+        );
+        let failed_probe_resp =
+            remote_call(world, "acp.runtimes.list", json!({ "force_refresh": true }))?;
+        acp_remote
+            .failpoints()
+            .disarm(crate::acp_fake::FP_ACP_EOF_ON_CONNECT);
+        let agy_entry_on_err = failed_probe_resp["runtimes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|r| r["id"].as_str() == Some("agy"))
+            .context("agy entry missing on probe error")?;
+        let codex_entry_on_err = failed_probe_resp["runtimes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|r| r["id"].as_str() == Some("codex"))
+            .context("codex entry missing on probe error")?;
+        ensure!(
+            find_model_ids(&failed_probe_resp, "agy").contains(&"sim-next-gen".to_owned())
+                && agy_entry_on_err["probe_error"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+                && find_model_ids(&failed_probe_resp, "codex")
+                    .contains(&"sim-partial-fresh".to_owned())
+                && codex_entry_on_err["probe_error"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty()),
+            "failed force_refresh probe must preserve cached models and attach probe_error to both agy and codex: {failed_probe_resp}"
+        );
+        let mut emitted_on_all_fail = false;
+        while let Ok(ev) = ev_rx_all_fail.try_recv() {
+            if matches!(
+                ev,
+                canban_types::AppEvent::Changed {
+                    topic: "acp_runtimes",
+                    ..
+                }
+            ) {
+                emitted_on_all_fail = true;
+            }
+        }
+        ensure!(
+            !emitted_on_all_fail,
+            "all-failed force_refresh must not emit spurious 'acp_runtimes' event"
+        );
+
+        // Verify Web Gateway `GatewayBackend::InProcess::call` dispatches `acp.runtimes.list`
+        // (`force_refresh: true`) natively via `AppServer::call_async` on CurrentThread Tokio runtime.
+        {
+            let srv = world.server(REMOTE_HOST).unwrap();
+            let rt_handle = world
+                .server_rt_handle(REMOTE_HOST)
+                .context("missing REMOTE_HOST runtime handle")?;
+            let (tx, mut rx) = tokio::sync::oneshot::channel::<Result<Value>>();
+            rt_handle.spawn(async move {
+                let gw = canban_web::GatewayBackend::InProcess(srv);
+                let res = gw
+                    .call(
+                        "acp.runtimes.list".to_owned(),
+                        json!({ "force_refresh": true }),
+                    )
+                    .await;
+                let _ = tx.send(res);
+            });
+            let mut gw_resp: Option<Result<Value>> = None;
+            world.wait_until(10_000, |_| {
+                if let Ok(res) = rx.try_recv() {
+                    gw_resp = Some(res);
+                    return Ok(true);
+                }
+                Ok(false)
+            })?;
+            let gw_val = gw_resp.context("GatewayBackend::InProcess call timed out")??;
+            ensure!(
+                find_model_ids(&gw_val, "agy").contains(&"sim-partial-fresh".to_owned())
+                    && find_model_ids(&gw_val, "codex").contains(&"sim-partial-fresh".to_owned()),
+                "GatewayBackend::InProcess::call(acp.runtimes.list, force_refresh: true) must succeed on CurrentThread runtime: {gw_val}"
+            );
+        }
+
+        // Verify `agent.catalog` accepts `force_refresh: true` cleanly.
+        let catalog_forced = remote_call(world, "agent.catalog", json!({ "force_refresh": true }))?;
+        ensure!(
+            catalog_forced["agents"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty()),
+            "agent.catalog with force_refresh: true must return agents: {catalog_forced}"
+        );
+
+        acp_remote.set_codex_model_list_page_size(None);
+        acp_remote.set_available_models(None);
+        world.hit("bot_redesign.acp_runtimes_force_refresh_and_event");
+
         // Final quiescence & universal invariants.
         world.heal_and_quiesce(10_000)?;
         oracle.check_step_invariants(world)?;

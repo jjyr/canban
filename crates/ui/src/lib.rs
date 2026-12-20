@@ -317,6 +317,7 @@ pub struct BackendEventPlan {
     pub notification_resync: bool,
     pub refresh_local_side_channels: bool,
     pub usage_resync_hosts: Vec<String>,
+    pub acp_runtimes_hosts: Vec<String>,
     pub bump_github_epoch: bool,
     pub bump_chat_epoch: bool,
     pub bump_env_sync_epoch: bool,
@@ -324,16 +325,23 @@ pub struct BackendEventPlan {
 }
 
 pub fn is_runtime_only_event_batch(events: &[backend::BackendEvent]) -> bool {
-    !events.is_empty()
-        && events.iter().all(|ev| {
-            matches!(
-                ev.app_event(),
-                Some(canban_types::AppEvent::Changed {
-                    topic: "terminals" | "reclaim",
-                    ..
-                })
-            )
-        })
+    let mut has_runtime_topic = false;
+    for ev in events {
+        match ev.app_event() {
+            Some(canban_types::AppEvent::Changed {
+                topic: "terminals" | "reclaim",
+                ..
+            }) => {
+                has_runtime_topic = true;
+            }
+            Some(canban_types::AppEvent::Changed {
+                topic: "acp_runtimes" | "global_env_sync",
+                ..
+            }) => {}
+            _ => return false,
+        }
+    }
+    has_runtime_topic
 }
 
 pub fn plan_backend_events(
@@ -430,6 +438,19 @@ pub fn plan_backend_events(
                 plan.usage_resync_hosts.push(hid.to_owned());
             }
         }
+        if matches!(
+            e.app_event(),
+            Some(canban_types::AppEvent::Changed {
+                topic: "acp_runtimes",
+                ..
+            })
+        ) {
+            let hid = e.host_id();
+            let target = if hid.is_empty() { "local" } else { hid };
+            if !plan.acp_runtimes_hosts.iter().any(|h| h == target) {
+                plan.acp_runtimes_hosts.push(target.to_owned());
+            }
+        }
     }
     plan.bump_github_epoch = plan.host_events.iter().any(|e| {
         matches!(
@@ -458,16 +479,16 @@ pub fn plan_backend_events(
             })
         )
     });
-    let env_sync_only = plan.host_events.iter().all(|e| {
+    let no_snapshot_refresh_only = plan.host_events.iter().all(|e| {
         matches!(
             e.app_event(),
             Some(canban_types::AppEvent::Changed {
-                topic: "global_env_sync",
+                topic: "global_env_sync" | "acp_runtimes",
                 ..
             })
         )
     });
-    if !env_sync_only {
+    if !no_snapshot_refresh_only {
         plan.refresh_action = if snapshot_ready && is_runtime_only_event_batch(&plan.host_events) {
             BackendRefreshAction::Runtime
         } else {
@@ -550,6 +571,9 @@ pub fn handle_backend_events(ui: Ui, events: Vec<backend::BackendEvent>) {
         {
             utilities::usage_resync(ui, active_usage_host);
         }
+    }
+    for host_id in plan.acp_runtimes_hosts {
+        chats::state::refresh_acp_runtimes_for_host(ui, &host_id);
     }
     if plan.bump_github_epoch {
         ui.github.epoch.update(|v| *v += 1);

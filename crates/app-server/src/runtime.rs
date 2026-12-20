@@ -470,7 +470,7 @@ async fn serve_stream(
         let srv = server.clone();
         let params = input["params"].clone();
         let call_res = match method.as_str() {
-            "agent.run.transcript" | "agent.run.control" => {
+            "agent.run.transcript" | "agent.run.control" | "acp.runtimes.list" => {
                 srv.call_inner_async(&method, params, true).await
             }
             _ => {

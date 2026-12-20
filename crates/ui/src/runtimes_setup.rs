@@ -99,6 +99,22 @@ pub fn refresh_catalog(ui: Ui) {
 
 /// Refresh `ui.agent_catalog` for a specific `canband` host (`"local"` or remote `host_id`).
 pub fn refresh_catalog_for_host(ui: Ui, host_id: &str) {
+    refresh_catalog_for_host_inner(ui, host_id, false);
+}
+
+/// Force-refresh `ui.agent_catalog` on the effective configuration host (`force_refresh: true`),
+/// clearing cached CLI model probes so newly released models are discovered immediately.
+pub fn force_refresh_catalog(ui: Ui) {
+    let host_id = ui.effective_config_host();
+    force_refresh_catalog_for_host(ui, &host_id);
+}
+
+/// Force-refresh `ui.agent_catalog` for a specific `canband` host (`force_refresh: true`).
+pub fn force_refresh_catalog_for_host(ui: Ui, host_id: &str) {
+    refresh_catalog_for_host_inner(ui, host_id, true);
+}
+
+fn refresh_catalog_for_host_inner(ui: Ui, host_id: &str, force_refresh: bool) {
     if !crate::backend::is_connected() {
         return;
     }
@@ -107,7 +123,7 @@ pub fn refresh_catalog_for_host(ui: Ui, host_id: &str) {
     } else {
         host_id.trim().to_owned()
     };
-    if ui.agent_catalog_loading.get_untracked() {
+    if !force_refresh && ui.agent_catalog_loading.get_untracked() {
         let same_host = ui
             .agent_catalog_loading_host
             .try_with(|h| h.as_deref() == Some(target_host.as_str()))
@@ -130,7 +146,12 @@ pub fn refresh_catalog_for_host(ui: Ui, host_id: &str) {
     ui.spawn(async move {
         let req_host = target_host.clone();
         let result = blocking(move || {
-            crate::routed_call("agent.catalog", json!({"host_id": req_host}), None)
+            let params = if force_refresh {
+                json!({ "host_id": req_host, "force_refresh": true })
+            } else {
+                json!({ "host_id": req_host })
+            };
+            crate::routed_call("agent.catalog", params, None)
         })
         .await;
         if ui.agent_catalog_epoch.try_get() != Some(catalog_epoch) {
@@ -2812,7 +2833,7 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
                 move |_| {
                     dispatch_then(ui, "config.reload", json!({}), move |_| {
                         ui.agent_config_epoch.update(|v| *v += 1);
-                        refresh_catalog(ui);
+                        force_refresh_catalog(ui);
                     });
                 },
             )),

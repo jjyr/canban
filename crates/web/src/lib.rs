@@ -102,14 +102,7 @@ impl GatewayBackend {
                     canban_types::Failpoints::check_opt(server.failpoints(), &method)
                         .map_err(anyhow::Error::msg)?;
                 }
-                if server.inline_workers() {
-                    server.call(&method, params)
-                } else {
-                    let server = server.clone();
-                    tokio::task::spawn_blocking(move || server.call(&method, params))
-                        .await
-                        .context("Gateway RPC worker panicked")?
-                }
+                server.call_async(&method, params).await
             }
             Self::Remote(client) => {
                 let client = client.clone();

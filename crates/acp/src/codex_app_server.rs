@@ -45,6 +45,9 @@ const READ_CHUNK_SIZE: usize = 8192;
 const ERR_METHOD_NOT_FOUND: i64 = -32601;
 const ERR_STREAM_CLOSED: i64 = -32099;
 const SKILLS_LIST_TIMEOUT: Duration = Duration::from_secs(5);
+const MODELS_LIST_TIMEOUT: Duration = Duration::from_secs(4);
+const MAX_CODEX_MODEL_LIST_PAGES: usize = 10;
+const CODEX_MODEL_LIST_PAGE_LIMIT: usize = 100;
 const MAX_CODEX_SKILLS: usize = 500;
 const MAX_CHILD_TRANSCRIPT_SCAN_ITEMS: usize = 2000;
 const MAX_CHILD_TRANSCRIPT_PAGE_ROUNDS: usize = 40;
@@ -247,12 +250,56 @@ where
         let thread_id = extract_thread_id(&value)
             .context("codex app-server thread/start result missing thread.id")?;
         *self.root_thread_id.lock().await = Some(thread_id.clone());
-        self.refresh_available_commands(&thread_id, &cwd).await;
+        let (_, models) = tokio::join!(
+            self.refresh_available_commands(&thread_id, &cwd),
+            self.fetch_models_list(),
+        );
         Ok(AcpSessionNewResult {
             session_id: thread_id,
             modes: None,
-            models: None,
+            models,
         })
+    }
+
+    async fn fetch_models_list(&self) -> Option<Value> {
+        let mut all_items: Vec<Value> = Vec::new();
+        let _ = tokio::time::timeout(MODELS_LIST_TIMEOUT, async {
+            let mut cursor: Option<String> = None;
+            let mut seen_cursors: BTreeSet<String> = BTreeSet::new();
+            for _ in 0..MAX_CODEX_MODEL_LIST_PAGES {
+                let mut req = Map::new();
+                req.insert("limit".to_owned(), json!(CODEX_MODEL_LIST_PAGE_LIMIT));
+                if let Some(ref c) = cursor {
+                    req.insert("cursor".to_owned(), Value::String(c.clone()));
+                }
+                let Ok(val) = self.request("model/list", Value::Object(req)).await else {
+                    break;
+                };
+                if let Some(items) = val
+                    .get("data")
+                    .or_else(|| val.get("models"))
+                    .and_then(Value::as_array)
+                {
+                    all_items.extend(items.iter().cloned());
+                }
+                let next_cursor = val
+                    .get("nextCursor")
+                    .or_else(|| val.get("next_cursor"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                match next_cursor {
+                    Some(next) if seen_cursors.insert(next.clone()) => cursor = Some(next),
+                    _ => break,
+                }
+            }
+        })
+        .await;
+        if all_items.is_empty() {
+            return None;
+        }
+        parse_codex_model_list(&json!({ "data": all_items }))
     }
 
     pub async fn session_load(&self, params: AcpSessionLoadParams) -> Result<AcpSessionLoadResult> {
@@ -2771,4 +2818,82 @@ async fn fail_all_pending(
     if let Some(current) = turn_guard.take() {
         let _ = current.done_tx.send(Err(anyhow!("{message}")));
     }
+}
+
+fn parse_codex_model_list(val: &Value) -> Option<Value> {
+    let items = val
+        .get("data")
+        .or_else(|| val.get("models"))
+        .and_then(Value::as_array)?;
+    let mut available = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    let mut current_model_id: Option<String> = None;
+    for item in items {
+        if item.get("hidden").and_then(Value::as_bool) == Some(true)
+            || item.get("visibility").and_then(Value::as_str) == Some("hide")
+        {
+            continue;
+        }
+        let Some(model_id) = item
+            .get("model")
+            .or_else(|| item.get("id"))
+            .or_else(|| item.get("slug"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if !seen_ids.insert(model_id.to_owned()) {
+            continue;
+        }
+        let name = item
+            .get("displayName")
+            .or_else(|| item.get("display_name"))
+            .or_else(|| item.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(model_id);
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let supported_efforts = item
+            .get("supportedReasoningEfforts")
+            .or_else(|| item.get("supported_reasoning_levels"))
+            .or_else(|| item.get("supported_efforts"))
+            .cloned();
+        if current_model_id.is_none()
+            && item.get("isDefault").and_then(Value::as_bool) == Some(true)
+        {
+            current_model_id = Some(model_id.to_owned());
+        }
+        let mut entry = json!({
+            "modelId": model_id,
+            "name": name,
+        });
+        if let Some(desc) = description {
+            entry["description"] = Value::String(desc.to_owned());
+        }
+        if let Some(efforts) = supported_efforts {
+            entry["supportedReasoningEfforts"] = efforts;
+        }
+        available.push(entry);
+    }
+    if available.is_empty() {
+        return None;
+    }
+    if current_model_id.is_none() {
+        current_model_id = available
+            .first()
+            .and_then(|v| v.get("modelId"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+    }
+    Some(json!({
+        "currentModelId": current_model_id,
+        "availableModels": available,
+    }))
 }

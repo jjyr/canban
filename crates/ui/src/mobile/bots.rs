@@ -1763,7 +1763,10 @@ pub(crate) fn collapse_mobile_acp_models(
     out
 }
 
-fn collapsed_models_for_agent(rt_state: &AcpRuntimesState, agent: &str) -> Vec<(String, String)> {
+pub(crate) fn collapsed_models_for_agent(
+    rt_state: &AcpRuntimesState,
+    agent: &str,
+) -> Vec<(String, String)> {
     rt_state
         .runtime(agent)
         .and_then(|r| r.capabilities.as_ref())
@@ -1815,7 +1818,11 @@ pub(crate) fn normalize_legacy_model_and_effort(
     (trimmed_model.to_owned(), existing_effort)
 }
 
-fn matches_collapsed_model(cur: &str, candidate_id: &str, models: &[(String, String)]) -> bool {
+pub(crate) fn matches_collapsed_model(
+    cur: &str,
+    candidate_id: &str,
+    models: &[(String, String)],
+) -> bool {
     let cur = cur.trim();
     if cur.is_empty() {
         return false;

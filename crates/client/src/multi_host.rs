@@ -6514,14 +6514,8 @@ async fn host_supervisor_task(
                                 slot.last_heartbeat_at = Some(now_ms);
                             }
                         }
-                        if topic == "bot_commands" {
-                            rc.emit_host(
-                                &reader_host_id,
-                                AppEvent::Changed {
-                                    topic: "bot_commands",
-                                    card_id,
-                                },
-                            );
+                        if matches!(topic, "bot_commands" | "acp_runtimes") {
+                            rc.emit_host(&reader_host_id, AppEvent::Changed { topic, card_id });
                         } else if ctrl_tx
                             .send(PushControlMsg::StateChanged {
                                 topic,

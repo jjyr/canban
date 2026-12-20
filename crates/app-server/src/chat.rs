@@ -15,6 +15,36 @@ const MAX_CHAT_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum base64-encoded length corresponding to `MAX_CHAT_IMAGE_BYTES`.
 const MAX_CHAT_IMAGE_BASE64_LEN: usize = (MAX_CHAT_IMAGE_BYTES / 3 + 2) * 4;
 
+pub(crate) fn build_default_bot_thread(
+    bot: &canban_bots::Bot,
+    now_ms: u64,
+) -> canban_bots::ChatThread {
+    let is_main = bot.is_main();
+    canban_bots::ChatThread {
+        id: if is_main {
+            canban_bots::MAIN_THREAD_ID.to_owned()
+        } else {
+            canban_bots::bot_thread_id(&bot.id)
+        },
+        owner: ThreadOwner::Bot {
+            bot_id: bot.id.clone(),
+        },
+        scope_id: bot.scope_id.clone(),
+        bot_id: Some(bot.id.clone()),
+        title: bot.name.clone(),
+        acp_agent: None,
+        acp_model: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        pinned: is_main,
+        last_message_at: now_ms,
+        last_sequence: 0,
+        archived: false,
+        external_channel: None,
+        created_at: now_ms,
+    }
+}
+
 pub(crate) fn build_default_card_thread(
     thread_id: &str,
     card: &Card,
@@ -317,8 +347,10 @@ impl AppServer {
         let thread_lock = self.acp_runtime.thread_lock(&thread_id);
         let _thread_guard = thread_lock.lock().unwrap();
         let cfg = self.config();
+        let default_acp_agent = self.default_acp_agent();
         let now_ms = self.now_ms();
         let archived_requested = p.get("archived").and_then(Value::as_bool);
+        let mut agent_changed = false;
         let thread = self.store.lock().unwrap().write_topic("chat", |db| {
             let mut thread = match db.get_chat_thread(&thread_id)? {
                 Some(th) => th,
@@ -327,11 +359,46 @@ impl AppServer {
                         && let Ok(card) = db.get::<Card>(card_id)
                     {
                         build_default_card_thread(&thread_id, &card, now_ms)
+                    } else if let Some(raw_bot_id) = thread_id.strip_prefix("thread:bot:")
+                        && let Some(bot) = db.get_bot(crate::bots::canonical_bot_id(raw_bot_id))?
+                    {
+                        db.get_chat_thread_by_owner(&ThreadOwner::Bot {
+                            bot_id: bot.id.clone(),
+                        })?
+                        .unwrap_or_else(|| build_default_bot_thread(&bot, now_ms))
                     } else {
                         anyhow::bail!("Chat thread not found: {thread_id}");
                     }
                 }
             };
+            let bot_default_agent = thread
+                .bot_id
+                .as_deref()
+                .or(match &thread.owner {
+                    ThreadOwner::Bot { bot_id } => Some(bot_id.as_str()),
+                    _ => None,
+                })
+                .and_then(|bid| {
+                    db.get_bot(crate::bots::canonical_bot_id(bid))
+                        .ok()
+                        .flatten()
+                })
+                .and_then(|b| {
+                    let a = b.acp_agent.trim();
+                    let raw = if !a.is_empty() {
+                        a
+                    } else {
+                        b.profile_id.trim()
+                    };
+                    crate::bots::normalize_acp_agent_from_input(raw, &cfg)
+                })
+                .unwrap_or_else(|| default_acp_agent.clone());
+            let prev_effective_agent = thread
+                .acp_agent
+                .as_deref()
+                .and_then(|s| crate::bots::normalize_acp_agent_from_input(s, &cfg))
+                .unwrap_or_else(|| bot_default_agent.clone());
+
             if let Some(title) = p.get("title").and_then(Value::as_str) {
                 let trimmed = title.trim();
                 ensure!(!trimmed.is_empty(), "Thread title cannot be empty");
@@ -349,6 +416,24 @@ impl AppServer {
                     thread.acp_agent = None;
                 } else if let Some(s) = agent_val.as_str() {
                     thread.acp_agent = crate::bots::normalize_acp_agent_from_input(s, &cfg);
+                }
+            }
+            let next_effective_agent = thread
+                .acp_agent
+                .as_deref()
+                .and_then(|s| crate::bots::normalize_acp_agent_from_input(s, &cfg))
+                .unwrap_or(bot_default_agent);
+            agent_changed = p.get("acp_agent").is_some()
+                && !prev_effective_agent.eq_ignore_ascii_case(&next_effective_agent);
+            if agent_changed {
+                if p.get("acp_model").is_none() {
+                    thread.acp_model = None;
+                }
+                if p.get("reasoning_effort").is_none() {
+                    thread.reasoning_effort = None;
+                }
+                if p.get("orchestrator").is_none() {
+                    thread.orchestrator = None;
                 }
             }
             if let Some(model_val) = p.get("acp_model") {
@@ -381,6 +466,8 @@ impl AppServer {
         if archived_requested == Some(true) {
             let _ = self.cancel_acp_turn_inner(&thread.id);
             self.evict_live_session(&thread.id);
+        } else if agent_changed {
+            self.invalidate_thread_live_session(&thread.id);
         }
         drop(_thread_guard);
         if archived_requested == Some(true)
@@ -485,18 +572,38 @@ impl AppServer {
         let limit = p.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
         let store = self.store.lock().unwrap();
         let db = store.db();
-        let Some(thread) = db.get_chat_thread(thread_id)? else {
-            if let Some(card_id) = thread_id.strip_prefix("thread:card:")
-                && let Ok(card) = db.get::<Card>(card_id)
-            {
-                let synthetic = build_default_card_thread(thread_id, &card, card.created_at);
-                return Ok(json!({
-                    "thread": synthetic,
-                    "messages": [],
-                    "read_cursor": Value::Null,
-                }));
+        let thread = match db.get_chat_thread(thread_id)? {
+            Some(th) => th,
+            None => {
+                if let Some(card_id) = thread_id.strip_prefix("thread:card:")
+                    && let Ok(card) = db.get::<Card>(card_id)
+                {
+                    let synthetic = build_default_card_thread(thread_id, &card, card.created_at);
+                    return Ok(json!({
+                        "thread": synthetic,
+                        "messages": [],
+                        "read_cursor": Value::Null,
+                    }));
+                }
+                if let Some(raw_bot_id) = thread_id.strip_prefix("thread:bot:")
+                    && let Some(bot) = db.get_bot(crate::bots::canonical_bot_id(raw_bot_id))?
+                {
+                    if let Some(existing) = db.get_chat_thread_by_owner(&ThreadOwner::Bot {
+                        bot_id: bot.id.clone(),
+                    })? {
+                        existing
+                    } else {
+                        let synthetic = build_default_bot_thread(&bot, bot.created_at);
+                        return Ok(json!({
+                            "thread": synthetic,
+                            "messages": [],
+                            "read_cursor": Value::Null,
+                        }));
+                    }
+                } else {
+                    anyhow::bail!("Chat thread not found: {thread_id}");
+                }
             }
-            anyhow::bail!("Chat thread not found: {thread_id}");
         };
         let messages =
             db.list_chat_messages_page(&thread.id, before_sequence, after_sequence, limit)?;
@@ -912,6 +1019,21 @@ impl AppServer {
                             let created = build_default_card_thread(&thread_id, &card, now_ms);
                             db.save_chat_thread(&created)?;
                             created
+                        } else if let Some(raw_bot_id) = thread_id.strip_prefix("thread:bot:")
+                            && let Some(bot) =
+                                db.get_bot(crate::bots::canonical_bot_id(raw_bot_id))?
+                        {
+                            if let Some(existing) =
+                                db.get_chat_thread_by_owner(&ThreadOwner::Bot {
+                                    bot_id: bot.id.clone(),
+                                })?
+                            {
+                                existing
+                            } else {
+                                let created = build_default_bot_thread(&bot, now_ms);
+                                db.save_chat_thread(&created)?;
+                                created
+                            }
                         } else {
                             anyhow::bail!("Chat thread not found: {thread_id}");
                         }

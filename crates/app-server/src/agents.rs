@@ -57,16 +57,17 @@ pub(super) fn parse_codex_cached_models_json(
     }
 }
 
+pub(crate) fn probe_codex_cached_models_opt() -> Option<Vec<ModelOption>> {
+    let home = std::env::var_os("HOME")?;
+    let cache_path = std::path::PathBuf::from(home).join(".codex/models_cache.json");
+    let bytes = std::fs::read(&cache_path).ok()?;
+    let val = serde_json::from_slice::<Value>(&bytes).ok()?;
+    let parsed = parse_codex_cached_models_json(&val, &[]);
+    (!parsed.is_empty()).then_some(parsed)
+}
+
 fn probe_codex_cached_models(defaults: &[ModelOption]) -> Vec<ModelOption> {
-    if let Some(home) = std::env::var_os("HOME") {
-        let cache_path = std::path::PathBuf::from(home).join(".codex/models_cache.json");
-        if let Ok(bytes) = std::fs::read(&cache_path)
-            && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
-        {
-            return parse_codex_cached_models_json(&val, defaults);
-        }
-    }
-    defaults.to_vec()
+    probe_codex_cached_models_opt().unwrap_or_else(|| defaults.to_vec())
 }
 
 pub(super) fn parse_agy_models_output(text: &str) -> Vec<ModelOption> {
@@ -162,6 +163,16 @@ impl AppServer {
             .lock()
             .map(|guard| guard.clone())
             .unwrap_or_default()
+    }
+
+    /// Invalidates instance-scoped CLI model probe caches so subsequent probes query fresh models.
+    pub(crate) fn clear_model_probe_caches(&self) {
+        if let Ok(mut guard) = self.model_probe_cache.lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.probed_agy_models.lock() {
+            guard.clear();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -314,7 +325,14 @@ impl AppServer {
         self.models_for_entry(entry, installed_path, probe_fp, probe_env, probe_unset)
     }
 
-    pub(super) fn agent_catalog(&self, _p: Value) -> Result<Value> {
+    pub(super) fn agent_catalog(&self, p: Value) -> Result<Value> {
+        let force_refresh = p
+            .get("force_refresh")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if force_refresh {
+            self.clear_model_probe_caches();
+        }
         let config = self.config();
         let catalog = canban_runtimes::builtin_catalog();
         let mut bins: Vec<&str> = catalog.iter().map(|e| e.binary.as_str()).collect();
@@ -327,7 +345,12 @@ impl AppServer {
             }
         }
         if self.exec_runner.is_system() {
-            canban_pty::refresh_local_shell_path_if_stale(Duration::from_secs(2));
+            let max_age = if force_refresh {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(2)
+            };
+            canban_pty::refresh_local_shell_path_if_stale(max_age);
         }
         let host = canban_pty::host::Host::with_runner(config.clone(), self.exec_runner.clone());
         let (probed, probe_error) = match host.probe_binaries(&bins) {

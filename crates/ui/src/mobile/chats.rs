@@ -22,18 +22,18 @@ use super::{
 use crate::chats::{
     commands as chat_commands,
     state::{
-        self as chat_state, AcpRuntimesState, ThreadMessagesState, bot_acp_pill_label,
-        bot_effective_acp_agent, has_available_acp_runtime, is_main_bot, is_main_bot_id,
-        is_main_thread_id, strip_host_prefix,
+        self as chat_state, AcpRuntimesState, ThreadMessagesState, bot_effective_acp_agent,
+        has_available_acp_runtime, is_main_bot, is_main_bot_id, is_main_thread_id,
+        strip_host_prefix,
     },
 };
 use crate::presenter::*;
 use canban_types::{
     AcpSessionState, ActionCard, ActionCardOption, AppEvent, BotCommandInfo, ChatContentPart,
     ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThread, ChatThreadSummary,
-    ExternalChannelMeta, GLOBAL_PROJECT_ID, MAIN_BOT_ID, OrchestratorConfig, PendingAction,
-    PendingActionStatus, ResourceRef, RichEmbed, ThreadOwner, is_orchestrator_model_id,
-    legacy_agy_orchestrator_preset, next_chat_follow_state,
+    ExternalChannelMeta, GLOBAL_PROJECT_ID, MAIN_BOT_ID, ORCHESTRATOR_MODEL_ID, OrchestratorConfig,
+    PendingAction, PendingActionStatus, ResourceRef, RichEmbed, ThreadOwner,
+    is_orchestrator_model_id, legacy_agy_orchestrator_preset, next_chat_follow_state,
 };
 use canban_ui_kit::{pull_refresh_scroll, tokens::*, *};
 use nsh_base::nav_page;
@@ -2603,6 +2603,10 @@ struct ChatThreadViewModel {
     bot_id: Option<String>,
     bot_acp_agent: String,
     bot_model: Option<String>,
+    thread_acp_model: Option<String>,
+    bot_default_agent: Option<String>,
+    bot_default_model: Option<String>,
+    thread_reasoning_effort: Option<String>,
     reasoning_effort: Option<String>,
     orchestrator: Option<OrchestratorConfig>,
     bot_enabled: bool,
@@ -2659,9 +2663,38 @@ fn external_channel_header_lines(
     (line1, line2)
 }
 
+fn resolve_model_display_name(agent: &str, model_id: &str, runtimes: &AcpRuntimesState) -> String {
+    let trimmed = model_id.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let collapsed = super::bots::collapsed_models_for_agent(runtimes, agent);
+    if let Some((_, label)) = collapsed
+        .iter()
+        .find(|(id, _)| super::bots::matches_collapsed_model(trimmed, id, &collapsed))
+    {
+        return label.clone();
+    }
+    if let Some(caps) = runtimes
+        .runtime(agent)
+        .and_then(|r| r.capabilities.as_ref())
+        && let Some(opt) = caps
+            .models
+            .iter()
+            .find(|opt| opt.id.trim().eq_ignore_ascii_case(trimmed))
+    {
+        let name = opt.name.trim();
+        if !name.is_empty() {
+            return name.to_owned();
+        }
+    }
+    trimmed.to_owned()
+}
+
 fn format_thread_acp_label(
     agent: &str,
     model: Option<&str>,
+    effort: Option<&str>,
     orchestrator: Option<&OrchestratorConfig>,
     runtimes: &AcpRuntimesState,
 ) -> String {
@@ -2673,18 +2706,27 @@ fn format_thread_acp_label(
             .map(str::trim)
             .filter(|s| !s.is_empty())
     });
-    if super::bots::runtime_supports_orchestrator(runtimes, agent)
-        && eff_model.is_some_and(is_orchestrator_model_id)
-    {
+    let eff_is_orch = eff_model.is_some_and(is_orchestrator_model_id)
+        && (!runtimes.loaded || super::bots::runtime_supports_orchestrator(runtimes, agent));
+    if eff_is_orch {
         return format!(
             "{agent} · {}",
             OrchestratorConfig::format_summary(orchestrator)
         );
     }
-    match eff_model {
-        Some(m) => format!("{agent} · {m}"),
-        None => agent.to_owned(),
+    let (norm_model, norm_effort) =
+        super::bots::normalize_legacy_model_and_effort(eff_model, effort, runtimes, agent);
+    let mut parts = vec![agent.to_owned()];
+    if !norm_model.is_empty() {
+        let display = resolve_model_display_name(agent, &norm_model, runtimes);
+        if !display.is_empty() {
+            parts.push(display);
+        }
     }
+    if let Some(eff_lbl) = chat_state::reasoning_effort_short_label(norm_effort.as_deref()) {
+        parts.push(eff_lbl.to_owned());
+    }
+    parts.join(" · ")
 }
 
 fn resolve_thread_host_id(s: &canban_types::Snapshot, thread_id: &str) -> String {
@@ -2694,6 +2736,21 @@ fn resolve_thread_host_id(s: &canban_types::Snapshot, thread_id: &str) -> String
         return host.to_owned();
     }
     let direct = s.host_of(thread_id);
+    if !direct.is_empty() && direct != "local" {
+        return direct.to_owned();
+    }
+    if let Some(bot) = chat_state::bot_for_thread(s, thread_id) {
+        let bh = s.host_of(&bot.id);
+        if !bh.is_empty() && bh != "local" {
+            return bh.to_owned();
+        }
+    }
+    if let Some(card) = chat_state::card_for_thread(s, thread_id) {
+        let ch = s.card_host(&card.id);
+        if !ch.is_empty() && ch != "local" {
+            return ch.to_owned();
+        }
+    }
     if !direct.is_empty() {
         return direct.to_owned();
     }
@@ -2828,84 +2885,96 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
                 })
                 .unwrap_or_else(|| "Chat".to_owned())
         };
-        let fallback_agent = bot
-            .map(|b| bot_effective_acp_agent(b, &runtimes))
-            .unwrap_or_else(|| {
-                if runtimes.default_acp_agent.trim().is_empty() {
-                    "agy".to_owned()
-                } else {
-                    runtimes.default_acp_agent.clone()
-                }
-            });
-        let bot_acp_agent = if is_thread_configurable {
-            thread
-                .and_then(|t| t.acp_agent.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or(fallback_agent)
-        } else {
-            fallback_agent
-        };
-        let bot_model = if is_thread_configurable {
-            thread
-                .and_then(|t| t.acp_model.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .or_else(|| {
-                    if thread.is_some_and(|t| {
-                        t.acp_agent
-                            .as_deref()
-                            .map(str::trim)
-                            .is_some_and(|s| !s.is_empty())
-                    }) {
-                        None
-                    } else {
-                        bot.and_then(|b| b.model.clone())
-                    }
-                })
-        } else {
-            bot.and_then(|b| b.model.clone())
-        };
-        let reasoning_effort = if is_thread_configurable {
-            thread
-                .and_then(|t| t.reasoning_effort.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        } else {
-            bot.and_then(|b| b.reasoning_effort.clone())
-        };
-        let orchestrator = {
-            let bot_orch = bot.and_then(|b| b.orchestrator.clone());
-            let merged = if is_thread_configurable {
-                match (thread.and_then(|t| t.orchestrator.clone()), bot_orch) {
-                    (Some(t_orch), Some(b_orch)) => Some(t_orch.merge_fallback(&b_orch)),
-                    (Some(t_orch), None) => Some(t_orch.normalized()),
-                    (None, Some(b_orch)) => Some(b_orch.normalized()),
-                    (None, None) => None,
-                }
+        let bot_default_agent = bot.map(|b| bot_effective_acp_agent(b, &runtimes));
+        let bot_default_model = bot
+            .and_then(|b| b.model.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let fallback_agent = bot_default_agent.clone().unwrap_or_else(|| {
+            if runtimes.default_acp_agent.trim().is_empty() {
+                "agy".to_owned()
             } else {
-                bot_orch.map(|b| b.normalized())
+                runtimes.default_acp_agent.clone()
+            }
+        });
+        let thread_agent = thread
+            .and_then(|t| t.acp_agent.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let bot_acp_agent = thread_agent
+            .map(str::to_owned)
+            .unwrap_or_else(|| fallback_agent.clone());
+        let agent_overridden =
+            thread_agent.is_some_and(|ta| !ta.eq_ignore_ascii_case(&fallback_agent));
+        let thread_acp_model = thread
+            .and_then(|t| t.acp_model.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let bot_model = thread_acp_model.clone().or_else(|| {
+            if agent_overridden {
+                None
+            } else {
+                bot_default_model.clone()
+            }
+        });
+        let model_overridden = thread_acp_model.as_deref().is_some_and(|tm| {
+            bot_default_model
+                .as_deref()
+                .is_none_or(|bm| !tm.eq_ignore_ascii_case(bm))
+        });
+        let bot_default_effort = bot
+            .and_then(|b| b.reasoning_effort.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let thread_reasoning_effort = thread
+            .and_then(|t| t.reasoning_effort.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let reasoning_effort = thread_reasoning_effort.clone().or_else(|| {
+            if agent_overridden || model_overridden {
+                None
+            } else {
+                bot_default_effort.clone()
+            }
+        });
+        let eff_is_orch = bot_model.as_deref().is_some_and(is_orchestrator_model_id)
+            && (!runtimes.loaded
+                || super::bots::runtime_supports_orchestrator(&runtimes, &bot_acp_agent));
+        let orchestrator = if eff_is_orch {
+            let thread_orch = thread
+                .and_then(|t| t.orchestrator.as_ref())
+                .and_then(|o| o.clone().into_non_empty());
+            let bot_orch = if agent_overridden {
+                None
+            } else {
+                bot.and_then(|b| b.orchestrator.as_ref())
+                    .and_then(|o| o.clone().into_non_empty())
+            };
+            let merged = match (thread_orch, bot_orch) {
+                (Some(t_orch), Some(b_orch)) => t_orch.merge_fallback(&b_orch).into_non_empty(),
+                (Some(t_orch), None) => Some(t_orch),
+                (None, Some(b_orch)) => Some(b_orch),
+                (None, None) => None,
             };
             merged.or_else(|| {
                 bot_model
                     .as_deref()
                     .and_then(legacy_agy_orchestrator_preset)
             })
-        };
-        let acp_label = if is_thread_configurable {
-            format_thread_acp_label(
-                &bot_acp_agent,
-                bot_model.as_deref(),
-                orchestrator.as_ref(),
-                &runtimes,
-            )
         } else {
-            bot.map(|b| bot_acp_pill_label(b, &runtimes))
-                .unwrap_or_else(|| bot_acp_agent.clone())
+            None
         };
+        let acp_label = format_thread_acp_label(
+            &bot_acp_agent,
+            bot_model.as_deref(),
+            reasoning_effort.as_deref(),
+            orchestrator.as_ref(),
+            &runtimes,
+        );
         let supports_image = match runtimes
             .runtime(&bot_acp_agent)
             .and_then(|r| r.capabilities.as_ref())
@@ -2995,6 +3064,10 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
             bot_id: resolved_bot_id,
             bot_acp_agent,
             bot_model,
+            thread_acp_model,
+            bot_default_agent,
+            bot_default_model,
+            thread_reasoning_effort,
             reasoning_effort,
             orchestrator,
             bot_enabled,
@@ -3016,6 +3089,1261 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
             external_channel,
         }
     })
+}
+
+fn open_quick_model_picker(ui: Ui, host_id: &str, quick_model_picker_open: Signal<bool>) {
+    chat_state::ensure_acp_runtimes_for_host(ui, host_id);
+    quick_model_picker_open.set(true);
+}
+
+struct QueuedMobileThreadUpdate {
+    params: Value,
+    guard: InFlightGuard,
+    error_prefix: &'static str,
+}
+
+#[derive(Default)]
+struct MobileThreadUpdateSlot {
+    in_flight: bool,
+    pending: std::collections::VecDeque<QueuedMobileThreadUpdate>,
+}
+
+#[derive(Default)]
+struct MobileThreadUpdateQueue(Rc<std::cell::RefCell<BTreeMap<String, MobileThreadUpdateSlot>>>);
+
+fn dispatch_mobile_thread_update_item(
+    ui: Ui,
+    thread_id: String,
+    queue: Option<Rc<std::cell::RefCell<BTreeMap<String, MobileThreadUpdateSlot>>>>,
+    item: QueuedMobileThreadUpdate,
+) {
+    dispatch_complete_concurrent(
+        ui,
+        "chat.thread.update",
+        item.params,
+        move |res| match res {
+            Ok(_) => {
+                item.guard.finish(true, None);
+                let next = queue.as_ref().and_then(|q| {
+                    let mut map = q.borrow_mut();
+                    let slot = map.get_mut(&thread_id)?;
+                    if let Some(next_item) = slot.pending.pop_front() {
+                        Some(next_item)
+                    } else {
+                        map.remove(&thread_id);
+                        None
+                    }
+                });
+                if let Some(next_item) = next {
+                    dispatch_mobile_thread_update_item(ui, thread_id, queue, next_item);
+                } else {
+                    crate::presenter::refresh(ui);
+                }
+            }
+            Err(err) => {
+                let cancelled: Vec<QueuedMobileThreadUpdate> = queue
+                    .as_ref()
+                    .and_then(|q| q.borrow_mut().remove(&thread_id))
+                    .map(|slot| slot.pending.into_iter().collect())
+                    .unwrap_or_default();
+                item.guard
+                    .finish(false, Some(format!("{}: {err}", item.error_prefix)));
+                for pending in cancelled {
+                    pending.guard.finish(false, None);
+                }
+                crate::presenter::refresh(ui);
+            }
+        },
+    );
+}
+
+fn enqueue_mobile_thread_update(
+    ui: Ui,
+    thread_id: String,
+    host_id: &str,
+    kind: InFlightMutationKind,
+    mut params: Value,
+    error_prefix: &'static str,
+) {
+    if !ui.has_rpc_dispatcher() {
+        let mut local = InFlightMutations::default();
+        local.begin(thread_id, kind);
+        ui.snapshot.update(|s| local.overlay(s));
+        return;
+    }
+    let host_trimmed = host_id.trim();
+    if !host_trimmed.is_empty() && host_trimmed != "local" {
+        params["host_id"] = json!(host_trimmed);
+    }
+    let guard = ui.begin_in_flight_guard(thread_id.clone(), kind);
+    let item = QueuedMobileThreadUpdate {
+        params,
+        guard,
+        error_prefix,
+    };
+    let Some(queue_sig) = try_global::<MobileThreadUpdateQueue>() else {
+        dispatch_mobile_thread_update_item(ui, thread_id, None, item);
+        return;
+    };
+    let queue_rc = queue_sig.with_untracked(|q| Rc::clone(&q.0));
+    let dispatch_now = {
+        let mut map = queue_rc.borrow_mut();
+        let slot = map.entry(thread_id.clone()).or_default();
+        if slot.in_flight {
+            slot.pending.push_back(item);
+            None
+        } else {
+            slot.in_flight = true;
+            Some(item)
+        }
+    };
+    if let Some(first) = dispatch_now {
+        dispatch_mobile_thread_update_item(ui, thread_id, Some(queue_rc), first);
+    }
+}
+
+fn quick_picker_effective_model(
+    agent: &str,
+    explicit_model: &str,
+    bot_default_agent: Option<&str>,
+    bot_default_model: Option<&str>,
+) -> Option<String> {
+    let trimmed = explicit_model.trim();
+    if !trimmed.is_empty() {
+        return Some(trimmed.to_owned());
+    }
+    if bot_default_agent.is_some_and(|ba| ba.eq_ignore_ascii_case(agent)) {
+        bot_default_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    } else {
+        None
+    }
+}
+
+fn quick_picker_effort_row(
+    ui: Ui,
+    host_memo: Memo<String>,
+    agent_memo: Memo<String>,
+    effective_model_memo: Memo<Option<String>>,
+    selected_effort_memo: Memo<Option<String>>,
+    label: &'static str,
+    on_select: Rc<dyn Fn(Option<String>)>,
+) -> View {
+    let efforts_memo = computed(move || {
+        let cur_host = host_memo.get();
+        let cur_agent = agent_memo.get();
+        let eff_model = effective_model_memo.get();
+        let raw_rt = chat_state::acp_runtimes_for_host(ui, &cur_host);
+        let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
+        super::bots::supported_effort_options_for_model(&rt_state, &cur_agent, eff_model.as_deref())
+    });
+
+    view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .child(dynamic(move || {
+            let options = efforts_memo.get();
+            if options.is_empty() {
+                return view().into_element();
+            }
+            let cur_norm = selected_effort_memo
+                .get()
+                .as_deref()
+                .and_then(super::bots::normalize_effort_value)
+                .map(str::to_owned);
+
+            let mut seg = view()
+                .w_full()
+                .min_w(px(0.))
+                .min_h(px(44.))
+                .p_0p5()
+                .rounded(px(10.))
+                .bg(INSET)
+                .overflow_hidden()
+                .flex_row()
+                .items_center()
+                .gap_0p5();
+
+            let default_active = cur_norm.is_none();
+            let on_select_def = on_select.clone();
+            seg = seg.child(
+                press_target()
+                    .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                    .flex_1()
+                    .min_w(px(40.))
+                    .min_h(px(40.))
+                    .h_full()
+                    .px_1()
+                    .rounded(px(8.))
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .bg(if default_active { SURFACE } else { CLEAR })
+                    .active(|s| s.opacity(0.72).scale(0.97))
+                    .accessibility_label(Some(SharedString::from("Effort Default")))
+                    .child(
+                        text("Default")
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if default_active { TEXT } else { MUTED })
+                            .truncate(),
+                    )
+                    .on_press(move |_: &()| {
+                        trigger_haptic(Haptic::Selection);
+                        if selected_effort_memo.get_untracked().is_some() {
+                            on_select_def(None);
+                        }
+                    }),
+            );
+
+            for (canon_val, disp_label) in options {
+                let active = cur_norm.as_deref() == Some(canon_val.as_str());
+                let val_click = canon_val.clone();
+                let on_select_opt = on_select.clone();
+                let a11y = format!("Effort {disp_label}");
+                seg = seg.child(
+                    press_target()
+                        .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                        .flex_1()
+                        .min_w(px(40.))
+                        .min_h(px(40.))
+                        .h_full()
+                        .px_1()
+                        .rounded(px(8.))
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .bg(if active { SURFACE } else { CLEAR })
+                        .active(|s| s.opacity(0.72).scale(0.97))
+                        .accessibility_label(Some(SharedString::from(a11y)))
+                        .child(
+                            text(disp_label)
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if active { TEXT } else { MUTED })
+                                .truncate(),
+                        )
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            let cur_now = selected_effort_memo
+                                .get_untracked()
+                                .as_deref()
+                                .and_then(super::bots::normalize_effort_value)
+                                .map(str::to_owned);
+                            if cur_now.as_deref() != Some(val_click.as_str()) {
+                                on_select_opt(Some(val_click.clone()));
+                            }
+                        }),
+                );
+            }
+
+            view()
+                .w_full()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .gap_1p5()
+                .child(section_header(label, None))
+                .child(seg)
+                .into_element()
+        }))
+}
+
+fn quick_picker_sub_model_dropdown(
+    ui: Ui,
+    host_memo: Memo<String>,
+    agent_memo: Memo<String>,
+    selected_model_memo: Memo<String>,
+    on_select: Rc<dyn Fn(String)>,
+) -> View {
+    let dropdown_open = signal(false);
+    let models_memo = computed(move || {
+        let cur_host = host_memo.get();
+        let cur_agent = agent_memo.get();
+        let raw_rt = chat_state::acp_runtimes_for_host(ui, &cur_host);
+        let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
+        let mut models = super::bots::collapsed_models_for_agent(&rt_state, &cur_agent);
+        models.retain(|(id, _)| !is_orchestrator_model_id(id));
+        models
+    });
+
+    view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .gap_1p5()
+        .child(
+            press_target()
+                .w_full()
+                .min_w(px(0.))
+                .min_h(px(44.))
+                .px_3()
+                .py_2()
+                .rounded(px(10.))
+                .bg(INSET)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .cursor_pointer()
+                .active(|s| s.opacity(0.72))
+                .accessibility_label(Some(SharedString::from("Select model")))
+                .child(dynamic(move || {
+                    let cur = selected_model_memo.get();
+                    let cur_trimmed = cur.trim();
+                    if cur_trimmed.is_empty() {
+                        text("Default")
+                            .text_size(px(MOBILE_BODY))
+                            .text_color(MUTED)
+                            .truncate()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .into_element()
+                    } else {
+                        let models = models_memo.get();
+                        let display = models
+                            .iter()
+                            .find(|(id, _)| {
+                                super::bots::matches_collapsed_model(cur_trimmed, id, &models)
+                            })
+                            .map(|(_, lbl)| lbl.clone())
+                            .unwrap_or_else(|| cur_trimmed.to_owned());
+                        text(display)
+                            .text_size(px(MOBILE_BODY))
+                            .text_color(TEXT)
+                            .truncate()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .into_element()
+                    }
+                }))
+                .child(
+                    icon_tinted(Icon::ChevronsUpDown, MUTED)
+                        .w(px(15.))
+                        .h(px(15.))
+                        .flex_shrink_0(),
+                )
+                .on_press(move |_: &()| {
+                    trigger_haptic(Haptic::Selection);
+                    dropdown_open.update(|v| *v = !*v);
+                }),
+        )
+        .child(when(
+            move || dropdown_open.get(),
+            move || {
+                let on_select = on_select.clone();
+                scroll()
+                    .w_full()
+                    .min_w(px(0.))
+                    .max_h(px(180.))
+                    .rounded(px(10.))
+                    .bg(INSET)
+                    .child(dynamic(move || {
+                        let models = models_memo.get();
+                        let cur = selected_model_memo.get();
+                        let mut rows: Vec<AnyElement> = Vec::new();
+                        let def_active = cur.trim().is_empty();
+                        let on_select_def = on_select.clone();
+                        rows.push(
+                            press_target()
+                                .w_full()
+                                .min_w(px(0.))
+                                .min_h(px(42.))
+                                .px_3()
+                                .py_1p5()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .cursor_pointer()
+                                .active(|s| s.opacity(0.65))
+                                .child(
+                                    text("Default")
+                                        .text_size(px(14.))
+                                        .font_weight(if def_active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if def_active { ACCENT } else { TEXT })
+                                        .truncate()
+                                        .flex_1()
+                                        .min_w(px(0.)),
+                                )
+                                .children(def_active.then(|| {
+                                    icon_tinted(Icon::Check, ACCENT)
+                                        .w(px(15.))
+                                        .h(px(15.))
+                                        .flex_shrink_0()
+                                }))
+                                .on_press(move |_: &()| {
+                                    trigger_haptic(Haptic::Selection);
+                                    dropdown_open.set(false);
+                                    on_select_def(String::new());
+                                })
+                                .into_element(),
+                        );
+                        for (mid, label) in &models {
+                            let active = super::bots::matches_collapsed_model(&cur, mid, &models);
+                            let mid_click = mid.clone();
+                            let on_select_m = on_select.clone();
+                            rows.push(
+                                press_target()
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .min_h(px(42.))
+                                    .px_3()
+                                    .py_1p5()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .cursor_pointer()
+                                    .active(|s| s.opacity(0.65))
+                                    .child(
+                                        text(label.clone())
+                                            .text_size(px(14.))
+                                            .font_weight(if active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if active { ACCENT } else { TEXT })
+                                            .truncate()
+                                            .flex_1()
+                                            .min_w(px(0.)),
+                                    )
+                                    .children(active.then(|| {
+                                        icon_tinted(Icon::Check, ACCENT)
+                                            .w(px(15.))
+                                            .h(px(15.))
+                                            .flex_shrink_0()
+                                    }))
+                                    .on_press(move |_: &()| {
+                                        trigger_haptic(Haptic::Selection);
+                                        dropdown_open.set(false);
+                                        on_select_m(mid_click.clone());
+                                    })
+                                    .into_element(),
+                            );
+                        }
+                        let mut list = view().w_full().min_w(px(0.));
+                        for (idx, row) in rows.into_iter().enumerate() {
+                            if idx > 0 {
+                                list = list.child(hairline_divider());
+                            }
+                            list = list.child(row);
+                        }
+                        list
+                    }))
+            },
+        ))
+}
+
+fn quick_model_picker_sheet_body(
+    ui: Ui,
+    model: Memo<ChatThreadViewModel>,
+    open: Signal<bool>,
+) -> impl IntoElement {
+    let init_host = model.with_untracked(|m| m.host_id.clone());
+    chat_state::ensure_acp_runtimes_for_host(ui, &init_host);
+    let filter_query = signal(String::new());
+
+    let host_memo = computed(move || model.with(|m| m.host_id.clone()));
+    let agent_memo = computed(move || model.with(|m| m.bot_acp_agent.clone()));
+
+    let explicit_model_memo = computed(move || {
+        model.with(|m| {
+            let raw_rt = chat_state::acp_runtimes_for_host(ui, &m.host_id);
+            let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
+            let (norm_explicit, _) = super::bots::normalize_legacy_model_and_effort(
+                m.thread_acp_model.as_deref(),
+                m.thread_reasoning_effort.as_deref(),
+                &rt_state,
+                &m.bot_acp_agent,
+            );
+            norm_explicit
+        })
+    });
+
+    let effective_model_memo = computed(move || {
+        let cur_explicit = explicit_model_memo.get();
+        model.with(|m| {
+            quick_picker_effective_model(
+                &m.bot_acp_agent,
+                &cur_explicit,
+                m.bot_default_agent.as_deref(),
+                m.bot_default_model.as_deref(),
+            )
+        })
+    });
+
+    let is_orch_memo = computed(move || {
+        let cur_host = host_memo.get();
+        let cur_agent = agent_memo.get();
+        let eff_model = effective_model_memo.get();
+        let raw_rt = chat_state::acp_runtimes_for_host(ui, &cur_host);
+        let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
+        super::bots::is_orchestrator_mode(&rt_state, &cur_agent, eff_model.as_deref())
+    });
+
+    let displayed_effort_memo = computed(move || {
+        if is_orch_memo.get() {
+            return None;
+        }
+        let eff_model = effective_model_memo.get();
+        model.with(|m| {
+            let raw_rt = chat_state::acp_runtimes_for_host(ui, &m.host_id);
+            let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
+            let (_, inferred_effort) = super::bots::normalize_legacy_model_and_effort(
+                eff_model.as_deref(),
+                m.reasoning_effort.as_deref(),
+                &rt_state,
+                &m.bot_acp_agent,
+            );
+            super::bots::validated_effort_for_model(
+                &rt_state,
+                &m.bot_acp_agent,
+                eff_model.as_deref(),
+                inferred_effort.as_deref(),
+            )
+        })
+    });
+
+    let orch_parts_memo = computed(move || {
+        model.with(|m| {
+            let raw_rt = chat_state::acp_runtimes_for_host(ui, &m.host_id);
+            let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
+            let (pm, pe_raw) = super::bots::normalize_legacy_model_and_effort(
+                m.orchestrator
+                    .as_ref()
+                    .and_then(|o| o.planner_model.as_deref()),
+                m.orchestrator
+                    .as_ref()
+                    .and_then(|o| o.planner_effort.as_deref()),
+                &rt_state,
+                &m.bot_acp_agent,
+            );
+            let pe = super::bots::validated_effort_for_model(
+                &rt_state,
+                &m.bot_acp_agent,
+                (!pm.is_empty()).then_some(pm.as_str()),
+                pe_raw.as_deref(),
+            );
+            let (wm, we_raw) = super::bots::normalize_legacy_model_and_effort(
+                m.orchestrator
+                    .as_ref()
+                    .and_then(|o| o.worker_model.as_deref()),
+                m.orchestrator
+                    .as_ref()
+                    .and_then(|o| o.worker_effort.as_deref()),
+                &rt_state,
+                &m.bot_acp_agent,
+            );
+            let we = super::bots::validated_effort_for_model(
+                &rt_state,
+                &m.bot_acp_agent,
+                (!wm.is_empty()).then_some(wm.as_str()),
+                we_raw.as_deref(),
+            );
+            (pm, pe, wm, we)
+        })
+    });
+    let planner_model_memo = computed(move || orch_parts_memo.with(|(pm, _, _, _)| pm.clone()));
+    let planner_effort_memo = computed(move || orch_parts_memo.with(|(_, pe, _, _)| pe.clone()));
+    let worker_model_memo = computed(move || orch_parts_memo.with(|(_, _, wm, _)| wm.clone()));
+    let worker_effort_memo = computed(move || orch_parts_memo.with(|(_, _, _, we)| we.clone()));
+    let planner_eff_model_memo = computed(move || {
+        planner_model_memo.with(|m| {
+            let t = m.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        })
+    });
+    let worker_eff_model_memo = computed(move || {
+        worker_model_memo.with(|m| {
+            let t = m.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        })
+    });
+
+    let select_engine: Rc<dyn Fn(String)> = Rc::new(move |rid: String| {
+        let m = model.get_untracked();
+        if m.bot_acp_agent.eq_ignore_ascii_case(&rid) {
+            return;
+        }
+        let kind = InFlightMutationKind::ThreadSettingsUpdate {
+            title: None,
+            acp_agent: Some(rid.clone()),
+            acp_model: Some(None),
+            reasoning_effort: Some(None),
+            orchestrator: Some(None),
+        };
+        let params = json!({
+            "thread_id": m.thread_id,
+            "acp_agent": rid,
+            "acp_model": Value::Null,
+            "reasoning_effort": Value::Null,
+            "orchestrator": Value::Null,
+        });
+        enqueue_mobile_thread_update(
+            ui,
+            m.thread_id,
+            &m.host_id,
+            kind,
+            params,
+            "Failed to update engine",
+        );
+    });
+
+    let select_model: Rc<dyn Fn(Option<String>)> = Rc::new(move |raw_model: Option<String>| {
+        let m = model.get_untracked();
+        let next_explicit = raw_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let raw_rt = chat_state::acp_runtimes_for_host_untracked(ui, &m.host_id);
+        let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
+        let eff_model = quick_picker_effective_model(
+            &m.bot_acp_agent,
+            next_explicit.as_deref().unwrap_or(""),
+            m.bot_default_agent.as_deref(),
+            m.bot_default_model.as_deref(),
+        );
+        let is_orch =
+            super::bots::is_orchestrator_mode(&rt_state, &m.bot_acp_agent, eff_model.as_deref());
+        // Only reset an explicit `thread.reasoning_effort` override when it becomes unsupported
+        // (or when entering Orchestrator mode); never persist inherited `bot.reasoning_effort`.
+        let reset_effort = match m.thread_reasoning_effort.as_deref() {
+            Some(explicit_eff) => {
+                is_orch
+                    || super::bots::validated_effort_for_model(
+                        &rt_state,
+                        &m.bot_acp_agent,
+                        eff_model.as_deref(),
+                        Some(explicit_eff),
+                    )
+                    .is_none()
+            }
+            None => false,
+        };
+        let clear_orchestrator = !is_orch;
+        if !is_orch {
+            let _ = open.try_set(false);
+        }
+        let kind = InFlightMutationKind::ThreadSettingsUpdate {
+            title: None,
+            acp_agent: None,
+            acp_model: Some(next_explicit.clone()),
+            reasoning_effort: reset_effort.then_some(None),
+            orchestrator: clear_orchestrator.then_some(None),
+        };
+        let mut params = json!({
+            "thread_id": m.thread_id,
+            "acp_model": match next_explicit.as_deref() {
+                Some(v) => json!(v),
+                None => Value::Null,
+            },
+        });
+        if reset_effort {
+            params["reasoning_effort"] = Value::Null;
+        }
+        if clear_orchestrator {
+            params["orchestrator"] = Value::Null;
+        }
+        enqueue_mobile_thread_update(
+            ui,
+            m.thread_id,
+            &m.host_id,
+            kind,
+            params,
+            "Failed to update model",
+        );
+    });
+
+    let select_effort: Rc<dyn Fn(Option<String>)> = Rc::new(move |raw_effort: Option<String>| {
+        let m = model.get_untracked();
+        let next_effort = raw_effort
+            .as_deref()
+            .and_then(super::bots::normalize_effort_value)
+            .map(str::to_owned);
+        match next_effort.as_deref() {
+            None => {
+                if m.thread_reasoning_effort.is_none() {
+                    return;
+                }
+            }
+            Some(val) => {
+                if m.thread_reasoning_effort
+                    .as_deref()
+                    .and_then(super::bots::normalize_effort_value)
+                    == Some(val)
+                {
+                    return;
+                }
+            }
+        }
+        let kind = InFlightMutationKind::ThreadEffort {
+            reasoning_effort: next_effort.clone(),
+        };
+        let params = json!({
+            "thread_id": m.thread_id,
+            "reasoning_effort": match next_effort.as_deref() {
+                Some(v) => json!(v),
+                None => Value::Null,
+            },
+        });
+        enqueue_mobile_thread_update(
+            ui,
+            m.thread_id,
+            &m.host_id,
+            kind,
+            params,
+            "Failed to update effort",
+        );
+    });
+
+    let apply_orch_patch = move |pm: String, pe: Option<String>, wm: String, we: Option<String>| {
+        let m = model.get_untracked();
+        let raw_rt = chat_state::acp_runtimes_for_host_untracked(ui, &m.host_id);
+        let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
+        let next_orch = super::bots::build_orchestrator_config(
+            &rt_state,
+            &m.bot_acp_agent,
+            &pm,
+            pe.as_deref(),
+            &wm,
+            we.as_deref(),
+        );
+        let kind = InFlightMutationKind::ThreadOrchestrator {
+            orchestrator: next_orch.clone(),
+        };
+        let params = json!({
+            "thread_id": m.thread_id,
+            "orchestrator": match next_orch.as_ref() {
+                Some(cfg) => serde_json::to_value(cfg).unwrap_or(Value::Null),
+                None => Value::Null,
+            },
+        });
+        enqueue_mobile_thread_update(
+            ui,
+            m.thread_id,
+            &m.host_id,
+            kind,
+            params,
+            "Failed to update orchestrator",
+        );
+    };
+
+    let select_planner_model: Rc<dyn Fn(String)> = Rc::new(move |next_pm: String| {
+        let (host_now, agent_now) =
+            model.with_untracked(|m| (m.host_id.clone(), m.bot_acp_agent.clone()));
+        let (_, cur_pe, cur_wm, cur_we) = orch_parts_memo.get_untracked();
+        let raw_rt = chat_state::acp_runtimes_for_host_untracked(ui, &host_now);
+        let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
+        let next_pe = super::bots::validated_effort_for_model(
+            &rt_state,
+            &agent_now,
+            (!next_pm.trim().is_empty()).then_some(next_pm.trim()),
+            cur_pe.as_deref(),
+        );
+        apply_orch_patch(next_pm, next_pe, cur_wm, cur_we);
+    });
+    let select_planner_effort: Rc<dyn Fn(Option<String>)> =
+        Rc::new(move |next_pe: Option<String>| {
+            let (cur_pm, _, cur_wm, cur_we) = orch_parts_memo.get_untracked();
+            apply_orch_patch(cur_pm, next_pe, cur_wm, cur_we);
+        });
+    let select_worker_model: Rc<dyn Fn(String)> = Rc::new(move |next_wm: String| {
+        let (host_now, agent_now) =
+            model.with_untracked(|m| (m.host_id.clone(), m.bot_acp_agent.clone()));
+        let (cur_pm, cur_pe, _, cur_we) = orch_parts_memo.get_untracked();
+        let raw_rt = chat_state::acp_runtimes_for_host_untracked(ui, &host_now);
+        let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
+        let next_we = super::bots::validated_effort_for_model(
+            &rt_state,
+            &agent_now,
+            (!next_wm.trim().is_empty()).then_some(next_wm.trim()),
+            cur_we.as_deref(),
+        );
+        apply_orch_patch(cur_pm, cur_pe, next_wm, next_we);
+    });
+    let select_worker_effort: Rc<dyn Fn(Option<String>)> =
+        Rc::new(move |next_we: Option<String>| {
+            let (cur_pm, cur_pe, cur_wm, _) = orch_parts_memo.get_untracked();
+            apply_orch_patch(cur_pm, cur_pe, cur_wm, next_we);
+        });
+
+    let engines_section = {
+        let select_engine = select_engine.clone();
+        dynamic(move || {
+            let cur_host = host_memo.get();
+            let cur_agent = agent_memo.get();
+            let raw_rt = chat_state::acp_runtimes_for_host(ui, &cur_host);
+            let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
+            let entries = if rt_state.runtimes.is_empty() {
+                AcpRuntimesState::fallback_preview().runtimes
+            } else {
+                rt_state.runtimes
+            };
+            let many = entries.len() > 4;
+            let mut seg = view()
+                .min_h(px(44.))
+                .p_0p5()
+                .rounded(px(10.))
+                .bg(INSET)
+                .flex_row()
+                .items_center()
+                .gap_0p5();
+            if !many {
+                seg = seg.w_full().min_w(px(0.)).overflow_hidden();
+            }
+
+            for rt in entries {
+                let rid = rt.id.clone();
+                let active = rid.eq_ignore_ascii_case(&cur_agent);
+                let selectable = rt.installed || active;
+                let ic = crate::runtimes::agent_icon(&rid);
+                let rid_click = rid.clone();
+                let select_click = select_engine.clone();
+                let mut item = press_target()
+                    .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                    .min_h(px(40.))
+                    .h_full()
+                    .px_2p5()
+                    .rounded(px(8.))
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap_1p5()
+                    .bg(if active { SURFACE } else { CLEAR })
+                    .disabled(move || !selectable)
+                    .disabled_style(|s| s.opacity(0.4))
+                    .accessibility_label(Some(SharedString::from(format!("Engine {rid}"))))
+                    .child(
+                        icon_tinted(ic, if active { TEXT } else { MUTED })
+                            .w(px(14.))
+                            .h(px(14.))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        text(rid)
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if active { TEXT } else { MUTED })
+                            .truncate(),
+                    );
+                if many {
+                    item = item.min_w(px(76.)).flex_shrink_0();
+                } else {
+                    item = item.flex_1().min_w(px(0.));
+                }
+                if selectable {
+                    item = item
+                        .cursor_pointer()
+                        .active(|s| s.opacity(0.72).scale(0.97));
+                }
+                seg = seg.child(item.on_press(move |_: &()| {
+                    if !selectable {
+                        return;
+                    }
+                    trigger_haptic(Haptic::Selection);
+                    select_click(rid_click.clone());
+                }));
+            }
+
+            if many {
+                scroll()
+                    .horizontal()
+                    .scrollbar(false)
+                    .w_full()
+                    .child(seg)
+                    .into_element()
+            } else {
+                seg.into_element()
+            }
+        })
+    };
+
+    let effort_or_orch_section = view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .child(when(
+            move || is_orch_memo.get(),
+            move || {
+                view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .gap_3()
+                    .child(hairline_divider())
+                    .child(
+                        view()
+                            .w_full()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .gap_1p5()
+                            .child(section_header("PLANNER", None))
+                            .child(quick_picker_sub_model_dropdown(
+                                ui,
+                                host_memo,
+                                agent_memo,
+                                planner_model_memo,
+                                select_planner_model.clone(),
+                            ))
+                            .child(quick_picker_effort_row(
+                                ui,
+                                host_memo,
+                                agent_memo,
+                                planner_eff_model_memo,
+                                planner_effort_memo,
+                                "PLANNER EFFORT",
+                                select_planner_effort.clone(),
+                            )),
+                    )
+                    .child(hairline_divider())
+                    .child(
+                        view()
+                            .w_full()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .gap_1p5()
+                            .child(section_header("WORKER", None))
+                            .child(quick_picker_sub_model_dropdown(
+                                ui,
+                                host_memo,
+                                agent_memo,
+                                worker_model_memo,
+                                select_worker_model.clone(),
+                            ))
+                            .child(quick_picker_effort_row(
+                                ui,
+                                host_memo,
+                                agent_memo,
+                                worker_eff_model_memo,
+                                worker_effort_memo,
+                                "WORKER EFFORT",
+                                select_worker_effort.clone(),
+                            )),
+                    )
+            },
+        ))
+        .child(when(
+            move || !is_orch_memo.get(),
+            move || {
+                quick_picker_effort_row(
+                    ui,
+                    host_memo,
+                    agent_memo,
+                    effective_model_memo,
+                    displayed_effort_memo,
+                    "EFFORT",
+                    select_effort.clone(),
+                )
+            },
+        ));
+
+    let refresh_loading = computed(move || {
+        let h = host_memo.get();
+        chat_state::acp_runtimes_for_host(ui, &h).loading
+    });
+    let refresh_btn = press_target()
+        .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+        .min_w(px(40.))
+        .min_h(px(36.))
+        .px_1p5()
+        .rounded_full()
+        .items_end()
+        .justify_center()
+        .cursor_pointer()
+        .active(|s| s.opacity(0.65).scale(0.94))
+        .accessibility_label(Some(SharedString::from("Refresh Models")))
+        .child(dynamic(move || {
+            if refresh_loading.get() {
+                loading_spinner(15., ACCENT).into_element()
+            } else {
+                icon_tinted(Icon::Refresh, ACCENT)
+                    .w(px(15.))
+                    .h(px(15.))
+                    .into_element()
+            }
+        }))
+        .on_press(move |_: &()| {
+            if refresh_loading.get_untracked() {
+                return;
+            }
+            trigger_haptic(Haptic::Selection);
+            let h = host_memo.get_untracked();
+            super::settings::force_refresh_acp_runtimes_for_host(ui, &h);
+        })
+        .into_element();
+
+    let model_list_section = {
+        let select_model = select_model.clone();
+        dynamic(move || {
+            let cur_host = host_memo.get();
+            let cur_agent = agent_memo.get();
+            let cur_explicit = explicit_model_memo.get();
+            let (bot_def_agent, bot_def_model) =
+                model.with(|m| (m.bot_default_agent.clone(), m.bot_default_model.clone()));
+            let raw_rt = chat_state::acp_runtimes_for_host(ui, &cur_host);
+            let is_loading = raw_rt.loading;
+            let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
+
+            let mut models = super::bots::collapsed_models_for_agent(&rt_state, &cur_agent);
+            if super::bots::runtime_supports_orchestrator(&rt_state, &cur_agent)
+                && !models.iter().any(|(id, _)| is_orchestrator_model_id(id))
+            {
+                models.push((ORCHESTRATOR_MODEL_ID.to_owned(), "Orchestrator".to_owned()));
+            }
+
+            let q_raw = filter_query.get();
+            let q_trimmed = q_raw.trim();
+            let q_lower = q_trimmed.to_ascii_lowercase();
+
+            let default_label = bot_def_agent
+                .as_deref()
+                .filter(|ba| ba.eq_ignore_ascii_case(&cur_agent))
+                .and(bot_def_model.as_deref())
+                .map(|bm| resolve_model_display_name(&cur_agent, bm, &rt_state))
+                .filter(|s| !s.is_empty())
+                .map(|display| format!("Default (Bot: {display})"))
+                .unwrap_or_else(|| "Default".to_owned());
+
+            let show_default =
+                q_lower.is_empty() || default_label.to_ascii_lowercase().contains(&q_lower);
+            let filtered: Vec<(String, String)> = models
+                .iter()
+                .filter(|(id, label)| {
+                    q_lower.is_empty()
+                        || id.to_ascii_lowercase().contains(&q_lower)
+                        || label.to_ascii_lowercase().contains(&q_lower)
+                })
+                .cloned()
+                .collect();
+            let exact_match = !q_trimmed.is_empty()
+                && filtered
+                    .iter()
+                    .any(|(id, _)| id.eq_ignore_ascii_case(q_trimmed));
+
+            let mut rows: Vec<AnyElement> = Vec::new();
+            if show_default {
+                let active = cur_explicit.trim().is_empty();
+                let select_def = select_model.clone();
+                rows.push(
+                    press_target()
+                        .w_full()
+                        .min_w(px(0.))
+                        .min_h(px(46.))
+                        .px_1()
+                        .py_2()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .cursor_pointer()
+                        .active(|s| s.opacity(0.65))
+                        .child(
+                            text(default_label)
+                                .text_size(px(MOBILE_BODY))
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if active { ACCENT } else { TEXT })
+                                .truncate()
+                                .flex_1()
+                                .min_w(px(0.)),
+                        )
+                        .children(active.then(|| {
+                            icon_tinted(Icon::Check, ACCENT)
+                                .w(px(16.))
+                                .h(px(16.))
+                                .flex_shrink_0()
+                        }))
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            select_def(None);
+                        })
+                        .into_element(),
+                );
+            }
+
+            for (mid, label) in &filtered {
+                let active = !cur_explicit.trim().is_empty()
+                    && super::bots::matches_collapsed_model(&cur_explicit, mid, &models);
+                let mid_click = mid.clone();
+                let select_m = select_model.clone();
+                rows.push(
+                    press_target()
+                        .w_full()
+                        .min_w(px(0.))
+                        .min_h(px(46.))
+                        .px_1()
+                        .py_2()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .cursor_pointer()
+                        .active(|s| s.opacity(0.65))
+                        .child(
+                            text(label.clone())
+                                .text_size(px(MOBILE_BODY))
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if active { ACCENT } else { TEXT })
+                                .truncate()
+                                .flex_1()
+                                .min_w(px(0.)),
+                        )
+                        .children(active.then(|| {
+                            icon_tinted(Icon::Check, ACCENT)
+                                .w(px(16.))
+                                .h(px(16.))
+                                .flex_shrink_0()
+                        }))
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            select_m(Some(mid_click.clone()));
+                        })
+                        .into_element(),
+                );
+            }
+
+            if !q_trimmed.is_empty() && !exact_match {
+                let custom_id = q_trimmed.to_owned();
+                let custom_label = format!("Use \"{custom_id}\"");
+                let select_c = select_model.clone();
+                rows.push(
+                    press_target()
+                        .w_full()
+                        .min_w(px(0.))
+                        .min_h(px(46.))
+                        .px_1()
+                        .py_2()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .cursor_pointer()
+                        .active(|s| s.opacity(0.65))
+                        .child(
+                            text(custom_label)
+                                .text_size(px(MOBILE_BODY))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ACCENT)
+                                .truncate()
+                                .flex_1()
+                                .min_w(px(0.)),
+                        )
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            select_c(Some(custom_id.clone()));
+                        })
+                        .into_element(),
+                );
+            }
+
+            if filtered.is_empty() && q_trimmed.is_empty() && is_loading {
+                rows.push(
+                    view()
+                        .w_full()
+                        .min_h(px(44.))
+                        .px_1()
+                        .py_2()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(loading_spinner(14., MUTED))
+                        .child(text("Loading models…").text_size(px(14.)).text_color(MUTED))
+                        .into_element(),
+                );
+            }
+
+            let mut list = view().w_full().min_w(px(0.));
+            for (idx, row) in rows.into_iter().enumerate() {
+                if idx > 0 {
+                    list = list.child(hairline_divider());
+                }
+                list = list.child(row);
+            }
+            list
+        })
+    };
+
+    view()
+        .w_full()
+        .min_w(px(0.))
+        .gap_4()
+        .child(engines_section)
+        .child(effort_or_orch_section)
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.))
+                .gap_2()
+                .child(section_header("MODEL", Some(refresh_btn)))
+                .child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.))
+                        .min_h(px(42.))
+                        .px_3()
+                        .rounded(px(10.))
+                        .bg(INSET)
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            icon_tinted(Icon::Search, MUTED)
+                                .w(px(15.))
+                                .h(px(15.))
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            nsh_base::input()
+                                .value(move || filter_query.get())
+                                .on_change(move |v: &str| filter_query.set(v.to_owned()))
+                                .placeholder("Filter models…")
+                                .w_full()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .min_h(px(42.))
+                                .py_0()
+                                .bg(CLEAR)
+                                .text_size(px(MOBILE_BODY))
+                                .text_color(TEXT),
+                        )
+                        .child(when(
+                            move || !filter_query.with(String::is_empty),
+                            move || {
+                                press_target()
+                                    .w(px(28.))
+                                    .h(px(28.))
+                                    .rounded_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .active(|s| s.opacity(0.65))
+                                    .accessibility_label(Some(SharedString::from("Clear filter")))
+                                    .child(icon_tinted(Icon::Close, MUTED).w(px(13.)).h(px(13.)))
+                                    .on_press(move |_: &()| {
+                                        trigger_haptic(Haptic::Selection);
+                                        filter_query.set(String::new());
+                                    })
+                            },
+                        )),
+                )
+                .child(model_list_section),
+        )
 }
 
 fn open_thread_settings(
@@ -3553,10 +4881,14 @@ fn handle_workbench_action(
     m: &ChatThreadViewModel,
     action: &str,
     bot_settings_open: Signal<bool>,
+    quick_model_picker_open: Signal<bool>,
 ) {
     trigger_haptic(Haptic::Selection);
     match action {
-        "bot_settings" | "channel_bindings" | "switch_engine" | "rename" | "delete" => {
+        "switch_engine" => {
+            open_quick_model_picker(ui, &m.host_id, quick_model_picker_open);
+        }
+        "bot_settings" | "channel_bindings" | "rename" | "delete" => {
             open_thread_settings(ui, state, m, bot_settings_open);
         }
         "archive" => {
@@ -3674,7 +5006,7 @@ pub(super) fn embedded_thread_view_with_settings(
     state: MobileState,
     thread_id: String,
     top_slot: Option<AnyElement>,
-    bot_settings_open: Signal<bool>,
+    quick_model_picker_open: Signal<bool>,
 ) -> View {
     let init_host = ui
         .snapshot
@@ -3684,7 +5016,16 @@ pub(super) fn embedded_thread_view_with_settings(
         let tid = thread_id.clone();
         move || build_thread_view_model(ui, &tid)
     });
-    thread_view_inner(ui, state, thread_id, model, bot_settings_open, top_slot)
+    let bot_settings_open = signal(false);
+    thread_view_inner(
+        ui,
+        state,
+        thread_id,
+        model,
+        bot_settings_open,
+        quick_model_picker_open,
+        top_slot,
+    )
 }
 
 /// Pushed mobile Chat thread page (`MobileRoute::Chat { thread_id }`).
@@ -3710,8 +5051,25 @@ pub fn pushed_page(ui: Ui, state: MobileState, thread_id: String) -> impl IntoEl
         false
     };
     let bot_settings_open = signal(initial_drawer_open);
-    let body = thread_view_inner(ui, state, thread_id.clone(), model, bot_settings_open, None);
-    pushed_page_shell(ui, state, thread_id, model, bot_settings_open, body)
+    let quick_model_picker_open = signal(false);
+    let body = thread_view_inner(
+        ui,
+        state,
+        thread_id.clone(),
+        model,
+        bot_settings_open,
+        quick_model_picker_open,
+        None,
+    );
+    pushed_page_shell(
+        ui,
+        state,
+        thread_id,
+        model,
+        bot_settings_open,
+        quick_model_picker_open,
+        body,
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3958,6 +5316,7 @@ fn thread_view_inner(
     thread_id: String,
     model: Memo<ChatThreadViewModel>,
     bot_settings_open: Signal<bool>,
+    quick_model_picker_open: Signal<bool>,
     top_slot: Option<AnyElement>,
 ) -> View {
     // Retry loading ACP runtimes whenever the active thread's host changes or reconnects.
@@ -6989,15 +8348,102 @@ fn thread_view_inner(
                             .line_height(px(21.))
                             .text_color(TEXT),
                     );
+                let composer_model_pill = {
+                    let pill_state = computed(move || {
+                        model.with(|m| {
+                            (
+                                m.external_channel.is_some(),
+                                m.bot_acp_agent.clone(),
+                                m.acp_label.clone(),
+                            )
+                        })
+                    });
+                    dynamic(move || {
+                        let (is_external, agent, acp_label) = pill_state.get();
+                        if is_external || acp_label.trim().is_empty() {
+                            return view().hidden().into_element();
+                        }
+                        view()
+                            .w_full()
+                            .min_w(px(0.))
+                            .flex_row()
+                            .items_center()
+                            .justify_start()
+                            .child(
+                                press_target()
+                                    .app_class(motion::CONTROL_TRANSITION)
+                                    .min_h(px(44.))
+                                    .max_w(Percentage(1.0))
+                                    .min_w(px(0.))
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_start()
+                                    .cursor_pointer()
+                                    .active(|s| s.opacity(0.72).scale(0.98))
+                                    .accessibility_label(Some(SharedString::from(
+                                        "Quick switch model",
+                                    )))
+                                    .child(
+                                        view()
+                                            .h(px(30.))
+                                            .max_w(Percentage(1.0))
+                                            .min_w(px(0.))
+                                            .px_2p5()
+                                            .rounded_full()
+                                            .bg(SURFACE)
+                                            .overflow_hidden()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .pointer_events(PointerEvents::None)
+                                            .child(
+                                                icon_tinted(
+                                                    crate::runtimes::agent_icon(&agent),
+                                                    MUTED,
+                                                )
+                                                .w(px(13.))
+                                                .h(px(13.))
+                                                .flex_shrink_0(),
+                                            )
+                                            .child(
+                                                text(acp_label)
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(TEXT)
+                                                    .truncate()
+                                                    .min_w(px(0.)),
+                                            )
+                                            .child(
+                                                icon_tinted(Icon::ChevronDown, MUTED)
+                                                    .w(px(12.))
+                                                    .h(px(12.))
+                                                    .flex_shrink_0(),
+                                            ),
+                                    )
+                                    .on_press(move |_: &()| {
+                                        trigger_haptic(Haptic::Selection);
+                                        let host_id = model.with_untracked(|m| m.host_id.clone());
+                                        open_quick_model_picker(
+                                            ui,
+                                            &host_id,
+                                            quick_model_picker_open,
+                                        );
+                                    }),
+                            )
+                            .into_element()
+                    })
+                };
                 view()
                     .app_class("canban-mobile-bottom-safe")
                     .label("Chat composer")
                     .w_full()
                     .flex_shrink_0()
                     .px_3()
-                    .pt_1p5()
+                    .pt_0p5()
                     .pb(bottom_pad)
                     .bg(BACKGROUND)
+                    .gap_0p5()
+                    .child(composer_model_pill)
                     .child(
                         view()
                             .w_full()
@@ -7027,6 +8473,22 @@ fn thread_view_inner(
                     .into_element()
             })
         })
+        .child(dynamic(move || {
+            if quick_model_picker_open.get() {
+                let close_cb: Rc<dyn Fn()> = Rc::new(move || {
+                    let _ = quick_model_picker_open.try_set(false);
+                });
+                mobile_sheet(
+                    "Model".to_owned(),
+                    true,
+                    close_cb,
+                    quick_model_picker_sheet_body(ui, model, quick_model_picker_open),
+                )
+                .into_element()
+            } else {
+                view().hidden().into_element()
+            }
+        }))
         .child(dynamic(move || {
             if bot_settings_open.get() {
                 let m = model.get_untracked();
@@ -7061,6 +8523,7 @@ fn chat_actions_sheet_body(
     state: MobileState,
     m: ChatThreadViewModel,
     bot_settings_open: Signal<bool>,
+    quick_model_picker_open: Signal<bool>,
     actions_sheet_open: Signal<bool>,
 ) -> View {
     let mut actions: Vec<(&'static str, &'static str, Icon, bool)> = Vec::new();
@@ -7115,7 +8578,14 @@ fn chat_actions_sheet_body(
                 )
                 .on_press(move |_: &()| {
                     let _ = actions_sheet_open.try_set(false);
-                    handle_workbench_action(ui, state, &m_row, action_id, bot_settings_open);
+                    handle_workbench_action(
+                        ui,
+                        state,
+                        &m_row,
+                        action_id,
+                        bot_settings_open,
+                        quick_model_picker_open,
+                    );
                 })
                 .into_element()
         })
@@ -7130,6 +8600,7 @@ fn pushed_page_shell(
     thread_id: String,
     model: Memo<ChatThreadViewModel>,
     bot_settings_open: Signal<bool>,
+    quick_model_picker_open: Signal<bool>,
     body: View,
 ) -> impl IntoElement {
     let actions_sheet_open = signal(false);
@@ -7158,7 +8629,14 @@ fn pushed_page_shell(
                 "Actions".to_owned(),
                 true,
                 close_cb,
-                chat_actions_sheet_body(ui, state, m, bot_settings_open, actions_sheet_open),
+                chat_actions_sheet_body(
+                    ui,
+                    state,
+                    m,
+                    bot_settings_open,
+                    quick_model_picker_open,
+                    actions_sheet_open,
+                ),
             )
             .into_element()
         }));
@@ -7192,157 +8670,209 @@ fn pushed_page_shell(
 
     if is_ios() {
         let scope_ios = scope_host_id.clone();
-        page = page.header_right_items(move || {
-            let m = model.get();
-            let host_scope = if m.host_id.trim().is_empty() {
-                scope_ios.as_deref()
-            } else {
-                Some(m.host_id.as_str())
-            };
-            if let Some(ext) = m.external_channel {
-                let bound_bot_id = m.bot_id.clone().unwrap_or_else(|| {
-                    ui.snapshot.with_untracked(|s| {
-                        qualify_bot_id_for_host(s, &m.host_id, &ext.bound_bot_id)
-                    })
-                });
-                let mut header_items = vec![
-                    HeaderItem::symbol("gearshape")
-                        .key("chat-bot-settings")
-                        .label("Bot Settings")
-                        .on_press(move || {
-                            trigger_haptic(Haptic::Selection);
-                            state.open_sheet(MobileSheet::BotSettings(bound_bot_id.clone()));
+        page =
+            page.header_right_items(move || {
+                let m = model.get();
+                let host_scope = if m.host_id.trim().is_empty() {
+                    scope_ios.as_deref()
+                } else {
+                    Some(m.host_id.as_str())
+                };
+                if let Some(ext) = m.external_channel {
+                    let bound_bot_id = m.bot_id.clone().unwrap_or_else(|| {
+                        ui.snapshot.with_untracked(|s| {
+                            qualify_bot_id_for_host(s, &m.host_id, &ext.bound_bot_id)
+                        })
+                    });
+                    let mut header_items = vec![
+                        HeaderItem::symbol("gearshape")
+                            .key("chat-bot-settings")
+                            .label("Bot Settings")
+                            .on_press(move || {
+                                trigger_haptic(Haptic::Selection);
+                                state.open_sheet(MobileSheet::BotSettings(bound_bot_id.clone()));
+                            }),
+                    ];
+                    if let Some(item) = ios_header_reconnect_item(ui, state, host_scope) {
+                        header_items.push(item);
+                    }
+                    return header_items;
+                }
+                let is_conv = m.is_conversation;
+                let mut items: Vec<MenuItem> = Vec::new();
+                if !is_conv {
+                    let m_bot = m.clone();
+                    items.push(MenuItem::new("Bot Settings").symbol("gearshape").on_select(
+                        move || {
+                            handle_workbench_action(
+                                ui,
+                                state,
+                                &m_bot,
+                                "bot_settings",
+                                bot_settings_open,
+                                quick_model_picker_open,
+                            )
+                        },
+                    ));
+                }
+                let m_eng = m.clone();
+                items.push(
+                    MenuItem::new("Switch Engine / Model")
+                        .symbol("slider.horizontal.3")
+                        .on_select(move || {
+                            handle_workbench_action(
+                                ui,
+                                state,
+                                &m_eng,
+                                "switch_engine",
+                                bot_settings_open,
+                                quick_model_picker_open,
+                            )
                         }),
+                );
+                if is_conv {
+                    let m_ren = m.clone();
+                    let m_arc = m.clone();
+                    let m_del = m.clone();
+                    items.push(MenuItem::new("Rename").symbol("pencil").on_select(move || {
+                        handle_workbench_action(
+                            ui,
+                            state,
+                            &m_ren,
+                            "rename",
+                            bot_settings_open,
+                            quick_model_picker_open,
+                        )
+                    }));
+                    items.push(MenuItem::new("Archive").symbol("archivebox").on_select(
+                        move || {
+                            handle_workbench_action(
+                                ui,
+                                state,
+                                &m_arc,
+                                "archive",
+                                bot_settings_open,
+                                quick_model_picker_open,
+                            )
+                        },
+                    ));
+                    items.push(MenuItem::new("Delete").symbol("trash").on_select(move || {
+                        handle_workbench_action(
+                            ui,
+                            state,
+                            &m_del,
+                            "delete",
+                            bot_settings_open,
+                            quick_model_picker_open,
+                        )
+                    }));
+                }
+                let m_promote = m.clone();
+                items.push(
+                    MenuItem::new("Promote to Card")
+                        .symbol("arrow.up.right.square")
+                        .on_select(move || {
+                            handle_workbench_action(
+                                ui,
+                                state,
+                                &m_promote,
+                                "promote_to_card",
+                                bot_settings_open,
+                                quick_model_picker_open,
+                            )
+                        }),
+                );
+                let m_new_ctx = m.clone();
+                items.push(
+                    MenuItem::new("New Context")
+                        .symbol("arrow.clockwise")
+                        .on_select(move || {
+                            handle_workbench_action(
+                                ui,
+                                state,
+                                &m_new_ctx,
+                                "new_context",
+                                bot_settings_open,
+                                quick_model_picker_open,
+                            )
+                        }),
+                );
+                let m_link = m.clone();
+                items.push(
+                    MenuItem::new("Copy Link")
+                        .symbol("link")
+                        .on_select(move || {
+                            handle_workbench_action(
+                                ui,
+                                state,
+                                &m_link,
+                                "copy_link",
+                                bot_settings_open,
+                                quick_model_picker_open,
+                            )
+                        }),
+                );
+                let m_board = m.clone();
+                items.push(
+                    MenuItem::new("Board")
+                        .symbol("rectangle.3.group")
+                        .on_select(move || {
+                            handle_workbench_action(
+                                ui,
+                                state,
+                                &m_board,
+                                "board",
+                                bot_settings_open,
+                                quick_model_picker_open,
+                            )
+                        }),
+                );
+                if thread_diff_card_id(ui, &m).is_some() {
+                    let m_diff = m.clone();
+                    items.push(
+                        MenuItem::new("Diff")
+                            .symbol("arrow.left.arrow.right")
+                            .on_select(move || {
+                                handle_workbench_action(
+                                    ui,
+                                    state,
+                                    &m_diff,
+                                    "diff",
+                                    bot_settings_open,
+                                    quick_model_picker_open,
+                                )
+                            }),
+                    );
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let m_shell = m.clone();
+                    items.push(
+                        MenuItem::new("Shell")
+                            .symbol("terminal")
+                            .on_select(move || {
+                                handle_workbench_action(
+                                    ui,
+                                    state,
+                                    &m_shell,
+                                    "shell",
+                                    bot_settings_open,
+                                    quick_model_picker_open,
+                                )
+                            }),
+                    );
+                }
+                let mut header_items = vec![
+                    HeaderItem::symbol("ellipsis.circle")
+                        .key("chat-workbench-menu")
+                        .label("Actions")
+                        .menu(items),
                 ];
                 if let Some(item) = ios_header_reconnect_item(ui, state, host_scope) {
                     header_items.push(item);
                 }
-                return header_items;
-            }
-            let is_conv = m.is_conversation;
-            let mut items: Vec<MenuItem> = Vec::new();
-            if !is_conv {
-                let m_bot = m.clone();
-                items.push(MenuItem::new("Bot Settings").symbol("gearshape").on_select(
-                    move || {
-                        handle_workbench_action(
-                            ui,
-                            state,
-                            &m_bot,
-                            "bot_settings",
-                            bot_settings_open,
-                        )
-                    },
-                ));
-            }
-            let m_eng = m.clone();
-            items.push(
-                MenuItem::new("Switch Engine / Model")
-                    .symbol("slider.horizontal.3")
-                    .on_select(move || {
-                        handle_workbench_action(
-                            ui,
-                            state,
-                            &m_eng,
-                            "switch_engine",
-                            bot_settings_open,
-                        )
-                    }),
-            );
-            if is_conv {
-                let m_ren = m.clone();
-                let m_arc = m.clone();
-                let m_del = m.clone();
-                items.push(MenuItem::new("Rename").symbol("pencil").on_select(move || {
-                    handle_workbench_action(ui, state, &m_ren, "rename", bot_settings_open)
-                }));
-                items.push(
-                    MenuItem::new("Archive")
-                        .symbol("archivebox")
-                        .on_select(move || {
-                            handle_workbench_action(ui, state, &m_arc, "archive", bot_settings_open)
-                        }),
-                );
-                items.push(MenuItem::new("Delete").symbol("trash").on_select(move || {
-                    handle_workbench_action(ui, state, &m_del, "delete", bot_settings_open)
-                }));
-            }
-            let m_promote = m.clone();
-            items.push(
-                MenuItem::new("Promote to Card")
-                    .symbol("arrow.up.right.square")
-                    .on_select(move || {
-                        handle_workbench_action(
-                            ui,
-                            state,
-                            &m_promote,
-                            "promote_to_card",
-                            bot_settings_open,
-                        )
-                    }),
-            );
-            let m_new_ctx = m.clone();
-            items.push(
-                MenuItem::new("New Context")
-                    .symbol("arrow.clockwise")
-                    .on_select(move || {
-                        handle_workbench_action(
-                            ui,
-                            state,
-                            &m_new_ctx,
-                            "new_context",
-                            bot_settings_open,
-                        )
-                    }),
-            );
-            let m_link = m.clone();
-            items.push(
-                MenuItem::new("Copy Link")
-                    .symbol("link")
-                    .on_select(move || {
-                        handle_workbench_action(ui, state, &m_link, "copy_link", bot_settings_open)
-                    }),
-            );
-            let m_board = m.clone();
-            items.push(
-                MenuItem::new("Board")
-                    .symbol("rectangle.3.group")
-                    .on_select(move || {
-                        handle_workbench_action(ui, state, &m_board, "board", bot_settings_open)
-                    }),
-            );
-            if thread_diff_card_id(ui, &m).is_some() {
-                let m_diff = m.clone();
-                items.push(
-                    MenuItem::new("Diff")
-                        .symbol("arrow.left.arrow.right")
-                        .on_select(move || {
-                            handle_workbench_action(ui, state, &m_diff, "diff", bot_settings_open)
-                        }),
-                );
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                let m_shell = m.clone();
-                items.push(
-                    MenuItem::new("Shell")
-                        .symbol("terminal")
-                        .on_select(move || {
-                            handle_workbench_action(ui, state, &m_shell, "shell", bot_settings_open)
-                        }),
-                );
-            }
-            let mut header_items = vec![
-                HeaderItem::symbol("ellipsis.circle")
-                    .key("chat-workbench-menu")
-                    .label("Actions")
-                    .menu(items),
-            ];
-            if let Some(item) = ios_header_reconnect_item(ui, state, host_scope) {
-                header_items.push(item);
-            }
-            header_items
-        });
+                header_items
+            });
     } else {
         let center = dynamic(move || {
             let m = model.get();
@@ -7473,8 +9003,8 @@ fn pushed_page_shell(
                     .children(subtitle_row)
                     .on_press(move |_: &()| {
                         trigger_haptic(Haptic::Selection);
-                        let m = model.get_untracked();
-                        open_thread_settings(ui, state, &m, bot_settings_open);
+                        let host_id = model.with_untracked(|m| m.host_id.clone());
+                        open_quick_model_picker(ui, &host_id, quick_model_picker_open);
                     })
                     .into_element()
             }

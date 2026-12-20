@@ -111,6 +111,7 @@ fn build_runtimes_state() -> AcpRuntimesState {
         supports_orchestrator: id == "agy",
         orchestration_caps: Some(RuntimeOrchestrationCaps::for_catalog_id(id)),
         capabilities: None,
+        probe_error: None,
     };
     AcpRuntimesState {
         default_acp_agent: "agy".to_owned(),
