@@ -17,10 +17,11 @@ pub const AGY_DEFAULT_WORKER_MODEL: &str = "gemini-4-hydrogen";
 const AGY_PLANNER_MODEL_IDS: &[&str] = &[
     "gemini-4-neon",
     "gemini-4-carbon",
+    "gemini-helium",
     "gemini-4-argon",
     "claude-opus-5-5",
 ];
-const AGY_WORKER_MODEL_IDS: &[&str] = &["gemini-4-hydrogen", "claude-sonnet-5-5"];
+const AGY_WORKER_MODEL_IDS: &[&str] = &["gemini-4-hydrogen", "gemini-helium", "claude-sonnet-5-5"];
 
 fn is_false(v: &bool) -> bool {
     !*v
@@ -36,8 +37,8 @@ pub struct ModelOption {
     /// - `Some(levels)`: exact effort levels supported by this model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supported_efforts: Option<Vec<String>>,
-    /// Exact display labels per effort level (e.g. `"xhigh" -> "Gemini 4 Neon (XHigh)"`),
-    /// required by `agy --settings.orchestrator.{planner,executor}`.
+    /// Exact display labels per effort level (e.g. `"xhigh" -> "Gemini Neon (XHigh)"`),
+    /// required by `agy --settings '{"orchestrator":{"planner":...,"executor":...}}'`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub effort_labels: BTreeMap<String, String>,
 }
@@ -46,6 +47,24 @@ const AGY_EFFORT_ORDER: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 pub fn known_agy_models(fallback: &[ModelOption]) -> Vec<ModelOption> {
     fallback.to_vec()
+}
+
+/// Merge dynamically probed `agy` models ahead of built-in fallback models so live labels
+/// (including newly released models such as `gemini-helium`) always take precedence while
+/// preserving fallback entries for unprobed models and missing `effort_labels`.
+pub fn merge_agy_models(probed: &[ModelOption], fallback: &[ModelOption]) -> Vec<ModelOption> {
+    let mut merged = collapse_agy_models(probed.to_vec());
+    let collapsed_fallback = collapse_agy_models(fallback.to_vec());
+    for fb in collapsed_fallback {
+        if let Some(existing) = merged.iter_mut().find(|m| m.id == fb.id) {
+            for (eff, label) in fb.effort_labels {
+                existing.effort_labels.entry(eff).or_insert(label);
+            }
+        } else {
+            merged.push(fb);
+        }
+    }
+    merged
 }
 
 /// Split an Antigravity (`agy`) model ID into `(base_family, effort_suffix)` when it ends
@@ -206,25 +225,26 @@ pub fn collapse_agy_models(models: Vec<ModelOption>) -> Vec<ModelOption> {
 }
 
 fn filter_agy_role_models(models: &[ModelOption], preferred_ids: &[&str]) -> Vec<ModelOption> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(models.len());
+    let mut seen = BTreeSet::new();
+    let is_selectable = |opt: &ModelOption| {
+        let id = opt.id.trim();
+        !id.is_empty()
+            && !is_orchestrator_model_id(id)
+            && !id.to_ascii_lowercase().contains("orchestrator")
+    };
     for id in preferred_ids {
         if let Some(m) = models
             .iter()
-            .find(|opt| opt.id == *id && !is_orchestrator_model_id(&opt.id))
+            .find(|opt| opt.id == *id && is_selectable(opt))
+            && seen.insert(m.id.clone())
         {
             out.push(m.clone());
         }
     }
-    if out.is_empty() {
-        for m in models {
-            if !is_orchestrator_model_id(&m.id)
-                && !m.id.to_ascii_lowercase().contains("orchestrator")
-                && m.supported_efforts
-                    .as_ref()
-                    .is_none_or(|levels| !levels.is_empty())
-            {
-                out.push(m.clone());
-            }
+    for m in models {
+        if is_selectable(m) && seen.insert(m.id.clone()) {
+            out.push(m.clone());
         }
     }
     out
@@ -424,20 +444,24 @@ fn m(items: &[(&str, &str)]) -> Vec<ModelOption> {
 
 fn agy_default_models() -> Vec<ModelOption> {
     let list = m(&[
-        ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
-        ("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"),
-        ("gemini-4-neon-medium", "Gemini 4 Neon (Medium)"),
-        ("gemini-4-neon-low", "Gemini 4 Neon (Low)"),
-        ("gemini-4-carbon-high", "Gemini 4 Carbon (High)"),
-        ("gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)"),
-        ("gemini-4-carbon-low", "Gemini 4 Carbon (Low)"),
+        ("gemini-4-neon-high", "Gemini Neon (High)"),
+        ("gemini-4-neon-xhigh", "Gemini Neon (XHigh)"),
+        ("gemini-4-neon-medium", "Gemini Neon (Medium)"),
+        ("gemini-4-neon-low", "Gemini Neon (Low)"),
+        ("gemini-4-carbon-high", "Gemini Carbon (High)"),
+        ("gemini-4-carbon-medium", "Gemini Carbon (Medium)"),
+        ("gemini-4-carbon-low", "Gemini Carbon (Low)"),
+        ("gemini-helium-high", "Gemini Helium (High)"),
+        ("gemini-helium-xhigh", "Gemini Helium (XHigh)"),
+        ("gemini-helium-medium", "Gemini Helium (Medium)"),
+        ("gemini-helium-low", "Gemini Helium (Low)"),
         ("gemini-4-argon-high", "Gemini 4 Argon (High)"),
         ("gemini-4-argon-medium", "Gemini 4 Argon (Medium)"),
         ("gemini-4-argon-low", "Gemini 4 Argon (Low)"),
-        ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"),
-        ("gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen (XHigh)"),
-        ("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
-        ("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"),
+        ("gemini-4-hydrogen-high", "Gemini Hydrogen (High)"),
+        ("gemini-4-hydrogen-xhigh", "Gemini Hydrogen (XHigh)"),
+        ("gemini-4-hydrogen-medium", "Gemini Hydrogen (Medium)"),
+        ("gemini-4-hydrogen-low", "Gemini Hydrogen (Low)"),
         ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
         ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
         ("gemini-pro-orchestrator-argon", "Orchestrator (Argon)"),
@@ -1745,21 +1769,34 @@ mod tests {
         let planners = agy_orchestrator_planner_models(&agy_models);
         let planner_ids: Vec<&str> = planners.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(
-            planner_ids,
-            vec![
+            &planner_ids[..5],
+            &[
                 "gemini-4-neon",
                 "gemini-4-carbon",
+                "gemini-helium",
                 "gemini-4-argon",
-                "claude-opus-5-5"
+                "claude-opus-5-5",
             ]
         );
+        assert!(planner_ids.contains(&"gemini-4-hydrogen"));
+        assert!(planner_ids.contains(&"claude-sonnet-5-5"));
+        assert!(!planner_ids.contains(&"orchestrator"));
 
         let workers = agy_orchestrator_worker_models(&agy_models);
         let worker_ids: Vec<&str> = workers.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(worker_ids, vec!["gemini-4-hydrogen", "claude-sonnet-5-5"]);
+        assert_eq!(
+            &worker_ids[..3],
+            &["gemini-4-hydrogen", "gemini-helium", "claude-sonnet-5-5"]
+        );
+        assert!(worker_ids.contains(&"gemini-4-neon"));
+        assert!(!worker_ids.contains(&"orchestrator"));
 
         assert_eq!(
             default_agy_effort_for_model(&agy_models, "gemini-4-neon").as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(
+            default_agy_effort_for_model(&agy_models, "gemini-helium").as_deref(),
             Some("xhigh")
         );
         assert_eq!(
@@ -1774,7 +1811,12 @@ mod tests {
         assert_eq!(
             resolve_agy_orchestrator_role_label(&agy_models, "gemini-4-neon", Some("xhigh"))
                 .as_deref(),
-            Some("Gemini 4 Neon (XHigh)")
+            Some("Gemini Neon (XHigh)")
+        );
+        assert_eq!(
+            resolve_agy_orchestrator_role_label(&agy_models, "gemini-helium", Some("high"))
+                .as_deref(),
+            Some("Gemini Helium (High)")
         );
         assert_eq!(
             resolve_agy_orchestrator_role_label(&agy_models, "claude-opus-5-5", None).as_deref(),
@@ -1783,7 +1825,7 @@ mod tests {
         assert_eq!(
             resolve_agy_orchestrator_role_label(&agy_models, "gemini-4-hydrogen", Some("medium"))
                 .as_deref(),
-            Some("Gemini 4 Hydrogen (Medium)")
+            Some("Gemini Hydrogen (Medium)")
         );
         assert_eq!(
             resolve_agy_orchestrator_role_label(&agy_models, "gemini-4-argon-low", None).as_deref(),

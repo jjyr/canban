@@ -350,7 +350,6 @@ impl AppServer {
         let default_acp_agent = self.default_acp_agent();
         let now_ms = self.now_ms();
         let archived_requested = p.get("archived").and_then(Value::as_bool);
-        let mut agent_changed = false;
         let thread = self.store.lock().unwrap().write_topic("chat", |db| {
             let mut thread = match db.get_chat_thread(&thread_id)? {
                 Some(th) => th,
@@ -423,7 +422,7 @@ impl AppServer {
                 .as_deref()
                 .and_then(|s| crate::bots::normalize_acp_agent_from_input(s, &cfg))
                 .unwrap_or(bot_default_agent);
-            agent_changed = p.get("acp_agent").is_some()
+            let agent_changed = p.get("acp_agent").is_some()
                 && !prev_effective_agent.eq_ignore_ascii_case(&next_effective_agent);
             if agent_changed {
                 if p.get("acp_model").is_none() {
@@ -466,8 +465,6 @@ impl AppServer {
         if archived_requested == Some(true) {
             let _ = self.cancel_acp_turn_inner(&thread.id);
             self.evict_live_session(&thread.id);
-        } else if agent_changed {
-            self.invalidate_thread_live_session(&thread.id);
         }
         drop(_thread_guard);
         if archived_requested == Some(true)

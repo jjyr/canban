@@ -164,6 +164,9 @@ pub struct AcpLaunchConfig {
     pub backend: AcpBackendKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program_override: Option<String>,
+    /// Arguments emitted BEFORE `backend.default_args()` (e.g. `agy --settings '{...}' acp --stdio`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pre_args: Vec<String>,
     #[serde(default)]
     pub extra_args: Vec<String>,
     pub cwd: PathBuf,
@@ -188,6 +191,7 @@ impl AcpLaunchConfig {
         Self {
             backend,
             program_override: None,
+            pre_args: Vec::new(),
             extra_args: Vec::new(),
             cwd: cwd.into(),
             extra_env: BTreeMap::new(),
@@ -232,6 +236,7 @@ impl AcpLaunchConfig {
                 self.backend.default_args()
             };
         let mut spec = CommandSpec::new(self.program())
+            .args(self.pre_args.iter().cloned())
             .args(default_args.iter().copied())
             .args(self.extra_args.iter().cloned())
             .cwd(self.cwd.clone());

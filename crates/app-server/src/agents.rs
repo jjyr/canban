@@ -1399,7 +1399,7 @@ mod model_probe_tests {
             .iter()
             .find(|m| m.id == "gemini-4-neon")
             .expect("static agy defaults should include gemini-4-neon");
-        assert_eq!(neon.label, "Gemini 4 Neon");
+        assert_eq!(neon.label, "Gemini Neon");
         assert_eq!(
             neon.supported_efforts,
             Some(vec![

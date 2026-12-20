@@ -32,7 +32,8 @@ pub use catalog::{
     ModelOption, agy_orchestrator_planner_models, agy_orchestrator_worker_models, builtin_catalog,
     catalog_entry_for_runtime, collapse_agy_models, default_agy_effort_for_model, display_name,
     herdr_template_runtime, identify_agent_process, identify_herdr_agent, known_agy_models,
-    model_supported_efforts, resolve_agy_orchestrator_role_label, split_agy_effort_suffix,
+    merge_agy_models, model_supported_efforts, resolve_agy_orchestrator_role_label,
+    split_agy_effort_suffix,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -908,6 +909,19 @@ pub fn command(
     fresh: bool,
     vars: &[(&str, &str)],
 ) -> Result<Vec<String>> {
+    command_with_agy_models(profile, session, fresh, vars, &[])
+}
+
+/// Expand arguments as individual values, preferring dynamically probed `agy` models
+/// (falling back to built-in catalog defaults) when resolving `agy --settings`
+/// orchestrator display labels and per-model effort capabilities.
+pub fn command_with_agy_models(
+    profile: &RuntimeConfig,
+    session: Option<&str>,
+    fresh: bool,
+    vars: &[(&str, &str)],
+    probed_agy_models: &[ModelOption],
+) -> Result<Vec<String>> {
     let base_args: Vec<String> = if !fresh && session.is_some() {
         ensure!(
             !profile.resume_command().is_empty(),
@@ -967,10 +981,13 @@ pub fn command(
     let uses_model_placeholder = base_args.iter().any(|a| a.contains("{model}"));
     let uses_effort_placeholder = base_args.iter().any(|a| a.contains("{effort}"));
     let catalog_meta = catalog_entry_for_runtime(profile);
-    let known_agy = catalog_meta
-        .as_ref()
-        .filter(|m| m.id == "agy")
-        .map(|m| known_agy_models(&m.default_models));
+    let known_agy = catalog_meta.as_ref().filter(|m| m.id == "agy").map(|m| {
+        if probed_agy_models.is_empty() {
+            known_agy_models(&m.default_models)
+        } else {
+            merge_agy_models(probed_agy_models, &m.default_models)
+        }
+    });
     let is_orchestrator = profile.is_orchestrator();
     let cli_model_val = if is_orchestrator {
         Some(AGY_ORCHESTRATOR_CLI_MODEL)
@@ -1144,10 +1161,21 @@ pub fn interactive_command(
     session: Option<&str>,
     vars: &[(&str, &str)],
 ) -> Result<Vec<String>> {
+    interactive_command_with_agy_models(profile, session, vars, &[])
+}
+
+/// Expand an interactive CLI Agent command with dynamically probed `agy` models taking
+/// precedence over built-in catalog defaults.
+pub fn interactive_command_with_agy_models(
+    profile: &RuntimeConfig,
+    session: Option<&str>,
+    vars: &[(&str, &str)],
+    probed_agy_models: &[ModelOption],
+) -> Result<Vec<String>> {
     let mut clean = profile.clone();
     clean.argv = Some(strip_prompt_args(profile.command()));
     clean.resume_argv = None;
-    command(&clean, session, true, vars)
+    command_with_agy_models(&clean, session, true, vars, probed_agy_models)
 }
 
 #[cfg(test)]
@@ -1437,7 +1465,7 @@ mod tests {
             .iter()
             .find(|m| m.id == "gemini-4-carbon")
             .unwrap();
-        assert_eq!(carbon.label, "Gemini 4 Carbon");
+        assert_eq!(carbon.label, "Gemini Carbon");
         assert_eq!(
             carbon.supported_efforts,
             Some(vec!["low".into(), "medium".into(), "high".into()])
@@ -1447,7 +1475,7 @@ mod tests {
             .iter()
             .find(|m| m.id == "gemini-4-hydrogen")
             .unwrap();
-        assert_eq!(hydrogen.label, "Gemini 4 Hydrogen");
+        assert_eq!(hydrogen.label, "Gemini Hydrogen");
         assert_eq!(
             hydrogen.supported_efforts,
             Some(vec![
@@ -1514,8 +1542,8 @@ mod tests {
         assert_eq!(
             settings_val["orchestrator"],
             json!({
-                "planner": "Gemini 4 Carbon (High)",
-                "executor": "Gemini 4 Hydrogen (High)"
+                "planner": "Gemini Carbon (High)",
+                "executor": "Gemini Hydrogen (High)"
             })
         );
 
@@ -1669,7 +1697,7 @@ mod tests {
             s_val["orchestrator"],
             json!({
                 "planner": "Claude Opus 5.5 (High)",
-                "executor": "Gemini 4 Hydrogen (High)"
+                "executor": "Gemini Hydrogen (High)"
             })
         );
         assert!(s_val["trustedWorkspaces"].is_array());
@@ -1731,8 +1759,8 @@ mod tests {
         assert_eq!(
             eff_settings["orchestrator"],
             json!({
-                "planner": "Gemini 4 Neon (High)",
-                "executor": "Gemini 4 Hydrogen (Low)"
+                "planner": "Gemini Neon (High)",
+                "executor": "Gemini Hydrogen (Low)"
             })
         );
 

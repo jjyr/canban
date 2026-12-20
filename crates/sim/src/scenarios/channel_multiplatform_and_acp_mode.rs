@@ -2514,9 +2514,10 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // 4f. Agy `orchestrator` end-to-end: Bot persistence, Conversation inheritance,
-        //     `--settings.orchestrator.{planner,executor}` CLI args + wire model resolution,
-        //     `chat.thread.update` override -> warm session eviction & respawn, and clean
-        //     clearing when switching model away from `orchestrator`.
+        //     `--settings '{"orchestrator":{"planner":...,"executor":...}}'` pre-args emitted
+        //     BEFORE `acp --stdio` + wire model resolution, `chat.thread.update` override ->
+        //     lazy warm session eviction & respawn, and clean clearing when switching model
+        //     away from `orchestrator`.
         let initial_orch = OrchestratorConfig {
             planner_model: Some("gemini-4-neon".to_owned()),
             planner_effort: Some("xhigh".to_owned()),
@@ -2607,17 +2608,32 @@ pub fn run(seed: u64) -> Result<u64> {
             "expected exactly 1 Agy launch for orchestrator Turn 1"
         );
         let orch_cfg_1 = &orch_launches_1[launches_before_orch_1];
+        let orch_spec_1 = orch_cfg_1.to_command_spec();
+        let orch_settings_1: Value =
+            if orch_cfg_1.pre_args.len() == 2 && orch_cfg_1.pre_args[0] == "--settings" {
+                serde_json::from_str(&orch_cfg_1.pre_args[1])
+                    .context("Turn 1 pre_args --settings must be valid JSON")?
+            } else {
+                bail!(
+                    "Turn 1 Agy orchestrator pre_args must be [\"--settings\", json], got: {:?}",
+                    orch_cfg_1.pre_args
+                );
+            };
         ensure!(
             orch_cfg_1.backend == AcpBackendKind::Agy
                 && orch_cfg_1.reasoning_effort.is_none()
                 && orch_cfg_1.model.as_deref() == Some("gemini-pro-orchestrator-neon")
-                && orch_cfg_1
-                    .extra_args
-                    .contains(&"--settings.orchestrator.planner=Gemini 4 Neon (XHigh)".to_owned())
-                && orch_cfg_1.extra_args.contains(
-                    &"--settings.orchestrator.executor=Gemini 4 Hydrogen (Medium)".to_owned()
-                ),
-            "Turn 1 Agy orchestrator launch config mismatch: {orch_cfg_1:?}"
+                && orch_cfg_1.extra_args.is_empty()
+                && orch_settings_1["orchestrator"]["planner"].as_str()
+                    == Some("Gemini 4 Neon (XHigh)")
+                && orch_settings_1["orchestrator"]["executor"].as_str()
+                    == Some("Gemini 4 Hydrogen (Medium)")
+                && orch_spec_1.args.len() >= 4
+                && orch_spec_1.args[0] == "--settings"
+                && orch_spec_1.args[2] == "acp"
+                && orch_spec_1.args[3] == "--stdio",
+            "Turn 1 Agy orchestrator launch config mismatch: cfg={orch_cfg_1:?} spec_args={:?}",
+            orch_spec_1.args
         );
         let orch_set_models_1 = &effort_transport.set_model_calls()[set_models_before_orch_1..];
         ensure!(
@@ -2682,17 +2698,32 @@ pub fn run(seed: u64) -> Result<u64> {
             orch_launches_2.len()
         );
         let orch_cfg_2 = &orch_launches_2[launches_before_orch_2];
+        let orch_spec_2 = orch_cfg_2.to_command_spec();
+        let orch_settings_2: Value =
+            if orch_cfg_2.pre_args.len() == 2 && orch_cfg_2.pre_args[0] == "--settings" {
+                serde_json::from_str(&orch_cfg_2.pre_args[1])
+                    .context("Turn 2 pre_args --settings must be valid JSON")?
+            } else {
+                bail!(
+                    "Turn 2 Agy orchestrator pre_args must be [\"--settings\", json], got: {:?}",
+                    orch_cfg_2.pre_args
+                );
+            };
         ensure!(
             orch_cfg_2.backend == AcpBackendKind::Agy
                 && orch_cfg_2.reasoning_effort.is_none()
                 && orch_cfg_2.model.as_deref() == Some("gemini-pro-orchestrator-neon")
-                && orch_cfg_2
-                    .extra_args
-                    .contains(&"--settings.orchestrator.planner=Gemini 4 Neon (Low)".to_owned())
-                && orch_cfg_2.extra_args.contains(
-                    &"--settings.orchestrator.executor=Gemini 4 Hydrogen (XHigh)".to_owned()
-                ),
-            "Turn 2 respawned Agy orchestrator launch config mismatch: {orch_cfg_2:?}"
+                && orch_cfg_2.extra_args.is_empty()
+                && orch_settings_2["orchestrator"]["planner"].as_str()
+                    == Some("Gemini 4 Neon (Low)")
+                && orch_settings_2["orchestrator"]["executor"].as_str()
+                    == Some("Gemini 4 Hydrogen (XHigh)")
+                && orch_spec_2.args.len() >= 4
+                && orch_spec_2.args[0] == "--settings"
+                && orch_spec_2.args[2] == "acp"
+                && orch_spec_2.args[3] == "--stdio",
+            "Turn 2 respawned Agy orchestrator launch config mismatch: cfg={orch_cfg_2:?} spec_args={:?}",
+            orch_spec_2.args
         );
 
         // Switching model away from `orchestrator` clears `orchestrator` cleanly on both

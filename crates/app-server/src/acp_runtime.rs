@@ -275,9 +275,10 @@ fn resolve_effective_wire_model_id(
     )
 }
 
-fn build_agy_orchestrator_extra_args(
+fn build_agy_orchestrator_pre_args(
     orchestrator: Option<&canban_bots::OrchestratorConfig>,
     available_models: &[canban_acp::AcpModelOption],
+    probed_agy_models: &[canban_runtimes::ModelOption],
 ) -> Vec<String> {
     let Some(cfg) = orchestrator else {
         return Vec::new();
@@ -299,36 +300,82 @@ fn build_agy_orchestrator_extra_args(
             effort_labels: m.effort_labels,
         })
         .collect();
+    let merge_into = |target: &mut Vec<canban_runtimes::ModelOption>,
+                      incoming: Vec<canban_runtimes::ModelOption>| {
+        for item in incoming {
+            if let Some(existing) = target.iter_mut().find(|m| m.id == item.id) {
+                for (eff, label) in item.effort_labels {
+                    existing.effort_labels.entry(eff).or_insert(label);
+                }
+            } else {
+                target.push(item);
+            }
+        }
+    };
+    if !probed_agy_models.is_empty() {
+        merge_into(
+            &mut catalog_models,
+            canban_runtimes::collapse_agy_models(probed_agy_models.to_vec()),
+        );
+    }
     if let Some(agy_entry) = canban_runtimes::builtin_catalog()
         .into_iter()
         .find(|e| e.id == "agy")
     {
-        for bm in canban_runtimes::collapse_agy_models(agy_entry.default_models) {
-            if !catalog_models.iter().any(|m| m.id == bm.id) {
-                catalog_models.push(bm);
-            }
-        }
+        merge_into(
+            &mut catalog_models,
+            canban_runtimes::collapse_agy_models(agy_entry.default_models),
+        );
     }
-    let mut args = Vec::new();
-    if let Some(ref planner_model) = cfg.planner_model
-        && let Some(label) = canban_runtimes::resolve_agy_orchestrator_role_label(
+    let mut orch_obj = serde_json::Map::new();
+    let planner_label = if let Some(ref planner_model) = cfg.planner_model {
+        canban_runtimes::resolve_agy_orchestrator_role_label(
             &catalog_models,
             planner_model,
             cfg.planner_effort.as_deref(),
         )
-    {
-        args.push(format!("--settings.orchestrator.planner={label}"));
+    } else if let Some(ref planner_effort) = cfg.planner_effort {
+        canban_runtimes::resolve_agy_orchestrator_role_label(
+            &catalog_models,
+            canban_runtimes::AGY_DEFAULT_PLANNER_MODEL,
+            Some(planner_effort.as_str()),
+        )
+    } else {
+        None
+    };
+    if let Some(label) = planner_label {
+        orch_obj.insert("planner".to_owned(), serde_json::Value::String(label));
     }
-    if let Some(ref worker_model) = cfg.worker_model
-        && let Some(label) = canban_runtimes::resolve_agy_orchestrator_role_label(
+    let executor_label = if let Some(ref worker_model) = cfg.worker_model {
+        canban_runtimes::resolve_agy_orchestrator_role_label(
             &catalog_models,
             worker_model,
             cfg.worker_effort.as_deref(),
         )
-    {
-        args.push(format!("--settings.orchestrator.executor={label}"));
+    } else if let Some(ref worker_effort) = cfg.worker_effort {
+        canban_runtimes::resolve_agy_orchestrator_role_label(
+            &catalog_models,
+            canban_runtimes::AGY_DEFAULT_WORKER_MODEL,
+            Some(worker_effort.as_str()),
+        )
+    } else {
+        None
+    };
+    if let Some(label) = executor_label {
+        orch_obj.insert("executor".to_owned(), serde_json::Value::String(label));
     }
-    args
+    if orch_obj.is_empty() {
+        return Vec::new();
+    }
+    let mut root = serde_json::Map::new();
+    root.insert(
+        "orchestrator".to_owned(),
+        serde_json::Value::Object(orch_obj),
+    );
+    match serde_json::to_string(&serde_json::Value::Object(root)) {
+        Ok(json_str) => vec!["--settings".to_owned(), json_str],
+        Err(_) => Vec::new(),
+    }
 }
 
 const WARM_CANCEL_SETTLE_TIMEOUT_MS: u64 = 30_000;
@@ -2906,29 +2953,6 @@ impl AppServer {
         self.invalidate_bot_sessions(canonical);
     }
 
-    /// Evicts an idle live ACP session for `thread_id`, or transitions an active-turn live
-    /// session via `AgentEvent::Invalidate` so native steer is disabled and the stale session
-    /// is torn down when the active turn completes.
-    pub(crate) fn invalidate_thread_live_session(&self, thread_id: &str) {
-        let canonical = bots::canonical_thread_id(thread_id);
-        let removed = {
-            let mut live = self.acp_runtime.live_sessions.lock().unwrap();
-            if let Some(sess) = live.get_mut(canonical) {
-                if sess.phase.has_active_turn() {
-                    let _ = sess.phase.transition(AgentEvent::Invalidate);
-                    None
-                } else {
-                    live.remove(canonical)
-                }
-            } else {
-                None
-            }
-        };
-        if let Some(old) = removed {
-            self.cleanup_evicted_live_session(old, true);
-        }
-    }
-
     /// Invalidates all warm ACP sessions for `bot_id`, revokes their MCP tokens, and marks
     /// persisted idle sessions closed so the next turn rotates cleanly with updated config/memory.
     /// Any currently active turn is flagged `invalidated = true` and evicted on completion.
@@ -3954,20 +3978,35 @@ impl AppServer {
 
         // 1. Warm reuse -> 2. session/load -> 3. fallback session/new
         // Warm reuse requires an exact match on `source_trust` and `bot_id` (in addition to
-        // backend, profile, and cwd) so a `TrustedOwner` MCP token or another Bot's
-        // memory/instructions/policy can never leak across turns. If only `model`, `mode`,
-        // or `reasoning_effort` changed on a warm session, attempt live switching via
+        // backend, profile, cwd, and Agy orchestrator config) so a `TrustedOwner` MCP token or
+        // another Bot's memory/instructions/policy can never leak across turns. If only `model`,
+        // `mode`, or `reasoning_effort` changed on a warm session, attempt live switching via
         // `session/set_model` / `session/set_mode` / `set_reasoning_effort`; if unsupported,
         // evict and rotate cleanly on this turn.
+        let matches_live_config = |existing: &LiveAcpSession| {
+            existing.closed_reason.is_none()
+                && existing.backend_kind == backend_kind
+                && existing.profile_id == profile_id
+                && existing.bot_id == turn_bot_id
+                && existing.cwd == cwd
+                && existing.source_trust == req.source_trust
+                && (backend_kind != AcpBackendKind::Agy
+                    || existing.active_orchestrator == effective_orchestrator)
+        };
         let warm_candidate = if !req.force_new_context {
             // If the warm session for this thread is currently settling a `session/cancel`
-            // from `chat.cancel` or `chat.steer`, await its settlement with a bounded
-            // deterministic timeout so the next turn serializes cleanly onto the exact same
-            // warm ACP process without a cold respawn or dual-process race.
+            // from `chat.cancel` or `chat.steer` AND still matches this turn's engine/orchestrator
+            // config, await its settlement with a bounded deterministic timeout so the next turn
+            // serializes cleanly onto the exact same warm ACP process without a cold respawn or
+            // dual-process race. When the cancelling session no longer matches (e.g. engine or
+            // Agy orchestrator switched), skip waiting and evict it lazily below.
             let pending_cancel_rx = {
                 let live = self.acp_runtime.live_sessions.lock().unwrap();
                 live.get(&thread.id).and_then(|existing| {
-                    if existing.phase.is_cancelling() && !existing.phase.is_invalidated() {
+                    if existing.phase.is_cancelling()
+                        && !existing.phase.is_invalidated()
+                        && matches_live_config(existing)
+                    {
                         existing.cancelling.as_ref().map(|tx| {
                             (
                                 tx.subscribe(),
@@ -4025,15 +4064,7 @@ impl AppServer {
                 return Ok(());
             }
             let can_reuse = live.get(&thread.id).is_some_and(|existing| {
-                existing.phase.can_reuse_warm()
-                    && existing.closed_reason.is_none()
-                    && existing.backend_kind == backend_kind
-                    && existing.profile_id == profile_id
-                    && existing.bot_id == turn_bot_id
-                    && existing.cwd == cwd
-                    && existing.source_trust == req.source_trust
-                    && (backend_kind != AcpBackendKind::Agy
-                        || existing.active_orchestrator == effective_orchestrator)
+                existing.phase.can_reuse_warm() && matches_live_config(existing)
             });
             if can_reuse {
                 let existing = live.get_mut(&thread.id).unwrap();
@@ -4062,7 +4093,8 @@ impl AppServer {
             } else {
                 let displaced = if live.get(&thread.id).is_some_and(|e| {
                     !e.phase.has_active_turn()
-                        || (e.phase.is_invalidated() && e.phase.is_cancelling())
+                        || (e.phase.is_cancelling()
+                            && (e.phase.is_invalidated() || !matches_live_config(e)))
                 }) {
                     live.remove(&thread.id)
                 } else {
@@ -4436,11 +4468,13 @@ impl AppServer {
                     .as_deref()
                     .is_some_and(canban_bots::is_orchestrator_model_id)
             {
-                let orch_args = build_agy_orchestrator_extra_args(
+                let probed_agy = self.probed_agy_models();
+                let orch_args = build_agy_orchestrator_pre_args(
                     effective_orchestrator.as_ref(),
                     &cached_available_models,
+                    &probed_agy,
                 );
-                launch_cfg.extra_args.extend(orch_args);
+                launch_cfg.pre_args.extend(orch_args);
             }
 
             let transport = self.acp_runtime.transport();
@@ -7152,12 +7186,152 @@ impl AppServer {
         Ok(cancelled)
     }
 
+    /// Resolves the effective `(backend_kind, profile_id, effective_orchestrator)` configured for
+    /// `thread_id` under current DB/config state without mutating or tainting any live session.
+    fn resolve_thread_live_session_target(
+        &self,
+        thread_id: &str,
+        bot_override: Option<&str>,
+        profile_override: Option<&str>,
+    ) -> Option<(
+        AcpBackendKind,
+        String,
+        Option<canban_bots::OrchestratorConfig>,
+    )> {
+        let config = self.config();
+        let default_agent = self.default_acp_agent();
+        let (thread, bot_opt, matched_via_role_alias) = {
+            let store = self.store.lock().ok()?;
+            let db = store.db();
+            let thread = db.get_chat_thread(thread_id).ok()??;
+            let role_free_runtime = bot_override.is_none()
+                && profile_override
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+            let explicit_bot_id = if role_free_runtime {
+                None
+            } else {
+                bot_override
+                    .or(thread.bot_id.as_deref())
+                    .or(match &thread.owner {
+                        canban_bots::ThreadOwner::Bot { bot_id } => Some(bot_id.as_str()),
+                        canban_bots::ThreadOwner::Resource(_) => None,
+                    })
+            };
+            let (bot_opt, matched_via_role_alias) = match explicit_bot_id {
+                Some(bid) => {
+                    let cbid = bots::canonical_bot_id(bid);
+                    let found = db
+                        .get_bot(cbid)
+                        .ok()
+                        .flatten()
+                        .or_else(|| db.get_bot_by_slug(cbid).ok().flatten());
+                    (found, false)
+                }
+                None => {
+                    let candidate = profile_override
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(config.default_agent.as_str());
+                    let found = if candidate.is_empty() {
+                        None
+                    } else {
+                        let cbid = bots::canonical_bot_id(candidate);
+                        db.get_bot(cbid)
+                            .ok()
+                            .flatten()
+                            .or_else(|| db.get_bot_by_slug(cbid).ok().flatten())
+                    };
+                    let matched = found.is_some();
+                    (found, matched)
+                }
+            };
+            (thread, bot_opt, matched_via_role_alias)
+        };
+
+        let req_profile_id = profile_override.map(str::trim).filter(|s| !s.is_empty());
+        let req_matches_bot_alias = bot_opt
+            .as_ref()
+            .is_some_and(|b| req_profile_id.is_some_and(|rp| rp == b.id || rp == b.slug));
+        let thread_acp_agent = thread
+            .acp_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let bot_agent = || {
+            bot_opt
+                .as_ref()
+                .map(|b| {
+                    let agent = b.acp_agent.trim();
+                    if !agent.is_empty() {
+                        agent
+                    } else {
+                        b.profile_id.trim()
+                    }
+                })
+                .filter(|s| !s.is_empty())
+        };
+        let resolved_profile_id =
+            if matched_via_role_alias || req_matches_bot_alias || req_profile_id.is_none() {
+                thread_acp_agent
+                    .or_else(bot_agent)
+                    .or(req_profile_id)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| config.default_agent.clone())
+            } else {
+                req_profile_id
+                    .or(thread_acp_agent)
+                    .or_else(bot_agent)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| config.default_agent.clone())
+            };
+        let profile = self
+            .resolve_acp_runtime(&config, &resolved_profile_id)
+            .ok()?;
+        let backend_kind =
+            canban_runtimes::acp_backend_for_runtime(&profile).map(map_profile_backend)?;
+        let effective_orchestrator = if backend_kind == AcpBackendKind::Agy {
+            let agent_overridden = thread_overrides_bot_backend(
+                &thread,
+                bot_opt.as_ref(),
+                backend_kind,
+                &default_agent,
+                &config,
+            );
+            let thread_model = thread
+                .acp_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let bot_model = bot_opt
+                .as_ref()
+                .and_then(|b| b.model.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let raw_desired_model = thread_model
+                .or(if agent_overridden { None } else { bot_model })
+                .map(str::to_owned);
+            let thread_overrides_bot_model = thread_model
+                .is_some_and(|tm| !bot_model.is_some_and(|bm| bm.eq_ignore_ascii_case(tm)));
+            let inherit_bot_model_settings = !agent_overridden && !thread_overrides_bot_model;
+            resolve_effective_orchestrator(
+                &thread,
+                bot_opt.as_ref(),
+                raw_desired_model.as_deref(),
+                inherit_bot_model_settings,
+            )
+        } else {
+            None
+        };
+        Some((backend_kind, profile.id, effective_orchestrator))
+    }
+
     /// Attempts to claim a live `RunningPrompt` session for native in-turn steering (e.g. Codex
     /// `turn/steer`) without cancelling or respawning the process.
     ///
     /// Returns `Some((session, provider_session_id, active_msg_id))` when the live session is in
-    /// `RunningPrompt { supports_native_steer: true, invalidated: false }` and matches any
-    /// caller overrides.
+    /// `RunningPrompt { supports_native_steer: true, invalidated: false }` and matches the
+    /// thread's current configured engine/profile/orchestrator and any caller overrides.
     pub(crate) fn try_claim_native_steer(
         &self,
         thread_id: &str,
@@ -7166,9 +7340,27 @@ impl AppServer {
         cwd_override: Option<&str>,
     ) -> Option<(Arc<dyn StructuredSession>, String, String)> {
         let thread_id = bots::canonical_thread_id(thread_id);
+        {
+            let live_map = self.acp_runtime.live_sessions.lock().unwrap();
+            let entry = live_map.get(thread_id)?;
+            if !entry.phase.can_native_steer() || entry.closed_reason.is_some() {
+                return None;
+            }
+        }
+        let (desired_backend, desired_profile, desired_orchestrator) =
+            self.resolve_thread_live_session_target(thread_id, bot_override, profile_override)?;
+
         let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
         let entry = live_map.get_mut(thread_id)?;
         if !entry.phase.can_native_steer() || entry.closed_reason.is_some() {
+            return None;
+        }
+        if entry.backend_kind != desired_backend || entry.profile_id != desired_profile {
+            return None;
+        }
+        if desired_backend == AcpBackendKind::Agy
+            && entry.active_orchestrator != desired_orchestrator
+        {
             return None;
         }
         if let Some(bid) = bot_override
