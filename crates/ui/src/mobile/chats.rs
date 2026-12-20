@@ -2650,7 +2650,7 @@ fn resolve_model_display_name(agent: &str, model_id: &str, runtimes: &AcpRuntime
     trimmed.to_owned()
 }
 
-fn format_thread_acp_label(
+pub fn format_thread_acp_label(
     agent: &str,
     model: Option<&str>,
     effort: Option<&str>,
@@ -2897,7 +2897,16 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
         let inherited_bot_effort = if agent_overridden || model_overridden {
             None
         } else {
-            bot_default_effort.clone()
+            bot_default_effort.clone().or_else(|| {
+                let raw_model = bot_default_model.as_deref()?;
+                let raw_models = runtimes
+                    .runtime(&bot_acp_agent)
+                    .and_then(|r| r.capabilities.as_ref())
+                    .map(|c| c.models.as_slice())
+                    .unwrap_or(&[]);
+                chat_state::extract_collapsed_model_effort(raw_model, raw_models)
+                    .map(|(_, eff)| eff.to_owned())
+            })
         };
         let reasoning_effort = thread_reasoning_effort
             .clone()

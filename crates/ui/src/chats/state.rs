@@ -2690,8 +2690,9 @@ pub fn thread_effective_orchestrator(
 }
 
 /// Inherited Bot reasoning effort for `thread` (present only when `thread` has not overridden
-/// the Bot's engine or model).
-pub(crate) fn thread_inherited_bot_effort(
+/// the Bot's engine or model). Falls back to any legacy effort suffix embedded in `bot.model`
+/// (e.g. `gemini-4-neon-xhigh`) so the Effort picker's `Default (...)` matches the composer pill.
+pub fn thread_inherited_bot_effort(
     thread: &ChatThreadSummary,
     bot: Option<&Bot>,
     runtimes: &AcpRuntimesState,
@@ -2700,10 +2701,53 @@ pub(crate) fn thread_inherited_bot_effort(
     {
         return None;
     }
-    bot.and_then(|b| b.reasoning_effort.as_deref())
+    if let Some(eff) = bot
+        .and_then(|b| b.reasoning_effort.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+    {
+        return Some(eff.to_owned());
+    }
+    let bot_model = bot
+        .and_then(|b| b.model.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let agent = thread_effective_acp_agent(thread, bot, runtimes);
+    let raw_models = runtimes
+        .runtime(&agent)
+        .and_then(|r| r.capabilities.as_ref())
+        .map(|c| c.models.as_slice())
+        .unwrap_or(&[]);
+    extract_collapsed_model_effort(bot_model, raw_models).map(|(_, eff)| eff.to_owned())
+}
+
+/// Label for the `Default` effort segment in the desktop composer Effort picker:
+/// resolves inherited Bot effort first, otherwise falls back to the runtime/model default effort.
+pub fn thread_default_effort_button_label(
+    rt: Option<&AcpRuntimeEntry>,
+    effective_model: Option<&str>,
+    inherited_bot_effort: Option<&str>,
+    supported_efforts: &[String],
+) -> String {
+    let norm_effective_model = effective_model.map(|m| {
+        let collapsed = rt
+            .and_then(|r| r.capabilities.as_ref())
+            .map(|c| collapse_acp_model_options(&c.models))
+            .unwrap_or_default();
+        normalize_selected_model_id(m, &collapsed).to_owned()
+    });
+    let resolved_lbl = inherited_bot_effort
+        .filter(|e| is_effort_supported(supported_efforts, Some(e)))
+        .map(format_effort_label)
+        .or_else(|| {
+            resolve_effective_display_effort(rt, norm_effective_model.as_deref(), None)
+                .filter(|e| is_effort_supported(supported_efforts, Some(e)))
+                .map(|e| format_effort_label(&e))
+        });
+    match resolved_lbl.as_deref() {
+        Some(lbl) => format!("Default ({lbl})"),
+        None => "Default".to_owned(),
+    }
 }
 
 /// Inherited Bot orchestrator config for `thread` (present only when `thread` has not overridden

@@ -81,7 +81,10 @@ impl Entry {
             self.due_ms = None;
         }
         if changed {
-            self.updated = Some(self.updated.map_or(now_ms, |prev| prev.max(now_ms)));
+            self.updated = Some(
+                self.updated
+                    .map_or(now_ms, |prev| prev.saturating_add(1).max(now_ms)),
+            );
         }
         changed
     }
@@ -90,6 +93,9 @@ impl Entry {
 #[derive(Clone)]
 pub struct Service {
     entry: Arc<Mutex<Entry>>,
+    /// Serializes `on_update` hook delivery in exact state-mutation order without holding
+    /// `entry` while executing the callback. Always acquired OUTSIDE `entry.lock()`.
+    publish_lock: Arc<Mutex<()>>,
     clock: Arc<dyn Clock>,
     runner: Arc<dyn CommandRunner>,
 }
@@ -104,6 +110,7 @@ impl Service {
     pub fn with_deps(clock: Arc<dyn Clock>, runner: Arc<dyn CommandRunner>) -> Self {
         Self {
             entry: Arc::new(Mutex::new(Entry::default())),
+            publish_lock: Arc::new(Mutex::new(())),
             clock,
             runner,
         }
@@ -125,43 +132,49 @@ impl Service {
     /// prunes disabled providers (publishing an update) and bypasses cooldown/spacing to probe
     /// promptly whenever any provider transitions from disabled to enabled.
     pub fn on_config_changed(&self, config: Config) {
-        let now_ms = self.clock.now_ms();
         let enabled = enabled_providers(&config);
         let any_enabled = enabled.iter().any(|&v| v);
 
-        let (pruned_publish, should_run) = {
-            let mut e = self.entry.lock().unwrap();
-            let newly_enabled = has_newly_enabled_provider(e.last_enabled, enabled);
-            e.last_enabled = Some(enabled);
-            let pruned = e.prune_disabled(enabled, now_ms);
+        let should_run = {
+            let _pub_guard = self.publish_lock.lock().unwrap();
+            let now_ms = self.clock.now_ms();
+            let (pruned_publish, should_run) = {
+                let mut e = self.entry.lock().unwrap();
+                let newly_enabled = has_newly_enabled_provider(e.last_enabled, enabled);
+                e.last_enabled = Some(enabled);
+                let pruned = e.prune_disabled(enabled, now_ms);
 
-            if !any_enabled {
-                e.pending_refresh = None;
-                let publish = pruned.then(|| (e.on_update.clone(), e.payload()));
-                (publish, false)
-            } else if newly_enabled {
-                e.due_ms = None;
-                e.access_blocked = false;
-                if e.busy {
-                    e.pending_refresh = Some(config.clone());
+                if !any_enabled {
+                    e.pending_refresh = None;
                     let publish = pruned.then(|| (e.on_update.clone(), e.payload()));
                     (publish, false)
+                } else if newly_enabled {
+                    e.due_ms = None;
+                    e.access_blocked = false;
+                    if e.busy {
+                        e.pending_refresh = Some(config.clone());
+                        let publish = pruned.then(|| (e.on_update.clone(), e.payload()));
+                        (publish, false)
+                    } else {
+                        let publish = (pruned && self.runner.is_system())
+                            .then(|| (e.on_update.clone(), e.payload()));
+                        e.busy = true;
+                        e.requested_ms = Some(now_ms);
+                        (publish, true)
+                    }
                 } else {
-                    let publish = (pruned && self.runner.is_system())
-                        .then(|| (e.on_update.clone(), e.payload()));
-                    e.busy = true;
-                    e.requested_ms = Some(now_ms);
-                    (publish, true)
+                    if e.busy && e.pending_refresh.is_some() {
+                        e.pending_refresh = Some(config.clone());
+                    }
+                    let publish = pruned.then(|| (e.on_update.clone(), e.payload()));
+                    (publish, false)
                 }
-            } else {
-                let publish = pruned.then(|| (e.on_update.clone(), e.payload()));
-                (publish, false)
+            };
+            if let Some((Some(hook), payload)) = pruned_publish {
+                hook(payload);
             }
+            should_run
         };
-
-        if let Some((Some(hook), payload)) = pruned_publish {
-            hook(payload);
-        }
 
         if should_run {
             self.dispatch_probe(config);
@@ -169,51 +182,54 @@ impl Service {
     }
 
     pub fn request(&self, config: Config, refresh: bool) -> Value {
-        let now_ms = self.clock.now_ms();
         let enabled = enabled_providers(&config);
         let any_enabled = enabled.iter().any(|&v| v);
 
-        let (pruned_publish, should_run) = {
-            let mut e = self.entry.lock().unwrap();
-            let newly_enabled = has_newly_enabled_provider(e.last_enabled, enabled);
-            e.last_enabled = Some(enabled);
-            let pruned = e.prune_disabled(enabled, now_ms);
+        let should_run = {
+            let _pub_guard = self.publish_lock.lock().unwrap();
+            let now_ms = self.clock.now_ms();
+            let (pruned_publish, should_run) = {
+                let mut e = self.entry.lock().unwrap();
+                let newly_enabled = has_newly_enabled_provider(e.last_enabled, enabled);
+                e.last_enabled = Some(enabled);
+                let pruned = e.prune_disabled(enabled, now_ms);
 
-            if !any_enabled {
-                e.pending_refresh = None;
-                let publish = pruned.then(|| (e.on_update.clone(), e.payload()));
-                (publish, false)
-            } else {
-                if newly_enabled {
-                    e.due_ms = None;
-                    e.access_blocked = false;
-                }
-                let due = e.due_ms.is_none_or(|t| now_ms >= t);
-                let spaced = e
-                    .requested_ms
-                    .is_none_or(|t| now_ms.saturating_sub(t) >= MIN_REQUEST_SPACING_MS);
-                if !e.busy
-                    && (newly_enabled
-                        || (spaced && (due || refresh) && (!e.access_blocked || refresh)))
-                {
-                    let publish = (pruned && self.runner.is_system())
-                        .then(|| (e.on_update.clone(), e.payload()));
-                    e.busy = true;
-                    e.requested_ms = Some(now_ms);
-                    (publish, true)
-                } else {
-                    if e.busy && newly_enabled {
-                        e.pending_refresh = Some(config.clone());
-                    }
+                if !any_enabled {
+                    e.pending_refresh = None;
                     let publish = pruned.then(|| (e.on_update.clone(), e.payload()));
                     (publish, false)
+                } else {
+                    if newly_enabled {
+                        e.due_ms = None;
+                        e.access_blocked = false;
+                    }
+                    let due = e.due_ms.is_none_or(|t| now_ms >= t);
+                    let spaced = e
+                        .requested_ms
+                        .is_none_or(|t| now_ms.saturating_sub(t) >= MIN_REQUEST_SPACING_MS);
+                    if !e.busy
+                        && (newly_enabled
+                            || (spaced && (due || refresh) && (!e.access_blocked || refresh)))
+                    {
+                        let publish = (pruned && self.runner.is_system())
+                            .then(|| (e.on_update.clone(), e.payload()));
+                        e.busy = true;
+                        e.requested_ms = Some(now_ms);
+                        (publish, true)
+                    } else {
+                        if e.busy && (newly_enabled || e.pending_refresh.is_some()) {
+                            e.pending_refresh = Some(config.clone());
+                        }
+                        let publish = pruned.then(|| (e.on_update.clone(), e.payload()));
+                        (publish, false)
+                    }
                 }
+            };
+            if let Some((Some(hook), payload)) = pruned_publish {
+                hook(payload);
             }
+            should_run
         };
-
-        if let Some((Some(hook), payload)) = pruned_publish {
-            hook(payload);
-        }
 
         if should_run {
             self.dispatch_probe(config);
@@ -223,15 +239,16 @@ impl Service {
 
     fn dispatch_probe(&self, config: Config) {
         let shared = self.entry.clone();
+        let publish_lock = self.publish_lock.clone();
         let clock = self.clock.clone();
         let runner = self.runner.clone();
         if runner.is_system() {
             std::thread::spawn(move || {
-                execute_probe_and_publish(shared, clock, runner, config);
+                execute_probe_and_publish(shared, publish_lock, clock, runner, config);
             });
         } else {
             // Simulated/deterministic runners execute inline without OS worker threads.
-            execute_probe_and_publish(shared, clock, runner, config);
+            execute_probe_and_publish(shared, publish_lock, clock, runner, config);
         }
     }
 }
@@ -243,6 +260,7 @@ enum AgyProbeOutcome {
 
 fn execute_probe_and_publish(
     shared: Arc<Mutex<Entry>>,
+    publish_lock: Arc<Mutex<()>>,
     clock: Arc<dyn Clock>,
     runner: Arc<dyn CommandRunner>,
     mut config: Config,
@@ -330,71 +348,78 @@ fn execute_probe_and_publish(
             _ => None,
         };
 
-        let completed_ms = clock.now_ms();
-        let (hook, payload, next_config) = {
-            let mut e = shared.lock().unwrap();
-            let active_enabled = e.last_enabled.unwrap_or(enabled);
-            let any_active = active_enabled.iter().any(|&v| v);
-            if !any_active {
-                e.prune_disabled(active_enabled, completed_ms);
-            } else {
-                match incoming_rows {
-                    Some(rows) => {
-                        let filtered: Vec<Value> = rows
-                            .into_iter()
-                            .filter(|r| {
-                                r["provider"]
+        let next_config = {
+            let _pub_guard = publish_lock.lock().unwrap();
+            let completed_ms = clock.now_ms();
+            let (hook, payload, next_config) = {
+                let mut e = shared.lock().unwrap();
+                let active_enabled = e.last_enabled.unwrap_or(enabled);
+                let any_active = active_enabled.iter().any(|&v| v);
+                if !any_active {
+                    e.prune_disabled(active_enabled, completed_ms);
+                } else {
+                    match incoming_rows {
+                        Some(rows) => {
+                            let filtered: Vec<Value> = rows
+                                .into_iter()
+                                .filter(|r| {
+                                    r["provider"]
+                                        .as_str()
+                                        .is_some_and(|p| is_provider_in_mask(active_enabled, p))
+                                })
+                                .collect();
+                            e.access_blocked = filtered.iter().any(|r| {
+                                r["error"]
                                     .as_str()
-                                    .is_some_and(|p| is_provider_in_mask(active_enabled, p))
-                            })
-                            .collect();
-                        e.access_blocked = filtered.iter().any(|r| {
-                            r["error"]
-                                .as_str()
-                                .is_some_and(|s| s.contains("Credential access"))
-                        });
-                        e.readings = reconcile(&e.readings, &filtered);
-                        e.error = None;
-                        e.updated = Some(completed_ms);
-                        let rejected = e.readings.iter().any(|r| {
-                            r["error"].as_str().is_some_and(|s| {
-                                s.contains("401")
-                                    || s.contains("403")
-                                    || s.contains("429")
-                                    || s.contains("Credential")
-                            })
-                        });
-                        e.due_ms = Some(completed_ms.saturating_add(if rejected {
-                            REJECTED_BACKOFF_MS
-                        } else {
-                            REFRESH_INTERVAL_MS
-                        }));
-                    }
-                    None => {
-                        e.prune_disabled(active_enabled, completed_ms);
-                        e.error = Some("Usage unavailable".into());
-                        for r in &mut e.readings {
-                            r["stale"] = json!(true);
+                                    .is_some_and(|s| s.contains("Credential access"))
+                            });
+                            e.readings = reconcile(&e.readings, &filtered);
+                            e.error = None;
+                            e.updated = Some(
+                                e.updated
+                                    .map_or(completed_ms, |prev| prev.max(completed_ms)),
+                            );
+                            let rejected = e.readings.iter().any(|r| {
+                                r["error"].as_str().is_some_and(|s| {
+                                    s.contains("401")
+                                        || s.contains("403")
+                                        || s.contains("429")
+                                        || s.contains("Credential")
+                                })
+                            });
+                            e.due_ms = Some(completed_ms.saturating_add(if rejected {
+                                REJECTED_BACKOFF_MS
+                            } else {
+                                REFRESH_INTERVAL_MS
+                            }));
                         }
-                        e.due_ms = Some(completed_ms.saturating_add(ERROR_BACKOFF_MS));
+                        None => {
+                            e.prune_disabled(active_enabled, completed_ms);
+                            e.error = Some("Usage unavailable".into());
+                            for r in &mut e.readings {
+                                r["stale"] = json!(true);
+                            }
+                            e.due_ms = Some(completed_ms.saturating_add(ERROR_BACKOFF_MS));
+                        }
                     }
                 }
+                let next = e
+                    .pending_refresh
+                    .take()
+                    .filter(|cfg| enabled_providers(cfg).iter().any(|&v| v));
+                if next.is_some() {
+                    e.busy = true;
+                    e.requested_ms = Some(completed_ms);
+                } else {
+                    e.busy = false;
+                }
+                (e.on_update.clone(), e.payload(), next)
+            };
+            if let Some(hook) = hook {
+                hook(payload);
             }
-            let next = e
-                .pending_refresh
-                .take()
-                .filter(|cfg| enabled_providers(cfg).iter().any(|&v| v));
-            if next.is_some() {
-                e.busy = true;
-                e.requested_ms = Some(completed_ms);
-            } else {
-                e.busy = false;
-            }
-            (e.on_update.clone(), e.payload(), next)
+            next_config
         };
-        if let Some(hook) = hook {
-            hook(payload);
-        }
         match next_config {
             Some(next) => config = next,
             None => break,

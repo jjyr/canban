@@ -288,6 +288,18 @@ where
             match models.as_mut().and_then(Value::as_object_mut) {
                 Some(obj) => {
                     if let Some(m) = thread_model {
+                        let prev_model = obj
+                            .get("currentModelId")
+                            .and_then(Value::as_str)
+                            .map(str::trim);
+                        if thread_effort.is_none()
+                            && prev_model.is_some_and(|pm| !pm.eq_ignore_ascii_case(&m))
+                        {
+                            // Do not carry the previous default model's effort onto a different
+                            // `thread/start` model; normalization will derive it from the model's
+                            // own `defaultReasoningEffort`.
+                            obj.remove("currentReasoningEffort");
+                        }
                         obj.insert("currentModelId".to_owned(), Value::String(m));
                     }
                     if let Some(e) = thread_effort {

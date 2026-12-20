@@ -3460,6 +3460,107 @@ pub fn run(seed: u64) -> Result<u64> {
             "healthy sibling codex probe must succeed with fresh models and no probe_error: {partial_probe_resp}"
         );
 
+        // Live Codex `thread/start` + `model/list` default model & reasoningEffort wire path:
+        // 1. `thread/start` overrides `model` to `o4-mini` with `reasoningEffort: null` while
+        //    `model/list` marks `gpt-5.4` (`defaultReasoningEffort: "medium"`) as `isDefault: true`:
+        //    Codex capabilities MUST NOT leak `gpt-5.4`'s `"medium"` onto `o4-mini` and must
+        //    derive `o4-mini`'s own `"high"` default effort end-to-end into UI `AcpRuntimesState`.
+        acp_remote.set_available_models(Some(vec![
+            json!({
+                "modelId": "gpt-5.4",
+                "name": "GPT-5.4",
+                "isDefault": true,
+                "supportedReasoningEfforts": ["low", "medium", "high", "xhigh"],
+                "defaultReasoningEffort": "medium"
+            }),
+            json!({
+                "modelId": "o4-mini",
+                "name": "o4-mini",
+                "isDefault": false,
+                "supportedReasoningEfforts": ["low", "high"],
+                "defaultReasoningEffort": "high"
+            }),
+        ]));
+        acp_remote.set_codex_thread_start_defaults(Some("o4-mini".to_owned()), None);
+        let codex_wire_resp =
+            remote_call(world, "acp.runtimes.list", json!({ "force_refresh": true }))?;
+        let ui_codex_wire: canban_ui::chats::state::AcpRuntimesState =
+            serde_json::from_value(codex_wire_resp.clone())
+                .context("live Codex acp.runtimes.list must deserialize into UI state")?;
+        let ui_codex_caps = ui_codex_wire
+            .runtime("codex")
+            .and_then(|r| r.capabilities.as_ref())
+            .context("live UI codex capabilities missing")?;
+        ensure!(
+            ui_codex_caps.current_model_id.as_deref() == Some("o4-mini")
+                && ui_codex_caps.current_effort.as_deref() == Some("high")
+                && ui_codex_caps
+                    .models
+                    .iter()
+                    .any(|m| m.id == "gpt-5.4" && m.default_effort.as_deref() == Some("medium"))
+                && ui_codex_caps
+                    .models
+                    .iter()
+                    .any(|m| m.id == "o4-mini" && m.default_effort.as_deref() == Some("high")),
+            "live Codex thread/start model override must derive o4-mini default_effort='high' without leaking gpt-5.4's 'medium': {ui_codex_caps:?}"
+        );
+        ensure!(
+            canban_ui::chats::state::format_acp_pill_label(
+                "codex".to_owned(),
+                None,
+                None,
+                None,
+                &ui_codex_wire,
+            ) == "codex · o4-mini · High",
+            "live Codex default pill label mismatch: {:?}",
+            canban_ui::chats::state::format_acp_pill_label(
+                "codex".to_owned(),
+                None,
+                None,
+                None,
+                &ui_codex_wire,
+            )
+        );
+        // 2. Explicit `thread/start` `model` + `reasoningEffort` overrides model/list default.
+        acp_remote
+            .set_codex_thread_start_defaults(Some("gpt-5.4".to_owned()), Some("xhigh".to_owned()));
+        let codex_wire_explicit =
+            remote_call(world, "acp.runtimes.list", json!({ "force_refresh": true }))?;
+        let ui_codex_explicit: canban_ui::chats::state::AcpRuntimesState =
+            serde_json::from_value(codex_wire_explicit)?;
+        let ui_codex_explicit_caps = ui_codex_explicit
+            .runtime("codex")
+            .and_then(|r| r.capabilities.as_ref())
+            .context("live UI codex explicit capabilities missing")?;
+        ensure!(
+            ui_codex_explicit_caps.current_model_id.as_deref() == Some("gpt-5.4")
+                && ui_codex_explicit_caps.current_effort.as_deref() == Some("xhigh")
+                && canban_ui::chats::state::format_acp_pill_label(
+                    "codex".to_owned(),
+                    None,
+                    None,
+                    None,
+                    &ui_codex_explicit,
+                ) == "codex · gpt-5.4 · XHigh",
+            "live Codex thread/start explicit reasoningEffort mismatch: {ui_codex_explicit_caps:?}"
+        );
+        acp_remote.set_codex_thread_start_defaults(None, None);
+        // Restore expected cached models before the full-failure resilience assertion below.
+        acp_remote.set_available_models(Some(vec![
+            json!({ "modelId": "sim-default", "name": "Sim Default" }),
+            json!({ "modelId": "sim-fast", "name": "Sim Fast" }),
+            json!({
+                "modelId": "sim-next-gen",
+                "name": "Sim Next Gen",
+                "supported_reasoning_levels": [
+                    { "effort": "medium" },
+                    { "effort": "high" }
+                ]
+            }),
+            json!({ "modelId": "sim-partial-fresh", "name": "Sim Partial Fresh" }),
+        ]));
+        let _ = remote_call(world, "acp.runtimes.list", json!({ "force_refresh": true }))?;
+
         // Full failure resilience: fail ALL runtimes during `force_refresh: true`.
         // Must preserve previous cached models, report `probe_error` on both `agy` & `codex`,
         // AND must NOT emit a spurious `"acp_runtimes"` event when zero probes succeeded.

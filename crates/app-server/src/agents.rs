@@ -7,10 +7,7 @@ use std::{
     time::Duration,
 };
 
-pub(super) fn parse_codex_cached_models_json(
-    val: &Value,
-    defaults: &[ModelOption],
-) -> Vec<ModelOption> {
+pub fn parse_codex_cached_models_json(val: &Value, defaults: &[ModelOption]) -> Vec<ModelOption> {
     let mut out = Vec::new();
     if let Some(models) = val["models"].as_array() {
         for m in models {

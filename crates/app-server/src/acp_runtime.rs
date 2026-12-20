@@ -1216,10 +1216,16 @@ impl AcpRuntime {
         if let Some(prev) = map.get(backend) {
             if caps.models.is_empty() && !prev.models.is_empty() {
                 caps.models = prev.models.clone();
+                let preserve_prev_effort = caps.current_model_id.is_none()
+                    || caps
+                        .current_model_id
+                        .as_deref()
+                        .zip(prev.current_model_id.as_deref())
+                        .is_some_and(|(cur, old)| cur.trim().eq_ignore_ascii_case(old.trim()));
                 if caps.current_model_id.is_none() {
                     caps.current_model_id = prev.current_model_id.clone();
                 }
-                if caps.current_effort.is_none() {
+                if caps.current_effort.is_none() && preserve_prev_effort {
                     caps.current_effort = prev.current_effort.clone();
                 }
             }

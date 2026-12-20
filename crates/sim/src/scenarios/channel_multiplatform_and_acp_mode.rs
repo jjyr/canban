@@ -2187,6 +2187,126 @@ pub fn run(seed: u64) -> Result<u64> {
                 &ui_runtimes,
             )
         );
+        // Mobile conversation default model/effort formatting + Effort `Default (...)` labels
+        // (including legacy suffixed `bot.model` alignment between pill and Effort picker).
+        ensure!(
+            canban_ui::mobile::chats::format_thread_acp_label(
+                "agy",
+                None,
+                None,
+                None,
+                &ui_runtimes,
+            ) == "agy · Gemini 4 Neon · High"
+                && canban_ui::mobile::chats::format_thread_acp_label(
+                    "codex",
+                    None,
+                    None,
+                    None,
+                    &ui_runtimes,
+                ) == "codex · GPT-5.4 · Med"
+                && canban_ui::mobile::chats::format_thread_acp_label(
+                    "agy",
+                    Some("gpt-oss-120b-medium"),
+                    None,
+                    None,
+                    &ui_runtimes,
+                ) == "agy · GPT-OSS 120B (Medium)"
+                && canban_ui::mobile::chats::format_thread_acp_label(
+                    "pi",
+                    None,
+                    None,
+                    None,
+                    &ui_runtimes,
+                ) == "pi · Pi Default"
+                && canban_ui::mobile::chats::format_thread_acp_label(
+                    "agy",
+                    Some("orchestrator"),
+                    None,
+                    orch_thread.orchestrator.as_ref(),
+                    &ui_runtimes,
+                ) == "agy · Orchestrator (Neon XHigh / Hydrogen Med)",
+            "Mobile format_thread_acp_label mismatch"
+        );
+        let agy_rt = ui_runtimes.runtime("agy");
+        let codex_rt = ui_runtimes.runtime("codex");
+        let legacy_bot = canban_types::Bot {
+            model: Some("gemini-4-neon-xhigh".to_owned()),
+            reasoning_effort: None,
+            ..default_agy_bot.clone()
+        };
+        let legacy_inherited = canban_ui::chats::state::thread_inherited_bot_effort(
+            &default_thread,
+            Some(&legacy_bot),
+            &ui_runtimes,
+        );
+        ensure!(
+            legacy_inherited.as_deref() == Some("xhigh")
+                && canban_ui::chats::state::thread_default_effort_button_label(
+                    agy_rt,
+                    None,
+                    None,
+                    &expected_neon_efforts,
+                ) == "Default (High)"
+                && canban_ui::chats::state::thread_default_effort_button_label(
+                    agy_rt,
+                    Some("gemini-4-neon-xhigh"),
+                    legacy_inherited.as_deref(),
+                    &expected_neon_efforts,
+                ) == "Default (XHigh)"
+                && canban_ui::chats::state::thread_default_effort_button_label(
+                    codex_rt,
+                    Some("o3-mini"),
+                    None,
+                    &["low".to_owned(), "high".to_owned()],
+                ) == "Default (Low)",
+            "Desktop Default (...) effort button label or legacy bot effort inheritance mismatch: legacy={legacy_inherited:?}"
+        );
+        // Codex disk-cache (`models_cache.json`) `default_reasoning_level` parser check +
+        // `normalize_capabilities_for_backend` unsupported `current_effort` validation.
+        let disk_models = canban_app_server::parse_codex_cached_models_json(
+            &json!({
+                "models": [
+                    {
+                        "slug": "gpt-5.4",
+                        "display_name": "GPT-5.4",
+                        "supported_reasoning_levels": [
+                            {"effort": "low"},
+                            {"effort": "medium"},
+                            {"effort": "high"}
+                        ],
+                        "default_reasoning_level": "medium"
+                    },
+                    {
+                        "slug": "o4-mini",
+                        "display_name": "o4-mini",
+                        "supported_reasoning_levels": [
+                            {"effort": "low"},
+                            {"effort": "high"}
+                        ],
+                        "default_reasoning_level": "high"
+                    }
+                ]
+            }),
+            &[],
+        );
+        ensure!(
+            disk_models.len() == 2
+                && disk_models[0].default_effort.as_deref() == Some("medium")
+                && disk_models[1].default_effort.as_deref() == Some("high"),
+            "parse_codex_cached_models_json must preserve default_reasoning_level: {disk_models:?}"
+        );
+        let mismatched_codex_caps = AcpAgentCapabilities {
+            current_model_id: Some("o3-mini".to_owned()),
+            current_effort: Some("medium".to_owned()),
+            current_mode_id: Some("default".to_owned()),
+            ..raw_codex_caps.clone()
+        };
+        let norm_mismatched =
+            normalize_capabilities_for_backend(AcpBackendKind::Codex, &mismatched_codex_caps);
+        ensure!(
+            norm_mismatched.current_effort.as_deref() == Some("low"),
+            "normalize_capabilities_for_backend must reject unsupported current_effort='medium' on o3-mini and fall back to default_effort='low': {norm_mismatched:?}"
+        );
 
         // 4b. `bot.create` / `bot.update` / `chat.thread.update` reasoning_effort persistence,
         //     normalization (`max` -> `xhigh`), invalid rejection, and clear (`""` / `null`).

@@ -103,14 +103,15 @@ pub fn should_apply_usage_response(
         let inc_empty = incoming["readings"]
             .as_array()
             .is_none_or(|rows| rows.is_empty());
-        if incoming["busy"] == true && inc_empty && cur_has_readings {
+        let cur_ts = current["updated_at"].as_u64();
+        let inc_ts = incoming["updated_at"].as_u64();
+        if let (Some(c), Some(i)) = (cur_ts, inc_ts)
+            && i < c
+        {
             return false;
         }
-        if let (Some(cur_ts), Some(inc_ts)) = (
-            current["updated_at"].as_u64(),
-            incoming["updated_at"].as_u64(),
-        ) && inc_ts < cur_ts
-        {
+        let is_newer_update = matches!((cur_ts, inc_ts), (Some(c), Some(i)) if i > c);
+        if incoming["busy"] == true && inc_empty && cur_has_readings && !is_newer_update {
             return false;
         }
     }

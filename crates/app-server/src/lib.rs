@@ -29,6 +29,7 @@ pub mod instance;
 mod updates;
 mod web;
 pub mod web_push;
+pub use agents::parse_codex_cached_models_json;
 pub use channels::{
     ChannelTransportCredentials, ChannelTransportFactory, ProductionChannelTransportFactory,
 };

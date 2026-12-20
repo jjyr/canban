@@ -2008,6 +2008,15 @@ pub fn run(seed: u64) -> Result<u64> {
             "in-flight busy-empty response must not clobber populated usage readings"
         );
         ensure!(
+            should_apply_usage_response(
+                &json!({"host_id": "remote-a", "readings": [{"provider": "codex"}], "updated_at": 2000, "busy": false}),
+                &json!({"host_id": "remote-a", "readings": [], "updated_at": 2500, "busy": true}),
+                "remote-a",
+                "remote-a",
+            ),
+            "newer pruned UsageChanged push (updated_at > cur_ts) must apply even while busy=true"
+        );
+        ensure!(
             !should_apply_usage_response(
                 &json!({"host_id": "remote-a", "readings": [{"provider": "codex"}], "updated_at": 2000, "busy": false}),
                 &json!({"host_id": "remote-a", "readings": [], "updated_at": 1500, "busy": false}),
@@ -2143,6 +2152,52 @@ pub fn run(seed: u64) -> Result<u64> {
             stdout: agy_usage_ok_stdout.clone(),
             stderr: Vec::new(),
         }));
+
+        // Cold-start `sync_initial_config` check on `remote-a` BEFORE any `usage.status`/`refresh`:
+        // toggling `agy` on must immediately detect disabled -> enabled and spawn `agy usage --json`.
+        let remote_a_exec = world
+            .exec_runner("remote-a")
+            .context("missing remote-a SimExec")?;
+        remote_a_exec.register_executable("agy", "/sim/bin/agy");
+        remote_a_exec.set_usage_python_response(Ok(canban_exec::ExecOutput {
+            status_code: 0,
+            stdout: b"[]".to_vec(),
+            stderr: Vec::new(),
+        }));
+        remote_a_exec.set_agy_usage_response(Ok(canban_exec::ExecOutput {
+            status_code: 0,
+            stdout: agy_usage_ok_stdout.clone(),
+            stderr: Vec::new(),
+        }));
+        remote_a_exec.clear_recorded_commands();
+        world.client_call(
+            "config.agents.save",
+            json!({
+                "host_id": "remote-a",
+                "op": "toggle_agent",
+                "id": "agy",
+                "enabled": true,
+            }),
+            None,
+        )?;
+        let cold_start_cmds = remote_a_exec.recorded_commands();
+        ensure!(
+            cold_start_cmds
+                .iter()
+                .any(|c| c.program.ends_with("agy") && c.args == vec!["usage", "--json"]),
+            "cold-start toggle_agent(agy=true) before any usage RPC must spawn agy usage --json (sync_initial_config): {cold_start_cmds:?}"
+        );
+        // Restore remote-a agy to disabled.
+        world.client_call(
+            "config.agents.save",
+            json!({
+                "host_id": "remote-a",
+                "op": "toggle_agent",
+                "id": "agy",
+                "enabled": false,
+            }),
+            None,
+        )?;
 
         // Default config has codex + claude enabled and agy NOT enabled: `usage.refresh` must NOT
         // spawn `agy usage --json` and must NOT return an `agy` reading.
@@ -2390,8 +2445,8 @@ pub fn run(seed: u64) -> Result<u64> {
             "python usage probe must only pass enabled provider [claude] when codex is disabled: {claude_only_cmds:?}"
         );
 
-        // Disabling the remaining providers (claude + agy) must immediately clear cached readings
-        // and skip both Python and agy probes completely.
+        // Only-`agy` enabled (`codex=false`, `claude=false`, `agy=true`) must skip `python3`
+        // completely while still probing `agy usage --json`.
         world.client_call(
             "config.agents.save",
             json!({
@@ -2402,6 +2457,26 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
             None,
         )?;
+        world.advance(Duration::from_secs(11))?;
+        local_exec.clear_recorded_commands();
+        let agy_only_refresh =
+            world.client_call("usage.refresh", json!({ "host_id": "local" }), None)?;
+        let agy_only_cmds = local_exec.recorded_commands();
+        ensure!(
+            agy_only_refresh["readings"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 1 && rows[0]["provider"] == "agy")
+                && agy_only_cmds
+                    .iter()
+                    .any(|c| c.program.ends_with("agy") && c.args == vec!["usage", "--json"])
+                && agy_only_cmds
+                    .iter()
+                    .all(|c| !c.program.ends_with("python3")),
+            "only-agy enabled must spawn agy usage --json without spawning python3: res={agy_only_refresh:?} cmds={agy_only_cmds:?}"
+        );
+
+        // Disabling the remaining provider (`agy`) must immediately clear cached readings
+        // and skip both Python and agy probes completely.
         world.client_call(
             "config.agents.save",
             json!({
@@ -2436,7 +2511,8 @@ pub fn run(seed: u64) -> Result<u64> {
             "usage.refresh with all providers disabled must not spawn python3 or agy: {all_disabled_cmds:?}"
         );
 
-        // Restore default enabled runtimes (codex + claude enabled, agy disabled) for remaining checks.
+        // Restore default enabled runtimes (codex + claude enabled, agy disabled) and verify
+        // `config.reload` also invokes `on_config_changed` to prune disabled providers.
         world.client_call(
             "config.agents.save",
             json!({
@@ -2457,6 +2533,34 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
             None,
         )?;
+        let local_agents_path = world
+            .server("local-server")
+            .context("missing local-server")?
+            .home
+            .join("config/agents.json");
+        let orig_agents_bytes = std::fs::read(&local_agents_path)?;
+        let mut reloaded_cfg: canban_types::Config = serde_json::from_slice(&orig_agents_bytes)?;
+        for r in &mut reloaded_cfg.runtimes {
+            if !r.is_identity() && r.id == "codex" {
+                r.enabled = false;
+            }
+        }
+        std::fs::write(
+            &local_agents_path,
+            serde_json::to_vec_pretty(&reloaded_cfg)?,
+        )?;
+        world.client_call("config.reload", json!({ "host_id": "local" }), None)?;
+        let after_reload_status =
+            world.client_call("usage.status", json!({ "host_id": "local" }), None)?;
+        ensure!(
+            after_reload_status["readings"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().all(|r| r["provider"] != "codex")
+                    && rows.iter().any(|r| r["provider"] == "claude")),
+            "config.reload disabling codex must immediately prune codex from usage.status: {after_reload_status:?}"
+        );
+        std::fs::write(&local_agents_path, &orig_agents_bytes)?;
+        world.client_call("config.reload", json!({ "host_id": "local" }), None)?;
 
         // `global_env_sync`-only bumps env_sync_epoch without refreshing; `resync` sets all flags;
         // runtime-only escalates to Full when `!snapshot_ready`.
@@ -5012,6 +5116,7 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
         view()
             .size_full()
             .child(canban_ui::utilities::bar(ui))
+            .child(canban_ui::mobile::settings::usage_quota_section(ui))
             .child(
                 view()
                     .absolute()
@@ -5373,68 +5478,128 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
         "expected both Codex and Antigravity chips currently mounted; got={both_visible:?}"
     );
 
-    // 5a. Disabling a direct runtime (`codex` or `agy`) in `ui.all_runtimes` must immediately hide
-    //     its usage chip even when readings remain present and role identities (`developer`) keep
-    //     `preset: Some("codex")`.
+    // 5a. Disabling a direct runtime (`codex` or `agy`) via `ui.apply_config` must immediately
+    //     hide BOTH the desktop `utilities::bar` chip AND the mobile `usage_quota_section` row
+    //     even when readings remain present and role identities (`developer`) keep `preset: "codex"`.
+    let current_texts = |mounted: &SimMountedTree| -> BTreeSet<String> {
+        mounted
+            .nodes
+            .values()
+            .filter(|n| !n.text.is_empty())
+            .map(|n| n.text.clone())
+            .collect()
+    };
+    let both_mobile_texts = current_texts(&mounted);
+    ensure!(
+        both_mobile_texts.iter().any(|t| t.starts_with("Codex"))
+            && both_mobile_texts
+                .iter()
+                .any(|t| t.starts_with("Antigravity")),
+        "mobile usage_quota_section must render both Codex and Antigravity rows when enabled; got={both_mobile_texts:?}"
+    );
+    let make_cfg = |codex_enabled: bool, agy_enabled: bool| -> canban_types::Config {
+        let mut cfg = canban_types::Config::default();
+        for r in &mut cfg.runtimes {
+            if !r.is_identity() && r.id == "codex" {
+                r.enabled = codex_enabled;
+            }
+        }
+        cfg.runtimes.push(canban_types::RuntimeConfig {
+            id: "agy".into(),
+            name: Some("Antigravity".into()),
+            enabled: agy_enabled,
+            identity: false,
+            preset: Some("agy".into()),
+            ..Default::default()
+        });
+        cfg
+    };
+    let cfg_codex_off = make_cfg(false, true);
     run_act(
         &mut core,
         &mut mounted,
         &mut seen_labels,
-        Box::new(|ui| {
-            ui.all_runtimes.update(|runtimes| {
-                for r in runtimes.iter_mut() {
-                    if !r.is_identity() && r.id == "codex" {
-                        r.enabled = false;
-                    }
-                }
-            });
+        Box::new(move |ui| {
+            ui.apply_config(&cfg_codex_off);
         }),
     )?;
     let after_codex_disabled = current_labels(&mounted);
+    let after_codex_mobile = current_texts(&mounted);
     ensure!(
         !after_codex_disabled.contains("Refresh Codex subscription usage")
-            && after_codex_disabled.contains("Refresh Antigravity subscription usage"),
-        "disabling direct codex runtime must immediately hide Codex chip while keeping Antigravity chip; got={after_codex_disabled:?}"
+            && after_codex_disabled.contains("Refresh Antigravity subscription usage")
+            && !after_codex_mobile.iter().any(|t| t.starts_with("Codex"))
+            && after_codex_mobile
+                .iter()
+                .any(|t| t.starts_with("Antigravity")),
+        "apply_config disabling direct codex runtime must immediately hide Codex in both desktop & mobile while keeping Antigravity; desktop={after_codex_disabled:?} mobile={after_codex_mobile:?}"
+    );
+    // Cross-host Settings branch (`usage_host != effective_config_host`): while active project is
+    // on `remote-a`, opening Settings scoped to `local` (where `codex=false, agy=true`) must read
+    // `remote-a`'s host config (`Config::default()`: `codex=true, agy=false`) rather than `local`'s
+    // `ui.all_runtimes`.
+    run_act(
+        &mut core,
+        &mut mounted,
+        &mut seen_labels,
+        Box::new(|ui| {
+            batch(move || {
+                ui.settings_host.set("local".into());
+                ui.page.set("settings".into());
+            });
+        }),
+    )?;
+    let cross_host_labels = current_labels(&mounted);
+    ensure!(
+        cross_host_labels.contains("Refresh Codex subscription usage")
+            && !cross_host_labels.contains("Refresh Antigravity subscription usage"),
+        "cross-host Settings (`settings_host=local` while usage host is `remote-a`) must filter by remote-a config; got={cross_host_labels:?}"
     );
     run_act(
         &mut core,
         &mut mounted,
         &mut seen_labels,
         Box::new(|ui| {
-            ui.all_runtimes.update(|runtimes| {
-                for r in runtimes.iter_mut() {
-                    if !r.is_identity() && r.id == "agy" {
-                        r.enabled = false;
-                    }
-                }
-            });
+            ui.page.set("board".into());
+        }),
+    )?;
+    let cfg_both_off = make_cfg(false, false);
+    run_act(
+        &mut core,
+        &mut mounted,
+        &mut seen_labels,
+        Box::new(move |ui| {
+            ui.apply_config(&cfg_both_off);
         }),
     )?;
     let after_agy_disabled = current_labels(&mounted);
+    let after_agy_mobile = current_texts(&mounted);
     ensure!(
         !after_agy_disabled.contains("Refresh Codex subscription usage")
-            && !after_agy_disabled.contains("Refresh Antigravity subscription usage"),
-        "disabling direct agy runtime must immediately hide Antigravity chip too; got={after_agy_disabled:?}"
+            && !after_agy_disabled.contains("Refresh Antigravity subscription usage")
+            && !after_agy_mobile.iter().any(|t| t.starts_with("Codex"))
+            && !after_agy_mobile
+                .iter()
+                .any(|t| t.starts_with("Antigravity")),
+        "apply_config disabling both codex and agy must hide both in desktop & mobile; desktop={after_agy_disabled:?} mobile={after_agy_mobile:?}"
     );
+    let cfg_both_on = make_cfg(true, true);
     run_act(
         &mut core,
         &mut mounted,
         &mut seen_labels,
-        Box::new(|ui| {
-            ui.all_runtimes.update(|runtimes| {
-                for r in runtimes.iter_mut() {
-                    if !r.is_identity() && matches!(r.id.as_str(), "codex" | "agy") {
-                        r.enabled = true;
-                    }
-                }
-            });
+        Box::new(move |ui| {
+            ui.apply_config(&cfg_both_on);
         }),
     )?;
     let restored_chips = current_labels(&mounted);
+    let restored_mobile = current_texts(&mounted);
     ensure!(
         restored_chips.contains("Refresh Codex subscription usage")
-            && restored_chips.contains("Refresh Antigravity subscription usage"),
-        "re-enabling codex and agy runtimes must immediately restore both usage chips; got={restored_chips:?}"
+            && restored_chips.contains("Refresh Antigravity subscription usage")
+            && restored_mobile.iter().any(|t| t.starts_with("Codex"))
+            && restored_mobile.iter().any(|t| t.starts_with("Antigravity")),
+        "re-enabling codex and agy via apply_config must immediately restore both desktop & mobile usage; desktop={restored_chips:?} mobile={restored_mobile:?}"
     );
 
     // 5b. Unrelated snapshot update on the same host must NOT over-invalidate `target` or emit new RPCs.

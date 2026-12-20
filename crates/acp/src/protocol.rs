@@ -918,8 +918,9 @@ pub fn normalize_capabilities_for_backend(
     {
         if matched.supported_efforts.is_empty() {
             current_effort = None;
-        } else if current_effort.is_none() {
-            current_effort = matched.default_effort.clone();
+        } else {
+            current_effort = validate_default_effort(current_effort, &matched.supported_efforts)
+                .or_else(|| matched.default_effort.clone());
         }
     }
 

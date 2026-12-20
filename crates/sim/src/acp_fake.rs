@@ -335,6 +335,7 @@ pub struct SimAcpState {
     pub prompt_steer_count: usize,
     pub available_models: Option<Vec<Value>>,
     pub codex_model_list_page_size: Option<usize>,
+    pub codex_thread_start_defaults: Option<(Option<String>, Option<String>)>,
     pub emitted_parent_replies: Vec<SimAcpEmittedReply>,
     pub tainted_sessions: std::collections::BTreeSet<String>,
 }
@@ -591,6 +592,20 @@ impl SimAcpTransport {
     /// Configures page size for cursor-paginated Codex `model/list` responses (`nextCursor`).
     pub fn set_codex_model_list_page_size(&self, page_size: Option<usize>) {
         self.state.lock().unwrap().codex_model_list_page_size = page_size;
+    }
+
+    /// Configures optional default `model` and `reasoningEffort` returned by Codex `thread/start`.
+    pub fn set_codex_thread_start_defaults(
+        &self,
+        model: Option<String>,
+        reasoning_effort: Option<String>,
+    ) {
+        self.state.lock().unwrap().codex_thread_start_defaults =
+            if model.is_some() || reasoning_effort.is_some() {
+                Some((model, reasoning_effort))
+            } else {
+                None
+            };
     }
 
     /// Aggregates all recorded ACP wire prompt telemetry into a compact summary.
@@ -2165,13 +2180,23 @@ async fn run_sim_codex_app_server_agent(
                             last_active_ms: now_ms,
                         },
                     );
+                    let start_defaults = state.lock().unwrap().codex_thread_start_defaults.clone();
                     let chunk = active_chunk_bytes(&failpoints, None);
+                    let mut result_obj = json!({
+                        "thread": { "id": thread_id }
+                    });
+                    if let Some((default_model, default_effort)) = start_defaults {
+                        if let Some(m) = default_model {
+                            result_obj["model"] = Value::String(m);
+                        }
+                        if let Some(e) = default_effort {
+                            result_obj["reasoningEffort"] = Value::String(e);
+                        }
+                    }
                     let resp = json!({
                         "jsonrpc": JSONRPC_VERSION,
                         "id": req_id,
-                        "result": {
-                            "thread": { "id": thread_id }
-                        }
+                        "result": result_obj
                     });
                     if write_json_line(&mut agent_tx, &resp, chunk).await.is_err() {
                         break;
@@ -2662,17 +2687,30 @@ async fn run_sim_codex_app_server_agent(
                                     .and_then(Value::as_str)
                                     .unwrap_or(&mid)
                                     .to_owned();
+                                let is_default = m
+                                    .get("isDefault")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(idx == 0);
                                 let mut obj = json!({
                                     "id": mid,
                                     "model": mid,
                                     "displayName": name,
-                                    "isDefault": idx == 0,
+                                    "isDefault": is_default,
                                 });
                                 if let Some(effs) = m.get("supportedReasoningEfforts") {
                                     obj["supportedReasoningEfforts"] = effs.clone();
                                 }
                                 if let Some(levels) = m.get("supported_reasoning_levels") {
                                     obj["supported_reasoning_levels"] = levels.clone();
+                                }
+                                if let Some(def_eff) = m.get("defaultReasoningEffort") {
+                                    obj["defaultReasoningEffort"] = def_eff.clone();
+                                }
+                                if let Some(def_lvl) = m.get("default_reasoning_level") {
+                                    obj["default_reasoning_level"] = def_lvl.clone();
+                                }
+                                if let Some(def_eff) = m.get("defaultEffort") {
+                                    obj["defaultEffort"] = def_eff.clone();
                                 }
                                 Some(obj)
                             })
