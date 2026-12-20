@@ -51,6 +51,14 @@ pub fn active_tab(ui: Ui) -> WorkbenchTab {
     ui.files.workbench_tab.get_untracked()
 }
 
+pub fn is_swarm_pinned(ui: Ui) -> bool {
+    ui.files.swarm_pinned.get_untracked()
+}
+
+pub fn set_swarm_pinned(ui: Ui, pinned: bool) {
+    ui.files.swarm_pinned.set(pinned);
+}
+
 pub fn active_worktree_path(ui: Ui) -> Option<String> {
     ui.files
         .workbench_worker_worktree

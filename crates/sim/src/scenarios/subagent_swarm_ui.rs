@@ -3390,7 +3390,9 @@ fn verify_session_scoped_workbench_and_codex_subagents(trace: &mut EventTrace) -
         ui.snapshot.set(snap_init.clone());
         let hosts: Vec<HostSummary> = snap_init.host_summaries.values().cloned().collect();
         ui.apply_hosts(hosts);
-        // Open Workbench directly on Swarm tab so we test live session scoping & auto-fallback.
+        // Pin swarm & open Workbench directly on Swarm tab so we verify swarm_pinned=true
+        // NEVER forces Swarm tab visibility or leaks across sessions.
+        workbench_sidebar::set_swarm_pinned(ui, true);
         workbench_sidebar::open_tab(ui, WorkbenchTab::Swarm);
 
         let rpc_log = log.clone();
@@ -3505,6 +3507,42 @@ fn verify_session_scoped_workbench_and_codex_subagents(trace: &mut EventTrace) -
                             };
                             Ok(json!({ "runs": runs }))
                         }
+                        "agent.run.transcript"
+                            if params["run_id"].as_str() == Some("run-codex-sib-2") =>
+                        {
+                            let run = AgentRunRecord {
+                                id: "run-codex-sib-2".to_owned(),
+                                thread_id: CODEX_THREAD_ID.to_owned(),
+                                message_id: "msg-codex-1".to_owned(),
+                                provider_run_key: "codex-sib-2".to_owned(),
+                                provider_session_id: Some("codex-sess-2".to_owned()),
+                                origin: AgentRunOrigin::ChildSession,
+                                role: "Codex Verifier".to_owned(),
+                                model: Some("gpt-5.4".to_owned()),
+                                status: AgentRunStatus::Running,
+                                depth: 1,
+                                step_count: 3,
+                                has_transcript: true,
+                                visibility_tier: SubagentVisibilityTier::FullTranscript,
+                                started_at: NOW_MS - 12_000,
+                                updated_at: NOW_MS - 1_000,
+                                ..Default::default()
+                            };
+                            Ok(json!({
+                                "run": run,
+                                "items": [
+                                    ChildTranscriptItem {
+                                        sequence: 1,
+                                        kind: "text".to_owned(),
+                                        text: Some("Codex Verifier checking invariants".to_owned()),
+                                        created_at: NOW_MS - 2_000,
+                                        ..Default::default()
+                                    }
+                                ],
+                                "has_more": false,
+                                "source": "local_db",
+                            }))
+                        }
                         _ => mock_orchestration_rpc(log, method, params),
                     }
                 }
@@ -3544,7 +3582,6 @@ fn verify_session_scoped_workbench_and_codex_subagents(trace: &mut EventTrace) -
                             .label("wb:switch-thread-c")
                             .on_press(move |_: &()| {
                                 ui_sw_c.chats.selected_thread.set(CODEX_THREAD_ID.to_owned());
-                                workbench_sidebar::open_tab(ui_sw_c, WorkbenchTab::Swarm);
                             }),
                     )
                     .child(
@@ -3569,6 +3606,7 @@ fn verify_session_scoped_workbench_and_codex_subagents(trace: &mut EventTrace) -
                     .child(dynamic(move || {
                         let tab = workbench_sidebar::active_tab(ui_obs);
                         let is_open = workbench_sidebar::is_open(ui_obs);
+                        let pinned = workbench_sidebar::is_swarm_pinned(ui_obs);
                         let tid = ui_obs.chats.selected_thread.get();
                         let target_desc = ui_obs.chats.orchestration.target.with(|t| match t {
                             None => "none".to_owned(),
@@ -3590,7 +3628,7 @@ fn verify_session_scoped_workbench_and_codex_subagents(trace: &mut EventTrace) -
                             })
                         });
                         text(format!(
-                            "WBSTATE|tab={tab:?}|open={is_open}|tid={tid}|target={target_desc}|entries={}",
+                            "WBSTATE|tab={tab:?}|open={is_open}|pinned={pinned}|tid={tid}|target={target_desc}|entries={}",
                             entry_ids.join(",")
                         ))
                     })),
@@ -3625,12 +3663,13 @@ fn verify_session_scoped_workbench_and_codex_subagents(trace: &mut EventTrace) -
         vis_a.iter().any(|t| t == "Swarm")
             && st_a.contains("tab=Swarm|")
             && st_a.contains("open=true|")
+            && st_a.contains("pinned=true|")
             && st_a.contains("target=swarm:thread:bot:main:swarm-1|")
             && st_a.contains("entries=swarm-1"),
         "Thread A live workbench must show Swarm tab and select ONLY swarm-1: state={st_a} visible={vis_a:?}"
     );
 
-    // Step 2: Switch to Thread B (PI_THREAD_ID, empty) -> tab HIDDEN, target cleared, zero swarms!
+    // Step 2: Switch to Thread B (PI_THREAD_ID, empty) while swarm_pinned == true -> tab HIDDEN, target cleared, zero swarms!
     mounted.press_label(&mut core, &clock, "wb:switch-thread-b")?;
     let st_b = read_wb(&mounted);
     let vis_b = mounted.all_visible_texts();
@@ -3638,24 +3677,39 @@ fn verify_session_scoped_workbench_and_codex_subagents(trace: &mut EventTrace) -
         !vis_b.iter().any(|t| t == "Swarm")
             && st_b.contains("tab=Board|")
             && st_b.contains("open=true|")
+            && st_b.contains("pinned=true|")
             && st_b.contains("target=none|")
             && st_b.ends_with("entries="),
-        "switching to empty Thread B must hide Swarm tab, clear target, fallback to Board, and list ZERO swarms: state={st_b} visible={vis_b:?}"
+        "switching to empty Thread B must hide Swarm tab, clear target, fallback to Board, and list ZERO swarms even when swarm_pinned=true: state={st_b} visible={vis_b:?}"
     );
 
-    // Step 3: Switch to Thread C (Codex 2 standalone subagents) -> Swarm tab visible with badge "2", lists both siblings (excluding swarm workers & nested), auto-selects active/latest!
+    // Step 3a: Switch to Thread C (Codex 2 standalone subagents) while still on Board tab -> Swarm tab + badge "2" appear automatically in DOM!
     mounted.press_label(&mut core, &clock, "wb:switch-thread-c")?;
+    let st_c_tab = read_wb(&mounted);
+    let vis_c_tab = mounted.all_visible_texts();
+    ensure!(
+        st_c_tab.contains("tab=Board|")
+            && vis_c_tab.iter().any(|t| t == "Swarm")
+            && vis_c_tab.iter().any(|t| t == "2"),
+        "switching to Codex Thread C must immediately surface Swarm tab with subagent badge '2' while on Board: state={st_c_tab} visible={vis_c_tab:?}"
+    );
+
+    // Step 3b: Click the visible 'Swarm' tab -> auto-selects active/latest Codex subagent and renders 'Codex Verifier' (zero Thread A swarm / Swarm Worker leak)!
+    mounted.press_text_exact(&mut core, &clock, "Swarm")?;
     let st_c = read_wb(&mounted);
     let vis_c = mounted.all_visible_texts();
     ensure!(
         vis_c.iter().any(|t| t == "Swarm")
             && vis_c.iter().any(|t| t == "2")
+            && vis_c.iter().any(|t| t.contains("Codex Verifier"))
+            && !vis_c.iter().any(|t| t.contains("Subagent & Swarm Design"))
+            && !vis_c.iter().any(|t| t.contains("Swarm Worker"))
             && st_c.contains("tab=Swarm|")
             && st_c.contains("target=subagent:thread:bot:codex-bot:run-codex-sib-2|")
             && st_c.contains("entries=run-codex-sib-2,run-codex-sib-1")
             && !st_c.contains("run-swarm-worker-leak")
             && !st_c.contains("run-codex-nested-leaf"),
-        "Thread C live workbench must show Swarm tab with subagents=2, list both Codex siblings (excluding swarm workers & nested), and auto-select active/latest run-codex-sib-2: state={st_c} visible={vis_c:?}"
+        "Thread C live workbench must render 'Codex Verifier', list both Codex siblings (excluding swarm workers & nested), and never leak Thread A's swarm: state={st_c} visible={vis_c:?}"
     );
 
     // Step 4: Switch back to Thread B -> clears Codex subagent target & hides Swarm tab; then mid-session swarm arrives -> tab appears!

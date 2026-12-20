@@ -6942,7 +6942,8 @@ fn verify_mobile_tool_call_zero_flicker(
             ensure!(
                 lbl_wp.as_deref() == Some(expected_label.as_str())
                     && gp_wp == MobGroupPhase::Running
-                    && fp_wp == MobFooterPhase::AwaitingApproval,
+                    && fp_wp == MobFooterPhase::AwaitingApproval
+                    && !mounted.nodes.values().any(|n| n.text == "Thinking…"),
                 "Mobile WaitingPermission must show 'Awaiting approval' without flashing 'Thinking…': lbl={lbl_wp:?} gp={gp_wp:?} fp={fp_wp:?}"
             );
             record_timeline(gp_wp, fp_wp, sim_now_ms);
@@ -7168,7 +7169,8 @@ fn verify_mobile_tool_call_zero_flicker(
     )?;
     let (_, _, fp_ac) = extract_ui_phases(&mounted);
     ensure!(
-        fp_ac == MobFooterPhase::AwaitingApproval,
+        fp_ac == MobFooterPhase::AwaitingApproval
+            && !mounted.nodes.values().any(|n| n.text == "Thinking…"),
         "Mobile open ActionCard must render 'Awaiting approval' without flashing 'Thinking…', got {fp_ac:?}"
     );
 
