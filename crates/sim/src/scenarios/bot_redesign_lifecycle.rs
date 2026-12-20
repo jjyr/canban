@@ -3607,6 +3607,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 label: m.name.clone(),
                 supported_efforts: (!m.supported_efforts.is_empty())
                     .then(|| m.supported_efforts.clone()),
+                default_effort: m.default_effort.clone(),
                 effort_labels: m.effort_labels.clone(),
             })
             .collect();

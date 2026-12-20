@@ -1072,6 +1072,15 @@ impl AppServer {
                                     caps.current_model_id =
                                         caps.models.first().map(|m| m.id.clone());
                                 }
+                                if caps.current_effort.is_none()
+                                    && let Some(cur_id) = caps.current_model_id.as_deref()
+                                {
+                                    caps.current_effort = caps
+                                        .models
+                                        .iter()
+                                        .find(|m| m.id.eq_ignore_ascii_case(cur_id))
+                                        .and_then(|m| m.default_effort.clone());
+                                }
                                 if self.record_acp_capabilities("codex", caps) {
                                     any_emitted = true;
                                 }
@@ -1092,6 +1101,15 @@ impl AppServer {
                                 if caps.current_model_id.is_none() {
                                     caps.current_model_id =
                                         caps.models.first().map(|m| m.id.clone());
+                                }
+                                if caps.current_effort.is_none()
+                                    && let Some(cur_id) = caps.current_model_id.as_deref()
+                                {
+                                    caps.current_effort = caps
+                                        .models
+                                        .iter()
+                                        .find(|m| m.id.eq_ignore_ascii_case(cur_id))
+                                        .and_then(|m| m.default_effort.clone());
                                 }
                                 if self.record_acp_capabilities("codex", caps) {
                                     any_emitted = true;
@@ -1160,6 +1178,15 @@ impl AppServer {
                         if fallback.current_model_id.is_none() {
                             fallback.current_model_id =
                                 fallback.models.first().map(|m| m.id.clone());
+                        }
+                        if fallback.current_effort.is_none()
+                            && let Some(cur_id) = fallback.current_model_id.as_deref()
+                        {
+                            fallback.current_effort = fallback
+                                .models
+                                .iter()
+                                .find(|m| m.id.eq_ignore_ascii_case(cur_id))
+                                .and_then(|m| m.default_effort.clone());
                         }
                     }
                     caps = Some(fallback);
@@ -1244,6 +1271,7 @@ fn codex_models_from_disk_or_catalog(
                 name: m.label.clone(),
                 description: None,
                 supported_efforts,
+                default_effort: m.default_effort.clone(),
                 effort_labels: m.effort_labels.clone(),
             }
         })

@@ -250,10 +250,63 @@ where
         let thread_id = extract_thread_id(&value)
             .context("codex app-server thread/start result missing thread.id")?;
         *self.root_thread_id.lock().await = Some(thread_id.clone());
-        let (_, models) = tokio::join!(
+        let (_, mut models) = tokio::join!(
             self.refresh_available_commands(&thread_id, &cwd),
             self.fetch_models_list(),
         );
+        let thread_obj = value.get("thread");
+        let thread_model = non_empty_str(&value, &["model"])
+            .or_else(|| thread_obj.and_then(|t| non_empty_str(t, &["model"])))
+            .map(str::to_owned);
+        let thread_effort = non_empty_str(
+            &value,
+            &[
+                "reasoningEffort",
+                "reasoning_effort",
+                "effort",
+                "modelReasoningEffort",
+                "model_reasoning_effort",
+            ],
+        )
+        .or_else(|| {
+            thread_obj.and_then(|t| {
+                non_empty_str(
+                    t,
+                    &[
+                        "reasoningEffort",
+                        "reasoning_effort",
+                        "effort",
+                        "modelReasoningEffort",
+                        "model_reasoning_effort",
+                    ],
+                )
+            })
+        })
+        .and_then(normalize_reasoning_effort)
+        .map(str::to_owned);
+        if thread_model.is_some() || thread_effort.is_some() {
+            match models.as_mut().and_then(Value::as_object_mut) {
+                Some(obj) => {
+                    if let Some(m) = thread_model {
+                        obj.insert("currentModelId".to_owned(), Value::String(m));
+                    }
+                    if let Some(e) = thread_effort {
+                        obj.insert("currentReasoningEffort".to_owned(), Value::String(e));
+                    }
+                }
+                None => {
+                    let mut obj = Map::new();
+                    obj.insert("availableModels".to_owned(), Value::Array(Vec::new()));
+                    if let Some(m) = thread_model {
+                        obj.insert("currentModelId".to_owned(), Value::String(m));
+                    }
+                    if let Some(e) = thread_effort {
+                        obj.insert("currentReasoningEffort".to_owned(), Value::String(e));
+                    }
+                    models = Some(Value::Object(obj));
+                }
+            }
+        }
         Ok(AcpSessionNewResult {
             session_id: thread_id,
             modes: None,
@@ -2828,6 +2881,7 @@ fn parse_codex_model_list(val: &Value) -> Option<Value> {
     let mut available = Vec::new();
     let mut seen_ids = BTreeSet::new();
     let mut current_model_id: Option<String> = None;
+    let mut current_effort: Option<String> = None;
     for item in items {
         if item.get("hidden").and_then(Value::as_bool) == Some(true)
             || item.get("visibility").and_then(Value::as_str) == Some("hide")
@@ -2865,10 +2919,22 @@ fn parse_codex_model_list(val: &Value) -> Option<Value> {
             .or_else(|| item.get("supported_reasoning_levels"))
             .or_else(|| item.get("supported_efforts"))
             .cloned();
+        let default_effort = item
+            .get("defaultReasoningEffort")
+            .or_else(|| item.get("default_reasoning_effort"))
+            .or_else(|| item.get("default_reasoning_level"))
+            .or_else(|| item.get("defaultReasoningLevel"))
+            .or_else(|| item.get("defaultEffort"))
+            .or_else(|| item.get("default_effort"))
+            .and_then(Value::as_str)
+            .and_then(normalize_reasoning_effort);
         if current_model_id.is_none()
             && item.get("isDefault").and_then(Value::as_bool) == Some(true)
         {
             current_model_id = Some(model_id.to_owned());
+            if current_effort.is_none() {
+                current_effort = default_effort.map(str::to_owned);
+            }
         }
         let mut entry = json!({
             "modelId": model_id,
@@ -2879,6 +2945,9 @@ fn parse_codex_model_list(val: &Value) -> Option<Value> {
         }
         if let Some(efforts) = supported_efforts {
             entry["supportedReasoningEfforts"] = efforts;
+        }
+        if let Some(def_eff) = default_effort {
+            entry["defaultReasoningEffort"] = Value::String(def_eff.to_owned());
         }
         available.push(entry);
     }
@@ -2892,8 +2961,26 @@ fn parse_codex_model_list(val: &Value) -> Option<Value> {
             .and_then(Value::as_str)
             .map(str::to_owned);
     }
-    Some(json!({
+    if current_effort.is_none()
+        && let Some(cur_id) = current_model_id.as_deref()
+    {
+        current_effort = available
+            .iter()
+            .find(|v| {
+                v.get("modelId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.eq_ignore_ascii_case(cur_id))
+            })
+            .and_then(|v| v.get("defaultReasoningEffort"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+    }
+    let mut out = json!({
         "currentModelId": current_model_id,
         "availableModels": available,
-    }))
+    });
+    if let Some(eff) = current_effort {
+        out["currentReasoningEffort"] = Value::String(eff);
+    }
+    Some(out)
 }

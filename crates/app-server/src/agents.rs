@@ -40,11 +40,20 @@ pub(super) fn parse_codex_cached_models_json(
                 }
                 levels
             });
+            let default_effort = m["default_reasoning_level"]
+                .as_str()
+                .or_else(|| m["default_reasoning_effort"].as_str())
+                .or_else(|| m["defaultReasoningEffort"].as_str())
+                .or_else(|| m["default_effort"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             if !out.iter().any(|x: &ModelOption| x.id == slug) {
                 out.push(ModelOption {
                     id: slug.to_owned(),
                     label: label.to_owned(),
                     supported_efforts,
+                    default_effort,
                     effort_labels: BTreeMap::new(),
                 });
             }
@@ -89,6 +98,7 @@ pub(super) fn parse_agy_models_output(text: &str) -> Vec<ModelOption> {
                         label.to_owned()
                     },
                     supported_efforts: None,
+                    default_effort: None,
                     effort_labels: BTreeMap::new(),
                 });
             }
@@ -1421,12 +1431,14 @@ mod model_probe_tests {
                 id: "retired-old-model".into(),
                 label: "Retired".into(),
                 supported_efforts: None,
+                default_effort: None,
                 effort_labels: BTreeMap::new(),
             },
             ModelOption {
                 id: "still-here".into(),
                 label: "Still Here".into(),
                 supported_efforts: None,
+                default_effort: None,
                 effort_labels: BTreeMap::new(),
             },
         ];

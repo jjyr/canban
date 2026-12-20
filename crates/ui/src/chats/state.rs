@@ -31,6 +31,8 @@ pub struct AcpChoiceOption {
     pub name: String,
     #[serde(default, alias = "supportedEfforts")]
     pub supported_efforts: Vec<String>,
+    #[serde(default, alias = "defaultEffort")]
+    pub default_effort: Option<String>,
     #[serde(default, alias = "effortLabels")]
     pub effort_labels: BTreeMap<String, String>,
 }
@@ -39,15 +41,17 @@ pub struct AcpChoiceOption {
 pub struct AcpRuntimeCapabilities {
     #[serde(default)]
     pub models: Vec<AcpChoiceOption>,
-    #[serde(default)]
+    #[serde(default, alias = "currentModelId")]
     pub current_model_id: Option<String>,
+    #[serde(default, alias = "currentEffort")]
+    pub current_effort: Option<String>,
     #[serde(default)]
     pub modes: Vec<AcpChoiceOption>,
-    #[serde(default)]
+    #[serde(default, alias = "currentModeId")]
     pub current_mode_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "supportsImage")]
     pub supports_image: bool,
-    #[serde(default)]
+    #[serde(default, alias = "supportsLoad")]
     pub supports_load: bool,
 }
 
@@ -112,6 +116,7 @@ impl AcpRuntimesState {
                 id: id.to_owned(),
                 name: name.to_owned(),
                 supported_efforts: efforts.iter().map(|s| (*s).to_owned()).collect(),
+                default_effort: None,
                 effort_labels,
             }
         }
@@ -135,6 +140,7 @@ impl AcpRuntimesState {
                                 id: ORCHESTRATOR_MODEL_ID.to_owned(),
                                 name: "Orchestrator".to_owned(),
                                 supported_efforts: vec![],
+                                default_effort: None,
                                 effort_labels: BTreeMap::new(),
                             },
                             preview_choice(
@@ -169,17 +175,20 @@ impl AcpRuntimesState {
                             ),
                         ],
                         current_model_id: Some("gemini-4-neon".to_owned()),
+                        current_effort: Some("high".to_owned()),
                         modes: vec![
                             AcpChoiceOption {
                                 id: "code".to_owned(),
                                 name: "Code".to_owned(),
                                 supported_efforts: vec![],
+                                default_effort: None,
                                 effort_labels: BTreeMap::new(),
                             },
                             AcpChoiceOption {
                                 id: "plan".to_owned(),
                                 name: "Plan".to_owned(),
                                 supported_efforts: vec![],
+                                default_effort: None,
                                 effort_labels: BTreeMap::new(),
                             },
                         ],
@@ -210,9 +219,11 @@ impl AcpRuntimesState {
                                 "high".to_owned(),
                                 "xhigh".to_owned(),
                             ],
+                            default_effort: Some("medium".to_owned()),
                             effort_labels: BTreeMap::new(),
                         }],
                         current_model_id: Some("gpt-5.4".to_owned()),
+                        current_effort: Some("medium".to_owned()),
                         modes: vec![],
                         current_mode_id: None,
                         supports_image: true,
@@ -1910,6 +1921,7 @@ pub(crate) fn collapse_acp_model_options(models: &[AcpChoiceOption]) -> Vec<AcpC
     let mut effort_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut family_efforts: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut family_effort_labels: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut family_default_efforts: BTreeMap<String, String> = BTreeMap::new();
     let mut unsuffixed_names: BTreeMap<String, String> = BTreeMap::new();
     let mut unsuffixed_ids: BTreeMap<String, String> = BTreeMap::new();
 
@@ -1918,12 +1930,20 @@ pub(crate) fn collapse_acp_model_options(models: &[AcpChoiceOption]) -> Vec<AcpC
         if id.is_empty() || is_any_orchestrator_model_id(id) {
             continue;
         }
+        let def_eff = m
+            .default_effort
+            .as_deref()
+            .and_then(normalize_effort_tier)
+            .map(str::to_owned);
         if let Some((base, eff)) = split_model_effort_suffix(id) {
             let key = base.to_ascii_lowercase();
             *effort_counts.entry(key.clone()).or_insert(0) += 1;
             let effs = family_efforts.entry(key.clone()).or_default();
             effs.push(eff.to_owned());
             effs.extend(m.supported_efforts.iter().cloned());
+            if let Some(de) = def_eff {
+                family_default_efforts.entry(key.clone()).or_insert(de);
+            }
             let labels = family_effort_labels.entry(key).or_default();
             if !m.name.trim().is_empty() {
                 labels.insert(eff.to_owned(), m.name.trim().to_owned());
@@ -1945,6 +1965,9 @@ pub(crate) fn collapse_acp_model_options(models: &[AcpChoiceOption]) -> Vec<AcpC
                 unsuffixed_names
                     .entry(key.clone())
                     .or_insert_with(|| m.name.trim().to_owned());
+            }
+            if let Some(de) = def_eff {
+                family_default_efforts.insert(key.clone(), de);
             }
             if !m.supported_efforts.is_empty() {
                 family_efforts
@@ -1982,6 +2005,7 @@ pub(crate) fn collapse_acp_model_options(models: &[AcpChoiceOption]) -> Vec<AcpC
                     id: ORCHESTRATOR_MODEL_ID.to_owned(),
                     name: "Orchestrator".to_owned(),
                     supported_efforts: Vec::new(),
+                    default_effort: None,
                     effort_labels: BTreeMap::new(),
                 });
             }
@@ -2015,10 +2039,14 @@ pub(crate) fn collapse_acp_model_options(models: &[AcpChoiceOption]) -> Vec<AcpC
             let merged_efforts =
                 sort_and_dedup_efforts(family_efforts.remove(&base_key).unwrap_or_default());
             let merged_labels = family_effort_labels.remove(&base_key).unwrap_or_default();
+            let default_effort = family_default_efforts
+                .remove(&base_key)
+                .filter(|de| is_effort_supported(&merged_efforts, Some(de)));
             out.push(AcpChoiceOption {
                 id: canonical_id,
                 name: clean_name,
                 supported_efforts: merged_efforts,
+                default_effort,
                 effort_labels: merged_labels,
             });
         } else {
@@ -2034,10 +2062,24 @@ pub(crate) fn collapse_acp_model_options(models: &[AcpChoiceOption]) -> Vec<AcpC
             let merged_labels = family_effort_labels
                 .remove(&id_key)
                 .unwrap_or_else(|| m.effort_labels.clone());
+            let default_effort = if merged_efforts.is_empty() {
+                None
+            } else {
+                family_default_efforts
+                    .remove(&id_key)
+                    .or_else(|| {
+                        m.default_effort
+                            .as_deref()
+                            .and_then(normalize_effort_tier)
+                            .map(str::to_owned)
+                    })
+                    .filter(|de| is_effort_supported(&merged_efforts, Some(de)))
+            };
             out.push(AcpChoiceOption {
                 id: id.to_owned(),
                 name: m.name.trim().to_owned(),
                 supported_efforts: merged_efforts,
+                default_effort,
                 effort_labels: merged_labels,
             });
         }
@@ -2065,6 +2107,7 @@ pub(crate) fn acp_model_options_for_runtime(rt: &AcpRuntimeEntry) -> Vec<AcpChoi
             id: ORCHESTRATOR_MODEL_ID.to_owned(),
             name: "Orchestrator".to_owned(),
             supported_efforts: Vec::new(),
+            default_effort: None,
             effort_labels: BTreeMap::new(),
         });
         out.append(&mut single_models);
@@ -2239,17 +2282,21 @@ pub(crate) fn extract_collapsed_model_effort<'a>(
     let (base, eff) = split_model_effort_suffix(model_id)?;
     let mut effort_count = 0usize;
     let mut has_unsuffixed = false;
+    let mut unsuffixed_supports_efforts = false;
     for m in raw_models {
         let id = m.id.trim();
         if id.eq_ignore_ascii_case(base) {
             has_unsuffixed = true;
+            if !m.supported_efforts.is_empty() {
+                unsuffixed_supports_efforts = true;
+            }
         } else if let Some((b, _)) = split_model_effort_suffix(id)
             && b.eq_ignore_ascii_case(base)
         {
             effort_count += 1;
         }
     }
-    if effort_count >= 2 || (effort_count >= 1 && has_unsuffixed) {
+    if effort_count >= 2 || (effort_count >= 1 && has_unsuffixed) || unsuffixed_supports_efforts {
         Some((base, eff))
     } else {
         None
@@ -2357,13 +2404,24 @@ pub(crate) fn is_effort_supported(supported: &[String], effort: Option<&str>) ->
         .any(|level| effort_matches_level(Some(eff), level))
 }
 
-pub fn bot_acp_pill_label(bot: &Bot, runtimes: &AcpRuntimesState) -> String {
-    let agent = bot_effective_acp_agent(bot, runtimes);
-    let rt = runtimes.runtime(&agent);
+/// Resolves the concrete reasoning effort to display for `(rt, effective_model, explicit_effort)`.
+///
+/// Precedence:
+/// 1. Explicit / inherited effort parameter
+/// 2. Legacy suffixed effort extracted from `effective_model`
+/// 3. Runtime `caps.current_effort` (only when effective model matches `caps.current_model_id`)
+/// 4. Matched model's `default_effort`
+/// 5. Fallback when the effective model supports efforts: `"medium"` if supported, else first supported tier
+///
+/// Returns `None` for Orchestrator mode and for models that do not support reasoning effort
+/// when no explicit/inferred effort is supplied.
+pub fn resolve_effective_display_effort(
+    rt: Option<&AcpRuntimeEntry>,
+    effective_model: Option<&str>,
+    explicit_effort: Option<&str>,
+) -> Option<String> {
     let caps = rt.and_then(|r| r.capabilities.as_ref());
-    let raw_model = bot
-        .model
-        .as_deref()
+    let raw_model = effective_model
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| {
@@ -2374,34 +2432,91 @@ pub fn bot_acp_pill_label(bot: &Bot, runtimes: &AcpRuntimesState) -> String {
     if rt.is_some_and(|r| r.supports_orchestrator)
         && raw_model.is_some_and(is_any_orchestrator_model_id)
     {
-        return format!(
-            "{agent} · {}",
-            acp_orchestrator_pill_summary(bot.orchestrator.as_ref(), rt)
-        );
+        return None;
     }
-    let raw_models = caps.map(|c| c.models.as_slice()).unwrap_or(&[]);
-    let (model_label, inferred_effort) = match raw_model {
-        Some(m) => match extract_collapsed_model_effort(m, raw_models) {
-            Some((base, eff)) => (Some(base.to_owned()), Some(eff)),
-            None => (Some(m.to_owned()), None),
-        },
-        None => (None, None),
-    };
 
-    let mut parts = vec![agent];
-    if let Some(m) = model_label {
-        parts.push(m);
+    if let Some(eff) = explicit_effort.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(eff.to_owned());
     }
-    let eff_src = bot
-        .reasoning_effort
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or(inferred_effort);
-    if let Some(eff) = reasoning_effort_short_label(eff_src) {
-        parts.push(eff.to_owned());
+
+    let raw_models = caps.map(|c| c.models.as_slice()).unwrap_or(&[]);
+    if let Some(m) = raw_model
+        && let Some((_, eff)) = extract_collapsed_model_effort(m, raw_models)
+    {
+        return Some(eff.to_owned());
     }
-    parts.join(" · ")
+
+    let rt = rt?;
+    let supported = supported_efforts_for_acp_model(rt, raw_model);
+    if supported.is_empty() {
+        return None;
+    }
+    let caps = rt.capabilities.as_ref()?;
+    let collapsed = collapse_acp_model_options(&caps.models);
+    let norm_effective = raw_model.map(|m| normalize_selected_model_id(m, &collapsed));
+
+    if let (Some(eff_id), Some(cur_raw)) = (
+        norm_effective,
+        caps.current_model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        let norm_cur = normalize_selected_model_id(cur_raw, &collapsed);
+        if eff_id.eq_ignore_ascii_case(norm_cur) {
+            let runtime_eff = caps
+                .current_effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    extract_collapsed_model_effort(cur_raw, raw_models).map(|(_, eff)| eff)
+                });
+            if let Some(ce) = runtime_eff
+                && is_effort_supported(&supported, Some(ce))
+            {
+                return Some(ce.to_owned());
+            }
+        }
+    }
+
+    if let Some(eff_id) = norm_effective {
+        let matched_default = collapsed
+            .iter()
+            .find(|m| m.id.eq_ignore_ascii_case(eff_id))
+            .and_then(|m| m.default_effort.as_deref())
+            .or_else(|| {
+                raw_model.and_then(|rm| {
+                    caps.models
+                        .iter()
+                        .find(|m| m.id.eq_ignore_ascii_case(rm))
+                        .and_then(|m| m.default_effort.as_deref())
+                })
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(de) = matched_default
+            && is_effort_supported(&supported, Some(de))
+        {
+            return Some(de.to_owned());
+        }
+    }
+
+    if let Some(med) = supported.iter().find(|e| e.eq_ignore_ascii_case("medium")) {
+        return Some(med.clone());
+    }
+    supported.into_iter().next()
+}
+
+pub fn bot_acp_pill_label(bot: &Bot, runtimes: &AcpRuntimesState) -> String {
+    let agent = bot_effective_acp_agent(bot, runtimes);
+    format_acp_pill_label(
+        agent,
+        bot.model.clone(),
+        bot.reasoning_effort.clone(),
+        bot.orchestrator.clone(),
+        runtimes,
+    )
 }
 
 /// Returns `false` only when the Bot's ACP runtime explicitly reports `supports_image == false`.
@@ -2616,45 +2731,38 @@ pub(crate) fn thread_inherited_bot_orchestrator(
 
 /// Label for the `Default` model option in the per-thread quick model switcher:
 /// returns `"Default (Bot: <model>)"` when the Bot defines an explicit default model on
-/// the same engine, otherwise `"Default"`.
+/// the same engine, `"Default (<model>)"` when the active runtime exposes `current_model_id`,
+/// otherwise `"Default"`.
 pub fn thread_bot_default_model_label(
     active_agent: &str,
     bot: Option<&Bot>,
     runtimes: &AcpRuntimesState,
 ) -> String {
-    let Some(b) = bot else {
-        return "Default".to_owned();
-    };
-    let bot_agent = bot_effective_acp_agent(b, runtimes);
-    if !active_agent.trim().eq_ignore_ascii_case(bot_agent.trim()) {
-        return "Default".to_owned();
+    let rt = runtimes.runtime(active_agent);
+    let bot_explicit_model = bot.and_then(|b| {
+        let bot_agent = bot_effective_acp_agent(b, runtimes);
+        if active_agent.trim().eq_ignore_ascii_case(bot_agent.trim()) {
+            b.model.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        } else {
+            None
+        }
+    });
+    if let Some(raw_model) = bot_explicit_model {
+        let short_name = acp_model_display_name(rt, raw_model);
+        return format!("Default (Bot: {short_name})");
     }
-    let Some(raw_model) = b.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-        return "Default".to_owned();
-    };
-    let short_name = if is_any_orchestrator_model_id(raw_model) {
-        "Orchestrator".to_owned()
-    } else if let Some(caps) = runtimes
-        .runtime(active_agent)
+    if let Some(current_model) = rt
         .and_then(|r| r.capabilities.as_ref())
+        .and_then(|c| c.current_model_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
-        let collapsed = collapse_acp_model_options(&caps.models);
-        let norm = normalize_selected_model_id(raw_model, &collapsed);
-        collapsed
-            .iter()
-            .find(|m| m.id.eq_ignore_ascii_case(norm))
-            .map(|m| {
-                if m.name.trim().is_empty() {
-                    m.id.clone()
-                } else {
-                    m.name.clone()
-                }
-            })
-            .unwrap_or_else(|| norm.to_owned())
-    } else {
-        raw_model.to_owned()
-    };
-    format!("Default (Bot: {short_name})")
+        let display = acp_model_display_name(rt, current_model);
+        if !display.is_empty() {
+            return format!("Default ({display})");
+        }
+    }
+    "Default".to_owned()
 }
 
 pub fn format_acp_pill_label(
@@ -2666,12 +2774,17 @@ pub fn format_acp_pill_label(
 ) -> String {
     let rt = runtimes.runtime(&agent);
     let caps = rt.and_then(|r| r.capabilities.as_ref());
-    let raw_model = explicit_model.or_else(|| {
-        caps.and_then(|c| c.current_model_id.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    });
+    let raw_model = explicit_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            caps.and_then(|c| c.current_model_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
     if rt.is_some_and(|r| r.supports_orchestrator)
         && raw_model
             .as_deref()
@@ -2683,23 +2796,20 @@ pub fn format_acp_pill_label(
         );
     }
     let raw_models = caps.map(|c| c.models.as_slice()).unwrap_or(&[]);
-    let (model_label, inferred_effort) = match raw_model.as_deref() {
-        Some(m) => match extract_collapsed_model_effort(m, raw_models) {
-            Some((base, eff)) => (Some(base.to_owned()), Some(eff)),
-            None => (Some(m.to_owned()), None),
-        },
-        None => (None, None),
-    };
+    let model_label =
+        raw_model
+            .as_deref()
+            .map(|m| match extract_collapsed_model_effort(m, raw_models) {
+                Some((base, _)) => base.to_owned(),
+                None => m.to_owned(),
+            });
+    let resolved_effort =
+        resolve_effective_display_effort(rt, raw_model.as_deref(), effort.as_deref());
     let mut parts = vec![agent];
     if let Some(m) = model_label {
         parts.push(m);
     }
-    let eff_src = effort
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or(inferred_effort);
-    if let Some(eff) = reasoning_effort_short_label(eff_src) {
+    if let Some(eff) = reasoning_effort_short_label(resolved_effort.as_deref()) {
         parts.push(eff.to_owned());
     }
     parts.join(" · ")

@@ -1167,6 +1167,13 @@ fn catalog_caps_for_engine(rows: &[Value], engine_key: &str) -> EngineCatalogCap
                                     .collect()
                             })
                             .unwrap_or_default();
+                        let default_effort = v
+                            .get("default_effort")
+                            .or_else(|| v.get("defaultEffort"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
                         Some(canban_runtimes::ModelOption {
                             id: id.to_owned(),
                             label: if label.is_empty() {
@@ -1175,6 +1182,7 @@ fn catalog_caps_for_engine(rows: &[Value], engine_key: &str) -> EngineCatalogCap
                                 label.to_owned()
                             },
                             supported_efforts,
+                            default_effort,
                             effort_labels,
                         })
                     })

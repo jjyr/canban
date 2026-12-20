@@ -1027,11 +1027,26 @@ fn acp_runtime_popover_body(
                     let valid_explicit_effort = (!explicit_effort.is_empty()
                         && is_effort_supported(&supported_efforts, Some(&explicit_effort)))
                     .then_some(explicit_effort);
+                    let norm_effective_model = effective_model.map(|m| {
+                        let collapsed = caps
+                            .map(|c| state::collapse_acp_model_options(&c.models))
+                            .unwrap_or_default();
+                        normalize_selected_model_id(m, &collapsed).to_owned()
+                    });
                     let inherited_effort_lbl = p
                         .inherited_bot_effort
                         .as_deref()
                         .filter(|e| is_effort_supported(&supported_efforts, Some(e)))
-                        .map(format_effort_label);
+                        .map(format_effort_label)
+                        .or_else(|| {
+                            state::resolve_effective_display_effort(
+                                Some(rt),
+                                norm_effective_model.as_deref(),
+                                None,
+                            )
+                            .filter(|e| is_effort_supported(&supported_efforts, Some(e)))
+                            .map(|e| format_effort_label(&e))
+                        });
                     let default_eff_label = match inherited_effort_lbl.as_deref() {
                         Some(lbl) => format!("Default ({lbl})"),
                         None => "Default".to_owned(),

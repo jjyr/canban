@@ -1656,6 +1656,7 @@ pub fn run(seed: u64) -> Result<u64> {
             name: name.to_owned(),
             description: None,
             supported_efforts: Vec::new(),
+            default_effort: None,
             effort_labels: BTreeMap::new(),
         };
         let agy_effort_models = vec![
@@ -1740,6 +1741,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 mk_model_opt("gpt-oss-120b-medium", "GPT-OSS 120B (Medium)"),
             ],
             current_model_id: Some("gemini-4-neon-high".to_owned()),
+            current_effort: None,
             modes: agy_modes.clone(),
             current_mode_id: Some("default".to_owned()),
             supports_image: true,
@@ -1800,9 +1802,24 @@ pub fn run(seed: u64) -> Result<u64> {
             "Agy fixed-tier gpt-oss-120b-medium must have empty supported_efforts, got: {gpt_oss:?}"
         );
         ensure!(
-            norm_agy.current_model_id.as_deref() == Some("gemini-4-neon"),
-            "Agy current_model_id must normalize to base model: {:?}",
-            norm_agy.current_model_id
+            norm_agy.current_model_id.as_deref() == Some("gemini-4-neon")
+                && norm_agy.current_effort.as_deref() == Some("high"),
+            "Agy current_model_id/current_effort must normalize to base model + preserved high effort: model={:?} effort={:?}",
+            norm_agy.current_model_id,
+            norm_agy.current_effort
+        );
+        // Agy orchestrator current_model_id must clear current_effort to None.
+        let raw_agy_orch_caps = AcpAgentCapabilities {
+            current_model_id: Some("gemini-pro-orchestrator-neon".to_owned()),
+            current_effort: Some("high".to_owned()),
+            ..raw_agy_caps.clone()
+        };
+        let norm_agy_orch =
+            normalize_capabilities_for_backend(AcpBackendKind::Agy, &raw_agy_orch_caps);
+        ensure!(
+            norm_agy_orch.current_model_id.as_deref() == Some("orchestrator")
+                && norm_agy_orch.current_effort.is_none(),
+            "Agy orchestrator current_model_id must clear current_effort: {norm_agy_orch:?}"
         );
         ensure!(
             supported_efforts_for_model(
@@ -1827,16 +1844,25 @@ pub fn run(seed: u64) -> Result<u64> {
 
         let raw_codex_caps = AcpAgentCapabilities {
             models: vec![
-                mk_model_opt("gpt-5.4", "GPT-5.4"),
+                AcpModelOption {
+                    id: "gpt-5.4".to_owned(),
+                    name: "GPT-5.4".to_owned(),
+                    description: None,
+                    supported_efforts: Vec::new(),
+                    default_effort: Some("medium".to_owned()),
+                    effort_labels: BTreeMap::new(),
+                },
                 AcpModelOption {
                     id: "o3-mini".to_owned(),
                     name: "o3-mini".to_owned(),
                     description: None,
                     supported_efforts: vec!["high".to_owned(), "low".to_owned()],
+                    default_effort: Some("low".to_owned()),
                     effort_labels: BTreeMap::new(),
                 },
             ],
             current_model_id: Some("gpt-5.4".to_owned()),
+            current_effort: None,
             modes: vec![
                 AcpModeOption {
                     id: "low".to_owned(),
@@ -1862,9 +1888,20 @@ pub fn run(seed: u64) -> Result<u64> {
         ensure!(
             norm_codex.modes.len() == 1
                 && norm_codex.modes[0].id == "default"
-                && norm_codex.current_mode_id.is_none(),
-            "Codex normalization must strip fake effort modes and fake current_mode_id: {:?}",
+                && norm_codex.current_mode_id.is_none()
+                && norm_codex.current_effort.as_deref() == Some("high"),
+            "Codex normalization must strip fake effort modes, clear fake current_mode_id, and capture legacy current_effort='high': {:?}",
             norm_codex
+        );
+        let raw_codex_default_eff_caps = AcpAgentCapabilities {
+            current_mode_id: Some("default".to_owned()),
+            ..raw_codex_caps.clone()
+        };
+        let norm_codex_default =
+            normalize_capabilities_for_backend(AcpBackendKind::Codex, &raw_codex_default_eff_caps);
+        ensure!(
+            norm_codex_default.current_effort.as_deref() == Some("medium"),
+            "Codex normalization must fall back current_effort to matched model default_effort='medium': {norm_codex_default:?}"
         );
         let codex_gpt = norm_codex
             .models
@@ -1878,13 +1915,16 @@ pub fn run(seed: u64) -> Result<u64> {
             .context("Codex normalized o3-mini missing")?;
         ensure!(
             codex_gpt.supported_efforts == expected_neon_efforts
-                && codex_o3.supported_efforts == vec!["low".to_owned(), "high".to_owned()],
-            "Codex per-model supported_efforts mismatch: gpt={codex_gpt:?}, o3={codex_o3:?}"
+                && codex_gpt.default_effort.as_deref() == Some("medium")
+                && codex_o3.supported_efforts == vec!["low".to_owned(), "high".to_owned()]
+                && codex_o3.default_effort.as_deref() == Some("low"),
+            "Codex per-model supported_efforts/default_effort mismatch: gpt={codex_gpt:?}, o3={codex_o3:?}"
         );
 
         let raw_pi_caps = AcpAgentCapabilities {
             models: vec![mk_model_opt("pi-default", "Pi Default")],
             current_model_id: Some("pi-default".to_owned()),
+            current_effort: None,
             modes: pi_modes.clone(),
             current_mode_id: Some("edit".to_owned()),
             supports_image: false,
@@ -1902,6 +1942,250 @@ pub fn run(seed: u64) -> Result<u64> {
                 )
                 .is_empty(),
             "Pi normalization must return empty supported_efforts when unadvertised: {norm_pi:?}"
+        );
+
+        // 4a-quater. Real camelCase JSON round-trip (`canban_acp::AcpAgentCapabilities` ->
+        //            `canban_ui::chats::state::AcpRuntimeCapabilities`) and concrete Default
+        //            model/effort pill & dropdown label resolution.
+        let ui_agy_caps: canban_ui::chats::state::AcpRuntimeCapabilities =
+            serde_json::from_value(serde_json::to_value(&norm_agy)?)
+                .context("camelCase Agy AcpAgentCapabilities -> UI AcpRuntimeCapabilities")?;
+        ensure!(
+            ui_agy_caps.current_model_id.as_deref() == Some("gemini-4-neon")
+                && ui_agy_caps.current_effort.as_deref() == Some("high")
+                && ui_agy_caps.current_mode_id.as_deref() == Some("default")
+                && ui_agy_caps.supports_image
+                && ui_agy_caps.supports_load,
+            "UI Agy AcpRuntimeCapabilities camelCase round-trip mismatch: {ui_agy_caps:?}"
+        );
+        let ui_codex_caps: canban_ui::chats::state::AcpRuntimeCapabilities =
+            serde_json::from_value(serde_json::to_value(&norm_codex_default)?)
+                .context("camelCase Codex AcpAgentCapabilities -> UI AcpRuntimeCapabilities")?;
+        ensure!(
+            ui_codex_caps.current_model_id.as_deref() == Some("gpt-5.4")
+                && ui_codex_caps.current_effort.as_deref() == Some("medium")
+                && ui_codex_caps.supports_image
+                && !ui_codex_caps.supports_load
+                && ui_codex_caps
+                    .models
+                    .iter()
+                    .any(|m| m.id == "gpt-5.4" && m.default_effort.as_deref() == Some("medium")),
+            "UI Codex AcpRuntimeCapabilities camelCase round-trip mismatch: {ui_codex_caps:?}"
+        );
+        let ui_pi_caps: canban_ui::chats::state::AcpRuntimeCapabilities =
+            serde_json::from_value(serde_json::to_value(&norm_pi)?)
+                .context("camelCase Pi AcpAgentCapabilities -> UI AcpRuntimeCapabilities")?;
+        let ui_runtimes = canban_ui::chats::state::AcpRuntimesState {
+            default_acp_agent: "agy".to_owned(),
+            runtimes: vec![
+                canban_ui::chats::state::AcpRuntimeEntry {
+                    id: "agy".to_owned(),
+                    name: "Antigravity (agy)".to_owned(),
+                    binary: "agy".to_owned(),
+                    installed: true,
+                    path: Some("/usr/bin/agy".to_owned()),
+                    is_default: true,
+                    supports_orchestrator: true,
+                    orchestration_caps: None,
+                    capabilities: Some(ui_agy_caps),
+                    probe_error: None,
+                },
+                canban_ui::chats::state::AcpRuntimeEntry {
+                    id: "codex".to_owned(),
+                    name: "Codex (codex)".to_owned(),
+                    binary: "codex".to_owned(),
+                    installed: true,
+                    path: Some("/usr/bin/codex".to_owned()),
+                    is_default: false,
+                    supports_orchestrator: false,
+                    orchestration_caps: None,
+                    capabilities: Some(ui_codex_caps),
+                    probe_error: None,
+                },
+                canban_ui::chats::state::AcpRuntimeEntry {
+                    id: "pi".to_owned(),
+                    name: "Pi (pi)".to_owned(),
+                    binary: "pi".to_owned(),
+                    installed: true,
+                    path: Some("/usr/bin/pi".to_owned()),
+                    is_default: false,
+                    supports_orchestrator: false,
+                    orchestration_caps: None,
+                    capabilities: Some(ui_pi_caps),
+                    probe_error: None,
+                },
+            ],
+            loading: false,
+            loaded: true,
+            error: String::new(),
+        };
+        let default_agy_bot = canban_types::Bot {
+            id: "bot-default-agy".to_owned(),
+            slug: "default-agy".to_owned(),
+            name: "Default Agy".to_owned(),
+            model: None,
+            reasoning_effort: None,
+            orchestrator: None,
+            ..canban_types::Bot::default_main(0, "agy")
+        };
+        let default_codex_bot = canban_types::Bot {
+            id: "bot-default-codex".to_owned(),
+            slug: "default-codex".to_owned(),
+            name: "Default Codex".to_owned(),
+            model: None,
+            reasoning_effort: None,
+            orchestrator: None,
+            ..canban_types::Bot::default_main(0, "codex")
+        };
+        let default_thread = canban_types::ChatThreadSummary {
+            id: "thread:conv:default-check".to_owned(),
+            owner: canban_types::ThreadOwner::conversation(
+                "default-check",
+                canban_types::GLOBAL_PROJECT_ID,
+            ),
+            scope_id: Some(canban_types::GLOBAL_PROJECT_ID.to_owned()),
+            bot_id: None,
+            title: "Default Check".to_owned(),
+            acp_agent: None,
+            acp_model: None,
+            reasoning_effort: None,
+            orchestrator: None,
+            pinned: false,
+            last_message_at: 0,
+            last_sequence: 0,
+            last_read_sequence: 0,
+            unread_count: 0,
+            has_unread_error: false,
+            last_error: None,
+            last_preview: None,
+            active_acp_state: None,
+            active_orchestration: None,
+            archived: false,
+            external_channel: None,
+            created_at: 0,
+        };
+        // Non-current model on Codex (`o3-mini`) uses its own `default_effort` ("low"), not
+        // `gpt-5.4`'s `current_effort` ("medium").
+        let o3_thread = canban_types::ChatThreadSummary {
+            acp_model: Some("o3-mini".to_owned()),
+            ..default_thread.clone()
+        };
+        ensure!(
+            canban_ui::chats::state::thread_acp_pill_label(
+                &o3_thread,
+                Some(&default_codex_bot),
+                &ui_runtimes,
+            ) == "codex · o3-mini · Low",
+            "Non-current Codex model pill must use model default_effort ('Low'), got: {:?}",
+            canban_ui::chats::state::thread_acp_pill_label(
+                &o3_thread,
+                Some(&default_codex_bot),
+                &ui_runtimes,
+            )
+        );
+        ensure!(
+            canban_ui::chats::state::bot_acp_pill_label(&default_agy_bot, &ui_runtimes)
+                == "agy · gemini-4-neon · High"
+                && canban_ui::chats::state::thread_acp_pill_label(
+                    &default_thread,
+                    Some(&default_agy_bot),
+                    &ui_runtimes,
+                ) == "agy · gemini-4-neon · High"
+                && canban_ui::chats::state::thread_bot_default_model_label(
+                    "agy",
+                    Some(&default_agy_bot),
+                    &ui_runtimes,
+                ) == "Default (Gemini 4 Neon)",
+            "Default Agy bot/thread pill and dropdown label mismatch: bot={:?} thread={:?} def={:?}",
+            canban_ui::chats::state::bot_acp_pill_label(&default_agy_bot, &ui_runtimes),
+            canban_ui::chats::state::thread_acp_pill_label(
+                &default_thread,
+                Some(&default_agy_bot),
+                &ui_runtimes,
+            ),
+            canban_ui::chats::state::thread_bot_default_model_label(
+                "agy",
+                Some(&default_agy_bot),
+                &ui_runtimes,
+            )
+        );
+        ensure!(
+            canban_ui::chats::state::bot_acp_pill_label(&default_codex_bot, &ui_runtimes)
+                == "codex · gpt-5.4 · Med"
+                && canban_ui::chats::state::thread_acp_pill_label(
+                    &default_thread,
+                    Some(&default_codex_bot),
+                    &ui_runtimes,
+                ) == "codex · gpt-5.4 · Med"
+                && canban_ui::chats::state::thread_bot_default_model_label(
+                    "codex",
+                    Some(&default_codex_bot),
+                    &ui_runtimes,
+                ) == "Default (GPT-5.4)",
+            "Default Codex bot/thread pill and dropdown label mismatch: bot={:?} thread={:?} def={:?}",
+            canban_ui::chats::state::bot_acp_pill_label(&default_codex_bot, &ui_runtimes),
+            canban_ui::chats::state::thread_acp_pill_label(
+                &default_thread,
+                Some(&default_codex_bot),
+                &ui_runtimes,
+            ),
+            canban_ui::chats::state::thread_bot_default_model_label(
+                "codex",
+                Some(&default_codex_bot),
+                &ui_runtimes,
+            )
+        );
+        let oss_thread = canban_types::ChatThreadSummary {
+            acp_model: Some("gpt-oss-120b-medium".to_owned()),
+            ..default_thread.clone()
+        };
+        let pi_thread = canban_types::ChatThreadSummary {
+            acp_agent: Some("pi".to_owned()),
+            acp_model: None,
+            ..default_thread.clone()
+        };
+        let orch_thread = canban_types::ChatThreadSummary {
+            acp_model: Some("orchestrator".to_owned()),
+            orchestrator: Some(OrchestratorConfig {
+                planner_model: Some("gemini-4-neon".to_owned()),
+                planner_effort: Some("xhigh".to_owned()),
+                worker_model: Some("gemini-4-hydrogen".to_owned()),
+                worker_effort: Some("medium".to_owned()),
+            }),
+            ..default_thread.clone()
+        };
+        ensure!(
+            canban_ui::chats::state::thread_acp_pill_label(
+                &oss_thread,
+                Some(&default_agy_bot),
+                &ui_runtimes,
+            ) == "agy · gpt-oss-120b-medium"
+                && canban_ui::chats::state::thread_acp_pill_label(
+                    &pi_thread,
+                    Some(&default_agy_bot),
+                    &ui_runtimes,
+                ) == "pi · pi-default"
+                && canban_ui::chats::state::thread_acp_pill_label(
+                    &orch_thread,
+                    Some(&default_agy_bot),
+                    &ui_runtimes,
+                ) == "agy · Orchestrator (Neon XHigh / Hydrogen Med)",
+            "Effort-less and Orchestrator pill labels mismatch: oss={:?} pi={:?} orch={:?}",
+            canban_ui::chats::state::thread_acp_pill_label(
+                &oss_thread,
+                Some(&default_agy_bot),
+                &ui_runtimes,
+            ),
+            canban_ui::chats::state::thread_acp_pill_label(
+                &pi_thread,
+                Some(&default_agy_bot),
+                &ui_runtimes,
+            ),
+            canban_ui::chats::state::thread_acp_pill_label(
+                &orch_thread,
+                Some(&default_agy_bot),
+                &ui_runtimes,
+            )
         );
 
         // 4b. `bot.create` / `bot.update` / `chat.thread.update` reasoning_effort persistence,
@@ -2314,6 +2598,38 @@ pub fn run(seed: u64) -> Result<u64> {
         // Verify `acp.runtimes.list` normalized capabilities & `supports_orchestrator`.
         let runtimes_res =
             world.client_call("acp.runtimes.list", json!({ "host_id": TARGET_HOST }), None)?;
+        let ui_live_runtimes: canban_ui::chats::state::AcpRuntimesState = serde_json::from_value(
+            runtimes_res.clone(),
+        )
+        .context("live acp.runtimes.list must deserialize cleanly into UI AcpRuntimesState")?;
+        let ui_live_agy_caps = ui_live_runtimes
+            .runtime("agy")
+            .and_then(|r| r.capabilities.as_ref())
+            .context("live UI agy capabilities missing")?;
+        ensure!(
+            ui_live_agy_caps.current_model_id.as_deref() == Some("gemini-4-neon")
+                && ui_live_agy_caps.current_effort.as_deref() == Some("medium")
+                && ui_live_agy_caps.supports_image
+                && ui_live_agy_caps.supports_load,
+            "live acp.runtimes.list -> UI AcpRuntimeCapabilities mismatch: {ui_live_agy_caps:?}"
+        );
+        ensure!(
+            canban_ui::chats::state::format_acp_pill_label(
+                "agy".to_owned(),
+                None,
+                None,
+                None,
+                &ui_live_runtimes,
+            ) == "agy · gemini-4-neon · Med",
+            "live acp.runtimes.list default Agy pill label mismatch: {:?}",
+            canban_ui::chats::state::format_acp_pill_label(
+                "agy".to_owned(),
+                None,
+                None,
+                None,
+                &ui_live_runtimes,
+            )
+        );
         let runtimes = runtimes_res["runtimes"]
             .as_array()
             .context("acp.runtimes.list missing runtimes array")?;

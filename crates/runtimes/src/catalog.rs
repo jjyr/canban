@@ -37,6 +37,9 @@ pub struct ModelOption {
     /// - `Some(levels)`: exact effort levels supported by this model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supported_efforts: Option<Vec<String>>,
+    /// Optional default reasoning effort for this model when no explicit effort is chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
     /// Exact display labels per effort level (e.g. `"xhigh" -> "Gemini Neon (XHigh)"`),
     /// required by `agy --settings '{"orchestrator":{"planner":...,"executor":...}}'`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -65,6 +68,9 @@ pub fn merge_agy_models(probed: &[ModelOption], fallback: &[ModelOption]) -> Vec
                 && let Some(levels) = fb.supported_efforts.filter(|l| !l.is_empty())
             {
                 existing.supported_efforts = Some(levels);
+            }
+            if existing.default_effort.is_none() && fb.default_effort.is_some() {
+                existing.default_effort = fb.default_effort;
             }
             for (eff, label) in fb.effort_labels {
                 existing.effort_labels.entry(eff).or_insert(label);
@@ -115,6 +121,7 @@ fn strip_agy_effort_label_suffix(label: &str, eff: &str) -> String {
 pub fn collapse_agy_models(models: Vec<ModelOption>) -> Vec<ModelOption> {
     let mut family_efforts: BTreeMap<String, Vec<&'static str>> = BTreeMap::new();
     let mut family_effort_labels: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut family_default_efforts: BTreeMap<String, String> = BTreeMap::new();
     let mut unsuffixed_labels: BTreeMap<String, String> = BTreeMap::new();
     for opt in &models {
         let id = opt.id.trim();
@@ -124,6 +131,12 @@ pub fn collapse_agy_models(models: Vec<ModelOption>) -> Vec<ModelOption> {
         {
             continue;
         }
+        let def_eff = opt
+            .default_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         if let Some((base, eff)) = split_agy_effort_suffix(id) {
             let entry = family_efforts.entry(base.to_owned()).or_default();
             if !entry.contains(&eff) {
@@ -135,11 +148,17 @@ pub fn collapse_agy_models(models: Vec<ModelOption>) -> Vec<ModelOption> {
                     .or_default()
                     .insert(eff.to_owned(), opt.label.trim().to_owned());
             }
+            if let Some(de) = def_eff {
+                family_default_efforts.entry(base.to_owned()).or_insert(de);
+            }
         } else {
             if !opt.label.trim().is_empty() {
                 unsuffixed_labels
                     .entry(id.to_owned())
                     .or_insert_with(|| opt.label.trim().to_owned());
+            }
+            if let Some(de) = def_eff {
+                family_default_efforts.insert(id.to_owned(), de);
             }
             if !opt.effort_labels.is_empty() {
                 let map = family_effort_labels.entry(id.to_owned()).or_default();
@@ -173,6 +192,7 @@ pub fn collapse_agy_models(models: Vec<ModelOption>) -> Vec<ModelOption> {
                     id: ORCHESTRATOR_MODEL_ID.to_owned(),
                     label: "Orchestrator (Planner + Worker)".to_owned(),
                     supported_efforts: Some(Vec::new()),
+                    default_effort: None,
                     effort_labels: BTreeMap::new(),
                 });
             }
@@ -190,6 +210,7 @@ pub fn collapse_agy_models(models: Vec<ModelOption>) -> Vec<ModelOption> {
                         id: base.to_owned(),
                         label,
                         supported_efforts: Some(siblings.iter().map(|s| (*s).to_owned()).collect()),
+                        default_effort: family_default_efforts.remove(base),
                         effort_labels: family_effort_labels.remove(base).unwrap_or_default(),
                     });
                 }
@@ -198,6 +219,7 @@ pub fn collapse_agy_models(models: Vec<ModelOption>) -> Vec<ModelOption> {
                     id,
                     label: opt.label.trim().to_owned(),
                     supported_efforts: Some(Vec::new()),
+                    default_effort: None,
                     effort_labels: opt.effort_labels,
                 });
             }
@@ -209,6 +231,9 @@ pub fn collapse_agy_models(models: Vec<ModelOption>) -> Vec<ModelOption> {
                     id: id.clone(),
                     label: opt.label.trim().to_owned(),
                     supported_efforts: Some(siblings.iter().map(|s| (*s).to_owned()).collect()),
+                    default_effort: opt
+                        .default_effort
+                        .or_else(|| family_default_efforts.remove(&id)),
                     effort_labels: family_effort_labels
                         .remove(&id)
                         .unwrap_or(opt.effort_labels),
@@ -219,6 +244,12 @@ pub fn collapse_agy_models(models: Vec<ModelOption>) -> Vec<ModelOption> {
                 .supported_efforts
                 .filter(|levels| !levels.is_empty())
                 .unwrap_or_default();
+            let default_effort = if preserved.is_empty() {
+                None
+            } else {
+                opt.default_effort
+                    .or_else(|| family_default_efforts.remove(&id))
+            };
             let labels = family_effort_labels
                 .remove(&id)
                 .unwrap_or(opt.effort_labels);
@@ -226,6 +257,7 @@ pub fn collapse_agy_models(models: Vec<ModelOption>) -> Vec<ModelOption> {
                 id,
                 label: opt.label.trim().to_owned(),
                 supported_efforts: Some(preserved),
+                default_effort,
                 effort_labels: labels,
             });
         }
@@ -446,6 +478,7 @@ fn m(items: &[(&str, &str)]) -> Vec<ModelOption> {
             id: (*id).to_owned(),
             label: (*label).to_owned(),
             supported_efforts: None,
+            default_effort: None,
             effort_labels: BTreeMap::new(),
         })
         .collect()
@@ -562,24 +595,28 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
                     id: "opus".into(),
                     label: "Claude Opus (Latest)".into(),
                     supported_efforts: None,
+                    default_effort: None,
                     effort_labels: BTreeMap::new(),
                 },
                 ModelOption {
                     id: "sonnet".into(),
                     label: "Claude Sonnet (Latest)".into(),
                     supported_efforts: None,
+                    default_effort: None,
                     effort_labels: BTreeMap::new(),
                 },
                 ModelOption {
                     id: "haiku".into(),
                     label: "Claude Haiku (Latest)".into(),
                     supported_efforts: Some(Vec::new()),
+                    default_effort: None,
                     effort_labels: BTreeMap::new(),
                 },
                 ModelOption {
                     id: "fable".into(),
                     label: "Claude Fable (Latest)".into(),
                     supported_efforts: None,
+                    default_effort: None,
                     effort_labels: BTreeMap::new(),
                 },
             ],
@@ -1671,42 +1708,49 @@ mod tests {
                 id: "gemini-4-hydrogen-xhigh".into(),
                 label: "Gemini 4 Hydrogen (XHigh)".into(),
                 supported_efforts: None,
+                default_effort: None,
                 effort_labels: BTreeMap::new(),
             },
             ModelOption {
                 id: "gemini-4-hydrogen-high".into(),
                 label: "Gemini 4 Hydrogen (High)".into(),
                 supported_efforts: None,
+                default_effort: None,
                 effort_labels: BTreeMap::new(),
             },
             ModelOption {
                 id: "gemini-4-hydrogen".into(),
                 label: "Gemini 4 Hydrogen".into(),
                 supported_efforts: None,
+                default_effort: None,
                 effort_labels: BTreeMap::new(),
             },
             ModelOption {
                 id: "gemini-pro-orchestrator-neon".into(),
                 label: "Orchestrator (Neon)".into(),
                 supported_efforts: None,
+                default_effort: None,
                 effort_labels: BTreeMap::new(),
             },
             ModelOption {
                 id: "gemini-pro-orchestrator".into(),
                 label: "Orchestrator (Carbon)".into(),
                 supported_efforts: None,
+                default_effort: None,
                 effort_labels: BTreeMap::new(),
             },
             ModelOption {
                 id: "gemini-pro-orchestrator-argon".into(),
                 label: "Orchestrator (Argon)".into(),
                 supported_efforts: None,
+                default_effort: None,
                 effort_labels: BTreeMap::new(),
             },
             ModelOption {
                 id: "gpt-oss-120b-medium".into(),
                 label: "GPT-OSS 120B (Medium)".into(),
                 supported_efforts: None,
+                default_effort: None,
                 effort_labels: BTreeMap::new(),
             },
         ]);
@@ -1718,6 +1762,7 @@ mod tests {
                     id: "gemini-4-hydrogen".into(),
                     label: "Gemini 4 Hydrogen".into(),
                     supported_efforts: Some(vec!["high".into(), "xhigh".into()]),
+                    default_effort: None,
                     effort_labels: BTreeMap::from([
                         ("high".into(), "Gemini 4 Hydrogen (High)".into()),
                         ("xhigh".into(), "Gemini 4 Hydrogen (XHigh)".into()),
@@ -1727,12 +1772,14 @@ mod tests {
                     id: "orchestrator".into(),
                     label: "Orchestrator (Planner + Worker)".into(),
                     supported_efforts: Some(Vec::new()),
+                    default_effort: None,
                     effort_labels: BTreeMap::new(),
                 },
                 ModelOption {
                     id: "gpt-oss-120b-medium".into(),
                     label: "GPT-OSS 120B (Medium)".into(),
                     supported_efforts: Some(Vec::new()),
+                    default_effort: None,
                     effort_labels: BTreeMap::new(),
                 },
             ]

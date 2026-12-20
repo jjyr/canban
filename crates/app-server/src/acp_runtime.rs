@@ -297,6 +297,7 @@ fn build_agy_orchestrator_pre_args(
             id: m.id,
             label: m.name,
             supported_efforts: Some(m.supported_efforts),
+            default_effort: m.default_effort,
             effort_labels: m.effort_labels,
         })
         .collect();
@@ -1217,6 +1218,9 @@ impl AcpRuntime {
                 caps.models = prev.models.clone();
                 if caps.current_model_id.is_none() {
                     caps.current_model_id = prev.current_model_id.clone();
+                }
+                if caps.current_effort.is_none() {
+                    caps.current_effort = prev.current_effort.clone();
                 }
             }
             if caps.modes.is_empty() && !prev.modes.is_empty() {

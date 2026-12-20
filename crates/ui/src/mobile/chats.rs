@@ -2657,9 +2657,8 @@ fn format_thread_acp_label(
     orchestrator: Option<&OrchestratorConfig>,
     runtimes: &AcpRuntimesState,
 ) -> String {
-    let caps = runtimes
-        .runtime(agent)
-        .and_then(|r| r.capabilities.as_ref());
+    let rt = runtimes.runtime(agent);
+    let caps = rt.and_then(|r| r.capabilities.as_ref());
     let eff_model = model.map(str::trim).filter(|s| !s.is_empty()).or_else(|| {
         caps.and_then(|c| c.current_model_id.as_deref())
             .map(str::trim)
@@ -2670,11 +2669,13 @@ fn format_thread_acp_label(
     if eff_is_orch {
         return format!(
             "{agent} · {}",
-            chat_state::acp_orchestrator_pill_summary(orchestrator, runtimes.runtime(agent))
+            chat_state::acp_orchestrator_pill_summary(orchestrator, rt)
         );
     }
     let (norm_model, norm_effort) =
         super::bots::normalize_legacy_model_and_effort(eff_model, effort, runtimes, agent);
+    let resolved_effort =
+        chat_state::resolve_effective_display_effort(rt, eff_model, norm_effort.as_deref());
     let mut parts = vec![agent.to_owned()];
     if !norm_model.is_empty() {
         let display = resolve_model_display_name(agent, &norm_model, runtimes);
@@ -2682,7 +2683,7 @@ fn format_thread_acp_label(
             parts.push(display);
         }
     }
-    if let Some(eff_lbl) = chat_state::reasoning_effort_short_label(norm_effort.as_deref()) {
+    if let Some(eff_lbl) = chat_state::reasoning_effort_short_label(resolved_effort.as_deref()) {
         parts.push(eff_lbl.to_owned());
     }
     parts.join(" · ")
@@ -3232,6 +3233,44 @@ fn quick_picker_effort_row(
                         .iter()
                         .find(|(opt, _)| opt == c)
                         .map(|(_, lbl)| lbl.clone())
+                })
+                .or_else(|| {
+                    let cur_host = host_memo.get();
+                    let cur_agent = agent_memo.get();
+                    let eff_model = effective_model_memo.get();
+                    let raw_rt = chat_state::acp_runtimes_for_host(ui, &cur_host);
+                    let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
+                    let rt = rt_state.runtime(&cur_agent)?;
+                    let resolved = if label == "PLANNER EFFORT" || label == "WORKER EFFORT" {
+                        let active_model = eff_model
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())?;
+                        chat_state::default_effort_for_acp_model(rt, active_model)
+                    } else {
+                        let collapsed = rt
+                            .capabilities
+                            .as_ref()
+                            .map(|c| chat_state::collapse_acp_model_options(&c.models))
+                            .unwrap_or_default();
+                        let norm_model = eff_model.as_deref().map(|m| {
+                            chat_state::normalize_selected_model_id(m, &collapsed).to_owned()
+                        });
+                        chat_state::resolve_effective_display_effort(
+                            Some(rt),
+                            norm_model.as_deref(),
+                            None,
+                        )
+                    }?;
+                    let canon = super::bots::normalize_effort_value(&resolved)?;
+                    options
+                        .iter()
+                        .find(|(opt, _)| opt == canon)
+                        .map(|(_, lbl)| lbl.clone())
+                        .or_else(|| {
+                            chat_state::reasoning_effort_short_label(Some(&resolved))
+                                .map(str::to_owned)
+                        })
                 });
             let default_label = match inh_label.as_deref() {
                 Some(lbl) => format!("Default ({lbl})"),
@@ -4294,6 +4333,17 @@ fn quick_model_picker_sheet_body(
                 .map(|bm| resolve_model_display_name(&cur_agent, bm, &rt_state))
                 .filter(|s| !s.is_empty())
                 .map(|display| format!("Default (Bot: {display})"))
+                .or_else(|| {
+                    rt_state
+                        .runtime(&cur_agent)
+                        .and_then(|r| r.capabilities.as_ref())
+                        .and_then(|c| c.current_model_id.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|cm| resolve_model_display_name(&cur_agent, cm, &rt_state))
+                        .filter(|s| !s.is_empty())
+                        .map(|display| format!("Default ({display})"))
+                })
                 .unwrap_or_else(|| "Default".to_owned());
 
             let show_default =
