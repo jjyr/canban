@@ -2800,13 +2800,13 @@ fn message_has_visible_content(msg: &ChatMessage) -> bool {
     msg.parts.iter().any(|part| match part {
         ChatContentPart::Text { text } => !text.trim().is_empty(),
         ChatContentPart::Thinking { text } => !text.trim().is_empty(),
+        ChatContentPart::Plan { steps } => !steps.is_empty(),
         ChatContentPart::ToolCall { .. }
         | ChatContentPart::Subagent { .. }
         | ChatContentPart::SwarmAnchor { .. }
         | ChatContentPart::ActionCard(_)
         | ChatContentPart::Image { .. }
         | ChatContentPart::RichEmbed(_)
-        | ChatContentPart::Plan { .. }
         | ChatContentPart::DiffSummary { .. } => true,
     })
 }
@@ -2995,7 +2995,11 @@ fn render_message(
                 has_body_children = true;
             } else {
                 for (offset, part) in slice.iter().enumerate() {
-                    if matches!(part, ChatContentPart::Text { text } if text.trim().is_empty()) {
+                    if matches!(
+                        part,
+                        ChatContentPart::Text { text } | ChatContentPart::Thinking { text }
+                            if text.trim().is_empty()
+                    ) {
                         continue;
                     }
                     let part_idx = start + offset;
@@ -3031,6 +3035,8 @@ fn render_message(
                 ui.chats.expanded_tools,
             ));
             has_body_children = true;
+        } else if matches!(&msg.parts[idx], ChatContentPart::Plan { steps } if steps.is_empty()) {
+            idx += 1;
         } else {
             let part_key = format!("{}:{idx}", msg.id);
             body_parts = body_parts.child(render_part(
@@ -4841,6 +4847,9 @@ fn render_part(
             ..
         } => render_image_preview(name, mime_type, data_base64).into_element(),
         ChatContentPart::Thinking { text } => {
+            if text.trim().is_empty() {
+                return view().into_element();
+            }
             let key = part_key.to_owned();
             let toggle_key = key.clone();
             let text_body = text.clone();
@@ -4874,6 +4883,9 @@ fn render_part(
                 .into_element()
         }
         ChatContentPart::Plan { steps } => {
+            if steps.is_empty() {
+                return view().into_element();
+            }
             let mut col = view()
                 .pl_2p5()
                 .border_l(px(2.))

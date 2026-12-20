@@ -5743,7 +5743,7 @@ fn thread_view_inner(
                 if let canban_types::ChatDeltaPatch::FullMessage { message } = patch {
                     if let Some(key) = message.client_request_key.as_deref() {
                         list.retain(|m| {
-                            !(m.id.starts_with("optimistic:")
+                            !(chat_state::is_placeholder_message(m)
                                 && m.client_request_key.as_deref() == Some(key))
                         });
                     }
@@ -5752,7 +5752,7 @@ fn thread_view_inner(
                     } else {
                         list.push(message);
                     }
-                    list.sort_by_key(|m| m.sequence);
+                    chat_state::sort_chat_messages_preserving_order(&mut list);
                 } else {
                     let (ok, _) =
                         chat_state::apply_incremental_delta_to_messages(&mut list, &patch);
@@ -5857,6 +5857,40 @@ fn thread_view_inner(
         });
         msg_active || chat_state::thread_is_streaming_reactive(ui, &m.thread_id)
     });
+
+    // Keep Mobile's local `messages` signal synchronized whenever shared `ui.chats.threads`
+    // changes outside Mobile's own fetch/send paths (e.g. `chats::state::send_payload`,
+    // `load_thread_messages`, or queue auto-drain). On WASM, pure in-place streaming delta
+    // appends stay gated by the 32ms coalesced `delta_seq` observer above.
+    {
+        let tid_sync = thread_id.clone();
+        let last_sync_delta_seq = stored(ui.chats.delta_seq.get_untracked());
+        effect(move || {
+            let Some((entry_initialized, cached_msgs)) = ui.chats.threads.with(|map| {
+                map.get(&tid_sync)
+                    .map(|st| (st.initialized, st.messages.clone()))
+            }) else {
+                return;
+            };
+            let cur_delta_seq = ui.chats.delta_seq.get_untracked();
+            let delta_changed = last_sync_delta_seq.replace(cur_delta_seq) != cur_delta_seq;
+            let same_structure = messages.with_untracked(|cur| {
+                cur.len() == cached_msgs.len()
+                    && cur.iter().zip(cached_msgs.iter()).all(|(a, b)| {
+                        a.id == b.id && a.sequence == b.sequence && a.status == b.status
+                    })
+            });
+            if cfg!(target_arch = "wasm32") && delta_changed && same_structure {
+                return;
+            }
+            if (!cached_msgs.is_empty() || entry_initialized)
+                && messages.with_untracked(|cur| cur != &cached_msgs)
+            {
+                let _ = messages.try_set(cached_msgs);
+                let _ = hydrated.try_set(true);
+            }
+        });
+    }
 
     // Seed offline/Gallery preview queue when streaming and `ui.chats.draft` carries a queued sample.
     if !ui.is_backend_connected() && is_streaming.get_untracked() {
@@ -6661,10 +6695,8 @@ fn thread_view_inner(
                 }
             });
             ui.chats.threads.update(|map| {
-                if let Some(entry) = map.get_mut(&tid_base)
-                    && entry.initialized
-                    && !entry.messages.iter().any(|m| m.id == opt_msg.id)
-                {
+                let entry = map.entry(tid_base.clone()).or_default();
+                if !entry.messages.iter().any(|m| m.id == opt_msg.id) {
                     entry.messages.push(opt_msg);
                 }
             });
@@ -6755,21 +6787,18 @@ fn thread_view_inner(
                             } else {
                                 list.push(msg.clone());
                             }
-                            list.sort_by_key(|m| m.sequence);
+                            chat_state::sort_chat_messages_preserving_order(&mut list);
                             if let Some(seq) = hydrated_user_seq {
                                 already_has_post_steer_assistant = list.iter().any(|m| {
                                     m.sender_kind != ChatSenderKind::User
-                                        && !m.id.starts_with("optimistic:")
-                                        && m.sequence != u64::MAX
+                                        && !chat_state::is_placeholder_message(m)
                                         && m.sequence > seq
                                 });
                             }
                             let _ = messages.try_set(list);
                         }
                         ui.chats.threads.update(|map| {
-                            if let Some(entry) = map.get_mut(&tid_cb)
-                                && entry.initialized
-                            {
+                            if let Some(entry) = map.get_mut(&tid_cb) {
                                 entry.messages.retain(|m| {
                                     m.id != opt_id_cb
                                         && m.client_request_key.as_deref()
@@ -6783,13 +6812,13 @@ fn thread_view_inner(
                                 } else {
                                     entry.messages.push(msg);
                                 }
-                                entry.messages.sort_by_key(|m| m.sequence);
+                                chat_state::sort_chat_messages_preserving_order(
+                                    &mut entry.messages,
+                                );
                                 entry.highwater_sequence = entry
                                     .messages
                                     .iter()
-                                    .filter(|m| {
-                                        !m.id.starts_with("optimistic:") && m.sequence != u64::MAX
-                                    })
+                                    .filter(|m| !chat_state::is_placeholder_message(m))
                                     .map(|m| m.sequence)
                                     .max()
                                     .unwrap_or(entry.highwater_sequence);
@@ -6799,8 +6828,7 @@ fn thread_view_inner(
                                     already_has_post_steer_assistant =
                                         entry.messages.iter().any(|m| {
                                             m.sender_kind != ChatSenderKind::User
-                                                && !m.id.starts_with("optimistic:")
-                                                && m.sequence != u64::MAX
+                                                && !chat_state::is_placeholder_message(m)
                                                 && m.sequence > seq
                                         });
                                 }
@@ -9905,6 +9933,7 @@ fn mobile_message_has_visible_content(msg: &ChatMessage) -> bool {
         ChatContentPart::Text { text } | ChatContentPart::Thinking { text } => {
             !text.trim().is_empty()
         }
+        ChatContentPart::Plan { steps } => !steps.is_empty(),
         _ => true,
     })
 }
@@ -10373,6 +10402,11 @@ fn render_mobile_message(
                                 .flex_shrink_0()
                                 .into_element(),
                             "in_progress" | "running" => status_dot(ACCENT).into_element(),
+                            "failed" => icon_tinted(Icon::Close, DANGER)
+                                .w(px(12.))
+                                .h(px(12.))
+                                .flex_shrink_0()
+                                .into_element(),
                             _ => status_dot(MUTED).into_element(),
                         };
                         list = list.child(
@@ -12426,6 +12460,15 @@ fn render_mobile_tool_group(
                     .text_color(MUTED),
             );
         }
+        if let Some(out_str) = output.as_ref().and_then(format_json_mono) {
+            detail = detail.child(
+                text(out_str)
+                    .font_family(MONO_FONT)
+                    .text_size(px(12.))
+                    .line_height(px(17.5))
+                    .text_color(TEXT),
+            );
+        }
         if let Some(err) = error.as_deref().filter(|s| !s.is_empty()) {
             detail = detail.child(
                 text(err.to_owned())
@@ -12433,14 +12476,6 @@ fn render_mobile_tool_group(
                     .text_size(px(12.))
                     .line_height(px(17.5))
                     .text_color(DANGER),
-            );
-        } else if let Some(out_str) = output.as_ref().and_then(format_json_mono) {
-            detail = detail.child(
-                text(out_str)
-                    .font_family(MONO_FONT)
-                    .text_size(px(12.))
-                    .line_height(px(17.5))
-                    .text_color(TEXT),
             );
         }
         detail
@@ -12570,6 +12605,16 @@ fn render_mobile_tool_group(
                                 .text_color(MUTED),
                         );
                     }
+                    if let Some(out_str) = output.as_ref().and_then(format_json_mono) {
+                        has_detail = true;
+                        item_detail = item_detail.child(
+                            text(out_str)
+                                .font_family(MONO_FONT)
+                                .text_size(px(12.))
+                                .line_height(px(17.5))
+                                .text_color(TEXT),
+                        );
+                    }
                     if let Some(err) = error.as_deref().filter(|s| !s.is_empty()) {
                         has_detail = true;
                         item_detail = item_detail.child(
@@ -12578,15 +12623,6 @@ fn render_mobile_tool_group(
                                 .text_size(px(12.))
                                 .line_height(px(17.5))
                                 .text_color(DANGER),
-                        );
-                    } else if let Some(out_str) = output.as_ref().and_then(format_json_mono) {
-                        has_detail = true;
-                        item_detail = item_detail.child(
-                            text(out_str)
-                                .font_family(MONO_FONT)
-                                .text_size(px(12.))
-                                .line_height(px(17.5))
-                                .text_color(TEXT),
                         );
                     }
                     let item_content = if has_detail { item_detail } else { view() };
