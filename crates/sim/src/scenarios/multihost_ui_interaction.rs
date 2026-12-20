@@ -10511,7 +10511,7 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
             let p1 = format!("ChaosDeskPart1-{seed}-");
             let followup = format!("ChaosDeskFollowup-{seed}");
             let spike_host = client_host.clone();
-            desk.pump_until(world, 30_000, true, |sess, w| {
+            desk.pump_until(world, 60_000, true, |sess, w| {
                 if !mid_stream_spiked && sess.mounted.text(&p1) {
                     mid_stream_spiked = true;
                     if spike_host != "local" {

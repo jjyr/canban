@@ -25,3 +25,5 @@ chaos 9629898903262644374 60 # Conflict resolution must become visible to other 
 ui_hover_stability 2026 # Desktop Inbox, utility chips, and schedule controls survive unrelated updates
 chaos 1906657862272805328 # Spurious local_cache_gen bump and sync_one_host_once stale_inflight discard under WAN latency
 chaos 7599761012363072768 40 # Native in-turn steer causal message-ordering inversion after Agy EOF restart
+chaos 3151474748737189373 40 # In-flight pre-steer chunk leaking across SteerBoundary into post-steer message
+chaos 12686899135957838703 40 # Post-cancel trailing session/update spawning ghost message after chat.cancel
