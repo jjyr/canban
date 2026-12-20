@@ -3398,6 +3398,668 @@ pub fn run(seed: u64) -> Result<u64> {
         acp.failpoints().disarm(FP_ACP_MID_STREAM_EOF);
         world.hit("acp_sm.merge_batch_crash_retry_cap_exhausted");
 
+        // =========================================================================
+        // PHASE 4A: `Pi` (`pi-acp`) Cancel-Then-Prompt Steer + Warm Reuse +
+        //           Causal Order + Cold Respawn `session/load` Replay
+        //
+        // Per `pi-acp` protocol ground truth:
+        // - `Pi` uses cancel-then-prompt (`native_steer == false`,
+        //   `cancelled_previous == true`, ZERO Agy-style concurrent `session/prompt`).
+        // - Warm process is reused across steer (`process_spawn_count` unchanged).
+        // - Strict causal order: `[u1 < a1(Interrupted) < u2 < a2(Completed)]`.
+        // - Strict subagent negative-gating: 0 `AgentRunRecord`, 0 `SwarmGroupRecord`.
+        // - Cold respawn after EOF runs `session/load` without leaking historical
+        //   replay chunks into the new turn.
+        // =========================================================================
+        let pi_bot = remote_call(
+            world,
+            "bot.create",
+            json!({
+                "name": "Pi Wire-Faithful Steer Bot",
+                "profile_id": "pi",
+            }),
+        )?;
+        let pi_bot_id = pi_bot["bot"]["id"]
+            .as_str()
+            .context("Phase 4A Pi bot id missing")?
+            .to_owned();
+        let pi_tid = format!("thread:bot:{}", unqualified_entity_id(&pi_bot_id));
+        let pi_raw_tid = unqualified_entity_id(&pi_tid).to_owned();
+
+        {
+            acp.state().lock().unwrap().scripted_turns.clear();
+            acp.failpoints().clear();
+            acp.enqueue_turn(fast_turn("Pi warm baseline ready."));
+            let pi_warm = remote_call(
+                world,
+                "chat.send",
+                json!({
+                    "thread_id": pi_tid,
+                    "text": format!("Warm up Pi session ({seed})"),
+                    "client_request_key": format!("sm-pi-warm-{seed}"),
+                }),
+            )?;
+            let pi_warm_asst =
+                unqualified_entity_id(pi_warm["assistant_message_id"].as_str().unwrap()).to_owned();
+            world.wait_until(5_000, |w| {
+                let msgs = list_messages(w, &pi_tid)?;
+                Ok(msgs
+                    .iter()
+                    .any(|m| m.id == pi_warm_asst && m.status == ChatMessageStatus::Completed))
+            })?;
+
+            let pi_spawns_base = acp.process_spawn_count();
+            let pi_prompt_steer_base = acp.prompt_steer_count();
+            let pi_pre_chunk = format!("Pi-PreSteer-Chunk-{seed}-");
+            let pi_never_tail = format!("never-pi-unsteered-tail-{seed}");
+            let pi_reply_a = format!("Pi-Steered-ReplyA-{seed}-");
+            let pi_reply_b = format!("Pi-Steered-ReplyB-{seed}");
+            let pi_reply_full = format!("{pi_reply_a}{pi_reply_b}");
+
+            acp.enqueue_turn(slow_turn(&pi_pre_chunk, &pi_never_tail, 2_000));
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![
+                    json!({
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": { "type": "text", "text": format!("Pi-Steer-Thought-{seed}") }
+                    }),
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": pi_reply_a }
+                    }),
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": pi_reply_b }
+                    }),
+                ],
+                inter_chunk_delay_ms: 40,
+                ..SimAcpScriptedTurn::default()
+            });
+
+            let pi_u1 = remote_call(
+                world,
+                "chat.send",
+                json!({
+                    "thread_id": pi_tid,
+                    "text": format!("Pi initial turn ({seed})"),
+                    "client_request_key": format!("sm-pi-u1-{seed}"),
+                }),
+            )?;
+            let pi_u1_id =
+                unqualified_entity_id(pi_u1["message"]["id"].as_str().unwrap()).to_owned();
+            let pi_a1_id =
+                unqualified_entity_id(pi_u1["assistant_message_id"].as_str().unwrap()).to_owned();
+
+            world.wait_until(5_000, |w| {
+                let msgs = list_messages(w, &pi_tid)?;
+                Ok(msgs
+                    .iter()
+                    .any(|m| m.id == pi_a1_id && combined_text(m).contains(&pi_pre_chunk)))
+            })?;
+
+            let pi_steer = remote_call(
+                world,
+                "chat.steer",
+                json!({
+                    "thread_id": pi_tid,
+                    "text": format!("Pi mid-stream steer ({seed})"),
+                    "client_request_key": format!("sm-pi-u2-{seed}"),
+                }),
+            )?;
+            ensure!(
+                pi_steer["steered"].as_bool() == Some(true)
+                    && pi_steer["native_steer"].as_bool() != Some(true)
+                    && pi_steer["cancelled_previous"].as_bool() == Some(true),
+                "Phase 4A Pi steer must use cancel-then-prompt (native_steer!=true, cancelled_previous=true), got {pi_steer}"
+            );
+            let pi_u2_id =
+                unqualified_entity_id(pi_steer["message"]["id"].as_str().unwrap()).to_owned();
+            let pi_a2_id =
+                unqualified_entity_id(pi_steer["assistant_message_id"].as_str().unwrap())
+                    .to_owned();
+
+            world.wait_until(8_000, |w| {
+                let msgs = list_messages(w, &pi_tid)?;
+                let any_streaming = msgs
+                    .iter()
+                    .any(|m| m.status == ChatMessageStatus::Streaming);
+                let a2_done = msgs.iter().any(|m| {
+                    m.id == pi_a2_id
+                        && m.status == ChatMessageStatus::Completed
+                        && combined_text(m).contains(&pi_reply_full)
+                });
+                Ok(!any_streaming && a2_done)
+            })?;
+
+            ensure!(
+                acp.process_spawn_count() == pi_spawns_base,
+                "Phase 4A Pi steer must reuse warm process (0 respawn): base={pi_spawns_base}, got={}",
+                acp.process_spawn_count()
+            );
+            ensure!(
+                acp.prompt_steer_count() == pi_prompt_steer_base,
+                "Phase 4A Pi must NEVER issue concurrent Agy-style session/prompt steer: base={pi_prompt_steer_base}, got={}",
+                acp.prompt_steer_count()
+            );
+
+            let pi_msgs = list_messages(world, &pi_tid)?;
+            let u1 = pi_msgs
+                .iter()
+                .find(|m| m.id == pi_u1_id)
+                .context("Pi u1 missing")?;
+            let a1 = pi_msgs
+                .iter()
+                .find(|m| m.id == pi_a1_id)
+                .context("Pi a1 missing")?;
+            let u2 = pi_msgs
+                .iter()
+                .find(|m| m.id == pi_u2_id)
+                .context("Pi u2 missing")?;
+            let a2 = pi_msgs
+                .iter()
+                .find(|m| m.id == pi_a2_id)
+                .context("Pi a2 missing")?;
+            ensure!(
+                u1.sequence < a1.sequence && a1.sequence < u2.sequence && u2.sequence < a2.sequence,
+                "Phase 4A Pi causal sequence violated: u1={}, a1={}, u2={}, a2={} | tail={:?}",
+                u1.sequence,
+                a1.sequence,
+                u2.sequence,
+                a2.sequence,
+                format_thread_tail_summary(&pi_msgs)
+            );
+            ensure!(
+                a1.status == ChatMessageStatus::Interrupted
+                    && combined_text(a1).contains(&pi_pre_chunk)
+                    && !combined_text(a1).contains(&pi_never_tail),
+                "Phase 4A Pi a1 must be Interrupted with pre-steer chunk and zero cancelled tail: status={:?} text={:?}",
+                a1.status,
+                combined_text(a1)
+            );
+            ensure!(
+                a2.status == ChatMessageStatus::Completed
+                    && combined_text(a2).contains(&pi_reply_full)
+                    && !combined_text(a2).contains(&pi_never_tail),
+                "Phase 4A Pi a2 must be Completed with full steered reply: status={:?} text={:?}",
+                a2.status,
+                combined_text(a2)
+            );
+            // Pi subagent negative-gating: zero AgentRunRecord or SwarmGroupRecord on this thread.
+            let pi_swarms: Vec<SwarmGroupRecord> = serde_json::from_value(
+                world.server(HOST).unwrap().call(
+                    "swarm.list",
+                    json!({ "thread_id": pi_raw_tid, "include_completed": true }),
+                )?["swarms"]
+                    .clone(),
+            )?;
+            let pi_runs: Vec<AgentRunRecord> = serde_json::from_value(
+                world.server(HOST).unwrap().call(
+                    "agent.runs.list",
+                    json!({ "thread_id": pi_raw_tid, "include_nested": true }),
+                )?["runs"]
+                    .clone(),
+            )?;
+            ensure!(
+                pi_swarms.is_empty() && pi_runs.is_empty(),
+                "Phase 4A Pi must NOT create subagent AgentRuns or SwarmGroups on thread {pi_raw_tid}: swarms={pi_swarms:?}, runs={pi_runs:?}"
+            );
+
+            // Wire-to-DB content parity for all untainted Pi wire-emitted replies on `pi_raw_tid`.
+            let pi_wire_texts: Vec<String> = acp
+                .untainted_emitted_parent_replies()
+                .into_iter()
+                .filter(|e| e.thread_id.as_deref() == Some(pi_raw_tid.as_str()))
+                .map(|e| e.text)
+                .collect();
+            for chunk in &pi_wire_texts {
+                ensure!(
+                    pi_msgs.iter().any(|m| combined_text(m).contains(chunk)),
+                    "Phase 4A Pi wire-to-DB parity violation: wire chunk {chunk:?} missing from DB"
+                );
+            }
+
+            // Cold respawn `session/load` replay check: drop warm process via CloseStream, then
+            // verify the next turn respawns cleanly without leaking replay chunks into the new reply.
+            let pi_provider_sid = latest_session_for_thread(world, &pi_raw_tid)?
+                .and_then(|s| s.provider_session_id)
+                .context("Phase 4A Pi provider_session_id missing")?;
+            acp.inject_unsolicited_action(&pi_provider_sid, SimAcpUnsolicitedAction::CloseStream)?;
+            world.wait_until(5_000, |w| {
+                Ok(!w.server(HOST).unwrap().has_live_acp_session(&pi_raw_tid))
+            })?;
+            let cold_reply = format!("Pi cold respawn reply after session/load ({seed}).");
+            acp.enqueue_turn(fast_turn(&cold_reply));
+            let pi_u3 = remote_call(
+                world,
+                "chat.send",
+                json!({
+                    "thread_id": pi_tid,
+                    "text": format!("Pi cold respawn prompt ({seed})"),
+                    "client_request_key": format!("sm-pi-cold-{seed}"),
+                }),
+            )?;
+            let pi_u3_id =
+                unqualified_entity_id(pi_u3["message"]["id"].as_str().unwrap()).to_owned();
+            let pi_a3_id =
+                unqualified_entity_id(pi_u3["assistant_message_id"].as_str().unwrap()).to_owned();
+            world.wait_until(8_000, |w| {
+                let msgs = list_messages(w, &pi_tid)?;
+                Ok(msgs.iter().any(|m| {
+                    m.id == pi_a3_id
+                        && m.status == ChatMessageStatus::Completed
+                        && combined_text(m).contains(&cold_reply)
+                }))
+            })?;
+            ensure!(
+                acp.process_spawn_count() == pi_spawns_base + 1,
+                "Phase 4A Pi cold respawn must spawn exactly 1 replacement process: expected={}, got={}",
+                pi_spawns_base + 1,
+                acp.process_spawn_count()
+            );
+            let pi_msgs_cold = list_messages(world, &pi_tid)?;
+            let _ = assert_causal_reply_after(
+                &pi_msgs_cold,
+                &pi_u3_id,
+                &cold_reply,
+                "Phase 4A Pi cold respawn",
+            )?;
+            world.hit("acp_sm.pi_cancel_steer_warm_reuse_and_causal_order");
+        }
+
+        // =========================================================================
+        // PHASE 4B & 4C: Production Bug Reproductions (DST-FIRST, Strict Oracles!)
+        //
+        // Collects all independent bug checks so a single DST run exposes every
+        // unfixed production bug clearly without masking downstream reproductions:
+        // - BUG-P1: ACP v1 / Pi `tool_call_update` omitting `status` reverts
+        //           `"completed"` tool back to `"running"`.
+        // - BUG-P2: ACP v1 / Pi `tool_call_update` `content` text & diff blocks
+        //           (when `rawOutput` is omitted) are silently dropped (`output: None`).
+        // - BUG-P3: Post-cancel trailing `session/update` after plain `chat.cancel`
+        //           spawns a ghost async `ChatMessage`.
+        // - BUG-P4: Unrecognized `sessionUpdate` (`usage_update`, `user_message_chunk`)
+        //           with top-level `"text"` leaks into assistant `ChatContentPart::Text`.
+        // - Bug #2: Warm-reuse `FlushAndPark` unsolicited idle summary inversion.
+        // =========================================================================
+        let mut phase4_failures: Vec<String> = Vec::new();
+
+        // 4B-1: Pi rich turn (BUG-P1 + BUG-P2 + BUG-P4)
+        {
+            let rich_thought = format!("Pi rich thought ({seed})");
+            let rich_content_marker = format!("PI_CONTENT_TEXT_OUTPUT_{seed}");
+            let rich_diff_marker = format!("PI_DIFF_NEW_TEXT_{seed}");
+            let leaked_usage_marker = format!("LEAKED_USAGE_TEXT_{seed}");
+            let leaked_user_marker = format!("LEAKED_USER_REPLAY_{seed}");
+            let rich_final = format!("Pi rich final text ({seed}).");
+            let tc_id = format!("pi-tc-rich-{seed}");
+
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![
+                    json!({
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": { "type": "text", "text": rich_thought }
+                    }),
+                    json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": tc_id,
+                        "title": "Read pi-acp workspace",
+                        "status": "in_progress",
+                        "rawInput": { "path": "src/main.rs" }
+                    }),
+                    // Standard ACP v1 `tool_call_update` carrying `content` (text + diff) with
+                    // NO `rawOutput` (reproduces BUG-P2).
+                    json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": tc_id,
+                        "status": "completed",
+                        "content": [
+                            {
+                                "type": "content",
+                                "content": { "type": "text", "text": rich_content_marker }
+                            },
+                            {
+                                "type": "diff",
+                                "path": "src/main.rs",
+                                "oldText": "let x = 1;",
+                                "newText": rich_diff_marker
+                            }
+                        ]
+                    }),
+                    // Partial follow-up `tool_call_update` omitting `status` (reproduces BUG-P1:
+                    // MUST NOT overwrite `"completed"` back to `"running"`!).
+                    json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": tc_id,
+                        "locations": [{ "path": "src/main.rs", "line": 42 }]
+                    }),
+                    // Non-text ACP v1 frames with top-level `"text"` (reproduces BUG-P4:
+                    // MUST NOT leak into assistant `ChatContentPart::Text`!).
+                    json!({
+                        "sessionUpdate": "usage_update",
+                        "text": leaked_usage_marker,
+                        "usage": { "inputTokens": 42, "outputTokens": 12 }
+                    }),
+                    json!({
+                        "sessionUpdate": "user_message_chunk",
+                        "text": leaked_user_marker,
+                        "content": { "type": "text", "text": leaked_user_marker }
+                    }),
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": rich_final }
+                    }),
+                ],
+                inter_chunk_delay_ms: 20,
+                ..SimAcpScriptedTurn::default()
+            });
+
+            let rich_send = remote_call(
+                world,
+                "chat.send",
+                json!({
+                    "thread_id": pi_tid,
+                    "text": format!("Pi rich ACP v1 turn ({seed})"),
+                    "client_request_key": format!("sm-pi-rich-{seed}"),
+                }),
+            )?;
+            let rich_asst_id =
+                unqualified_entity_id(rich_send["assistant_message_id"].as_str().unwrap())
+                    .to_owned();
+            world.wait_until(8_000, |w| {
+                let msgs = list_messages(w, &pi_tid)?;
+                Ok(msgs.iter().any(|m| {
+                    m.id == rich_asst_id
+                        && m.status == ChatMessageStatus::Completed
+                        && combined_text(m).contains(&rich_final)
+                }))
+            })?;
+
+            let rich_msg = list_messages(world, &pi_tid)?
+                .into_iter()
+                .find(|m| m.id == rich_asst_id)
+                .context("Phase 4B rich_msg missing")?;
+            let mut rich_ok = true;
+
+            let tc_part = rich_msg.parts.iter().find_map(|p| match p {
+                ChatContentPart::ToolCall {
+                    id, status, output, ..
+                } if id == &tc_id => Some((status.clone(), output.clone())),
+                _ => None,
+            });
+            match tc_part {
+                None => {
+                    rich_ok = false;
+                    phase4_failures.push(format!(
+                        "Phase 4B (Pi rich turn): tool_call '{tc_id}' missing from persisted ChatMessage parts={:?}",
+                        rich_msg.parts
+                    ));
+                }
+                Some((status, output)) => {
+                    if status != "completed" {
+                        rich_ok = false;
+                        phase4_failures.push(format!(
+                            "Phase 4B BUG-P1 (Pi tool_call_update status clobber): status-omitted follow-up update reverted tool '{tc_id}' from \"completed\" to {status:?}"
+                        ));
+                    }
+                    let out_text = output
+                        .as_ref()
+                        .map(|v| {
+                            v.as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| v.to_string())
+                        })
+                        .unwrap_or_default();
+                    if !out_text.contains(&rich_content_marker)
+                        || !out_text.contains(&rich_diff_marker)
+                    {
+                        rich_ok = false;
+                        phase4_failures.push(format!(
+                            "Phase 4B BUG-P2 (Pi tool_call_update content/diff dropped): expected output to contain {rich_content_marker:?} and {rich_diff_marker:?}, got output={output:?}"
+                        ));
+                    }
+                }
+            }
+
+            let rich_combined_text = combined_text(&rich_msg);
+            if rich_combined_text.contains(&leaked_usage_marker)
+                || rich_combined_text.contains(&leaked_user_marker)
+            {
+                rich_ok = false;
+                phase4_failures.push(format!(
+                    "Phase 4B BUG-P4 (unrecognized sessionUpdate text leak): usage_update/user_message_chunk leaked into assistant text={rich_combined_text:?}"
+                ));
+            }
+            if rich_ok {
+                world.hit("acp_sm.pi_rich_tool_content_status_and_frame_isolation");
+            }
+        }
+
+        // 4B-2: Pi plain `chat.cancel` + post-settle trailing `session/update` (BUG-P3)
+        {
+            let pi_cancel_pre = format!("Pi-PlainCancel-Pre-{seed}-");
+            let pi_cancel_trailing = format!("Pi-Late-PostCancel-Trailing-{seed}");
+            acp.enqueue_turn(slow_turn(&pi_cancel_pre, "never-pi-cancel-tail", 2_000));
+            let c_send = remote_call(
+                world,
+                "chat.send",
+                json!({
+                    "thread_id": pi_tid,
+                    "text": format!("Pi plain cancel trailing frame check ({seed})"),
+                    "client_request_key": format!("sm-pi-cancel-trail-{seed}"),
+                }),
+            )?;
+            let c_asst_id =
+                unqualified_entity_id(c_send["assistant_message_id"].as_str().unwrap()).to_owned();
+            world.wait_until(5_000, |w| {
+                let msgs = list_messages(w, &pi_tid)?;
+                Ok(msgs
+                    .iter()
+                    .any(|m| m.id == c_asst_id && combined_text(m).contains(&pi_cancel_pre)))
+            })?;
+            let pi_cancel_provider_sid = latest_session_for_thread(world, &pi_raw_tid)?
+                .and_then(|s| s.provider_session_id)
+                .context("Phase 4B-2 Pi provider_session_id missing")?;
+
+            let _ = remote_call(world, "chat.cancel", json!({ "thread_id": pi_tid }))?;
+            world.wait_until(5_000, |w| {
+                let msgs = list_messages(w, &pi_tid)?;
+                let interrupted = msgs
+                    .iter()
+                    .any(|m| m.id == c_asst_id && m.status == ChatMessageStatus::Interrupted);
+                let warm_idle = w
+                    .server(HOST)
+                    .unwrap()
+                    .live_acp_session_phase(&pi_raw_tid)
+                    .is_some_and(|p| p.can_reuse_warm());
+                Ok(interrupted && warm_idle)
+            })?;
+
+            let count_after_cancel = list_messages(world, &pi_tid)?.len();
+            // Inject a late trailing `agent_message_chunk` right after `session/cancel` settled.
+            acp.inject_unsolicited_action(
+                &pi_cancel_provider_sid,
+                SimAcpUnsolicitedAction::SessionUpdate(json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": pi_cancel_trailing }
+                })),
+            )?;
+            world.advance(std::time::Duration::from_millis(250))?;
+            let msgs_after_trailing = list_messages(world, &pi_tid)?;
+            if msgs_after_trailing.len() != count_after_cancel
+                || msgs_after_trailing
+                    .iter()
+                    .any(|m| combined_text(m).contains(&pi_cancel_trailing))
+            {
+                phase4_failures.push(format!(
+                    "Phase 4B-2 BUG-P3 (Pi post-cancel trailing frame ghost message): expected {count_after_cancel} messages after cancel with zero ghost message, got {} | tail={:?}",
+                    msgs_after_trailing.len(),
+                    format_thread_tail_summary(&msgs_after_trailing)
+                ));
+            } else {
+                world.hit("acp_sm.pi_post_cancel_trailing_frame_no_ghost");
+            }
+        }
+
+        // 4C: Bug #2 — Warm-Reuse `FlushAndPark` Unsolicited Idle Summary Inversion
+        {
+            acp.state().lock().unwrap().scripted_turns.clear();
+            let fp_bot = remote_call(
+                world,
+                "bot.create",
+                json!({
+                    "name": "FlushAndPark Idle Order Bot",
+                    "profile_id": "agy",
+                }),
+            )?;
+            let fp_bot_id = fp_bot["bot"]["id"]
+                .as_str()
+                .context("FlushAndPark bot id missing")?
+                .to_owned();
+            let fp_tid = format!("thread:bot:{}", unqualified_entity_id(&fp_bot_id));
+            let fp_raw_tid = unqualified_entity_id(&fp_tid).to_owned();
+
+            // Warm up the ACP session so it sits in `PumpMode::Idle` with `async_msg_id == None`.
+            acp.enqueue_turn(fast_turn("FlushAndPark warm ready."));
+            let warm_send = remote_call(
+                world,
+                "chat.send",
+                json!({
+                    "thread_id": fp_tid,
+                    "text": "Warm up FlushAndPark session",
+                    "client_request_key": format!("sm-fp-warm-{seed}"),
+                }),
+            )?;
+            let warm_asst_id =
+                unqualified_entity_id(warm_send["assistant_message_id"].as_str().unwrap())
+                    .to_owned();
+            world.wait_until(5_000, |w| {
+                let msgs = list_messages(w, &fp_tid)?;
+                let done = msgs
+                    .iter()
+                    .any(|m| m.id == warm_asst_id && m.status == ChatMessageStatus::Completed);
+                let idle_clean = w
+                    .server(HOST)
+                    .unwrap()
+                    .live_acp_session_phase(&fp_raw_tid)
+                    .is_some_and(|p| p.can_reuse_warm() && p.async_msg_id().is_none());
+                Ok(done && idle_clean)
+            })?;
+
+            let fp_provider_sid = latest_session_for_thread(world, &fp_raw_tid)?
+                .and_then(|s| s.provider_session_id)
+                .context("FlushAndPark provider_session_id missing")?;
+
+            let unsol_marker = format!("Unsolicited idle summary before next send ({seed})");
+            let next_reply_marker = format!("FlushAndPark next turn reply ({seed})");
+            acp.enqueue_turn(fast_turn(&next_reply_marker));
+
+            // Inject an unsolicited idle final reply and IMMEDIATELY invoke `chat.send` on the
+            // server (0ms gap, while `async_msg_id` is still `None`) so the unsolicited update
+            // races directly into warm-reuse `FlushAndPark`!
+            acp.inject_unsolicited_action(
+                &fp_provider_sid,
+                SimAcpUnsolicitedAction::SessionUpdate(json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": unsol_marker }
+                })),
+            )?;
+            let next_send = world.server(HOST).unwrap().call(
+                "chat.send",
+                json!({
+                    "thread_id": fp_raw_tid,
+                    "text": format!("User follow-up right behind unsolicited summary ({seed})"),
+                    "client_request_key": format!("sm-fp-race-send-{seed}"),
+                }),
+            )?;
+            let next_user_id = unqualified_entity_id(
+                next_send["message"]["id"]
+                    .as_str()
+                    .context("FlushAndPark next_send user message id missing")?,
+            )
+            .to_owned();
+            let next_asst_id = unqualified_entity_id(
+                next_send["assistant_message_id"]
+                    .as_str()
+                    .context("FlushAndPark next_send assistant_message_id missing")?,
+            )
+            .to_owned();
+
+            world.wait_until(8_000, |w| {
+                let msgs = list_messages(w, &fp_tid)?;
+                let any_streaming = msgs
+                    .iter()
+                    .any(|m| m.status == ChatMessageStatus::Streaming);
+                let next_done = msgs.iter().any(|m| {
+                    m.id == next_asst_id
+                        && m.status == ChatMessageStatus::Completed
+                        && combined_text(m).contains(&next_reply_marker)
+                });
+                Ok(!any_streaming && next_done)
+            })?;
+            world.advance(std::time::Duration::from_millis(100))?;
+
+            let fp_msgs = list_messages(world, &fp_tid)?;
+            let next_user_msg = fp_msgs
+                .iter()
+                .find(|m| m.id == next_user_id)
+                .context("FlushAndPark next_user_msg missing")?;
+            let next_asst_msg = fp_msgs
+                .iter()
+                .find(|m| m.id == next_asst_id)
+                .context("FlushAndPark next_asst_msg missing")?;
+            let unsol_msg = fp_msgs.iter().find(|m| {
+                m.sender_kind != canban_bots::ChatSenderKind::User
+                    && m.status == ChatMessageStatus::Completed
+                    && combined_text(m).contains(&unsol_marker)
+            });
+            match unsol_msg {
+                None => {
+                    phase4_failures.push(format!(
+                        "Phase 4C Bug #2 (FlushAndPark): unsolicited idle summary {unsol_marker:?} was SILENTLY DROPPED! tail={:?}",
+                        format_thread_tail_summary(&fp_msgs)
+                    ));
+                }
+                Some(unsol_msg) => {
+                    if unsol_msg.id == next_asst_msg.id {
+                        phase4_failures.push(format!(
+                            "Phase 4C Bug #2 (FlushAndPark): old unsolicited idle summary {unsol_marker:?} LEAKED into new turn assistant message '{}' (seq={})! tail={:?}",
+                            next_asst_msg.id,
+                            next_asst_msg.sequence,
+                            format_thread_tail_summary(&fp_msgs)
+                        ));
+                    } else if unsol_msg.sequence >= next_user_msg.sequence
+                        || unsol_msg.sequence >= next_asst_msg.sequence
+                    {
+                        phase4_failures.push(format!(
+                            "Phase 4C Bug #2 (FlushAndPark) CAUSAL ORDER INVERSION: old unsolicited idle summary '{}' persisted at seq={} AFTER new user '{}' (seq={}) / new assistant '{}' (seq={})! tail={:?}",
+                            unsol_msg.id,
+                            unsol_msg.sequence,
+                            next_user_msg.id,
+                            next_user_msg.sequence,
+                            next_asst_msg.id,
+                            next_asst_msg.sequence,
+                            format_thread_tail_summary(&fp_msgs)
+                        ));
+                    } else {
+                        ensure!(
+                            next_user_msg.sequence < next_asst_msg.sequence,
+                            "Phase 4C (FlushAndPark): next_asst seq={} <= next_user seq={}",
+                            next_asst_msg.sequence,
+                            next_user_msg.sequence
+                        );
+                        world.hit("acp_sm.flush_and_park_unsolicited_idle_order");
+                    }
+                }
+            }
+        }
+
+        ensure!(
+            phase4_failures.is_empty(),
+            "Phase 4 reproduced {} production bug(s):\n  - {}",
+            phase4_failures.len(),
+            phase4_failures.join("\n  - ")
+        );
+
         // Allow final server push deltas to converge across the simulated WAN to `ui-client`.
         world.quiesce_natural(5_000)?;
         oracle.check_quiescent_invariants(world)?;

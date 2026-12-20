@@ -62,7 +62,7 @@ use crate::{
     oracle::InvariantOracle,
     scenarios::finalize_digest,
     web_sim::{SimHttpFault, SimWebHost, SimWebStorage},
-    webui_sim::{SimWebWsClient, SimWsInbound},
+    webui_sim::{SimWebWsClient, SimWsInbound, WebUiSimSession, web_msg_text},
     wire_telemetry::WireChannel,
     world::{SIM_WEB_PORT, SimHttpRequest, SimWorldConfig, WEB_CLIENT_HOST, run_with_world},
 };
@@ -2079,10 +2079,342 @@ pub fn run(seed: u64) -> Result<u64> {
         // =====================================================================
         verify_web_sync_drafts_and_acp_runtimes_session_isolation(world, seed, &session_id)?;
 
+        // =====================================================================
+        // Test 10: Mounted WebUI (`WebUiSimSession` + `WebSyncEngine` + real
+        //          `canban-web` WS `/api/events`) Live Mid-Stream `chat.steer`
+        //          + Thread Switch + Browser Reload + Wire-to-DOM Content & Order
+        // =====================================================================
+        verify_mounted_webui_live_steer_dom_parity(world, seed)?;
+
         world.heal_and_quiesce(10_000)?;
         oracle.check_quiescent_invariants(world)?;
         Ok(finalize_digest(world))
     })
+}
+
+fn verify_mounted_webui_live_steer_dom_parity(
+    world: &mut crate::world::SimWorld,
+    seed: u64,
+) -> Result<()> {
+    if let Some(exec) = world.exec_runner("local-server") {
+        exec.register_executable("agy", "/sim/bin/agy");
+    }
+    let _ = world.server_call(
+        "local-server",
+        "scheduler.configure",
+        json!({ "max_agents": 64 }),
+    );
+
+    let mut web = WebUiSimSession::new(world, "local-server", seed ^ 0x57EE, 30, 40)?;
+    let steer_bot = world.web_rpc(
+        "local-server",
+        web.session_token(),
+        "bot.create",
+        json!({
+            "name": format!("WebFlaky Steer Agy {seed}"),
+            "profile_id": "agy",
+        }),
+    )?;
+    let steer_bot_id = steer_bot["bot"]["id"]
+        .as_str()
+        .context("Test 10: bot.create missing bot.id")?;
+    let steer_tid = format!(
+        "thread:bot:{}",
+        canban_types::unqualified_entity_id(steer_bot_id)
+    );
+    let other_tid = world.web_rpc(
+        "local-server",
+        web.session_token(),
+        "chat.thread.create",
+        json!({
+            "scope_id": GLOBAL_PROJECT_ID,
+            "title": format!("WebFlaky Switch Target {seed}"),
+        }),
+    )?["thread"]["id"]
+        .as_str()
+        .context("Test 10: chat.thread.create missing thread.id")?
+        .to_owned();
+
+    web.refresh_server_snapshot_world(world)?;
+    {
+        let tid = steer_tid.clone();
+        web.act(move |_, st| st.push_chat(tid))?;
+    }
+    web.pump_until(world, 6_000, true, |sess, _| {
+        Ok(!sess.has_in_flight_or_pending())
+    })?;
+
+    let send_txt = format!("WebFlaky live steer prompt {seed}");
+    let pre_chunk = format!("WebFlakyPreSteerChunk-{seed}-");
+    let steer_txt = format!("WebFlaky mid-stream steer {seed}");
+    let thought_txt = format!("WebFlakySteerThought-{seed}");
+    let reply_a = format!("WebFlakySteerReplyA-{seed}-");
+    let reply_b = format!("WebFlakySteerReplyB-{seed}");
+    let reply_full = format!("{reply_a}{reply_b}");
+    let never_tail = format!("never-web-flaky-tail-{seed}");
+
+    if let Some(acp) = world.acp("local-server") {
+        acp.failpoints().clear();
+        let mut st = acp.state().lock().unwrap();
+        st.scripted_turns.clear();
+        st.hold_merge_queue_turns = false;
+        st.handshake_delay_ms = 0;
+        drop(st);
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": pre_chunk }
+                }),
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": never_tail }
+                }),
+            ],
+            inter_chunk_delay_ms: 1_500,
+            ..SimAcpScriptedTurn::default()
+        });
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![
+                json!({
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": { "type": "text", "text": thought_txt }
+                }),
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": reply_a }
+                }),
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": reply_b }
+                }),
+            ],
+            inter_chunk_delay_ms: 40,
+            ..SimAcpScriptedTurn::default()
+        });
+    }
+
+    web.type_composer(&send_txt)?;
+    web.press("Send")?;
+    web.pump_until(world, 12_000, true, |sess, w| {
+        let phase_ok = w
+            .server("local-server")
+            .and_then(|srv| srv.live_acp_session_phase(&steer_tid))
+            .is_some_and(|p| p.can_native_steer());
+        Ok(phase_ok && sess.mounted.text(&pre_chunk))
+    })?;
+
+    web.type_composer(&steer_txt)?;
+    web.press("Queue")?;
+    web.pump_until(world, 5_000, true, |sess, _| {
+        Ok(sess.mounted.node("Steer now").is_some())
+    })?;
+    web.press("Steer now")?;
+
+    web.pump_until(world, 15_000, true, |sess, w| {
+        let srv = w.server("local-server").unwrap();
+        let list = srv.call(
+            "chat.messages.list",
+            json!({ "thread_id": steer_tid, "limit": 100 }),
+        )?;
+        let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+        let any_streaming = msgs
+            .iter()
+            .any(|m| m.status == ChatMessageStatus::Streaming);
+        let done_reply = msgs.iter().any(|m| {
+            m.sender_kind != ChatSenderKind::User
+                && m.status == ChatMessageStatus::Completed
+                && web_msg_text(m).contains(&reply_full)
+        });
+        Ok(!any_streaming
+            && done_reply
+            && !sess.has_in_flight_or_pending()
+            && sess.mounted.text(&reply_full))
+    })?;
+    for _ in 0..3 {
+        web.step_world(world, true)?;
+    }
+
+    let read_web_msgs = |sess: &mut WebUiSimSession, tid: &str| -> Result<Vec<ChatMessage>> {
+        let tid = tid.to_owned();
+        sess.read(move |ui, _| {
+            ui.chats.threads.with_untracked(|m| {
+                m.get(&tid)
+                    .map(|st| st.messages.clone())
+                    .unwrap_or_default()
+            })
+        })
+    };
+
+    let db_msgs: Vec<ChatMessage> = serde_json::from_value(
+        world.server("local-server").unwrap().call(
+            "chat.messages.list",
+            json!({ "thread_id": steer_tid, "limit": 100 }),
+        )?["messages"]
+            .clone(),
+    )?;
+    let state_before = read_web_msgs(&mut web, &steer_tid)?;
+    let dom_before = web.mounted.all_visible_texts();
+
+    // Thread switch-away & switch-back.
+    {
+        let other = other_tid.clone();
+        web.act(move |_, st| {
+            st.pop();
+            st.push_chat(other);
+        })?;
+    }
+    web.pump_until(world, 8_000, true, |sess, _| {
+        Ok(!sess.has_in_flight_or_pending())
+    })?;
+    {
+        let tid = steer_tid.clone();
+        web.act(move |_, st| {
+            st.pop();
+            st.push_chat(tid);
+        })?;
+    }
+    web.pump_until(world, 8_000, true, |sess, _| {
+        Ok(!sess.has_in_flight_or_pending() && sess.mounted.text(&reply_full))
+    })?;
+    for _ in 0..3 {
+        web.step_world(world, true)?;
+    }
+    let state_after_switch = read_web_msgs(&mut web, &steer_tid)?;
+    let dom_after_switch = web.mounted.all_visible_texts();
+
+    // Full browser reload (`WebSyncEngine` localStorage export/import + unmount + clear in-RAM UI
+    // cache + remount chat screen so it truly re-hydrates from ReadCache & server DB!).
+    let (_, restored_cache) = web.simulate_browser_reload(world.now_ms())?;
+    ensure!(
+        restored_cache,
+        "Test 10: WebUI simulate_browser_reload failed to restore ReadCache"
+    );
+    web.act(move |ui, st| {
+        ui.chats.threads.update(|m| {
+            m.clear();
+        });
+        st.pop();
+    })?;
+    web.pump()?;
+    {
+        let tid = steer_tid.clone();
+        web.act(move |_, st| {
+            st.push_chat(tid);
+        })?;
+    }
+    web.pump_until(world, 10_000, true, |sess, _| {
+        Ok(!sess.has_in_flight_or_pending() && sess.mounted.text(&reply_full))
+    })?;
+    for _ in 0..3 {
+        web.step_world(world, true)?;
+    }
+    let state_after_reload = read_web_msgs(&mut web, &steer_tid)?;
+    let dom_after_reload = web.mounted.all_visible_texts();
+
+    let assert_dom_parity = |label: &str, dom: &[String]| -> Result<()> {
+        ensure!(
+            !dom.iter().any(|t| t.contains(&never_tail)),
+            "Test 10 ({label}): cancelled pre-steer tail leaked into WebUI DOM: {dom:?}"
+        );
+        // Slice starting at the first user prompt in this thread so we inspect strictly the
+        // active chat transcript (excluding the background Chats list preview mounted earlier
+        // in the navigation stack, which only displays the latest message snippet).
+        let transcript_start = dom
+            .iter()
+            .position(|t| t.contains(&send_txt))
+            .with_context(|| {
+                format!(
+                    "Test 10 ({label}): send prompt {send_txt:?} missing from WebUI DOM: {dom:?}"
+                )
+            })?;
+        let transcript_dom = &dom[transcript_start..];
+        let count_in_transcript =
+            |needle: &str| transcript_dom.iter().filter(|t| t.contains(needle)).count();
+        for (tag, needle) in [
+            ("send", send_txt.as_str()),
+            ("pre_steer", pre_chunk.as_str()),
+            ("steer", steer_txt.as_str()),
+            ("thought", thought_txt.as_str()),
+            ("reply_full", reply_full.as_str()),
+        ] {
+            let cnt = count_in_transcript(needle);
+            ensure!(
+                cnt == 1,
+                "Test 10 ({label}): expected exact 1 transcript DOM occurrence of {tag} ({needle:?}), got {cnt} | transcript={transcript_dom:?}"
+            );
+        }
+        let send_i = transcript_dom
+            .iter()
+            .position(|t| t.contains(&send_txt))
+            .context("send missing")?;
+        let pre_i = transcript_dom
+            .iter()
+            .position(|t| t.contains(&pre_chunk))
+            .context("pre_chunk missing")?;
+        let steer_i = transcript_dom
+            .iter()
+            .position(|t| t.contains(&steer_txt))
+            .context("steer missing")?;
+        let thought_i = transcript_dom
+            .iter()
+            .position(|t| t.contains(&thought_txt))
+            .context("thought missing")?;
+        let reply_i = transcript_dom
+            .iter()
+            .position(|t| t.contains(&reply_full))
+            .context("reply_full missing")?;
+        ensure!(
+            send_i < pre_i && pre_i < steer_i && steer_i < thought_i && thought_i < reply_i,
+            "Test 10 ({label}) WEBUI RENDERED DOM CAUSAL ORDER VIOLATION: send={send_i}, pre={pre_i}, steer={steer_i}, thought={thought_i}, reply={reply_i} | transcript={transcript_dom:?}"
+        );
+        Ok(())
+    };
+
+    assert_dom_parity("before_switch", &dom_before)?;
+    assert_dom_parity("after_switch", &dom_after_switch)?;
+    assert_dom_parity("after_reload", &dom_after_reload)?;
+
+    // Exact DB <-> UI state ID order parity across live stream, switch, and browser reload.
+    let db_ids: Vec<&str> = db_msgs.iter().map(|m| m.id.as_str()).collect();
+    let before_ids: Vec<&str> = state_before.iter().map(|m| m.id.as_str()).collect();
+    let switch_ids: Vec<&str> = state_after_switch.iter().map(|m| m.id.as_str()).collect();
+    let reload_ids: Vec<&str> = state_after_reload.iter().map(|m| m.id.as_str()).collect();
+    ensure!(
+        db_ids == before_ids && db_ids == switch_ids && db_ids == reload_ids,
+        "Test 10 WEBUI DB<->UI MESSAGE ID ORDER DIVERGENCE:\n  db={db_ids:?}\n  before={before_ids:?}\n  switch={switch_ids:?}\n  reload={reload_ids:?}"
+    );
+
+    // Wire-emitted -> DB -> DOM completeness check for every non-tainted wire chunk on `steer_tid`.
+    let emitted = world
+        .acp("local-server")
+        .context("local-server acp missing")?
+        .untainted_emitted_parent_replies();
+    let wire_texts: Vec<String> = emitted
+        .into_iter()
+        .filter(|e| e.thread_id.as_deref() == Some(steer_tid.as_str()))
+        .map(|e| e.text)
+        .collect();
+    ensure!(
+        wire_texts.iter().any(|t| t.contains(&pre_chunk))
+            && wire_texts.iter().any(|t| t.contains(&reply_a))
+            && wire_texts.iter().any(|t| t.contains(&reply_b)),
+        "Test 10: expected ACP wire telemetry to contain pre_chunk + reply_a + reply_b, got {wire_texts:?}"
+    );
+    let combined_dom_reload = dom_after_reload.join("\n");
+    for chunk in &wire_texts {
+        ensure!(
+            db_msgs.iter().any(|m| web_msg_text(m).contains(chunk)),
+            "Test 10: wire-emitted chunk {chunk:?} missing from server DB"
+        );
+        ensure!(
+            combined_dom_reload.contains(chunk),
+            "Test 10: wire-emitted chunk {chunk:?} missing from reloaded WebUI DOM"
+        );
+    }
+
+    world.hit("web_flaky.webui_live_steer_dom_order_and_reload_parity");
+    Ok(())
 }
 
 fn verify_web_sync_engine_round1_resilience(

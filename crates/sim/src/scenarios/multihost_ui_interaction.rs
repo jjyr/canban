@@ -615,6 +615,13 @@ impl DesktopSimSession {
         self.rpc_log.iter().filter(|r| r.method == method).count()
     }
 
+    fn completed_rpc_count(&self, method: &str) -> usize {
+        self.completed_rpcs
+            .iter()
+            .filter(|r| r.method == method)
+            .count()
+    }
+
     fn last_completed_rpc_elapsed(&self, method: &str) -> Option<u64> {
         self.completed_rpcs
             .iter()
@@ -1320,7 +1327,9 @@ pub fn run(seed: u64) -> Result<u64> {
         // the attached `SimAcpTransport`.
         for host_name in ["local-server", "devpc"] {
             if let Some(exec) = world.exec_runner(host_name) {
-                exec.register_executable("agy", "/sim/bin/agy");
+                for bin in ["agy", "codex", "claude", "pi", "pi-acp"] {
+                    exec.register_executable(bin, format!("/sim/bin/{bin}"));
+                }
             }
         }
 
@@ -6584,6 +6593,17 @@ pub fn run(seed: u64) -> Result<u64> {
                 &devpc_proj,
                 seed,
             )?;
+
+            // Phase 11: Bug #3 Pending Placeholder Chronological Merge Order +
+            //           All-4-ACP-Backend (Agy/Codex/Claude/Pi) Wire->DB->Desktop/Mobile
+            //           Rendered DOM Exact Content & Order Parity + BUG-P5 Tool Details Parity.
+            run_phase_11_wire_to_dom_parity_and_placeholder_order(
+                world,
+                &mut s,
+                &mut ms,
+                &devpc_proj,
+                seed,
+            )?;
         }
 
         // Final full quiescence & universal invariants check!
@@ -8529,6 +8549,959 @@ fn run_phase_10_stuck_writing_regressions(
     Ok(())
 }
 
+/// Assert rendered DOM transcript completeness, zero cancelled-tail leakage, zero duplicate
+/// transcript entries, and strict top-to-bottom causal order starting at `ordered_markers[0]`
+/// (the first user prompt of a fresh thread, which never appears in the thread-list preview).
+fn assert_rendered_dom_causal_order(
+    dom: &[String],
+    ordered_markers: &[(&str, &str)],
+    forbidden_markers: &[&str],
+    ctx: &str,
+) -> Result<()> {
+    for forbid in forbidden_markers {
+        ensure!(
+            !dom.iter().any(|t| t.contains(forbid)),
+            "{ctx}: forbidden/cancelled text {forbid:?} leaked into rendered DOM: {dom:?}"
+        );
+    }
+    ensure!(
+        !ordered_markers.is_empty(),
+        "{ctx}: ordered_markers must be non-empty"
+    );
+    let (first_label, first_needle) = ordered_markers[0];
+    let transcript_start = dom
+        .iter()
+        .position(|t| t.contains(first_needle))
+        .with_context(|| {
+            format!(
+                "{ctx}: anchor marker {first_label} ({first_needle:?}) missing from rendered DOM: {dom:?}"
+            )
+        })?;
+    let transcript = &dom[transcript_start..];
+    let mut prev: Option<(&str, usize)> = None;
+    for &(label, needle) in ordered_markers {
+        let matches_marker = |t: &&String| {
+            t.contains(needle)
+                && !ordered_markers.iter().any(|&(_, other)| {
+                    other != needle && other.contains(needle) && t.contains(other)
+                })
+        };
+        let count = transcript.iter().filter(matches_marker).count();
+        ensure!(
+            count == 1,
+            "{ctx}: expected exact 1 transcript DOM occurrence of {label} ({needle:?}), got {count} | transcript={transcript:?}"
+        );
+        let pos = transcript
+            .iter()
+            .position(|t| matches_marker(&t))
+            .with_context(|| format!("{ctx}: {label} ({needle:?}) missing"))?;
+        if let Some((prev_label, prev_pos)) = prev {
+            ensure!(
+                prev_pos < pos,
+                "{ctx}: RENDERED DOM CAUSAL ORDER VIOLATION: {prev_label} (idx={prev_pos}) must precede {label} (idx={pos}) | transcript={transcript:?}"
+            );
+        }
+        prev = Some((label, pos));
+    }
+    Ok(())
+}
+
+/// Phase 11 — Deterministic Bug #3 Pending Placeholder Chronological Merge Order +
+/// All-4-ACP-Backend (`Agy`, `Codex`, `Claude`, `Pi`) Wire-to-DB-to-Rendered-UI-DOM Parity +
+/// BUG-P5 Failed-Tool Error+Output Rendering Parity.
+fn run_phase_11_wire_to_dom_parity_and_placeholder_order(
+    world: &mut SimWorld,
+    s: &mut DesktopSimSession,
+    ms: &mut MobileSimSession,
+    devpc_proj: &str,
+    seed: u64,
+) -> Result<()> {
+    let mut phase11_failures: Vec<String> = Vec::new();
+
+    let clear_devpc_acp = |w: &SimWorld| {
+        if let Some(acp) = w.acp("devpc") {
+            acp.failpoints().clear();
+            let mut st = acp.state().lock().unwrap();
+            st.scripted_turns.clear();
+            st.hold_merge_queue_turns = false;
+            st.handshake_delay_ms = 0;
+        }
+    };
+
+    let create_devpc_thread = |w: &mut SimWorld, title: &str| -> Result<(String, String)> {
+        let created = w.client_call(
+            "chat.thread.create",
+            json!({
+                "host_id": "devpc",
+                "scope_id": canban_types::GLOBAL_PROJECT_ID,
+                "title": title,
+            }),
+            Some(devpc_proj),
+        )?;
+        let tid = created["thread"]["id"]
+            .as_str()
+            .with_context(|| format!("Phase 11: chat.thread.create({title}) missing thread.id"))?
+            .to_owned();
+        let raw_tid = unqualified_entity_id(&tid).to_owned();
+        w.heal_and_quiesce(10_000)?;
+        let qualified_tid = w
+            .client_merged_snapshot()?
+            .chat_threads
+            .iter()
+            .find(|t| t.title == title)
+            .map(|t| t.id.clone())
+            .unwrap_or(tid);
+        Ok((raw_tid, qualified_tid))
+    };
+
+    let create_devpc_bot_thread =
+        |w: &mut SimWorld, name: &str, profile_id: &str| -> Result<(String, String)> {
+            let bot = w.client_call(
+                "bot.create",
+                json!({
+                    "host_id": "devpc",
+                    "name": name,
+                    "profile_id": profile_id,
+                }),
+                None,
+            )?;
+            let bot_id = bot["bot"]["id"]
+                .as_str()
+                .with_context(|| format!("Phase 11: bot.create({profile_id}) missing bot.id"))?;
+            let raw_tid = format!("thread:bot:{}", unqualified_entity_id(bot_id));
+            w.heal_and_quiesce(10_000)?;
+            let qualified_tid = w
+                .client_merged_snapshot()?
+                .chat_threads
+                .iter()
+                .find(|t| unqualified_entity_id(&t.id) == raw_tid)
+                .map(|t| t.id.clone())
+                .unwrap_or_else(|| format!("host::devpc::{raw_tid}"));
+            Ok((raw_tid, qualified_tid))
+        };
+
+    let (_raw_switch_other, q_switch_other) =
+        create_devpc_thread(world, &format!("Phase 11 Switch Target {seed}"))?;
+    s.sync_world_snapshot(world)?;
+    ms.sync_world_snapshot(world)?;
+
+    // =========================================================================
+    // Test 11b — All-4-ACP-Backend (`Agy`, `Codex`, `Claude`, `Pi`) Wire -> DB
+    //            -> Desktop & Mobile Rendered DOM Exact Content & Order Parity
+    //            (Runs before Bug #3 checks so all 4 backends always execute.)
+    // =========================================================================
+    for (backend_label, profile_id, uses_native_steer) in [
+        ("agy", "agy", true),
+        ("codex", "codex", true),
+        // `canban_runtimes::AcpBackendKind` currently has `Agy`/`Codex`/`Pi`; Claude Code
+        // (`claude-agent-acp`) wire frames (`_meta.claudeCode`) run over an ACP v1 session
+        // just like `acp_subagent_protocols.rs`.
+        ("claude", "agy", true),
+        ("pi", "pi", false),
+    ] {
+        let backend_id = backend_label;
+        let (raw_tid, q_tid) = create_devpc_bot_thread(
+            world,
+            &format!("Phase 11 Parity {backend_id} {seed}"),
+            profile_id,
+        )?;
+        s.sync_world_snapshot(world)?;
+        ms.sync_world_snapshot(world)?;
+        {
+            let tid_d = q_tid.clone();
+            s.act(move |ui| chats_state::open_thread(ui, tid_d))?;
+            let tid_m = q_tid.clone();
+            ms.act(move |_, st| {
+                st.pop();
+                st.push_chat(tid_m);
+            })?;
+        }
+        s.pump_until(world, 8_000, true, |sess, _| {
+            let tid = q_tid.clone();
+            let init = sess.read(move |ui| {
+                ui.chats
+                    .threads
+                    .with_untracked(|m| m.get(&tid).is_some_and(|st| st.initialized))
+            })?;
+            Ok(init && sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
+        })?;
+        ms.pump_until(world, 8_000, true, |sess, _| {
+            Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
+        })?;
+
+        let warm_send = format!("P11-{backend_id}-WarmSend-{seed}");
+        let warm_thought = format!("P11-{backend_id}-WarmThought-{seed}");
+        let warm_tool_title = format!("P11-{backend_id}-Tool-{seed}");
+        let warm_reply_a = format!("P11-{backend_id}-WarmReplyA-{seed}-");
+        let warm_reply_b = format!("P11-{backend_id}-WarmReplyB-{seed}");
+        let warm_reply_full = format!("{warm_reply_a}{warm_reply_b}");
+
+        let steer_send = format!("P11-{backend_id}-SteerSend-{seed}");
+        let pre_steer = format!("P11-{backend_id}-PreSteer-{seed}-");
+        let never_tail = format!("never-p11-{backend_id}-tail-{seed}");
+        let codex_post_steer_cont = format!("P11-codex-PostSteerCont-{seed}");
+        let steer_txt = format!("P11-{backend_id}-SteerMid-{seed}");
+        let steered_a = format!("P11-{backend_id}-SteeredA-{seed}-");
+        let steered_b = format!("P11-{backend_id}-SteeredB-{seed}");
+        let expected_steered_reply = if backend_id == "codex" {
+            format!("[steered: {steer_txt}]{codex_post_steer_cont}")
+        } else {
+            format!("{steered_a}{steered_b}")
+        };
+
+        clear_devpc_acp(world);
+        if let Some(acp) = world.acp("devpc") {
+            let tool_update = if backend_id == "pi" {
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": format!("p11-tc-{backend_id}-{seed}"),
+                    "title": warm_tool_title,
+                    "status": "completed",
+                    "content": [{
+                        "type": "content",
+                        "content": { "type": "text", "text": format!("P11-Pi-Content-{seed}") }
+                    }]
+                })
+            } else {
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": format!("p11-tc-{backend_id}-{seed}"),
+                    "title": warm_tool_title,
+                    "status": "completed",
+                    "rawOutput": { "ok": true, "backend": backend_id }
+                })
+            };
+            let tool_call_frame = if backend_id == "claude" {
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": format!("p11-tc-{backend_id}-{seed}"),
+                    "title": warm_tool_title,
+                    "status": "in_progress",
+                    "rawInput": { "backend": backend_id },
+                    "_meta": {
+                        "claudeCode": {
+                            "toolName": "Read"
+                        }
+                    }
+                })
+            } else {
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": format!("p11-tc-{backend_id}-{seed}"),
+                    "title": warm_tool_title,
+                    "status": "in_progress",
+                    "rawInput": { "backend": backend_id }
+                })
+            };
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![
+                    json!({
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": { "type": "text", "text": warm_thought }
+                    }),
+                    tool_call_frame,
+                    tool_update,
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": warm_reply_a }
+                    }),
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": warm_reply_b }
+                    }),
+                ],
+                inter_chunk_delay_ms: 25,
+                ..SimAcpScriptedTurn::default()
+            });
+            let second_chunk_text = if backend_id == "codex" {
+                codex_post_steer_cont.clone()
+            } else {
+                never_tail.clone()
+            };
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": pre_steer }
+                    }),
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": second_chunk_text }
+                    }),
+                ],
+                inter_chunk_delay_ms: 4_000,
+                ..SimAcpScriptedTurn::default()
+            });
+            if backend_id != "codex" {
+                acp.enqueue_turn(SimAcpScriptedTurn {
+                    updates: vec![
+                        json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": steered_a }
+                        }),
+                        json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": steered_b }
+                        }),
+                    ],
+                    inter_chunk_delay_ms: 25,
+                    ..SimAcpScriptedTurn::default()
+                });
+            }
+        }
+
+        // Turn 1: Warm multi-part turn driven from Desktop UI.
+        {
+            let txt = warm_send.clone();
+            s.act(move |ui| {
+                ui.chats.draft.set(txt);
+                chats_state::send_message(ui);
+            })?;
+        }
+        s.pump_until(world, 15_000, true, |sess, w| {
+            let list = w.server("devpc").unwrap().call(
+                "chat.messages.list",
+                json!({ "thread_id": raw_tid, "limit": 100 }),
+            )?;
+            let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+            let any_streaming = msgs
+                .iter()
+                .any(|m| m.status == ChatMessageStatus::Streaming);
+            let done = msgs.iter().any(|m| {
+                m.sender_kind != ChatSenderKind::User
+                    && m.status == ChatMessageStatus::Completed
+                    && msg_text(m).contains(&warm_reply_full)
+            });
+            Ok(!any_streaming
+                && done
+                && sess.in_flight.is_empty()
+                && sess.driver.lock().requests.is_empty()
+                && sess.mounted.text(&warm_reply_full))
+        })?;
+
+        // Turn 2: Start slow turn, wait until pre_steer is rendered in Desktop DOM, then steer!
+        {
+            let txt = steer_send.clone();
+            s.act(move |ui| {
+                ui.chats.draft.set(txt);
+                chats_state::send_message(ui);
+            })?;
+        }
+        s.pump_until(world, 15_000, true, |sess, w| {
+            let phase_ok = if uses_native_steer {
+                w.server("devpc")
+                    .and_then(|srv| srv.live_acp_session_phase(&raw_tid))
+                    .is_some_and(|p| p.can_native_steer())
+            } else {
+                true
+            };
+            Ok(phase_ok && sess.mounted.text(&pre_steer))
+        })?;
+        {
+            let tid = q_tid.clone();
+            let txt = steer_txt.clone();
+            s.act(move |ui| {
+                chats_state::send_payload(ui, tid, txt, Vec::new(), "chat.steer", false);
+            })?;
+        }
+        s.pump_until(world, 15_000, true, |sess, w| {
+            let list = w.server("devpc").unwrap().call(
+                "chat.messages.list",
+                json!({ "thread_id": raw_tid, "limit": 100 }),
+            )?;
+            let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+            let any_streaming = msgs
+                .iter()
+                .any(|m| m.status == ChatMessageStatus::Streaming);
+            let done = msgs.iter().any(|m| {
+                m.sender_kind != ChatSenderKind::User
+                    && m.status == ChatMessageStatus::Completed
+                    && msg_text(m).contains(&expected_steered_reply)
+            });
+            Ok(!any_streaming
+                && done
+                && sess.in_flight.is_empty()
+                && sess.driver.lock().requests.is_empty()
+                && sess.mounted.text(&expected_steered_reply))
+        })?;
+        for _ in 0..3 {
+            s.step_world(world, true)?;
+        }
+
+        // Sync Mobile UI so it receives all live ChatDeltas/snapshots for this thread as well.
+        ms.sync_world_snapshot(world)?;
+        ms.pump_until(world, 10_000, true, |sess, _| {
+            Ok(sess.in_flight.is_empty()
+                && sess.driver.lock().requests.is_empty()
+                && sess.mounted.text(&expected_steered_reply))
+        })?;
+        for _ in 0..3 {
+            ms.step_world(world, true)?;
+        }
+
+        let db_msgs: Vec<ChatMessage> = serde_json::from_value(
+            world.server("devpc").unwrap().call(
+                "chat.messages.list",
+                json!({ "thread_id": raw_tid, "limit": 100 }),
+            )?["messages"]
+                .clone(),
+        )?;
+        let db_ids: Vec<&str> = db_msgs.iter().map(|m| m.id.as_str()).collect();
+
+        let desk_dom_before = s.mounted.all_visible_texts();
+        let mob_dom_before = ms.mounted.all_visible_texts();
+        let desk_ids_before: Vec<String> = {
+            let tid = q_tid.clone();
+            s.read(move |ui| {
+                ui.chats.threads.with_untracked(|m| {
+                    m.get(&tid)
+                        .map(|st| {
+                            st.messages
+                                .iter()
+                                .map(|msg| unqualified_entity_id(&msg.id).to_owned())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                })
+            })?
+        };
+
+        // Switch BOTH Desktop and Mobile away to `q_switch_other` and back to `q_tid`.
+        {
+            let other_d = q_switch_other.clone();
+            s.act(move |ui| chats_state::open_thread(ui, other_d))?;
+            let other_m = q_switch_other.clone();
+            ms.act(move |_, st| {
+                st.pop();
+                st.push_chat(other_m);
+            })?;
+        }
+        s.pump_until(world, 8_000, true, |sess, _| {
+            Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
+        })?;
+        ms.pump_until(world, 8_000, true, |sess, _| {
+            Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
+        })?;
+        {
+            let tid_d = q_tid.clone();
+            s.act(move |ui| {
+                chats_state::open_thread(ui, tid_d.clone());
+                chats_state::load_thread_messages(ui, tid_d, false);
+            })?;
+            let tid_m = q_tid.clone();
+            ms.act(move |_, st| {
+                st.pop();
+                st.push_chat(tid_m);
+            })?;
+        }
+        s.pump_until(world, 10_000, true, |sess, _| {
+            Ok(sess.in_flight.is_empty()
+                && sess.driver.lock().requests.is_empty()
+                && sess.mounted.text(&expected_steered_reply))
+        })?;
+        ms.pump_until(world, 10_000, true, |sess, _| {
+            Ok(sess.in_flight.is_empty()
+                && sess.driver.lock().requests.is_empty()
+                && sess.mounted.text(&expected_steered_reply))
+        })?;
+        for _ in 0..3 {
+            s.step_world(world, true)?;
+            ms.step_world(world, true)?;
+        }
+
+        let desk_dom_after = s.mounted.all_visible_texts();
+        let mob_dom_after = ms.mounted.all_visible_texts();
+        let desk_ids_after: Vec<String> = {
+            let tid = q_tid.clone();
+            s.read(move |ui| {
+                ui.chats.threads.with_untracked(|m| {
+                    m.get(&tid)
+                        .map(|st| {
+                            st.messages
+                                .iter()
+                                .map(|msg| unqualified_entity_id(&msg.id).to_owned())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                })
+            })?
+        };
+        let mob_ids_after: Vec<String> = {
+            let tid = q_tid.clone();
+            ms.read(move |ui, _| {
+                ui.chats.threads.with_untracked(|m| {
+                    m.get(&tid)
+                        .map(|st| {
+                            st.messages
+                                .iter()
+                                .map(|msg| unqualified_entity_id(&msg.id).to_owned())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                })
+            })?
+        };
+
+        let ordered_markers: Vec<(&str, &str)> = vec![
+            ("warm_send", warm_send.as_str()),
+            ("warm_reply_full", warm_reply_full.as_str()),
+            ("steer_send", steer_send.as_str()),
+            ("pre_steer", pre_steer.as_str()),
+            ("steer_msg", steer_txt.as_str()),
+            ("steered_reply", expected_steered_reply.as_str()),
+        ];
+        let forbidden: Vec<&str> = if backend_id == "codex" {
+            Vec::new()
+        } else {
+            vec![never_tail.as_str()]
+        };
+        for (label, dom) in [
+            (
+                format!("Phase 11b ({backend_id}) Desktop before_switch"),
+                &desk_dom_before,
+            ),
+            (
+                format!("Phase 11b ({backend_id}) Desktop after_switch"),
+                &desk_dom_after,
+            ),
+            (
+                format!("Phase 11b ({backend_id}) Mobile before_switch"),
+                &mob_dom_before,
+            ),
+            (
+                format!("Phase 11b ({backend_id}) Mobile after_switch"),
+                &mob_dom_after,
+            ),
+        ] {
+            if let Err(err) =
+                assert_rendered_dom_causal_order(dom, &ordered_markers, &forbidden, &label)
+            {
+                phase11_failures.push(err.to_string());
+            }
+        }
+
+        let desk_before_refs: Vec<&str> = desk_ids_before.iter().map(String::as_str).collect();
+        let desk_after_refs: Vec<&str> = desk_ids_after.iter().map(String::as_str).collect();
+        let mob_after_refs: Vec<&str> = mob_ids_after.iter().map(String::as_str).collect();
+        if db_ids != desk_before_refs || db_ids != desk_after_refs || db_ids != mob_after_refs {
+            phase11_failures.push(format!(
+                "Phase 11b ({backend_id}) DB<->Desktop<->Mobile ID order divergence: db={db_ids:?}, desk_before={desk_before_refs:?}, desk_after={desk_after_refs:?}, mob_after={mob_after_refs:?}"
+            ));
+        }
+
+        // Wire-emitted -> DB -> Desktop DOM -> Mobile DOM completeness check.
+        let wire_chunks: Vec<String> = world
+            .acp("devpc")
+            .context("devpc acp missing")?
+            .untainted_emitted_parent_replies()
+            .into_iter()
+            .filter(|e| e.thread_id.as_deref() == Some(raw_tid.as_str()))
+            .map(|e| e.text)
+            .collect();
+        let desk_joined = desk_dom_after.join("\n");
+        let mob_joined = mob_dom_after.join("\n");
+        for chunk in &wire_chunks {
+            let trimmed = chunk.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !db_msgs.iter().any(|m| msg_text(m).contains(trimmed)) {
+                phase11_failures.push(format!(
+                    "Phase 11b ({backend_id}) wire->DB loss: wire chunk {chunk:?} missing from DB"
+                ));
+            }
+            if !desk_joined.contains(trimmed) {
+                phase11_failures.push(format!(
+                    "Phase 11b ({backend_id}) wire->Desktop DOM loss: wire chunk {chunk:?} missing from Desktop DOM"
+                ));
+            }
+            if !mob_joined.contains(trimmed) {
+                phase11_failures.push(format!(
+                    "Phase 11b ({backend_id}) wire->Mobile DOM loss: wire chunk {chunk:?} missing from Mobile DOM"
+                ));
+            }
+        }
+
+        if backend_id == "pi" {
+            let pi_swarms = world.server("devpc").unwrap().call(
+                "swarm.list",
+                json!({ "thread_id": raw_tid, "include_completed": true }),
+            )?;
+            let pi_runs = world.server("devpc").unwrap().call(
+                "agent.runs.list",
+                json!({ "thread_id": raw_tid, "include_nested": true }),
+            )?;
+            let swarms_empty = pi_swarms["swarms"].as_array().is_some_and(Vec::is_empty);
+            let runs_empty = pi_runs["runs"].as_array().is_some_and(Vec::is_empty);
+            if !swarms_empty || !runs_empty {
+                phase11_failures.push(format!(
+                    "Phase 11b (pi) subagent negative-gating violated: swarms={pi_swarms}, runs={pi_runs}"
+                ));
+            }
+        }
+    }
+
+    // =========================================================================
+    // Test 11c — BUG-P5 Desktop vs Mobile Failed-Tool `error` + `output` Parity
+    //
+    // A single failed `tool_call` carrying BOTH `error` and `rawOutput` MUST
+    // render BOTH `error` AND `output` when expanded on Desktop AND Mobile!
+    // (Mobile `crates/ui/src/mobile/chats.rs` uses `if let Some(err) ... else if
+    // let Some(out_str) ...`, dropping `output` when `error` is also present!)
+    // =========================================================================
+    {
+        let (raw_p5_tid, q_p5_tid) =
+            create_devpc_bot_thread(world, &format!("Phase 11c Tool Parity Pi {seed}"), "pi")?;
+        s.sync_world_snapshot(world)?;
+        ms.sync_world_snapshot(world)?;
+        {
+            let td = q_p5_tid.clone();
+            s.act(move |ui| chats_state::open_thread(ui, td))?;
+            let tm = q_p5_tid.clone();
+            ms.act(move |_, st| {
+                st.pop();
+                st.push_chat(tm);
+            })?;
+        }
+        s.pump_until(world, 8_000, true, |sess, _| {
+            Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
+        })?;
+        ms.pump_until(world, 8_000, true, |sess, _| {
+            Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
+        })?;
+
+        let tool_title = format!("P11c Failed Tool {seed}");
+        let err_marker = format!("P11C_TOOL_ERROR_DETAIL_{seed}");
+        let out_marker = format!("P11C_TOOL_STDOUT_DETAIL_{seed}");
+        let final_txt = format!("P11c-After-Failed-Tool-{seed}");
+        clear_devpc_acp(world);
+        if let Some(acp) = world.acp("devpc") {
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![
+                    json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": format!("p11c-tc-{seed}"),
+                        "title": tool_title,
+                        "status": "in_progress",
+                        "rawInput": { "cmd": "check" }
+                    }),
+                    json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": format!("p11c-tc-{seed}"),
+                        "title": tool_title,
+                        "status": "failed",
+                        "error": err_marker,
+                        "rawOutput": out_marker
+                    }),
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": final_txt }
+                    }),
+                ],
+                inter_chunk_delay_ms: 20,
+                ..SimAcpScriptedTurn::default()
+            });
+        }
+        s.act(move |ui| {
+            ui.chats
+                .draft
+                .set(format!("Trigger failed tool parity {seed}"));
+            chats_state::send_message(ui);
+        })?;
+        s.pump_until(world, 15_000, true, |sess, w| {
+            let list = w.server("devpc").unwrap().call(
+                "chat.messages.list",
+                json!({ "thread_id": raw_p5_tid, "limit": 50 }),
+            )?;
+            let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+            let done = msgs.iter().any(|m| {
+                m.status == ChatMessageStatus::Completed && msg_text(m).contains(&final_txt)
+            });
+            Ok(done
+                && sess.in_flight.is_empty()
+                && sess.driver.lock().requests.is_empty()
+                && sess.mounted.text(&final_txt))
+        })?;
+        ms.sync_world_snapshot(world)?;
+        ms.pump_until(world, 10_000, true, |sess, _| {
+            Ok(sess.in_flight.is_empty()
+                && sess.driver.lock().requests.is_empty()
+                && sess.mounted.text(&final_txt))
+        })?;
+
+        // Expand the single-tool summary row ("Ran 1 tool (1 failed)") on BOTH Desktop and Mobile
+        // via real button press.
+        let tool_summary_label = "Ran 1 tool (1 failed)";
+        let desk_tool_btn = s
+            .mounted
+            .find_button(tool_summary_label)
+            .with_context(|| {
+                format!(
+                    "Phase 11c: Desktop missing failed-tool summary button {tool_summary_label:?} | dom={:?}",
+                    s.mounted.all_visible_texts()
+                )
+            })?;
+        s.event(desk_tool_btn, EventKind::Press, &EventPayload::None)?;
+        let mob_tool_btn = ms
+            .mounted
+            .find_button(tool_summary_label)
+            .with_context(|| {
+                format!(
+                    "Phase 11c: Mobile missing failed-tool summary button {tool_summary_label:?} | dom={:?}",
+                    ms.mounted.all_visible_texts()
+                )
+            })?;
+        ms.event(mob_tool_btn, EventKind::Press, &EventPayload::None)?;
+        let desk_p5_dom = s.mounted.all_visible_texts().join("\n");
+        let mob_p5_dom = ms.mounted.all_visible_texts().join("\n");
+        let mut p5_ok = true;
+        if !desk_p5_dom.contains(&err_marker) || !desk_p5_dom.contains(&out_marker) {
+            p5_ok = false;
+            phase11_failures.push(format!(
+                "Phase 11c BUG-P5 Desktop failed-tool missing error/output: has_err={}, has_out={}",
+                desk_p5_dom.contains(&err_marker),
+                desk_p5_dom.contains(&out_marker)
+            ));
+        }
+        if !mob_p5_dom.contains(&err_marker) || !mob_p5_dom.contains(&out_marker) {
+            p5_ok = false;
+            phase11_failures.push(format!(
+                "Phase 11c BUG-P5 Mobile failed-tool parity violation (drops output when error is present): has_err={}, has_out={}",
+                mob_p5_dom.contains(&err_marker),
+                mob_p5_dom.contains(&out_marker)
+            ));
+        }
+        if p5_ok {
+            world.hit("multihost_ui.tool_error_output_desktop_mobile_parity_verified");
+        }
+    }
+
+    // =========================================================================
+    // Test 11a — Bug #3 Deterministic Reproduction: Multiple Pending
+    //            `optimistic:*` Placeholders Under Full-Page `chat.messages.list`
+    //            Merge (`merge_chat_messages_monotonic`) MUST Preserve
+    //            Chronological Insertion Order (NEVER Scramble Into Alphabetical
+    //            ID Order!)
+    // =========================================================================
+    {
+        // Sub-case A: Desktop UI — `optimistic:chat-steer-...` (sent FIRST) +
+        // `optimistic:chat-send-...` (sent SECOND) while an earlier full-page
+        // `chat.messages.list` RPC lands first over high WAN latency!
+        let (_raw_b3a, q_b3a) =
+            create_devpc_thread(world, &format!("Phase 11a Bug3 Steer+Send {seed}"))?;
+        s.sync_world_snapshot(world)?;
+        {
+            let tid = q_b3a.clone();
+            s.act(move |ui| chats_state::open_thread(ui, tid))?;
+        }
+        s.pump_until(world, 8_000, true, |sess, _| {
+            Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
+        })?;
+
+        // Slow the devpc link so an in-flight `chat.messages.list` started at T0
+        // returns BEFORE sends started at T0 + 200ms settle!
+        world.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(600));
+        world.set_link_max_message_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(650));
+
+        let b3a_first = format!("Bug3A-First-Chrono-Steer-{seed}");
+        let b3a_second = format!("Bug3A-Second-Chrono-Send-{seed}");
+        let list_completed_before = s.completed_rpc_count("chat.messages.list");
+        {
+            let tid = q_b3a.clone();
+            s.act(move |ui| chats_state::load_thread_messages(ui, tid, false))?;
+        }
+        s.flush_queued_rpcs_to_world(world)?;
+        world.advance(Duration::from_millis(200))?;
+        {
+            let tid = q_b3a.clone();
+            let first = b3a_first.clone();
+            let second = b3a_second.clone();
+            s.act_at_now(move |ui| {
+                // First inserted: `optimistic:chat-steer-...` (lexicographically GREATER!)
+                chats_state::send_payload(ui, tid.clone(), first, Vec::new(), "chat.steer", false);
+                // Second inserted: `optimistic:chat-send-...` (lexicographically SMALLER!)
+                chats_state::send_payload(ui, tid, second, Vec::new(), "chat.send", false);
+            })?;
+        }
+        // Verify pre-merge chronological order in BOTH state and mounted DOM.
+        let dom_pre_b3a = s.mounted.all_visible_texts();
+        assert_rendered_dom_causal_order(
+            &dom_pre_b3a,
+            &[("first", &b3a_first), ("second", &b3a_second)],
+            &[],
+            "Phase 11a Bug #3A pre-merge",
+        )?;
+
+        // Wait until the earlier full-page `chat.messages.list` RPC lands while BOTH optimistic
+        // placeholders are still pending (their send RPCs are still in flight across the WAN!).
+        s.flush_queued_rpcs_to_world(world)?;
+        s.pump_until(world, 5_000, true, |sess, _| {
+            Ok(sess.completed_rpc_count("chat.messages.list") > list_completed_before)
+        })?;
+
+        let state_after_b3a: Vec<(String, String)> = {
+            let tid = q_b3a.clone();
+            s.read(move |ui| {
+                ui.chats.threads.with_untracked(|m| {
+                    m.get(&tid)
+                        .map(|st| {
+                            st.messages
+                                .iter()
+                                .map(|msg| (msg.id.clone(), msg_text(msg)))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                })
+            })?
+        };
+        let dom_after_b3a = s.mounted.all_visible_texts();
+        let mut bug3_ok = true;
+        let p1_state = state_after_b3a
+            .iter()
+            .position(|(_, t)| t.contains(&b3a_first));
+        let p2_state = state_after_b3a
+            .iter()
+            .position(|(_, t)| t.contains(&b3a_second));
+        if !matches!((p1_state, p2_state), (Some(i1), Some(i2)) if i1 < i2) {
+            bug3_ok = false;
+            phase11_failures.push(format!(
+                "Phase 11a Bug #3A (Desktop steer+send full-page merge) PLACEHOLDER ORDER SCRAMBLED in ui.chats.threads: first={p1_state:?}, second={p2_state:?} | msgs={state_after_b3a:?}"
+            ));
+        }
+        if let Err(err) = assert_rendered_dom_causal_order(
+            &dom_after_b3a,
+            &[("first", &b3a_first), ("second", &b3a_second)],
+            &[],
+            "Phase 11a Bug #3A Desktop DOM post-merge",
+        ) {
+            bug3_ok = false;
+            phase11_failures.push(err.to_string());
+        }
+
+        // Restore low latency and drain remaining in-flight RPCs cleanly.
+        world.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(5));
+        world.set_link_max_message_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(15));
+        s.pump_until(world, 15_000, true, |sess, _| {
+            Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
+        })?;
+
+        // Sub-case B: Fresh `DesktopSimSession` exercising unpadded counter wrap
+        // `optimistic:chat-send-{now_ms}-9` (FIRST) vs `optimistic:chat-send-{now_ms}-10` (SECOND)
+        // at the exact same `now_ms`, undergoing full-page `chat.messages.list` merge!
+        let (_raw_b3b_scratch, q_b3b_scratch) =
+            create_devpc_thread(world, &format!("Phase 11a Bug3 Scratch {seed}"))?;
+        let (_raw_b3b, q_b3b) =
+            create_devpc_thread(world, &format!("Phase 11a Bug3 Counter 9-vs-10 {seed}"))?;
+        let mut desk_b3 = DesktopSimSession::new(world, seed ^ 0xB063)?;
+        {
+            let scratch = q_b3b_scratch.clone();
+            desk_b3.act(move |ui| chats_state::open_thread(ui, scratch))?;
+        }
+        desk_b3.pump_until(world, 8_000, true, |sess, _| {
+            Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
+        })?;
+        // Advance `desk_b3`'s internal `request_seq` to 8 via 8 queued items on the scratch thread
+        // (each `enqueue_current` calls `next_request_key("queue", ...)` without touching ACP!).
+        desk_b3.act_at_now(move |ui| {
+            for i in 0..8 {
+                ui.chats.draft.set(format!("bump-seq-{i}"));
+                chats_state::enqueue_current(ui);
+            }
+        })?;
+        {
+            let tid = q_b3b.clone();
+            desk_b3.act(move |ui| chats_state::open_thread(ui, tid))?;
+        }
+        desk_b3.pump_until(world, 8_000, true, |sess, _| {
+            Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
+        })?;
+
+        world.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(600));
+        world.set_link_max_message_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(650));
+
+        let b3b_9 = format!("Bug3B-Seq9-First-{seed}");
+        let b3b_10 = format!("Bug3B-Seq10-Second-{seed}");
+        let b3b_list_before = desk_b3.completed_rpc_count("chat.messages.list");
+        {
+            let tid = q_b3b.clone();
+            desk_b3.act(move |ui| chats_state::load_thread_messages(ui, tid, false))?;
+        }
+        desk_b3.flush_queued_rpcs_to_world(world)?;
+        world.advance(Duration::from_millis(200))?;
+        {
+            let tid = q_b3b.clone();
+            let msg9 = b3b_9.clone();
+            let msg10 = b3b_10.clone();
+            desk_b3.act_at_now(move |ui| {
+                // seq=9 -> `optimistic:chat-send-{t}-9` (FIRST chronologically, GREATER alphabetically!)
+                chats_state::send_payload(ui, tid.clone(), msg9, Vec::new(), "chat.send", false);
+                // seq=10 -> `optimistic:chat-send-{t}-10` (SECOND chronologically, SMALLER alphabetically!)
+                chats_state::send_payload(ui, tid, msg10, Vec::new(), "chat.send", false);
+            })?;
+        }
+        desk_b3.flush_queued_rpcs_to_world(world)?;
+        desk_b3.pump_until(world, 5_000, true, |sess, _| {
+            Ok(sess.completed_rpc_count("chat.messages.list") > b3b_list_before)
+        })?;
+
+        let state_after_b3b: Vec<(String, String)> = {
+            let tid = q_b3b.clone();
+            desk_b3.read(move |ui| {
+                ui.chats.threads.with_untracked(|m| {
+                    m.get(&tid)
+                        .map(|st| {
+                            st.messages
+                                .iter()
+                                .map(|msg| (msg.id.clone(), msg_text(msg)))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                })
+            })?
+        };
+        let dom_after_b3b = desk_b3.mounted.all_visible_texts();
+        let p9 = state_after_b3b.iter().position(|(_, t)| t.contains(&b3b_9));
+        let p10 = state_after_b3b
+            .iter()
+            .position(|(_, t)| t.contains(&b3b_10));
+        if !matches!((p9, p10), (Some(i9), Some(i10)) if i9 < i10) {
+            bug3_ok = false;
+            phase11_failures.push(format!(
+                "Phase 11a Bug #3B (Desktop unpadded -9 vs -10 full-page merge) PLACEHOLDER ORDER SCRAMBLED: seq9={p9:?}, seq10={p10:?} | msgs={state_after_b3b:?}"
+            ));
+        }
+        if let Err(err) = assert_rendered_dom_causal_order(
+            &dom_after_b3b,
+            &[("seq9_first", &b3b_9), ("seq10_second", &b3b_10)],
+            &[],
+            "Phase 11a Bug #3B Desktop DOM (-9 vs -10) post-merge",
+        ) {
+            bug3_ok = false;
+            phase11_failures.push(err.to_string());
+        }
+
+        world.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(5));
+        world.set_link_max_message_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(15));
+        desk_b3.pump_until(world, 15_000, true, |sess, _| {
+            Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
+        })?;
+
+        if bug3_ok {
+            world.hit("multihost_ui.pending_placeholder_full_page_merge_order_preserved");
+        }
+    }
+
+    ensure!(
+        phase11_failures.is_empty(),
+        "Phase 11 reproduced {} production bug(s):\n  - {}",
+        phase11_failures.len(),
+        phase11_failures.join("\n  - ")
+    );
+    world.hit("multihost_ui.all_4_acp_backends_wire_to_dom_parity_verified");
+    world.heal_and_quiesce(8_000)?;
+    Ok(())
+}
+
 /// Randomized Swarm UI/WebUI Chaos Driver wired into `chaos.rs` (Item #3).
 ///
 /// Deterministically drives randomized sequences of Desktop (`frame::screen`), Native Mobile
@@ -8554,7 +9527,9 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
     let server_names: Vec<String> = world.servers.keys().cloned().collect();
     for host_name in &server_names {
         if let Some(exec) = world.exec_runner(host_name) {
-            exec.register_executable("agy", "/sim/bin/agy");
+            for bin in ["agy", "codex", "claude", "pi", "pi-acp"] {
+                exec.register_executable(bin, format!("/sim/bin/{bin}"));
+            }
         }
     }
 
@@ -8639,6 +9614,231 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
             web.pump_until(world, 20_000, true, |sess, _| {
                 Ok(sess.mounted.text(&format!("ChaosWebReply-{seed}")))
             })?;
+
+            // Mounted WebUI (`WebUiSimSession` + `WebSyncEngine` + real `canban-web` WS `/api/events`)
+            // live mid-stream `chat.steer` + thread switch + browser reload + full rendered DOM
+            // content & causal order parity `[send < pre_steer < steer < post_steer]`.
+            let web_steer_bot = world.web_rpc(
+                &web_host,
+                web.session_token(),
+                "bot.create",
+                json!({
+                    "name": format!("Chaos WebUI Steer Agy {seed}"),
+                    "profile_id": "agy",
+                }),
+            )?;
+            let web_steer_bot_id = web_steer_bot["bot"]["id"]
+                .as_str()
+                .context("CHAOS UI SWARM (WebUI): steer bot.create missing bot.id")?;
+            let web_steer_tid = format!("thread:bot:{}", unqualified_entity_id(web_steer_bot_id));
+            web.refresh_server_snapshot_world(world)?;
+            {
+                let tid = web_steer_tid.clone();
+                web.act(move |_, st| {
+                    st.pop();
+                    st.push_chat(tid);
+                })?;
+            }
+            web.pump_until(world, 10_000, true, |sess, _| {
+                Ok(!sess.has_in_flight_or_pending())
+            })?;
+
+            let web_send_txt = format!("ChaosWebSteerSend-{seed}");
+            let web_pre_txt = format!("ChaosWebSteerPre-{seed}-");
+            let web_never_tail = format!("never-chaos-web-steer-tail-{seed}");
+            let web_steer_txt = format!("ChaosWebSteerMid-{seed}");
+            let web_reply_a = format!("ChaosWebSteerReplyA-{seed}-");
+            let web_reply_b = format!("ChaosWebSteerReplyB-{seed}");
+            let web_reply_full = format!("{web_reply_a}{web_reply_b}");
+            if let Some(acp) = world.acp(&web_host) {
+                acp.failpoints().clear();
+                let mut st = acp.state().lock().unwrap();
+                st.scripted_turns.clear();
+                st.hold_merge_queue_turns = false;
+                st.handshake_delay_ms = 0;
+                drop(st);
+                acp.enqueue_turn(SimAcpScriptedTurn {
+                    updates: vec![
+                        json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": web_pre_txt }
+                        }),
+                        json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": web_never_tail }
+                        }),
+                    ],
+                    inter_chunk_delay_ms: 15_000,
+                    ..SimAcpScriptedTurn::default()
+                });
+                acp.enqueue_turn(SimAcpScriptedTurn {
+                    updates: vec![
+                        json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": web_reply_a }
+                        }),
+                        json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": web_reply_b }
+                        }),
+                    ],
+                    inter_chunk_delay_ms: 40,
+                    ..SimAcpScriptedTurn::default()
+                });
+            }
+            web.type_composer(&web_send_txt)?;
+            web.press("Send")?;
+            web.pump_until(world, 25_000, true, |sess, w| {
+                let phase_ok = w
+                    .server(&web_host)
+                    .and_then(|srv| srv.live_acp_session_phase(&web_steer_tid))
+                    .is_some_and(|p| p.can_native_steer());
+                Ok(phase_ok && sess.mounted.text(&web_pre_txt))
+            })
+            .context("CHAOS UI SWARM (WebUI): steer target did not reach can_native_steer + visible pre-steer chunk")?;
+            web.type_composer(&web_steer_txt)?;
+            web.press("Queue")?;
+            web.pump_until(world, 8_000, true, |sess, _| {
+                Ok(sess.mounted.node("Steer now").is_some())
+            })?;
+            web.press("Steer now")?;
+            web.pump_until(world, 25_000, true, |sess, w| {
+                let srv = w.server(&web_host).unwrap();
+                let list = srv.call(
+                    "chat.messages.list",
+                    json!({ "thread_id": web_steer_tid, "limit": 100 }),
+                )?;
+                let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+                let any_streaming = msgs
+                    .iter()
+                    .any(|m| m.status == ChatMessageStatus::Streaming);
+                let done = msgs.iter().any(|m| {
+                    m.sender_kind != ChatSenderKind::User
+                        && m.status == ChatMessageStatus::Completed
+                        && web_msg_text(m).contains(&web_reply_full)
+                });
+                Ok(!any_streaming
+                    && done
+                    && !sess.has_in_flight_or_pending()
+                    && sess.mounted.text(&web_reply_full))
+            })?;
+            for _ in 0..3 {
+                web.step_world(world, true)?;
+            }
+            let web_db_msgs: Vec<ChatMessage> = serde_json::from_value(
+                world.server(&web_host).unwrap().call(
+                    "chat.messages.list",
+                    json!({ "thread_id": web_steer_tid, "limit": 100 }),
+                )?["messages"]
+                    .clone(),
+            )?;
+            let web_db_ids: Vec<&str> = web_db_msgs.iter().map(|m| m.id.as_str()).collect();
+            let web_dom_before = web.mounted.all_visible_texts();
+            // Switch away to `web_tid` and back to `web_steer_tid`.
+            {
+                let other = web_tid.clone();
+                web.act(move |_, st| {
+                    st.pop();
+                    st.push_chat(other);
+                })?;
+            }
+            web.pump_until(world, 12_000, true, |sess, _| {
+                Ok(!sess.has_in_flight_or_pending())
+            })?;
+            {
+                let tid = web_steer_tid.clone();
+                web.act(move |_, st| {
+                    st.pop();
+                    st.push_chat(tid);
+                })?;
+            }
+            web.pump_until(world, 12_000, true, |sess, _| {
+                Ok(!sess.has_in_flight_or_pending() && sess.mounted.text(&web_reply_full))
+            })?;
+            for _ in 0..3 {
+                web.step_world(world, true)?;
+            }
+            let web_dom_after_switch = web.mounted.all_visible_texts();
+            // Full browser reload (`WebSyncEngine` localStorage JSON reload + unmount/remount).
+            let (_, web_restored_cache) = web.simulate_browser_reload(world.now_ms())?;
+            ensure!(
+                web_restored_cache,
+                "CHAOS UI SWARM (WebUI): simulate_browser_reload failed to restore ReadCache"
+            );
+            web.act(move |ui, st| {
+                ui.chats.threads.update(|m| {
+                    m.clear();
+                });
+                st.pop();
+            })?;
+            web.pump()?;
+            {
+                let tid = web_steer_tid.clone();
+                web.act(move |_, st| st.push_chat(tid))?;
+            }
+            web.pump_until(world, 15_000, true, |sess, _| {
+                Ok(!sess.has_in_flight_or_pending() && sess.mounted.text(&web_reply_full))
+            })?;
+            for _ in 0..3 {
+                web.step_world(world, true)?;
+            }
+            let web_dom_after_reload = web.mounted.all_visible_texts();
+            let web_ids_after_reload: Vec<String> = {
+                let tid = web_steer_tid.clone();
+                web.read(move |ui, _| {
+                    ui.chats.threads.with_untracked(|m| {
+                        m.get(&tid)
+                            .map(|st| st.messages.iter().map(|msg| msg.id.clone()).collect())
+                            .unwrap_or_default()
+                    })
+                })?
+            };
+            let web_markers = [
+                ("send", web_send_txt.as_str()),
+                ("pre_steer", web_pre_txt.as_str()),
+                ("steer", web_steer_txt.as_str()),
+                ("post_steer_reply", web_reply_full.as_str()),
+            ];
+            let web_forbid = [web_never_tail.as_str()];
+            assert_rendered_dom_causal_order(
+                &web_dom_before,
+                &web_markers,
+                &web_forbid,
+                "CHAOS UI SWARM (WebUI) before_switch",
+            )?;
+            assert_rendered_dom_causal_order(
+                &web_dom_after_switch,
+                &web_markers,
+                &web_forbid,
+                "CHAOS UI SWARM (WebUI) after_switch",
+            )?;
+            assert_rendered_dom_causal_order(
+                &web_dom_after_reload,
+                &web_markers,
+                &web_forbid,
+                "CHAOS UI SWARM (WebUI) after_reload",
+            )?;
+            let web_reload_refs: Vec<&str> =
+                web_ids_after_reload.iter().map(String::as_str).collect();
+            ensure!(
+                web_db_ids == web_reload_refs,
+                "CHAOS UI SWARM (WebUI) DB<->UI ID ORDER DIVERGENCE: db={web_db_ids:?}, reload={web_reload_refs:?}"
+            );
+            if let Some(acp) = world.acp(&web_host) {
+                let joined = web_dom_after_reload.join("\n");
+                for e in acp
+                    .untainted_emitted_parent_replies()
+                    .into_iter()
+                    .filter(|e| e.thread_id.as_deref() == Some(web_steer_tid.as_str()))
+                {
+                    ensure!(
+                        joined.contains(&e.text),
+                        "CHAOS UI SWARM (WebUI) wire->DOM loss: wire chunk {:?} missing from reloaded WebUI DOM",
+                        e.text
+                    );
+                }
+            }
+            world.hit("chaos.ui_wan_swarm.webui_steer_causal_order");
 
             // Restore normal WAN latency before setting up the offline burst fixtures via real WebUI HTTP RPCs.
             web.set_wan_latency(world, 20, 20);
@@ -8863,16 +10063,44 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
     let Some(created_tid) = created_tid else {
         return Ok(());
     };
-    // Ensure PRIMARY_CLIENT's merged snapshot & entity_hosts include the new remote thread
+    // Create a deterministic Agy steer bot on `client_host` BEFORE injecting WAN latency so
+    // Desktop & Mobile steer checks NEVER silently skip due to missing `other_tid` or
+    // non-native-steer default agent mutations in chaos!
+    let steer_bot_created = world.client_call(
+        "bot.create",
+        json!({
+            "host_id": client_host,
+            "name": format!("Chaos UI Steer Agy {seed}"),
+            "profile_id": "agy",
+        }),
+        None,
+    )?;
+    let steer_bot_id = steer_bot_created["bot"]["id"]
+        .as_str()
+        .context("CHAOS UI SWARM: steer bot.create missing bot.id")?;
+    let steer_raw_tid = format!("thread:bot:{}", unqualified_entity_id(steer_bot_id));
+    // Ensure PRIMARY_CLIENT's merged snapshot & entity_hosts include the new remote threads
     // before mounting Desktop/Mobile UI and injecting WAN latency.
     world.heal_and_quiesce(10_000)?;
-    let ui_tid = world
-        .client_merged_snapshot()?
+    let merged_snap_for_ui = world.client_merged_snapshot()?;
+    let ui_tid = merged_snap_for_ui
         .chat_threads
         .iter()
         .find(|t| t.title == ui_thread_title)
         .map(|t| t.id.clone())
         .unwrap_or(created_tid);
+    let steer_ui_tid = merged_snap_for_ui
+        .chat_threads
+        .iter()
+        .find(|t| unqualified_entity_id(&t.id) == steer_raw_tid)
+        .map(|t| t.id.clone())
+        .unwrap_or_else(|| {
+            if client_host == "local" {
+                steer_raw_tid.clone()
+            } else {
+                format!("host::{client_host}::{steer_raw_tid}")
+            }
+        });
     let acp_server_key = if client_host == "local" {
         "local-server"
     } else {
@@ -9021,175 +10249,223 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
             })?;
         }
         // Mounted Desktop UI live `chat.send` -> mid-stream `chat.steer` -> agent reply ->
-        // switch to another thread and switch back: verify rendered order BEFORE == AFTER ==
-        // strict causal order `[send < steer < post_steer_reply]`.
-        let other_tid = world
-            .client_merged_snapshot()?
-            .chat_threads
-            .into_iter()
-            .find(|t| t.id != ui_tid)
-            .map(|t| t.id);
-        if let Some(other_tid) = other_tid {
-            let steer_send_txt = format!("ChaosDeskSteerSend-{seed}");
-            let steer_mid_txt = format!("ChaosDeskSteerMid-{seed}");
-            let steer_p1 = format!("ChaosDeskSteerPart1-{seed}-");
-            let steer_reply = format!("ChaosDeskSteerReply-{seed}");
-            if let Some(acp) = world.acp(acp_server_key) {
-                acp.state().lock().unwrap().scripted_turns.clear();
-                acp.enqueue_turn(SimAcpScriptedTurn {
-                    updates: vec![
-                        json!({
-                            "sessionUpdate": "agent_message_chunk",
-                            "content": { "type": "text", "text": steer_p1 }
-                        }),
-                        json!({
-                            "sessionUpdate": "agent_message_chunk",
-                            "content": { "type": "text", "text": "never-chaos-steer-tail" }
-                        }),
-                    ],
-                    inter_chunk_delay_ms: 1_500,
-                    ..SimAcpScriptedTurn::default()
-                });
-                acp.enqueue_turn(SimAcpScriptedTurn {
-                    updates: vec![json!({
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": { "type": "text", "text": steer_reply }
-                    })],
-                    ..SimAcpScriptedTurn::default()
-                });
-            }
-            {
-                let txt = steer_send_txt.clone();
-                desk.act(move |ui| {
-                    ui.chats.draft.set(txt);
-                    chats_state::send_message(ui);
-                })?;
-            }
-            let raw_ui_tid = unqualified_entity_id(&ui_tid).to_owned();
-            let can_steer_now = desk
-                .pump_until(world, 20_000, true, |sess, w| {
-                    let phase_ok = w
-                        .server(acp_server_key)
-                        .and_then(|srv| srv.live_acp_session_phase(&raw_ui_tid))
-                        .is_some_and(|p| p.can_native_steer());
-                    Ok(phase_ok && sess.mounted.text(&steer_p1))
-                })
-                .is_ok();
-            if can_steer_now {
-                {
-                    let tid = ui_tid.clone();
-                    let txt = steer_mid_txt.clone();
-                    desk.act(move |ui| {
-                        chats_state::send_payload(ui, tid, txt, Vec::new(), "chat.steer", false);
-                    })?;
-                }
-                desk.pump_until(world, 25_000, true, |sess, w| {
-                    let srv = w.server(acp_server_key).unwrap();
-                    let list = srv.call(
-                        "chat.messages.list",
-                        json!({ "thread_id": raw_ui_tid, "limit": 200 }),
-                    )?;
-                    let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
-                    let any_streaming = msgs
-                        .iter()
-                        .any(|m| m.status == ChatMessageStatus::Streaming);
-                    Ok(!any_streaming
-                        && sess.in_flight.is_empty()
-                        && sess.driver.lock().requests.is_empty()
-                        && sess.mounted.text(&steer_reply))
-                })?;
-                type RenderedMsgRow = (String, u64, ChatSenderKind, ChatMessageStatus, String);
-                let snapshot_rendered =
-                    |sess: &mut DesktopSimSession, tid: &str| -> Result<Vec<RenderedMsgRow>> {
-                        let tid = tid.to_owned();
-                        sess.read(move |ui| {
-                            ui.chats.threads.with_untracked(|m| {
-                                m.get(&tid)
-                                    .map(|st| {
-                                        st.messages
-                                            .iter()
-                                            .map(|msg| {
-                                                (
-                                                    msg.id.clone(),
-                                                    msg.sequence,
-                                                    msg.sender_kind,
-                                                    msg.status,
-                                                    msg_text(msg),
-                                                )
-                                            })
-                                            .collect::<Vec<_>>()
-                                    })
-                                    .unwrap_or_default()
-                            })
-                        })
-                    };
-                let before_switch = snapshot_rendered(&mut desk, &ui_tid)?;
-                {
-                    let other = other_tid.clone();
-                    desk.act(move |ui| chats_state::open_thread(ui, other))?;
-                }
-                let _ = desk.pump_until(world, 15_000, true, |sess, _| {
-                    let other = other_tid.clone();
-                    sess.read(move |ui| {
-                        ui.chats
-                            .threads
-                            .with_untracked(|m| m.get(&other).is_some_and(|st| st.initialized))
-                    })
-                });
-                {
-                    let tid = ui_tid.clone();
-                    desk.act(move |ui| {
-                        chats_state::open_thread(ui, tid.clone());
-                        chats_state::load_thread_messages(ui, tid, false);
-                    })?;
-                }
-                desk.pump_until(world, 15_000, true, |sess, _| {
-                    Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
-                })?;
-                let after_switch = snapshot_rendered(&mut desk, &ui_tid)?;
-                let find_pos = |list: &[RenderedMsgRow]| {
-                    let s_i = list.iter().position(|(_, _, k, _, t)| {
-                        *k == ChatSenderKind::User && t.contains(&steer_send_txt)
-                    });
-                    let st_i = list.iter().position(|(_, _, k, _, t)| {
-                        *k == ChatSenderKind::User && t.contains(&steer_mid_txt)
-                    });
-                    let r_i = list.iter().position(|(_, _, k, st, t)| {
-                        *k != ChatSenderKind::User
-                            && *st == ChatMessageStatus::Completed
-                            && t.contains(&steer_reply)
-                    });
-                    (s_i, st_i, r_i)
-                };
-                let (bs, bst, br) = find_pos(&before_switch);
-                ensure!(
-                    matches!((bs, bst, br), (Some(s), Some(st), Some(r)) if s < st && st < r),
-                    "CHAOS UI SWARM (Desktop) CAUSAL ORDER VIOLATION BEFORE switch: pos={:?} | before={before_switch:?}",
-                    (bs, bst, br)
-                );
-                let (as_, ast, ar) = find_pos(&after_switch);
-                ensure!(
-                    matches!((as_, ast, ar), (Some(s), Some(st), Some(r)) if s < st && st < r),
-                    "CHAOS UI SWARM (Desktop) CAUSAL ORDER VIOLATION AFTER switch-away & switch-back: pos={:?} | after={after_switch:?}",
-                    (as_, ast, ar)
-                );
-                let ids_before: Vec<&str> = before_switch
-                    .iter()
-                    .map(|(id, ..)| unqualified_entity_id(id))
-                    .collect();
-                let ids_after: Vec<&str> = after_switch
-                    .iter()
-                    .map(|(id, ..)| unqualified_entity_id(id))
-                    .collect();
-                ensure!(
-                    ids_before == ids_after,
-                    "CHAOS UI SWARM (Desktop) THREAD-SWITCH ORDER FLIP:\n  before={before_switch:?}\n  after={after_switch:?}"
-                );
-            }
+        // switch to another thread (`ui_tid`) and switch back (`steer_ui_tid`):
+        // NO silent skip — explicitly targets deterministic Agy thread `steer_ui_tid`, asserts
+        // `can_native_steer()`, and verifies FULL rendered DOM order & content parity
+        // `[send < pre_steer_reply < steer < post_steer_reply]` BEFORE AND AFTER switch!
+        {
+            let tid = steer_ui_tid.clone();
+            desk.act(move |ui| chats_state::open_thread(ui, tid))?;
         }
+        desk.pump_until(world, 15_000, true, |sess, _| {
+            let tid = steer_ui_tid.clone();
+            let init = sess.read(move |ui| {
+                ui.chats
+                    .threads
+                    .with_untracked(|m| m.get(&tid).is_some_and(|st| st.initialized))
+            })?;
+            Ok(init && sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
+        })?;
+        let steer_send_txt = format!("ChaosDeskSteerSend-{seed}");
+        let steer_mid_txt = format!("ChaosDeskSteerMid-{seed}");
+        let steer_p1 = format!("ChaosDeskSteerPart1-{seed}-");
+        let steer_never_tail = format!("never-chaos-steer-tail-{seed}");
+        let steer_reply_a = format!("ChaosDeskSteerReplyA-{seed}-");
+        let steer_reply_b = format!("ChaosDeskSteerReplyB-{seed}");
+        let steer_reply_full = format!("{steer_reply_a}{steer_reply_b}");
         if let Some(acp) = world.acp(acp_server_key) {
+            acp.failpoints().clear();
+            let mut st = acp.state().lock().unwrap();
+            st.scripted_turns.clear();
+            st.hold_merge_queue_turns = false;
+            st.handshake_delay_ms = 0;
+            drop(st);
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": steer_p1 }
+                    }),
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": steer_never_tail }
+                    }),
+                ],
+                inter_chunk_delay_ms: 25_000,
+                ..SimAcpScriptedTurn::default()
+            });
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": steer_reply_a }
+                    }),
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": steer_reply_b }
+                    }),
+                ],
+                inter_chunk_delay_ms: 40,
+                ..SimAcpScriptedTurn::default()
+            });
+        }
+        {
+            let txt = steer_send_txt.clone();
+            desk.act(move |ui| {
+                ui.chats.draft.set(txt);
+                chats_state::send_message(ui);
+            })?;
+        }
+        desk.pump_until(world, 30_000, true, |sess, w| {
+            let phase_ok = w
+                .server(acp_server_key)
+                .and_then(|srv| srv.live_acp_session_phase(&steer_raw_tid))
+                .is_some_and(|p| p.can_native_steer());
+            Ok(phase_ok && sess.mounted.text(&steer_p1))
+        })
+        .context("CHAOS UI SWARM (Desktop): steer target did not reach can_native_steer + visible pre-steer chunk")?;
+        {
+            let tid = steer_ui_tid.clone();
+            let txt = steer_mid_txt.clone();
+            desk.act(move |ui| {
+                chats_state::send_payload(ui, tid, txt, Vec::new(), "chat.steer", false);
+            })?;
+        }
+        desk.pump_until(world, 30_000, true, |sess, w| {
+            let srv = w.server(acp_server_key).unwrap();
+            let list = srv.call(
+                "chat.messages.list",
+                json!({ "thread_id": steer_raw_tid, "limit": 200 }),
+            )?;
+            let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+            let any_streaming = msgs
+                .iter()
+                .any(|m| m.status == ChatMessageStatus::Streaming);
+            let done = msgs.iter().any(|m| {
+                m.sender_kind != ChatSenderKind::User
+                    && m.status == ChatMessageStatus::Completed
+                    && msg_text(m).contains(&steer_reply_full)
+            });
+            Ok(!any_streaming
+                && done
+                && sess.in_flight.is_empty()
+                && sess.driver.lock().requests.is_empty()
+                && sess.mounted.text(&steer_reply_full))
+        })?;
+        for _ in 0..3 {
+            desk.step_world(world, true)?;
+        }
+        type RenderedMsgRow = (String, u64, ChatSenderKind, ChatMessageStatus, String);
+        let snapshot_rendered =
+            |sess: &mut DesktopSimSession, tid: &str| -> Result<Vec<RenderedMsgRow>> {
+                let tid = tid.to_owned();
+                sess.read(move |ui| {
+                    ui.chats.threads.with_untracked(|m| {
+                        m.get(&tid)
+                            .map(|st| {
+                                st.messages
+                                    .iter()
+                                    .map(|msg| {
+                                        (
+                                            msg.id.clone(),
+                                            msg.sequence,
+                                            msg.sender_kind,
+                                            msg.status,
+                                            msg_text(msg),
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default()
+                    })
+                })
+            };
+        let before_switch = snapshot_rendered(&mut desk, &steer_ui_tid)?;
+        let desk_dom_before = desk.mounted.all_visible_texts();
+        {
+            let other = ui_tid.clone();
+            desk.act(move |ui| chats_state::open_thread(ui, other))?;
+        }
+        let _ = desk.pump_until(world, 15_000, true, |sess, _| {
+            let other = ui_tid.clone();
+            sess.read(move |ui| {
+                ui.chats
+                    .threads
+                    .with_untracked(|m| m.get(&other).is_some_and(|st| st.initialized))
+            })
+        });
+        {
+            let tid = steer_ui_tid.clone();
+            desk.act(move |ui| {
+                chats_state::open_thread(ui, tid.clone());
+                chats_state::load_thread_messages(ui, tid, false);
+            })?;
+        }
+        desk.pump_until(world, 20_000, true, |sess, _| {
+            Ok(sess.in_flight.is_empty()
+                && sess.driver.lock().requests.is_empty()
+                && sess.mounted.text(&steer_reply_full))
+        })?;
+        for _ in 0..3 {
+            desk.step_world(world, true)?;
+        }
+        let after_switch = snapshot_rendered(&mut desk, &steer_ui_tid)?;
+        let desk_dom_after = desk.mounted.all_visible_texts();
+        let desk_db_msgs: Vec<ChatMessage> = serde_json::from_value(
+            world.server(acp_server_key).unwrap().call(
+                "chat.messages.list",
+                json!({ "thread_id": steer_raw_tid, "limit": 200 }),
+            )?["messages"]
+                .clone(),
+        )?;
+        let desk_db_ids: Vec<&str> = desk_db_msgs.iter().map(|m| m.id.as_str()).collect();
+        let ids_before: Vec<&str> = before_switch
+            .iter()
+            .map(|(id, ..)| unqualified_entity_id(id))
+            .collect();
+        let ids_after: Vec<&str> = after_switch
+            .iter()
+            .map(|(id, ..)| unqualified_entity_id(id))
+            .collect();
+        ensure!(
+            ids_before == ids_after && ids_before == desk_db_ids,
+            "CHAOS UI SWARM (Desktop) DB<->UI THREAD-SWITCH ORDER DIVERGENCE:\n  db={desk_db_ids:?}\n  before={before_switch:?}\n  after={after_switch:?}"
+        );
+        let desk_markers = [
+            ("send", steer_send_txt.as_str()),
+            ("pre_steer_reply", steer_p1.as_str()),
+            ("steer", steer_mid_txt.as_str()),
+            ("post_steer_reply", steer_reply_full.as_str()),
+        ];
+        let desk_forbid = [steer_never_tail.as_str()];
+        assert_rendered_dom_causal_order(
+            &desk_dom_before,
+            &desk_markers,
+            &desk_forbid,
+            "CHAOS UI SWARM (Desktop) DOM before_switch",
+        )?;
+        assert_rendered_dom_causal_order(
+            &desk_dom_after,
+            &desk_markers,
+            &desk_forbid,
+            "CHAOS UI SWARM (Desktop) DOM after_switch",
+        )?;
+        if let Some(acp) = world.acp(acp_server_key) {
+            let joined = desk_dom_after.join("\n");
+            for e in acp
+                .untainted_emitted_parent_replies()
+                .into_iter()
+                .filter(|e| e.thread_id.as_deref() == Some(steer_raw_tid.as_str()))
+            {
+                ensure!(
+                    joined.contains(&e.text),
+                    "CHAOS UI SWARM (Desktop) wire->DOM loss: wire chunk {:?} missing from Desktop DOM",
+                    e.text
+                );
+            }
             acp.state().lock().unwrap().scripted_turns.clear();
         }
+        world.hit("chaos.ui_wan_swarm.desktop_steer_causal_order");
         world.hit("chaos.ui_wan_swarm.desktop");
     } else {
         let mut mob = MobileSimSession::new(world, seed ^ 0xA0B1)?;
@@ -9248,6 +10524,193 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
             }
             Ok(sess.mounted.text(&reply))
         })?;
+
+        // Mounted Mobile UI live mid-stream `chat.steer` + switch-away (`ui_tid`) / switch-back
+        // (`steer_ui_tid`) + full rendered DOM content & causal order parity
+        // `[send < pre_steer_reply < steer < post_steer_reply]`.
+        {
+            let tid = steer_ui_tid.clone();
+            mob.act(move |_, st| {
+                st.pop();
+                st.push_chat(tid);
+            })?;
+        }
+        mob.pump_until(world, 15_000, true, |sess, _| {
+            Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
+        })?;
+        let mob_steer_send = format!("ChaosMobSteerSend-{seed}");
+        let mob_steer_p1 = format!("ChaosMobSteerPre-{seed}-");
+        let mob_steer_never = format!("never-chaos-mob-steer-tail-{seed}");
+        let mob_steer_mid = format!("ChaosMobSteerMid-{seed}");
+        let mob_steer_reply_a = format!("ChaosMobSteerReplyA-{seed}-");
+        let mob_steer_reply_b = format!("ChaosMobSteerReplyB-{seed}");
+        let mob_steer_reply_full = format!("{mob_steer_reply_a}{mob_steer_reply_b}");
+        if let Some(acp) = world.acp(acp_server_key) {
+            acp.failpoints().clear();
+            let mut st = acp.state().lock().unwrap();
+            st.scripted_turns.clear();
+            st.hold_merge_queue_turns = false;
+            st.handshake_delay_ms = 0;
+            drop(st);
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": mob_steer_p1 }
+                    }),
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": mob_steer_never }
+                    }),
+                ],
+                inter_chunk_delay_ms: 25_000,
+                ..SimAcpScriptedTurn::default()
+            });
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": mob_steer_reply_a }
+                    }),
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": mob_steer_reply_b }
+                    }),
+                ],
+                inter_chunk_delay_ms: 40,
+                ..SimAcpScriptedTurn::default()
+            });
+        }
+        mob.type_composer(&mob_steer_send)?;
+        mob.press("Send")?;
+        mob.pump_until(world, 30_000, true, |sess, w| {
+            let phase_ok = w
+                .server(acp_server_key)
+                .and_then(|srv| srv.live_acp_session_phase(&steer_raw_tid))
+                .is_some_and(|p| p.can_native_steer());
+            Ok(phase_ok && sess.mounted.text(&mob_steer_p1))
+        })
+        .context("CHAOS UI SWARM (Mobile): steer target did not reach can_native_steer + visible pre-steer chunk")?;
+        mob.type_composer(&mob_steer_mid)?;
+        mob.press("Queue")?;
+        mob.pump_until(world, 10_000, true, |sess, _| {
+            Ok(sess.mounted.node("Steer now").is_some())
+        })?;
+        mob.press("Steer now")?;
+        mob.pump_until(world, 30_000, true, |sess, w| {
+            let srv = w.server(acp_server_key).unwrap();
+            let list = srv.call(
+                "chat.messages.list",
+                json!({ "thread_id": steer_raw_tid, "limit": 200 }),
+            )?;
+            let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+            let any_streaming = msgs
+                .iter()
+                .any(|m| m.status == ChatMessageStatus::Streaming);
+            let done = msgs.iter().any(|m| {
+                m.sender_kind != ChatSenderKind::User
+                    && m.status == ChatMessageStatus::Completed
+                    && msg_text(m).contains(&mob_steer_reply_full)
+            });
+            Ok(!any_streaming
+                && done
+                && sess.in_flight.is_empty()
+                && sess.driver.lock().requests.is_empty()
+                && sess.mounted.text(&mob_steer_reply_full))
+        })?;
+        for _ in 0..3 {
+            mob.step_world(world, true)?;
+        }
+        let mob_dom_before = mob.mounted.all_visible_texts();
+        {
+            let other = ui_tid.clone();
+            mob.act(move |_, st| {
+                st.pop();
+                st.push_chat(other);
+            })?;
+        }
+        mob.pump_until(world, 15_000, true, |sess, _| {
+            Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
+        })?;
+        {
+            let tid = steer_ui_tid.clone();
+            mob.act(move |_, st| {
+                st.pop();
+                st.push_chat(tid);
+            })?;
+        }
+        mob.pump_until(world, 20_000, true, |sess, _| {
+            Ok(sess.in_flight.is_empty()
+                && sess.driver.lock().requests.is_empty()
+                && sess.mounted.text(&mob_steer_reply_full))
+        })?;
+        for _ in 0..3 {
+            mob.step_world(world, true)?;
+        }
+        let mob_dom_after = mob.mounted.all_visible_texts();
+        let mob_db_msgs: Vec<ChatMessage> = serde_json::from_value(
+            world.server(acp_server_key).unwrap().call(
+                "chat.messages.list",
+                json!({ "thread_id": steer_raw_tid, "limit": 200 }),
+            )?["messages"]
+                .clone(),
+        )?;
+        let mob_db_ids: Vec<&str> = mob_db_msgs.iter().map(|m| m.id.as_str()).collect();
+        let mob_ui_ids: Vec<String> = {
+            let tid = steer_ui_tid.clone();
+            mob.read(move |ui, _| {
+                ui.chats.threads.with_untracked(|m| {
+                    m.get(&tid)
+                        .map(|st| {
+                            st.messages
+                                .iter()
+                                .map(|msg| unqualified_entity_id(&msg.id).to_owned())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                })
+            })?
+        };
+        let mob_ui_refs: Vec<&str> = mob_ui_ids.iter().map(String::as_str).collect();
+        ensure!(
+            mob_db_ids == mob_ui_refs,
+            "CHAOS UI SWARM (Mobile) DB<->UI ID ORDER DIVERGENCE: db={mob_db_ids:?}, mob={mob_ui_refs:?}"
+        );
+        let mob_markers = [
+            ("send", mob_steer_send.as_str()),
+            ("pre_steer_reply", mob_steer_p1.as_str()),
+            ("steer", mob_steer_mid.as_str()),
+            ("post_steer_reply", mob_steer_reply_full.as_str()),
+        ];
+        let mob_forbid = [mob_steer_never.as_str()];
+        assert_rendered_dom_causal_order(
+            &mob_dom_before,
+            &mob_markers,
+            &mob_forbid,
+            "CHAOS UI SWARM (Mobile) DOM before_switch",
+        )?;
+        assert_rendered_dom_causal_order(
+            &mob_dom_after,
+            &mob_markers,
+            &mob_forbid,
+            "CHAOS UI SWARM (Mobile) DOM after_switch",
+        )?;
+        if let Some(acp) = world.acp(acp_server_key) {
+            let joined = mob_dom_after.join("\n");
+            for e in acp
+                .untainted_emitted_parent_replies()
+                .into_iter()
+                .filter(|e| e.thread_id.as_deref() == Some(steer_raw_tid.as_str()))
+            {
+                ensure!(
+                    joined.contains(&e.text),
+                    "CHAOS UI SWARM (Mobile) wire->DOM loss: wire chunk {:?} missing from Mobile DOM",
+                    e.text
+                );
+            }
+            acp.state().lock().unwrap().scripted_turns.clear();
+        }
+        world.hit("chaos.ui_wan_swarm.mobile_steer_causal_order");
         world.hit("chaos.ui_wan_swarm.mobile");
     }
 
