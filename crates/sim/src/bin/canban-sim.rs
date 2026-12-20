@@ -830,6 +830,8 @@ const UI_HOVER_REQUIRED_COVERAGE: &[&str] = &[
     "sim.scenario.passed",
     canban_sim::scenarios::UI_HOVER_STABILITY_COVERAGE,
     canban_sim::scenarios::COMPOSER_QUEUE_BAR_COVERAGE,
+    "ui_hover_stability.tool_call_collapsed_and_expanded_verified",
+    "ui_hover_stability.tool_call_zero_flicker_50_burst_verified",
 ];
 
 // The subagent & swarm UI probe mounts real desktop + mobile components without a SimWorld.
@@ -846,11 +848,16 @@ const SUBAGENT_SWARM_UI_REQUIRED_COVERAGE: &[&str] = &[
     "subagent_swarm_ui.sidebar_and_mobile_badge_parity",
     "subagent_swarm_ui.mobile_swarm_route_and_agent_sheet",
     "subagent_swarm_ui.hardening_races_lru_and_multihost",
+    "subagent_swarm_ui.session_scoped_workbench_swarm_isolation",
+    "subagent_swarm_ui.codex_multi_subagent_session_workbench",
+    "subagent_swarm_ui.session_thread_resolution_and_canonical_aliases",
 ];
 
 const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     canban_sim::scenarios::UI_HOVER_STABILITY_COVERAGE,
     canban_sim::scenarios::COMPOSER_QUEUE_BAR_COVERAGE,
+    "ui_hover_stability.tool_call_collapsed_and_expanded_verified",
+    "ui_hover_stability.tool_call_zero_flicker_50_burst_verified",
     "subagent_swarm_ui.full_swarm_desktop_inspector",
     "subagent_swarm_ui.orchestration_delta_narrow_refresh",
     "subagent_swarm_ui.auto_collapse_and_manual_pin_rules",
@@ -861,6 +868,9 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "subagent_swarm_ui.sidebar_and_mobile_badge_parity",
     "subagent_swarm_ui.mobile_swarm_route_and_agent_sheet",
     "subagent_swarm_ui.hardening_races_lru_and_multihost",
+    "subagent_swarm_ui.session_scoped_workbench_swarm_isolation",
+    "subagent_swarm_ui.codex_multi_subagent_session_workbench",
+    "subagent_swarm_ui.session_thread_resolution_and_canonical_aliases",
     "oracle.post_bounce_recovery_checked",
     "oracle.outbox_file_scanned",
     "oracle.committed_durability_checked",
@@ -976,6 +986,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "mobile_ui.web_safe_area_and_reconnect_recovery_verified",
     "mobile_ui.create_card_client_id_open_and_commit",
     "mobile_ui.offline_empty_acp_runtimes_composer_usable",
+    "mobile_ui.tool_call_zero_flicker_50_burst_verified",
     // Phase 2A: core RPC, schedule, workflow & configuration session migrations
     "review_events.comments_notes_tags",
     "review_events.git_client_rpcs",
@@ -1490,6 +1501,7 @@ const CLIENT_PAGES_REQUIRED_COVERAGE: &[&str] = &[
     "mobile_ui.web_safe_area_and_reconnect_recovery_verified",
     "mobile_ui.create_card_client_id_open_and_commit",
     "mobile_ui.offline_empty_acp_runtimes_composer_usable",
+    "mobile_ui.tool_call_zero_flicker_50_burst_verified",
 ];
 
 const WORKFLOW_BOT_ACP_EXECUTION_REQUIRED_COVERAGE: &[&str] = &[
@@ -1558,6 +1570,8 @@ fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
         Scenario::UiHoverStability => &[
             canban_sim::scenarios::UI_HOVER_STABILITY_COVERAGE,
             canban_sim::scenarios::COMPOSER_QUEUE_BAR_COVERAGE,
+            "ui_hover_stability.tool_call_collapsed_and_expanded_verified",
+            "ui_hover_stability.tool_call_zero_flicker_50_burst_verified",
         ],
         Scenario::UiPerfAsync => UI_PERF_ASYNC_REQUIRED_COVERAGE,
         Scenario::AcpLifecycleRecovery => ACP_LIFECYCLE_REQUIRED_COVERAGE,

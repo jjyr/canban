@@ -25,10 +25,14 @@ use nsh_core::{
     prelude::*,
     time::Clock,
 };
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, UNIX_EPOCH},
 };
 use tokio::sync::oneshot;
@@ -276,6 +280,8 @@ pub(super) fn verify(world: &mut SimWorld, card_id: &str, project_id: &str) -> R
     verify_mobile_settings_layout_and_push_status(now_ms, &frames[0])?;
     verify_mobile_web_layout_and_safe_areas(now_ms, card_id, &frames[0])?;
     verify_mobile_chat_ux_regressions(now_ms, card_id, &frames[0])?;
+    verify_mobile_tool_call_zero_flicker(world.config.seed, now_ms, &frames[0])?;
+    world.hit("mobile_ui.tool_call_zero_flicker_50_burst_verified");
     world.hit("client_pages.mobile_chat_embed_and_refresh_checked");
     verify_mobile_keyboard_sink()?;
     let mut output = super::terminal_reading::TerminalReading::new();
@@ -3320,7 +3326,7 @@ fn verify_mobile_settings_layout_and_push_status(
         "HOSTS",
         "ACP RUNTIMES",
         "Antigravity (agy)",
-        "Ready · 2 models · 2 modes · images",
+        "Ready · 7 models · 2 modes · images",
         "Codex (codex)",
         "Ready · 1 model · images",
         "Pi (pi)",
@@ -6518,6 +6524,781 @@ fn verify_mobile_chat_ux_regressions(
         mounted.node("Switch Engine or Model").is_none(),
         "Mobile Task Card on CardSegment::Diff must NOT render 'Switch Engine or Model' ACP switcher"
     );
+
+    Ok(())
+}
+
+fn verify_mobile_tool_call_zero_flicker(
+    seed: u64,
+    start_ms: u64,
+    base_snapshot: &Snapshot,
+) -> Result<()> {
+    type MobFlickerAct = Box<dyn FnOnce(Ui, MobileState) + Send>;
+
+    #[derive(Default)]
+    struct MobFlickerDriverState {
+        next: Option<MobFlickerAct>,
+    }
+    type MobFlickerDriver = SimPropHandle<MobFlickerDriverState>;
+
+    #[derive(Clone, PartialEq, Props)]
+    struct MobFlickerProbeProps {
+        #[prop(default)]
+        snapshot: Prop<Value>,
+        #[prop(default)]
+        thread_id: Prop<String>,
+        #[prop(default)]
+        sim_clock: Prop<SimPropHandle<Arc<AtomicU64>>>,
+        #[prop(default)]
+        driver: Prop<MobFlickerDriver>,
+    }
+
+    #[component]
+    fn MobileToolFlickerProbe(props: MobFlickerProbeProps) -> impl IntoElement {
+        canban_ui_kit::tokens::install_theme();
+        let snap: Snapshot = serde_json::from_value(props.snapshot.get_untracked()).unwrap();
+        let thread_id = props.thread_id.get_untracked();
+        let sim_clock = Arc::clone(&*props.sim_clock.get_untracked().lock());
+        let driver = props.driver.get_untracked();
+        let ui = Ui::with_clock(move || sim_clock.load(Ordering::Relaxed));
+        ui.onboarded.set(true);
+        ui.snapshot_ready.set(true);
+        let hosts: Vec<HostSummary> = snap.host_summaries.values().cloned().collect();
+        ui.apply_hosts(hosts);
+        ui.snapshot.set(snap);
+        let mut runtimes = AcpRuntimesState::fallback_preview();
+        runtimes.loaded = true;
+        ui.chats.acp_runtimes.set(runtimes);
+        let state = MobileState::new();
+        state.push_chat(thread_id);
+        view()
+            .size_full()
+            .relative()
+            .child(
+                view()
+                    .absolute()
+                    .label("__mob_flicker_act")
+                    .on_press(move |_: &()| {
+                        let act = driver.lock().next.take();
+                        if let Some(f) = act {
+                            f(ui, state);
+                        }
+                    }),
+            )
+            .child(mobile::screen(ui, state))
+    }
+
+    let thread_id = base_snapshot
+        .chat_threads
+        .iter()
+        .find(|t| canban_types::unqualified_entity_id(&t.id) == MAIN_THREAD_ID)
+        .map(|t| t.id.clone())
+        .unwrap_or_else(|| MAIN_THREAD_ID.to_owned());
+
+    let mut snap = base_snapshot.clone();
+    if let Some(t) = snap.chat_threads.iter_mut().find(|t| t.id == thread_id) {
+        t.active_acp_state = Some(AcpSessionState::Running);
+        t.last_sequence = t.last_sequence.max(2);
+    }
+
+    let mut long_cmd =
+        "cargo test --workspace --manifest-path /workspace/canban/Cargo.toml -- --nocapture "
+            .to_owned();
+    while long_cmd.len() < 200 {
+        long_cmd.push('x');
+    }
+    long_cmd.truncate(200);
+    let sample_cmds: [&str; 6] = [
+        "rg",
+        "git diff",
+        "bash",
+        "cargo test --workspace",
+        "rg -n summarize_tool_call_group crates/",
+        long_cmd.as_str(),
+    ];
+    let forbidden_leaks: [&str; 6] = [
+        "rg",
+        "git diff",
+        "bash",
+        "cargo test",
+        "summarize_tool_call_group",
+        &long_cmd[..32],
+    ];
+
+    let mut rng = StdRng::seed_from_u64(seed ^ 0x60B1_F11C_0001);
+    let mut sim_now_ms = start_ms;
+    let clock_atomic = Arc::new(AtomicU64::new(sim_now_ms));
+    let clock_handle = SimPropHandle::new(Arc::clone(&clock_atomic));
+    let driver = MobFlickerDriver::default();
+
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(sim_now_ms));
+    let base_instant = clock.now();
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(412.), px(915.)));
+    core.set_components(nsh_base::registry());
+    core.set_tree_order_tracking(true);
+    let snap_val = json!(snap);
+    let tid_prop = thread_id.clone();
+    let probe_clock = clock_handle.clone();
+    let probe_driver = driver.clone();
+    core.mount_root(&Root::new::<MobileToolFlickerProbe>(move || {
+        MobFlickerProbeProps {
+            snapshot: snap_val.clone().into(),
+            thread_id: tid_prop.clone().into(),
+            sim_clock: probe_clock.clone().into(),
+            driver: probe_driver.clone().into(),
+        }
+    }));
+    let mut mounted = Mounted::default();
+    mounted.pump(&mut core, &clock);
+
+    let apply = |core: &mut Core<ApproxTextEngine>,
+                 mounted: &mut Mounted,
+                 clock: &Clock,
+                 clock_atomic: &Arc<AtomicU64>,
+                 now_ms: u64,
+                 act: MobFlickerAct|
+     -> Result<()> {
+        clock_atomic.store(now_ms, Ordering::Relaxed);
+        clock.advance_to(base_instant + Duration::from_millis(now_ms.saturating_sub(start_ms)));
+        driver.lock().next = Some(act);
+        mounted.press_label(core, clock, "__mob_flicker_act")?;
+        mounted.pump_with_layout(core, clock)?;
+        Ok(())
+    };
+
+    let push_state = |core: &mut Core<ApproxTextEngine>,
+                      mounted: &mut Mounted,
+                      clock: &Clock,
+                      clock_atomic: &Arc<AtomicU64>,
+                      now_ms: u64,
+                      snap: &Snapshot,
+                      msgs: &[ChatMessage]|
+     -> Result<()> {
+        let snap_clone = snap.clone();
+        let msgs_clone = msgs.to_vec();
+        let tid = thread_id.clone();
+        apply(
+            core,
+            mounted,
+            clock,
+            clock_atomic,
+            now_ms,
+            Box::new(move |ui, _| {
+                batch(move || {
+                    ui.runtime_clock.set(now_ms);
+                    ui.snapshot.set(snap_clone);
+                    ui.chats.threads.update(|map| {
+                        let hw = msgs_clone.iter().map(|m| m.sequence).max().unwrap_or(0);
+                        map.insert(
+                            tid,
+                            ThreadMessagesState {
+                                messages: msgs_clone,
+                                loading: false,
+                                initialized: true,
+                                highwater_sequence: hw,
+                                error: String::new(),
+                            },
+                        );
+                    });
+                });
+            }),
+        )
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum MobGroupPhase {
+        None,
+        Running,
+        Completed,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum MobFooterPhase {
+        None,
+        Thinking,
+        RunningTools,
+        AwaitingApproval,
+        Writing,
+    }
+
+    let extract_ui_phases = |m: &Mounted| -> (Option<String>, MobGroupPhase, MobFooterPhase) {
+        let texts: Vec<&str> = m
+            .nodes
+            .values()
+            .map(|n| n.text.as_str())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let group_label = texts
+            .iter()
+            .find(|t| t.starts_with("Running ") && (t.ends_with(" tool") || t.ends_with(" tools")))
+            .or_else(|| {
+                texts.iter().find(|t| {
+                    t.starts_with("Ran ")
+                        && (t.ends_with(" tool")
+                            || t.ends_with(" tools")
+                            || t.ends_with(" failed)"))
+                })
+            })
+            .map(|s| (*s).to_owned());
+        let group_phase = match group_label.as_deref() {
+            Some(l) if l.starts_with("Running ") => MobGroupPhase::Running,
+            Some(l) if l.starts_with("Ran ") => MobGroupPhase::Completed,
+            _ => MobGroupPhase::None,
+        };
+        let footer_phase = if texts.contains(&"Awaiting approval") {
+            MobFooterPhase::AwaitingApproval
+        } else if texts.contains(&"Thinking…") {
+            MobFooterPhase::Thinking
+        } else if texts.contains(&"Running tools…") {
+            MobFooterPhase::RunningTools
+        } else if texts.contains(&"Writing…") {
+            MobFooterPhase::Writing
+        } else {
+            MobFooterPhase::None
+        };
+        (group_label, group_phase, footer_phase)
+    };
+
+    let assert_no_cmd_leak = |m: &Mounted, step_desc: &str| -> Result<()> {
+        for n in m.nodes.values() {
+            if n.text.is_empty() {
+                continue;
+            }
+            for leak in forbidden_leaks {
+                ensure!(
+                    !n.text.contains(leak),
+                    "Mobile collapsed/footer leaked command token {leak:?} at {step_desc}: rendered text={:?}",
+                    n.text
+                );
+            }
+        }
+        Ok(())
+    };
+
+    let user_msg = ChatMessage {
+        id: "mob-flicker-user-1".into(),
+        thread_id: thread_id.clone(),
+        sequence: 1,
+        client_request_key: None,
+        sender_kind: ChatSenderKind::User,
+        sender_id: "user".into(),
+        profile_id: None,
+        external_sender: None,
+        parts: vec![ChatContentPart::Text {
+            text: "Audit mobile 50 tool burst".into(),
+        }],
+        status: ChatMessageStatus::Completed,
+        created_at: start_ms - 1_000,
+        updated_at: start_ms - 1_000,
+    };
+
+    let mut burst_msg = ChatMessage {
+        id: "mob-flicker-bot-50".into(),
+        thread_id: thread_id.clone(),
+        sequence: 2,
+        client_request_key: None,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: MAIN_BOT_ID.into(),
+        profile_id: None,
+        external_sender: None,
+        parts: Vec::new(),
+        status: ChatMessageStatus::Streaming,
+        created_at: start_ms,
+        updated_at: start_ms,
+    };
+
+    let mut group_timeline: Vec<(MobGroupPhase, u64)> = Vec::new();
+    let mut footer_timeline: Vec<(MobFooterPhase, u64)> = Vec::new();
+    let mut record_timeline = |gp: MobGroupPhase, fp: MobFooterPhase, ts: u64| {
+        if group_timeline.last().map(|(p, _)| *p) != Some(gp) {
+            group_timeline.push((gp, ts));
+        }
+        if footer_timeline.last().map(|(p, _)| *p) != Some(fp) {
+            footer_timeline.push((fp, ts));
+        }
+    };
+    let mut observed_labels: Vec<String> = Vec::new();
+
+    for tool_idx in 1..=50_usize {
+        let cmd_name = sample_cmds[(tool_idx - 1 + (seed as usize)) % sample_cmds.len()].to_owned();
+        let expected_noun = if tool_idx == 1 { "tool" } else { "tools" };
+        let expected_label = format!("Running {tool_idx} {expected_noun}");
+
+        // (a) Tool starts
+        burst_msg.parts.push(ChatContentPart::ToolCall {
+            id: format!("mob-burst-tc-{tool_idx}"),
+            name: cmd_name,
+            arguments: json!({"step": tool_idx, "cmd": "bash -c rg"}),
+            status: "running".into(),
+            output: None,
+            error: None,
+        });
+        burst_msg.updated_at = sim_now_ms;
+        let msgs = vec![user_msg.clone(), burst_msg.clone()];
+
+        let summary =
+            canban_ui::chats::state::summarize_tool_call_group(&burst_msg.parts, true, true);
+        ensure!(
+            summary.tool_count == tool_idx
+                && summary.is_active
+                && summary.has_in_progress_tool
+                && summary.label == expected_label,
+            "Mobile start projection mismatch at tool {tool_idx}: {summary:?}"
+        );
+        ensure!(
+            canban_ui::chats::state::is_trailing_tool_group_active(&burst_msg),
+            "Mobile is_trailing_tool_group_active must be true on tool {tool_idx} start"
+        );
+        ensure!(
+            canban_ui::chats::state::effective_tool_call_status("running", true) == "running",
+            "Mobile effective_tool_call_status must keep 'running' while streaming"
+        );
+        let phase = canban_ui::chats::state::streaming_phase_and_start(&snap, &thread_id, &msgs);
+        ensure!(
+            phase.as_ref().map(|(p, _)| p.as_str()) == Some("Running tools…"),
+            "Mobile streaming_phase_and_start mismatch at tool {tool_idx} start: {phase:?}"
+        );
+
+        push_state(
+            &mut core,
+            &mut mounted,
+            &clock,
+            &clock_atomic,
+            sim_now_ms,
+            &snap,
+            &msgs,
+        )?;
+        assert_no_cmd_leak(&mounted, &format!("mobile tool {tool_idx} start"))?;
+        let (lbl, gp, fp) = extract_ui_phases(&mounted);
+        ensure!(
+            lbl.as_deref() == Some(expected_label.as_str())
+                && gp == MobGroupPhase::Running
+                && fp == MobFooterPhase::None,
+            "Mobile UI mismatch at tool {tool_idx} start: lbl={lbl:?} gp={gp:?} fp={fp:?}"
+        );
+        if observed_labels.last() != Some(&expected_label) {
+            observed_labels.push(expected_label.clone());
+        }
+        record_timeline(gp, fp, sim_now_ms);
+
+        // (b) Tool completes after 20ms..180ms
+        let run_dur_ms: u64 = rng.random_range(20..=180);
+        sim_now_ms += run_dur_ms;
+        if let Some(ChatContentPart::ToolCall { status, output, .. }) = burst_msg.parts.last_mut() {
+            *status = "completed".into();
+            *output = Some(json!("ok"));
+        }
+        burst_msg.updated_at = sim_now_ms;
+        let msgs = vec![user_msg.clone(), burst_msg.clone()];
+
+        let summary_done =
+            canban_ui::chats::state::summarize_tool_call_group(&burst_msg.parts, true, true);
+        ensure!(
+            summary_done.is_active && summary_done.label == expected_label,
+            "Mobile tool-complete projection must hold '{expected_label}': {summary_done:?}"
+        );
+        push_state(
+            &mut core,
+            &mut mounted,
+            &clock,
+            &clock_atomic,
+            sim_now_ms,
+            &snap,
+            &msgs,
+        )?;
+        assert_no_cmd_leak(&mounted, &format!("mobile tool {tool_idx} complete"))?;
+        let (lbl, gp, fp) = extract_ui_phases(&mounted);
+        ensure!(
+            lbl.as_deref() == Some(expected_label.as_str())
+                && gp == MobGroupPhase::Running
+                && fp == MobFooterPhase::None,
+            "Mobile <500ms flicker detected on tool {tool_idx} complete! lbl={lbl:?} gp={gp:?} fp={fp:?}"
+        );
+        record_timeline(gp, fp, sim_now_ms);
+
+        // Mid-stream WaitingPermission parity at tool 25
+        if tool_idx == 25 {
+            sim_now_ms += 40;
+            if let Some(t) = snap.chat_threads.iter_mut().find(|t| t.id == thread_id) {
+                t.active_acp_state = Some(AcpSessionState::WaitingPermission);
+            }
+            let phase_wp =
+                canban_ui::chats::state::streaming_phase_and_start(&snap, &thread_id, &msgs);
+            ensure!(
+                phase_wp.as_ref().map(|(p, _)| p.as_str()) == Some("Awaiting approval"),
+                "Mobile WaitingPermission projection must be 'Awaiting approval', got {phase_wp:?}"
+            );
+            push_state(
+                &mut core,
+                &mut mounted,
+                &clock,
+                &clock_atomic,
+                sim_now_ms,
+                &snap,
+                &msgs,
+            )?;
+            assert_no_cmd_leak(&mounted, "mobile tool 25 WaitingPermission")?;
+            let (lbl_wp, gp_wp, fp_wp) = extract_ui_phases(&mounted);
+            ensure!(
+                lbl_wp.as_deref() == Some(expected_label.as_str())
+                    && gp_wp == MobGroupPhase::Running
+                    && fp_wp == MobFooterPhase::AwaitingApproval,
+                "Mobile WaitingPermission must show 'Awaiting approval' without flashing 'Thinking…': lbl={lbl_wp:?} gp={gp_wp:?} fp={fp_wp:?}"
+            );
+            record_timeline(gp_wp, fp_wp, sim_now_ms);
+
+            sim_now_ms += 40;
+            if let Some(t) = snap.chat_threads.iter_mut().find(|t| t.id == thread_id) {
+                t.active_acp_state = Some(AcpSessionState::Running);
+            }
+            push_state(
+                &mut core,
+                &mut mounted,
+                &clock,
+                &clock_atomic,
+                sim_now_ms,
+                &snap,
+                &msgs,
+            )?;
+            let (lbl_res, gp_res, fp_res) = extract_ui_phases(&mounted);
+            ensure!(
+                lbl_res.as_deref() == Some(expected_label.as_str())
+                    && gp_res == MobGroupPhase::Running
+                    && fp_res == MobFooterPhase::None,
+                "Mobile resume after WaitingPermission must suppress footer cleanly: lbl={lbl_res:?} gp={gp_res:?} fp={fp_res:?}"
+            );
+            record_timeline(gp_res, fp_res, sim_now_ms);
+        }
+
+        // (c) Inter-tool gap 30ms..150ms with empty Text & Thinking frames
+        if tool_idx < 50 {
+            let total_gap_ms: u64 = rng.random_range(30..=150);
+            let gap_part_1 = total_gap_ms / 3;
+            let gap_part_2 = total_gap_ms / 3;
+            let gap_part_3 = total_gap_ms - gap_part_1 - gap_part_2;
+
+            sim_now_ms += gap_part_1;
+            burst_msg.parts.push(ChatContentPart::Text {
+                text: "  \n ".into(),
+            });
+            burst_msg.updated_at = sim_now_ms;
+            let msgs_ws = vec![user_msg.clone(), burst_msg.clone()];
+            push_state(
+                &mut core,
+                &mut mounted,
+                &clock,
+                &clock_atomic,
+                sim_now_ms,
+                &snap,
+                &msgs_ws,
+            )?;
+            assert_no_cmd_leak(&mounted, &format!("mobile tool {tool_idx} empty Text gap"))?;
+            let (lbl_ws, gp_ws, fp_ws) = extract_ui_phases(&mounted);
+            ensure!(
+                lbl_ws.as_deref() == Some(expected_label.as_str())
+                    && gp_ws == MobGroupPhase::Running
+                    && fp_ws == MobFooterPhase::None,
+                "Mobile <500ms flicker on empty Text gap after tool {tool_idx}: lbl={lbl_ws:?} gp={gp_ws:?} fp={fp_ws:?}"
+            );
+            record_timeline(gp_ws, fp_ws, sim_now_ms);
+
+            sim_now_ms += gap_part_2;
+            burst_msg.parts.push(ChatContentPart::Thinking {
+                text: format!("Mobile planning step {tool_idx}"),
+            });
+            burst_msg.updated_at = sim_now_ms;
+            let msgs_th = vec![user_msg.clone(), burst_msg.clone()];
+            push_state(
+                &mut core,
+                &mut mounted,
+                &clock,
+                &clock_atomic,
+                sim_now_ms,
+                &snap,
+                &msgs_th,
+            )?;
+            assert_no_cmd_leak(&mounted, &format!("mobile tool {tool_idx} Thinking gap"))?;
+            let (lbl_th, gp_th, fp_th) = extract_ui_phases(&mounted);
+            ensure!(
+                lbl_th.as_deref() == Some(expected_label.as_str())
+                    && gp_th == MobGroupPhase::Running
+                    && fp_th == MobFooterPhase::None,
+                "Mobile <500ms Thinking flicker after tool {tool_idx}: lbl={lbl_th:?} gp={gp_th:?} fp={fp_th:?}"
+            );
+            record_timeline(gp_th, fp_th, sim_now_ms);
+
+            sim_now_ms += gap_part_3;
+        }
+    }
+
+    // (d) Final non-empty Text arrives while Streaming -> single transition to "Ran 50 tools" + "Writing…"
+    sim_now_ms += 60;
+    burst_msg.parts.push(ChatContentPart::Text {
+        text: "Mobile 50-tool burst completed cleanly.".into(),
+    });
+    burst_msg.updated_at = sim_now_ms;
+    let msgs_final_stream = vec![user_msg.clone(), burst_msg.clone()];
+    push_state(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &clock_atomic,
+        sim_now_ms,
+        &snap,
+        &msgs_final_stream,
+    )?;
+    assert_no_cmd_leak(&mounted, "mobile final streaming text")?;
+    let (lbl_txt, gp_txt, fp_txt) = extract_ui_phases(&mounted);
+    ensure!(
+        lbl_txt.as_deref() == Some("Ran 50 tools")
+            && gp_txt == MobGroupPhase::Completed
+            && fp_txt == MobFooterPhase::Writing,
+        "Mobile final streaming text transition mismatch: lbl={lbl_txt:?} gp={gp_txt:?} fp={fp_txt:?}"
+    );
+    observed_labels.push("Ran 50 tools".to_owned());
+    record_timeline(gp_txt, fp_txt, sim_now_ms);
+
+    // (e) Message Completed -> footer clears, group stays "Ran 50 tools"
+    sim_now_ms += 50;
+    burst_msg.status = ChatMessageStatus::Completed;
+    burst_msg.updated_at = sim_now_ms;
+    if let Some(t) = snap.chat_threads.iter_mut().find(|t| t.id == thread_id) {
+        t.active_acp_state = None;
+    }
+    let msgs_done = vec![user_msg.clone(), burst_msg.clone()];
+    push_state(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &clock_atomic,
+        sim_now_ms,
+        &snap,
+        &msgs_done,
+    )?;
+    assert_no_cmd_leak(&mounted, "mobile message completed")?;
+    let (lbl_done, gp_done, fp_done) = extract_ui_phases(&mounted);
+    ensure!(
+        lbl_done.as_deref() == Some("Ran 50 tools")
+            && gp_done == MobGroupPhase::Completed
+            && fp_done == MobFooterPhase::None,
+        "Mobile completed message mismatch: lbl={lbl_done:?} gp={gp_done:?} fp={fp_done:?}"
+    );
+    record_timeline(gp_done, fp_done, sim_now_ms);
+
+    let mut expected_sequence: Vec<String> = (1..=50_usize)
+        .map(|i| {
+            let noun = if i == 1 { "tool" } else { "tools" };
+            format!("Running {i} {noun}")
+        })
+        .collect();
+    expected_sequence.push("Ran 50 tools".to_owned());
+    ensure!(
+        observed_labels == expected_sequence,
+        "Mobile collapsed label sequence was not strictly monotonic: observed_len={} expected_len={}",
+        observed_labels.len(),
+        expected_sequence.len()
+    );
+    ensure!(
+        group_timeline.len() == 2
+            && group_timeline[0].0 == MobGroupPhase::Running
+            && group_timeline[1].0 == MobGroupPhase::Completed,
+        "Mobile group visual timeline must have exactly one Running -> Completed transition (ZERO <500ms flickers): {group_timeline:?}"
+    );
+    for win in group_timeline.windows(2) {
+        let dwell_ms = win[1].1.saturating_sub(win[0].1);
+        ensure!(
+            dwell_ms >= 500,
+            "Mobile group phase {:?} dwelled only {dwell_ms}ms (<500ms flicker): {group_timeline:?}",
+            win[0].0
+        );
+    }
+    ensure!(
+        !footer_timeline
+            .iter()
+            .any(|(p, _)| matches!(p, MobFooterPhase::Thinking | MobFooterPhase::RunningTools)),
+        "Mobile streaming footer must NEVER flash Thinking… or Running tools… during tool burst: {footer_timeline:?}"
+    );
+
+    // (f) Open ActionCard mid-stream WaitingPermission parity on Mobile
+    sim_now_ms += 100;
+    if let Some(t) = snap.chat_threads.iter_mut().find(|t| t.id == thread_id) {
+        t.active_acp_state = Some(AcpSessionState::Running);
+    }
+    let ac_msg = ChatMessage {
+        id: "mob-flicker-ac".into(),
+        thread_id: thread_id.clone(),
+        sequence: 2,
+        client_request_key: None,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: MAIN_BOT_ID.into(),
+        profile_id: None,
+        external_sender: None,
+        parts: vec![
+            ChatContentPart::ToolCall {
+                id: "mob-ac-tc-1".into(),
+                name: "bash".into(),
+                arguments: json!({"cmd": "ls"}),
+                status: "completed".into(),
+                output: Some(json!("ok")),
+                error: None,
+            },
+            ChatContentPart::ActionCard(ActionCard {
+                action_id: "mob-perm-1".into(),
+                kind: "acp_permission".into(),
+                title: "Approve mobile action".into(),
+                body: "Allow step".into(),
+                status: "open".into(),
+                options: Vec::new(),
+                resource_ref: None,
+                payload: json!({}),
+            }),
+        ],
+        status: ChatMessageStatus::Streaming,
+        created_at: sim_now_ms - 500,
+        updated_at: sim_now_ms,
+    };
+    push_state(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &clock_atomic,
+        sim_now_ms,
+        &snap,
+        &[user_msg.clone(), ac_msg],
+    )?;
+    let (_, _, fp_ac) = extract_ui_phases(&mounted);
+    ensure!(
+        fp_ac == MobFooterPhase::AwaitingApproval,
+        "Mobile open ActionCard must render 'Awaiting approval' without flashing 'Thinking…', got {fp_ac:?}"
+    );
+
+    // (g) Failed tools summary on Mobile
+    sim_now_ms += 100;
+    if let Some(t) = snap.chat_threads.iter_mut().find(|t| t.id == thread_id) {
+        t.active_acp_state = None;
+    }
+    let fail_msg = ChatMessage {
+        id: "mob-flicker-fail".into(),
+        thread_id: thread_id.clone(),
+        sequence: 2,
+        client_request_key: None,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: MAIN_BOT_ID.into(),
+        profile_id: None,
+        external_sender: None,
+        parts: vec![
+            ChatContentPart::ToolCall {
+                id: "mob-f-1".into(),
+                name: "rg".into(),
+                arguments: json!({}),
+                status: "completed".into(),
+                output: Some(json!("ok")),
+                error: None,
+            },
+            ChatContentPart::ToolCall {
+                id: "mob-f-2".into(),
+                name: "git diff".into(),
+                arguments: json!({}),
+                status: "failed".into(),
+                output: None,
+                error: Some("exit 2".into()),
+            },
+            ChatContentPart::ToolCall {
+                id: "mob-f-3".into(),
+                name: "bash".into(),
+                arguments: json!({}),
+                status: "error".into(),
+                output: None,
+                error: Some("err".into()),
+            },
+        ],
+        status: ChatMessageStatus::Completed,
+        created_at: sim_now_ms - 500,
+        updated_at: sim_now_ms,
+    };
+    push_state(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &clock_atomic,
+        sim_now_ms,
+        &snap,
+        &[user_msg.clone(), fail_msg],
+    )?;
+    assert_no_cmd_leak(&mounted, "mobile failed tools")?;
+    let (lbl_fail, gp_fail, _) = extract_ui_phases(&mounted);
+    ensure!(
+        lbl_fail.as_deref() == Some("Ran 3 tools (2 failed)")
+            && gp_fail == MobGroupPhase::Completed,
+        "Mobile failed N-tool UI mismatch: lbl={lbl_fail:?} gp={gp_fail:?}"
+    );
+
+    // (h) Terminal orphaned `status: "running"` tool on Mobile across Completed / Interrupted / Failed
+    for (idx, terminal_status) in [
+        ChatMessageStatus::Completed,
+        ChatMessageStatus::Interrupted,
+        ChatMessageStatus::Failed,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sim_now_ms += 100;
+        let orphan_msg = ChatMessage {
+            id: format!("mob-flicker-orphan-{idx}"),
+            thread_id: thread_id.clone(),
+            sequence: 2,
+            client_request_key: None,
+            sender_kind: ChatSenderKind::Bot,
+            sender_id: MAIN_BOT_ID.into(),
+            profile_id: None,
+            external_sender: None,
+            parts: vec![ChatContentPart::ToolCall {
+                id: format!("mob-orphan-tc-{idx}"),
+                name: "git diff".into(),
+                arguments: json!({"flags": "--stat"}),
+                status: "running".into(),
+                output: Some(json!("partial-out")),
+                error: None,
+            }],
+            status: terminal_status,
+            created_at: sim_now_ms - 500,
+            updated_at: sim_now_ms,
+        };
+        ensure!(
+            canban_ui::chats::state::effective_tool_call_status("running", false) == "interrupted",
+            "Mobile terminal orphaned 'running' tool must normalize to 'interrupted'"
+        );
+        push_state(
+            &mut core,
+            &mut mounted,
+            &clock,
+            &clock_atomic,
+            sim_now_ms,
+            &snap,
+            &[user_msg.clone(), orphan_msg],
+        )?;
+        assert_no_cmd_leak(
+            &mounted,
+            &format!("mobile terminal orphan {terminal_status:?}"),
+        )?;
+        let (lbl_orph, gp_orph, fp_orph) = extract_ui_phases(&mounted);
+        ensure!(
+            lbl_orph.as_deref() == Some("Ran 1 tool")
+                && gp_orph == MobGroupPhase::Completed
+                && fp_orph == MobFooterPhase::None,
+            "Mobile terminal {terminal_status:?} orphaned tool must never render Running: lbl={lbl_orph:?} gp={gp_orph:?} fp={fp_orph:?}"
+        );
+        if idx == 0 {
+            mounted.press_text_exact(&mut core, &clock, "Ran 1 tool")?;
+            mounted.pump_with_layout(&mut core, &clock)?;
+            ensure!(
+                mounted.contains_text("git diff")
+                    && mounted.contains_text("—")
+                    && mounted.contains_text("partial-out"),
+                "Mobile expanded terminal orphaned 1-tool view must show tool name, '—' interrupted glyph, and output"
+            );
+        }
+    }
 
     Ok(())
 }

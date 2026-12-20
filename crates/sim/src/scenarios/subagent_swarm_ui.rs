@@ -14,7 +14,7 @@ use crate::ui_probe::{SimMountedTree, new_headless_core};
 use anyhow::{Context, Result, ensure};
 use canban_runtimes::{InteractiveControlCaps, RuntimeOrchestrationCaps};
 use canban_types::{
-    AgentRunOrigin, AgentRunRecord, AgentRunStatus, Bot, ChatContentPart, ChatMessage,
+    AgentRunOrigin, AgentRunRecord, AgentRunStatus, Bot, Card, ChatContentPart, ChatMessage,
     ChatMessageStatus, ChatSenderKind, ChatThreadSummary, ChildTranscriptItem, DeterministicIdGen,
     GLOBAL_PROJECT_ID, HostSummary, MAIN_BOT_ID, MAIN_THREAD_ID, Project, Snapshot, SubagentStep,
     SubagentVisibilityTier, SwarmBoardMessageRecord, SwarmBoardPreview, SwarmGroupRecord,
@@ -27,16 +27,20 @@ use canban_ui::{
     chats::{
         self,
         orchestration::{
-            self, InspectorTab, apply_orchestration_delta, board_unread_count,
-            control_caps_for_run, format_subagent_group_header, format_subagent_steps_label,
-            format_thread_orchestration_counter, is_subagent_group_expanded,
-            is_subagent_row_expanded, is_swarm_anchor_expanded, open_subagent_inspector,
-            open_swarm_inspector, pin_closed_key, pin_open_key, seed_swarm_board_preview,
-            select_transcript_worker, should_render_orchestration_chrome,
+            self, InspectorTab, InspectorTarget, SessionOrchestrationKind, SwarmListData,
+            apply_orchestration_delta, board_unread_count, collect_session_orchestration_entries,
+            compute_session_swarm_tab_badge, control_caps_for_run, format_subagent_group_header,
+            format_subagent_steps_label, format_thread_orchestration_counter,
+            is_subagent_group_expanded, is_subagent_row_expanded, is_swarm_anchor_expanded,
+            open_subagent_inspector, open_swarm_inspector, pin_closed_key, pin_open_key,
+            resolve_active_session_thread_id, same_session_thread, seed_swarm_board_preview,
+            select_default_session_target, select_transcript_worker,
+            should_clear_target_for_session, should_render_orchestration_chrome,
             should_show_subagent_steps, should_show_transcript_action, toggle_pinned_expansion,
         },
         state::{AcpRuntimeEntry, AcpRuntimesState, ThreadMessagesState},
     },
+    files::sidebar::{self as workbench_sidebar, WorkbenchTab},
     mobile::{self, MobileRoute, MobileState},
     plan_backend_events,
     presenter::Ui,
@@ -61,6 +65,9 @@ pub const COVERAGE_PROPERTIES: &[&str] = &[
     "subagent_swarm_ui.sidebar_and_mobile_badge_parity",
     "subagent_swarm_ui.mobile_swarm_route_and_agent_sheet",
     "subagent_swarm_ui.hardening_races_lru_and_multihost",
+    "subagent_swarm_ui.session_scoped_workbench_swarm_isolation",
+    "subagent_swarm_ui.codex_multi_subagent_session_workbench",
+    "subagent_swarm_ui.session_thread_resolution_and_canonical_aliases",
 ];
 
 const NOW_MS: u64 = 1_760_000_200_000;
@@ -2972,6 +2979,712 @@ fn verify_hardening_and_concurrency(trace: &mut EventTrace) -> Result<()> {
     Ok(())
 }
 
+fn verify_session_scoped_workbench_and_codex_subagents(trace: &mut EventTrace) -> Result<()> {
+    // 1. Canonical thread equality (`same_session_thread`) & Task/Board/Conversation/Bot resolution
+    ensure!(
+        same_session_thread("thread:main", "thread:bot:main")
+            && same_session_thread("thread:bot:chief", "thread:bot:main")
+            && same_session_thread("thread:main", "thread:bot:chief")
+            && same_session_thread("host::local::thread:bot:main", "thread:bot:main")
+            && same_session_thread("host::local::thread:main", "thread:bot:chief")
+            && same_session_thread("host::local::thread:card:card-1", "thread:card:card-1")
+            && same_session_thread(
+                "host::remote-a::thread:main",
+                "host::remote-a::thread:bot:main"
+            )
+            && same_session_thread(
+                "host::remote-a::thread:bot:chief",
+                "host::remote-a::thread:bot:main"
+            ),
+        "same_session_thread must normalize canonical local/main aliases and same-host aliases"
+    );
+    ensure!(
+        !same_session_thread(
+            "host::remote-a::thread:bot:main",
+            "host::remote-b::thread:bot:main"
+        ) && !same_session_thread("host::remote-a::thread:bot:main", "thread:bot:main")
+            && !same_session_thread(
+                "host::remote-a::thread:card:card-1",
+                "host::remote-b::thread:card:card-1"
+            )
+            && !same_session_thread("", "")
+            && !same_session_thread("   ", "thread:bot:main"),
+        "same_session_thread must NEVER cross-match distinct remote hosts, remote vs local, or empty IDs"
+    );
+
+    let mut snap = build_snapshot();
+    let active_card: Card = serde_json::from_value(json!({
+        "id": "card-active",
+        "project_id": "proj-1",
+        "number": 1,
+        "title": "Active task card",
+        "body": "Task body",
+        "stage": "in_progress",
+        "revision": 1,
+        "created_at": NOW_MS - 30_000,
+    }))
+    .context("active card fixture")?;
+    let removed_card: Card = serde_json::from_value(json!({
+        "id": "card-removed",
+        "project_id": "proj-1",
+        "number": 2,
+        "title": "Removed task card",
+        "body": "Removed task body",
+        "stage": "done",
+        "revision": 2,
+        "created_at": NOW_MS - 40_000,
+        "removed_at": NOW_MS - 2_000,
+    }))
+    .context("removed card fixture")?;
+    snap.cards.push(active_card);
+    snap.cards.push(removed_card);
+    snap.chat_threads.push(ChatThreadSummary {
+        id: "thread:conv:conv-1".to_owned(),
+        owner: ThreadOwner::conversation("conv-1", "proj-1"),
+        bot_id: Some(MAIN_BOT_ID.to_owned()),
+        scope_id: Some("proj-1".to_owned()),
+        title: "Architecture Conv".to_owned(),
+        archived: false,
+        pinned: false,
+        acp_agent: None,
+        acp_model: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        external_channel: None,
+        last_sequence: 1,
+        last_read_sequence: 1,
+        unread_count: 0,
+        has_unread_error: false,
+        last_error: None,
+        last_preview: None,
+        last_message_at: NOW_MS - 5_000,
+        active_acp_state: None,
+        active_orchestration: None,
+        created_at: NOW_MS - 30_000,
+    });
+    snap.chat_threads.push(ChatThreadSummary {
+        id: "thread:card:card-active".to_owned(),
+        owner: ThreadOwner::Resource(canban_types::ResourceRef::new(
+            "card",
+            "card-active",
+            Some("proj-1".to_owned()),
+        )),
+        bot_id: None,
+        scope_id: Some("proj-1".to_owned()),
+        title: "Active task card".to_owned(),
+        archived: false,
+        pinned: false,
+        acp_agent: None,
+        acp_model: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        external_channel: None,
+        last_sequence: 1,
+        last_read_sequence: 1,
+        unread_count: 0,
+        has_unread_error: false,
+        last_error: None,
+        last_preview: None,
+        last_message_at: NOW_MS - 4_000,
+        active_acp_state: None,
+        active_orchestration: None,
+        created_at: NOW_MS - 30_000,
+    });
+
+    ensure!(
+        resolve_active_session_thread_id(&snap, "chats", SWARM_THREAD_ID, "", None).as_deref()
+            == Some(SWARM_THREAD_ID),
+        "Bot primary thread resolution failed"
+    );
+    ensure!(
+        resolve_active_session_thread_id(&snap, "chats", "thread:conv:conv-1", "", None).as_deref()
+            == Some("thread:conv:conv-1"),
+        "Conversation thread resolution failed"
+    );
+    ensure!(
+        resolve_active_session_thread_id(&snap, "chats", "thread:card:card-active", "", None)
+            .as_deref()
+            == Some("thread:card:card-active"),
+        "Task chat thread resolution in Chats failed"
+    );
+    for page in ["board", "card", "review"] {
+        ensure!(
+            resolve_active_session_thread_id(&snap, page, "", "card-active", None).as_deref()
+                == Some("thread:card:card-active"),
+            "page={page} card thread resolution failed"
+        );
+    }
+    ensure!(
+        resolve_active_session_thread_id(&snap, "board", "", "card-removed", Some("card-active"))
+            .as_deref()
+            == Some("thread:card:card-active"),
+        "drilled_card_id must take precedence over pane_card_id"
+    );
+    ensure!(
+        resolve_active_session_thread_id(&snap, "card", "", "card-removed", None).is_none(),
+        "removed card must resolve to None"
+    );
+    ensure!(
+        resolve_active_session_thread_id(&snap, "overview", SWARM_THREAD_ID, "", None).is_none(),
+        "overview page without drilled card must resolve to None"
+    );
+
+    // 2. Pure session-scoped Swarm & Codex multi-subagent projection checks
+    let swarm_a = SwarmGroupRecord {
+        id: "swarm-1".to_owned(),
+        thread_id: SWARM_THREAD_ID.to_owned(),
+        message_id: "msg-swarm-1".to_owned(),
+        provider_swarm_ref: "agy-swarm-1".to_owned(),
+        title: "AGY Session A Swarm".to_owned(),
+        status: SwarmStatus::Active,
+        plan_steps: vec![],
+        board_head_seq: 7,
+        started_at: NOW_MS - 90_000,
+        finished_at: None,
+        updated_at: NOW_MS - 1_000,
+    };
+    let foreign_swarm = SwarmGroupRecord {
+        id: "swarm-foreign".to_owned(),
+        thread_id: GEMINI_THREAD_ID.to_owned(),
+        message_id: "msg-swarm-foreign".to_owned(),
+        provider_swarm_ref: "agy-swarm-foreign".to_owned(),
+        title: "Foreign Swarm".to_owned(),
+        status: SwarmStatus::Active,
+        plan_steps: vec![],
+        board_head_seq: 2,
+        started_at: NOW_MS - 50_000,
+        finished_at: None,
+        updated_at: NOW_MS - 500,
+    };
+    let list_thread_a = SwarmListData {
+        thread_id: SWARM_THREAD_ID.to_owned(),
+        swarms: vec![swarm_a.clone(), foreign_swarm.clone()],
+        subagent_runs: vec![],
+        loading: false,
+        loaded_once: true,
+    };
+    let badge_a =
+        compute_session_swarm_tab_badge(&snap, Some(SWARM_THREAD_ID), &list_thread_a, None);
+    ensure!(
+        badge_a.visible
+            && badge_a.working == 2
+            && badge_a.total == 4
+            && badge_a.waiting_permission == 1,
+        "Thread A AGY swarm badge mismatch: {badge_a:?}"
+    );
+    let badge_a_alias = compute_session_swarm_tab_badge(
+        &snap,
+        Some("host::local::thread:bot:chief"),
+        &list_thread_a,
+        None,
+    );
+    ensure!(
+        badge_a_alias == badge_a,
+        "canonical alias 'host::local::thread:bot:chief' must match Thread A badge: {badge_a_alias:?}"
+    );
+    let badge_remote_a = compute_session_swarm_tab_badge(
+        &snap,
+        Some("host::remote-a::thread:bot:main"),
+        &list_thread_a,
+        None,
+    );
+    ensure!(
+        !badge_remote_a.visible,
+        "remote host thread must NEVER match local Thread A swarm: {badge_remote_a:?}"
+    );
+    let entries_a =
+        collect_session_orchestration_entries(&snap, Some(SWARM_THREAD_ID), &list_thread_a);
+    ensure!(
+        entries_a.len() == 1 && entries_a[0].stable_id() == "swarm-1",
+        "Thread A entries must include ONLY Thread A's swarm (exclude foreign): {entries_a:?}"
+    );
+    let default_target_a =
+        select_default_session_target(&snap, Some(SWARM_THREAD_ID), &list_thread_a)
+            .context("Thread A must select default Swarm target")?;
+    ensure!(
+        matches!(
+            &default_target_a,
+            InspectorTarget::Swarm { swarm_id, .. } if swarm_id == "swarm-1"
+        ),
+        "unexpected Thread A default target: {default_target_a:?}"
+    );
+    ensure!(
+        !should_clear_target_for_session(Some(&default_target_a), Some("host::local::thread:main")),
+        "canonical alias for same session must NOT clear target"
+    );
+
+    // Thread B (PI_THREAD_ID) has zero swarms/subagents: must hide tab & clear stale Thread A target!
+    let badge_b = compute_session_swarm_tab_badge(
+        &snap,
+        Some(PI_THREAD_ID),
+        &list_thread_a,
+        Some(&default_target_a),
+    );
+    ensure!(
+        !badge_b.visible && badge_b.total == 0 && badge_b.subagents == 0,
+        "empty Thread B must hide Swarm tab even when stale Thread A list/target exist: {badge_b:?}"
+    );
+    ensure!(
+        collect_session_orchestration_entries(&snap, Some(PI_THREAD_ID), &list_thread_a).is_empty(),
+        "empty Thread B must list ZERO swarms"
+    );
+    ensure!(
+        select_default_session_target(&snap, Some(PI_THREAD_ID), &list_thread_a).is_none(),
+        "empty Thread B must select None (never fallback to Thread A)"
+    );
+    ensure!(
+        should_clear_target_for_session(Some(&default_target_a), Some(PI_THREAD_ID)),
+        "switching to Thread B must immediately clear Thread A target"
+    );
+    ensure!(
+        should_clear_target_for_session(
+            Some(&default_target_a),
+            Some("host::remote-a::thread:bot:main")
+        ),
+        "switching to remote host must immediately clear local target"
+    );
+
+    record_coverage_hit("subagent_swarm_ui.session_thread_resolution_and_canonical_aliases");
+
+    // Thread C (CODEX_THREAD_ID): 2 standalone Codex subagents (`swarm_id: None`) + swarm worker + nested + foreign
+    let codex_sib_1 = AgentRunRecord {
+        id: "run-codex-sib-1".to_owned(),
+        thread_id: CODEX_THREAD_ID.to_owned(),
+        message_id: "msg-codex-1".to_owned(),
+        provider_run_key: "codex-sib-1".to_owned(),
+        provider_session_id: Some("codex-sess-1".to_owned()),
+        origin: AgentRunOrigin::ChildSession,
+        role: "Codex Researcher".to_owned(),
+        model: Some("gpt-5.4".to_owned()),
+        status: AgentRunStatus::Completed,
+        depth: 1,
+        step_count: 5,
+        has_transcript: true,
+        visibility_tier: SubagentVisibilityTier::FullTranscript,
+        started_at: NOW_MS - 30_000,
+        finished_at: Some(NOW_MS - 10_000),
+        updated_at: NOW_MS - 10_000,
+        ..Default::default()
+    };
+    let codex_sib_2 = AgentRunRecord {
+        id: "run-codex-sib-2".to_owned(),
+        thread_id: CODEX_THREAD_ID.to_owned(),
+        message_id: "msg-codex-1".to_owned(),
+        provider_run_key: "codex-sib-2".to_owned(),
+        provider_session_id: Some("codex-sess-2".to_owned()),
+        origin: AgentRunOrigin::ChildSession,
+        role: "Codex Verifier".to_owned(),
+        model: Some("gpt-5.4".to_owned()),
+        status: AgentRunStatus::Running,
+        depth: 1,
+        step_count: 3,
+        has_transcript: true,
+        visibility_tier: SubagentVisibilityTier::FullTranscript,
+        started_at: NOW_MS - 12_000,
+        updated_at: NOW_MS - 1_000,
+        ..Default::default()
+    };
+    let codex_nested = AgentRunRecord {
+        id: "run-codex-nested-leaf".to_owned(),
+        thread_id: CODEX_THREAD_ID.to_owned(),
+        message_id: "msg-codex-1".to_owned(),
+        parent_run_id: Some("run-codex-sib-2".to_owned()),
+        provider_run_key: "codex-nested-leaf".to_owned(),
+        origin: AgentRunOrigin::ChildSession,
+        role: "Nested Leaf".to_owned(),
+        status: AgentRunStatus::Running,
+        depth: 2,
+        has_transcript: true,
+        visibility_tier: SubagentVisibilityTier::FullTranscript,
+        started_at: NOW_MS - 5_000,
+        updated_at: NOW_MS - 500,
+        ..Default::default()
+    };
+    let leaked_swarm_worker = AgentRunRecord {
+        id: "run-swarm-worker-leak".to_owned(),
+        thread_id: CODEX_THREAD_ID.to_owned(),
+        message_id: "msg-codex-1".to_owned(),
+        swarm_id: Some("swarm-1".to_owned()),
+        provider_run_key: "swarm-worker-leak".to_owned(),
+        origin: AgentRunOrigin::SwarmWorker,
+        role: "Swarm Worker".to_owned(),
+        roster_name: Some("arch-designer".to_owned()),
+        status: AgentRunStatus::Running,
+        depth: 1,
+        has_transcript: true,
+        visibility_tier: SubagentVisibilityTier::FullTranscript,
+        started_at: NOW_MS - 8_000,
+        updated_at: NOW_MS - 200,
+        ..Default::default()
+    };
+    let foreign_subagent = AgentRunRecord {
+        id: "run-foreign-claude".to_owned(),
+        thread_id: CLAUDE_THREAD_ID.to_owned(),
+        message_id: "msg-claude-1".to_owned(),
+        provider_run_key: "claude-child-1".to_owned(),
+        origin: AgentRunOrigin::ChildSession,
+        role: "Foreign Subagent".to_owned(),
+        status: AgentRunStatus::Running,
+        depth: 1,
+        started_at: NOW_MS - 6_000,
+        updated_at: NOW_MS - 100,
+        ..Default::default()
+    };
+    let list_thread_c = SwarmListData {
+        thread_id: CODEX_THREAD_ID.to_owned(),
+        swarms: vec![],
+        subagent_runs: vec![
+            codex_sib_1.clone(),
+            codex_sib_2.clone(),
+            codex_nested.clone(),
+            leaked_swarm_worker.clone(),
+            foreign_subagent.clone(),
+        ],
+        loading: false,
+        loaded_once: true,
+    };
+    let badge_c =
+        compute_session_swarm_tab_badge(&snap, Some(CODEX_THREAD_ID), &list_thread_c, None);
+    ensure!(
+        badge_c.visible && badge_c.subagents == 2 && badge_c.total == 0 && badge_c.working == 0,
+        "Thread C Codex multi-subagent badge mismatch: {badge_c:?}"
+    );
+    let entries_c =
+        collect_session_orchestration_entries(&snap, Some(CODEX_THREAD_ID), &list_thread_c);
+    ensure!(
+        entries_c.len() == 2
+            && entries_c[0].stable_id() == "run-codex-sib-2"
+            && entries_c[1].stable_id() == "run-codex-sib-1"
+            && entries_c
+                .iter()
+                .all(|e| matches!(e.kind, SessionOrchestrationKind::Subagent { .. })),
+        "Thread C must list ONLY both top-level standalone Codex subagents (active/latest first, excluding swarm workers, nested, and foreign): {entries_c:?}"
+    );
+    let default_target_c =
+        select_default_session_target(&snap, Some(CODEX_THREAD_ID), &list_thread_c)
+            .context("Thread C must auto-select active/latest Codex subagent")?;
+    ensure!(
+        matches!(
+            &default_target_c,
+            InspectorTarget::Subagent { run_id, .. } if run_id == "run-codex-sib-2"
+        ),
+        "Thread C default target must auto-select active/latest Codex subagent run-codex-sib-2, got {default_target_c:?}"
+    );
+
+    // 3. Live mounted Workbench right-sidebar probe across Thread A -> Thread B (swarm_pinned=true) -> Thread C -> Thread B mid-session refresh
+    #[derive(Clone, PartialEq, Props)]
+    struct LiveWorkbenchProbeProps {}
+
+    #[component]
+    fn LiveWorkbenchProbe(_props: LiveWorkbenchProbeProps) -> impl IntoElement {
+        canban_ui_kit::tokens::install_theme();
+        let log = PROBE_LOG.with(|cell| cell.borrow().clone().expect("probe log"));
+        let snap_init = build_snapshot();
+        let ui = Ui::with_clock(move || NOW_MS);
+        ui.onboarded.set(true);
+        ui.snapshot_ready.set(true);
+        ui.page.set("chats".to_owned());
+        ui.project.set("proj-1".to_owned());
+        ui.chats.selected_thread.set(SWARM_THREAD_ID.to_owned());
+        ui.chats.acp_runtimes.set(build_runtimes_state());
+        ui.snapshot.set(snap_init.clone());
+        let hosts: Vec<HostSummary> = snap_init.host_summaries.values().cloned().collect();
+        ui.apply_hosts(hosts);
+        // Open Workbench directly on Swarm tab so we test live session scoping & auto-fallback.
+        workbench_sidebar::open_tab(ui, WorkbenchTab::Swarm);
+
+        let rpc_log = log.clone();
+        ui.set_rpc_dispatcher(
+            Arc::new(DeterministicIdGen::new(0x5E55_0001)),
+            move |method, params, _project| {
+                let log = rpc_log.clone();
+                async move {
+                    log.record(method, params.clone());
+                    match method {
+                        "swarm.list" => {
+                            let tid = params["thread_id"].as_str().unwrap_or("");
+                            let swarms = if same_session_thread(tid, SWARM_THREAD_ID) {
+                                vec![SwarmGroupRecord {
+                                    id: "swarm-1".to_owned(),
+                                    thread_id: SWARM_THREAD_ID.to_owned(),
+                                    message_id: "msg-swarm-1".to_owned(),
+                                    provider_swarm_ref: "agy-swarm-1".to_owned(),
+                                    title: "Subagent & Swarm Design".to_owned(),
+                                    status: SwarmStatus::Active,
+                                    plan_steps: vec![],
+                                    board_head_seq: 7,
+                                    started_at: NOW_MS - 134_000,
+                                    finished_at: None,
+                                    updated_at: NOW_MS - 1_000,
+                                }]
+                            } else {
+                                Vec::new()
+                            };
+                            Ok(json!({ "swarms": swarms }))
+                        }
+                        "agent.runs.list" => {
+                            let tid = params["thread_id"].as_str().unwrap_or("");
+                            if let Some(swarm_id) = params.get("swarm_id").and_then(Value::as_str) {
+                                return Ok(json!({ "runs": mock_swarm_roster(tid, swarm_id) }));
+                            }
+                            let runs = if same_session_thread(tid, CODEX_THREAD_ID) {
+                                vec![
+                                    AgentRunRecord {
+                                        id: "run-codex-sib-1".to_owned(),
+                                        thread_id: CODEX_THREAD_ID.to_owned(),
+                                        message_id: "msg-codex-1".to_owned(),
+                                        provider_run_key: "codex-sib-1".to_owned(),
+                                        provider_session_id: Some("codex-sess-1".to_owned()),
+                                        origin: AgentRunOrigin::ChildSession,
+                                        role: "Codex Researcher".to_owned(),
+                                        model: Some("gpt-5.4".to_owned()),
+                                        status: AgentRunStatus::Completed,
+                                        depth: 1,
+                                        step_count: 5,
+                                        has_transcript: true,
+                                        visibility_tier: SubagentVisibilityTier::FullTranscript,
+                                        started_at: NOW_MS - 30_000,
+                                        finished_at: Some(NOW_MS - 10_000),
+                                        updated_at: NOW_MS - 10_000,
+                                        ..Default::default()
+                                    },
+                                    AgentRunRecord {
+                                        id: "run-codex-sib-2".to_owned(),
+                                        thread_id: CODEX_THREAD_ID.to_owned(),
+                                        message_id: "msg-codex-1".to_owned(),
+                                        provider_run_key: "codex-sib-2".to_owned(),
+                                        provider_session_id: Some("codex-sess-2".to_owned()),
+                                        origin: AgentRunOrigin::ChildSession,
+                                        role: "Codex Verifier".to_owned(),
+                                        model: Some("gpt-5.4".to_owned()),
+                                        status: AgentRunStatus::Running,
+                                        depth: 1,
+                                        step_count: 3,
+                                        has_transcript: true,
+                                        visibility_tier: SubagentVisibilityTier::FullTranscript,
+                                        started_at: NOW_MS - 12_000,
+                                        updated_at: NOW_MS - 1_000,
+                                        ..Default::default()
+                                    },
+                                    AgentRunRecord {
+                                        id: "run-swarm-worker-leak".to_owned(),
+                                        thread_id: CODEX_THREAD_ID.to_owned(),
+                                        message_id: "msg-codex-1".to_owned(),
+                                        swarm_id: Some("swarm-1".to_owned()),
+                                        provider_run_key: "swarm-worker-leak".to_owned(),
+                                        origin: AgentRunOrigin::SwarmWorker,
+                                        role: "Swarm Worker".to_owned(),
+                                        roster_name: Some("arch-designer".to_owned()),
+                                        status: AgentRunStatus::Running,
+                                        depth: 1,
+                                        has_transcript: true,
+                                        visibility_tier: SubagentVisibilityTier::FullTranscript,
+                                        started_at: NOW_MS - 8_000,
+                                        updated_at: NOW_MS - 200,
+                                        ..Default::default()
+                                    },
+                                    AgentRunRecord {
+                                        id: "run-codex-nested-leaf".to_owned(),
+                                        thread_id: CODEX_THREAD_ID.to_owned(),
+                                        message_id: "msg-codex-1".to_owned(),
+                                        parent_run_id: Some("run-codex-sib-2".to_owned()),
+                                        provider_run_key: "codex-nested-leaf".to_owned(),
+                                        origin: AgentRunOrigin::ChildSession,
+                                        role: "Nested Leaf".to_owned(),
+                                        status: AgentRunStatus::Running,
+                                        depth: 2,
+                                        has_transcript: true,
+                                        visibility_tier: SubagentVisibilityTier::FullTranscript,
+                                        started_at: NOW_MS - 5_000,
+                                        updated_at: NOW_MS - 500,
+                                        ..Default::default()
+                                    },
+                                ]
+                            } else {
+                                Vec::new()
+                            };
+                            Ok(json!({ "runs": runs }))
+                        }
+                        _ => mock_orchestration_rpc(log, method, params),
+                    }
+                }
+            },
+        );
+
+        let ui_sw_a = ui;
+        let ui_sw_b = ui;
+        let ui_sw_c = ui;
+        let ui_mid_b = ui;
+        let ui_obs = ui;
+        view()
+            .w(px(440.0))
+            .h(px(900.0))
+            .flex_col()
+            .child(
+                view()
+                    .h(px(0.0))
+                    .overflow_hidden()
+                    .child(
+                        view()
+                            .label("wb:switch-thread-a")
+                            .on_press(move |_: &()| {
+                                ui_sw_a.chats.selected_thread.set(SWARM_THREAD_ID.to_owned());
+                                workbench_sidebar::open_tab(ui_sw_a, WorkbenchTab::Swarm);
+                            }),
+                    )
+                    .child(
+                        view()
+                            .label("wb:switch-thread-b")
+                            .on_press(move |_: &()| {
+                                ui_sw_b.chats.selected_thread.set(PI_THREAD_ID.to_owned());
+                            }),
+                    )
+                    .child(
+                        view()
+                            .label("wb:switch-thread-c")
+                            .on_press(move |_: &()| {
+                                ui_sw_c.chats.selected_thread.set(CODEX_THREAD_ID.to_owned());
+                                workbench_sidebar::open_tab(ui_sw_c, WorkbenchTab::Swarm);
+                            }),
+                    )
+                    .child(
+                        view()
+                            .label("wb:mid-session-swarm-b")
+                            .on_press(move |_: &()| {
+                                ui_mid_b.snapshot.update(|s| {
+                                    if let Some(t) =
+                                        s.chat_threads.iter_mut().find(|t| t.id == PI_THREAD_ID)
+                                    {
+                                        t.active_orchestration = Some(ThreadOrchestrationBadge {
+                                            active_subagents: 0,
+                                            waiting_permission_count: 0,
+                                            active_swarm_id: Some("swarm-b-mid".to_owned()),
+                                            swarm_working: 1,
+                                            swarm_total: 2,
+                                        });
+                                    }
+                                });
+                            }),
+                    )
+                    .child(dynamic(move || {
+                        let tab = workbench_sidebar::active_tab(ui_obs);
+                        let is_open = workbench_sidebar::is_open(ui_obs);
+                        let tid = ui_obs.chats.selected_thread.get();
+                        let target_desc = ui_obs.chats.orchestration.target.with(|t| match t {
+                            None => "none".to_owned(),
+                            Some(InspectorTarget::Swarm {
+                                thread_id,
+                                swarm_id,
+                                ..
+                            }) => format!("swarm:{thread_id}:{swarm_id}"),
+                            Some(InspectorTarget::Subagent {
+                                thread_id, run_id, ..
+                            }) => format!("subagent:{thread_id}:{run_id}"),
+                        });
+                        let entry_ids: Vec<String> = ui_obs.snapshot.with(|s| {
+                            ui_obs.chats.orchestration.swarm_list.with(|l| {
+                                collect_session_orchestration_entries(s, Some(&tid), l)
+                                    .into_iter()
+                                    .map(|e| e.stable_id().to_owned())
+                                    .collect()
+                            })
+                        });
+                        text(format!(
+                            "WBSTATE|tab={tab:?}|open={is_open}|tid={tid}|target={target_desc}|entries={}",
+                            entry_ids.join(",")
+                        ))
+                    })),
+            )
+            .child(workbench_sidebar::workbench_panel(ui))
+    }
+
+    let wb_log = RecordedRpcLog::default();
+    PROBE_LOG.with(|cell| *cell.borrow_mut() = Some(wb_log.clone()));
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(NOW_MS));
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(440.0), px(900.0)));
+    core.set_components(nsh_base::registry());
+    core.set_tree_order_tracking(true);
+    core.mount_root(&Root::new::<LiveWorkbenchProbe>(|| {
+        LiveWorkbenchProbeProps {}
+    }));
+    let mut mounted = SimMountedTree::default();
+    mounted.pump(&mut core, &clock);
+
+    let read_wb = |m: &SimMountedTree| -> String {
+        m.all_texts()
+            .into_iter()
+            .find(|t| t.starts_with("WBSTATE|"))
+            .unwrap_or_default()
+    };
+
+    // Step 1: Thread A (AGY native Swarm) -> Swarm tab visible, ONLY Thread A's swarm listed & selected
+    let st_a = read_wb(&mounted);
+    let vis_a = mounted.all_visible_texts();
+    ensure!(
+        vis_a.iter().any(|t| t == "Swarm")
+            && st_a.contains("tab=Swarm|")
+            && st_a.contains("open=true|")
+            && st_a.contains("target=swarm:thread:bot:main:swarm-1|")
+            && st_a.contains("entries=swarm-1"),
+        "Thread A live workbench must show Swarm tab and select ONLY swarm-1: state={st_a} visible={vis_a:?}"
+    );
+
+    // Step 2: Switch to Thread B (PI_THREAD_ID, empty) -> tab HIDDEN, target cleared, zero swarms!
+    mounted.press_label(&mut core, &clock, "wb:switch-thread-b")?;
+    let st_b = read_wb(&mounted);
+    let vis_b = mounted.all_visible_texts();
+    ensure!(
+        !vis_b.iter().any(|t| t == "Swarm")
+            && st_b.contains("tab=Board|")
+            && st_b.contains("open=true|")
+            && st_b.contains("target=none|")
+            && st_b.ends_with("entries="),
+        "switching to empty Thread B must hide Swarm tab, clear target, fallback to Board, and list ZERO swarms: state={st_b} visible={vis_b:?}"
+    );
+
+    // Step 3: Switch to Thread C (Codex 2 standalone subagents) -> Swarm tab visible with badge "2", lists both siblings (excluding swarm workers & nested), auto-selects active/latest!
+    mounted.press_label(&mut core, &clock, "wb:switch-thread-c")?;
+    let st_c = read_wb(&mounted);
+    let vis_c = mounted.all_visible_texts();
+    ensure!(
+        vis_c.iter().any(|t| t == "Swarm")
+            && vis_c.iter().any(|t| t == "2")
+            && st_c.contains("tab=Swarm|")
+            && st_c.contains("target=subagent:thread:bot:codex-bot:run-codex-sib-2|")
+            && st_c.contains("entries=run-codex-sib-2,run-codex-sib-1")
+            && !st_c.contains("run-swarm-worker-leak")
+            && !st_c.contains("run-codex-nested-leaf"),
+        "Thread C live workbench must show Swarm tab with subagents=2, list both Codex siblings (excluding swarm workers & nested), and auto-select active/latest run-codex-sib-2: state={st_c} visible={vis_c:?}"
+    );
+
+    // Step 4: Switch back to Thread B -> clears Codex subagent target & hides Swarm tab; then mid-session swarm arrives -> tab appears!
+    mounted.press_label(&mut core, &clock, "wb:switch-thread-b")?;
+    let st_b2 = read_wb(&mounted);
+    ensure!(
+        st_b2.contains("tab=Board|")
+            && st_b2.contains("target=none|")
+            && !mounted.all_visible_texts().iter().any(|t| t == "Swarm"),
+        "switching from Codex Thread C back to empty Thread B must clear subagent target & hide Swarm tab: {st_b2}"
+    );
+    let list_calls_before_mid = wb_log.count("swarm.list");
+    mounted.press_label(&mut core, &clock, "wb:mid-session-swarm-b")?;
+    let st_b_mid = read_wb(&mounted);
+    let vis_b_mid = mounted.all_visible_texts();
+    ensure!(
+        vis_b_mid.iter().any(|t| t == "Swarm")
+            && vis_b_mid.iter().any(|t| t == "1/2")
+            && st_b_mid.contains("entries=swarm-b-mid")
+            && wb_log.count("swarm.list") > list_calls_before_mid,
+        "mid-session swarm arrival on Thread B must refresh and show Swarm tab with 1/2 badge: state={st_b_mid} visible={vis_b_mid:?}"
+    );
+
+    record_coverage_hit("subagent_swarm_ui.session_scoped_workbench_swarm_isolation");
+    record_coverage_hit("subagent_swarm_ui.codex_multi_subagent_session_workbench");
+    trace.mix_u64(0x5A01_0005);
+    Ok(())
+}
+
 pub fn run(seed: u64) -> Result<u64> {
     let mut trace = EventTrace::new(seed, "subagent_swarm_ui");
     record_coverage_hit("sim.scenario.subagent_swarm_ui");
@@ -2980,6 +3693,7 @@ pub fn run(seed: u64) -> Result<u64> {
     verify_desktop_codex_claude_coarse_and_pi(&mut trace)?;
     verify_mobile_orchestration(&mut trace)?;
     verify_hardening_and_concurrency(&mut trace)?;
+    verify_session_scoped_workbench_and_codex_subagents(&mut trace)?;
     trace.mix_u64(seed);
     Ok(trace.digest())
 }

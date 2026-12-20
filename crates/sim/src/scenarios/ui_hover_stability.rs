@@ -5,10 +5,10 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use canban_types::{
-    Bot, BotScope, Card, ChatContentPart, ChatDeltaPatch, ChatMessage, ChatMessageStatus,
-    ChatSenderKind, ChatThreadSummary, DiffFileStat, GLOBAL_PROJECT_ID, HostConnectionState,
-    HostSummary, MAIN_BOT_ID, MAIN_THREAD_ID, PermissionPolicy, Project, ResourceRef,
-    ReviewPreview, Snapshot, ThreadOwner,
+    AcpSessionState, ActionCard, Bot, BotScope, Card, ChatContentPart, ChatDeltaPatch, ChatMessage,
+    ChatMessageStatus, ChatSenderKind, ChatThreadSummary, DiffFileStat, GLOBAL_PROJECT_ID,
+    HostConnectionState, HostSummary, MAIN_BOT_ID, MAIN_THREAD_ID, PermissionPolicy, Project,
+    ResourceRef, ReviewPreview, Snapshot, ThreadOwner,
 };
 use canban_ui::{
     board, card, chats, frame, hosts, overview, presenter::Ui, review, schedules, utilities,
@@ -18,10 +18,14 @@ use nsh_core::{
     ApproxTextEngine, Core, EventKind, EventPayload, NodeId, element::Root, geometry::size,
     prelude::*, tailwind::state, time::Clock,
 };
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, UNIX_EPOCH},
 };
 use tokio::sync::oneshot;
@@ -713,6 +717,9 @@ pub(super) fn run(seed: u64) -> Result<u64> {
     if let Err(error) = verify_chat_running_command_geometry(now_ms, &mut trace) {
         setup_errors.push(format!("Chat running-command geometry: {error:#}"));
     }
+    if let Err(error) = verify_desktop_tool_call_zero_flicker(seed, now_ms, &mut trace) {
+        setup_errors.push(format!("Desktop tool-call zero-flicker: {error:#}"));
+    }
     if let Err(error) = verify_chrome_bar_long_title_geometry(now_ms, &mut trace) {
         setup_errors.push(format!("Chrome bar long-title geometry: {error:#}"));
     }
@@ -1054,6 +1061,10 @@ fn verify_rail_long_title_geometry(now_ms: u64, trace: &mut EventTrace) -> Resul
 }
 
 const CHAT_RUNNING_CMD_COVERAGE: &str = "desktop_ui.chat_running_command_bounded_verified";
+const TOOL_CALL_COLLAPSED_EXPANDED_COVERAGE: &str =
+    "ui_hover_stability.tool_call_collapsed_and_expanded_verified";
+const TOOL_CALL_ZERO_FLICKER_COVERAGE: &str =
+    "ui_hover_stability.tool_call_zero_flicker_50_burst_verified";
 
 fn long_running_command_200() -> String {
     let mut s =
@@ -1118,9 +1129,9 @@ fn ChatRunningCommandProbe(props: ChatRunningCommandProps) -> impl IntoElement {
                         parts: vec![ChatContentPart::ToolCall {
                             id: "short-tc-1".into(),
                             name: "git diff".into(),
-                            arguments: json!({}),
+                            arguments: json!({"path": "crates/ui/src/chats/view.rs", "flags": "--stat"}),
                             status: "completed".into(),
-                            output: Some(json!("clean")),
+                            output: Some(json!("clean-diff-output")),
                             error: None,
                         }],
                         status: ChatMessageStatus::Completed,
@@ -1128,9 +1139,30 @@ fn ChatRunningCommandProbe(props: ChatRunningCommandProps) -> impl IntoElement {
                         updated_at: now_ms - 15_000,
                     },
                     ChatMessage {
-                        id: "bot-running-cmd-2".into(),
+                        id: "bot-long-single-tool-1".into(),
                         thread_id: MAIN_THREAD_ID.into(),
                         sequence: 3,
+                        client_request_key: None,
+                        sender_kind: ChatSenderKind::Bot,
+                        sender_id: MAIN_BOT_ID.into(),
+                        profile_id: None,
+                        external_sender: None,
+                        parts: vec![ChatContentPart::ToolCall {
+                            id: "long-single-tc-1".into(),
+                            name: long_cmd.clone(),
+                            arguments: json!({"cmd": "long-single-arg"}),
+                            status: "completed".into(),
+                            output: Some(json!("long-single-output")),
+                            error: None,
+                        }],
+                        status: ChatMessageStatus::Completed,
+                        created_at: now_ms - 12_000,
+                        updated_at: now_ms - 12_000,
+                    },
+                    ChatMessage {
+                        id: "bot-running-cmd-2".into(),
+                        thread_id: MAIN_THREAD_ID.into(),
+                        sequence: 4,
                         client_request_key: None,
                         sender_kind: ChatSenderKind::Bot,
                         sender_id: MAIN_BOT_ID.into(),
@@ -1140,23 +1172,23 @@ fn ChatRunningCommandProbe(props: ChatRunningCommandProps) -> impl IntoElement {
                             ChatContentPart::ToolCall {
                                 id: "tc-1".into(),
                                 name: "git status".into(),
-                                arguments: json!({}),
+                                arguments: json!({"short": true}),
                                 status: "completed".into(),
-                                output: Some(json!("clean")),
+                                output: Some(json!("clean-status")),
                                 error: None,
                             },
                             ChatContentPart::ToolCall {
                                 id: "tc-2".into(),
                                 name: "cargo check".into(),
-                                arguments: json!({}),
+                                arguments: json!({"workspace": true}),
                                 status: "completed".into(),
-                                output: Some(json!("ok")),
+                                output: Some(json!("check-ok-output")),
                                 error: None,
                             },
                             ChatContentPart::ToolCall {
                                 id: "tc-3".into(),
                                 name: long_cmd,
-                                arguments: json!({"cmd": "long"}),
+                                arguments: json!({"cmd": "long-running-arg"}),
                                 status: "running".into(),
                                 output: None,
                                 error: None,
@@ -1169,7 +1201,7 @@ fn ChatRunningCommandProbe(props: ChatRunningCommandProps) -> impl IntoElement {
                 ],
                 loading: false,
                 initialized: true,
-                highwater_sequence: 3,
+                highwater_sequence: 4,
                 error: String::new(),
             },
         );
@@ -1181,9 +1213,8 @@ fn ChatRunningCommandProbe(props: ChatRunningCommandProps) -> impl IntoElement {
 fn verify_chat_running_command_geometry(now_ms: u64, trace: &mut EventTrace) -> Result<()> {
     let long_cmd = long_running_command_200();
     ensure!(long_cmd.len() == 200);
-    let expected_summary = format!("Running {long_cmd}");
-    let expected_count = "· 3 tools";
-    let expected_streaming_phase = format!("Running {long_cmd}…");
+    let expected_running_summary = "Running 3 tools";
+    let expected_single_summary = "Ran 1 tool";
 
     let chat_width = 640.0_f32;
     let chat_left = 0.0_f32;
@@ -1204,68 +1235,34 @@ fn verify_chat_running_command_geometry(now_ms: u64, trace: &mut EventTrace) -> 
         .pump_changes(&mut core, &clock)
         .context("initial mount of ChatRunningCommandProbe")?;
 
-    let summary_text_id = mounted
-        .nodes
-        .iter()
-        .find_map(|(&id, node)| (node.text == expected_summary).then_some(id))
-        .with_context(|| {
-            let texts: Vec<&str> = mounted
-                .nodes
-                .values()
-                .map(|n| n.text.as_str())
-                .filter(|t| !t.is_empty())
-                .collect();
-            format!(
-                "missing rendered summary text for 200-char running command; rendered texts: {texts:?}"
-            )
-        })?;
-
-    let mut cur = mounted.nodes[&summary_text_id].parent;
-    let mut summary_btn_id = None;
-    while let Some(pid) = cur {
-        if let Some(pnode) = mounted.nodes.get(&pid) {
-            if pnode.interactive_excluding(Some(APPLY)) {
-                summary_btn_id = Some(pid);
+    let interactive_ancestor = |m: &Mounted, node_id: NodeId| -> Option<NodeId> {
+        let mut cur = m.nodes.get(&node_id).and_then(|n| n.parent);
+        while let Some(pid) = cur {
+            if let Some(pnode) = m.nodes.get(&pid) {
+                if pnode.interactive_excluding(Some(APPLY)) {
+                    return Some(pid);
+                }
+                cur = pnode.parent;
+            } else {
                 break;
             }
-            cur = pnode.parent;
-        } else {
-            break;
         }
-    }
-    let summary_btn_id =
-        summary_btn_id.context("missing interactive summary_btn ancestor for running command")?;
+        None
+    };
 
-    let is_descendant_of = |node_id: NodeId, ancestor: NodeId| -> bool {
-        let mut c = mounted.nodes.get(&node_id).and_then(|n| n.parent);
+    let is_descendant_of = |m: &Mounted, node_id: NodeId, ancestor: NodeId| -> bool {
+        let mut c = m.nodes.get(&node_id).and_then(|n| n.parent);
         while let Some(pid) = c {
             if pid == ancestor {
                 return true;
             }
-            c = mounted.nodes.get(&pid).and_then(|n| n.parent);
+            c = m.nodes.get(&pid).and_then(|n| n.parent);
         }
         false
     };
 
-    let count_id = mounted
-        .nodes
-        .iter()
-        .find_map(|(&id, node)| {
-            (node.text == expected_count && is_descendant_of(id, summary_btn_id)).then_some(id)
-        })
-        .context("missing '· 3 tools' sibling inside running command summary_btn")?;
-
-    let chevron_id = mounted
-        .nodes
-        .iter()
-        .find_map(|(&id, node)| {
-            ((node.text == "▸" || node.text == "▾") && is_descendant_of(id, summary_btn_id))
-                .then_some(id)
-        })
-        .context("missing chevron inside running command summary_btn")?;
-
-    let check_bounded = |id: NodeId, what: &str| -> Result<(f32, f32, f32, f32)> {
-        let rect = mounted
+    let check_bounded = |m: &Mounted, id: NodeId, what: &str| -> Result<(f32, f32, f32, f32)> {
+        let rect = m
             .abs_rect(id)
             .with_context(|| format!("missing frame for {what} ({id})"))?;
         ensure!(
@@ -1282,10 +1279,69 @@ fn verify_chat_running_command_geometry(now_ms: u64, trace: &mut EventTrace) -> 
         Ok(rect)
     };
 
-    let btn_rect = check_bounded(summary_btn_id, "running tool-group summary_btn")?;
-    let text_rect = check_bounded(summary_text_id, "running tool-group summary text")?;
-    let count_rect = check_bounded(count_id, "running tool-group count label")?;
-    let chevron_rect = check_bounded(chevron_id, "running tool-group chevron")?;
+    // 1. Collapsed state: Option A count-only summaries, ZERO <cmd>/tool-name leak!
+    let collapsed_texts: Vec<String> = mounted
+        .nodes
+        .values()
+        .map(|n| n.text.clone())
+        .filter(|t| !t.is_empty())
+        .collect();
+    for forbidden in [
+        long_cmd.as_str(),
+        "cargo test",
+        "git diff",
+        "git status",
+        "cargo check",
+        "· 3 tools",
+        "Running tools…",
+        "Thinking…",
+    ] {
+        ensure!(
+            !collapsed_texts.iter().any(|t| t.contains(forbidden)),
+            "collapsed tool-group UI must NEVER leak raw command/tool name or stale footer {forbidden:?}; rendered={collapsed_texts:?}"
+        );
+    }
+
+    let running_summary_text_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| (node.text == expected_running_summary).then_some(id))
+        .with_context(|| {
+            format!(
+                "missing collapsed summary {expected_running_summary:?}; rendered texts: {collapsed_texts:?}"
+            )
+        })?;
+    let running_summary_btn_id = interactive_ancestor(&mounted, running_summary_text_id)
+        .context("missing interactive summary_btn ancestor for 'Running 3 tools'")?;
+    let elapsed_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            (node.text == "10.0s" && is_descendant_of(&mounted, id, running_summary_btn_id))
+                .then_some(id)
+        })
+        .context("missing elapsed timer '10.0s' inside 'Running 3 tools' summary_btn")?;
+    let running_chevron_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, node)| {
+            (node.text == "▸" && is_descendant_of(&mounted, id, running_summary_btn_id))
+                .then_some(id)
+        })
+        .context("missing collapsed chevron '▸' inside 'Running 3 tools' summary_btn")?;
+
+    let btn_rect = check_bounded(
+        &mounted,
+        running_summary_btn_id,
+        "running tool-group summary_btn",
+    )?;
+    let text_rect = check_bounded(
+        &mounted,
+        running_summary_text_id,
+        "running tool-group summary text",
+    )?;
+    let elapsed_rect = check_bounded(&mounted, elapsed_id, "running tool-group elapsed timer")?;
+    let chevron_rect = check_bounded(&mounted, running_chevron_id, "running tool-group chevron")?;
     ensure!(
         text_rect.3 <= 24.0 && btn_rect.3 <= 32.0,
         "running tool-group header must stay single-line (text_h={}, btn_h={})",
@@ -1293,26 +1349,191 @@ fn verify_chat_running_command_geometry(now_ms: u64, trace: &mut EventTrace) -> 
         btn_rect.3
     );
 
-    // Duplicated `Running <cmd>…` streaming footer is intentionally suppressed
-    // while a running tool group already displays the active command.
-    ensure!(
-        !mounted
-            .nodes
-            .values()
-            .any(|node| node.text == expected_streaming_phase),
-        "duplicated streaming phase footer {expected_streaming_phase:?} must NOT render while running tool group is visible"
-    );
-
-    let short_tool_id = mounted
+    // Both 1-tool completed messages must render collapsed as count-only "Ran 1 tool" with "✓" + "▸".
+    let mut single_summary_ids: Vec<(f32, NodeId, NodeId)> = mounted
         .nodes
         .iter()
-        .find_map(|(&id, node)| (node.text == "git diff").then_some(id))
-        .context("missing short completed tool summary 'git diff'")?;
-    let short_rect = check_bounded(short_tool_id, "short completed tool summary")?;
+        .filter_map(|(&id, node)| {
+            if node.text == expected_single_summary {
+                let btn = interactive_ancestor(&mounted, id)?;
+                let y = mounted.abs_rect(btn).map(|r| r.1).unwrap_or(0.0);
+                Some((y, id, btn))
+            } else {
+                None
+            }
+        })
+        .collect();
+    single_summary_ids.sort_by(|a, b| a.0.total_cmp(&b.0));
     ensure!(
-        short_rect.2 > 20.0,
-        "short completed tool summary collapsed unexpectedly: width={}",
-        short_rect.2
+        single_summary_ids.len() == 2,
+        "expected exactly 2 collapsed 'Ran 1 tool' headers, found {}: texts={collapsed_texts:?}",
+        single_summary_ids.len()
+    );
+    let (_, short_single_text_id, short_single_btn_id) = single_summary_ids[0];
+    let (_, long_single_text_id, long_single_btn_id) = single_summary_ids[1];
+    let short_rect = check_bounded(&mounted, short_single_text_id, "short 1-tool summary")?;
+    let _long_single_rect = check_bounded(&mounted, long_single_text_id, "long 1-tool summary")?;
+    ensure!(
+        short_rect.2 > 20.0 && short_rect.3 <= 24.0,
+        "1-tool collapsed summary geometry invalid: {short_rect:?}"
+    );
+    ensure!(
+        mounted.nodes.iter().any(|(&id, n)| {
+            n.text == "✓" && is_descendant_of(&mounted, id, short_single_btn_id)
+        }),
+        "1-tool completed summary must show '✓' glyph"
+    );
+
+    // 2. Expand 1-tool short view ("git diff") -> full tool name, unclipped status pill, args, output!
+    ensure!(
+        core.component_event(short_single_btn_id, EventKind::Press, &EventPayload::None),
+        "failed to press short 1-tool summary button"
+    );
+    mounted.pump_with_layout(&mut core, &clock)?;
+    let short_tool_name_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, n)| (n.text == "git diff").then_some(id))
+        .context("expanded 1-tool view missing full tool name 'git diff'")?;
+    let _ = check_bounded(&mounted, short_tool_name_id, "expanded 1-tool name")?;
+    let completed_pill_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, n)| (n.text == "Completed").then_some(id))
+        .context("expanded 1-tool view missing 'Completed' status pill")?;
+    let pill_rect = check_bounded(&mounted, completed_pill_id, "expanded 1-tool status pill")?;
+    ensure!(
+        pill_rect.2 >= 40.0 && pill_rect.3 <= 28.0,
+        "expanded 1-tool status pill clipped or wrapped: {pill_rect:?}"
+    );
+    ensure!(
+        mounted.nodes.values().any(|n| n.text == "Arguments")
+            && mounted.nodes.values().any(|n| n.text.contains("--stat"))
+            && mounted.nodes.values().any(|n| n.text == "Output")
+            && mounted
+                .nodes
+                .values()
+                .any(|n| n.text.contains("clean-diff-output")),
+        "expanded 1-tool view must render Arguments, args payload, Output, and output payload"
+    );
+
+    // 3. Expand 1-tool 200-char command view -> bounded header with unclipped 'Completed' pill + args + output!
+    ensure!(
+        core.component_event(long_single_btn_id, EventKind::Press, &EventPayload::None),
+        "failed to press 200-char 1-tool summary button"
+    );
+    mounted.pump_with_layout(&mut core, &clock)?;
+    let long_single_name_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, n)| (n.text == long_cmd).then_some(id))
+        .context("expanded 200-char 1-tool view missing full command")?;
+    let _ = check_bounded(
+        &mounted,
+        long_single_name_id,
+        "expanded 200-char 1-tool name",
+    )?;
+    let completed_pills: Vec<NodeId> = mounted
+        .nodes
+        .iter()
+        .filter_map(|(&id, n)| (n.text == "Completed").then_some(id))
+        .collect();
+    ensure!(
+        completed_pills.len() == 2,
+        "both expanded 1-tool views must render unclipped 'Completed' status pills, got {}",
+        completed_pills.len()
+    );
+    for pid in completed_pills {
+        let r = check_bounded(&mounted, pid, "expanded 1-tool Completed pill")?;
+        ensure!(
+            r.2 >= 40.0 && r.3 <= 28.0,
+            "expanded 1-tool Completed pill clipped with 200-char command: {r:?}"
+        );
+    }
+    ensure!(
+        mounted
+            .nodes
+            .values()
+            .any(|n| n.text.contains("long-single-arg"))
+            && mounted
+                .nodes
+                .values()
+                .any(|n| n.text.contains("long-single-output")),
+        "expanded 200-char 1-tool view must render args and output"
+    );
+
+    // 4. Expand N-tool active view ("Running 3 tools") -> renders all 3 tool rows, bounded + expandable args/output!
+    ensure!(
+        core.component_event(
+            running_summary_btn_id,
+            EventKind::Press,
+            &EventPayload::None
+        ),
+        "failed to press 'Running 3 tools' summary button"
+    );
+    mounted.pump_with_layout(&mut core, &clock)?;
+    ensure!(
+        mounted.nodes.iter().any(|(&id, n)| {
+            n.text == "▾" && is_descendant_of(&mounted, id, running_summary_btn_id)
+        }),
+        "expanding 'Running 3 tools' must flip chevron to '▾'"
+    );
+    for row_name in ["git status", "cargo check"] {
+        let row_id = mounted
+            .nodes
+            .iter()
+            .find_map(|(&id, n)| (n.text == row_name).then_some(id))
+            .with_context(|| format!("expanded N-tool view missing tool row {row_name:?}"))?;
+        let _ = check_bounded(&mounted, row_id, row_name)?;
+    }
+    let long_row_ids: Vec<NodeId> = mounted
+        .nodes
+        .iter()
+        .filter_map(|(&id, n)| (n.text == long_cmd).then_some(id))
+        .collect();
+    ensure!(
+        long_row_ids.len() == 2,
+        "expected long_cmd in both expanded 1-tool view and expanded N-tool row, found {}",
+        long_row_ids.len()
+    );
+    for &lid in &long_row_ids {
+        let _ = check_bounded(&mounted, lid, "expanded N-tool long_cmd row")?;
+    }
+    // Expand the cargo check row and long running row inside the N-tool group to verify args & output.
+    let cargo_row_btn = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, n)| (n.text == "cargo check").then_some(id))
+        .and_then(|id| interactive_ancestor(&mounted, id))
+        .context("missing interactive row button for 'cargo check'")?;
+    ensure!(
+        core.component_event(cargo_row_btn, EventKind::Press, &EventPayload::None),
+        "failed to expand 'cargo check' row"
+    );
+    mounted.pump_with_layout(&mut core, &clock)?;
+    ensure!(
+        mounted
+            .nodes
+            .values()
+            .any(|n| n.text.contains("check-ok-output")),
+        "expanding 'cargo check' row inside N-tool view must render its output"
+    );
+    let long_running_row_btn = long_row_ids
+        .iter()
+        .filter_map(|&id| interactive_ancestor(&mounted, id))
+        .next()
+        .context("missing interactive row button for 200-char running row")?;
+    ensure!(
+        core.component_event(long_running_row_btn, EventKind::Press, &EventPayload::None),
+        "failed to expand 200-char running row"
+    );
+    mounted.pump_with_layout(&mut core, &clock)?;
+    ensure!(
+        mounted
+            .nodes
+            .values()
+            .any(|n| n.text.contains("long-running-arg")),
+        "expanding 200-char running row inside N-tool view must render its arguments"
     );
 
     trace.record_actor(
@@ -1324,13 +1545,920 @@ fn verify_chat_running_command_geometry(now_ms: u64, trace: &mut EventTrace) -> 
             "chat_right": chat_right,
             "summary_btn_right": btn_rect.0 + btn_rect.2,
             "summary_text_w": text_rect.2,
-            "count_right": count_rect.0 + count_rect.2,
+            "elapsed_right": elapsed_rect.0 + elapsed_rect.2,
             "chevron_right": chevron_rect.0 + chevron_rect.2,
             "short_tool_w": short_rect.2,
+            "pill_w": pill_rect.2,
         })
         .to_string(),
     );
     record_coverage_hit(CHAT_RUNNING_CMD_COVERAGE);
+    record_coverage_hit(TOOL_CALL_COLLAPSED_EXPANDED_COVERAGE);
+    Ok(())
+}
+
+fn verify_desktop_tool_call_zero_flicker(
+    seed: u64,
+    start_ms: u64,
+    trace: &mut EventTrace,
+) -> Result<()> {
+    type FlickerAct = Box<dyn FnOnce(Ui) + Send>;
+
+    #[derive(Default)]
+    struct FlickerDriverState {
+        next: Option<FlickerAct>,
+    }
+    type FlickerDriver = SimPropHandle<FlickerDriverState>;
+
+    #[derive(Clone, PartialEq, Props)]
+    struct FlickerProbeProps {
+        #[prop(default)]
+        start_ms: Prop<u64>,
+        #[prop(default)]
+        sim_clock: Prop<SimPropHandle<Arc<AtomicU64>>>,
+        #[prop(default)]
+        driver: Prop<FlickerDriver>,
+    }
+
+    #[component]
+    fn DesktopToolFlickerProbe(props: FlickerProbeProps) -> impl IntoElement {
+        canban_ui_kit::tokens::install_theme();
+        let start_ms = props.start_ms.get_untracked();
+        let sim_clock = Arc::clone(&*props.sim_clock.get_untracked().lock());
+        let driver = props.driver.get_untracked();
+        let ui = Ui::with_clock(move || sim_clock.load(Ordering::Relaxed));
+        ui.page.set("chats".into());
+        ui.project.set(PROJECT.into());
+        ui.onboarded.set(true);
+        ui.snapshot_ready.set(true);
+        ui.snapshot.set(snapshot(start_ms));
+        ui.hosts.set(vec![host("local", "Desktop", start_ms)]);
+        ui.chats.selected_thread.set(MAIN_THREAD_ID.into());
+        view()
+            .w(px(640.))
+            .h(px(900.))
+            .relative()
+            .child(
+                view()
+                    .absolute()
+                    .label("__desktop_flicker_act")
+                    .on_press(move |_: &()| {
+                        let act = driver.lock().next.take();
+                        if let Some(f) = act {
+                            f(ui);
+                        }
+                    }),
+            )
+            .child(chats::screen(ui))
+    }
+
+    let long_cmd = long_running_command_200();
+    let sample_cmds: [&str; 6] = [
+        "rg",
+        "git diff",
+        "bash",
+        "cargo test --workspace",
+        "rg -n summarize_tool_call_group crates/",
+        long_cmd.as_str(),
+    ];
+    let forbidden_leaks: [&str; 6] = [
+        "rg",
+        "git diff",
+        "bash",
+        "cargo test",
+        "summarize_tool_call_group",
+        &long_cmd[..32],
+    ];
+
+    let mut rng = StdRng::seed_from_u64(seed ^ 0xD35C_F11C_0001);
+    let mut sim_now_ms = start_ms;
+    let clock_atomic = Arc::new(AtomicU64::new(sim_now_ms));
+    let clock_handle = SimPropHandle::new(Arc::clone(&clock_atomic));
+    let driver = FlickerDriver::default();
+
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(sim_now_ms));
+    let base_instant = clock.now();
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(640.), px(900.)));
+    core.set_components(nsh_base::registry());
+    core.set_tree_order_tracking(true);
+    let probe_driver = driver.clone();
+    let probe_clock = clock_handle.clone();
+    core.mount_root(&Root::new::<DesktopToolFlickerProbe>(move || {
+        FlickerProbeProps {
+            start_ms: start_ms.into(),
+            sim_clock: probe_clock.clone().into(),
+            driver: probe_driver.clone().into(),
+        }
+    }));
+    let mut mounted = Mounted::default();
+    mounted
+        .pump_changes(&mut core, &clock)
+        .context("initial mount of DesktopToolFlickerProbe")?;
+
+    let apply = |core: &mut Core<ApproxTextEngine>,
+                 mounted: &mut Mounted,
+                 clock: &Clock,
+                 clock_atomic: &Arc<AtomicU64>,
+                 now_ms: u64,
+                 act: FlickerAct|
+     -> Result<()> {
+        clock_atomic.store(now_ms, Ordering::Relaxed);
+        clock.advance_to(base_instant + Duration::from_millis(now_ms.saturating_sub(start_ms)));
+        driver.lock().next = Some(act);
+        mounted.press_label(core, clock, "__desktop_flicker_act")?;
+        mounted.pump_with_layout(core, clock)?;
+        Ok(())
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum GroupVisualPhase {
+        None,
+        Running,
+        Completed,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum FooterVisualPhase {
+        None,
+        Thinking,
+        RunningTools,
+        AwaitingApproval,
+        Writing,
+    }
+
+    let extract_ui_phases = |m: &Mounted| -> (Option<String>, GroupVisualPhase, FooterVisualPhase) {
+        let texts: Vec<&str> = m
+            .nodes
+            .values()
+            .map(|n| n.text.as_str())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let group_label = texts
+            .iter()
+            .find(|t| t.starts_with("Running ") && (t.ends_with(" tool") || t.ends_with(" tools")))
+            .or_else(|| {
+                texts.iter().find(|t| {
+                    t.starts_with("Ran ")
+                        && (t.ends_with(" tool")
+                            || t.ends_with(" tools")
+                            || t.ends_with(" failed)"))
+                })
+            })
+            .map(|s| (*s).to_owned());
+        let group_phase = match group_label.as_deref() {
+            Some(l) if l.starts_with("Running ") => GroupVisualPhase::Running,
+            Some(l) if l.starts_with("Ran ") => GroupVisualPhase::Completed,
+            _ => GroupVisualPhase::None,
+        };
+        let footer_phase = if texts.contains(&"Awaiting approval") {
+            FooterVisualPhase::AwaitingApproval
+        } else if texts.contains(&"Thinking…") {
+            FooterVisualPhase::Thinking
+        } else if texts.contains(&"Running tools…") {
+            FooterVisualPhase::RunningTools
+        } else if texts.contains(&"Writing…") {
+            FooterVisualPhase::Writing
+        } else {
+            FooterVisualPhase::None
+        };
+        (group_label, group_phase, footer_phase)
+    };
+
+    let assert_no_cmd_leak = |m: &Mounted, step_desc: &str| -> Result<()> {
+        for n in m.nodes.values() {
+            if n.text.is_empty() {
+                continue;
+            }
+            for leak in forbidden_leaks {
+                ensure!(
+                    !n.text.contains(leak),
+                    "Desktop collapsed/footer leaked command token {leak:?} at {step_desc}: rendered text={:?}",
+                    n.text
+                );
+            }
+        }
+        Ok(())
+    };
+
+    let user_msg = ChatMessage {
+        id: "flicker-user-1".into(),
+        thread_id: MAIN_THREAD_ID.into(),
+        sequence: 1,
+        client_request_key: None,
+        sender_kind: ChatSenderKind::User,
+        sender_id: "user".into(),
+        profile_id: None,
+        external_sender: None,
+        parts: vec![ChatContentPart::Text {
+            text: "Audit workspace across 50 steps".into(),
+        }],
+        status: ChatMessageStatus::Completed,
+        created_at: start_ms - 1_000,
+        updated_at: start_ms - 1_000,
+    };
+
+    let mut snap = snapshot(start_ms);
+    if let Some(t) = snap
+        .chat_threads
+        .iter_mut()
+        .find(|t| t.id == MAIN_THREAD_ID)
+    {
+        t.active_acp_state = Some(AcpSessionState::Running);
+    }
+
+    let mut burst_msg = ChatMessage {
+        id: "flicker-bot-50".into(),
+        thread_id: MAIN_THREAD_ID.into(),
+        sequence: 2,
+        client_request_key: None,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: MAIN_BOT_ID.into(),
+        profile_id: None,
+        external_sender: None,
+        parts: Vec::new(),
+        status: ChatMessageStatus::Streaming,
+        created_at: start_ms,
+        updated_at: start_ms,
+    };
+
+    let mut group_timeline: Vec<(GroupVisualPhase, u64)> = Vec::new();
+    let mut footer_timeline: Vec<(FooterVisualPhase, u64)> = Vec::new();
+    let mut record_timeline = |gp: GroupVisualPhase, fp: FooterVisualPhase, ts: u64| {
+        if group_timeline.last().map(|(p, _)| *p) != Some(gp) {
+            group_timeline.push((gp, ts));
+        }
+        if footer_timeline.last().map(|(p, _)| *p) != Some(fp) {
+            footer_timeline.push((fp, ts));
+        }
+    };
+
+    let mut observed_labels: Vec<String> = Vec::new();
+    let mut steps_sampled: u64 = 0;
+
+    let push_state = |core: &mut Core<ApproxTextEngine>,
+                      mounted: &mut Mounted,
+                      clock: &Clock,
+                      clock_atomic: &Arc<AtomicU64>,
+                      now_ms: u64,
+                      snap: &Snapshot,
+                      msgs: &[ChatMessage]|
+     -> Result<()> {
+        let snap_clone = snap.clone();
+        let msgs_clone = msgs.to_vec();
+        apply(
+            core,
+            mounted,
+            clock,
+            clock_atomic,
+            now_ms,
+            Box::new(move |ui| {
+                batch(move || {
+                    ui.runtime_clock.set(now_ms);
+                    ui.snapshot.set(snap_clone);
+                    ui.chats.threads.update(|map| {
+                        let hw = msgs_clone.iter().map(|m| m.sequence).max().unwrap_or(0);
+                        map.insert(
+                            MAIN_THREAD_ID.into(),
+                            chats::state::ThreadMessagesState {
+                                messages: msgs_clone,
+                                loading: false,
+                                initialized: true,
+                                highwater_sequence: hw,
+                                error: String::new(),
+                            },
+                        );
+                    });
+                });
+            }),
+        )
+    };
+
+    // Drive 50 back-to-back tool calls with seed-randomized <500ms run & gap timings.
+    for tool_idx in 1..=50_usize {
+        let cmd_name = sample_cmds[(tool_idx - 1 + (seed as usize)) % sample_cmds.len()].to_owned();
+        let tool_id = format!("burst-tc-{tool_idx}");
+        let expected_noun = if tool_idx == 1 { "tool" } else { "tools" };
+        let expected_label = format!("Running {tool_idx} {expected_noun}");
+
+        // (a) Tool starts (`status: "running"`)
+        burst_msg.parts.push(ChatContentPart::ToolCall {
+            id: tool_id,
+            name: cmd_name,
+            arguments: json!({"step": tool_idx, "cmd": "bash -c rg"}),
+            status: "running".into(),
+            output: None,
+            error: None,
+        });
+        burst_msg.updated_at = sim_now_ms;
+        let msgs = vec![user_msg.clone(), burst_msg.clone()];
+
+        // Sample production projections on start
+        let summary = chats::state::summarize_tool_call_group(&burst_msg.parts, true, true);
+        ensure!(
+            summary.tool_count == tool_idx
+                && summary.is_active
+                && summary.has_in_progress_tool
+                && summary.label == expected_label,
+            "Desktop start projection mismatch at tool {tool_idx}: {summary:?}"
+        );
+        ensure!(
+            chats::state::is_trailing_tool_group_active(&burst_msg),
+            "is_trailing_tool_group_active must be true on tool {tool_idx} start"
+        );
+        ensure!(
+            chats::state::effective_tool_call_status("running", true) == "running",
+            "effective_tool_call_status must preserve 'running' while streaming"
+        );
+        let phase = chats::state::streaming_phase_and_start(&snap, MAIN_THREAD_ID, &msgs);
+        ensure!(
+            phase.as_ref().map(|(p, _)| p.as_str()) == Some("Running tools…"),
+            "streaming_phase_and_start mismatch at tool {tool_idx} start: {phase:?}"
+        );
+
+        push_state(
+            &mut core,
+            &mut mounted,
+            &clock,
+            &clock_atomic,
+            sim_now_ms,
+            &snap,
+            &msgs,
+        )?;
+        assert_no_cmd_leak(&mounted, &format!("tool {tool_idx} start"))?;
+        let (lbl, gp, fp) = extract_ui_phases(&mounted);
+        ensure!(
+            lbl.as_deref() == Some(expected_label.as_str())
+                && gp == GroupVisualPhase::Running
+                && fp == FooterVisualPhase::None,
+            "Desktop UI mismatch at tool {tool_idx} start: lbl={lbl:?} gp={gp:?} fp={fp:?}"
+        );
+        if observed_labels.last() != Some(&expected_label) {
+            observed_labels.push(expected_label.clone());
+        }
+        record_timeline(gp, fp, sim_now_ms);
+        steps_sampled += 1;
+
+        // (b) Tool runs for 20ms..180ms (seed RNG) and completes (`status: "completed"`)
+        let run_dur_ms: u64 = rng.random_range(20..=180);
+        sim_now_ms += run_dur_ms;
+        if let Some(ChatContentPart::ToolCall { status, output, .. }) = burst_msg.parts.last_mut() {
+            *status = "completed".into();
+            *output = Some(json!("ok"));
+        }
+        burst_msg.updated_at = sim_now_ms;
+        let msgs = vec![user_msg.clone(), burst_msg.clone()];
+
+        let summary_done = chats::state::summarize_tool_call_group(&burst_msg.parts, true, true);
+        ensure!(
+            summary_done.tool_count == tool_idx
+                && summary_done.is_active
+                && !summary_done.has_in_progress_tool
+                && summary_done.label == expected_label,
+            "Desktop tool-complete projection must hold active '{expected_label}' across inter-tool gap: {summary_done:?}"
+        );
+        ensure!(
+            chats::state::is_trailing_tool_group_active(&burst_msg),
+            "is_trailing_tool_group_active must stay true immediately after tool {tool_idx} completes"
+        );
+        push_state(
+            &mut core,
+            &mut mounted,
+            &clock,
+            &clock_atomic,
+            sim_now_ms,
+            &snap,
+            &msgs,
+        )?;
+        assert_no_cmd_leak(&mounted, &format!("tool {tool_idx} complete"))?;
+        let (lbl, gp, fp) = extract_ui_phases(&mounted);
+        ensure!(
+            lbl.as_deref() == Some(expected_label.as_str())
+                && gp == GroupVisualPhase::Running
+                && fp == FooterVisualPhase::None,
+            "Desktop <500ms flicker detected on tool {tool_idx} complete! lbl={lbl:?} gp={gp:?} fp={fp:?}"
+        );
+        record_timeline(gp, fp, sim_now_ms);
+        steps_sampled += 1;
+
+        // Mid-burst WaitingPermission parity check at tool 25 (must show "Awaiting approval", never "Thinking…")
+        if tool_idx == 25 {
+            sim_now_ms += 40;
+            if let Some(t) = snap
+                .chat_threads
+                .iter_mut()
+                .find(|t| t.id == MAIN_THREAD_ID)
+            {
+                t.active_acp_state = Some(AcpSessionState::WaitingPermission);
+            }
+            let phase_wp = chats::state::streaming_phase_and_start(&snap, MAIN_THREAD_ID, &msgs);
+            ensure!(
+                phase_wp.as_ref().map(|(p, _)| p.as_str()) == Some("Awaiting approval"),
+                "Desktop WaitingPermission projection must be 'Awaiting approval', got {phase_wp:?}"
+            );
+            push_state(
+                &mut core,
+                &mut mounted,
+                &clock,
+                &clock_atomic,
+                sim_now_ms,
+                &snap,
+                &msgs,
+            )?;
+            assert_no_cmd_leak(&mounted, "tool 25 WaitingPermission")?;
+            let (lbl_wp, gp_wp, fp_wp) = extract_ui_phases(&mounted);
+            ensure!(
+                lbl_wp.as_deref() == Some(expected_label.as_str())
+                    && gp_wp == GroupVisualPhase::Running
+                    && fp_wp == FooterVisualPhase::AwaitingApproval,
+                "Desktop WaitingPermission must show 'Awaiting approval' without flashing 'Thinking…': lbl={lbl_wp:?} gp={gp_wp:?} fp={fp_wp:?}"
+            );
+            record_timeline(gp_wp, fp_wp, sim_now_ms);
+            steps_sampled += 1;
+
+            // Resume running after permission granted
+            sim_now_ms += 40;
+            if let Some(t) = snap
+                .chat_threads
+                .iter_mut()
+                .find(|t| t.id == MAIN_THREAD_ID)
+            {
+                t.active_acp_state = Some(AcpSessionState::Running);
+            }
+            push_state(
+                &mut core,
+                &mut mounted,
+                &clock,
+                &clock_atomic,
+                sim_now_ms,
+                &snap,
+                &msgs,
+            )?;
+            let (lbl_res, gp_res, fp_res) = extract_ui_phases(&mounted);
+            ensure!(
+                lbl_res.as_deref() == Some(expected_label.as_str())
+                    && gp_res == GroupVisualPhase::Running
+                    && fp_res == FooterVisualPhase::None,
+                "Desktop resume after WaitingPermission must suppress footer cleanly: lbl={lbl_res:?} gp={gp_res:?} fp={fp_res:?}"
+            );
+            record_timeline(gp_res, fp_res, sim_now_ms);
+            steps_sampled += 1;
+        }
+
+        // (c) Inter-tool gap (30ms..150ms total, including empty/whitespace Text and Thinking frames!)
+        if tool_idx < 50 {
+            let total_gap_ms: u64 = rng.random_range(30..=150);
+            let gap_part_1 = total_gap_ms / 3;
+            let gap_part_2 = total_gap_ms / 3;
+            let gap_part_3 = total_gap_ms - gap_part_1 - gap_part_2;
+
+            // Empty/whitespace Text frame
+            sim_now_ms += gap_part_1;
+            burst_msg.parts.push(ChatContentPart::Text {
+                text: "  \n\t ".into(),
+            });
+            burst_msg.updated_at = sim_now_ms;
+            let msgs_ws = vec![user_msg.clone(), burst_msg.clone()];
+            ensure!(
+                chats::state::is_trailing_tool_group_active(&burst_msg),
+                "whitespace Text frame must NOT break trailing tool group at tool {tool_idx}"
+            );
+            push_state(
+                &mut core,
+                &mut mounted,
+                &clock,
+                &clock_atomic,
+                sim_now_ms,
+                &snap,
+                &msgs_ws,
+            )?;
+            assert_no_cmd_leak(&mounted, &format!("tool {tool_idx} empty Text gap"))?;
+            let (lbl_ws, gp_ws, fp_ws) = extract_ui_phases(&mounted);
+            ensure!(
+                lbl_ws.as_deref() == Some(expected_label.as_str())
+                    && gp_ws == GroupVisualPhase::Running
+                    && fp_ws == FooterVisualPhase::None,
+                "Desktop <500ms flicker on empty Text gap after tool {tool_idx}: lbl={lbl_ws:?} gp={gp_ws:?} fp={fp_ws:?}"
+            );
+            record_timeline(gp_ws, fp_ws, sim_now_ms);
+            steps_sampled += 1;
+
+            // Thinking frame
+            sim_now_ms += gap_part_2;
+            burst_msg.parts.push(ChatContentPart::Thinking {
+                text: format!("Planning next tool call after step {tool_idx}"),
+            });
+            burst_msg.updated_at = sim_now_ms;
+            let msgs_th = vec![user_msg.clone(), burst_msg.clone()];
+            ensure!(
+                chats::state::is_trailing_tool_group_active(&burst_msg),
+                "Thinking frame must NOT break trailing tool group at tool {tool_idx}"
+            );
+            push_state(
+                &mut core,
+                &mut mounted,
+                &clock,
+                &clock_atomic,
+                sim_now_ms,
+                &snap,
+                &msgs_th,
+            )?;
+            assert_no_cmd_leak(&mounted, &format!("tool {tool_idx} Thinking gap"))?;
+            let (lbl_th, gp_th, fp_th) = extract_ui_phases(&mounted);
+            ensure!(
+                lbl_th.as_deref() == Some(expected_label.as_str())
+                    && gp_th == GroupVisualPhase::Running
+                    && fp_th == FooterVisualPhase::None,
+                "Desktop <500ms Thinking flicker after tool {tool_idx}: lbl={lbl_th:?} gp={gp_th:?} fp={fp_th:?}"
+            );
+            record_timeline(gp_th, fp_th, sim_now_ms);
+            steps_sampled += 1;
+
+            sim_now_ms += gap_part_3;
+        }
+    }
+
+    // (d) Final non-empty Text arrives while still Streaming -> single transition to "Ran 50 tools" + "Writing…"
+    sim_now_ms += 60;
+    burst_msg.parts.push(ChatContentPart::Text {
+        text: "Completed all 50 deterministic verification checks.".into(),
+    });
+    burst_msg.updated_at = sim_now_ms;
+    let msgs_final_stream = vec![user_msg.clone(), burst_msg.clone()];
+    ensure!(
+        !chats::state::is_trailing_tool_group_active(&burst_msg),
+        "non-empty final Text must end trailing tool group active state"
+    );
+    let phase_writing =
+        chats::state::streaming_phase_and_start(&snap, MAIN_THREAD_ID, &msgs_final_stream);
+    ensure!(
+        phase_writing.as_ref().map(|(p, _)| p.as_str()) == Some("Writing…"),
+        "streaming_phase_and_start with final Text must be 'Writing…', got {phase_writing:?}"
+    );
+    push_state(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &clock_atomic,
+        sim_now_ms,
+        &snap,
+        &msgs_final_stream,
+    )?;
+    assert_no_cmd_leak(&mounted, "final streaming text")?;
+    let (lbl_txt, gp_txt, fp_txt) = extract_ui_phases(&mounted);
+    ensure!(
+        lbl_txt.as_deref() == Some("Ran 50 tools")
+            && gp_txt == GroupVisualPhase::Completed
+            && fp_txt == FooterVisualPhase::Writing,
+        "Desktop final streaming text transition mismatch: lbl={lbl_txt:?} gp={gp_txt:?} fp={fp_txt:?}"
+    );
+    observed_labels.push("Ran 50 tools".to_owned());
+    record_timeline(gp_txt, fp_txt, sim_now_ms);
+    steps_sampled += 1;
+
+    // (e) Message transitions to Completed -> footer clears, group remains "Ran 50 tools"
+    sim_now_ms += 50;
+    burst_msg.status = ChatMessageStatus::Completed;
+    burst_msg.updated_at = sim_now_ms;
+    if let Some(t) = snap
+        .chat_threads
+        .iter_mut()
+        .find(|t| t.id == MAIN_THREAD_ID)
+    {
+        t.active_acp_state = None;
+    }
+    let msgs_done = vec![user_msg.clone(), burst_msg.clone()];
+    ensure!(
+        chats::state::streaming_phase_and_start(&snap, MAIN_THREAD_ID, &msgs_done).is_none(),
+        "completed thread must have no streaming phase"
+    );
+    push_state(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &clock_atomic,
+        sim_now_ms,
+        &snap,
+        &msgs_done,
+    )?;
+    assert_no_cmd_leak(&mounted, "message completed")?;
+    let (lbl_done, gp_done, fp_done) = extract_ui_phases(&mounted);
+    ensure!(
+        lbl_done.as_deref() == Some("Ran 50 tools")
+            && gp_done == GroupVisualPhase::Completed
+            && fp_done == FooterVisualPhase::None,
+        "Desktop completed message mismatch: lbl={lbl_done:?} gp={gp_done:?} fp={fp_done:?}"
+    );
+    record_timeline(gp_done, fp_done, sim_now_ms);
+    steps_sampled += 1;
+
+    // Verify monotonic label sequence: Running 1 tool -> Running 2 tools -> ... -> Running 50 tools -> Ran 50 tools
+    let mut expected_sequence: Vec<String> = (1..=50_usize)
+        .map(|i| {
+            let noun = if i == 1 { "tool" } else { "tools" };
+            format!("Running {i} {noun}")
+        })
+        .collect();
+    expected_sequence.push("Ran 50 tools".to_owned());
+    ensure!(
+        observed_labels == expected_sequence,
+        "Desktop collapsed label sequence was not strictly monotonic: observed_len={} expected_len={}",
+        observed_labels.len(),
+        expected_sequence.len()
+    );
+
+    // Hard <500ms flicker dwell timeline check across entire burst!
+    ensure!(
+        group_timeline.len() == 2
+            && group_timeline[0].0 == GroupVisualPhase::Running
+            && group_timeline[1].0 == GroupVisualPhase::Completed,
+        "Desktop group visual timeline must have exactly one Running -> Completed transition (ZERO <500ms flickers): {group_timeline:?}"
+    );
+    for win in group_timeline.windows(2) {
+        let dwell_ms = win[1].1.saturating_sub(win[0].1);
+        ensure!(
+            dwell_ms >= 500,
+            "Desktop group phase {:?} dwelled only {dwell_ms}ms (<500ms flicker): {group_timeline:?}",
+            win[0].0
+        );
+    }
+    ensure!(
+        !footer_timeline.iter().any(|(p, _)| matches!(
+            p,
+            FooterVisualPhase::Thinking | FooterVisualPhase::RunningTools
+        )),
+        "Desktop streaming footer must NEVER flash Thinking… or Running tools… during tool burst: {footer_timeline:?}"
+    );
+
+    // (f) Open ActionCard mid-stream WaitingPermission parity (without active_acp_state = WaitingPermission)
+    sim_now_ms += 100;
+    if let Some(t) = snap
+        .chat_threads
+        .iter_mut()
+        .find(|t| t.id == MAIN_THREAD_ID)
+    {
+        t.active_acp_state = Some(AcpSessionState::Running);
+    }
+    let action_card_msg = ChatMessage {
+        id: "flicker-action-card".into(),
+        thread_id: MAIN_THREAD_ID.into(),
+        sequence: 2,
+        client_request_key: None,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: MAIN_BOT_ID.into(),
+        profile_id: None,
+        external_sender: None,
+        parts: vec![
+            ChatContentPart::ToolCall {
+                id: "ac-tc-1".into(),
+                name: "bash".into(),
+                arguments: json!({"cmd": "rm -rf /tmp/demo"}),
+                status: "completed".into(),
+                output: Some(json!("ok")),
+                error: None,
+            },
+            ChatContentPart::ActionCard(ActionCard {
+                action_id: "act-perm-desktop-1".into(),
+                kind: "acp_permission".into(),
+                title: "Approve command execution".into(),
+                body: "Allow shell step".into(),
+                status: "open".into(),
+                options: Vec::new(),
+                resource_ref: None,
+                payload: json!({}),
+            }),
+        ],
+        status: ChatMessageStatus::Streaming,
+        created_at: sim_now_ms - 500,
+        updated_at: sim_now_ms,
+    };
+    let msgs_ac = vec![user_msg.clone(), action_card_msg];
+    let phase_ac = chats::state::streaming_phase_and_start(&snap, MAIN_THREAD_ID, &msgs_ac);
+    ensure!(
+        phase_ac.as_ref().map(|(p, _)| p.as_str()) == Some("Awaiting approval"),
+        "Desktop open ActionCard projection must be 'Awaiting approval', got {phase_ac:?}"
+    );
+    push_state(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &clock_atomic,
+        sim_now_ms,
+        &snap,
+        &msgs_ac,
+    )?;
+    let (_, _, fp_ac) = extract_ui_phases(&mounted);
+    ensure!(
+        fp_ac == FooterVisualPhase::AwaitingApproval,
+        "Desktop open ActionCard must render 'Awaiting approval' without flashing 'Thinking…', got {fp_ac:?}"
+    );
+
+    // (g) Failed tool counts: 1-tool failed & N-tool with K failed
+    sim_now_ms += 100;
+    if let Some(t) = snap
+        .chat_threads
+        .iter_mut()
+        .find(|t| t.id == MAIN_THREAD_ID)
+    {
+        t.active_acp_state = None;
+    }
+    let failed_single_parts = vec![ChatContentPart::ToolCall {
+        id: "fail-1".into(),
+        name: "bash".into(),
+        arguments: json!({}),
+        status: "failed".into(),
+        output: None,
+        error: Some("exit 1".into()),
+    }];
+    let fail_1_sum = chats::state::summarize_tool_call_group(&failed_single_parts, false, false);
+    ensure!(
+        fail_1_sum.label == "Ran 1 tool (1 failed)"
+            && fail_1_sum.failed_count == 1
+            && !fail_1_sum.is_active,
+        "1-tool failure summary mismatch: {fail_1_sum:?}"
+    );
+    let failed_multi_parts = vec![
+        ChatContentPart::ToolCall {
+            id: "fm-1".into(),
+            name: "rg".into(),
+            arguments: json!({}),
+            status: "completed".into(),
+            output: Some(json!("ok")),
+            error: None,
+        },
+        ChatContentPart::ToolCall {
+            id: "fm-2".into(),
+            name: "git diff".into(),
+            arguments: json!({}),
+            status: "failed".into(),
+            output: None,
+            error: Some("err".into()),
+        },
+        ChatContentPart::ToolCall {
+            id: "fm-3".into(),
+            name: "bash".into(),
+            arguments: json!({}),
+            status: "error".into(),
+            output: None,
+            error: Some("err".into()),
+        },
+        ChatContentPart::ToolCall {
+            id: "fm-4".into(),
+            name: long_cmd.clone(),
+            arguments: json!({}),
+            status: "completed".into(),
+            output: Some(json!("ok")),
+            error: None,
+        },
+    ];
+    let fail_multi_sum = chats::state::summarize_tool_call_group(&failed_multi_parts, false, false);
+    ensure!(
+        fail_multi_sum.label == "Ran 4 tools (2 failed)"
+            && fail_multi_sum.failed_count == 2
+            && !fail_multi_sum.is_active,
+        "N-tool failure summary mismatch: {fail_multi_sum:?}"
+    );
+    let failed_msg = ChatMessage {
+        id: "flicker-failed-4".into(),
+        thread_id: MAIN_THREAD_ID.into(),
+        sequence: 2,
+        client_request_key: None,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: MAIN_BOT_ID.into(),
+        profile_id: None,
+        external_sender: None,
+        parts: failed_multi_parts,
+        status: ChatMessageStatus::Completed,
+        created_at: sim_now_ms - 500,
+        updated_at: sim_now_ms,
+    };
+    push_state(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &clock_atomic,
+        sim_now_ms,
+        &snap,
+        &[user_msg.clone(), failed_msg],
+    )?;
+    assert_no_cmd_leak(&mounted, "failed N-tool message")?;
+    let (lbl_fail, gp_fail, _) = extract_ui_phases(&mounted);
+    ensure!(
+        lbl_fail.as_deref() == Some("Ran 4 tools (2 failed)")
+            && gp_fail == GroupVisualPhase::Completed,
+        "Desktop failed N-tool UI mismatch: lbl={lbl_fail:?} gp={gp_fail:?}"
+    );
+
+    // (h) Terminal messages (Completed / Interrupted / Failed) with orphaned `status: "running"` tool
+    for (idx, terminal_status) in [
+        ChatMessageStatus::Completed,
+        ChatMessageStatus::Interrupted,
+        ChatMessageStatus::Failed,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sim_now_ms += 100;
+        let orphan_parts = vec![ChatContentPart::ToolCall {
+            id: format!("orphan-tc-{idx}"),
+            name: "git diff".into(),
+            arguments: json!({}),
+            status: "running".into(),
+            output: None,
+            error: None,
+        }];
+        ensure!(
+            chats::state::effective_tool_call_status("running", false) == "interrupted",
+            "terminal orphaned 'running' tool must normalize to 'interrupted'"
+        );
+        let orphan_sum = chats::state::summarize_tool_call_group(&orphan_parts, false, false);
+        ensure!(
+            !orphan_sum.is_active
+                && !orphan_sum.has_in_progress_tool
+                && orphan_sum.label == "Ran 1 tool",
+            "terminal {terminal_status:?} orphaned running tool must render completed/interrupted (not Running): {orphan_sum:?}"
+        );
+        let orphan_msg = ChatMessage {
+            id: format!("flicker-orphan-{idx}"),
+            thread_id: MAIN_THREAD_ID.into(),
+            sequence: 2,
+            client_request_key: None,
+            sender_kind: ChatSenderKind::Bot,
+            sender_id: MAIN_BOT_ID.into(),
+            profile_id: None,
+            external_sender: None,
+            parts: orphan_parts,
+            status: terminal_status,
+            created_at: sim_now_ms - 500,
+            updated_at: sim_now_ms,
+        };
+        push_state(
+            &mut core,
+            &mut mounted,
+            &clock,
+            &clock_atomic,
+            sim_now_ms,
+            &snap,
+            &[user_msg.clone(), orphan_msg],
+        )?;
+        assert_no_cmd_leak(&mounted, &format!("terminal orphan {terminal_status:?}"))?;
+        let (lbl_orph, gp_orph, fp_orph) = extract_ui_phases(&mounted);
+        ensure!(
+            lbl_orph.as_deref() == Some("Ran 1 tool")
+                && gp_orph == GroupVisualPhase::Completed
+                && fp_orph == FooterVisualPhase::None,
+            "Desktop terminal {terminal_status:?} orphaned tool must never render Running: lbl={lbl_orph:?} gp={gp_orph:?} fp={fp_orph:?}"
+        );
+        // Expand the orphaned 1-tool group on the first terminal case and verify status pill is "Interrupted" (not "Running")
+        if idx == 0 {
+            let ran_btn = mounted
+                .nodes
+                .iter()
+                .find_map(|(&id, n)| (n.text == "Ran 1 tool").then_some(id))
+                .and_then(|id| {
+                    let mut c = mounted.nodes[&id].parent;
+                    while let Some(pid) = c {
+                        if mounted
+                            .nodes
+                            .get(&pid)
+                            .is_some_and(|p| p.interactive_excluding(Some(APPLY)))
+                        {
+                            return Some(pid);
+                        }
+                        c = mounted.nodes.get(&pid).and_then(|p| p.parent);
+                    }
+                    None
+                })
+                .context("missing interactive button for terminal orphaned 'Ran 1 tool'")?;
+            ensure!(
+                core.component_event(ran_btn, EventKind::Press, &EventPayload::None),
+                "failed to expand terminal orphaned 1-tool group"
+            );
+            mounted.pump_with_layout(&mut core, &clock)?;
+            ensure!(
+                mounted.nodes.values().any(|n| n.text == "Interrupted")
+                    && !mounted.nodes.values().any(|n| n.text == "Running"),
+                "expanded terminal orphaned running tool must render 'Interrupted' pill, never 'Running'"
+            );
+        }
+    }
+
+    trace.record_actor(
+        101,
+        sim_now_ms,
+        "Chats",
+        "desktop_tool_call_zero_flicker",
+        json!({
+            "seed": seed,
+            "tools": 50,
+            "steps_sampled": steps_sampled,
+            "total_elapsed_ms": sim_now_ms - start_ms,
+            "group_transitions": group_timeline.len(),
+            "footer_transitions": footer_timeline.len(),
+        })
+        .to_string(),
+    );
+    trace.mix_u64(steps_sampled ^ (sim_now_ms - start_ms));
+    record_coverage_hit(TOOL_CALL_ZERO_FLICKER_COVERAGE);
     Ok(())
 }
 

@@ -4389,7 +4389,9 @@ fn render_single_tool_row(
                     .font_family(MONO_FONT)
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .flex_shrink_0(),
+                    .max_w(Percentage(0.55))
+                    .min_w(px(0.))
+                    .truncate(),
             )
             .child(
                 muted(summary)
