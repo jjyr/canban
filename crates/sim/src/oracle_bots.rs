@@ -246,7 +246,22 @@ pub(crate) fn check_bots_invariants_cached(
             }
             let is_bot_direct_thread =
                 thread.id == canban_bots::MAIN_THREAD_ID || thread.id.starts_with("thread:bot:");
+            let mut saw_completed_non_user = false;
             for msg in &messages {
+                if msg.sender_kind != ChatSenderKind::User
+                    && msg.status == ChatMessageStatus::Completed
+                {
+                    saw_completed_non_user = true;
+                    ensure!(
+                        !msg.parts.is_empty(),
+                        "[{host_name}] SESSION COMPLETENESS VIOLATION: completed non-user message '{}' (seq={}, sender={:?}, owner={:?}) in thread '{}' has empty parts (ghost/swallowed reply!)",
+                        msg.id,
+                        msg.sequence,
+                        msg.sender_kind,
+                        thread.owner,
+                        thread.id
+                    );
+                }
                 if is_bot_direct_thread {
                     ensure!(
                         msg.sender_kind != ChatSenderKind::External,
@@ -405,6 +420,9 @@ pub(crate) fn check_bots_invariants_cached(
                         _ => {}
                     }
                 }
+            }
+            if saw_completed_non_user {
+                world.hit("oracle.session_completeness_no_empty_completed_checked");
             }
             let read_seq = page
                 .get("read_cursor")
@@ -1980,6 +1998,46 @@ fn check_orchestration_db_invariants(
         world.hit("oracle.orchestration_db_checked");
     }
 
+    // 2b. Zero coordinator self-hijack invariant:
+    //     Parent/coordinator `agent_message_chunk` and `agent_thought_chunk` frames MUST NEVER
+    //     be swallowed into `agent_run_items` on a `coordinator` run row or any `agent_runs` row
+    //     sharing its thread's parent `acp_sessions.provider_session_id`.
+    let mut hijack_stmt = conn.prepare(
+        "SELECT COALESCE(ari.provider_item_id, CAST(ari.sequence AS TEXT)), ar.id, ar.thread_id, ari.kind, COALESCE(ari.detail, '')
+         FROM agent_run_items ari
+         JOIN agent_runs ar ON ar.id = ari.run_id
+         WHERE ari.kind IN ('agent_message_chunk', 'agent_thought_chunk')
+           AND (
+             ar.roster_name = 'coordinator'
+             OR LOWER(ar.role) = 'coordinator'
+             OR EXISTS (
+               SELECT 1 FROM acp_sessions s
+               WHERE s.thread_id = ar.thread_id
+                 AND s.provider_session_id IS NOT NULL
+                 AND s.provider_session_id = ar.provider_session_id
+             )
+           )
+         LIMIT 5",
+    )?;
+    let hijacked: Vec<(String, String, String, String, String)> = hijack_stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    ensure!(
+        hijacked.is_empty(),
+        "[{host_name}] COORDINATOR SELF-HIJACK VIOLATION: parent agent_message_chunk/agent_thought_chunk was swallowed into coordinator agent_run_items: {hijacked:?}"
+    );
+    if !parents.is_empty() || swarm_count > 0 {
+        world.hit("oracle.zero_coordinator_hijack_checked");
+    }
+
     // 3. `Snapshot.chat_threads[].active_orchestration` DB parity.
     for thread in &snap.chat_threads {
         let active_subagents: i64 = conn.query_row(
@@ -2041,11 +2099,48 @@ fn check_orchestration_db_invariants(
     Ok(())
 }
 
-/// Universal quiescence reboot invariants for Bot/Chat/ACP state:
+fn classify_session_owner_kind(owner: &ThreadOwner, thread_id: &str) -> &'static str {
+    match owner {
+        ThreadOwner::Resource(r) if r.kind == "conversation" => "conversation",
+        ThreadOwner::Resource(r) if r.kind == "card" => "task",
+        ThreadOwner::Bot { .. } => "bot",
+        ThreadOwner::Resource(_) => {
+            if thread_id.starts_with("thread:card:") {
+                "task"
+            } else if thread_id.starts_with("thread:conv:") {
+                "conversation"
+            } else {
+                "bot"
+            }
+        }
+    }
+}
+
+fn combined_message_text(msg: &ChatMessage) -> String {
+    let mut out = String::new();
+    for part in &msg.parts {
+        if let ChatContentPart::Text { text } = part {
+            out.push_str(text);
+        }
+    }
+    out
+}
+
+/// Universal quiescence session-completeness & reboot invariants for Conversation, Task (Card),
+/// Bot, and External Channel threads:
 /// when a live server has zero in-flight ACP prompts and zero open permission actions at
 /// quiescence, enforces:
 /// 1. Zero `ChatMessage` rows remain stuck in `ChatMessageStatus::Streaming`.
 /// 2. Zero `AcpSessionRecord` rows remain in an active state (`state.is_active()`).
+/// 3. Zero `Completed` non-user `ChatMessage` rows have empty `parts` across Conversation, Task,
+///    and Bot threads.
+/// 4. ACP Wire-to-Chat Reply Completeness: every untainted parent-session `agent_message_chunk`
+///    emitted on the wire by `SimAcpTransport` (active-turn AND post-turn idle unsolicited) for
+///    any surviving Conversation / Task / Bot thread without storage faults or interrupted/failed
+///    session state appears in that thread's persisted `ChatMessage` `Text` parts.
+/// 5. External Channel Reply Completeness: on non-faulted enabled channel accounts with zero
+///    injected send faults, every `Completed` non-empty `Bot` reply in `thread:channel:...` was
+///    acked (`channel_delivery_acked:<msg_id>`) and delivered to `SimChannelTransport`.
 pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
     world: &SimWorld,
     cache: &StepSnapshotCache,
@@ -2084,6 +2179,10 @@ pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
             );
         }
 
+        let mut messages_by_thread: BTreeMap<
+            String,
+            (&canban_bots::ChatThreadSummary, Vec<ChatMessage>),
+        > = BTreeMap::new();
         for thread in &snap.chat_threads {
             let page = server.call(
                 "chat.messages.list",
@@ -2091,6 +2190,7 @@ pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
             )?;
             let messages: Vec<ChatMessage> =
                 serde_json::from_value(page.get("messages").cloned().unwrap_or_else(|| json!([])))?;
+            let mut has_completed_assistant = false;
             for msg in &messages {
                 ensure!(
                     msg.status != ChatMessageStatus::Streaming,
@@ -2099,8 +2199,188 @@ pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
                     msg.id,
                     msg.sequence
                 );
+                if msg.sender_kind != ChatSenderKind::User
+                    && msg.status == ChatMessageStatus::Completed
+                {
+                    has_completed_assistant = true;
+                    ensure!(
+                        !msg.parts.is_empty(),
+                        "[{host_name}] SESSION COMPLETENESS VIOLATION AT QUIESCENCE: thread '{}' (kind={}) completed message '{}' (seq={}) has empty parts",
+                        thread.id,
+                        classify_session_owner_kind(&thread.owner, &thread.id),
+                        msg.id,
+                        msg.sequence
+                    );
+                }
+            }
+            if has_completed_assistant {
+                match classify_session_owner_kind(&thread.owner, &thread.id) {
+                    "conversation" => world.hit("oracle.session_completeness_conversation_checked"),
+                    "task" => world.hit("oracle.session_completeness_task_checked"),
+                    _ => world.hit("oracle.session_completeness_bot_checked"),
+                }
+            }
+            messages_by_thread.insert(thread.id.clone(), (thread, messages));
+        }
+
+        // 4. ACP Wire-to-Chat Session Reply Completeness across Conversation, Task, and Bot.
+        let fp_stats = handle.failpoints.stats();
+        let had_storage_fault = fp_stats.iter().any(|(name, st)| {
+            st.fired > 0
+                && (name.starts_with("sqlite.")
+                    || name.starts_with("storage.")
+                    || name.contains("db"))
+        });
+        if !had_storage_fault {
+            let mut thread_by_provider_sid: BTreeMap<String, String> = BTreeMap::new();
+            let mut unhealthy_provider_sids: BTreeSet<String> = BTreeSet::new();
+            for sess in &snap.acp_sessions {
+                if let Some(ref psid) = sess.provider_session_id {
+                    thread_by_provider_sid.insert(psid.clone(), sess.thread_id.clone());
+                    if matches!(
+                        sess.state,
+                        canban_bots::AcpSessionState::Interrupted
+                            | canban_bots::AcpSessionState::Failed
+                    ) {
+                        unhealthy_provider_sids.insert(psid.clone());
+                    }
+                }
+            }
+            let untainted_replies = handle.acp.untainted_emitted_parent_replies();
+            if !untainted_replies.is_empty() {
+                let mut combined_text_by_thread: BTreeMap<String, String> = BTreeMap::new();
+                for (tid, (_, msgs)) in &messages_by_thread {
+                    let mut all_text = String::new();
+                    for m in msgs {
+                        if m.sender_kind != ChatSenderKind::User
+                            && m.status == ChatMessageStatus::Completed
+                        {
+                            all_text.push_str(&combined_message_text(m));
+                        }
+                    }
+                    combined_text_by_thread.insert(tid.clone(), all_text);
+                }
+                let mut verified_any_wire_reply = false;
+                for reply in &untainted_replies {
+                    if unhealthy_provider_sids.contains(&reply.session_id) {
+                        continue;
+                    }
+                    let Some(tid) = thread_by_provider_sid.get(&reply.session_id) else {
+                        continue;
+                    };
+                    let Some((thread, _)) = messages_by_thread.get(tid) else {
+                        continue;
+                    };
+                    let owner_kind = classify_session_owner_kind(&thread.owner, &thread.id);
+                    let persisted = combined_text_by_thread
+                        .get(tid)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    ensure!(
+                        persisted.contains(reply.text.as_str()),
+                        "[{host_name}] ACP SESSION REPLY COMPLETENESS VIOLATION ({owner_kind} thread='{}', provider_session_id='{}', unsolicited={}): wire-emitted parent agent_message_chunk {:?} missing from persisted completed ChatMessages (persisted={:?})",
+                        tid,
+                        reply.session_id,
+                        reply.unsolicited,
+                        reply.text,
+                        persisted
+                    );
+                    verified_any_wire_reply = true;
+                }
+                if verified_any_wire_reply {
+                    world.hit("oracle.acp_wire_reply_completeness_checked");
+                }
             }
         }
+
+        // 5. External Channel Reply Completeness (for clean enabled accounts with 0 send faults).
+        let channel_ack_fp_fired = fp_stats
+            .get(canban_types::FP_CHANNEL_AFTER_SEND_BEFORE_ACK)
+            .is_some_and(|st| st.fired > 0);
+        let db_path = handle.home.join("canban.sqlite");
+        if !had_storage_fault
+            && !channel_ack_fp_fired
+            && !world.host_was_faulted(host_name)
+            && !snap.channel_accounts.is_empty()
+            && db_path.exists()
+            && let Ok(conn) = rusqlite::Connection::open_with_flags(
+                &db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+        {
+            let clean_enabled_accounts: BTreeSet<&str> = snap
+                .channel_accounts
+                .iter()
+                .filter(|acc| {
+                    acc.enabled
+                        && acc.status == canban_bots::ChannelAccountStatus::Connected
+                        && !handle.channel_transport.had_send_fault(&acc.id)
+                })
+                .map(|acc| acc.id.as_str())
+                .collect();
+            let mut verified_channel_reply = false;
+            for (tid, (_, msgs)) in &messages_by_thread {
+                let Some(rest) = tid.strip_prefix("thread:channel:") else {
+                    continue;
+                };
+                let mut parts = rest.splitn(4, ':');
+                let Some(acc_id) = parts.next() else {
+                    continue;
+                };
+                let Some(_bot_id) = parts.next() else {
+                    continue;
+                };
+                let Some(chat_id) = parts.next() else {
+                    continue;
+                };
+                if !clean_enabled_accounts.contains(acc_id) {
+                    continue;
+                }
+                let recorded = handle.channel_transport.recorded_for(acc_id);
+                for msg in msgs {
+                    if msg.sender_kind != ChatSenderKind::Bot
+                        || msg.status != ChatMessageStatus::Completed
+                    {
+                        continue;
+                    }
+                    let text = combined_message_text(msg);
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    let ack_key = format!("channel_outbound_ack:{}", msg.id);
+                    let acked: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM operations WHERE id = ?1)",
+                            [&ack_key],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .map(|v| v != 0)
+                        .unwrap_or(false);
+                    ensure!(
+                        acked,
+                        "[{host_name}] CHANNEL REPLY COMPLETENESS VIOLATION: completed Bot message '{}' (seq={}, text={:?}) in channel thread '{}' was NEVER delivered/acked to account '{}'",
+                        msg.id,
+                        msg.sequence,
+                        text,
+                        tid,
+                        acc_id
+                    );
+                    ensure!(
+                        recorded.iter().any(|op| op.chat_id == chat_id),
+                        "[{host_name}] CHANNEL REPLY COMPLETENESS VIOLATION: acked Bot message '{}' in channel thread '{}' has zero recorded outbound ops on SimChannelTransport for account '{}' chat '{}'",
+                        msg.id,
+                        tid,
+                        acc_id,
+                        chat_id
+                    );
+                    verified_channel_reply = true;
+                }
+            }
+            if verified_channel_reply {
+                world.hit("oracle.channel_reply_completeness_checked");
+            }
+        }
+
         checked_any = true;
     }
     if checked_any {

@@ -359,8 +359,12 @@ struct ActiveTurnPumpState {
 enum AcpPumpCmd {
     /// Drain all currently buffered ACP events under the current pump mode, transition into
     /// `PumpMode::Parked` so no further Idle events are read until `AttachTurn` (or eviction),
-    /// and report whether the underlying session is still alive (`true`) or closed (`false`).
-    FlushAndPark(tokio::sync::oneshot::Sender<bool>),
+    /// and report `(alive, async_msg_id)` so `drive_acp_turn` can finalize any open or freshly
+    /// drained async wakeup message before starting the next turn.
+    FlushAndPark {
+        existing_async_msg: Option<String>,
+        ack_tx: tokio::sync::oneshot::Sender<(bool, Option<String>)>,
+    },
     /// Transition the persistent pump from Idle/Parked into ActiveTurn routing for a new turn.
     AttachTurn {
         state: Box<ActiveTurnPumpState>,
@@ -406,6 +410,35 @@ fn message_has_open_action_card(msg: &ChatMessage) -> bool {
     msg.parts
         .iter()
         .any(|p| matches!(p, ChatContentPart::ActionCard(card) if card.status == "open"))
+}
+
+/// Collects logical child subagent run keys for ACP wire normalization while strictly excluding
+/// the parent/coordinator's own `provider_session_id` so coordinator `agent_message_chunk` and
+/// `agent_thought_chunk` frames are never hijacked as child `AgentRunStep`s when an `agy` swarm
+/// roster includes `coordinator` with `conversation_id == parent_provider_session_id`.
+fn collect_child_run_keys(
+    runs: Vec<canban_bots::AgentRunRecord>,
+    parent_provider_session_id: Option<&str>,
+) -> std::collections::BTreeSet<String> {
+    let parent_sid = parent_provider_session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut known_keys = std::collections::BTreeSet::new();
+    for run in runs {
+        let is_self_coordinator = run
+            .provider_session_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|psid| Some(psid) == parent_sid)
+            || (run.swarm_id.is_some()
+                && (run.roster_name.as_deref() == Some("coordinator")
+                    || run.role.eq_ignore_ascii_case("coordinator")));
+        known_keys.insert(run.provider_run_key);
+        if !is_self_coordinator && let Some(psid) = run.provider_session_id {
+            known_keys.insert(psid);
+        }
+    }
+    known_keys
 }
 
 struct LiveAcpSession {
@@ -3833,7 +3866,10 @@ impl AppServer {
                 } else if keep_parked && let Some(tx) = pump_attached_to_this_turn {
                     // Return pump to `PumpMode::Parked` so no idle async message can slip in.
                     let (flush_tx, _flush_rx) = tokio::sync::oneshot::channel();
-                    let _ = tx.send(AcpPumpCmd::FlushAndPark(flush_tx));
+                    let _ = tx.send(AcpPumpCmd::FlushAndPark {
+                        existing_async_msg: None,
+                        ack_tx: flush_tx,
+                    });
                 }
             }
             if let Some(mut old) = dead_session {
@@ -4065,7 +4101,13 @@ impl AppServer {
             // `PumpMode::Parked` so zero Idle updates or permissions can interleave while we
             // finalize `async_msg_id`, perform live model/mode switches, and `AttachTurn`.
             let (flush_tx, flush_rx) = tokio::sync::oneshot::channel();
-            let mut warm_alive = if pump_cmd_tx.send(AcpPumpCmd::FlushAndPark(flush_tx)).is_ok() {
+            let (mut warm_alive, flushed_async_msg) = if pump_cmd_tx
+                .send(AcpPumpCmd::FlushAndPark {
+                    existing_async_msg: prev_async_msg.clone(),
+                    ack_tx: flush_tx,
+                })
+                .is_ok()
+            {
                 let res = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
@@ -4074,25 +4116,37 @@ impl AppServer {
                     }
                     r = flush_rx => r,
                 };
-                matches!(res, Ok(true))
+                match res {
+                    Ok((alive, mid)) => (alive, mid),
+                    Err(_) => (false, prev_async_msg),
+                }
             } else {
-                false
+                (false, prev_async_msg)
             };
             if cancel.is_cancelled() {
                 cleanup_on_cancel(None, None);
                 return Ok(());
             }
 
-            // Finalize any open async wakeup message BEFORE switching into the new turn.
-            if let Some(async_mid) = prev_async_msg {
+            // Finalize any open (or freshly flushed) async wakeup message BEFORE switching into
+            // the new turn.
+            if let Some(async_mid) = flushed_async_msg {
+                let (msg_status, err_opt) = if warm_alive {
+                    (ChatMessageStatus::Completed, None)
+                } else {
+                    (
+                        ChatMessageStatus::Failed,
+                        Some("ACP session closed before next turn".to_owned()),
+                    )
+                };
                 self.finalize_async_acp_message(
                     &async_mid,
                     &thread.id,
                     &existing_id,
                     backend_kind,
-                    ChatMessageStatus::Completed,
+                    msg_status,
                     None,
-                    None,
+                    err_opt,
                 );
             }
 
@@ -5155,7 +5209,10 @@ impl AppServer {
                             break;
                         };
                         match cmd {
-                            AcpPumpCmd::FlushAndPark(ack_tx) => {
+                            AcpPumpCmd::FlushAndPark {
+                                mut existing_async_msg,
+                                ack_tx,
+                            } => {
                                 let mut closed_err: Option<String> = None;
                                 while let Some(ev) = session.try_next_event() {
                                     if let Some(reason) = server.process_pump_event(
@@ -5168,7 +5225,7 @@ impl AppServer {
                                         &cwd,
                                         idle_source_trust,
                                         &session_cancel,
-                                        true,
+                                        Some(&mut existing_async_msg),
                                         ev,
                                     ) {
                                         closed_err = Some(reason);
@@ -5182,11 +5239,11 @@ impl AppServer {
                                         &idle_acp_session_id,
                                         reason,
                                     );
-                                    let _ = ack_tx.send(false);
+                                    let _ = ack_tx.send((false, existing_async_msg));
                                     break;
                                 }
                                 mode = PumpMode::Parked;
-                                let _ = ack_tx.send(true);
+                                let _ = ack_tx.send((true, existing_async_msg));
                             }
                             AcpPumpCmd::AttachTurn { state, ack_tx } => {
                                 idle_thread = state.thread.clone();
@@ -5220,7 +5277,7 @@ impl AppServer {
                                                 &cwd,
                                                 idle_source_trust,
                                                 &session_cancel,
-                                                false,
+                                                None,
                                                 other,
                                             );
                                         }
@@ -5287,7 +5344,7 @@ impl AppServer {
                                     &cwd,
                                     idle_source_trust,
                                     &session_cancel,
-                                    false,
+                                    None,
                                     event,
                                 ) {
                                     server.handle_pump_closed(
@@ -5327,7 +5384,7 @@ impl AppServer {
         cwd: &str,
         idle_source_trust: SourceTrust,
         session_cancel: &TurnCancelToken,
-        allow_idle_when_active_turn: bool,
+        flush_async_msg: Option<&mut Option<String>>,
         ev: AcpEvent,
     ) -> Option<String> {
         match mode {
@@ -5406,7 +5463,7 @@ impl AppServer {
                             profile_id,
                             idle_bot_id,
                             cwd,
-                            allow_idle_when_active_turn,
+                            flush_async_msg,
                             &update,
                         );
                     }
@@ -5416,11 +5473,11 @@ impl AppServer {
                     if session_cancel.is_cancelled() {
                         return None;
                     }
-                    // If a new user turn is already Starting on this thread/session, never
-                    // clobber `AcpSessionState::Starting` or spawn a ghost async message;
-                    // cancel the stale idle permission responder cleanly.
-                    let turn_starting = !allow_idle_when_active_turn
-                        && self.acp_runtime.has_active_turn(&idle_thread.id)
+                    // If a new user turn is already Starting on this thread/session (including
+                    // during `FlushAndPark` handoff), never clobber `AcpSessionState::Starting`
+                    // or spawn a ghost async message; cancel the stale idle permission responder.
+                    let turn_starting = flush_async_msg.is_some()
+                        || self.acp_runtime.has_active_turn(&idle_thread.id)
                         || self
                             .store
                             .lock()
@@ -5440,7 +5497,7 @@ impl AppServer {
                         backend_kind,
                         profile_id,
                         idle_bot_id,
-                        allow_idle_when_active_turn,
+                        None,
                     ) {
                         self.handle_acp_permission_request(
                             idle_acp_session_id,
@@ -5474,7 +5531,7 @@ impl AppServer {
                             backend_kind,
                             profile_id,
                             idle_bot_id,
-                            allow_idle_when_active_turn,
+                            flush_async_msg,
                         )
                     {
                         self.append_system_note_to_message(
@@ -5780,7 +5837,7 @@ impl AppServer {
         profile_id: &str,
         bot_id: Option<&str>,
         cwd: &str,
-        allow_when_active_turn: bool,
+        mut flush_async_msg: Option<&mut Option<String>>,
         update_params: &canban_acp::AcpSessionUpdateParams,
     ) {
         if self.maybe_record_available_commands(
@@ -5792,14 +5849,19 @@ impl AppServer {
             return;
         }
 
-        let existing_async_msg = {
+        let is_flushing_for_turn = flush_async_msg.is_some();
+        let existing_async_msg = if let Some(slot) = flush_async_msg.as_deref() {
+            let live_map = self.acp_runtime.live_sessions.lock().unwrap();
+            if !live_map.contains_key(thread_id) {
+                return;
+            }
+            slot.clone()
+        } else {
             let live_map = self.acp_runtime.live_sessions.lock().unwrap();
             let Some(live) = live_map.get(thread_id) else {
                 return;
             };
-            if live.acp_session_id != acp_session_id
-                || (!allow_when_active_turn && live.phase.has_active_turn())
-            {
+            if live.acp_session_id != acp_session_id || live.phase.has_active_turn() {
                 return;
             }
             live.phase.async_msg_id().map(str::to_owned)
@@ -5814,25 +5876,33 @@ impl AppServer {
                 update_params,
             ) {
                 SessionUpdateOutcome::Applied => {
-                    let now_ms = self.now_ms();
-                    let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
-                    if let Some(live) = live_map.get_mut(thread_id)
-                        && live.acp_session_id == acp_session_id
-                        && live.phase.async_msg_id() == Some(existing_mid.as_str())
-                    {
-                        live.last_async_activity_ms = now_ms;
+                    if !is_flushing_for_turn {
+                        let now_ms = self.now_ms();
+                        let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
+                        if let Some(live) = live_map.get_mut(thread_id)
+                            && live.acp_session_id == acp_session_id
+                            && live.phase.async_msg_id() == Some(existing_mid.as_str())
+                        {
+                            live.last_async_activity_ms = now_ms;
+                        }
+                        self.wake_runtime();
                     }
-                    self.wake_runtime();
                     return;
                 }
                 SessionUpdateOutcome::NoOp => return,
                 SessionUpdateOutcome::NotStreaming => {
-                    let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
-                    if let Some(live) = live_map.get_mut(thread_id)
-                        && live.acp_session_id == acp_session_id
-                        && live.phase.async_msg_id() == Some(existing_mid.as_str())
-                    {
-                        let _ = live.phase.transition(AgentEvent::AsyncMessageSettled);
+                    if let Some(slot) = flush_async_msg.as_deref_mut() {
+                        if slot.as_deref() == Some(existing_mid.as_str()) {
+                            *slot = None;
+                        }
+                    } else {
+                        let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
+                        if let Some(live) = live_map.get_mut(thread_id)
+                            && live.acp_session_id == acp_session_id
+                            && live.phase.async_msg_id() == Some(existing_mid.as_str())
+                        {
+                            let _ = live.phase.transition(AgentEvent::AsyncMessageSettled);
+                        }
                     }
                 }
             }
@@ -5901,23 +5971,23 @@ impl AppServer {
                     if db.get_chat_thread(thread_id)?.is_none() {
                         return Ok(IdleUpdateDbResult::NoOp);
                     }
-                    let active_swarm = db
-                        .list_swarm_groups_for_thread(thread_id)?
-                        .into_iter()
+                    let parent_provider_sid = db
+                        .get_acp_session(acp_session_id)?
+                        .and_then(|s| s.provider_session_id);
+                    let thread_swarms = db.list_swarm_groups_for_thread(thread_id)?;
+                    let active_swarm_ref = thread_swarms
+                        .iter()
                         .rev()
-                        .find(|s| s.status.is_active());
-                    let active_swarm_ref =
-                        active_swarm.as_ref().map(|s| s.provider_swarm_ref.clone());
+                        .find(|s| s.status.is_active())
+                        .or_else(|| thread_swarms.last())
+                        .map(|s| s.provider_swarm_ref.clone());
                     let norm_ctx = canban_acp::NormalizeContext::for_backend(backend_kind)
                         .with_folded_tool_names(folded_map.clone())
-                        .with_active_swarm_ref(active_swarm_ref);
-                    let mut known_keys = std::collections::BTreeSet::new();
-                    for run in db.list_agent_runs(thread_id, None, None, true)? {
-                        known_keys.insert(run.provider_run_key);
-                        if let Some(psid) = run.provider_session_id {
-                            known_keys.insert(psid);
-                        }
-                    }
+                        .with_active_swarm_ref(active_swarm_ref)
+                        .with_parent_session_id(parent_provider_sid.clone());
+                    let thread_runs = db.list_agent_runs(thread_id, None, None, true)?;
+                    let known_keys =
+                        collect_child_run_keys(thread_runs, parent_provider_sid.as_deref());
                     let normalized = canban_acp::normalize_session_update(
                         &norm_ctx,
                         update_params,
@@ -5925,11 +5995,12 @@ impl AppServer {
                         now_ms,
                     );
                     if !normalized.is_empty() {
-                        // If all normalized events target an existing active `SwarmGroup` (or
-                        // existing runs belonging to it), apply directly onto that swarm's owner
-                        // message so we NEVER spawn an empty ghost assistant message.
-                        if let Some(ref sw) = active_swarm {
-                            let targets_existing_swarm = normalized.iter().all(|ev| match ev {
+                        // If all normalized events target an existing `SwarmGroup` on this thread
+                        // (active OR already terminal, e.g. trailing `swarm(kill)`/`read_board`
+                        // after workers completed), apply directly onto that swarm's owner message
+                        // so we NEVER spawn an empty ghost assistant message.
+                        let target_swarm = thread_swarms.iter().rev().find(|sw| {
+                            normalized.iter().all(|ev| match ev {
                                 canban_acp::AcpNormalizedEvent::SwarmUpsert {
                                     swarm_ref, ..
                                 }
@@ -5944,32 +6015,31 @@ impl AppServer {
                                 canban_acp::AcpNormalizedEvent::AgentRunStep {
                                     run_key, ..
                                 } => known_keys.contains(run_key),
+                            })
+                        });
+                        if let Some(sw) = target_swarm
+                            && let Some(mut owner_msg) = db.get_chat_message(&sw.message_id)?
+                        {
+                            let apply_res = super::orchestration::apply_normalized_events_in_tx(
+                                db,
+                                thread_id,
+                                &mut owner_msg,
+                                Some(acp_session_id),
+                                normalized,
+                                now_ms,
+                                &mut next_id,
+                            )?;
+                            let updated_owner = if apply_res.msg_changed {
+                                owner_msg.updated_at = now_ms;
+                                db.update_chat_message(&owner_msg)?;
+                                Some(owner_msg)
+                            } else {
+                                None
+                            };
+                            return Ok(IdleUpdateDbResult::ExistingOwnerUpdated {
+                                owner_msg: updated_owner,
+                                orch_res: apply_res,
                             });
-                            if targets_existing_swarm
-                                && let Some(mut owner_msg) = db.get_chat_message(&sw.message_id)?
-                            {
-                                let apply_res =
-                                    super::orchestration::apply_normalized_events_in_tx(
-                                        db,
-                                        thread_id,
-                                        &mut owner_msg,
-                                        Some(acp_session_id),
-                                        normalized,
-                                        now_ms,
-                                        &mut next_id,
-                                    )?;
-                                let updated_owner = if apply_res.msg_changed {
-                                    owner_msg.updated_at = now_ms;
-                                    db.update_chat_message(&owner_msg)?;
-                                    Some(owner_msg)
-                                } else {
-                                    None
-                                };
-                                return Ok(IdleUpdateDbResult::ExistingOwnerUpdated {
-                                    owner_msg: updated_owner,
-                                    orch_res: apply_res,
-                                });
-                            }
                         }
                     } else {
                         let mut probe_parts = Vec::new();
@@ -6080,11 +6150,14 @@ impl AppServer {
                         .insert(call_id, canon);
                 }
 
-                let still_live = {
+                let still_live = if let Some(slot) = flush_async_msg {
+                    *slot = Some(msg.id.clone());
+                    true
+                } else {
                     let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
                     if let Some(live) = live_map.get_mut(thread_id)
                         && live.acp_session_id == acp_session_id
-                        && (allow_when_active_turn || !live.phase.has_active_turn())
+                        && !live.phase.has_active_turn()
                     {
                         let _ = live.phase.transition(AgentEvent::AsyncMessageOpened {
                             msg_id: msg.id.clone(),
@@ -6139,14 +6212,18 @@ impl AppServer {
         backend_kind: AcpBackendKind,
         profile_id: &str,
         bot_id: Option<&str>,
-        allow_when_active_turn: bool,
+        flush_async_msg: Option<&mut Option<String>>,
     ) -> Option<String> {
-        let existing = {
+        let existing = if let Some(slot) = flush_async_msg.as_deref() {
+            let live_map = self.acp_runtime.live_sessions.lock().unwrap();
+            if !live_map.contains_key(thread_id) {
+                return None;
+            }
+            slot.clone()
+        } else {
             let live_map = self.acp_runtime.live_sessions.lock().unwrap();
             let live = live_map.get(thread_id)?;
-            if live.acp_session_id != acp_session_id
-                || (!allow_when_active_turn && live.phase.has_active_turn())
-            {
+            if live.acp_session_id != acp_session_id || live.phase.has_active_turn() {
                 return None;
             }
             live.phase.async_msg_id().map(str::to_owned)
@@ -6201,11 +6278,14 @@ impl AppServer {
             .ok()
             .flatten()?;
 
-        let still_live = {
+        let still_live = if let Some(slot) = flush_async_msg {
+            *slot = Some(inserted.id.clone());
+            true
+        } else {
             let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
             if let Some(live) = live_map.get_mut(thread_id)
                 && live.acp_session_id == acp_session_id
-                && (allow_when_active_turn || !live.phase.has_active_turn())
+                && !live.phase.has_active_turn()
             {
                 let _ = live.phase.transition(AgentEvent::AsyncMessageOpened {
                     msg_id: inserted.id.clone(),
@@ -6383,6 +6463,7 @@ impl AppServer {
                 self.emit_orchestration_delta(thread_id, None, None, None);
             }
             if msg_status == ChatMessageStatus::Completed {
+                self.deliver_channel_outbound_reply(thread_id, msg);
                 let preview = msg
                     .preview_text(160)
                     .filter(|s| !s.trim().is_empty())
@@ -6393,6 +6474,8 @@ impl AppServer {
                     url: crate::web_push::build_deep_link(&[("thread", thread_id)]),
                     tag: Some(format!("thread:{thread_id}")),
                 });
+            } else {
+                self.clear_pending_channel_reply_target(&msg.id);
             }
         }
         self.wake_runtime();
@@ -6638,6 +6721,9 @@ impl AppServer {
                         return Ok((SessionUpdateOutcome::NotStreaming, None, None, None));
                     }
 
+                    let parent_provider_sid = db
+                        .get_acp_session(acp_session_id)?
+                        .and_then(|s| s.provider_session_id);
                     let active_swarm_ref = db
                         .list_swarm_groups_for_thread(thread_id)?
                         .into_iter()
@@ -6646,15 +6732,12 @@ impl AppServer {
                         .map(|s| s.provider_swarm_ref);
                     let norm_ctx = canban_acp::NormalizeContext::for_backend(backend_kind)
                         .with_folded_tool_names(folded_map.clone())
-                        .with_active_swarm_ref(active_swarm_ref);
+                        .with_active_swarm_ref(active_swarm_ref)
+                        .with_parent_session_id(parent_provider_sid.clone());
 
-                    let mut known_keys = std::collections::BTreeSet::new();
-                    for run in db.list_agent_runs(thread_id, Some(msg_id), None, true)? {
-                        known_keys.insert(run.provider_run_key);
-                        if let Some(psid) = run.provider_session_id {
-                            known_keys.insert(psid);
-                        }
-                    }
+                    let msg_runs = db.list_agent_runs(thread_id, Some(msg_id), None, true)?;
+                    let known_keys =
+                        collect_child_run_keys(msg_runs, parent_provider_sid.as_deref());
                     let normalized = canban_acp::normalize_session_update(
                         &norm_ctx,
                         update_params,

@@ -740,7 +740,10 @@ pub fn normalize_acp_v2_subagent_update(
             let s = params.session_id.trim();
             (!s.is_empty()).then_some(s)
         })?;
-        (nested_sid != key && known_run_keys.contains(nested_sid)).then(|| nested_sid.to_owned())
+        (nested_sid != key
+            && ctx.parent_session_id.as_deref() != Some(nested_sid)
+            && known_run_keys.contains(nested_sid))
+        .then(|| nested_sid.to_owned())
     });
 
     let visibility_tier = extract_str(update, &["visibilityTier", "visibility_tier"])
@@ -854,6 +857,7 @@ pub fn normalize_acp_v2_subagent_update(
 ///   (`fromSessionId` / `toSessionId` / `childSessionId`), emits `AgentRunStep` attributed to the
 ///   child run so inter-session messages are persisted in its on-demand transcript.
 pub fn normalize_acp_v2_session_message(
+    ctx: &NormalizeContext,
     params: &AcpSessionUpdateParams,
     known_run_keys: &BTreeSet<String>,
     kind: &str,
@@ -963,7 +967,10 @@ pub fn normalize_acp_v2_session_message(
     })
     .or_else(|| {
         let sid = params.session_id.trim();
-        (!sid.is_empty() && known_run_keys.contains(sid)).then_some(sid)
+        (!sid.is_empty()
+            && ctx.parent_session_id.as_deref() != Some(sid)
+            && known_run_keys.contains(sid))
+        .then_some(sid)
     });
 
     let Some(run_key) = run_key else {

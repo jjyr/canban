@@ -24,9 +24,10 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use canban_bot_connector::InboundEvent;
 use canban_bots::{
-    AcpSessionRecord, AcpSessionState, ChatContentPart, ChatMessage, ChatMessageStatus,
-    ChatSenderKind, PendingAction, PendingActionStatus,
+    AcpSessionRecord, AcpSessionState, ChannelPlatform, ChatContentPart, ChatMessage,
+    ChatMessageStatus, ChatSenderKind, PendingAction, PendingActionStatus,
 };
 use canban_types::unqualified_entity_id;
 use serde_json::{Value, json};
@@ -48,6 +49,11 @@ pub const ACP_PERSISTENT_PUMP_REQUIRED_COVERAGE: &[&str] = &[
     "acp_pump.idle_closed_evict_and_respawn_verified",
     "acp_pump.idle_commands_and_empty_noop_verified",
     "acp_pump.idle_swarm_updates_zero_ghost_message_verified",
+    "acp_pump.swarm_coordinator_self_session_final_reply_verified",
+    "acp_pump.swarm_channel_async_final_reply_delivered_verified",
+    "oracle.zero_coordinator_hijack_checked",
+    "oracle.acp_wire_reply_completeness_checked",
+    "oracle.channel_reply_completeness_checked",
     "oracle.bots_invariants_checked",
     "oracle.quiescent_invariants_checked",
 ];
@@ -262,7 +268,220 @@ pub fn run(seed: u64) -> Result<u64> {
             swarms_arr.len() == 1 && swarms_arr[0]["board_head_seq"].as_u64().unwrap_or(0) >= 2,
             "expected idle swarm post_message to advance existing SwarmGroup board_head_seq >= 2: {swarms_val}"
         );
+        let swarm_id_1 = swarms_arr[0]["id"]
+            .as_str()
+            .context("swarm.list missing swarm id")?
+            .to_owned();
         world.hit("acp_pump.idle_swarm_updates_zero_ghost_message_verified");
+        oracle.check_step_invariants(world)?;
+
+        // ---------------------------------------------------------------------
+        // Case 0b (Regression: real `agy` swarm coordinator self-session ID):
+        // In real `agy`, `members.json["coordinator"]["conversation_id"]` equals the parent
+        // coordinator's own `provider_session_id` (`provider_sid_1`). After sidecar polling
+        // inserts `coordinator` into `agent_runs` with `provider_session_id == provider_sid_1`:
+        // 1. Coordinator's idle `agent_message_chunk` (while swarm is active) MUST NOT be
+        //    swallowed into `agent_run_items` as a child `AgentRunStep`.
+        // 2. After all workers finish and `SwarmGroup` reaches terminal status, trailing idle
+        //    swarm tool calls (`swarm(kill)` / `read_board`) MUST NOT create empty ghost messages.
+        // 3. Coordinator's post-swarm final reply (`agent_thought_chunk` + `agent_message_chunk`)
+        //    MUST materialize as a real completed Bot message with 100% of text preserved.
+        // ---------------------------------------------------------------------
+        let swarm_source = world
+            .swarm_source(REMOTE_HOST)
+            .context("remote-a SimSwarmSource missing")?;
+        swarm_source.set_agy_raw_files(
+            &provider_sid_1,
+            Some(
+                json!({
+                    "version": 1,
+                    "backend": "local",
+                    "swarm_id": provider_sid_1,
+                    "created_at": "2026-12-20T00:00:00Z"
+                })
+                .to_string(),
+            ),
+            Some(
+                json!({
+                    "title": "Async Pump Swarm",
+                    "members": {
+                        "coordinator": {
+                            "conversation_id": provider_sid_1,
+                            "role": "coordinator",
+                            "desired_state": "RUNNING",
+                            "phase": "RUNNING",
+                            "wake_mode": "working",
+                            "killed": false
+                        },
+                        "worker-1": {
+                            "conversation_id": "worker-conv-pump-1",
+                            "role": "worker",
+                            "desired_state": "RUNNING",
+                            "phase": "RUNNING",
+                            "wake_mode": "working",
+                            "killed": false
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+            Some(
+                json!({"seq":1,"agent":"coordinator","text":"@worker-1 Run background audit","kind":"brief"})
+                    .to_string(),
+            ),
+            None,
+        );
+        // Poll sidecar via `swarm.get` so `coordinator` is persisted into `agent_runs` with
+        // `provider_session_id == Some(provider_sid_1)`.
+        let swarm_get_active = remote_call(
+            world,
+            "swarm.get",
+            json!({ "thread_id": thread_id, "swarm_id": swarm_id_1 }),
+        )?;
+        ensure!(
+            swarm_get_active["roster"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|r| {
+                    r["roster_name"].as_str() == Some("coordinator")
+                        && r["provider_session_id"].as_str() == Some(provider_sid_1.as_str())
+                })),
+            "expected coordinator run with provider_session_id == provider_sid_1 in roster: {swarm_get_active}"
+        );
+
+        // Emit an idle progress reply from the coordinator while the swarm is still active.
+        acp.inject_unsolicited_action(
+            &provider_sid_1,
+            SimAcpUnsolicitedAction::SessionUpdate(json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Worker-1 reported back; wrapping up swarm." }
+            })),
+        )?;
+        world.wait_until(5_000, |w| {
+            let msgs = list_thread_messages(w, &thread_id)?;
+            Ok(msgs.iter().any(|m| {
+                m.sender_kind == ChatSenderKind::Bot
+                    && combined_text(m).contains("Worker-1 reported back; wrapping up swarm.")
+            }))
+        })?;
+        world.advance(Duration::from_millis(2_500))?;
+        world.wait_until(5_000, |w| {
+            let msgs = list_thread_messages(w, &thread_id)?;
+            Ok(msgs.iter().any(|m| {
+                m.status == ChatMessageStatus::Completed
+                    && combined_text(m).contains("Worker-1 reported back; wrapping up swarm.")
+            }))
+        })?;
+
+        // Transition all swarm workers to terminal (`COMPLETED`/`KILLED`) and poll so `SwarmGroup`
+        // reaches terminal status before trailing swarm cleanup tool calls + final reply arrive.
+        swarm_source.set_agy_raw_members(
+            &provider_sid_1,
+            json!({
+                "title": "Async Pump Swarm",
+                "members": {
+                    "coordinator": {
+                        "conversation_id": provider_sid_1,
+                        "role": "coordinator",
+                        "desired_state": "RUNNING",
+                        "phase": "RUNNING",
+                        "wake_mode": "working",
+                        "killed": false
+                    },
+                    "worker-1": {
+                        "conversation_id": "worker-conv-pump-1",
+                        "role": "worker",
+                        "desired_state": "KILLED",
+                        "phase": "COMPLETED",
+                        "wake_mode": "mentions",
+                        "killed": true
+                    }
+                }
+            })
+            .to_string(),
+        );
+        let _ = remote_call(
+            world,
+            "swarm.get",
+            json!({ "thread_id": thread_id, "swarm_id": swarm_id_1 }),
+        )?;
+        let msg_count_before_terminal_swarm_tool = list_thread_messages(world, &thread_id)?.len();
+        acp.inject_unsolicited_action(
+            &provider_sid_1,
+            SimAcpUnsolicitedAction::SessionUpdate(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-idle-swarm-kill-after-done",
+                "title": "swarm",
+                "status": "completed",
+                "rawInput": { "action": "kill", "name": "worker-1" }
+            })),
+        )?;
+        world.advance(Duration::from_millis(500))?;
+        let msgs_after_terminal_swarm_tool = list_thread_messages(world, &thread_id)?;
+        ensure!(
+            msgs_after_terminal_swarm_tool.len() == msg_count_before_terminal_swarm_tool,
+            "trailing swarm(kill) after terminal SwarmGroup must NOT create a ghost empty message (before={msg_count_before_terminal_swarm_tool}, after={})",
+            msgs_after_terminal_swarm_tool.len()
+        );
+
+        // Now emit the coordinator's post-swarm final reply (thought + text).
+        acp.inject_unsolicited_action(
+            &provider_sid_1,
+            SimAcpUnsolicitedAction::SessionUpdate(json!({
+                "sessionUpdate": "agent_thought_chunk",
+                "content": { "type": "text", "text": "Synthesizing final swarm summary." }
+            })),
+        )?;
+        acp.inject_unsolicited_action(
+            &provider_sid_1,
+            SimAcpUnsolicitedAction::SessionUpdate(json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Swarm finished cleanly: all audit checks passed." }
+            })),
+        )?;
+        world.wait_until(5_000, |w| {
+            let msgs = list_thread_messages(w, &thread_id)?;
+            Ok(msgs.iter().any(|m| {
+                m.sender_kind == ChatSenderKind::Bot
+                    && combined_text(m).contains("Swarm finished cleanly: all audit checks passed.")
+            }))
+        })?;
+        world.advance(Duration::from_millis(2_500))?;
+        world.wait_until(5_000, |w| {
+            let msgs = list_thread_messages(w, &thread_id)?;
+            Ok(msgs.iter().any(|m| {
+                m.status == ChatMessageStatus::Completed
+                    && combined_text(m).contains("Swarm finished cleanly: all audit checks passed.")
+            }))
+        })?;
+        let final_swarm_msg = list_thread_messages(world, &thread_id)?
+            .into_iter()
+            .find(|m| combined_text(m).contains("Swarm finished cleanly: all audit checks passed."))
+            .context("final swarm reply message missing")?;
+        ensure!(
+            final_swarm_msg.parts.iter().any(|p| matches!(
+                p,
+                ChatContentPart::Thinking { text } if text.contains("Synthesizing final swarm summary.")
+            )),
+            "expected coordinator thinking preserved on final swarm reply: {:?}",
+            final_swarm_msg.parts
+        );
+        // Verify remote client RPC (`chat.messages.list`) observes the completed final reply.
+        let remote_msgs: Vec<ChatMessage> = serde_json::from_value(
+            remote_call(
+                world,
+                "chat.messages.list",
+                json!({ "thread_id": thread_id, "limit": 200 }),
+            )?["messages"]
+                .clone(),
+        )?;
+        ensure!(
+            remote_msgs.iter().any(|m| {
+                m.status == ChatMessageStatus::Completed
+                    && combined_text(m).contains("Swarm finished cleanly: all audit checks passed.")
+            }),
+            "remote client chat.messages.list missing completed final swarm reply"
+        );
+        world.hit("acp_pump.swarm_coordinator_self_session_final_reply_verified");
         oracle.check_step_invariants(world)?;
 
         // ---------------------------------------------------------------------
@@ -858,6 +1077,162 @@ pub fn run(seed: u64) -> Result<u64> {
             "idle commands/empty/metadata updates must NOT create ghost messages (before={msg_count_before_noop}, after={msg_count_after_noop})"
         );
         world.hit("acp_pump.idle_commands_and_empty_noop_verified");
+
+        // ---------------------------------------------------------------------
+        // Case 7 (Regression: External channel post-swarm final async reply):
+        // When a Telegram channel thread runs an `agy` swarm and Turn 1 ends before
+        // workers finish, the coordinator's post-swarm final async reply MUST settle
+        // to Completed AND be delivered outbound to the Telegram channel.
+        // ---------------------------------------------------------------------
+        let channel = world
+            .channel_transport(REMOTE_HOST)
+            .context("remote-a SimChannelTransport missing")?;
+        let created_acc = remote_call(
+            world,
+            "channel.account.create",
+            json!({
+                "platform": "telegram",
+                "name": "Swarm Pump Telegram",
+                "token": "7999999:AAH-sim-swarm-pump-token",
+                "default_bot_id": raw_bot_id,
+                "policy": {
+                    "dm_policy": "pairing",
+                    "dm_scope": "per_peer",
+                    "group_policy": "open",
+                    "group_sender_policy": "everyone_untrusted",
+                    "group_trigger": "always",
+                    "owner_user_ids": ["owner-swarm"],
+                    "allowlisted_user_ids": [],
+                    "ambient_buffer_limit": 20,
+                    "max_bot_hops": 2,
+                },
+            }),
+        )?;
+        let account_id = unqualified_entity_id(
+            created_acc["account"]["id"]
+                .as_str()
+                .context("channel.account.create missing account.id")?,
+        )
+        .to_owned();
+
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-ch-swarm-title",
+                    "title": "swarm",
+                    "status": "completed",
+                    "rawInput": { "action": "title", "title": "Channel Swarm" }
+                }),
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-ch-swarm-add",
+                    "title": "swarm",
+                    "status": "completed",
+                    "rawInput": { "action": "add", "name": "worker-ch", "brief": "Audit channel" },
+                    "rawOutput": { "conversation_id": "worker-conv-ch", "seq": 1 }
+                }),
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Channel swarm started." }
+                }),
+            ],
+            ..SimAcpScriptedTurn::default()
+        });
+        let now_ch_ms = world.server(REMOTE_HOST).unwrap().now_ms();
+        channel.push_inbound(InboundEvent {
+            update_id: 701,
+            account_id: account_id.clone(),
+            platform: ChannelPlatform::Telegram,
+            chat_id: "dm-owner-swarm".to_owned(),
+            topic_id: None,
+            chat_title: None,
+            is_group: false,
+            message_id: "tg-swarm-701".to_owned(),
+            sender_user_id: "owner-swarm".to_owned(),
+            sender_username: Some("owner".to_owned()),
+            sender_display_name: "Owner".to_owned(),
+            sender_is_bot: false,
+            bot_hop_count: 0,
+            mentions_bot: true,
+            reply_to_bot: false,
+            text: "/swarm run channel audit".to_owned(),
+            received_at_ms: now_ch_ms,
+        });
+        world.server(REMOTE_HOST).unwrap().poll_channels_once()?;
+        world.wait_until(10_000, |_w| {
+            Ok(channel
+                .recorded_for(&account_id)
+                .iter()
+                .any(|op| op.text.contains("Channel swarm started.")))
+        })?;
+        let ch_provider_sid = acp
+            .latest_live_session_id()
+            .context("expected live provider session for channel swarm")?;
+        swarm_source.set_agy_raw_files(
+            &ch_provider_sid,
+            Some(
+                json!({
+                    "version": 1,
+                    "backend": "local",
+                    "swarm_id": ch_provider_sid,
+                    "created_at": "2026-12-20T00:01:00Z"
+                })
+                .to_string(),
+            ),
+            Some(
+                json!({
+                    "title": "Channel Swarm",
+                    "members": {
+                        "coordinator": {
+                            "conversation_id": ch_provider_sid,
+                            "role": "coordinator",
+                            "desired_state": "RUNNING",
+                            "phase": "RUNNING",
+                            "wake_mode": "working",
+                            "killed": false
+                        },
+                        "worker-ch": {
+                            "conversation_id": "worker-conv-ch",
+                            "role": "worker",
+                            "desired_state": "KILLED",
+                            "phase": "COMPLETED",
+                            "wake_mode": "mentions",
+                            "killed": true
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+            Some(
+                json!({"seq":1,"agent":"coordinator","text":"@worker-ch Audit channel","kind":"brief"})
+                    .to_string(),
+            ),
+            None,
+        );
+        let ch_thread_id = format!("thread:channel:{account_id}:{raw_bot_id}:dm-owner-swarm");
+        let _ = world
+            .server(REMOTE_HOST)
+            .unwrap()
+            .poll_swarm_observations(&ch_thread_id)?;
+
+        // Coordinator emits the post-swarm final reply asynchronously while idle.
+        acp.inject_unsolicited_action(
+            &ch_provider_sid,
+            SimAcpUnsolicitedAction::SessionUpdate(json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Channel swarm final report: zero issues." }
+            })),
+        )?;
+        world.advance(Duration::from_millis(2_500))?;
+        world.wait_until(5_000, |w| {
+            let _ = w;
+            Ok(channel
+                .recorded_for(&account_id)
+                .iter()
+                .any(|op| op.text.contains("Channel swarm final report: zero issues.")))
+        })?;
+        world.hit("acp_pump.swarm_channel_async_final_reply_delivered_verified");
 
         oracle.check_step_invariants(world)?;
         world.heal_and_quiesce(15_000)?;

@@ -1009,6 +1009,12 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.bots_card_embed_checked",
     "oracle.acp_payload_invariants_checked",
     "oracle.acp_zero_duplicate_delivery_checked",
+    "oracle.zero_coordinator_hijack_checked",
+    "oracle.session_completeness_no_empty_completed_checked",
+    "oracle.session_completeness_conversation_checked",
+    "oracle.session_completeness_task_checked",
+    "oracle.session_completeness_bot_checked",
+    "oracle.acp_wire_reply_completeness_checked",
     "oracle.channel_protocol_invariants_checked",
     "desktop_live_chat.chat_topic_preserved",
     "desktop_live_chat.chat_delta_streamed",
@@ -1162,6 +1168,15 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "acp_proto.non_pi_false_positive_guard_verified",
     "acp_proto.depth2_permission_and_inline_bounds_verified",
     "acp_proto.bot_delegation_survives_caller_idle_verified",
+    "acp_pump.swarm_coordinator_self_session_final_reply_verified",
+    "acp_pump.swarm_channel_async_final_reply_delivered_verified",
+    "oracle.zero_coordinator_hijack_checked",
+    "oracle.session_completeness_no_empty_completed_checked",
+    "oracle.session_completeness_conversation_checked",
+    "oracle.session_completeness_task_checked",
+    "oracle.session_completeness_bot_checked",
+    "oracle.acp_wire_reply_completeness_checked",
+    "oracle.channel_reply_completeness_checked",
 ];
 
 const SCHEDULER_CONTENTION_REQUIRED_COVERAGE: &[&str] = &[
@@ -1259,13 +1274,22 @@ const MULTIHOST_UI_INTERACTION_REQUIRED_COVERAGE: &[&str] = &[
 ];
 
 fn full_suite_required_coverage() -> Vec<&'static str> {
-    [
+    let mut seen: std::collections::BTreeSet<&'static str> =
+        BASE_REQUIRED_COVERAGE.iter().copied().collect();
+    let mut out = Vec::new();
+    for list in [
         FULL_SUITE_REQUIRED_COVERAGE,
         UI_PERF_ASYNC_REQUIRED_COVERAGE,
         MULTIHOST_CHAT_FASTPATH_REQUIRED_COVERAGE,
         canban_sim::scenarios::workbench_annotations::WORKBENCH_ANNOTATIONS_REQUIRED_COVERAGE,
-    ]
-    .concat()
+    ] {
+        for &key in list {
+            if seen.insert(key) {
+                out.push(key);
+            }
+        }
+    }
+    out
 }
 
 const ACP_LIFECYCLE_REQUIRED_COVERAGE: &[&str] = &[
@@ -1307,6 +1331,15 @@ const ACP_SUBAGENT_PROTOCOLS_REQUIRED_COVERAGE: &[&str] = &[
     "acp_proto.non_pi_false_positive_guard_verified",
     "acp_proto.depth2_permission_and_inline_bounds_verified",
     "acp_proto.bot_delegation_survives_caller_idle_verified",
+    "acp_pump.swarm_coordinator_self_session_final_reply_verified",
+    "acp_pump.swarm_channel_async_final_reply_delivered_verified",
+    "oracle.zero_coordinator_hijack_checked",
+    "oracle.session_completeness_no_empty_completed_checked",
+    "oracle.session_completeness_conversation_checked",
+    "oracle.session_completeness_task_checked",
+    "oracle.session_completeness_bot_checked",
+    "oracle.acp_wire_reply_completeness_checked",
+    "oracle.channel_reply_completeness_checked",
 ];
 
 const MCP_SECURITY_REQUIRED_COVERAGE: &[&str] = &[
@@ -1500,6 +1533,7 @@ const AGY_SWARM_REQUIRED_COVERAGE: &[&str] = &[
     "agy_swarm.swarm_list_and_workspace_verified",
     "oracle.orchestration_inline_checked",
     "oracle.orchestration_db_checked",
+    "oracle.zero_coordinator_hijack_checked",
     "oracle.post_bounce_recovery_checked",
 ];
 
@@ -1584,6 +1618,12 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.bots_client_server_parity_checked",
     "oracle.acp_payload_invariants_checked",
     "oracle.acp_zero_duplicate_delivery_checked",
+    "oracle.zero_coordinator_hijack_checked",
+    "oracle.session_completeness_no_empty_completed_checked",
+    "oracle.session_completeness_conversation_checked",
+    "oracle.session_completeness_task_checked",
+    "oracle.session_completeness_bot_checked",
+    "oracle.acp_wire_reply_completeness_checked",
     "oracle.channel_protocol_invariants_checked",
     "oracle.interactive_latency_budget_checked",
     "oracle.interactive_latency_budget_verified",
@@ -1608,6 +1648,7 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "chaos.bots.global_observe_skipped",
     "chaos.bots.commands_listed",
     "chaos.bots.subagent_protocols",
+    "chaos.bots.agy_swarm_session_lifecycle",
     "chaos.channels.telegram_lifecycle",
     "chaos.channels.pairing_and_group_guard",
     "chaos.channels.multiplatform_lifecycle",
@@ -3103,8 +3144,8 @@ mod tests {
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(
             all.len(),
-            367,
-            "full suite coverage gate must require 367 properties"
+            378,
+            "full suite coverage gate must require 378 properties"
         );
         assert_eq!(
             unique.len(),
@@ -3162,8 +3203,8 @@ mod tests {
         let chaos_unique: BTreeSet<&str> = chaos_all.iter().copied().collect();
         assert_eq!(
             chaos_all.len(),
-            92,
-            "chaos random coverage gate must require 92 properties"
+            99,
+            "chaos random coverage gate must require 99 properties"
         );
         assert_eq!(
             chaos_unique.len(),
@@ -3179,8 +3220,8 @@ mod tests {
         let chaos_24_unique: BTreeSet<&str> = chaos_24_all.iter().copied().collect();
         assert_eq!(
             chaos_24_all.len(),
-            98,
-            "chaos 24-seed coverage gate must require 98 properties"
+            105,
+            "chaos 24-seed coverage gate must require 105 properties"
         );
         assert_eq!(
             chaos_24_unique.len(),

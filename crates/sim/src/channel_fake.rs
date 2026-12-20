@@ -113,6 +113,7 @@ struct SimChannelState {
     global_poll_faults: VecDeque<ChannelTransportError>,
     send_faults: BTreeMap<String, VecDeque<ChannelTransportError>>,
     global_send_faults: VecDeque<ChannelTransportError>,
+    fired_send_fault_accounts: std::collections::BTreeSet<String>,
     entity_parse_fallbacks: usize,
 }
 
@@ -134,6 +135,7 @@ impl Default for SimChannelState {
             global_poll_faults: VecDeque::new(),
             send_faults: BTreeMap::new(),
             global_send_faults: VecDeque::new(),
+            fired_send_fault_accounts: std::collections::BTreeSet::new(),
             entity_parse_fallbacks: 0,
         }
     }
@@ -221,6 +223,15 @@ impl SimChannelTransport {
     /// Queues a global scripted fault for the next `send_message`/`edit_message` (FIFO).
     pub fn queue_global_send_fault(&self, err: ChannelTransportError) {
         self.state.lock().unwrap().global_send_faults.push_back(err);
+    }
+
+    /// Returns whether any simulated send fault fired for `account_id`.
+    pub fn had_send_fault(&self, account_id: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .fired_send_fault_accounts
+            .contains(account_id)
     }
 
     /// Returns a snapshot of all recorded transport build calls in deterministic order.
@@ -420,11 +431,17 @@ impl SimAccountChannelTransport {
         state: &mut SimChannelState,
         account_id: &str,
     ) -> Option<ChannelTransportError> {
-        state
+        let err = state
             .send_faults
             .get_mut(account_id)
             .and_then(VecDeque::pop_front)
-            .or_else(|| state.global_send_faults.pop_front())
+            .or_else(|| state.global_send_faults.pop_front());
+        if err.is_some() {
+            state
+                .fired_send_fault_accounts
+                .insert(account_id.to_owned());
+        }
+        err
     }
 }
 

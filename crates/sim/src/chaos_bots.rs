@@ -125,6 +125,11 @@ pub enum BotChaosOp {
         fault_pick: u8,
         tag: u32,
     },
+    AgySwarmSessionLifecycle {
+        target_kind: u8,
+        followup_flush: bool,
+        tag: u32,
+    },
 }
 
 /// Samples a deterministic [`BotChaosOp`] from `rng`.
@@ -204,7 +209,7 @@ pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
             host_pick: rng.random_range(0..8),
             tag,
         },
-        4 | 7 | 19 | 20 => BotChaosOp::ChannelChaosOp {
+        4 | 7 | 20 => BotChaosOp::ChannelChaosOp {
             op_pick: rng.random_range(0..2),
             tag,
         },
@@ -213,6 +218,14 @@ pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
             fault_pick: rng.random_range(0..6),
             tag,
         },
+        19 => {
+            let pick = rng.random_range(0..6);
+            BotChaosOp::AgySwarmSessionLifecycle {
+                target_kind: pick % 3,
+                followup_flush: pick >= 4,
+                tag,
+            }
+        }
         _ => BotChaosOp::ProjectBotGitObserve {
             op_pick: rng.random_range(0..2),
             tag,
@@ -961,7 +974,8 @@ pub fn execute_bot_chaos_op(
         | BotChaosOp::WebMobilePayloadProbe { tag, .. }
         | BotChaosOp::ChannelChaosOp { tag, .. }
         | BotChaosOp::SubagentProtocolChaos { tag, .. }
-        | BotChaosOp::AcpFaultChaos { tag, .. } => *tag as usize,
+        | BotChaosOp::AcpFaultChaos { tag, .. }
+        | BotChaosOp::AgySwarmSessionLifecycle { tag, .. } => *tag as usize,
         BotChaosOp::UpdateBotConfig { bot_pick, .. } | BotChaosOp::ListBotCommands { bot_pick } => {
             *bot_pick
         }
@@ -3191,6 +3205,297 @@ pub fn execute_bot_chaos_op(
                 if is_remote {
                     world.hit("chaos.bots.remote_client_chat_op");
                 }
+            }
+        }
+        BotChaosOp::AgySwarmSessionLifecycle {
+            target_kind,
+            followup_flush,
+            tag,
+        } => {
+            let Some(acp) = world.acp(&host) else {
+                return Ok(());
+            };
+            let Some(swarm_source) = world.swarm_source(&host) else {
+                return Ok(());
+            };
+            // Select across all 3 session classes: Conversation (0), Task/Card (1), and Bot (2).
+            let (raw_tid, profile_override, kind_label): (String, Option<&str>, &'static str) =
+                match target_kind % 3 {
+                    0 => {
+                        let existing_conv = snap.chat_threads.iter().find(|t| {
+                            t.owner.is_conversation()
+                                && !t.archived
+                                && t.acp_agent.as_deref() == Some("agy")
+                                && t.active_acp_state.is_none_or(|s| !s.is_active())
+                        });
+                        if let Some(th) = existing_conv {
+                            (th.id.clone(), None, "conversation")
+                        } else {
+                            let created = match client_rpc_for_host(
+                                world,
+                                &host,
+                                "chat.thread.create",
+                                json!({
+                                    "scope_id": GLOBAL_PROJECT_ID,
+                                    "title": format!("Chaos Swarm Conv {tag}"),
+                                    "acp_agent": "agy",
+                                }),
+                            ) {
+                                Ok(v) => v,
+                                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                                Err(err) => return Err(err),
+                            };
+                            let Some(tid) = created["thread"]["id"].as_str() else {
+                                return Ok(());
+                            };
+                            (
+                                canban_types::unqualified_entity_id(tid).to_owned(),
+                                None,
+                                "conversation",
+                            )
+                        }
+                    }
+                    1 => {
+                        let card_opt = snap.cards.iter().find(|c| {
+                            c.archive.is_none()
+                                && !snap.chat_threads.iter().any(|t| {
+                                    t.id == format!("thread:card:{}", c.id)
+                                        && t.active_acp_state.is_some_and(|s| s.is_active())
+                                })
+                        });
+                        let Some(card) = card_opt else {
+                            return Ok(());
+                        };
+                        (format!("thread:card:{}", card.id), Some("agy"), "task")
+                    }
+                    _ => {
+                        let existing_bot = snap.bots.iter().find(|b| {
+                            b.enabled
+                                && b.acp_agent == "agy"
+                                && !snap.chat_threads.iter().any(|t| {
+                                    t.id == canban_bots::bot_thread_id(&b.id)
+                                        && t.active_acp_state.is_some_and(|s| s.is_active())
+                                })
+                        });
+                        if let Some(bot) = existing_bot {
+                            (canban_bots::bot_thread_id(&bot.id), None, "bot")
+                        } else {
+                            let created = match client_rpc_for_host(
+                                world,
+                                &host,
+                                "bot.create",
+                                json!({
+                                    "name": format!("Chaos Swarm Bot {tag}"),
+                                    "acp_agent": "agy",
+                                    "permission_preset": "strict",
+                                    "role_instruction": "Coordinate swarm tasks deterministically.",
+                                }),
+                            ) {
+                                Ok(v) => v,
+                                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                                Err(err) => return Err(err),
+                            };
+                            let Some(tid) = created["thread"]["id"].as_str() else {
+                                return Ok(());
+                            };
+                            (
+                                canban_types::unqualified_entity_id(tid).to_owned(),
+                                None,
+                                "bot",
+                            )
+                        }
+                    }
+                };
+
+            let start_marker = format!("Chaos {kind_label} swarm started ({tag}).");
+            let final_marker = format!("Chaos {kind_label} swarm final reply ({tag}).");
+            let worker_name = format!("worker-{tag}");
+            let worker_conv = format!("worker-conv-chaos-{tag}");
+
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![
+                    json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": format!("tc-chaos-sw-title-{tag}"),
+                        "title": "swarm",
+                        "status": "completed",
+                        "rawInput": { "action": "title", "title": format!("Chaos Swarm {tag}") }
+                    }),
+                    json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": format!("tc-chaos-sw-add-{tag}"),
+                        "title": "swarm",
+                        "status": "completed",
+                        "rawInput": {
+                            "action": "add",
+                            "name": worker_name,
+                            "brief": format!("Execute chaos swarm {tag}")
+                        },
+                        "rawOutput": { "conversation_id": worker_conv, "seq": 1 }
+                    }),
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": start_marker }
+                    }),
+                ],
+                ..SimAcpScriptedTurn::default()
+            });
+
+            let mut send_params = json!({
+                "thread_id": raw_tid,
+                "client_request_key": format!("chaos-agy-swarm-start-{tag}"),
+                "text": format!("/swarm run chaos task {tag}"),
+            });
+            if let Some(pid) = profile_override {
+                send_params["profile_id"] = json!(pid);
+            }
+            let send_res = match client_rpc_for_host(world, &host, "chat.send", send_params) {
+                Ok(v) => v,
+                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            };
+            if send_res["offline_queued"] == true {
+                return Ok(());
+            }
+            let Some(aid) = send_res["assistant_message_id"].as_str() else {
+                return Ok(());
+            };
+            if wait_chaos_msg_completed(world, &host, &raw_tid, aid).is_none() {
+                return Ok(());
+            }
+
+            // Discover the thread's live provider_session_id and populate real-format `agy`
+            // `members.json` where `coordinator.conversation_id == provider_sid`.
+            let provider_sid_opt = world.server(&host).and_then(|s| {
+                s.snapshot().ok().and_then(|sn| {
+                    sn.acp_sessions
+                        .iter()
+                        .filter(|rec| rec.thread_id == raw_tid)
+                        .max_by_key(|rec| (rec.updated_at, rec.generation))
+                        .and_then(|rec| rec.provider_session_id.clone())
+                })
+            });
+            let Some(provider_sid) = provider_sid_opt else {
+                return Ok(());
+            };
+            if !world
+                .server(&host)
+                .is_some_and(|s| s.has_live_acp_session(&raw_tid))
+            {
+                return Ok(());
+            }
+
+            // Active swarm sidecar with coordinator self-session ID == provider_sid.
+            swarm_source.set_agy_raw_files(
+                &provider_sid,
+                Some(
+                    json!({
+                        "version": 1,
+                        "backend": "local",
+                        "swarm_id": provider_sid,
+                        "created_at": "2026-12-20T00:00:00Z"
+                    })
+                    .to_string(),
+                ),
+                Some(
+                    json!({
+                        "title": format!("Chaos Swarm {tag}"),
+                        "members": {
+                            "coordinator": {
+                                "conversation_id": provider_sid,
+                                "role": "coordinator",
+                                "desired_state": "RUNNING",
+                                "phase": "RUNNING",
+                                "wake_mode": "working",
+                                "killed": false
+                            },
+                            worker_name.clone(): {
+                                "conversation_id": worker_conv,
+                                "role": "worker",
+                                "desired_state": "KILLED",
+                                "phase": "COMPLETED",
+                                "wake_mode": "mentions",
+                                "killed": true
+                            }
+                        }
+                    })
+                    .to_string(),
+                ),
+                Some(
+                    json!({"seq":1,"agent":"coordinator","text":format!("@{worker_name} Execute chaos swarm {tag}"),"kind":"brief"})
+                        .to_string(),
+                ),
+                None,
+            );
+            if let Some(s) = world.server(&host) {
+                let _ = s.poll_swarm_observations(&raw_tid);
+            }
+
+            // Inject trailing swarm(kill) after terminal SwarmGroup + coordinator's final reply.
+            let _ = acp.inject_unsolicited_action(
+                &provider_sid,
+                crate::acp_fake::SimAcpUnsolicitedAction::SessionUpdate(json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": format!("tc-chaos-sw-kill-{tag}"),
+                    "title": "swarm",
+                    "status": "completed",
+                    "rawInput": { "action": "kill", "name": worker_name }
+                })),
+            );
+            let _ = acp.inject_unsolicited_action(
+                &provider_sid,
+                crate::acp_fake::SimAcpUnsolicitedAction::SessionUpdate(json!({
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": { "type": "text", "text": format!("Summarizing chaos swarm {tag}.") }
+                })),
+            );
+            if acp
+                .inject_unsolicited_action(
+                    &provider_sid,
+                    crate::acp_fake::SimAcpUnsolicitedAction::SessionUpdate(json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": final_marker }
+                    })),
+                )
+                .is_err()
+            {
+                return Ok(());
+            }
+
+            if *followup_flush {
+                // Exercise warm-reuse `FlushAndPark` right behind the idle final reply.
+                let _ = world.advance(std::time::Duration::from_millis(60));
+                let followup_marker = format!("Chaos {kind_label} followup ({tag}).");
+                acp.enqueue_turn(SimAcpScriptedTurn {
+                    updates: vec![json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": followup_marker }
+                    })],
+                    ..SimAcpScriptedTurn::default()
+                });
+                let mut fparams = json!({
+                    "thread_id": raw_tid,
+                    "client_request_key": format!("chaos-agy-swarm-followup-{tag}"),
+                    "text": format!("Confirm swarm {tag} summary"),
+                });
+                if let Some(pid) = profile_override {
+                    fparams["profile_id"] = json!(pid);
+                }
+                if let Ok(fres) = client_rpc_for_host(world, &host, "chat.send", fparams)
+                    && let Some(faid) = fres["assistant_message_id"].as_str()
+                {
+                    let _ = wait_chaos_msg_completed(world, &host, &raw_tid, faid);
+                }
+            } else {
+                // Settle the idle async final reply cleanly via SimClock advance + tick.
+                let _ = world.advance(std::time::Duration::from_millis(2_500));
+            }
+
+            world.hit("chaos.bots.agy_swarm_session_lifecycle");
+            match kind_label {
+                "conversation" => world.hit("chaos.bots.agy_swarm_conversation"),
+                "task" => world.hit("chaos.bots.agy_swarm_task"),
+                _ => world.hit("chaos.bots.agy_swarm_bot"),
             }
         }
     }

@@ -60,12 +60,12 @@ fn wait_remote_connected(world: &mut SimWorld) -> Result<()> {
     })
 }
 
-fn build_members_json(title: &str, all_terminal: bool) -> String {
+fn build_members_json(title: &str, all_terminal: bool, coordinator_conv_id: &str) -> String {
     let mut members = serde_json::Map::new();
     members.insert(
         "coordinator".to_owned(),
         json!({
-            "conversation_id": "coord-conv-001",
+            "conversation_id": coordinator_conv_id,
             "role": "coordinator",
             "desired_state": if all_terminal { "STOPPED" } else { "RUNNING" },
             "applied_model": "gemini-4-neon-high",
@@ -398,7 +398,11 @@ fn verify_pure_agy_parsers_and_guards() -> Result<()> {
     )?;
     ensure!(meta.swarm_id == "sw-pure-1" && meta.backend.as_deref() == Some("local"));
 
-    let members = parse_agy_members(&build_members_json("Pure Parser Check", false))?;
+    let members = parse_agy_members(&build_members_json(
+        "Pure Parser Check",
+        false,
+        "coord-conv-001",
+    ))?;
     let by_name: BTreeMap<&str, AgentRunStatus> = members
         .members
         .iter()
@@ -714,7 +718,11 @@ pub fn run(seed: u64) -> Result<u64> {
         swarm_source.set_agy_raw_files(
             &provider_sid_1,
             Some(swarm_json),
-            Some(build_members_json("Release Pipeline Swarm", false)),
+            Some(build_members_json(
+                "Release Pipeline Swarm",
+                false,
+                &provider_sid_1,
+            )),
             Some(build_initial_board_jsonl()),
             Some(build_plan_json()),
         );
@@ -1019,7 +1027,7 @@ pub fn run(seed: u64) -> Result<u64> {
         // Restore valid `members.json` before Phase 3 crash test.
         swarm_source.set_agy_raw_members(
             &provider_sid_1,
-            build_members_json("Release Pipeline Swarm", false),
+            build_members_json("Release Pipeline Swarm", false, &provider_sid_1),
         );
 
         world.hit("agy_swarm.sidecar_torn_read_recovered");

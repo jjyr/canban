@@ -137,6 +137,11 @@ pub struct NormalizeContext {
     /// Claude Agent Teams follow-up tools (`SendMessage`/`TaskCreate`/`TaskUpdate`/`TaskList`)
     /// without hijacking standalone todo or messaging tools.
     pub active_swarm_ref: Option<String>,
+    /// Parent/coordinator ACP session's own `provider_session_id` (if known).
+    /// Prevents coordinator `agent_message_chunk` / `agent_thought_chunk` frames from ever being
+    /// misclassified as child subagent `AgentRunStep`s when a swarm roster includes `coordinator`
+    /// with `conversation_id == parent_session_id`.
+    pub parent_session_id: Option<String>,
 }
 
 impl NormalizeContext {
@@ -148,6 +153,7 @@ impl NormalizeContext {
                 default_visibility_tier: SubagentVisibilityTier::Opaque,
                 folded_tool_names: BTreeMap::new(),
                 active_swarm_ref: None,
+                parent_session_id: None,
             },
             AcpBackendKind::Codex => Self {
                 backend,
@@ -155,6 +161,7 @@ impl NormalizeContext {
                 default_visibility_tier: SubagentVisibilityTier::FullTranscript,
                 folded_tool_names: BTreeMap::new(),
                 active_swarm_ref: None,
+                parent_session_id: None,
             },
             AcpBackendKind::Agy => Self {
                 backend,
@@ -162,6 +169,7 @@ impl NormalizeContext {
                 default_visibility_tier: SubagentVisibilityTier::Coarse,
                 folded_tool_names: BTreeMap::new(),
                 active_swarm_ref: None,
+                parent_session_id: None,
             },
         }
     }
@@ -173,6 +181,13 @@ impl NormalizeContext {
 
     pub fn with_active_swarm_ref(mut self, swarm_ref: Option<String>) -> Self {
         self.active_swarm_ref = swarm_ref
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        self
+    }
+
+    pub fn with_parent_session_id(mut self, parent_session_id: Option<String>) -> Self {
+        self.parent_session_id = parent_session_id
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
         self
@@ -526,6 +541,7 @@ pub fn normalize_session_update(
         }
         "swarm_board_message" | "session_message" | "session_message_chunk" => {
             crate::normalize_agy::normalize_acp_v2_session_message(
+                ctx,
                 params,
                 known_run_keys,
                 kind,
@@ -534,7 +550,10 @@ pub fn normalize_session_update(
         }
         "agent_message_chunk" | "agent_thought_chunk" => {
             let sid = params.session_id.trim();
-            if sid.is_empty() || !known_run_keys.contains(sid) {
+            if sid.is_empty()
+                || ctx.parent_session_id.as_deref() == Some(sid)
+                || !known_run_keys.contains(sid)
+            {
                 return Vec::new();
             }
             let detail = update

@@ -293,6 +293,16 @@ pub enum SimAcpUnsolicitedAction {
     CloseStream,
 }
 
+/// A parent/coordinator `agent_message_chunk` text fragment emitted over the ACP wire by
+/// [`SimAcpTransport`], used by the universal session completeness oracle to verify zero
+/// silently swallowed replies across Conversation, Task, and Bot threads.
+#[derive(Clone, Debug)]
+pub struct SimAcpEmittedReply {
+    pub session_id: String,
+    pub text: String,
+    pub unsolicited: bool,
+}
+
 /// Inspectable shared state for [`SimAcpTransport`].
 #[derive(Debug, Default)]
 pub struct SimAcpState {
@@ -319,6 +329,8 @@ pub struct SimAcpState {
     pub native_steer_count: usize,
     pub available_models: Option<Vec<Value>>,
     pub codex_model_list_page_size: Option<usize>,
+    pub emitted_parent_replies: Vec<SimAcpEmittedReply>,
+    pub tainted_sessions: std::collections::BTreeSet<String>,
 }
 
 /// Wire-level deterministic [`AgentTransport`] driving real [`AcpStdioClient`] over
@@ -402,6 +414,30 @@ impl SimAcpTransport {
     /// Returns the most recently connected live ACP `session_id` on this transport.
     pub fn latest_live_session_id(&self) -> Option<String> {
         self.state.lock().unwrap().last_live_session_id.clone()
+    }
+
+    /// Marks all currently live/known sessions as tainted (called on simulated server crash or
+    /// graceful stop so aborted/interrupted wire chunks do not trip strict completeness checks).
+    pub fn mark_live_sessions_tainted(&self) {
+        let mut st = self.state.lock().unwrap();
+        let keys: Vec<String> = st.unsolicited_senders.keys().cloned().collect();
+        for sid in keys {
+            st.tainted_sessions.insert(sid);
+        }
+        if let Some(last) = st.last_live_session_id.clone() {
+            st.tainted_sessions.insert(last);
+        }
+    }
+
+    /// Returns all parent-session `agent_message_chunk` replies emitted on untainted sessions
+    /// (zero cancel, zero EOF/CloseStream, zero crash/stop).
+    pub fn untainted_emitted_parent_replies(&self) -> Vec<SimAcpEmittedReply> {
+        let st = self.state.lock().unwrap();
+        st.emitted_parent_replies
+            .iter()
+            .filter(|r| !st.tainted_sessions.contains(&r.session_id))
+            .cloned()
+            .collect()
     }
 
     /// When `true`, any ACP turn whose session `cwd` ends with `_merge_queue` automatically
@@ -748,7 +784,19 @@ async fn run_sim_acp_agent(
                     SimAcpUnsolicitedAction::SessionUpdate(update) => {
                         let note = build_session_update_note(&sid, &update);
                         if write_json_line(&mut agent_tx, &note, chunk).await.is_err() {
+                            state.lock().unwrap().tainted_sessions.insert(sid);
                             break;
+                        }
+                        if let Some(text) =
+                            extract_parent_agent_message_chunk_text(&sid, &update)
+                        {
+                            state.lock().unwrap().emitted_parent_replies.push(
+                                SimAcpEmittedReply {
+                                    session_id: sid,
+                                    text,
+                                    unsolicited: true,
+                                },
+                            );
                         }
                     }
                     SimAcpUnsolicitedAction::PermissionRequest {
@@ -788,6 +836,7 @@ async fn run_sim_acp_agent(
                         }
                     }
                     SimAcpUnsolicitedAction::CloseStream => {
+                        state.lock().unwrap().tainted_sessions.insert(sid);
                         break;
                     }
                 }
@@ -1316,6 +1365,7 @@ async fn run_sim_acp_agent(
                 }
 
                 let mut cancelled = false;
+                let mut turn_parent_texts: Vec<String> = Vec::new();
 
                 // Determine how many initial updates to emit before a permission prompt or EOF:
                 // if `perm_spec` correlates to a specific parent subagent `toolCallId`, emit up
@@ -1345,13 +1395,28 @@ async fn run_sim_acp_agent(
                     }
                     let note = build_session_update_note(&session_id, pre_update);
                     if write_json_line(&mut agent_tx, &note, chunk).await.is_err() {
+                        state
+                            .lock()
+                            .unwrap()
+                            .tainted_sessions
+                            .insert(session_id.clone());
                         reader_task.abort();
                         return;
+                    }
+                    if let Some(text) =
+                        extract_parent_agent_message_chunk_text(&session_id, pre_update)
+                    {
+                        turn_parent_texts.push(text);
                     }
                 }
 
                 if inject_eof {
                     // Abruptly drop duplex writer mid-stream to simulate process crash / EOF.
+                    state
+                        .lock()
+                        .unwrap()
+                        .tainted_sessions
+                        .insert(session_id.clone());
                     break;
                 }
 
@@ -1495,8 +1560,18 @@ async fn run_sim_acp_agent(
                         }
                         let note = build_session_update_note(&session_id, update);
                         if write_json_line(&mut agent_tx, &note, chunk).await.is_err() {
+                            state
+                                .lock()
+                                .unwrap()
+                                .tainted_sessions
+                                .insert(session_id.clone());
                             reader_task.abort();
                             return;
+                        }
+                        if let Some(text) =
+                            extract_parent_agent_message_chunk_text(&session_id, update)
+                        {
+                            turn_parent_texts.push(text);
                         }
                     }
                 }
@@ -1506,6 +1581,23 @@ async fn run_sim_acp_agent(
                         turn.cancel_settle_delay_ms,
                     ))
                     .await;
+                }
+
+                if cancelled || turn.stop_reason.eq_ignore_ascii_case("cancelled") {
+                    state
+                        .lock()
+                        .unwrap()
+                        .tainted_sessions
+                        .insert(session_id.clone());
+                } else if !turn_parent_texts.is_empty() {
+                    let mut st = state.lock().unwrap();
+                    for text in turn_parent_texts {
+                        st.emitted_parent_replies.push(SimAcpEmittedReply {
+                            session_id: session_id.clone(),
+                            text,
+                            unsolicited: false,
+                        });
+                    }
                 }
 
                 if let Some(tel) = state
@@ -1630,10 +1722,37 @@ fn is_cancel_for(msg: &Value, session_id: &str) -> bool {
 fn record_cancel(state: &Arc<Mutex<SimAcpState>>, session_id: &str, now_ms: u64) {
     let mut st = state.lock().unwrap();
     st.received_cancels.push(session_id.to_owned());
+    st.tainted_sessions.insert(session_id.to_owned());
     if let Some(rec) = st.sessions.get_mut(session_id) {
         rec.cancelled = true;
         rec.last_active_ms = now_ms;
     }
+}
+
+fn extract_parent_agent_message_chunk_text(session_id: &str, update: &Value) -> Option<String> {
+    let kind = update
+        .get("sessionUpdate")
+        .or_else(|| update.get("session_update"))
+        .or_else(|| update.get("type"))
+        .and_then(Value::as_str)?;
+    if !matches!(kind, "agent_message_chunk" | "text_delta" | "text") {
+        return None;
+    }
+    if let Some(override_sid) = update
+        .get("sessionId")
+        .or_else(|| update.get("session_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && override_sid != session_id
+    {
+        return None;
+    }
+    let chunk = update
+        .get("content")
+        .and_then(|c| c.get("text").and_then(Value::as_str).or_else(|| c.as_str()))
+        .or_else(|| update.get("text").and_then(Value::as_str))?;
+    (!chunk.is_empty()).then(|| chunk.to_owned())
 }
 
 fn record_inbound_permission_response(

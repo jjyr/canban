@@ -2717,6 +2717,11 @@ impl SimWorld {
         self.fault_count
     }
 
+    pub fn host_was_faulted(&self, name: &str) -> bool {
+        let resolved = self.resolve_server_name(name);
+        self.faulted_hosts.contains(resolved)
+    }
+
     /// Records a property-coverage (`sometimes`) hit for this world (flushed on drop).
     pub fn hit(&self, property: &str) {
         self.coverage.lock().unwrap().hit(property);
@@ -4359,6 +4364,7 @@ impl SimWorld {
             srv.set_abrupt_crash(true);
             drop(srv);
         }
+        handle.acp.mark_live_sessions_tainted();
         handle.crashed.store(true, Ordering::SeqCst);
         self.web_http_pool.clear_host(&name);
         self.note_wire_reset_for_server(&name);
@@ -4390,6 +4396,7 @@ impl SimWorld {
             srv.set_abrupt_crash(false);
             drop(srv);
         }
+        handle.acp.mark_live_sessions_tainted();
         handle.crashed.store(true, Ordering::SeqCst);
         self.web_http_pool.clear_host(&name);
         self.note_wire_reset_for_server(&name);
@@ -4484,6 +4491,7 @@ impl SimWorld {
             srv.set_abrupt_crash(true);
             drop(srv);
         }
+        handle.acp.mark_live_sessions_tainted();
         handle.crashed.store(true, Ordering::SeqCst);
         let next_boot_gen = handle.boot_generation.load(Ordering::SeqCst) + 1;
         if opts.reset_herdr {
