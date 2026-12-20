@@ -8869,9 +8869,12 @@ fn verify_swarm_inspector_hover_stability(now_ms: u64, trace: &mut EventTrace) -
     #[derive(Clone)]
     struct MockSwarmServer {
         updated_at: u64,
+        arch_status: AgentRunStatus,
         arch_activity: String,
         dst_activity: String,
         arch_step_count: u32,
+        extra_board_post: bool,
+        extra_tx_turn: bool,
         swarm_get_calls: usize,
         board_list_calls: usize,
         transcript_calls: usize,
@@ -8908,7 +8911,7 @@ fn verify_swarm_inspector_hover_stability(now_ms: u64, trace: &mut EventTrace) -
                 role: "Architect".to_owned(),
                 roster_name: Some("arch-designer".to_owned()),
                 model: Some("claude-opus-4".to_owned()),
-                status: AgentRunStatus::Running,
+                status: st.arch_status,
                 task: "Draft RPC contract".to_owned(),
                 latest_activity: Some(st.arch_activity.clone()),
                 depth: 1,
@@ -9043,7 +9046,7 @@ fn verify_swarm_inspector_hover_stability(now_ms: u64, trace: &mut EventTrace) -
                     }
                     "swarm.board.list" => {
                         st.board_list_calls += 1;
-                        let msgs = vec![
+                        let mut msgs = vec![
                             SwarmBoardMessageRecord {
                                 swarm_id: SWARM_ID.to_owned(),
                                 seq: 1,
@@ -9072,9 +9075,21 @@ fn verify_swarm_inspector_hover_stability(now_ms: u64, trace: &mut EventTrace) -
                                 created_at: now_ms - 10_000,
                             },
                         ];
+                        if st.extra_board_post {
+                            msgs.push(SwarmBoardMessageRecord {
+                                swarm_id: SWARM_ID.to_owned(),
+                                seq: 4,
+                                sender: "coordinator".to_owned(),
+                                kind: "post".to_owned(),
+                                mentions: vec!["all".to_owned()],
+                                text: "Appended board post #4".to_owned(),
+                                created_at: now_ms - 2_000,
+                            });
+                        }
+                        let head_seq = msgs.last().map_or(0, |m| m.seq);
                         Ok(json!({
                             "messages": msgs,
-                            "head_seq": 3,
+                            "head_seq": head_seq,
                             "has_more": false,
                         }))
                     }
@@ -9082,7 +9097,7 @@ fn verify_swarm_inspector_hover_stability(now_ms: u64, trace: &mut EventTrace) -
                         st.transcript_calls += 1;
                         let roster = build_mock_roster(st, now_ms);
                         let run = roster[0].clone();
-                        let items = vec![
+                        let mut items = vec![
                             ChildTranscriptItem {
                                 sequence: 1,
                                 kind: "user_input".to_owned(),
@@ -9100,6 +9115,16 @@ fn verify_swarm_inspector_hover_stability(now_ms: u64, trace: &mut EventTrace) -
                                 ..Default::default()
                             },
                         ];
+                        if st.extra_tx_turn {
+                            items.push(ChildTranscriptItem {
+                                sequence: 3,
+                                kind: "user_input".to_owned(),
+                                role: Some("user_explicit".to_owned()),
+                                text: Some("Follow-up turn #3".to_owned()),
+                                created_at: now_ms - 5_000,
+                                ..Default::default()
+                            });
+                        }
                         Ok(json!({
                             "run": run,
                             "items": items,
@@ -9142,9 +9167,12 @@ fn verify_swarm_inspector_hover_stability(now_ms: u64, trace: &mut EventTrace) -
 
     let server = SimPropHandle::new(Some(MockSwarmServer {
         updated_at: now_ms - 5_000,
+        arch_status: AgentRunStatus::Running,
         arch_activity: "Drafting RPC contract".to_owned(),
         dst_activity: "Auditing roster memos".to_owned(),
         arch_step_count: 6,
+        extra_board_post: false,
+        extra_tx_turn: false,
         swarm_get_calls: 0,
         board_list_calls: 0,
         transcript_calls: 0,
@@ -9254,6 +9282,10 @@ fn verify_swarm_inspector_hover_stability(now_ms: u64, trace: &mut EventTrace) -
     );
     let roster_targets = vec![
         (
+            "Roster Plan toggle",
+            find_hover_target_for_text(&mounted, "Current: Eliminate hover flicker")?,
+        ),
+        (
             "Roster @arch-designer row",
             find_hover_target_for_text(&mounted, "@arch-designer")?,
         ),
@@ -9346,6 +9378,38 @@ fn verify_swarm_inspector_hover_stability(now_ms: u64, trace: &mut EventTrace) -
         "single-worker latest_activity update must render updated activity text in place"
     );
 
+    // Worker Running -> Waiting transition changes progress summary counts without remounting
+    // the Plan toggle, worker rows, or Board entry!
+    {
+        let mut g = server.lock();
+        let st = g.as_mut().unwrap();
+        st.updated_at += 5_000;
+        st.arch_status = AgentRunStatus::Waiting;
+    }
+    assert_hover_preserved(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &roster_targets,
+        "Roster worker Running -> Waiting transition",
+        Box::new(|ui| {
+            apply_orchestration_delta(
+                ui,
+                "local",
+                111,
+                MAIN_THREAD_ID,
+                Some(SWARM_ID),
+                Some("run-arch"),
+                Some(3),
+            );
+        }),
+    )?;
+    ensure!(
+        mounted.has_text("0/2 steps · 1 active · 1 waiting"),
+        "Roster progress strip must reflect Running -> Waiting count change"
+    );
+    server.lock().as_mut().unwrap().arch_status = AgentRunStatus::Running;
+
     // 2. Board tab: @sender chip, @mention chip, and Filter button keep hover across ticks & no-op delta!
     driver.lock().next = Some(Box::new(|ui| select_inspector_tab(ui, InspectorTab::Board)));
     ensure!(
@@ -9417,6 +9481,30 @@ fn verify_swarm_inspector_hover_stability(now_ms: u64, trace: &mut EventTrace) -
     ensure!(
         server.lock().as_ref().unwrap().board_list_calls > board_calls_before,
         "Board no-op OrchestrationDelta must exercise swarm.board.list RPC path"
+    );
+    // Appending a new board post #4 via keyed `each` must NOT remount earlier hovered #2 chips!
+    server.lock().as_mut().unwrap().extra_board_post = true;
+    assert_hover_preserved(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &board_targets,
+        "Board new post #4 append (keyed by seq)",
+        Box::new(|ui| {
+            apply_orchestration_delta(
+                ui,
+                "local",
+                121,
+                MAIN_THREAD_ID,
+                Some(SWARM_ID),
+                None,
+                Some(4),
+            );
+        }),
+    )?;
+    ensure!(
+        mounted.has_text("Appended board post #4"),
+        "Board tab must render newly appended post #4"
     );
 
     // 3. Transcript tab: worker switcher, [Diff][Files][>_], [Interrupt][Stop], and ‹ keep hover
@@ -9527,6 +9615,43 @@ fn verify_swarm_inspector_hover_stability(now_ms: u64, trace: &mut EventTrace) -
     ensure!(
         mounted.has_text("7 tools"),
         "Transcript header must update step count reactively in place to '7 tools'"
+    );
+
+    // Running -> Waiting transition AND appending a new transcript turn must preserve header controls
+    // AND earlier message nodes!
+    let first_msg_text_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, n)| (n.text == "Fix hover flicker").then_some(id))
+        .context("missing first transcript message text")?;
+    {
+        let mut g = server.lock();
+        let st = g.as_mut().unwrap();
+        st.updated_at += 5_000;
+        st.arch_status = AgentRunStatus::Waiting;
+        st.extra_tx_turn = true;
+    }
+    assert_hover_preserved(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &transcript_targets,
+        "Transcript Running -> Waiting + new turn append",
+        Box::new(|ui| {
+            apply_orchestration_delta(
+                ui,
+                "local",
+                14,
+                MAIN_THREAD_ID,
+                Some(SWARM_ID),
+                Some("run-arch"),
+                Some(4),
+            );
+        }),
+    )?;
+    ensure!(
+        mounted.nodes.contains_key(&first_msg_text_id) && mounted.has_text("Follow-up turn #3"),
+        "appending a new transcript turn must preserve earlier message NodeId and render new turn"
     );
 
     trace.record_actor(

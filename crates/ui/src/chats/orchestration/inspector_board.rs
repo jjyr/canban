@@ -9,13 +9,192 @@ use canban_ui_kit::*;
 use nsh_core::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct BoardFeedView {
-    loading_initial: bool,
-    error: String,
+struct BoardLoadOlderView {
     has_more: bool,
     loading_older: bool,
     oldest_seq: u64,
-    messages: Vec<SwarmBoardMessageRecord>,
+}
+
+fn render_board_message_row(ui: Ui, tid_feed: &str, msg: &SwarmBoardMessageRecord) -> View {
+    let orch = ui.chats.orchestration;
+    let rail_color = board_message_rail_color(msg);
+    let sender_clean = msg.sender.trim().trim_start_matches('@');
+    let sender_handle = normalize_handle(&msg.sender);
+    let sender_is_coord = sender_handle == "coordinator";
+    let is_done = board_message_is_done(msg);
+    let is_attn = board_message_is_attention(msg);
+    let kind_clean = msg.kind.trim();
+    let show_kind_chip = !kind_clean.is_empty()
+        && !kind_clean.eq_ignore_ascii_case("message")
+        && !kind_clean.eq_ignore_ascii_case("post")
+        && !is_done;
+
+    let sender_btn = press_target()
+        .px_1()
+        .py(px(1.))
+        .rounded(px(4.))
+        .hover(|s| s.bg(INSET))
+        .focus(|s| s.border_1().border_color(ACCENT))
+        .min_w(px(0.))
+        .on_press(move || {
+            let sender_run_id = orch.swarm_data.with_untracked(|d| {
+                d.roster
+                    .iter()
+                    .find(|w| {
+                        w.roster_name
+                            .as_deref()
+                            .is_some_and(|rn| normalize_handle(rn) == sender_handle)
+                    })
+                    .or_else(|| {
+                        d.roster
+                            .iter()
+                            .find(|w| normalize_handle(&w.role) == sender_handle)
+                    })
+                    .map(|w| w.id.clone())
+            });
+            if let Some(rid) = sender_run_id {
+                select_transcript_worker(ui, rid);
+            } else {
+                orch.board_worker_filter.update(|cur| {
+                    if cur.as_deref() == Some(sender_handle.as_str()) {
+                        *cur = None;
+                    } else {
+                        *cur = Some(sender_handle.clone());
+                    }
+                });
+            }
+        })
+        .child(
+            label(format!("@{sender_clean}"))
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if sender_is_coord { ACCENT } else { TEXT })
+                .truncate()
+                .min_w(px(0.)),
+        );
+
+    let mut left_hdr = view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .min_w(px(0.))
+        .flex_1()
+        .child(
+            muted(format!("#{}", msg.seq))
+                .font_family(MONO_FONT)
+                .text_size(px(10.5))
+                .tabular_nums()
+                .flex_shrink_0(),
+        )
+        .child(sender_btn);
+
+    if is_done {
+        left_hdr = left_hdr.child(
+            view()
+                .px_1p5()
+                .py(px(1.))
+                .rounded(px(4.))
+                .bg(SUCCESS_SURFACE)
+                .flex_shrink_0()
+                .child(
+                    text("done")
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(SUCCESS),
+                ),
+        );
+    } else if show_kind_chip {
+        left_hdr = left_hdr.child(inset_chip(
+            kind_clean.to_owned(),
+            if is_attn { ATTENTION } else { MUTED },
+        ));
+    }
+
+    let header_row = view()
+        .w_full()
+        .min_w(px(0.))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(left_hdr)
+        .children(desktop_live_relative_time_el(ui, msg.created_at));
+
+    let mut msg_body = view()
+        .flex_1()
+        .min_w(px(0.))
+        .pl_2p5()
+        .pr_3()
+        .py_2()
+        .gap_1()
+        .child(header_row);
+
+    if !msg.mentions.is_empty() {
+        let mut mentions_row = view()
+            .w_full()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_1();
+        for m in &msg.mentions {
+            let m_clean = m.trim().trim_start_matches('@');
+            if m_clean.is_empty() {
+                continue;
+            }
+            let m_handle = normalize_handle(m_clean);
+            let is_special = matches!(m_handle.as_str(), "coordinator" | "all");
+            let m_toggle = m_handle.clone();
+            mentions_row = mentions_row.child(
+                press_target()
+                    .px_1()
+                    .py(px(1.))
+                    .rounded(px(3.5))
+                    .bg(if is_special { SELECTED } else { INSET })
+                    .hover(|s| s.bg(SELECTED))
+                    .focus(|s| s.border_1().border_color(ACCENT))
+                    .on_press(move || {
+                        if m_toggle == "all" {
+                            orch.board_worker_filter.set(None);
+                        } else {
+                            orch.board_worker_filter.update(|cur| {
+                                if cur.as_deref() == Some(m_toggle.as_str()) {
+                                    *cur = None;
+                                } else {
+                                    *cur = Some(m_toggle.clone());
+                                }
+                            });
+                        }
+                    })
+                    .child(
+                        text(format!("@{m_clean}"))
+                            .font_family(MONO_FONT)
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if is_special { ACCENT } else { MUTED }),
+                    ),
+            );
+        }
+        msg_body = msg_body.child(mentions_row);
+    }
+
+    msg_body = msg_body.child(crate::chats::view::chat_rich_reader_pub(
+        ui, tid_feed, &msg.text,
+    ));
+    view()
+        .w_full()
+        .min_w(px(0.))
+        .flex_row()
+        .items_stretch()
+        .border_b_1()
+        .border_color(BORDER)
+        .child(
+            view()
+                .w(px(2.))
+                .flex_shrink_0()
+                .self_stretch()
+                .bg(rail_color),
+        )
+        .child(msg_body)
 }
 
 pub(super) fn render_inspector_board_tab(ui: Ui, thread_id: String) -> View {
@@ -43,25 +222,28 @@ pub(super) fn render_inspector_board_tab(ui: Ui, thread_id: String) -> View {
         }
     });
 
-    let board_feed: Memo<BoardFeedView> = computed(move || {
-        let worker_filter = orch.board_worker_filter.get();
-        orch.board_data.with(|data| {
-            let messages = data
-                .messages
-                .iter()
-                .filter(|m| board_message_matches_worker_filter(m, worker_filter.as_deref()))
-                .cloned()
-                .collect();
-            BoardFeedView {
-                loading_initial: data.loading && data.messages.is_empty(),
-                error: data.error.clone(),
-                has_more: data.has_more,
-                loading_older: data.loading_older,
-                oldest_seq: data.messages.first().map(|m| m.seq).unwrap_or(1),
-                messages,
-            }
+    let loading_initial: Memo<bool> =
+        computed(move || orch.board_data.with(|d| d.loading && d.messages.is_empty()));
+    let error_memo: Memo<String> = computed(move || orch.board_data.with(|d| d.error.clone()));
+    let load_older_memo: Memo<BoardLoadOlderView> = computed(move || {
+        orch.board_data.with(|d| BoardLoadOlderView {
+            has_more: d.has_more,
+            loading_older: d.loading_older,
+            oldest_seq: d.messages.first().map(|m| m.seq).unwrap_or(1),
         })
     });
+    let board_seqs: Memo<Vec<u64>> = computed(move || {
+        let worker_filter = orch.board_worker_filter.get();
+        orch.board_data.with(|data| {
+            data.messages
+                .iter()
+                .filter(|m| board_message_matches_worker_filter(m, worker_filter.as_deref()))
+                .map(|m| m.seq)
+                .collect()
+        })
+    });
+    let show_empty: Memo<bool> =
+        computed(move || !loading_initial.get() && board_seqs.with(Vec::is_empty));
 
     let tid_feed = thread_id.clone();
     let list = scroll()
@@ -97,6 +279,8 @@ pub(super) fn render_inspector_board_tab(ui: Ui, thread_id: String) -> View {
         .child(
             view()
                 .w_full()
+                .min_w(px(0.))
+                .bg(BACKGROUND)
                 .on_layout(move |bounds: &Bounds<Points>| {
                     let next_h = bounds.size.height.0;
                     let prev_h = last_layout_height.with(|h| *h);
@@ -107,249 +291,90 @@ pub(super) fn render_inspector_board_tab(ui: Ui, thread_id: String) -> View {
                         }
                     }
                 })
-                .child(dynamic(move || {
-                    let feed = board_feed.get();
-                    let mut col = view().w_full().min_w(px(0.)).bg(BACKGROUND);
-
-                    if feed.loading_initial {
-                        return col
+                .child(when(
+                    move || loading_initial.get(),
+                    || {
+                        view()
+                            .w_full()
                             .px_3()
                             .py_2p5()
                             .child(muted("Loading…").text_size(px(12.)))
-                            .into_element();
+                    },
+                ))
+                .child(dynamic(move || {
+                    if loading_initial.get() {
+                        return view().into_element();
                     }
-                    if !feed.error.is_empty() {
-                        col = col.child(
-                            view()
-                                .w_full()
-                                .px_3()
-                                .py_2()
-                                .border_b_1()
-                                .border_color(BORDER)
-                                .child(label(feed.error).text_size(px(12.)).text_color(DANGER)),
-                        );
+                    let err = error_memo.get();
+                    if err.is_empty() {
+                        return view().into_element();
                     }
-                    if feed.has_more {
-                        let oldest = feed.oldest_seq;
-                        let load_label = if feed.loading_older {
-                            "Loading…".to_owned()
-                        } else if oldest > 1 {
-                            format!("↑ Load older (#1–#{})", oldest - 1)
-                        } else {
-                            "↑ Load older".to_owned()
-                        };
-                        col = col.child(
-                            view()
-                                .w_full()
-                                .px_3()
-                                .py_1p5()
-                                .border_b_1()
-                                .border_color(BORDER)
-                                .child(
-                                    compact_action(load_label, Variant::Quiet, move |_| {
-                                        load_older_board_messages(ui);
-                                    })
-                                    .disabled(feed.loading_older),
-                                ),
-                        );
+                    view()
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(BORDER)
+                        .child(label(err).text_size(px(12.)).text_color(DANGER))
+                        .into_element()
+                }))
+                .child(dynamic(move || {
+                    if loading_initial.get() {
+                        return view().into_element();
                     }
-
-                    if feed.messages.is_empty() {
-                        return col
+                    let lo = load_older_memo.get();
+                    if !lo.has_more {
+                        return view().into_element();
+                    }
+                    let load_label = if lo.loading_older {
+                        "Loading…".to_owned()
+                    } else if lo.oldest_seq > 1 {
+                        format!("↑ Load older (#1–#{})", lo.oldest_seq - 1)
+                    } else {
+                        "↑ Load older".to_owned()
+                    };
+                    view()
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .border_b_1()
+                        .border_color(BORDER)
+                        .child(
+                            compact_action(load_label, Variant::Quiet, move |_| {
+                                load_older_board_messages(ui);
+                            })
+                            .disabled(lo.loading_older),
+                        )
+                        .into_element()
+                }))
+                .child(when(
+                    move || show_empty.get(),
+                    || {
+                        view()
+                            .w_full()
                             .px_3()
                             .py_4()
                             .child(muted("No messages").text_size(px(12.)))
-                            .into_element();
-                    }
-
-                    for msg in &feed.messages {
-                        let rail_color = board_message_rail_color(msg);
-                        let sender_clean = msg.sender.trim().trim_start_matches('@');
-                        let sender_handle = normalize_handle(&msg.sender);
-                        let sender_is_coord = sender_handle == "coordinator";
-                        let is_done = board_message_is_done(msg);
-                        let is_attn = board_message_is_attention(msg);
-                        let kind_clean = msg.kind.trim();
-                        let show_kind_chip = !kind_clean.is_empty()
-                            && !kind_clean.eq_ignore_ascii_case("message")
-                            && !kind_clean.eq_ignore_ascii_case("post")
-                            && !is_done;
-
-                        let sender_btn = press_target()
-                            .px_1()
-                            .py(px(1.))
-                            .rounded(px(4.))
-                            .hover(|s| s.bg(INSET))
-                            .focus(|s| s.border_1().border_color(ACCENT))
-                            .min_w(px(0.))
-                            .on_press(move || {
-                                let sender_run_id = orch.swarm_data.with_untracked(|d| {
-                                    d.roster
-                                        .iter()
-                                        .find(|w| {
-                                            w.roster_name.as_deref().is_some_and(|rn| {
-                                                normalize_handle(rn) == sender_handle
-                                            })
-                                        })
-                                        .or_else(|| {
-                                            d.roster.iter().find(|w| {
-                                                normalize_handle(&w.role) == sender_handle
-                                            })
-                                        })
-                                        .map(|w| w.id.clone())
-                                });
-                                if let Some(rid) = sender_run_id {
-                                    select_transcript_worker(ui, rid);
-                                } else {
-                                    orch.board_worker_filter.update(|cur| {
-                                        if cur.as_deref() == Some(sender_handle.as_str()) {
-                                            *cur = None;
-                                        } else {
-                                            *cur = Some(sender_handle.clone());
-                                        }
-                                    });
-                                }
-                            })
-                            .child(
-                                label(format!("@{sender_clean}"))
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if sender_is_coord { ACCENT } else { TEXT })
-                                    .truncate()
-                                    .min_w(px(0.)),
-                            );
-
-                        let mut left_hdr = view()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .min_w(px(0.))
-                            .flex_1()
-                            .child(
-                                muted(format!("#{}", msg.seq))
-                                    .font_family(MONO_FONT)
-                                    .text_size(px(10.5))
-                                    .tabular_nums()
-                                    .flex_shrink_0(),
-                            )
-                            .child(sender_btn);
-
-                        if is_done {
-                            left_hdr = left_hdr.child(
-                                view()
-                                    .px_1p5()
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .bg(SUCCESS_SURFACE)
-                                    .flex_shrink_0()
-                                    .child(
-                                        text("done")
-                                            .text_size(px(10.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(SUCCESS),
-                                    ),
-                            );
-                        } else if show_kind_chip {
-                            left_hdr = left_hdr.child(inset_chip(
-                                kind_clean.to_owned(),
-                                if is_attn { ATTENTION } else { MUTED },
-                            ));
-                        }
-
-                        let header_row = view()
-                            .w_full()
-                            .min_w(px(0.))
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(left_hdr)
-                            .children(desktop_live_relative_time_el(ui, msg.created_at));
-
-                        let mut msg_body = view()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .pl_2p5()
-                            .pr_3()
-                            .py_2()
-                            .gap_1()
-                            .child(header_row);
-
-                        if !msg.mentions.is_empty() {
-                            let mut mentions_row = view()
-                                .w_full()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_1();
-                            for m in &msg.mentions {
-                                let m_clean = m.trim().trim_start_matches('@');
-                                if m_clean.is_empty() {
-                                    continue;
-                                }
-                                let m_handle = normalize_handle(m_clean);
-                                let is_special = matches!(m_handle.as_str(), "coordinator" | "all");
-                                let m_toggle = m_handle.clone();
-                                mentions_row = mentions_row.child(
-                                    press_target()
-                                        .px_1()
-                                        .py(px(1.))
-                                        .rounded(px(3.5))
-                                        .bg(if is_special { SELECTED } else { INSET })
-                                        .hover(|s| s.bg(SELECTED))
-                                        .focus(|s| s.border_1().border_color(ACCENT))
-                                        .on_press(move || {
-                                            if m_toggle == "all" {
-                                                orch.board_worker_filter.set(None);
-                                            } else {
-                                                orch.board_worker_filter.update(|cur| {
-                                                    if cur.as_deref() == Some(m_toggle.as_str()) {
-                                                        *cur = None;
-                                                    } else {
-                                                        *cur = Some(m_toggle.clone());
-                                                    }
-                                                });
-                                            }
-                                        })
-                                        .child(
-                                            text(format!("@{m_clean}"))
-                                                .font_family(MONO_FONT)
-                                                .text_size(px(10.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(if is_special {
-                                                    ACCENT
-                                                } else {
-                                                    MUTED
-                                                }),
-                                        ),
-                                );
+                    },
+                ))
+                .child(each(
+                    move || board_seqs.get(),
+                    |seq| *seq,
+                    move |seq_sig, _| {
+                        let seq = seq_sig.get_untracked();
+                        let msg_memo: Memo<Option<SwarmBoardMessageRecord>> = computed(move || {
+                            orch.board_data
+                                .with(|d| d.messages.iter().find(|m| m.seq == seq).cloned())
+                        });
+                        let tid_row = tid_feed.clone();
+                        dynamic(move || match msg_memo.get() {
+                            Some(msg) => {
+                                render_board_message_row(ui, &tid_row, &msg).into_element()
                             }
-                            msg_body = msg_body.child(mentions_row);
-                        }
-
-                        msg_body = msg_body.child(crate::chats::view::chat_rich_reader_pub(
-                            ui, &tid_feed, &msg.text,
-                        ));
-                        col = col.child(
-                            view()
-                                .w_full()
-                                .min_w(px(0.))
-                                .flex_row()
-                                .items_stretch()
-                                .border_b_1()
-                                .border_color(BORDER)
-                                .child(
-                                    view()
-                                        .w(px(2.))
-                                        .flex_shrink_0()
-                                        .self_stretch()
-                                        .bg(rail_color),
-                                )
-                                .child(msg_body),
-                        );
-                    }
-                    col.into_element()
-                })),
+                            None => view().into_element(),
+                        })
+                    },
+                )),
         );
 
     // Compact Bottom Steer Bar (only when swarm is live; narrow Memo so updates never drop focus).

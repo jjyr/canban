@@ -95,10 +95,14 @@ enum RosterBannerState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ProgressStripView {
+struct ProgressSummaryView {
     summary_line: String,
     progress_ratio: Option<(usize, usize)>,
     any_failed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PlanChecklistView {
     plan_steps: Vec<SwarmPlanStep>,
     plan_progress: Option<SwarmPlanProgress>,
     owner_to_run_id: BTreeMap<String, String>,
@@ -160,7 +164,7 @@ pub(super) fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoE
         )
     });
 
-    let progress_strip_state: Memo<ProgressStripView> = computed(move || {
+    let progress_summary_state: Memo<ProgressSummaryView> = computed(move || {
         orch.swarm_data.with(|d| {
             let swarm_status = d
                 .swarm
@@ -174,6 +178,17 @@ pub(super) fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoE
                 || d.roster
                     .iter()
                     .any(|w| classify_agent_run_enum(w.status) == AgentRunVisualState::Failed);
+            ProgressSummaryView {
+                summary_line,
+                progress_ratio,
+                any_failed,
+            }
+        })
+    });
+
+    let plan_checklist_state: Memo<PlanChecklistView> = computed(move || {
+        orch.swarm_data.with(|d| {
+            let plan_progress = compute_swarm_plan_progress(&d.plan_steps);
             let mut owner_to_run_id: BTreeMap<String, String> = BTreeMap::new();
             if !d.plan_steps.is_empty() {
                 for w in &d.roster {
@@ -191,10 +206,7 @@ pub(super) fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoE
                     }
                 }
             }
-            ProgressStripView {
-                summary_line,
-                progress_ratio,
-                any_failed,
+            PlanChecklistView {
                 plan_steps: d.plan_steps.clone(),
                 plan_progress,
                 owner_to_run_id,
@@ -345,27 +357,19 @@ pub(super) fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoE
                 }
             });
 
-            // 1. Progress Strip & Plan (narrow Memo — does NOT remount Workers when plan or board changes).
-            let progress_section = dynamic(move || {
-                let ps = progress_strip_state.get();
-                let mut progress_strip = view()
-                    .w_full()
-                    .min_w(px(0.))
-                    .px_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(BORDER)
-                    .gap_1p5()
-                    .child(
-                        label(ps.summary_line)
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(TEXT)
-                            .tabular_nums()
-                            .truncate()
-                            .min_w(px(0.)),
-                    );
-
+            // 1. Progress Strip & Plan (isolated summary/bar Memo vs Plan checklist Memo so
+            //    worker Running <-> Waiting count changes never remount Plan toggle or @owner buttons).
+            let progress_summary_el = dynamic(move || {
+                let ps = progress_summary_state.get();
+                let mut strip = view().w_full().min_w(px(0.)).gap_1p5().child(
+                    label(ps.summary_line)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(TEXT)
+                        .tabular_nums()
+                        .truncate()
+                        .min_w(px(0.)),
+                );
                 if let Some((done, total)) = ps.progress_ratio
                     && total > 0
                 {
@@ -377,7 +381,7 @@ pub(super) fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoE
                     } else {
                         ACCENT
                     };
-                    progress_strip = progress_strip.child(
+                    strip = strip.child(
                         view()
                             .w_full()
                             .h(px(3.))
@@ -393,142 +397,157 @@ pub(super) fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoE
                             ),
                     );
                 }
-
-                if !ps.plan_steps.is_empty() {
-                    let active_step_label = ps
-                        .plan_steps
-                        .iter()
-                        .find(|s| {
-                            matches!(
-                                s.status.trim().to_ascii_lowercase().as_str(),
-                                "running" | "in_progress"
-                            )
-                        })
-                        .map(|s| format!("Current: {}", truncate_inline(&s.label, 80)));
-                    let toggle_text = active_step_label.unwrap_or_else(|| {
-                        if let Some(p) = ps.plan_progress {
-                            format!("Plan · {}/{} done", p.done, p.total)
-                        } else {
-                            format!("Plan · {} steps", ps.plan_steps.len())
-                        }
-                    });
-                    let plan_steps_owned = ps.plan_steps;
-                    let owner_to_run_id = ps.owner_to_run_id;
-
-                    progress_strip = progress_strip
-                        .child(
-                            press_target()
-                                .w_full()
-                                .min_w(px(0.))
-                                .py_0p5()
-                                .px_1()
-                                .rounded(px(4.))
-                                .hover(|s| s.bg(INSET))
-                                .focus(|s| s.border_1().border_color(ACCENT))
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .on_press(move || orch.plan_expanded.update(|v| *v = !*v))
-                                .child(
-                                    muted(move || {
-                                        if orch.plan_expanded.get() {
-                                            "▾"
-                                        } else {
-                                            "▸"
-                                        }
-                                    })
-                                    .text_size(px(10.5))
-                                    .flex_shrink_0(),
-                                )
-                                .child(
-                                    muted(toggle_text)
-                                        .text_size(px(11.5))
-                                        .tabular_nums()
-                                        .truncate()
-                                        .min_w(px(0.))
-                                        .flex_1(),
-                                ),
-                        )
-                        .child(when(
-                            move || orch.plan_expanded.get(),
-                            move || {
-                                let mut checklist =
-                                    view().w_full().min_w(px(0.)).pl_2().pt_0p5().gap_1();
-                                for step in &plan_steps_owned {
-                                    let (glyph, color) = plan_step_glyph_and_color(&step.status);
-                                    let is_muted_step = matches!(
-                                        step.status.trim().to_ascii_lowercase().as_str(),
-                                        "done" | "completed" | "skipped"
-                                    );
-                                    let mut step_row = view()
-                                        .w_full()
-                                        .min_w(px(0.))
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .child(
-                                            text(glyph)
-                                                .text_size(px(11.))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(color)
-                                                .flex_shrink_0(),
-                                        )
-                                        .child(
-                                            label(step.label.clone())
-                                                .text_size(px(11.5))
-                                                .text_color(if is_muted_step {
-                                                    MUTED
-                                                } else {
-                                                    TEXT
-                                                })
-                                                .flex_1()
-                                                .min_w(px(0.)),
-                                        );
-                                    if let Some(owner) = step
-                                        .owner
-                                        .as_deref()
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                    {
-                                        let owner_display =
-                                            format!("@{}", owner.trim_start_matches('@'));
-                                        if let Some(run_id) =
-                                            owner_to_run_id.get(&normalize_handle(owner)).cloned()
-                                        {
-                                            step_row = step_row.child(
-                                                press_target()
-                                                    .px_1()
-                                                    .py(px(1.))
-                                                    .rounded(px(4.))
-                                                    .hover(|s| s.bg(INSET))
-                                                    .focus(|s| s.border_1().border_color(ACCENT))
-                                                    .flex_shrink_0()
-                                                    .on_press(move || {
-                                                        select_transcript_worker(ui, run_id.clone())
-                                                    })
-                                                    .child(
-                                                        muted(owner_display)
-                                                            .font_family(MONO_FONT)
-                                                            .text_size(px(10.5)),
-                                                    ),
-                                            );
-                                        } else {
-                                            step_row = step_row.child(
-                                                muted(owner_display)
-                                                    .font_family(MONO_FONT)
-                                                    .text_size(px(10.5))
-                                                    .flex_shrink_0(),
-                                            );
-                                        }
-                                    }
-                                    checklist = checklist.child(step_row);
-                                }
-                                checklist
-                            },
-                        ));
-                }
-                progress_strip.into_element()
+                strip.into_element()
             });
+
+            let plan_checklist_el = dynamic(move || {
+                let plan = plan_checklist_state.get();
+                if plan.plan_steps.is_empty() {
+                    return view().into_element();
+                }
+                let active_step_label = plan
+                    .plan_steps
+                    .iter()
+                    .find(|s| {
+                        matches!(
+                            s.status.trim().to_ascii_lowercase().as_str(),
+                            "running" | "in_progress"
+                        )
+                    })
+                    .map(|s| format!("Current: {}", truncate_inline(&s.label, 80)));
+                let toggle_text = active_step_label.unwrap_or_else(|| {
+                    if let Some(p) = plan.plan_progress {
+                        format!("Plan · {}/{} done", p.done, p.total)
+                    } else {
+                        format!("Plan · {} steps", plan.plan_steps.len())
+                    }
+                });
+                let plan_steps_owned = plan.plan_steps;
+                let owner_to_run_id = plan.owner_to_run_id;
+
+                view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .gap_1p5()
+                    .child(
+                        press_target()
+                            .w_full()
+                            .min_w(px(0.))
+                            .py_0p5()
+                            .px_1()
+                            .rounded(px(4.))
+                            .hover(|s| s.bg(INSET))
+                            .focus(|s| s.border_1().border_color(ACCENT))
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .on_press(move || orch.plan_expanded.update(|v| *v = !*v))
+                            .child(
+                                muted(move || {
+                                    if orch.plan_expanded.get() {
+                                        "▾"
+                                    } else {
+                                        "▸"
+                                    }
+                                })
+                                .text_size(px(10.5))
+                                .flex_shrink_0(),
+                            )
+                            .child(
+                                muted(toggle_text)
+                                    .text_size(px(11.5))
+                                    .tabular_nums()
+                                    .truncate()
+                                    .min_w(px(0.))
+                                    .flex_1(),
+                            ),
+                    )
+                    .child(when(
+                        move || orch.plan_expanded.get(),
+                        move || {
+                            let mut checklist =
+                                view().w_full().min_w(px(0.)).pl_2().pt_0p5().gap_1();
+                            for step in &plan_steps_owned {
+                                let (glyph, color) = plan_step_glyph_and_color(&step.status);
+                                let is_muted_step = matches!(
+                                    step.status.trim().to_ascii_lowercase().as_str(),
+                                    "done" | "completed" | "skipped"
+                                );
+                                let mut step_row = view()
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        text(glyph)
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(color)
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        label(step.label.clone())
+                                            .text_size(px(11.5))
+                                            .text_color(if is_muted_step { MUTED } else { TEXT })
+                                            .flex_1()
+                                            .min_w(px(0.)),
+                                    );
+                                if let Some(owner) = step
+                                    .owner
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    let owner_display =
+                                        format!("@{}", owner.trim_start_matches('@'));
+                                    if let Some(run_id) =
+                                        owner_to_run_id.get(&normalize_handle(owner)).cloned()
+                                    {
+                                        step_row = step_row.child(
+                                            press_target()
+                                                .px_1()
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .hover(|s| s.bg(INSET))
+                                                .focus(|s| s.border_1().border_color(ACCENT))
+                                                .flex_shrink_0()
+                                                .on_press(move || {
+                                                    select_transcript_worker(ui, run_id.clone())
+                                                })
+                                                .child(
+                                                    muted(owner_display)
+                                                        .font_family(MONO_FONT)
+                                                        .text_size(px(10.5)),
+                                                ),
+                                        );
+                                    } else {
+                                        step_row = step_row.child(
+                                            muted(owner_display)
+                                                .font_family(MONO_FONT)
+                                                .text_size(px(10.5))
+                                                .flex_shrink_0(),
+                                        );
+                                    }
+                                }
+                                checklist = checklist.child(step_row);
+                            }
+                            checklist
+                        },
+                    ))
+                    .into_element()
+            });
+
+            let progress_section = view()
+                .w_full()
+                .min_w(px(0.))
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_color(BORDER)
+                .gap_1p5()
+                .child(progress_summary_el)
+                .child(plan_checklist_el);
 
             // 2. Approvals Section (conditional — narrow Memo; 2px ATTENTION rail).
             let approvals_section = dynamic(move || {
@@ -669,10 +688,11 @@ pub(super) fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoE
                         .tabular_nums(),
                 );
 
-            let workers_list = dynamic(move || {
-                let ids = worker_ids.get();
-                let mut rows = view().w_full().min_w(px(0.)).bg(BACKGROUND);
-                for wid in ids {
+            let workers_list = view().w_full().min_w(px(0.)).bg(BACKGROUND).child(each(
+                move || worker_ids.get(),
+                |wid| wid.clone(),
+                move |wid_sig, _| {
+                    let wid = wid_sig.get_untracked();
                     let wid_lookup = wid.clone();
                     let wid_open = wid;
                     let row_memo: Memo<Option<WorkerRowView>> = computed(move || {
@@ -716,7 +736,7 @@ pub(super) fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoE
                         })
                     });
 
-                    let worker_row = press_target()
+                    press_target()
                         .w_full()
                         .min_w(px(0.))
                         .flex_row()
@@ -780,12 +800,9 @@ pub(super) fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoE
                                     .flex_1(),
                                 )
                                 .child(muted("›").text_size(px(12.)).flex_shrink_0()),
-                        );
-
-                    rows = rows.child(worker_row);
-                }
-                rows.into_element()
-            });
+                        )
+                },
+            ));
 
             view()
                 .w_full()

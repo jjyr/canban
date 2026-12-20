@@ -21,19 +21,29 @@ struct TranscriptFooterKey {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct HeaderTrailItem {
+    id: String,
+    display_label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct HeaderRunSummary {
     id: String,
     display_label: String,
     visual_state: AgentRunVisualState,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SelectedRunLiveState {
+    visual_state: AgentRunVisualState,
+    started_at: Option<u64>,
+    finished_at: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SelectedRunHeaderView {
     id: String,
     display_label: String,
-    visual_state: AgentRunVisualState,
-    started_at: Option<u64>,
-    finished_at: Option<u64>,
     model: Option<String>,
     workspace_mode: Option<String>,
     worktree: Option<crate::files::WorkbenchWorkerWorktree>,
@@ -48,21 +58,17 @@ struct TranscriptHeaderState {
     selected_run_id: String,
     selected: Option<SelectedRunHeaderView>,
     has_multiple_roster: bool,
-    trail: Vec<HeaderRunSummary>,
+    trail: Vec<HeaderTrailItem>,
     children: Vec<HeaderRunSummary>,
     show_nested_bar: bool,
 }
 
 #[derive(Clone, PartialEq)]
-struct TranscriptBodyView {
-    selected_run_id: String,
-    loading_initial: bool,
-    error: String,
-    target_thread_id: Option<String>,
-    has_more: bool,
-    loading_older: bool,
-    messages: Vec<ChatMessage>,
-    nested_children: Vec<HeaderRunSummary>,
+struct TranscriptMessageRow {
+    msg: ChatMessage,
+    is_first: bool,
+    grouped: bool,
+    is_new_turn: bool,
 }
 
 fn header_run_summary(r: &AgentRunRecord) -> HeaderRunSummary {
@@ -93,10 +99,13 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
                         .find(|w| w.id == td.selected_run_id)
                         .cloned()
                 });
-                let trail: Vec<HeaderRunSummary> =
+                let trail: Vec<HeaderTrailItem> =
                     build_nested_run_trail(&td.nested_runs, &td.selected_run_id)
                         .iter()
-                        .map(header_run_summary)
+                        .map(|r| HeaderTrailItem {
+                            id: r.id.clone(),
+                            display_label: run_display_label(r),
+                        })
                         .collect();
                 let children: Vec<HeaderRunSummary> = td
                     .nested_runs
@@ -150,9 +159,6 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
             SelectedRunHeaderView {
                 id: run.id.clone(),
                 display_label: run_display_label(&run),
-                visual_state: classify_agent_run_enum(run.status),
-                started_at: (run.started_at > 0).then_some(run.started_at),
-                finished_at: run.finished_at,
                 model,
                 workspace_mode,
                 worktree,
@@ -173,6 +179,46 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
             children,
             show_nested_bar,
         }
+    });
+
+    let selected_live_state: Memo<SelectedRunLiveState> = computed(move || {
+        let (selected_id, td_live) = orch.transcript_data.with(|td| {
+            let live = td
+                .run
+                .as_ref()
+                .or_else(|| td.nested_runs.iter().find(|w| w.id == td.selected_run_id))
+                .map(|r| SelectedRunLiveState {
+                    visual_state: classify_agent_run_enum(r.status),
+                    started_at: (r.started_at > 0).then_some(r.started_at),
+                    finished_at: r.finished_at,
+                });
+            (td.selected_run_id.clone(), live)
+        });
+        td_live.unwrap_or_else(|| {
+            if is_swarm {
+                orch.swarm_data.with(|sw| {
+                    sw.roster
+                        .iter()
+                        .find(|w| w.id == selected_id)
+                        .map(|r| SelectedRunLiveState {
+                            visual_state: classify_agent_run_enum(r.status),
+                            started_at: (r.started_at > 0).then_some(r.started_at),
+                            finished_at: r.finished_at,
+                        })
+                        .unwrap_or(SelectedRunLiveState {
+                            visual_state: AgentRunVisualState::Waiting,
+                            started_at: None,
+                            finished_at: None,
+                        })
+                })
+            } else {
+                SelectedRunLiveState {
+                    visual_state: AgentRunVisualState::Waiting,
+                    started_at: None,
+                    finished_at: None,
+                }
+            }
+        })
     });
 
     let selected_step_count: Memo<u32> = computed(move || {
@@ -225,7 +271,6 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
             .gap_1();
 
         if is_swarm && let Some(ref run) = selected {
-            let st = run.visual_state;
             let worker_label = run.display_label.clone();
 
             // Line 1: status_indicator + @worker (clickable popup_menu_at if >1 worker) + right-aligned elapsed · N tools
@@ -269,7 +314,9 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
                             }
                         });
                     })
-                    .child(desktop_status_indicator(st))
+                    .child(dynamic(move || {
+                        desktop_status_indicator(selected_live_state.with(|s| s.visual_state))
+                    }))
                     .child(
                         label(worker_label)
                             .text_size(px(12.5))
@@ -286,7 +333,9 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
                     .items_center()
                     .gap_1p5()
                     .min_w(px(0.))
-                    .child(desktop_status_indicator(st))
+                    .child(dynamic(move || {
+                        desktop_status_indicator(selected_live_state.with(|s| s.visual_state))
+                    }))
                     .child(
                         label(worker_label)
                             .text_size(px(12.5))
@@ -298,40 +347,49 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
                     .into_element()
             };
 
-            let elapsed_el = desktop_elapsed_el(
-                ui,
-                run.started_at,
-                run.finished_at,
-                st == AgentRunVisualState::Running,
-            );
-            let mut line1_right = view().flex_row().items_center().gap_1().flex_shrink_0();
-            let has_elapsed = elapsed_el.is_some();
-            if let Some(el) = elapsed_el {
-                line1_right = line1_right.child(el);
-            }
-            line1_right = line1_right.child(when(
-                move || selected_step_count.get() > 0,
-                move || {
-                    let mut seg = view().flex_row().items_center().gap_1().flex_shrink_0();
-                    if has_elapsed {
-                        seg = seg.child(muted("·").text_size(px(11.)).flex_shrink_0());
-                    }
-                    seg.child(
-                        muted(move || {
-                            let n = selected_step_count.get();
-                            if n == 1 {
-                                "1 tool".to_owned()
-                            } else {
-                                format!("{n} tools")
-                            }
-                        })
-                        .font_family(MONO_FONT)
-                        .text_size(px(10.5))
-                        .tabular_nums()
-                        .flex_shrink_0(),
+            let line1_right = view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .flex_shrink_0()
+                .child(dynamic(move || {
+                    let live = selected_live_state.get();
+                    desktop_elapsed_el(
+                        ui,
+                        live.started_at,
+                        live.finished_at,
+                        live.visual_state == AgentRunVisualState::Running,
                     )
-                },
-            ));
+                    .unwrap_or_else(|| view().into_element())
+                }))
+                .child(when(
+                    move || selected_step_count.get() > 0,
+                    move || {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .child(when(
+                                move || selected_live_state.with(|s| s.started_at.is_some()),
+                                || muted("·").text_size(px(11.)).flex_shrink_0(),
+                            ))
+                            .child(
+                                muted(move || {
+                                    let n = selected_step_count.get();
+                                    if n == 1 {
+                                        "1 tool".to_owned()
+                                    } else {
+                                        format!("{n} tools")
+                                    }
+                                })
+                                .font_family(MONO_FONT)
+                                .text_size(px(10.5))
+                                .tabular_nums()
+                                .flex_shrink_0(),
+                            )
+                    },
+                ));
 
             let line1 = view()
                 .w_full()
@@ -577,7 +635,6 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
 
         // Standalone Subagent Inspector meta row.
         if !is_swarm && let Some(ref run) = selected {
-            let st = run.visual_state;
             let mut left_meta = view()
                 .flex_row()
                 .items_center()
@@ -591,36 +648,41 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
             if let Some(ref mode) = run.workspace_mode {
                 left_meta = left_meta.child(inset_chip(mode.clone(), ACCENT));
             }
-            left_meta = left_meta.child(
-                muted(agent_run_status_label(st))
+            left_meta = left_meta
+                .child(
+                    muted(move || {
+                        agent_run_status_label(selected_live_state.with(|s| s.visual_state))
+                    })
                     .text_size(px(11.))
                     .flex_shrink_0(),
-            );
-            if let Some(el) = desktop_elapsed_el(
-                ui,
-                run.started_at,
-                run.finished_at,
-                st == AgentRunVisualState::Running,
-            ) {
-                left_meta = left_meta.child(el);
-            }
-            left_meta = left_meta.child(when(
-                move || selected_step_count.get() > 0,
-                move || {
-                    muted(move || {
-                        let n = selected_step_count.get();
-                        if n == 1 {
-                            "1 tool".to_owned()
-                        } else {
-                            format!("{n} tools")
-                        }
-                    })
-                    .font_family(MONO_FONT)
-                    .text_size(px(10.5))
-                    .tabular_nums()
-                    .flex_shrink_0()
-                },
-            ));
+                )
+                .child(dynamic(move || {
+                    let live = selected_live_state.get();
+                    desktop_elapsed_el(
+                        ui,
+                        live.started_at,
+                        live.finished_at,
+                        live.visual_state == AgentRunVisualState::Running,
+                    )
+                    .unwrap_or_else(|| view().into_element())
+                }))
+                .child(when(
+                    move || selected_step_count.get() > 0,
+                    move || {
+                        muted(move || {
+                            let n = selected_step_count.get();
+                            if n == 1 {
+                                "1 tool".to_owned()
+                            } else {
+                                format!("{n} tools")
+                            }
+                        })
+                        .font_family(MONO_FONT)
+                        .text_size(px(10.5))
+                        .tabular_nums()
+                        .flex_shrink_0()
+                    },
+                ));
 
             let mut meta_row = view()
                 .w_full()
@@ -640,7 +702,28 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
         col.into_element()
     });
 
-    let body_view: Memo<TranscriptBodyView> = computed(move || {
+    let loading_initial: Memo<bool> = computed(move || {
+        orch.transcript_data
+            .with(|d| d.loading && d.items.is_empty())
+    });
+    let error_memo: Memo<String> = computed(move || orch.transcript_data.with(|d| d.error.clone()));
+    let target_thread_memo: Memo<Option<String>> =
+        computed(move || orch.transcript_data.with(|d| d.target_thread_id.clone()));
+    let load_older_memo: Memo<(bool, bool)> =
+        computed(move || orch.transcript_data.with(|d| (d.has_more, d.loading_older)));
+    let nested_children_memo: Memo<Vec<HeaderRunSummary>> = computed(move || {
+        if !is_swarm {
+            return Vec::new();
+        }
+        orch.transcript_data.with(|data| {
+            data.nested_runs
+                .iter()
+                .filter(|r| r.parent_run_id.as_deref() == Some(data.selected_run_id.as_str()))
+                .map(header_run_summary)
+                .collect()
+        })
+    });
+    let projected_messages: Memo<Vec<ChatMessage>> = computed(move || {
         orch.transcript_data.with(|data| {
             let run_is_active = data
                 .run
@@ -653,34 +736,19 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
                         .map(|r| r.status.is_active())
                 })
                 .unwrap_or(false);
-            let messages = project_transcript_to_messages(
+            project_transcript_to_messages(
                 &data.selected_run_id,
                 &tid_body,
                 &data.items,
                 run_is_active,
-            );
-            let nested_children = if is_swarm {
-                data.nested_runs
-                    .iter()
-                    .filter(|r| r.parent_run_id.as_deref() == Some(data.selected_run_id.as_str()))
-                    .map(header_run_summary)
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            TranscriptBodyView {
-                selected_run_id: data.selected_run_id.clone(),
-                loading_initial: data.loading && data.items.is_empty(),
-                error: data.error.clone(),
-                target_thread_id: data.target_thread_id.clone(),
-                has_more: data.has_more,
-                loading_older: data.loading_older,
-                messages,
-                nested_children,
-            }
+            )
         })
     });
+    let msg_ids: Memo<Vec<String>> =
+        computed(move || projected_messages.with(|ms| ms.iter().map(|m| m.id.clone()).collect()));
 
+    let tid_open = tid.clone();
+    let tid_rows = tid;
     let items_scroll = scroll()
         .element_ref(&scroll_ref)
         .flex_1()
@@ -702,6 +770,10 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
         .child(
             view()
                 .w_full()
+                .min_w(px(0.))
+                .px_3()
+                .py_2()
+                .gap_0()
                 .on_layout(move |bounds: &Bounds<Points>| {
                     let next_h = bounds.size.height.0;
                     let prev_h = last_layout_height.with(|h| *h);
@@ -712,108 +784,144 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
                         }
                     }
                 })
+                .child(when(
+                    move || loading_initial.get(),
+                    || muted("Loading…").text_size(px(12.)),
+                ))
                 .child(dynamic(move || {
-                    let body = body_view.get();
-                    let mut col = view().w_full().min_w(px(0.)).px_3().py_2().gap_0();
-
-                    if body.loading_initial {
-                        return col
-                            .child(muted("Loading…").text_size(px(12.)))
-                            .into_element();
+                    if loading_initial.get() {
+                        return view().into_element();
                     }
-                    if !body.error.is_empty() {
-                        col = col.child(
-                            view()
-                                .pb_2()
-                                .child(label(body.error).text_size(px(12.)).text_color(ATTENTION)),
-                        );
+                    let err = error_memo.get();
+                    if err.is_empty() {
+                        return view().into_element();
                     }
-                    if let Some(ref target_tid) = body.target_thread_id {
-                        let open_tid = qualify_thread_id_for_parent(ui, &tid, target_tid);
-                        col = col.child(view().pb_2().child(compact_action(
+                    view()
+                        .pb_2()
+                        .child(label(err).text_size(px(12.)).text_color(ATTENTION))
+                        .into_element()
+                }))
+                .child(dynamic(move || {
+                    if loading_initial.get() {
+                        return view().into_element();
+                    }
+                    let Some(target_tid) = target_thread_memo.get() else {
+                        return view().into_element();
+                    };
+                    let open_tid = qualify_thread_id_for_parent(ui, &tid_open, &target_tid);
+                    view()
+                        .pb_2()
+                        .child(compact_action(
                             "Open Bot Thread →",
                             Variant::Secondary,
                             move |_| {
                                 state::open_thread(ui, open_tid.clone());
                             },
-                        )));
+                        ))
+                        .into_element()
+                }))
+                .child(dynamic(move || {
+                    if loading_initial.get() {
+                        return view().into_element();
                     }
-                    if body.has_more {
-                        let label_text = if body.loading_older {
-                            "Loading…"
-                        } else {
-                            "↑ Load older"
-                        };
-                        col = col.child(
-                            view()
-                                .w_full()
-                                .pb_2()
-                                .gap_1p5()
+                    let (has_more, loading_older) = load_older_memo.get();
+                    if !has_more {
+                        return view().into_element();
+                    }
+                    let label_text = if loading_older {
+                        "Loading…"
+                    } else {
+                        "↑ Load older"
+                    };
+                    view()
+                        .w_full()
+                        .pb_2()
+                        .gap_1p5()
+                        .child(
+                            compact_action(label_text, Variant::Quiet, move |_| {
+                                load_older_transcript_items(ui);
+                            })
+                            .disabled(loading_older),
+                        )
+                        .child(hairline_sep())
+                        .into_element()
+                }))
+                .child(each(
+                    move || msg_ids.get(),
+                    |id| id.clone(),
+                    move |msg_id_sig, _| {
+                        let msg_id = msg_id_sig.get_untracked();
+                        let row_memo: Memo<Option<TranscriptMessageRow>> = computed(move || {
+                            projected_messages.with(|ms| {
+                                let pos = ms.iter().position(|m| m.id == msg_id)?;
+                                let msg = &ms[pos];
+                                let prev = pos.checked_sub(1).and_then(|i| ms.get(i));
+                                let is_first = prev.is_none();
+                                let grouped = prev.is_some_and(|p| {
+                                    crate::chats::view::is_grouped_with_prev(p, msg)
+                                });
+                                let is_new_turn = prev.is_some_and(|p| {
+                                    p.sender_kind != ChatSenderKind::User
+                                        && msg.sender_kind == ChatSenderKind::User
+                                });
+                                Some(TranscriptMessageRow {
+                                    msg: msg.clone(),
+                                    is_first,
+                                    grouped,
+                                    is_new_turn,
+                                })
+                            })
+                        });
+                        let tid_msg = tid_rows.clone();
+                        dynamic(move || match row_memo.get() {
+                            Some(row) => crate::chats::view::render_transcript_message(
+                                ui,
+                                &tid_msg,
+                                row.msg,
+                                ui.now_ms(),
+                                row.is_first,
+                                row.grouped,
+                                row.is_new_turn,
+                            ),
+                            None => view().into_element(),
+                        })
+                    },
+                ))
+                .child(dynamic(move || {
+                    if loading_initial.get() {
+                        return view().into_element();
+                    }
+                    let children = nested_children_memo.get();
+                    if children.is_empty() {
+                        return view().into_element();
+                    }
+                    let mut nested_col = view().w_full().min_w(px(0.)).pt_2().gap_1();
+                    for ch in children {
+                        let cid = ch.id;
+                        let (glyph, color) = agent_run_glyph(ch.visual_state);
+                        nested_col = nested_col.child(
+                            press_target()
+                                .self_start()
+                                .pl_3()
+                                .py_0p5()
+                                .px_1p5()
+                                .rounded(px(4.))
+                                .hover(|s| s.bg(INSET))
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .on_press(move || select_transcript_worker(ui, cid.clone()))
+                                .child(muted("└─").text_size(px(11.)))
+                                .child(text(glyph).text_size(px(11.)).text_color(color))
                                 .child(
-                                    compact_action(label_text, Variant::Quiet, move |_| {
-                                        load_older_transcript_items(ui);
-                                    })
-                                    .disabled(body.loading_older),
+                                    label(format!("Nested · {}", ch.display_label))
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM),
                                 )
-                                .child(hairline_sep()),
+                                .child(muted("▸").text_size(px(10.5))),
                         );
                     }
-
-                    let now_ms = ui.now_ms();
-                    let mut prev_rendered: Option<&ChatMessage> = None;
-                    for msg in &body.messages {
-                        let is_first = prev_rendered.is_none();
-                        let grouped = prev_rendered.is_some_and(|prev| {
-                            crate::chats::view::is_grouped_with_prev(prev, msg)
-                        });
-                        let is_new_turn = prev_rendered.is_some_and(|prev| {
-                            prev.sender_kind != ChatSenderKind::User
-                                && msg.sender_kind == ChatSenderKind::User
-                        });
-                        prev_rendered = Some(msg);
-                        col = col.child(crate::chats::view::render_transcript_message(
-                            ui,
-                            &tid,
-                            msg.clone(),
-                            now_ms,
-                            is_first,
-                            grouped,
-                            is_new_turn,
-                        ));
-                    }
-
-                    // Show nested child run links inline inside Swarm Transcript tab too.
-                    if is_swarm && !body.nested_children.is_empty() {
-                        let mut nested_col = view().w_full().min_w(px(0.)).pt_2().gap_1();
-                        for ch in body.nested_children {
-                            let cid = ch.id;
-                            let (glyph, color) = agent_run_glyph(ch.visual_state);
-                            nested_col = nested_col.child(
-                                press_target()
-                                    .self_start()
-                                    .pl_3()
-                                    .py_0p5()
-                                    .px_1p5()
-                                    .rounded(px(4.))
-                                    .hover(|s| s.bg(INSET))
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1()
-                                    .on_press(move || select_transcript_worker(ui, cid.clone()))
-                                    .child(muted("└─").text_size(px(11.)))
-                                    .child(text(glyph).text_size(px(11.)).text_color(color))
-                                    .child(
-                                        label(format!("Nested · {}", ch.display_label))
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::MEDIUM),
-                                    )
-                                    .child(muted("▸").text_size(px(10.5))),
-                            );
-                        }
-                        col = col.child(nested_col);
-                    }
-
-                    col.into_element()
+                    nested_col.into_element()
                 })),
         );
 

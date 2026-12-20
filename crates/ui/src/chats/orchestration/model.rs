@@ -96,6 +96,7 @@ pub struct BoardInspectorData {
     pub swarm_id: String,
     pub loading: bool,
     pub loading_older: bool,
+    pub loaded_once: bool,
     pub error: String,
     pub messages: Vec<SwarmBoardMessageRecord>,
     pub head_seq: u64,
@@ -110,6 +111,7 @@ pub struct TranscriptInspectorData {
     pub selected_run_id: String,
     pub loading: bool,
     pub loading_older: bool,
+    pub loaded_once: bool,
     pub error: String,
     pub run: Option<AgentRunRecord>,
     pub nested_runs: Vec<AgentRunRecord>,
@@ -1665,50 +1667,68 @@ pub fn runs_visible_eq(a: &[AgentRunRecord], b: &[AgentRunRecord]) -> bool {
 // Chat-Parity Worker Transcript Projection (AGY + Codex + Local DB)
 // ---------------------------------------------------------------------------
 
-fn strip_xml_blocks(input: &str, open_tag: &str, close_tag: &str) -> String {
+fn is_line_start_anchored(s: &str, byte_idx: usize) -> bool {
+    let prefix = &s[..byte_idx];
+    let line_prefix = match prefix.rfind('\n') {
+        Some(nl) => &prefix[nl + 1..],
+        None => prefix,
+    };
+    line_prefix
+        .bytes()
+        .all(|b| matches!(b, b' ' | b'\t' | b'\r'))
+}
+
+fn strip_anchored_xml_blocks(input: &str, open_tag: &str, close_tag: &str) -> String {
     let mut out = input.to_owned();
     let open_lower = open_tag.to_ascii_lowercase();
     let close_lower = close_tag.to_ascii_lowercase();
-    loop {
+    let mut cursor = 0usize;
+    while cursor < out.len() {
         let lower = out.to_ascii_lowercase();
-        let Some(start) = lower.find(&open_lower) else {
+        let Some(rel_start) = lower[cursor..].find(&open_lower) else {
             break;
         };
-        let search_from = start + open_tag.len();
-        let end = lower[search_from..]
-            .find(&close_lower)
-            .map(|rel| search_from + rel + close_tag.len())
-            .unwrap_or(out.len());
+        let start = cursor + rel_start;
+        let after_open = start + open_tag.len();
+        if !is_line_start_anchored(&out, start) {
+            cursor = after_open;
+            continue;
+        }
+        let Some(rel_close) = lower[after_open..].find(&close_lower) else {
+            // Never truncate to EOF on an unclosed tag.
+            cursor = after_open;
+            continue;
+        };
+        let end = after_open + rel_close + close_tag.len();
         out.replace_range(start..end, "");
+        cursor = start;
     }
     out
 }
 
-fn strip_xml_tag_case_insensitive(input: &str, tag: &str) -> String {
-    let mut out = input.to_owned();
-    let tag_lower = tag.to_ascii_lowercase();
-    loop {
-        let lower = out.to_ascii_lowercase();
-        let Some(start) = lower.find(&tag_lower) else {
-            break;
-        };
-        out.replace_range(start..start + tag.len(), "");
+fn unwrap_paired_xml_tag(input: &str, open_tag: &str, close_tag: &str) -> String {
+    let trimmed = input.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let open_lower = open_tag.to_ascii_lowercase();
+    let close_lower = close_tag.to_ascii_lowercase();
+    if lower.starts_with(&open_lower) && lower.ends_with(&close_lower) {
+        let inner_start = open_tag.len();
+        let inner_end = trimmed.len().saturating_sub(close_tag.len());
+        if inner_start <= inner_end {
+            return trimmed[inner_start..inner_end].trim().to_owned();
+        }
     }
-    out
+    trimmed.to_owned()
 }
 
 pub fn strip_agy_user_input_wrappers(raw: &str) -> String {
-    let s = strip_xml_blocks(raw, "<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>");
-    let s = strip_xml_blocks(&s, "<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>");
-    let s = strip_xml_tag_case_insensitive(&s, "<USER_REQUEST>");
-    let s = strip_xml_tag_case_insensitive(&s, "</USER_REQUEST>");
-    s.trim().to_owned()
+    let s = strip_anchored_xml_blocks(raw, "<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>");
+    let s = strip_anchored_xml_blocks(&s, "<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>");
+    unwrap_paired_xml_tag(&s, "<USER_REQUEST>", "</USER_REQUEST>")
 }
 
 fn strip_system_message_wrappers(raw: &str) -> String {
-    let s = strip_xml_tag_case_insensitive(raw, "<SYSTEM_MESSAGE>");
-    let s = strip_xml_tag_case_insensitive(&s, "</SYSTEM_MESSAGE>");
-    s.trim().to_owned()
+    unwrap_paired_xml_tag(raw, "<SYSTEM_MESSAGE>", "</SYSTEM_MESSAGE>")
 }
 
 fn normalize_transcript_tool_status(raw: Option<&str>, allow_running: bool) -> String {
@@ -1982,7 +2002,7 @@ pub fn project_transcript_to_messages(
                 .unwrap_or("");
             let cleaned = strip_system_message_wrappers(raw);
             if !cleaned.is_empty() {
-                let is_long = cleaned.contains('\n') || cleaned.chars().count() > 120;
+                let is_long = cleaned.contains('\n') || cleaned.chars().count() > 60;
                 messages.push(ChatMessage {
                     id: format!("worker:{run_id}:msg:{}", item.sequence),
                     thread_id: thread_id.to_owned(),
