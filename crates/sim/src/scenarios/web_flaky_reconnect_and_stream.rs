@@ -2329,8 +2329,12 @@ fn verify_mounted_webui_live_steer_dom_parity(
                 )
             })?;
         let transcript_dom = &dom[transcript_start..];
-        let count_in_transcript =
-            |needle: &str| transcript_dom.iter().filter(|t| t.contains(needle)).count();
+        let count_in_transcript = |needle: &str| -> usize {
+            transcript_dom
+                .iter()
+                .map(|t| t.matches(needle).count())
+                .sum()
+        };
         for (tag, needle) in [
             ("send", send_txt.as_str()),
             ("pre_steer", pre_chunk.as_str()),
@@ -2341,7 +2345,7 @@ fn verify_mounted_webui_live_steer_dom_parity(
             let cnt = count_in_transcript(needle);
             ensure!(
                 cnt == 1,
-                "Test 10 ({label}): expected exact 1 transcript DOM occurrence of {tag} ({needle:?}), got {cnt} | transcript={transcript_dom:?}"
+                "Test 10 ({label}): expected exact 1 transcript DOM substring occurrence of {tag} ({needle:?}), got {cnt} | transcript={transcript_dom:?}"
             );
         }
         let send_i = transcript_dom

@@ -80,6 +80,10 @@ pub const ACP_STATE_MACHINE_REQUIRED_COVERAGE: &[&str] = &[
     "acp_sm.eof_idle_async_failed",
     "acp_sm.merge_batch_crash_auto_retry",
     "acp_sm.merge_batch_crash_retry_cap_exhausted",
+    "acp_sm.pi_cancel_steer_warm_reuse_and_causal_order",
+    "acp_sm.pi_rich_tool_content_status_and_frame_isolation",
+    "acp_sm.pi_post_cancel_trailing_frame_no_ghost",
+    "acp_sm.flush_and_park_unsolicited_idle_order",
     "oracle.acp_live_db_parity_checked",
     "oracle.acp_mcp_token_ownership_checked",
     "oracle.acp_failed_error_preserved_checked",
@@ -3452,6 +3456,7 @@ pub fn run(seed: u64) -> Result<u64> {
             let pi_prompt_steer_base = acp.prompt_steer_count();
             let pi_pre_chunk = format!("Pi-PreSteer-Chunk-{seed}-");
             let pi_never_tail = format!("never-pi-unsteered-tail-{seed}");
+            let pi_steer_thought = format!("Pi-Steer-Thought-{seed}");
             let pi_reply_a = format!("Pi-Steered-ReplyA-{seed}-");
             let pi_reply_b = format!("Pi-Steered-ReplyB-{seed}");
             let pi_reply_full = format!("{pi_reply_a}{pi_reply_b}");
@@ -3461,7 +3466,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 updates: vec![
                     json!({
                         "sessionUpdate": "agent_thought_chunk",
-                        "content": { "type": "text", "text": format!("Pi-Steer-Thought-{seed}") }
+                        "content": { "type": "text", "text": pi_steer_thought }
                     }),
                     json!({
                         "sessionUpdate": "agent_message_chunk",
@@ -3584,6 +3589,14 @@ pub fn run(seed: u64) -> Result<u64> {
                 a2.status,
                 combined_text(a2)
             );
+            ensure!(
+                a2.parts.iter().any(|p| matches!(
+                    p,
+                    ChatContentPart::Thinking { text } if text.contains(&pi_steer_thought)
+                )),
+                "Phase 4A Pi a2 missing persisted Thinking part {pi_steer_thought:?}: parts={:?}",
+                a2.parts
+            );
             // Pi subagent negative-gating: zero AgentRunRecord or SwarmGroupRecord on this thread.
             let pi_swarms: Vec<SwarmGroupRecord> = serde_json::from_value(
                 world.server(HOST).unwrap().call(
@@ -3604,13 +3617,25 @@ pub fn run(seed: u64) -> Result<u64> {
                 "Phase 4A Pi must NOT create subagent AgentRuns or SwarmGroups on thread {pi_raw_tid}: swarms={pi_swarms:?}, runs={pi_runs:?}"
             );
 
-            // Wire-to-DB content parity for all untainted Pi wire-emitted replies on `pi_raw_tid`.
+            // Wire-to-DB content parity for all untainted completed-turn Pi wire-emitted replies
+            // on `pi_raw_tid` (note: `acp_fake` only records completed turns in
+            // `emitted_parent_replies`; the cancelled turn's `pi_pre_chunk` was already verified
+            // on `a1(Interrupted)` above).
             let pi_wire_texts: Vec<String> = acp
                 .untainted_emitted_parent_replies()
                 .into_iter()
                 .filter(|e| e.thread_id.as_deref() == Some(pi_raw_tid.as_str()))
                 .map(|e| e.text)
                 .collect();
+            ensure!(
+                !pi_wire_texts.is_empty()
+                    && pi_wire_texts
+                        .iter()
+                        .any(|t| t.contains("Pi warm baseline ready."))
+                    && pi_wire_texts.iter().any(|t| t.contains(&pi_reply_a))
+                    && pi_wire_texts.iter().any(|t| t.contains(&pi_reply_b)),
+                "Phase 4A Pi untainted wire telemetry missing expected chunks (warm/reply_a/reply_b): {pi_wire_texts:?}"
+            );
             for chunk in &pi_wire_texts {
                 ensure!(
                     pi_msgs.iter().any(|m| combined_text(m).contains(chunk)),
@@ -3619,10 +3644,19 @@ pub fn run(seed: u64) -> Result<u64> {
             }
 
             // Cold respawn `session/load` replay check: drop warm process via CloseStream, then
-            // verify the next turn respawns cleanly without leaking replay chunks into the new reply.
+            // verify the next turn actually calls `session/load` (`load_count == 1`), spawns 0
+            // ghost replay messages, and does NOT leak any historical chunks into `a3`.
             let pi_provider_sid = latest_session_for_thread(world, &pi_raw_tid)?
                 .and_then(|s| s.provider_session_id)
                 .context("Phase 4A Pi provider_session_id missing")?;
+            let load_count_before_cold = acp
+                .session_record(&pi_provider_sid)
+                .map(|r| r.load_count)
+                .context("Phase 4A Pi session_record missing before cold respawn")?;
+            ensure!(
+                load_count_before_cold == 0,
+                "Phase 4A Pi warm reuse must perform 0 session/load calls before cold respawn, got {load_count_before_cold}"
+            );
             acp.inject_unsolicited_action(&pi_provider_sid, SimAcpUnsolicitedAction::CloseStream)?;
             world.wait_until(5_000, |w| {
                 Ok(!w.server(HOST).unwrap().has_live_acp_session(&pi_raw_tid))
@@ -3656,7 +3690,38 @@ pub fn run(seed: u64) -> Result<u64> {
                 pi_spawns_base + 1,
                 acp.process_spawn_count()
             );
+            let load_count_after_cold = acp
+                .session_record(&pi_provider_sid)
+                .map(|r| r.load_count)
+                .context("Phase 4A Pi session_record missing after cold respawn")?;
+            ensure!(
+                load_count_after_cold == 1,
+                "Phase 4A Pi cold respawn must invoke session/load (expected load_count == 1, got {load_count_after_cold})"
+            );
             let pi_msgs_cold = list_messages(world, &pi_tid)?;
+            ensure!(
+                pi_msgs_cold.len() == pi_msgs.len() + 2,
+                "Phase 4A Pi cold respawn session/load replay must create exact +2 messages (0 ghost replay rows): before={}, after={} | tail={:?}",
+                pi_msgs.len(),
+                pi_msgs_cold.len(),
+                format_thread_tail_summary(&pi_msgs_cold)
+            );
+            let a3 = pi_msgs_cold
+                .iter()
+                .find(|m| m.id == pi_a3_id)
+                .context("Phase 4A Pi a3 missing")?;
+            let a3_text = combined_text(a3);
+            for hist in [
+                "Pi warm baseline ready.",
+                pi_pre_chunk.as_str(),
+                pi_reply_a.as_str(),
+                pi_reply_b.as_str(),
+            ] {
+                ensure!(
+                    !a3_text.contains(hist),
+                    "Phase 4A Pi cold respawn leaked historical replay chunk {hist:?} into a3={a3_text:?}"
+                );
+            }
             let _ = assert_causal_reply_after(
                 &pi_msgs_cold,
                 &pi_u3_id,

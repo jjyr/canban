@@ -8586,10 +8586,14 @@ fn assert_rendered_dom_causal_order(
                     other != needle && other.contains(needle) && t.contains(other)
                 })
         };
-        let count = transcript.iter().filter(matches_marker).count();
+        let occurrences: usize = transcript
+            .iter()
+            .filter(matches_marker)
+            .map(|t| t.matches(needle).count())
+            .sum();
         ensure!(
-            count == 1,
-            "{ctx}: expected exact 1 transcript DOM occurrence of {label} ({needle:?}), got {count} | transcript={transcript:?}"
+            occurrences == 1,
+            "{ctx}: expected exact 1 transcript DOM substring occurrence of {label} ({needle:?}), got {occurrences} | transcript={transcript:?}"
         );
         let pos = transcript
             .iter()
@@ -8731,7 +8735,13 @@ fn run_phase_11_wire_to_dom_parity_and_placeholder_order(
 
         let warm_send = format!("P11-{backend_id}-WarmSend-{seed}");
         let warm_thought = format!("P11-{backend_id}-WarmThought-{seed}");
+        let warm_tool_id = format!("p11-tc-{backend_id}-{seed}");
         let warm_tool_title = format!("P11-{backend_id}-Tool-{seed}");
+        let warm_tool_out = if backend_id == "pi" {
+            format!("P11-Pi-Content-{seed}")
+        } else {
+            format!("P11-{backend_id}-ToolOut-{seed}")
+        };
         let warm_reply_a = format!("P11-{backend_id}-WarmReplyA-{seed}-");
         let warm_reply_b = format!("P11-{backend_id}-WarmReplyB-{seed}");
         let warm_reply_full = format!("{warm_reply_a}{warm_reply_b}");
@@ -8750,31 +8760,32 @@ fn run_phase_11_wire_to_dom_parity_and_placeholder_order(
         };
 
         clear_devpc_acp(world);
-        if let Some(acp) = world.acp("devpc") {
+        {
+            let acp = world.acp("devpc").context("Phase 11b: devpc acp missing")?;
             let tool_update = if backend_id == "pi" {
                 json!({
                     "sessionUpdate": "tool_call_update",
-                    "toolCallId": format!("p11-tc-{backend_id}-{seed}"),
+                    "toolCallId": warm_tool_id,
                     "title": warm_tool_title,
                     "status": "completed",
                     "content": [{
                         "type": "content",
-                        "content": { "type": "text", "text": format!("P11-Pi-Content-{seed}") }
+                        "content": { "type": "text", "text": warm_tool_out }
                     }]
                 })
             } else {
                 json!({
                     "sessionUpdate": "tool_call_update",
-                    "toolCallId": format!("p11-tc-{backend_id}-{seed}"),
+                    "toolCallId": warm_tool_id,
                     "title": warm_tool_title,
                     "status": "completed",
-                    "rawOutput": { "ok": true, "backend": backend_id }
+                    "rawOutput": { "ok": true, "detail": warm_tool_out }
                 })
             };
             let tool_call_frame = if backend_id == "claude" {
                 json!({
                     "sessionUpdate": "tool_call",
-                    "toolCallId": format!("p11-tc-{backend_id}-{seed}"),
+                    "toolCallId": warm_tool_id,
                     "title": warm_tool_title,
                     "status": "in_progress",
                     "rawInput": { "backend": backend_id },
@@ -8787,7 +8798,7 @@ fn run_phase_11_wire_to_dom_parity_and_placeholder_order(
             } else {
                 json!({
                     "sessionUpdate": "tool_call",
-                    "toolCallId": format!("p11-tc-{backend_id}-{seed}"),
+                    "toolCallId": warm_tool_id,
                     "title": warm_tool_title,
                     "status": "in_progress",
                     "rawInput": { "backend": backend_id }
@@ -9089,15 +9100,41 @@ fn run_phase_11_wire_to_dom_parity_and_placeholder_order(
             ));
         }
 
-        // Wire-emitted -> DB -> Desktop DOM -> Mobile DOM completeness check.
-        let wire_chunks: Vec<String> = world
-            .acp("devpc")
-            .context("devpc acp missing")?
+        // Wire-emitted -> DB -> Desktop DOM -> Mobile DOM completeness check (non-vacuous!).
+        // Note: `acp_fake` records completed turns in `untainted_emitted_parent_replies()`; for
+        // cancel-then-prompt (`pi`), the cancelled turn's `pre_steer` chunk is already verified in
+        // DB & Desktop/Mobile DOM above, while all completed turns' chunks MUST appear here.
+        let devpc_acp = world.acp("devpc").context("Phase 11b: devpc acp missing")?;
+        let wire_chunks: Vec<String> = devpc_acp
             .untainted_emitted_parent_replies()
             .into_iter()
             .filter(|e| e.thread_id.as_deref() == Some(raw_tid.as_str()))
             .map(|e| e.text)
             .collect();
+        ensure!(
+            !wire_chunks.is_empty()
+                && wire_chunks.iter().any(|t| t.contains(&warm_reply_a))
+                && wire_chunks.iter().any(|t| t.contains(&warm_reply_b))
+                && (!uses_native_steer || wire_chunks.iter().any(|t| t.contains(&pre_steer))),
+            "Phase 11b ({backend_id}): untainted wire telemetry missing expected warm/pre_steer chunks: {wire_chunks:?}"
+        );
+        if backend_id == "codex" {
+            ensure!(
+                wire_chunks
+                    .iter()
+                    .any(|t| t.contains(&format!("[steered: {steer_txt}]")))
+                    && wire_chunks
+                        .iter()
+                        .any(|t| t.contains(&codex_post_steer_cont)),
+                "Phase 11b (codex): wire telemetry missing expected steered chunks: {wire_chunks:?}"
+            );
+        } else {
+            ensure!(
+                wire_chunks.iter().any(|t| t.contains(&steered_a))
+                    && wire_chunks.iter().any(|t| t.contains(&steered_b)),
+                "Phase 11b ({backend_id}): wire telemetry missing expected steered chunks: {wire_chunks:?}"
+            );
+        }
         let desk_joined = desk_dom_after.join("\n");
         let mob_joined = mob_dom_after.join("\n");
         for chunk in &wire_chunks {
@@ -9122,6 +9159,110 @@ fn run_phase_11_wire_to_dom_parity_and_placeholder_order(
             }
         }
 
+        // Verify persisted Thinking + ToolCall parts (title, "completed", output/content) in DB
+        // AND expand the tool+thought group via real button presses on Desktop & Mobile to verify
+        // rendered DOM parity (honestly catching Pi BUG-P2 content loss in DB & UI DOM!).
+        let warm_asst_db = db_msgs
+            .iter()
+            .find(|m| {
+                m.sender_kind != ChatSenderKind::User
+                    && m.status == ChatMessageStatus::Completed
+                    && msg_text(m).contains(&warm_reply_full)
+            })
+            .with_context(|| {
+                format!("Phase 11b ({backend_id}): warm assistant message missing from DB")
+            })?;
+        if !warm_asst_db.parts.iter().any(|p| {
+            matches!(
+                p,
+                ChatContentPart::Thinking { text } if text.contains(&warm_thought)
+            )
+        }) {
+            phase11_failures.push(format!(
+                "Phase 11b ({backend_id}) DB missing Thinking part {warm_thought:?}: parts={:?}",
+                warm_asst_db.parts
+            ));
+        }
+        let db_tc = warm_asst_db.parts.iter().find_map(|p| match p {
+            ChatContentPart::ToolCall {
+                id,
+                name,
+                status,
+                output,
+                ..
+            } if id == &warm_tool_id => Some((name.clone(), status.clone(), output.clone())),
+            _ => None,
+        });
+        match db_tc {
+            None => {
+                phase11_failures.push(format!(
+                    "Phase 11b ({backend_id}) DB missing ToolCall '{warm_tool_id}': parts={:?}",
+                    warm_asst_db.parts
+                ));
+            }
+            Some((name, status, output)) => {
+                if !name.contains(&warm_tool_title) || status != "completed" {
+                    phase11_failures.push(format!(
+                        "Phase 11b ({backend_id}) DB ToolCall mismatch: name={name:?} (expected {warm_tool_title:?}), status={status:?}"
+                    ));
+                }
+                let out_str = output
+                    .as_ref()
+                    .map(|v| {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| v.to_string())
+                    })
+                    .unwrap_or_default();
+                if !out_str.contains(&warm_tool_out) {
+                    phase11_failures.push(format!(
+                        "Phase 11b ({backend_id}) DB ToolCall output missing {warm_tool_out:?} (BUG-P2 on Pi): output={output:?}"
+                    ));
+                }
+            }
+        }
+        // Expand `"Ran 1 tool"` group + tool row on Desktop and Mobile via real button presses.
+        let desk_group_btn = s.mounted.find_button("Ran 1 tool").with_context(|| {
+            format!(
+                "Phase 11b ({backend_id}): Desktop missing \"Ran 1 tool\" button | dom={desk_dom_after:?}"
+            )
+        })?;
+        s.event(desk_group_btn, EventKind::Press, &EventPayload::None)?;
+        let mob_group_btn = ms.mounted.find_button("Ran 1 tool").with_context(|| {
+            format!(
+                "Phase 11b ({backend_id}): Mobile missing \"Ran 1 tool\" button | dom={mob_dom_after:?}"
+            )
+        })?;
+        ms.event(mob_group_btn, EventKind::Press, &EventPayload::None)?;
+        if let Some(btn) = s.mounted.find_button(&warm_tool_title) {
+            s.event(btn, EventKind::Press, &EventPayload::None)?;
+        }
+        if let Some(btn) = ms.mounted.find_button(&warm_tool_title) {
+            ms.event(btn, EventKind::Press, &EventPayload::None)?;
+        }
+        let desk_expanded_dom = s.mounted.all_visible_texts().join("\n");
+        let mob_expanded_dom = ms.mounted.all_visible_texts().join("\n");
+        for (surface, expanded_dom) in [
+            ("Desktop", &desk_expanded_dom),
+            ("Mobile", &mob_expanded_dom),
+        ] {
+            if !expanded_dom.contains(&warm_thought) {
+                phase11_failures.push(format!(
+                    "Phase 11b ({backend_id}) {surface} expanded DOM missing Thinking {warm_thought:?}"
+                ));
+            }
+            if !expanded_dom.contains(&warm_tool_title) {
+                phase11_failures.push(format!(
+                    "Phase 11b ({backend_id}) {surface} expanded DOM missing ToolCall title {warm_tool_title:?}"
+                ));
+            }
+            if !expanded_dom.contains(&warm_tool_out) {
+                phase11_failures.push(format!(
+                    "Phase 11b ({backend_id}) {surface} expanded DOM missing ToolCall output {warm_tool_out:?} (BUG-P2 on Pi)"
+                ));
+            }
+        }
+
         if backend_id == "pi" {
             let pi_swarms = world.server("devpc").unwrap().call(
                 "swarm.list",
@@ -9142,12 +9283,14 @@ fn run_phase_11_wire_to_dom_parity_and_placeholder_order(
     }
 
     // =========================================================================
-    // Test 11c — BUG-P5 Desktop vs Mobile Failed-Tool `error` + `output` Parity
-    //
-    // A single failed `tool_call` carrying BOTH `error` and `rawOutput` MUST
-    // render BOTH `error` AND `output` when expanded on Desktop AND Mobile!
-    // (Mobile `crates/ui/src/mobile/chats.rs` uses `if let Some(err) ... else if
-    // let Some(out_str) ...`, dropping `output` when `error` is also present!)
+    // Test 11c — BUG-P5 Desktop vs Mobile Rendering Parity:
+    //   1) Failed-Tool `error` + `output` parity: a single failed `tool_call`
+    //      carrying BOTH `error` and `rawOutput` MUST render BOTH on Desktop &
+    //      Mobile (Mobile `mobile/chats.rs` uses `if let Some(err) ... else if
+    //      let Some(out_str) ...`, dropping `output`!).
+    //   2) Empty `Plan` (`entries: []`) header parity: neither Desktop nor
+    //      Mobile may render an orphan `"Plan"` header (Desktop `chats/view.rs`
+    //      renders an empty `"Plan"` header when `steps.is_empty()`!).
     // =========================================================================
     {
         let (raw_p5_tid, q_p5_tid) =
@@ -9175,7 +9318,8 @@ fn run_phase_11_wire_to_dom_parity_and_placeholder_order(
         let out_marker = format!("P11C_TOOL_STDOUT_DETAIL_{seed}");
         let final_txt = format!("P11c-After-Failed-Tool-{seed}");
         clear_devpc_acp(world);
-        if let Some(acp) = world.acp("devpc") {
+        {
+            let acp = world.acp("devpc").context("Phase 11c: devpc acp missing")?;
             acp.enqueue_turn(SimAcpScriptedTurn {
                 updates: vec![
                     json!({
@@ -9192,6 +9336,11 @@ fn run_phase_11_wire_to_dom_parity_and_placeholder_order(
                         "status": "failed",
                         "error": err_marker,
                         "rawOutput": out_marker
+                    }),
+                    // Empty ACP v1 `plan` update (reproduces Desktop's orphan `"Plan"` header!).
+                    json!({
+                        "sessionUpdate": "plan",
+                        "entries": []
                     }),
                     json!({
                         "sessionUpdate": "agent_message_chunk",
@@ -9228,6 +9377,26 @@ fn run_phase_11_wire_to_dom_parity_and_placeholder_order(
                 && sess.driver.lock().requests.is_empty()
                 && sess.mounted.text(&final_txt))
         })?;
+
+        // Check empty `Plan` header parity BEFORE/AFTER expanding the failed tool.
+        let desk_p5_nodes = s.mounted.all_visible_texts();
+        let mob_p5_nodes = ms.mounted.all_visible_texts();
+        let mut empty_plan_ok = true;
+        if desk_p5_nodes.iter().any(|t| t.trim() == "Plan") {
+            empty_plan_ok = false;
+            phase11_failures.push(format!(
+                "Phase 11c BUG-P5 Desktop empty-Plan parity violation: rendered orphan \"Plan\" header for empty Plan steps | dom={desk_p5_nodes:?}"
+            ));
+        }
+        if mob_p5_nodes.iter().any(|t| t.trim() == "Plan") {
+            empty_plan_ok = false;
+            phase11_failures.push(format!(
+                "Phase 11c BUG-P5 Mobile empty-Plan parity violation: rendered orphan \"Plan\" header for empty Plan steps | dom={mob_p5_nodes:?}"
+            ));
+        }
+        if empty_plan_ok {
+            world.hit("multihost_ui.empty_plan_header_desktop_mobile_parity_verified");
+        }
 
         // Expand the single-tool summary row ("Ran 1 tool (1 failed)") on BOTH Desktop and Mobile
         // via real button press.
@@ -9483,6 +9652,98 @@ fn run_phase_11_wire_to_dom_parity_and_placeholder_order(
         world.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(5));
         world.set_link_max_message_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(15));
         desk_b3.pump_until(world, 15_000, true, |sess, _| {
+            Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
+        })?;
+
+        // Sub-case C: Mobile UI (`MobileSimSession`) full-page `chat.messages.list` merge
+        // (`mobile/chats.rs` -> `merge_chat_messages_monotonic(..., true)`) with pending
+        // `optimistic:chat-steer-...` (FIRST) + `optimistic:chat-send-...` (SECOND).
+        let (raw_b3c, q_b3c) =
+            create_devpc_thread(world, &format!("Phase 11a Bug3 Mobile Merge {seed}"))?;
+        // Seed 1 persisted message directly on `devpc` (simulating another client/bot so
+        // `PRIMARY_CLIENT`'s `ReadCache` is cold while `thread.last_sequence == 1`), guaranteeing
+        // Mobile issues a real full-page `chat.messages.list` RPC when opening `q_b3c`.
+        let _ = world.server("devpc").unwrap().call(
+            "chat.send",
+            json!({
+                "thread_id": raw_b3c,
+                "text": format!("Bug3C-Mobile-Seed-{seed}"),
+                "client_request_key": format!("p11a-b3c-seed-{seed}"),
+                "trigger_turn": false,
+            }),
+        )?;
+        world.heal_and_quiesce(8_000)?;
+        ms.sync_world_snapshot(world)?;
+        world.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(600));
+        world.set_link_max_message_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(650));
+
+        let b3c_first = format!("Bug3C-Mobile-First-Steer-{seed}");
+        let b3c_second = format!("Bug3C-Mobile-Second-Send-{seed}");
+        let b3c_list_before = ms.completed_rpc_count("chat.messages.list");
+        {
+            let tid = q_b3c.clone();
+            ms.act(move |ui, st| {
+                st.pop();
+                st.push_chat(tid.clone());
+                chats_state::load_thread_messages(ui, tid, false);
+            })?;
+        }
+        ms.flush_queued_rpcs_to_world(world)?;
+        world.advance(Duration::from_millis(200))?;
+        {
+            let tid = q_b3c.clone();
+            let first = b3c_first.clone();
+            let second = b3c_second.clone();
+            ms.act_at_now(move |ui, _| {
+                chats_state::send_payload(ui, tid.clone(), first, Vec::new(), "chat.steer", false);
+                chats_state::send_payload(ui, tid, second, Vec::new(), "chat.send", false);
+            })?;
+        }
+        ms.flush_queued_rpcs_to_world(world)?;
+        ms.pump_until(world, 5_000, true, |sess, _| {
+            Ok(sess.completed_rpc_count("chat.messages.list") > b3c_list_before)
+        })?;
+        let state_after_b3c: Vec<(String, String)> = {
+            let tid = q_b3c.clone();
+            ms.read(move |ui, _| {
+                ui.chats.threads.with_untracked(|m| {
+                    m.get(&tid)
+                        .map(|st| {
+                            st.messages
+                                .iter()
+                                .map(|msg| (msg.id.clone(), msg_text(msg)))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                })
+            })?
+        };
+        let dom_after_b3c = ms.mounted.all_visible_texts();
+        let pc1 = state_after_b3c
+            .iter()
+            .position(|(_, t)| t.contains(&b3c_first));
+        let pc2 = state_after_b3c
+            .iter()
+            .position(|(_, t)| t.contains(&b3c_second));
+        if !matches!((pc1, pc2), (Some(i1), Some(i2)) if i1 < i2) {
+            bug3_ok = false;
+            phase11_failures.push(format!(
+                "Phase 11a Bug #3C (Mobile full-page merge) PLACEHOLDER ORDER SCRAMBLED: first={pc1:?}, second={pc2:?} | msgs={state_after_b3c:?}"
+            ));
+        }
+        if let Err(err) = assert_rendered_dom_causal_order(
+            &dom_after_b3c,
+            &[("mob_first", &b3c_first), ("mob_second", &b3c_second)],
+            &[],
+            "Phase 11a Bug #3C Mobile DOM post-merge",
+        ) {
+            bug3_ok = false;
+            phase11_failures.push(err.to_string());
+        }
+
+        world.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(5));
+        world.set_link_max_message_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(15));
+        ms.pump_until(world, 15_000, true, |sess, _| {
             Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
         })?;
 
@@ -9824,19 +10085,32 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
                 web_db_ids == web_reload_refs,
                 "CHAOS UI SWARM (WebUI) DB<->UI ID ORDER DIVERGENCE: db={web_db_ids:?}, reload={web_reload_refs:?}"
             );
-            if let Some(acp) = world.acp(&web_host) {
-                let joined = web_dom_after_reload.join("\n");
-                for e in acp
-                    .untainted_emitted_parent_replies()
-                    .into_iter()
-                    .filter(|e| e.thread_id.as_deref() == Some(web_steer_tid.as_str()))
-                {
-                    ensure!(
-                        joined.contains(&e.text),
-                        "CHAOS UI SWARM (WebUI) wire->DOM loss: wire chunk {:?} missing from reloaded WebUI DOM",
-                        e.text
-                    );
+            let web_acp = world
+                .acp(&web_host)
+                .context("CHAOS UI SWARM (WebUI): server acp missing")?;
+            let web_wire_chunks: Vec<String> = web_acp
+                .untainted_emitted_parent_replies()
+                .into_iter()
+                .filter(|e| e.thread_id.as_deref() == Some(web_steer_tid.as_str()))
+                .map(|e| e.text)
+                .collect();
+            ensure!(
+                !web_wire_chunks.is_empty()
+                    && web_wire_chunks.iter().any(|t| t.contains(&web_pre_txt))
+                    && web_wire_chunks.iter().any(|t| t.contains(&web_reply_a))
+                    && web_wire_chunks.iter().any(|t| t.contains(&web_reply_b)),
+                "CHAOS UI SWARM (WebUI): wire telemetry missing expected steer chunks: {web_wire_chunks:?}"
+            );
+            let joined = web_dom_after_reload.join("\n");
+            for chunk in &web_wire_chunks {
+                let trimmed = chunk.trim();
+                if trimmed.is_empty() {
+                    continue;
                 }
+                ensure!(
+                    joined.contains(trimmed),
+                    "CHAOS UI SWARM (WebUI) wire->DOM loss: wire chunk {chunk:?} missing from reloaded WebUI DOM"
+                );
             }
             world.hit("chaos.ui_wan_swarm.webui_steer_causal_order");
 
@@ -10386,14 +10660,15 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
             let other = ui_tid.clone();
             desk.act(move |ui| chats_state::open_thread(ui, other))?;
         }
-        let _ = desk.pump_until(world, 15_000, true, |sess, _| {
+        desk.pump_until(world, 15_000, true, |sess, _| {
             let other = ui_tid.clone();
             sess.read(move |ui| {
                 ui.chats
                     .threads
                     .with_untracked(|m| m.get(&other).is_some_and(|st| st.initialized))
             })
-        });
+        })
+        .context("CHAOS UI SWARM (Desktop): switch-away thread did not initialize")?;
         {
             let tid = steer_ui_tid.clone();
             desk.act(move |ui| {
@@ -10450,21 +10725,34 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
             &desk_forbid,
             "CHAOS UI SWARM (Desktop) DOM after_switch",
         )?;
-        if let Some(acp) = world.acp(acp_server_key) {
-            let joined = desk_dom_after.join("\n");
-            for e in acp
-                .untainted_emitted_parent_replies()
-                .into_iter()
-                .filter(|e| e.thread_id.as_deref() == Some(steer_raw_tid.as_str()))
-            {
-                ensure!(
-                    joined.contains(&e.text),
-                    "CHAOS UI SWARM (Desktop) wire->DOM loss: wire chunk {:?} missing from Desktop DOM",
-                    e.text
-                );
+        let desk_acp = world
+            .acp(acp_server_key)
+            .context("CHAOS UI SWARM (Desktop): server acp missing")?;
+        let desk_wire_chunks: Vec<String> = desk_acp
+            .untainted_emitted_parent_replies()
+            .into_iter()
+            .filter(|e| e.thread_id.as_deref() == Some(steer_raw_tid.as_str()))
+            .map(|e| e.text)
+            .collect();
+        ensure!(
+            !desk_wire_chunks.is_empty()
+                && desk_wire_chunks.iter().any(|t| t.contains(&steer_p1))
+                && desk_wire_chunks.iter().any(|t| t.contains(&steer_reply_a))
+                && desk_wire_chunks.iter().any(|t| t.contains(&steer_reply_b)),
+            "CHAOS UI SWARM (Desktop): wire telemetry missing expected steer chunks: {desk_wire_chunks:?}"
+        );
+        let joined = desk_dom_after.join("\n");
+        for chunk in &desk_wire_chunks {
+            let trimmed = chunk.trim();
+            if trimmed.is_empty() {
+                continue;
             }
-            acp.state().lock().unwrap().scripted_turns.clear();
+            ensure!(
+                joined.contains(trimmed),
+                "CHAOS UI SWARM (Desktop) wire->DOM loss: wire chunk {chunk:?} missing from Desktop DOM"
+            );
         }
+        desk_acp.state().lock().unwrap().scripted_turns.clear();
         world.hit("chaos.ui_wan_swarm.desktop_steer_causal_order");
         world.hit("chaos.ui_wan_swarm.desktop");
     } else {
@@ -10695,21 +10983,38 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
             &mob_forbid,
             "CHAOS UI SWARM (Mobile) DOM after_switch",
         )?;
-        if let Some(acp) = world.acp(acp_server_key) {
-            let joined = mob_dom_after.join("\n");
-            for e in acp
-                .untainted_emitted_parent_replies()
-                .into_iter()
-                .filter(|e| e.thread_id.as_deref() == Some(steer_raw_tid.as_str()))
-            {
-                ensure!(
-                    joined.contains(&e.text),
-                    "CHAOS UI SWARM (Mobile) wire->DOM loss: wire chunk {:?} missing from Mobile DOM",
-                    e.text
-                );
+        let mob_acp = world
+            .acp(acp_server_key)
+            .context("CHAOS UI SWARM (Mobile): server acp missing")?;
+        let mob_wire_chunks: Vec<String> = mob_acp
+            .untainted_emitted_parent_replies()
+            .into_iter()
+            .filter(|e| e.thread_id.as_deref() == Some(steer_raw_tid.as_str()))
+            .map(|e| e.text)
+            .collect();
+        ensure!(
+            !mob_wire_chunks.is_empty()
+                && mob_wire_chunks.iter().any(|t| t.contains(&mob_steer_p1))
+                && mob_wire_chunks
+                    .iter()
+                    .any(|t| t.contains(&mob_steer_reply_a))
+                && mob_wire_chunks
+                    .iter()
+                    .any(|t| t.contains(&mob_steer_reply_b)),
+            "CHAOS UI SWARM (Mobile): wire telemetry missing expected steer chunks: {mob_wire_chunks:?}"
+        );
+        let joined = mob_dom_after.join("\n");
+        for chunk in &mob_wire_chunks {
+            let trimmed = chunk.trim();
+            if trimmed.is_empty() {
+                continue;
             }
-            acp.state().lock().unwrap().scripted_turns.clear();
+            ensure!(
+                joined.contains(trimmed),
+                "CHAOS UI SWARM (Mobile) wire->DOM loss: wire chunk {chunk:?} missing from Mobile DOM"
+            );
         }
+        mob_acp.state().lock().unwrap().scripted_turns.clear();
         world.hit("chaos.ui_wan_swarm.mobile_steer_causal_order");
         world.hit("chaos.ui_wan_swarm.mobile");
     }
