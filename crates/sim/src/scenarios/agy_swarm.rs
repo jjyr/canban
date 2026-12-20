@@ -31,7 +31,7 @@ use canban_runtimes::{
     AgySwarmObservationSource, SwarmObservationSource,
     agy_swarm::{MAX_TRANSCRIPT_PROSE_CHARS, MAX_TRANSCRIPT_TEXT_CHARS},
     parse_agy_board_jsonl, parse_agy_members, parse_agy_plan_json, parse_agy_swarm_meta,
-    parse_agy_transcript_jsonl, validate_safe_session_id,
+    parse_agy_transcript_jsonl, redact_transcript_text, validate_safe_session_id,
 };
 use canban_types::{AppEvent, FailpointAction, unqualified_entity_id};
 use serde_json::{Value, json};
@@ -579,6 +579,173 @@ fn verify_pure_agy_parsers_and_guards() -> Result<()> {
         generic_text.chars().count() <= MAX_TRANSCRIPT_TEXT_CHARS
             && bounds_page.items[1].payload["exit_code"].as_i64() == Some(2),
         "GENERIC output must stay bounded by MAX_TRANSCRIPT_TEXT_CHARS ({MAX_TRANSCRIPT_TEXT_CHARS}) and preserve exit_code=2"
+    );
+
+    // Exhaustive structured arg & JSON secret redaction (camelCase, kebab-case, non-string
+    // values under sensitive keys, nested stringified JSON, and benign non-secret key preservation).
+    let adv_redaction_jsonl = [
+        json!({
+            "step_index": 0,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-17T11:34:00Z",
+            "tool_calls": [
+                {
+                    "name": "http_request",
+                    "args": {
+                        "apiKey": "raw_camel_apikey_val",
+                        "authToken": "raw_camel_authtoken_val",
+                        "accessToken": "raw_camel_accesstoken_val",
+                        "clientSecret": "raw_camel_secret_val",
+                        "privateKey": "raw_camel_privkey_val",
+                        "userPassword": "raw_camel_password_val",
+                        "x-api-key": "raw_kebab_apikey_val",
+                        "x-auth-token": "raw_kebab_authtoken_val",
+                        "bearer-token": "raw_kebab_bearer_val",
+                        "set-cookie": "session=raw_cookie_val_999",
+                        "cookie": "sid=raw_cookie_header_888",
+                        "passwd": "raw_passwd_val",
+                        "password": 12345678,
+                        "tokens": ["raw_array_token_1", "raw_array_token_2"],
+                        "credentials": {"user": "alice", "pass": "raw_nested_cred_pass"},
+                        "body": "{\"apiKey\":\"raw_nested_json_key\",\"password\":\"hunter2\",\"safe\":\"ok\"}"
+                    }
+                },
+                {
+                    "name": "llm_call",
+                    "args": {
+                        "max_tokens": 4096,
+                        "client_request_key": "req-42"
+                    }
+                }
+            ]
+        })
+        .to_string(),
+        json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-17T11:34:05Z",
+            "exit_code": 0,
+            "content": "Response JSON: {\"apiKey\": \"raw_prose_json_key\", \"password\": \"hunter2\", \"x-api-key\": \"raw_prose_kebab\", \"numeric_password\": 98765432, \"safe\": \"visible\"}"
+        })
+        .to_string(),
+    ]
+    .join("\n");
+    let adv_page = parse_agy_transcript_jsonl(
+        "worker-conv-adv-redact",
+        &adv_redaction_jsonl,
+        None,
+        None,
+        10,
+        10_000,
+    );
+    ensure!(adv_page.items.len() == 2);
+    let adv_details = adv_page.items[0].payload["tool_call_details"]
+        .as_array()
+        .context("expected tool_call_details for http_request")?;
+    let http_args_str = serde_json::to_string(&adv_details[0]["args"])?;
+    for leaked in [
+        "raw_camel_apikey_val",
+        "raw_camel_authtoken_val",
+        "raw_camel_accesstoken_val",
+        "raw_camel_secret_val",
+        "raw_camel_privkey_val",
+        "raw_camel_password_val",
+        "raw_kebab_apikey_val",
+        "raw_kebab_authtoken_val",
+        "raw_kebab_bearer_val",
+        "raw_cookie_val_999",
+        "raw_cookie_header_888",
+        "raw_passwd_val",
+        "12345678",
+        "raw_array_token_1",
+        "raw_array_token_2",
+        "raw_nested_cred_pass",
+        "raw_nested_json_key",
+        "hunter2",
+    ] {
+        ensure!(
+            !http_args_str.contains(leaked),
+            "secret '{leaked}' leaked in tool_call_details.args: {http_args_str}"
+        );
+    }
+    ensure!(
+        adv_details[0]["args"]["password"] == json!("[REDACTED]")
+            && adv_details[0]["args"]["tokens"] == json!("[REDACTED]")
+            && adv_details[0]["args"]["credentials"] == json!("[REDACTED]")
+            && adv_details[0]["args"]["x-api-key"] == json!("[REDACTED]")
+            && adv_details[0]["args"]["set-cookie"] == json!("[REDACTED]")
+            && adv_details[0]["args"]["body"]["apiKey"] == json!("[REDACTED]")
+            && adv_details[0]["args"]["body"]["password"] == json!("[REDACTED]")
+            && adv_details[0]["args"]["body"]["safe"] == json!("ok"),
+        "unexpected sanitized structured args: {}",
+        adv_details[0]["args"]
+    );
+    ensure!(
+        adv_details[1]["args"]["max_tokens"] == json!(4096)
+            && adv_details[1]["args"]["client_request_key"] == json!("req-42"),
+        "benign metadata keys must not be over-redacted: {}",
+        adv_details[1]["args"]
+    );
+    let prose_json_text = adv_page.items[1].text.as_deref().unwrap_or("");
+    for leaked in [
+        "raw_prose_json_key",
+        "hunter2",
+        "raw_prose_kebab",
+        "98765432",
+    ] {
+        ensure!(
+            !prose_json_text.contains(leaked),
+            "JSON secret '{leaked}' leaked in GENERIC prose: {prose_json_text}"
+        );
+    }
+    ensure!(
+        prose_json_text.contains("\"safe\": \"visible\""),
+        "benign JSON fields in prose must remain intact: {prose_json_text}"
+    );
+
+    // Linear-time multi-match redaction check (2,000 secrets in one large buffer + oversized
+    // 256 KB step pre-bounded cleanly before final truncation).
+    let mut bulk = String::with_capacity(200_000);
+    for i in 0..2_000usize {
+        use std::fmt::Write as _;
+        let _ = write!(
+            bulk,
+            "line-{i} sk-secretpayload{i:06} Bearer authpayload{i:06} API_KEY=kvpayload{i:06} "
+        );
+    }
+    let bulk_redacted = redact_transcript_text(&bulk);
+    ensure!(
+        !bulk_redacted.contains("sk-secretpayload")
+            && !bulk_redacted.contains("authpayload")
+            && !bulk_redacted.contains("kvpayload")
+            && bulk_redacted.matches("[REDACTED]").count() == 6_000,
+        "linear bulk redaction must redact all 6,000 secrets completely (found {} markers)",
+        bulk_redacted.matches("[REDACTED]").count()
+    );
+    let huge_step_jsonl = json!({
+        "step_index": 0,
+        "source": "MODEL",
+        "type": "GENERIC",
+        "status": "DONE",
+        "created_at": "2026-12-17T11:35:00Z",
+        "exit_code": 0,
+        "content": bulk,
+    })
+    .to_string();
+    let huge_page =
+        parse_agy_transcript_jsonl("worker-conv-huge", &huge_step_jsonl, None, None, 10, 10_000);
+    let huge_text = huge_page.items[0].text.as_deref().unwrap_or("");
+    ensure!(
+        huge_text.chars().count() <= MAX_TRANSCRIPT_TEXT_CHARS
+            && !huge_text.contains("sk-secretpayload")
+            && !huge_text.contains("authpayload")
+            && !huge_text.contains("kvpayload")
+            && huge_text.contains("[REDACTED]"),
+        "pre-bounded huge GENERIC step must stay <= {MAX_TRANSCRIPT_TEXT_CHARS} chars with 0 secret leaks"
     );
     Ok(())
 }
